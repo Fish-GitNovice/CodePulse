@@ -12,7 +12,6 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QLabel, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.chat.desktop_scrim import MAIN_PANEL_TINT, MAIN_PANEL_VEIL_ALPHAS
 from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS
 
 # 资源目录：glass 是 codepulse 的子包，assets 仍在包根。
@@ -458,6 +457,14 @@ def window_surface_path(widget, *, navigation_curve=True) -> QPainterPath:
     return surface
 
 
+def surface_has_curves(surface: QPainterPath) -> bool:
+    """True when `surface` contains curve segments (not a plain rectangle)."""
+    return any(
+        surface.elementAt(index).type == QPainterPath.ElementType.CurveToElement
+        for index in range(surface.elementCount())
+    )
+
+
 def paint_effects_header(widget, painter, *, height=None, divider=False,
                          sample_ground=True):
     """One continuous wallpaper tint across the menu and workspace headers.
@@ -504,10 +511,13 @@ def paint_panel_surface(widget, painter, name, *, divider=True):
     window = widget.window()
     origin = widget.mapTo(window, QPoint(0, 0))
     surface = window_surface_path(widget)
-    # Match the window's solid screen edges; antialiasing a fractional physical
-    # bottom edge would blend this panel with the desktop underneath it.
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing,
-                         theme.animation_enabled() or bool(window_corner_radius(widget)))
+    # Match the window's solid screen edges; antialiasing a straight horizontal
+    # edge at fractional DPI blends the panel with the shell behind it.
+    painter.setRenderHint(
+        QPainter.RenderHint.Antialiasing,
+        (theme.animation_enabled() or bool(window_corner_radius(widget)))
+        and surface_has_curves(surface),
+    )
 
     has_wallpaper = False
     try:

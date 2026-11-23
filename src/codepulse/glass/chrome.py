@@ -4,14 +4,13 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QLinearGradient, QPainter, QPainterPath,
-                           QPalette, QPen, QTextCursor)
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QTextCursor
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
 from .dialog import belongs_to
-from .surface import window_corner_radius, window_surface_path
+from .surface import surface_has_curves, window_corner_radius, window_surface_path
 
 
 _PROMPT_DROP_EVENTS = frozenset((
@@ -660,12 +659,19 @@ class TopBar(QWidget):
         # 越界时退回端点，避免抛异常
         return band[-1][1:] if t >= band[-1][0] else band[0][1:]
 
-    def _paint_busy_line(self, painter):
+    def _shows_chat_panel(self) -> bool:
+        window = self.window()
+        stack = getattr(window, "main_stack", None)
+        chat = getattr(window, "chat_panel", None)
+        return stack is not None and chat is not None and stack.currentWidget() is chat
+
+    def _paint_busy_line(self, painter, *, divider: bool = True):
         """A fine divider with a short, monochrome running indicator."""
         painter.save()
         y = self.height() - 1
-        from codepulse.desktop.theme.desktop_ui import draw_hairline
-        draw_hairline(painter, 0, y, self.width())
+        if divider:
+            from codepulse.desktop.theme.desktop_ui import draw_hairline
+            draw_hairline(painter, 0, y, self.width())
         if self._busy_spread > .004:
             tone = theme.token_color("ink")
             tone.setAlpha(round(180 * self._busy_spread))
@@ -677,15 +683,20 @@ class TopBar(QWidget):
 
     def paintEvent(self, event):
         window = self.window()
+        divider = not self._shows_chat_panel()
         with QPainter(self) as painter:
             from .surface import paint_effects_header
-            if paint_effects_header(self, painter):
-                self._paint_busy_line(painter)
+            if paint_effects_header(self, painter, divider=divider):
+                self._paint_busy_line(painter, divider=divider)
                 return
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
             # 顶栏贴着窗口上缘，必须沿窗口外形填充：矩形填充会把窗口的
-            # 左上/右上圆角盖成直角。
+            # 左上/右上圆角盖成直角；但纯矩形路径不要开抗锯齿，否则在 125%/150%
+            # 缩放下底边半像素覆盖会把下方 `canvas_shell` 透出成一条灰线。
             surface = window_surface_path(self)
+            painter.setRenderHint(
+                QPainter.RenderHint.Antialiasing,
+                bool(window_corner_radius(self)) and surface_has_curves(surface),
+            )
             has_wallpaper = not window._background_pixmap.isNull()
             if has_wallpaper:
                 painter.save()
@@ -699,5 +710,5 @@ class TopBar(QWidget):
                 painter.fillPath(surface, veil)
             else:
                 painter.fillPath(surface, QColor(theme.token("topbar")))
-            self._paint_busy_line(painter)
+            self._paint_busy_line(painter, divider=divider)
 

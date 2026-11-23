@@ -20,8 +20,8 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient, QRegion, QShortcut
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
@@ -36,7 +36,7 @@ from codepulse.desktop.chat.desktop_attachments import IMAGE_SUFFIXES, MAX_IMAGE
 from codepulse.desktop.chat.desktop_document_attachments import DocumentAttachments
 from codepulse.document_text import DOCUMENT_SUFFIXES
 from codepulse import history as prompt_history
-from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection, open_text_context_popup
+from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection
 from codepulse.desktop.chat.desktop_commands import (
     DesktopCommandUI,
     completion_candidates,
@@ -50,13 +50,20 @@ from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font, ui_px
+from codepulse.desktop.theme import desktop_wallpaper_host as wallpaper_host
 from codepulse.desktop.theme.desktop_wallpaper import bounded_number, compose_background
+from codepulse.desktop.theme.desktop_wallpaper_host import BACKGROUND_FADE_MS, BACKGROUND_FADE_TICK_MS
+from codepulse.desktop.shell.desktop_shell_frames import (
+    MainPanelFrame,
+    MainPanelShell,
+    SessionTitle,
+    _AddCascadeClickGuard,
+    _QueueWake,
+)
 from codepulse.desktop.shell.desktop_window_shape import (
     MAIN_PANEL_MARGIN,
     MAIN_PANEL_RADIUS,
     WINDOW_RADIUS,
-    inset_outside_corners,
-    paint_inset_frame,
     snap_frame,
 )
 from codepulse.desktop.theme.desktop_tooltip import configure_tooltips
@@ -98,13 +105,9 @@ from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
 # desktop_glass.load / SilverDesktopApp 类属性 / load_user_fonts 的 monkeypatch
 # 依赖这里的模块全局名；控件层只按类名使用，可以安全下沉。
 from codepulse.glass import (
-    DIALOG_EDGE,
     GlassAddPopup,
-    GlassAddRow,
     GlassChoicePopup,
-    GlassChoiceRow,
     GlassDialog,
-    GlassPopup,
     GlassSelector,
     GlassSessionPopup,
     LiquidButton,
@@ -113,7 +116,6 @@ from codepulse.glass import (
     PromptEdit,
     SessionList,
     STYLE,
-    TOP_BAR_HEIGHT,
     TopBar,
     _diff_counts,
     acrylic_tint,
@@ -121,7 +123,6 @@ from codepulse.glass import (
     belongs_to,
     button,
     clip_native_glass,
-    fit_dialog_to_screen,
     flat_button,
     label,
     paint_lens,
@@ -130,12 +131,6 @@ from codepulse.glass import (
     visible_dialog_area,
 )
 
-# 换壁纸的交叉叠化：上一张垫在下面淡出，两张同时"够实"地叠着换。
-# 单段淡出再接单段淡入会在交界处露出底色，看起来就是闪一下，所以宁可让两层重叠。
-# tick 用 33ms（30fps）：叠化只有 420ms 一次换壁纸时才发生，没必要按 60fps
-# 每步都全窗重绘。
-BACKGROUND_FADE_MS = 420
-BACKGROUND_FADE_TICK_MS = 33
 # 任务执行期间刷新用时与阶段；空间开合使用自己的动画时钟。
 LIGHT_INTERVAL_MS = 160
 # 用户输入和尺寸变化可以唤醒运行中任务的用时刷新；绘制和定时器事件不能续期。
@@ -232,339 +227,8 @@ EMPTY_COMPOSER_CENTER_RATIO = .55
 
 # 「最近」列表是跨项目的：条目的 UserRole 仍放 session_id（老测试与别的消费方都
 # 认它），项目路径放在这个扩展 role 上，点击/重命名/删除时才知道去哪个项目找文件。
-class _AddCascadeClickGuard(QObject):
-    """「添加」父卡与技能/连接器子卡是两张 Qt::Popup：子卡抓着鼠标 grab 时，
-    落在父卡里的按压会被 Qt 当成"点外部"把**整条弹层链**收掉——2026-11-20
-    用户录屏里"子卡开着，点一下就全没了"就是它。
-
-    这道应用级过滤器把那一下截住：按压落在父卡窗口里时直接吞掉原生事件
-    （Qt 的 popup 关闭逻辑根本不跑），等松开时把点击转交给父卡那一行自己——
-    行为与参考模板一致：**点弹窗内部永不收起**；点动作行走动作，点子卡行
-    重新拉起子卡，点空白留着菜单。
-
-    只认"父卡+子卡都在、且活跃弹层是子卡"的状态：其他弹层组合（单弹层、
-    顶栏菜单）不经过这里，行为照旧。
-    """
-
-    _PRESS_TYPES = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
-
-    def __init__(self, window):
-        super().__init__(window)
-        self._window = window
-        self._pressed_row = None
-        self._installed = False
-
-    def attach(self):
-        if self._installed:
-            return
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
-            self._installed = True
-
-    def detach(self):
-        if not self._installed:
-            return
-        self._installed = False
-        self._pressed_row = None
-        app = QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(self)
-
-    @staticmethod
-    def _inside(widget, ancestor):
-        while widget is not None:
-            if widget is ancestor:
-                return True
-            widget = widget.parentWidget()
-        return False
-
-    def eventFilter(self, watched, event):
-        etype = event.type()
-        window = self._window
-        menu, panel = window._add_menu, window._add_panel
-        if menu is None or panel is None:
-            self._pressed_row = None
-            return False
-        if QApplication.activePopupWidget() is not panel:
-            return False
-        if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove, QEvent.Type.Leave):
-            sync = getattr(menu, "sync_hover", None)
-            if callable(sync):
-                sync()
-            return False
-        if etype not in (self._PRESS_TYPES[0], self._PRESS_TYPES[1],
-                         QEvent.Type.MouseButtonRelease):
-            return False
-        if event.button() != Qt.MouseButton.LeftButton:
-            return False
-        target = QApplication.widgetAt(event.globalPosition().toPoint())
-        if not self._inside(target, menu):
-            # 松开前拖出了父卡：这次点击作废，交回 Qt（父卡仍在，子卡仍在）。
-            if etype == QEvent.Type.MouseButtonRelease:
-                self._pressed_row = None
-            return False
-        if etype == QEvent.Type.MouseButtonRelease:
-            row, self._pressed_row = self._pressed_row, None
-            if row is not None and row.isVisible():
-                row.click()
-            return True
-        # 按压落在父卡里：吞掉，不让 Qt 走"点外部全收"。
-        if getattr(menu, "keyboard_focus", False):
-            menu.keyboard_focus = False
-            sync = getattr(menu, "sync_hover", None)
-            if callable(sync):
-                sync()
-        self._pressed_row = target if isinstance(target, GlassAddRow) else None
-        return True
-
-
-class MainPanelShell(QWidget):
-    """Outer shell framing the rounded main canvas card."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._sidebar = None
-        if parent is not None:
-            parent.installEventFilter(self)
-
-    def bind_sidebar(self, sidebar):
-        self._sidebar = sidebar
-        if sidebar is not None:
-            sidebar.installEventFilter(self)
-        self.sync_margins()
-
-    def sync_margins(self):
-        layout = self.layout()
-        window = self.window()
-        if layout is None or window is None:
-            return
-        sidebar = self._sidebar or getattr(window, "navigation_sidebar", None)
-        sidebar_visible = sidebar is not None and not sidebar.isHidden()
-        left = 0 if sidebar_visible else MAIN_PANEL_MARGIN
-        margins = (left, 0, MAIN_PANEL_MARGIN, MAIN_PANEL_MARGIN)
-        if layout.getContentsMargins() != margins:
-            layout.setContentsMargins(*margins)
-            self.update()
-
-    def eventFilter(self, watched, event):
-        kind = event.type()
-        if watched is self._sidebar and kind in (QEvent.Type.Show, QEvent.Type.Hide):
-            self.sync_margins()
-        elif watched is self.parentWidget() and kind in (QEvent.Type.WindowStateChange, QEvent.Type.Show):
-            self.sync_margins()
-        return super().eventFilter(watched, event)
-
-    def paintEvent(self, event):
-        from codepulse.glass.surface import _EFFECTS_LIGHT_HEADER_VEIL, window_corner_radius, window_surface_path
-        window = self.window()
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
-            surface = window_surface_path(self)
-            has_wallpaper = False
-            try:
-                has_wallpaper = not window._background_pixmap.isNull()
-            except (AttributeError, RuntimeError):
-                has_wallpaper = False
-            if has_wallpaper:
-                painter.save()
-                painter.setClipPath(surface)
-                origin = self.mapTo(window, QPoint(0, 0))
-                painter.translate(-origin.x(), -origin.y())
-                window._paint_background_image(
-                    painter, soft=not getattr(window, "_wallpaper_effects_active", False))
-                painter.restore()
-                if getattr(window, "_wallpaper_effects_active", False):
-                    if not theme.is_dark():
-                        topbar = getattr(window, "topbar", None)
-                        header_h = topbar.height() if topbar is not None else 46
-                        painter.save()
-                        painter.setClipPath(surface)
-                        painter.fillRect(QRectF(0, 0, self.width(), header_h), QColor(*_EFFECTS_LIGHT_HEADER_VEIL))
-                        painter.restore()
-                else:
-                    veil = QColor(theme.token("canvas_shell"))
-                    veil.setAlpha(246 if theme.is_dark() else 242)
-                    painter.fillPath(surface, veil)
-                return
-            painter.fillPath(surface, theme.token_color("canvas_shell"))
-
-
-class MainPanelFrame(QWidget):
-    """Overlay clipping the 4 corners and stroking the 1px rounded border of `main_card`."""
-
-    def __init__(self, panel):
-        super().__init__(panel)
-        self.setObjectName("mainPanelFrame")
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._sync_key = None
-        panel.installEventFilter(self)
-        window = panel.window()
-        if window is not None and window is not panel:
-            window.installEventFilter(self)
-        self.sync()
-
-    def sync(self):
-        panel = self.parentWidget()
-        if panel is None:
-            return
-        bounds = panel.rect()
-        w, h = bounds.width(), bounds.height()
-        corner = min(w, h, math.ceil(MAIN_PANEL_RADIUS) + 2) if (w > 0 and h > 0) else 0
-        key = (w, h, corner)
-        if key == self._sync_key:
-            return
-        self._sync_key = key
-        self.setGeometry(bounds)
-        if w > 0 and h > 0:
-            edge = 2
-            region = QRegion(0, 0, w, edge)
-            region = region.united(QRegion(0, max(0, h - edge), w, edge))
-            region = region.united(QRegion(0, 0, edge, h))
-            region = region.united(QRegion(max(0, w - edge), 0, edge, h))
-            for x in (0, max(0, w - corner)):
-                for y in (0, max(0, h - corner)):
-                    region = region.united(QRegion(x, y, corner, corner))
-            self.setMask(region)
-        if not self.isHidden():
-            self.raise_()
-            self.update()
-
-    def eventFilter(self, watched, event):
-        kind = event.type()
-        if watched is self.parentWidget():
-            if kind in (QEvent.Type.Resize, QEvent.Type.Show,
-                        QEvent.Type.DevicePixelRatioChange, QEvent.Type.PaletteChange):
-                self.sync()
-            elif kind == QEvent.Type.ChildAdded:
-                QTimer.singleShot(0, self, self.sync)
-        elif watched is self.window() and kind == QEvent.Type.WindowStateChange:
-            self.sync()
-        return False
-
-    def paintEvent(self, event):
-        panel = self.parentWidget()
-        window = self.window()
-        if panel is None or window is None:
-            return
-        margin = math.ceil(MAIN_PANEL_RADIUS) + 2
-        inner = self.rect().adjusted(margin, margin, -margin, -margin)
-        if inner.isValid() and inner.contains(event.rect()):
-            return
-        scale = self.devicePixelRatioF() or 1.0
-        radius = min(float(MAIN_PANEL_RADIUS), self.width() / 2, self.height() / 2)
-        if radius <= 0:
-            return
-        border = theme.token_color("canvas_border")
-        sidebar = getattr(window, "navigation_sidebar", None)
-        sidebar_visible = sidebar is not None and not sidebar.isHidden()
-        has_wallpaper = False
-        try:
-            has_wallpaper = not window._background_pixmap.isNull()
-        except (AttributeError, RuntimeError):
-            has_wallpaper = False
-        with QPainter(self) as painter:
-            if has_wallpaper:
-                corners = inset_outside_corners(self.rect(), radius, ratio=scale)
-                painter.save()
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setClipPath(corners)
-                origin = self.mapTo(window, QPoint(0, 0))
-                painter.translate(-origin.x(), -origin.y())
-                window._paint_background_image(
-                    painter, soft=not getattr(window, "_wallpaper_effects_active", False))
-                painter.translate(origin.x(), origin.y())
-                if getattr(window, "_wallpaper_effects_active", False):
-                    if not theme.is_dark():
-                        from codepulse.glass.surface import _EFFECTS_LIGHT_HEADER_VEIL
-                        topbar = getattr(window, "topbar", None)
-                        header_h = topbar.height() if topbar is not None else 46
-                        painter.fillRect(QRectF(0, 0, self.width(), header_h), QColor(*_EFFECTS_LIGHT_HEADER_VEIL))
-                else:
-                    veil = QColor(theme.token("canvas_shell"))
-                    veil.setAlpha(246 if theme.is_dark() else 242)
-                    painter.fillPath(corners, veil)
-                painter.restore()
-                paint_inset_frame(painter, self.rect(), radius, border, outer_fill=None, ratio=scale)
-            else:
-                top_left_fill = theme.token_color("sidebar" if sidebar_visible else "canvas_shell")
-                other_fill = theme.token_color("canvas_shell")
-                corners = inset_outside_corners(self.rect(), radius, ratio=scale)
-                painter.save()
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setPen(Qt.PenStyle.NoPen)
-                if top_left_fill == other_fill:
-                    painter.fillPath(corners, other_fill)
-                else:
-                    mid_x = self.width() / 2.0
-                    mid_y = self.height() / 2.0
-                    painter.fillPath(corners, other_fill)
-                    painter.setClipRect(QRectF(0, 0, mid_x, mid_y))
-                    painter.fillPath(corners, top_left_fill)
-                painter.restore()
-                paint_inset_frame(painter, self.rect(), radius, border, outer_fill=None, ratio=scale)
-
-
-class _QueueWake(QObject):
-    wake = Signal()
-
-
-class SessionTitle(QLabel):
-    """会话头部的标题：按住左键拖选、Ctrl+C 复制，右键给一套轻量复制菜单。
-
-    `QLabel` 只有开了 `TextSelectableByMouse` 才肯接下鼠标去做选区（顺带把
-    光标换成 I 型）。不能带 `TextSelectableByKeyboard`：那会让内部控件在
-    获得焦点时画一根闪烁的光标，标题里立着白杠。键盘复制就自己接——
-    `QLabel::keyPressEvent` 对只有鼠标选区的标签一律 ignore。
-    选区状态还要登记进 `editors_with_selection` 的 WeakSet——QLabel 没有
-    `selectionChanged` 信号，只能靠自己的鼠标事件进出；这样点聊天编辑器时
-    窗口的事件过滤器才会顺手把标题选区也清掉。
-    """
-
-    def __init__(self, text="", parent=None):
-        super().__init__(text, parent)
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-
-    def keyPressEvent(self, event):
-        if event.matches(QKeySequence.StandardKey.Copy) and self.hasSelectedText():
-            QApplication.clipboard().setText(self.selectedText())
-            return
-        super().keyPressEvent(event)
-
-    def mousePressEvent(self, event):
-        editors_with_selection().discard(self)
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        super().mouseReleaseEvent(event)
-        if self.hasSelectedText():
-            editors_with_selection().add(self)
-
-    def mouseDoubleClickEvent(self, event):
-        super().mouseDoubleClickEvent(event)
-        if self.hasSelectedText():
-            editors_with_selection().add(self)
-
-    def clear_selection(self):
-        self.setSelection(0, 0)
-        editors_with_selection().discard(self)
-
-    def contextMenuEvent(self, event):
-        shown = self.text()
-        full = self.toolTip() or shown
-        selected = self.hasSelectedText()
-        # 文案在弹层打开的那一刻定格：流式更新可能中途换掉标题。
-        copy_text = self.selectedText() if selected else full
-        clipboard = QApplication.clipboard()
-        actions = [("复制", "Ctrl+C", lambda: clipboard.setText(copy_text), bool(shown))]
-        if selected and full != shown:
-            actions.append(("复制完整标题", "", lambda: clipboard.setText(full), True))
-        actions.append(("全选", "Ctrl+A",
-                        lambda: self.setSelection(0, len(shown)), bool(shown)))
-        open_text_context_popup(self, event, actions)
+# 独立壳层控件与会话标题（`MainPanelShell`、`MainPanelFrame`、`SessionTitle` 等）
+# 已下沉至 `codepulse.desktop.shell.desktop_shell_frames` 并在本模块保持导入兼容。
 
 
 class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
@@ -918,6 +582,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(0)
         self.main_stack = QStackedWidget()
+        self.main_stack.currentChanged.connect(lambda _index: self.topbar.update())
         panel_layout.addWidget(self.main_stack, 1)
         self.main_panel_frame = MainPanelFrame(self.main_card)
         self.main_panel_shell.bind_sidebar(self.navigation_sidebar)
@@ -1903,266 +1568,41 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     # 自己画壁纸的子控件：窗口重绘不会顺带把它们重绘（`apply_saved_background`
     # 里那串显式 `panel.update()` 就是为此存在的），叠化的每一帧都要一起刷，
     # 否则侧栏/正文会停在"旧图"或"新图"，只有窗口本体在淡。
-    BACKGROUND_SURFACES = ("navigation_sidebar", "main_panel_shell", "main_panel", "main_panel_frame", "stage", "topbar", "window_bar", "file_workspace")
+    BACKGROUND_SURFACES = wallpaper_host.BACKGROUND_SURFACES
 
     def _refresh_background_surfaces(self):
-        workspace = getattr(self, "file_workspace", None)
-        workspace_opaque_live = False
-        if workspace is not None and workspace.isVisible():
-            pages = getattr(workspace, "pages", None)
-            current = pages.currentWidget() if pages is not None else None
-            probe = getattr(current, "theme_live_surface", None)
-            workspace_opaque_live = bool(callable(probe) and probe())
-        for name in self.BACKGROUND_SURFACES:
-            surface = getattr(self, name, None)
-            if surface is None or surface.isHidden():
-                continue
-            if name == "file_workspace" and workspace_opaque_live:
-                continue
-            surface.update()
-        transcript = getattr(self, 'transcript', None)
-        workspace_expanded = bool(workspace is not None and getattr(workspace, 'expanded', False))
-        if (transcript is not None and getattr(transcript, '_local_backdrop', False)
-                and transcript.isVisible() and getattr(self, 'showing_chat', False)
-                and not workspace_expanded):
-            # Opaque chat viewports stop ancestor paint propagation intentionally.
-            # Video/wallpaper frames must explicitly invalidate their local ground.
-            transcript.viewport().invalidate_ground()
-            transcript._top_fade.update()
-            transcript._bottom_fade.update()
-        nav_scroll = getattr(self, 'navigation_scroll', None)
-        if nav_scroll is not None:
-            fade = getattr(nav_scroll, '_bottom_fade', None)
-            if fade is not None and fade.isVisible():
-                fade._band_key = None
-                fade.update()
-        # Detached popups sample wallpaper themselves. Repaint visible ones on
-        # every video frame; weak references do not retain dismissed controls.
-        from shiboken6 import isValid
-        for surface in tuple(getattr(self, '_animation_backdrops', ())):
-            if isValid(surface) and surface.isVisible():
-                surface.update()
+        wallpaper_host.refresh_background_surfaces(self)
 
     def _start_background_fade(self):
-        """换壁纸时把上一张垫在下面淡出（交叉叠化）。
-
-        参考 ``dsh-chat-wallpaper`` 的做法：两层都"够实"地叠着换，而不是一层淡出
-        再接一层淡入——后者在两段淡的交界处会露出底色，看起来就是闪一下。
-        """
-        if self._background_scaled.isNull():
-            return
-        self._background_prev = self._background_scaled
-        self._background_fade_size = (self.width(), self.height())
-        self._background_fade_start = time.monotonic()
-        QTimer.singleShot(BACKGROUND_FADE_TICK_MS, self, self._tick_background_fade)
+        wallpaper_host.start_background_fade(self)
 
     def _tick_background_fade(self):
-        if not self._background_fade_start:
-            return
-        if self._background_fade_elapsed() >= BACKGROUND_FADE_MS:
-            self._background_fade_start = 0.0
-            self._background_prev = QPixmap()
-            self.update()
-            self._refresh_background_surfaces()
-            return
-        self.update()
-        self._refresh_background_surfaces()
-        QTimer.singleShot(BACKGROUND_FADE_TICK_MS, self, self._tick_background_fade)
+        wallpaper_host.tick_background_fade(self)
 
     def _background_fade_elapsed(self) -> float:
-        if not self._background_fade_start:
-            return BACKGROUND_FADE_MS
-        return (time.monotonic() - self._background_fade_start) * 1000.0
+        return wallpaper_host.background_fade_elapsed(self)
 
     def _draw_clipped_background(self, painter, pixmap):
-        target = QRectF(self.rect())
-        if target.isEmpty() or pixmap.isNull():
-            return
-        if painter.hasClipping():
-            clip = painter.clipBoundingRect().intersected(target)
-            if clip.isEmpty():
-                return
-            sx = pixmap.width() / target.width()
-            sy = pixmap.height() / target.height()
-            x0 = max(0, math.floor(clip.left() * sx))
-            y0 = max(0, math.floor(clip.top() * sy))
-            x1 = min(pixmap.width(), math.ceil(clip.right() * sx))
-            y1 = min(pixmap.height(), math.ceil(clip.bottom() * sy))
-            if x1 <= x0 or y1 <= y0:
-                return
-            painter.drawPixmap(
-                QRectF(x0 / sx, y0 / sy, (x1 - x0) / sx, (y1 - y0) / sy),
-                pixmap,
-                QRectF(x0, y0, x1 - x0, y1 - y0),
-            )
-            return
-        painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+        wallpaper_host.draw_clipped_background(self, painter, pixmap)
 
     def _paint_background_image(self, painter, *, soft=False):
-        if (not self._background_pixmap.isNull()
-                and getattr(self, '_background_motion_key', None) == self._background_pixmap.cacheKey()):
-            # A video frame is already fitted and shaded by the worker. During
-            # resize, stretch that completed snapshot until the next composition
-            # arrives; re-composing it here both stalls the GUI and shades it twice.
-            # Source pixels are physical pixels, including on fractional-DPI screens.
-            pixmap = self._glass_background_scaled if soft else self._background_scaled
-            self._draw_clipped_background(painter, pixmap)
-            self._paint_background_fade(painter)
-            return
-        ratio = self.devicePixelRatioF()
-        # 档位必须进 key：`compose_background` 的衬底（fit 模式的留白、无图时的整片底色）
-        # 是跟着主题取的，不重算的话切深色后那圈浅色留白会一直留在缓存里。
-        key = (self.width(), self.height(), ratio, self._background_pixmap.cacheKey(),
-               self.background_fit, self.background_position, self.background_zoom,
-               self.background_focus_x, self.background_focus_y, theme.current())
-        if key != self._background_cache_key:
-            pixels = QSize(max(1, round(self.width()*ratio)), max(1, round(self.height()*ratio)))
-            self._background_scaled = self._compose_background(
-                self._background_pixmap, pixels, self.background_fit, self.background_position,
-                self.background_zoom, self.background_focus_x, self.background_focus_y)
-            # 曝光/压暗烘进缓存图：过去每一块玻璃面每次重绘都各自做一遍
-            # Multiply 全幅填充（视频模式下一秒 30 帧 × 十几块面板），两头的
-            # 数学完全等价——均匀的乘法与半透明填充和模糊、交叉叠化都可交换。
-            if getattr(self, '_wallpaper_effects_active', False):
-                from codepulse.desktop.theme.desktop_wallpaper_reveal import paint_wallpaper_shade
-                with QPainter(self._background_scaled) as shade_painter:
-                    paint_wallpaper_shade(shade_painter, self._background_scaled.rect())
-            # 软化（磨砂） backdrop：1/4 降采样再放大，比 1/2 的两趟平滑缩放
-            # 省一半以上带宽，隔着半透明纱看不出来。
-            if getattr(self, '_wallpaper_effects_active', False):
-                self._glass_background_scaled = self._background_scaled
-            else:
-                small = self._background_scaled.scaled(
-                    max(1, self._background_scaled.width()//4), max(1, self._background_scaled.height()//4),
-                    Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                self._glass_background_scaled = small.scaled(
-                    self._background_scaled.size(), Qt.AspectRatioMode.IgnoreAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation)
-            self._background_scaled.setDevicePixelRatio(ratio)
-            self._glass_background_scaled.setDevicePixelRatio(ratio)
-            self._background_cache_key = key
-            # 供 desktop_scrim 采样亮度：一张小图随帧更新，免去每次重绘把
-            # 整窗位图 toImage() 一遍（视频模式下那是每秒 30 次全幅拷贝）。
-            # KeepAspectRatio 保证横纵缩放一致——scrim 按 image.width()/窗宽
-            # 折算区域，纵向比例错位会让行亮度采到别的行。
-            self._background_tint_sample = (
-                self._background_scaled.cacheKey(), self._background_scaled.scaled(
-                    96, 96, Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.FastTransformation).toImage())
-        self._draw_clipped_background(painter, self._glass_background_scaled if soft else self._background_scaled)
-        self._paint_background_fade(painter)
+        wallpaper_host.paint_background_image(self, painter, soft=soft)
 
     def _paint_background_fade(self, painter):
-        if not self._background_prev.isNull() and self._background_fade_start:
-            if self._background_fade_size != (self.width(), self.height()):
-                # 淡出过程中窗口被改了尺寸：上一张的构图已经不对，直接收掉。
-                self._background_fade_start = 0.0
-                self._background_prev = QPixmap()
-            else:
-                progress = min(1.0, self._background_fade_elapsed() / BACKGROUND_FADE_MS)
-                painter.save()
-                painter.setOpacity(1.0 - progress)
-                painter.drawPixmap(QPointF(0, 0), self._background_prev)
-                painter.restore()
+        wallpaper_host.paint_background_fade(self, painter)
 
     def _commit_background(self, values):
-        """Persist touched keys before applying them; a failed flush leaves the UI intact."""
-        from codepulse.desktop.theme.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY, apply_saved_background
-        from codepulse.desktop.settings.desktop_appearance_audit import record_appearance_event
-
-        values = dict(values)
-        if "background_image" in values:
-            values[BACKGROUND_IMAGE_COMMIT_KEY] = values["background_image"] or ""
-
-        settings = desktop_panels._settings_for_write(self._settings)
-        settings.sync()
-        previous = {key: (settings.contains(key), settings.value(key, None)) for key in values}
-        try:
-            for key, value in values.items():
-                if value is None:
-                    settings.remove(key)
-                else:
-                    settings.setValue(key, value)
-            desktop_panels._sync_settings(settings)
-        except OSError as exc:
-            for key, (present, value) in previous.items():
-                if present:
-                    settings.setValue(key, value)
-                else:
-                    settings.remove(key)
-            # QSettings retains its first error; flush the restored keys without
-            # treating that sticky status as a second transaction failure.
-            settings.sync()
-            if settings is not self._settings:
-                self._settings.sync()
-            self._set_status(f"保存背景设置失败：{exc}")
-            record_appearance_event(settings, "wallpaper-save-failed", requested=values,
-                                    error=str(exc))
-            return False
-        record_appearance_event(settings, "wallpaper-saved",
-                                before={key: raw for key, (_, raw) in previous.items()},
-                                after=values)
-        # Tests may swap this window's settings backend after construction.
-        # Apply its actual store before broadcasting through the coordinator.
-        if settings is not self._settings:
-            self._settings.sync()
-        apply_saved_background(self)
-        controller = getattr(self, "_appearance_controller", None)
-        if controller is not None:
-            controller.refresh()
-        return True
+        return wallpaper_host.commit_background(self, values)
 
     def _apply_background_layout(self, mode, position, zoom=1., focus_x=.5, focus_y=.5):
-        return self._commit_background({
-            "background_fit": mode if mode in {"fit", "fill", "custom"} else "fit",
-            "background_position": position if position in {"top", "center", "bottom"} else "center",
-            "background_zoom": bounded_number(zoom, 1., 1., 4.),
-            "background_focus_x": bounded_number(focus_x, .5, 0., 1.),
-            "background_focus_y": bounded_number(focus_y, .5, 0., 1.),
-        })
+        return wallpaper_host.apply_background_layout(self, mode, position, zoom, focus_x, focus_y)
 
     @staticmethod
     def _background_storage_dir():
-        from codepulse import userdirs
-        return userdirs.path("desktop-backgrounds")
+        return wallpaper_host.background_storage_dir()
 
     def _apply_background_selection(self, selection):
-        if not selection:
-            return self._commit_background({"background_image": None, "background_name": None})
-        temporary = None
-        try:
-            import tempfile
-
-            self._read_background(selection)
-            source = Path(selection)
-            content = source.read_bytes()
-            if len(content) > 30*1024*1024:
-                raise ValueError("图片超过 30 MB")
-            directory = self._background_storage_dir()
-            directory.mkdir(parents=True, exist_ok=True)
-            # Never replace current.png: an unsuccessful settings commit must
-            # leave every previously committed wallpaper file available.
-            target = directory / ("wallpaper-" + hashlib.sha256(content).hexdigest() + source.suffix.lower())
-            if not target.is_file() or target.read_bytes() != content:
-                with tempfile.NamedTemporaryFile(dir=directory, prefix="wallpaper-", suffix=".tmp", delete=False) as stream:
-                    temporary = Path(stream.name)
-                    stream.write(content)
-                temporary.replace(target)
-                temporary = None
-            self._read_background(str(target))
-            name = source.name
-            if str(source) == self.background_image_path and self.background_image_name:
-                name = self.background_image_name
-            return self._commit_background({"background_image": str(target), "background_name": name})
-        except (OSError, ValueError) as exc:
-            self._set_status(f"设置背景图片失败：{exc}")
-            return False
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    logging.getLogger(__name__).warning("无法清理未提交的背景临时文件", exc_info=True)
+        return wallpaper_host.apply_background_selection(self, selection)
 
     def toggle_maximized(self):
         self.showNormal() if self.isMaximized() or self.isFullScreen() else self.showMaximized()

@@ -472,3 +472,61 @@ def test_expanded_window_keeps_main_card_rounded_inset_frame(window, expanded_st
     assert collapsed.pixelColor(round(1 * ratio), round(1 * ratio)) == theme.token_color('canvas_shell')
     window.showNormal()
     settle(window)
+
+
+def test_chat_topbar_omits_bottom_hairline_while_preserving_layering(window):
+    from dataclasses import replace
+    from PySide6.QtWidgets import QWidget
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    window._apply_settings(replace(window.preferences, theme=theme.DARK),
+                           changed_fields={'theme'}, announce=False)
+    settle(window)
+
+    bar_image = window.topbar.grab().toImage()
+    ratio = bar_image.devicePixelRatio()
+    x = round(50 * ratio)
+    bottom_y = bar_image.height() - 1
+    assert bar_image.pixelColor(x, bottom_y) == theme.token_color('topbar')
+    assert theme.token_color('topbar') != theme.token_color('canvas_shell')
+    assert window.main_panel_frame.isVisible()
+
+    other = QWidget()
+    window.main_stack.addWidget(other)
+    window.main_stack.setCurrentWidget(other)
+    settle(window)
+    other_image = window.topbar.grab().toImage()
+    assert other_image.pixelColor(x, other_image.height() - 1) == theme.token_color('sidebar_border')
+
+
+def test_chat_topbar_to_panel_seam_stays_solid_at_fractional_dpi(window):
+    from dataclasses import replace
+    from PySide6.QtGui import QImage, QPainter, QPainterPath
+    from PySide6.QtCore import QRectF
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.glass.surface import surface_has_curves, window_surface_path
+
+    assert not surface_has_curves(window_surface_path(window.topbar))
+    assert not surface_has_curves(window_surface_path(window.main_panel))
+    curved = QPainterPath()
+    curved.addRoundedRect(QRectF(0, 0, 40, 40), 8, 8)
+    assert surface_has_curves(curved)
+
+    window._apply_settings(replace(window.preferences, theme=theme.DARK),
+                           changed_fields={'theme'}, announce=False)
+    settle(window)
+
+    dpr = 1.25
+    shot = QImage(round(window.width() * dpr), round(window.height() * dpr),
+                  QImage.Format.Format_ARGB32_Premultiplied)
+    shot.setDevicePixelRatio(dpr)
+    shot.fill(0)
+    with QPainter(shot) as painter:
+        window.render(painter, QPoint())
+
+    seam_y = origin(window.main_panel, window).y()
+    px_x = round((origin(window.topbar, window).x() + 100) * dpr)
+    expected = theme.token_color('topbar')
+    for py in range(round((seam_y - 3) * dpr), round((seam_y + 4) * dpr)):
+        assert shot.pixelColor(px_x, py) == expected
+
