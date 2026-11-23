@@ -2,10 +2,10 @@
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, QEvent, QObject, QSize, QTimer, QSignalBlocker
-from PySide6.QtGui import QFontMetrics, QIcon
+from PySide6.QtGui import QFontMetrics, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QBoxLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -69,11 +69,16 @@ def build_settings(builder):
 
     def dismiss_feedback():
         feedback.clear()
+        feedback.setProperty("feedbackState", "")
         footer.setVisible(False)
         feedback_timer.stop()
 
     def show_feedback(message):
-        feedback.setText(message if message.startswith("保存") else "保存失败 · " + message)
+        text = message if message.startswith("保存") else "保存失败 · " + message
+        feedback.setText(text)
+        feedback.setProperty("feedbackState", "ok" if text.startswith("保存成功") else "fail")
+        feedback.style().unpolish(feedback)
+        feedback.style().polish(feedback)
         footer.setVisible(True)
         feedback_timer.start()
 
@@ -513,10 +518,18 @@ def build_settings(builder):
 
     empty = QWidget()
     empty_layout = QVBoxLayout(empty)
+    empty_layout.setSpacing(12)
     empty_layout.addStretch()
     empty_layout.addWidget(note("没有匹配的选项。试试“字体”“权限”或工具名称。", 14), alignment=Qt.AlignmentFlag.AlignCenter)
+    clear_search = QPushButton("清空筛选")
+    clear_search.setObjectName("settingsClearSearch")
+    clear_search.setCursor(Qt.CursorShape.PointingHandCursor)
+    clear_search.clicked.connect(search.clear)
+    empty_layout.addWidget(clear_search, alignment=Qt.AlignmentFlag.AlignCenter)
     empty_layout.addStretch()
     stack.addWidget(empty)
+    last_found: set[int] = set()
+
     def show_category(index):
         if not 0 <= index < len(category_defs):
             return
@@ -536,6 +549,13 @@ def build_settings(builder):
         stack.setCurrentIndex(index)
 
     categories.currentRowChanged.connect(show_category)
+    # 用户主动点选无搜索命中的分类时清掉筛选，避免切过去看到整页空卡片；
+    # 外部程序调用 open_settings(category=...) 仍保持既有搜索关键字不被清掉。
+    def _on_category_clicked(item):
+        row_index = categories.row(item)
+        if search.text().strip() and row_index not in last_found:
+            search.clear()
+    categories.itemClicked.connect(_on_category_clicked)
     # 打开设置默认落在「通用设置」，不跟随导航第一行：个人资料排在导航最上面
     # 只是因为它是账号入口，进设置的人多半是来改偏好的。
     categories.setCurrentRow(category_index["general"])
@@ -597,6 +617,8 @@ def build_settings(builder):
         for cat_name, keywords in category_keywords:
             if tokens and all(any(tok in kw for kw in keywords) for tok in tokens):
                 found.add(category_index[cat_name])
+        last_found.clear()
+        last_found.update(found)
         if found:
             selected = (min(matching_categories) if matching_categories else
                         categories.currentRow() if categories.currentRow() in found else min(found))
@@ -613,7 +635,7 @@ def build_settings(builder):
     footer.setObjectName("preferencesFooter")
     actions = QHBoxLayout(footer)
     actions.setContentsMargins(24, 10, 24, 10)
-    feedback = note("", 11)
+    feedback = note("", 12)
     feedback.setObjectName("settingsFeedback")
     actions.addWidget(feedback, 1)
     feedback_timer = QTimer(root)
@@ -623,6 +645,15 @@ def build_settings(builder):
     root.show_save_error = show_feedback
     footer.setVisible(False)
     outer.addWidget(footer)
+
+    def _focus_search():
+        if not search.isVisible():
+            search.setVisible(True)
+        search.setFocus()
+        search.selectAll()
+
+    QShortcut(QKeySequence.StandardKey.Find, root, activated=_focus_search)
+    categories.setFocus()
 
     permission.currentIndexChanged.connect(commit)
     queue_send.currentIndexChanged.connect(commit)

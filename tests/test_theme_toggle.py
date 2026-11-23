@@ -659,3 +659,75 @@ def test_window_outline_waits_for_the_circle_instead_of_switching_first(window, 
     assert changed, '切换完成后描边与底色应当换成新主题'
     assert during & before, '揭示期间描边仍应是旧主题的样子'
     assert not during & changed, f'圆还没扫到窗口边缘，描边就先变成了 {sorted(during & changed)}'
+
+
+def _backing_pixel(window, widget, local_point):
+    store = window.backingStore()
+    device = store.paintDevice() if store is not None else None
+    assert hasattr(device, 'pixelColor'), 'Expected raster QImage backing store'
+    dpr = device.devicePixelRatio()
+    point = widget.mapTo(window, local_point)
+    return device.pixelColor(round(point.x() * dpr), round(point.y() * dpr))
+
+
+@pytest.mark.parametrize('initial', ['light', 'dark'])
+def test_live_reveal_repaints_opaque_viewports_and_never_blanks_window(window, app, initial):
+    """进行中切主题：不透明视口（对话区/侧栏）必须随揭示圆重绘，且收尾帧不得整窗透明闪黑。
+
+    回归两条实拍故障：
+    1. `_expose_delta` 只调 `window.update()`，Qt 会跳过带 `WA_OpaquePaintEvent`
+       的 `TranscriptViewport` 和 `NavigationViewport`，整片对话区与侧栏列表
+       在整个 560ms 里停在旧主题，甚至出现新色文字压旧底色（黑字压黑底）；
+    2. 圆扫满窗口时 `covered` 变空，`setMask(QRegion())` 反而把遮罩清掉，
+       `WA_OpaquePaintEvent` 覆盖层空绘一帧把 `WA_TranslucentBackground` 窗口
+       整个冲成 alpha=0（录屏里整窗消失 1–3 帧）。
+    """
+    window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    window._set_chat_mode(True)
+    window.transcript.start_message('user', '第一条用户提问')
+    row = window.transcript.start_message('assistant')
+    window.busy = True
+    window.transcript.set_busy(True)
+    window.transcript.start_activity(time.monotonic())
+    row.activity.begin_waiting(1)
+    row.stream.text('正在流式输出内容用于验证主题揭示。' * 6)
+    row.stream.flush(animate=False)
+    settle(window)
+
+    target = 'dark' if initial == 'light' else 'light'
+    expected_canvas = theme.DESIGN_TOKENS[target]['canvas']
+    expected_user_bg = theme.DESIGN_TOKENS[target]['user_bg']
+    expected_sidebar = theme.DESIGN_TOKENS[target]['sidebar']
+    tx_vp = window.transcript.viewport()
+    nav_vp = window.navigation_scroll.viewport()
+    tx_canvas_point = QPoint(40, 40)
+    tx_bubble_point = QPoint(tx_vp.width() - 40, 40)
+    nav_point = nav_vp.rect().center()
+
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    assert isinstance(reveal, ThemeReveal) and reveal.live
+    reveal.animation.pause()
+
+    # 圆扫过右上角后的对话视口与用户气泡：不能继续停在旧主题色。
+    reveal.animation.setCurrentTime(round(reveal.animation.duration() * 0.65))
+    app.processEvents()
+    tx_mid = _backing_pixel(window, tx_vp, tx_canvas_point)
+    bubble_mid = _backing_pixel(window, tx_vp, tx_bubble_point)
+    assert tx_mid.alpha() == 255 and tx_mid.name() == expected_canvas
+    assert bubble_mid.alpha() == 255 and bubble_mid.name() == expected_user_bg
+
+    # 圆扫过全窗（包括最后几帧 `covered` 变空）：侧栏和对话区都已翻新且窗口不得透明消失。
+    for frac in (0.85, 0.99):
+        reveal.animation.setCurrentTime(round(reveal.animation.duration() * frac))
+        app.processEvents()
+        tx_px = _backing_pixel(window, tx_vp, tx_canvas_point)
+        nav_px = _backing_pixel(window, nav_vp, nav_point)
+        assert tx_px.alpha() == 255 and tx_px.name() == expected_canvas
+        assert nav_px.alpha() == 255 and nav_px.name() == expected_sidebar
+
+    complete(window, app)
+    tx_done = _backing_pixel(window, tx_vp, tx_canvas_point)
+    nav_done = _backing_pixel(window, nav_vp, nav_point)
+    assert tx_done.alpha() == 255 and tx_done.name() == expected_canvas
+    assert nav_done.alpha() == 255 and nav_done.name() == expected_sidebar

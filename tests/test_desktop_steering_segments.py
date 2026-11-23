@@ -470,6 +470,46 @@ def test_history_restore_preserves_single_unified_turn_for_steering_and_clarific
     assert tail.footer.isVisible()
     assert "已完成接入并校验。" in tail.body.toPlainText()
 
+    users = [m for m in window.transcript.messages if m.role == "user"]
+    assert len(users) == 3
+    initial_user, clarif_user, steer_user = users
+    assert initial_user.footer.isVisible()
+    assert initial_user.time_label.isVisible()
+    assert initial_user.edit_button.isVisible()
+    assert initial_user.copy_button.isVisible()
+    for continuation in (clarif_user, steer_user):
+        assert not continuation.footer_slot.isVisible()
+        assert not continuation.footer.isVisible()
+        assert not continuation.time_label.isVisible()
+        assert not continuation.edit_button.isVisible()
+        assert not continuation.copy_button.isVisible()
+
+
+def test_live_steering_bubble_hides_time_edit_and_copy(window, monkeypatch):
+    """对话中提交的补充消息不显示时间、编辑、复制：未读时只留撤回，读完后整条页脚收起。"""
+    start_turn(window, monkeypatch)
+    QApplication.processEvents()
+    initial_user = window.transcript.messages[0]
+    assert initial_user.time_label.isVisible()
+    assert initial_user.edit_button.isVisible()
+    assert initial_user.copy_button.isVisible()
+
+    feed(window, tool_start())
+    submit_steering(window, monkeypatch, text="补充一条要求", steering_id="s-footer")
+    bubble = [m for m in window.transcript.messages if m.role == "user"][-1]
+    assert bubble.withdraw_button is not None and bubble.withdraw_button.isVisible()
+    assert not bubble.time_label.isVisible()
+    assert not bubble.edit_button.isVisible()
+    assert not bubble.copy_button.isVisible()
+
+    feed(window, Event(user_message="补充一条要求", user_history_index=1, steering_id="s-footer"))
+    assert bubble.withdraw_button is None
+    assert not bubble.footer_slot.isVisible()
+    assert not bubble.footer.isVisible()
+    assert not bubble.time_label.isVisible()
+    assert not bubble.edit_button.isVisible()
+    assert not bubble.copy_button.isVisible()
+
 
 def test_a_step_dropped_for_the_supplement_is_not_a_failure(window, monkeypatch):
     """补充到达时没轮到执行的步骤是「未做」，不是「做错了」：不给红色失败样式。"""
@@ -484,3 +524,40 @@ def test_a_step_dropped_for_the_supplement_is_not_a_failure(window, monkeypatch)
     assert record.failure_reason() == "补充到达前未执行"
     title = record.toggle.text()
     assert "未完成" in title and "补充到达前未执行" in title
+
+
+def test_cancelled_turn_renders_single_concise_notice_instead_of_duplicate_banner(window, monkeypatch):
+    """取消任务时只留一句克制的「已中断，可随时继续」，不把内置占位语叠在正文里。"""
+    from codepulse.agent import CANCELLED_NOTICE
+
+    start_turn(window, monkeypatch)
+    reply = window.transcript.current
+    feed(window, Event(text=CANCELLED_NOTICE, done=True, outcome="interrupted", stop_reason="cancelled"))
+    window.messages.put(Finished())
+    drain(window)
+    QTest.qWait(40)
+    QApplication.processEvents()
+
+    body = reply.body.toPlainText().strip()
+    assert body == "已中断，可随时继续"
+    assert "本轮已取消" not in body and "已取消本轮回复" not in body and "内容保留" not in body
+
+
+def test_restored_cancelled_turn_suppresses_synthetic_notice(window):
+    """从存档重新打开被取消的会话时，同样过滤占位语，仅保留简洁的中断提示。"""
+    from codepulse.agent import CANCELLED_NOTICE
+    from codepulse.conversation import Conversation
+    from codepulse.sessions import save_session
+
+    conv = Conversation()
+    conv.add_user("打开浏览器")
+    conv.add_assistant(CANCELLED_NOTICE, turn_status="cancelled")
+    save_session(window.project, "cancelled-turn", conv, title="cancelled")
+    window._open_session_by_id("cancelled-turn")
+    QApplication.processEvents()
+
+    reply = [m for m in window.transcript.messages if m.role == "assistant"][-1]
+    body = reply.body.toPlainText().strip()
+    assert body == "已中断，可随时继续"
+    assert CANCELLED_NOTICE not in body
+    assert "内容保留" not in body

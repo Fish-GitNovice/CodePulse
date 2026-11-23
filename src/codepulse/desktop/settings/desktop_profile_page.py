@@ -336,13 +336,41 @@ def build_profile_page(page, window, *, section, option, note, actions=None):
     getter = getattr(window, "current_account", None)
     account = getter() if callable(getter) else store.current() if store is not None else None
     if account is None:
-        page.addWidget(note("未登录，登录后可管理资料。"))
-        if actions is not None:
-            button = QPushButton("登录")
-            button.clicked.connect(lambda: window.sign_in())
-            actions.addWidget(button)
+        card = QFrame()
+        card.setObjectName("profileAccountCard")
+        card.setMinimumHeight(ui_px(78))
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        theme.style_widget(card, "QFrame#profileAccountCard { background:@sheet;"
+                           " border:1px solid @border_strong; border-radius:16px; }")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(ui_px(18), ui_px(16), ui_px(18), ui_px(16))
+        row.setSpacing(ui_px(12))
+        row.addWidget(ProfileAvatar("", parent=card))
+        identity = QVBoxLayout()
+        identity.setSpacing(ui_px(4))
+        title = _label("未登录", "color:@ink; font-size:14px; font-weight:500;", card, elide=True)
+        title.setProperty("settingsWeight", 500)
+        subtitle = _label("登录后可管理头像与用户名。", "color:@muted; font-size:13px;", card)
+        subtitle.setWordWrap(True)
+        identity.addWidget(title)
+        identity.addWidget(subtitle)
+        row.addLayout(identity, 1)
+        button = QPushButton("登录", card)
+        button.setObjectName("profileSignInButton")
+        button.setAccessibleName("登录账号")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setAutoDefault(False)
+        theme.style_widget(button, "QPushButton { color:@ink; background:@sheet;"
+                           " border:1px solid @border_strong; border-radius:8px;"
+                           " font-size:13px; padding:7px 14px; }"
+                           "QPushButton:hover { background:@hover; border-color:@line_strong; }"
+                           "QPushButton:focus { border-color:@focus; }"
+                           "QPushButton:pressed { background:@selected; }")
+        button.clicked.connect(lambda: window.sign_in())
+        row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        page.addWidget(card)
         page.addStretch()
-        return
+        return card
     card = ProfileCard(account, store, window)
     page.addWidget(card)
     events = getattr(window, "_account_session_events", None)

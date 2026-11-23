@@ -103,7 +103,7 @@ __all__ = ["Agent", "MaxTurnsReached", "Origin", "MAX_ITERATIONS"]
 # Backward-compatible alias for older callers.
 LIMIT_NOTICE = MAX_ITERATIONS_NOTICE
 UNKNOWN_TOOL_NOTICE = "连续多次请求了不存在或不可用的工具，已停止自动执行。"
-CANCELLED_NOTICE = "本轮已取消，已保留当前对话历史。"
+CANCELLED_NOTICE = "已取消本轮回复，当前对话已保留。"
 ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
 # 插话（用户在你干活时发来的补充/修正）在工具执行期间到达：先给正在跑的这一步
 # 一个收尾窗口——毫秒级的读操作能自己跑完，补充在下一个安全步骤照常读到；超过

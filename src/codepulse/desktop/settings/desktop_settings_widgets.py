@@ -122,9 +122,12 @@ class CenteredSettingsPage(QScrollArea):
         self.canvas_layout = QVBoxLayout(canvas)
         self.canvas_layout.setContentsMargins(40, 28, 40, 32)
         self.canvas_layout.setSpacing(28)
-        self.intro_layout = QVBoxLayout()
+        self.intro_container = QWidget()
+        self.intro_container.setObjectName("settingsIntroColumn")
+        self.intro_layout = QVBoxLayout(self.intro_container)
+        self.intro_layout.setContentsMargins(0, 0, 0, 0)
         self.intro_layout.setSpacing(6)
-        self.canvas_layout.addLayout(self.intro_layout)
+        self.canvas_layout.addWidget(self.intro_container, 0, Qt.AlignmentFlag.AlignHCenter)
         self.content = QWidget()
         self.content.setObjectName("settingsContentColumn")
         self.content.setProperty("settingsCategory", category)
@@ -153,7 +156,9 @@ class CenteredSettingsPage(QScrollArea):
         available = self.viewport().width()
         gutter = 20 if available < 560 else 40
         self.canvas_layout.setContentsMargins(gutter, 28, gutter, 32)
-        self.content.setFixedWidth(max(1, min(self.CONTENT_MAX_WIDTH, available - gutter * 2)))
+        column_w = max(1, min(self.CONTENT_MAX_WIDTH, available - gutter * 2))
+        self.intro_container.setFixedWidth(column_w)
+        self.content.setFixedWidth(column_w)
 
     def _sync_edge_fade(self, *args):
         """只在"下面还有内容"时露出渐隐；到底或无需滚动时收起。"""
@@ -181,9 +186,13 @@ class SettingRow(QFrame):
         super().__init__(parent)
         self.setObjectName("settingRow")
         self.search_text = f"{title} {description} {control.objectName()}".lower()
-        self.row = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
-        self.row.setContentsMargins(0, 14, 0, 14)
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(0, 14, 0, 14)
+        self._root.setSpacing(10)
+        self.row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.row.setContentsMargins(0, 0, 0, 0)
         self.row.setSpacing(16)
+        self._root.addLayout(self.row)
         self.copy = QWidget()
         copy = QVBoxLayout(self.copy)
         copy.setContentsMargins(0, 0, 0, 0)
@@ -241,13 +250,20 @@ class SettingRow(QFrame):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.fillRect(QRectF(0, self.height() - 1, self.width(), 1), QColor(palette()["soft"]))
 
-    def resizeEvent(self, event):
+    def _sync_stacked(self):
         stacked = self.width() < max(510, self.control.minimumSizeHint().width() + 270)
         if stacked != self._stacked:
             self._stacked = stacked
             self.row.setDirection(QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight)
             self.row.setSpacing(10 if stacked else 16)
             self.row.setAlignment(self.control, Qt.AlignmentFlag.AlignLeft if stacked else Qt.AlignmentFlag.AlignVCenter)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_stacked()
+
+    def resizeEvent(self, event):
+        self._sync_stacked()
         super().resizeEvent(event)
 
 

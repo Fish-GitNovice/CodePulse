@@ -574,6 +574,7 @@ class StreamRenderer(QObject):
             # exist. Clearing it early can hide the expanded parent midway.
             self.rendered.clear()
             self.active_text = None
+            self.marker = False
             self.presented = None
             row.reset_body(keep_stream=True)
             self.flush()
@@ -686,7 +687,9 @@ class StreamRenderer(QObject):
             if not self.marker and self.state.phase in {'cancelled', 'error'}:
                 self.marker = True
                 if self.state.phase == 'cancelled':
-                    row._append_plain('\n已中断 · 内容保留\n', 'meta')
+                    if not row.suppress_footer:
+                        prefix = '\n\n' if row.body.toPlainText().strip() else ''
+                        row._append_plain(f'{prefix}已中断，可随时继续', 'meta')
                 else:
                     error = self.state.error or {'code': 'stream_error', 'message': '请求失败'}
                     row.show_failure(error)

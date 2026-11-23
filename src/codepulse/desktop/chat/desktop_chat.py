@@ -3237,7 +3237,7 @@ class ChatMessage(CodeCardMixin, QWidget):
     stream_animation = True
 
     def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False,
-                 literal=False, appearance=None):
+                 literal=False, appearance=None, suppress_footer=False):
         super().__init__(parent)
         self.role = role
         self._typography_scale = typography.ui_scale()
@@ -3301,7 +3301,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.activity = None
         self.turn_head = None
         self.turn_segments = []
-        self.suppress_footer = False
+        self.suppress_footer = bool(suppress_footer)
         self.summary_card = None
         self.artifacts = None
         # 本轮还在跑时收到的交付物先记账（路径, 标注），收尾再建卡：卡片是这条
@@ -3450,8 +3450,10 @@ class ChatMessage(CodeCardMixin, QWidget):
         """页脚的编辑入口：未读取的补充随时可改回草稿，历史消息要等本轮结束。"""
         if self.edit_button is None:
             return
-        self.edit_button.setEnabled(self.pending_message is not None
-                                    or (not busy and self.history_index is not None))
+        self.edit_button.setEnabled(
+            self.pending_message is not None
+            or (not self.suppress_footer and not busy and self.history_index is not None)
+        )
 
     def offer_withdraw(self, callback):
         """未读取的执行中补充：页脚多一个「撤回」，模型读过后再收走。"""
@@ -3481,6 +3483,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         button.hide()
         button.deleteLater()
         self._refresh_footer()
+        if self._available_width and not self.defer_width:
+            self.set_width(self._available_width)
 
     def set_images(self, images):
         if not images:
@@ -3786,19 +3790,42 @@ class ChatMessage(CodeCardMixin, QWidget):
             if self.activity is not None:
                 self.activity.phase_label.setVisible(False)
             return
+        if self.role == "user" and self.suppress_footer:
+            policy = self.time_label.sizePolicy()
+            if policy.retainSizeWhenHidden():
+                policy.setRetainSizeWhenHidden(False)
+                self.time_label.setSizePolicy(policy)
+            self.time_label.setVisible(False)
+            self.copy_button.setVisible(False)
+            self.copy_button.set_revealed(False)
+            if self.edit_button is not None:
+                self.edit_button.setVisible(False)
+                self.edit_button.set_revealed(False)
+            has_withdraw = self.withdraw_button is not None
+            self.footer.setVisible(has_withdraw)
+            self.footer_slot.setVisible(has_withdraw)
+            if has_withdraw:
+                self.withdraw_button.setVisible(True)
+            return
         if (self.role == "assistant" and self.activity is not None and self.activity._paused_for_input
                 and not self.body.toPlainText().strip() and self._full_body_text is None):
             self.footer.setVisible(False)
             self.footer_slot.setVisible(False)
             self.activity.phase_label.setVisible(False)
             return
+        policy = self.time_label.sizePolicy()
+        if not policy.retainSizeWhenHidden():
+            policy.setRetainSizeWhenHidden(True)
+            self.time_label.setSizePolicy(policy)
         self.footer_slot.setVisible(True)
         self.time_label.setText(self.clock)
         self.time_label.setToolTip("时间未记录" if self.clock == "--:--" else "")
         # 时间和复制入口都是消息的一部分，不再要求悬停或键盘聚焦。
         self.time_label.setVisible(True)
+        self.copy_button.setVisible(True)
         self.copy_button.set_revealed(True)
         if self.edit_button is not None:
+            self.edit_button.setVisible(True)
             self.edit_button.set_revealed(True)
         # Keep footer_slot's height, but reveal its contents only at turn end.
         # A theme change, timestamp sync or a retry must not reveal them early.
@@ -3950,7 +3977,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         user_limit = max(1, int(available * .60))
         # The date and both actions must fit even when the prompt is short or
         # the reading lane is narrow. A wider footer must not expand the bubble.
-        limit = (min(available, max(user_limit, self.footer.minimumSizeHint().width()))
+        footer_visible = not self.footer_slot.isHidden()
+        footer_min_w = self.footer.minimumSizeHint().width() if footer_visible else 0
+        limit = (min(available, max(user_limit, footer_min_w))
                  if self.role == "user" else available)
         column_margins = self.column_layout.contentsMargins()
         padding = column_margins.left()+column_margins.right()
@@ -3978,7 +4007,8 @@ class ChatMessage(CodeCardMixin, QWidget):
                 count = len(self.image_thumbnails)
                 width = max(width, count * 64 + max(0, count - 1) * 6
                             + column_margins.left() + column_margins.right())
-            width = max(width, self.footer.sizeHint().width())
+            if not self.footer_slot.isHidden():
+                width = max(width, self.footer.sizeHint().width())
             width = min(limit, width)
             bubble_width = (min(content_width, width, user_limit)
                             if self.user_bubble is not None else width)
@@ -5327,7 +5357,7 @@ class ChatTranscript(QScrollArea):
         下方另起一段，把正在写的回复从中间劈开。
         """
         streaming = self.current
-        row = self.start_message('user', text, created_at=created_at)
+        row = self.start_message('user', text, created_at=created_at, suppress_footer=True)
         self.current = streaming
         row.pending_message = pending
         if images:

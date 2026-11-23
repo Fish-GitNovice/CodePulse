@@ -341,6 +341,7 @@ def test_editor_rejects_a_missing_name_and_then_submits(qapp, tmp_path):
         assert dialog.hint_label is None
         assert not any(".codepulse" in lbl.text() for lbl in dialog.findChildren(QLabel))
         assert kind is not None and kind.height() == name_field.height()
+        assert "::drop-down" in kind.styleSheet()
 
         save.click()
         assert submitted == []

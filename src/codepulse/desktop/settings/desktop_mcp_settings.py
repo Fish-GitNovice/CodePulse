@@ -9,8 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QPlainTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import (load_mcp_servers, mcp_server_names, remove_mcp_server,
@@ -22,7 +22,7 @@ from codepulse.desktop.settings.desktop_mcp import (
     parse_kv_lines as _parse_kv)
 from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, StatusBadge
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
-from codepulse.mcp.trust import describe_config, remember_trust, server_fingerprint
+from codepulse.mcp.trust import remember_trust, server_fingerprint
 
 # 分组展示顺序：自带 → 项目级 → 用户级；每组只在实际有成员时渲染。
 _ORIGIN_ORDER = ("bundled", "project", "user")
@@ -30,13 +30,25 @@ _ORIGIN_ORDER = ("bundled", "project", "user")
 REMOVE_CONFIRM_MS = 5000
 
 
-def _text_label(text, *, size=12, muted=True, wrap=True):
+def _text_label(text, *, size=12, muted=True, wrap=True, selectable=False):
     label = QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(wrap)
     label.setFont(ui_font(size, 400))
     label.setProperty("preserveTypography", True)
-    theme.style_widget(label, f"font-size:{size}px; font-weight:400; color:" + ("@muted;" if muted else "@ink;"))
+    if selectable:
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    theme.style_widget(label, f"font-size:{size}px; font-weight:400; color:" + ("@muted;" if muted else "@ink_soft;"))
+    return label
+
+
+def _field_label(text):
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setFont(ui_font(13, 400))
+    label.setProperty("preserveTypography", True)
+    label.setProperty("mcpFieldLabel", True)
+    theme.style_widget(label, "font-size:13px; font-weight:400; color:@ink_soft;")
     return label
 
 
@@ -55,7 +67,7 @@ def _action_button(text, callback, object_name, *, danger=False):
 
 
 class McpServerRow(SettingRow):
-    """一个工具服务的可点击行：右侧状态徽标，点击展开配置详情。
+    """一个工具服务的可点击行：右侧状态徽标 + 展开指示，点击在下方全宽展开配置详情。
 
     继承 SettingRow 是刻意的：设置页搜索按 findChildren(SettingRow)
     找行、按 search_text 过滤，子类自动接入这套机制。
@@ -64,28 +76,71 @@ class McpServerRow(SettingRow):
     def __init__(self, row: dict, section: "McpToolsSection", parent=None):
         self.data = row
         self.section = section
+        header_control = QWidget()
+        header_box = QHBoxLayout(header_control)
+        header_box.setContentsMargins(0, 0, 0, 0)
+        header_box.setSpacing(10)
         badge = StatusBadge(row["status"], row["tone"])
         badge.setObjectName(f"mcpBadge_{row['name']}")
-        super().__init__(row["name"], badge, description=_transport_summary(row["config"]))
+        header_box.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._chevron = QLabel("▸")
+        self._chevron.setObjectName(f"mcpChevron_{row['name']}")
+        self._chevron.setFont(ui_font(12, 400))
+        self._chevron.setProperty("preserveTypography", True)
+        theme.style_widget(self._chevron, "color:@faint; font-size:12px; font-weight:400;")
+        header_box.addWidget(self._chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        super().__init__(row["name"], header_control, description=_transport_summary(row["config"]))
         self.search_text += f" {row['origin_label']} mcp 工具服务 {row['status']}"
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
         self._detail = QFrame()
         self._detail.setObjectName(f"mcpDetail_{row['name']}")
+        self._detail.setProperty("mcpDetailCard", True)
+        self._detail.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         detail_layout = QVBoxLayout(self._detail)
-        detail_layout.setContentsMargins(0, 4, 0, 2)
-        detail_layout.setSpacing(4)
-        detail_layout.addWidget(_text_label(self._target_text(row)))
+        detail_layout.setContentsMargins(14, 12, 14, 12)
+        detail_layout.setSpacing(10)
+
+        meta = QGridLayout()
+        meta.setContentsMargins(0, 0, 0, 0)
+        meta.setHorizontalSpacing(14)
+        meta.setVerticalSpacing(6)
+        meta.setColumnStretch(1, 1)
+
         fingerprint = row["fingerprint"]
-        trust_label = _text_label(f"信任指纹 {fingerprint[:8]}… · " + ("已确认" if row["trusted"] else "未确认"))
-        trust_label.setToolTip(fingerprint)
-        detail_layout.addWidget(trust_label)
-        if row["origin"] == "bundled":
-            detail_layout.addWidget(_text_label("随应用内置，随更新自动维护。"))
-        if row["origin"] == "user":
-            detail_layout.addWidget(_text_label("来自用户级配置，对所有项目生效。"))
+        endpoint_key, endpoint_value = self._endpoint_pair(row["config"])
+        trust_state = (
+            "已确认" if row["trusted"]
+            else "无需确认" if row["origin"] in ("user", "bundled")
+            else "未确认"
+        )
+        entries = [
+            ("来源", self._origin_summary(row), False),
+            (endpoint_key, endpoint_value, True),
+            ("信任指纹", f"{fingerprint[:8]}… · {trust_state}", True),
+        ]
+        for row_index, (key, value, selectable) in enumerate(entries):
+            key_label = _text_label(key, size=12, muted=True, wrap=False)
+            key_label.setProperty("mcpMetaKey", True)
+            val_label = _text_label(value, size=12, muted=False, wrap=True, selectable=selectable)
+            val_label.setProperty("mcpMetaValue", True)
+            if key == "信任指纹":
+                val_label.setToolTip(fingerprint)
+            meta.addWidget(key_label, row_index, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            meta.addWidget(val_label, row_index, 1)
+        detail_layout.addLayout(meta)
+
+        divider = QFrame()
+        divider.setProperty("mcpDetailDivider", True)
+        divider.setFixedHeight(1)
+        divider.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        detail_layout.addWidget(divider)
+
         # 启用/停用与连接器面板里行尾那枚开关是同一个写入口
         # （set_mcp_server_enabled），两处不会各写一份 YAML。
         actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(8)
         actions.addStretch(1)
         toggle = _action_button("停用" if row["enabled"] else "启用",
@@ -100,16 +155,39 @@ class McpServerRow(SettingRow):
         actions.addWidget(remove_button)
         detail_layout.addLayout(actions)
         self._detail.setVisible(False)
-        self.row.addWidget(self._detail)
+        self._root.addWidget(self._detail)
+
+    def set_expanded(self, expanded: bool):
+        self._detail.setVisible(expanded)
+        self._chevron.setText("▾" if expanded else "▸")
+        if hasattr(self.section, "_expanded_names"):
+            if expanded:
+                self.section._expanded_names.add(self.data["name"])
+            else:
+                self.section._expanded_names.discard(self.data["name"])
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._detail.setVisible(not self._detail.isVisible())
+            pos = event.position().toPoint()
+            if not (self._detail.isVisible() and self._detail.geometry().contains(pos)):
+                self.set_expanded(not self._detail.isVisible())
         super().mousePressEvent(event)
 
     @staticmethod
-    def _target_text(row: dict) -> str:
-        return f"来源：{row['origin_label']}\n" + describe_config(row["config"])
+    def _origin_summary(row: dict) -> str:
+        origin = row["origin"]
+        if origin == "user":
+            return f"{row['origin_label']} · 对所有项目生效"
+        if origin == "bundled":
+            return f"{row['origin_label']} · 随应用更新自动维护"
+        return f"{row['origin_label']} · 仅当前项目生效"
+
+    @staticmethod
+    def _endpoint_pair(config) -> tuple[str, str]:
+        if config.type == "http":
+            return "远程地址", config.url or "（未配置）"
+        command = " ".join([config.command, *config.args]).strip()
+        return "启动命令", command or "（未配置）"
 
     def _arm_remove(self, button):
         """两步确认：第一击只改文案，5 秒内再击才真正移除。"""
@@ -138,50 +216,70 @@ class McpAddForm(QFrame):
         super().__init__(parent)
         self.section = section
         self.setObjectName("mcpAddForm")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        def add_group(title: str, field: QWidget) -> QLabel:
+            group = QVBoxLayout()
+            group.setContentsMargins(0, 0, 0, 0)
+            group.setSpacing(4)
+            caption = _field_label(title)
+            group.addWidget(caption)
+            group.addWidget(field)
+            layout.addLayout(group)
+            return caption
 
         self.name = QLineEdit()
         self.name.setObjectName("mcpAddName")
         self.name.setPlaceholderText("名称（字母、数字、下划线或短横线）")
-        layout.addWidget(self.name)
+        add_group("服务名称", self.name)
 
         self.kind = AnimatedComboBox()
         self.kind.setObjectName("mcpAddType")
         self.kind.addItem("stdio（本地命令）", "stdio")
         self.kind.addItem("http（远程地址）", "http")
-        layout.addWidget(self.kind)
+        add_group("连接方式", self.kind)
 
         self.endpoint = QLineEdit()
         self.endpoint.setObjectName("mcpAddEndpoint")
         self.endpoint.setPlaceholderText("启动命令，如：npx -y some-mcp-server")
-        layout.addWidget(self.endpoint)
+        endpoint_caption = add_group("启动命令", self.endpoint)
 
         self.kv = QPlainTextEdit()
         self.kv.setObjectName("mcpAddKv")
         self.kv.setPlaceholderText("环境变量（每行 KEY=VALUE，可留空）")
-        self.kv.setFixedHeight(56)
-        layout.addWidget(self.kv)
+        self.kv.setFixedHeight(64)
+        kv_caption = add_group("环境变量（可选）", self.kv)
 
         self.error = QLabel()
         self.error.setObjectName("mcpAddError")
         self.error.setWordWrap(True)
         self.error.setFont(ui_font(12, 400))
-        theme.style_widget(self.error, "font-size:12px; font-weight:400; color:@danger;")
+        self.error.setProperty("preserveTypography", True)
         self.error.hide()
         layout.addWidget(self.error)
 
         actions = QHBoxLayout()
+        actions.setContentsMargins(0, 2, 0, 0)
         actions.addStretch(1)
-        self.save = _action_button("保存并启用", self.submit, "mcpAddSave")
+        self.save = QPushButton("保存并启用")
+        self.save.setObjectName("mcpAddSave")
+        self.save.setFont(ui_font(13, 400))
+        self.save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save.clicked.connect(self.submit)
+        self.name.returnPressed.connect(lambda: self.submit() if self.endpoint.text().strip() else self.endpoint.setFocus())
+        self.endpoint.returnPressed.connect(self.submit)
         actions.addWidget(self.save)
         layout.addLayout(actions)
 
         def kind_changed(index):
             http = self.kind.itemData(index) == "http"
+            endpoint_caption.setText("远程地址" if http else "启动命令")
             self.endpoint.setPlaceholderText("远程地址，如：https://example.com/mcp" if http
                                              else "启动命令，如：npx -y some-mcp-server")
+            kv_caption.setText("请求头（可选）" if http else "环境变量（可选）")
             self.kv.setPlaceholderText("请求头（每行 KEY=VALUE，可留空）" if http
                                        else "环境变量（每行 KEY=VALUE，可留空）")
         self.kind.currentIndexChanged.connect(kind_changed)
@@ -245,6 +343,7 @@ class McpToolsSection:
         self._frames: list[QWidget] = []
         self._registered_rows: list[SettingRow] = []
         self._insert_at: int | None = None
+        self._expanded_names: set[str] = set()
         self.add_form: McpAddForm | None = None
 
     @property
@@ -256,6 +355,11 @@ class McpToolsSection:
         self.refresh()
 
     def refresh(self):
+        from PySide6.QtWidgets import QScrollArea
+        scroll_area = self.page_layout.parentWidget()
+        while scroll_area is not None and not isinstance(scroll_area, QScrollArea):
+            scroll_area = scroll_area.parentWidget()
+        saved_scroll = scroll_area.verticalScrollBar().value() if scroll_area is not None else None
         stale_rows = {id(row) for row in self._registered_rows}
         stale_frames = list(self._frames)
         positions = [self.page_layout.indexOf(frame) for frame in stale_frames]
@@ -277,6 +381,12 @@ class McpToolsSection:
         from codepulse.desktop.settings.desktop_settings_style import finish_surface
         for frame in self._frames:
             finish_surface(frame)
+        if scroll_area is not None and saved_scroll is not None:
+            def restore_scroll(v=saved_scroll, bar=scroll_area.verticalScrollBar()):
+                from shiboken6 import isValid
+                if isValid(bar):
+                    bar.setValue(min(v, bar.maximum()))
+            QTimer.singleShot(0, restore_scroll)
         callback = getattr(self, 'on_refreshed', None)
         if callable(callback):
             callback()
@@ -296,6 +406,8 @@ class McpToolsSection:
             layout = self.make_section(self.page_layout, title)
             for row in members:
                 item = McpServerRow(row, self)
+                if row["name"] in self._expanded_names:
+                    item.set_expanded(True)
                 self.register_row(item)
                 self._registered_rows.append(item)
                 layout.addWidget(item)
@@ -303,14 +415,14 @@ class McpToolsSection:
         self._render_add_section(empty=not rows)
 
     def _render_add_section(self, *, empty=False):
-        layout = self.make_section(self.page_layout, "MCP 服务" if empty else "添加工具服务")
+        layout = self.make_section(self.page_layout, "MCP 服务" if empty else "自定义服务")
         toggle = _action_button("添加服务", self._toggle_form, "mcpAddToggle")
         toggle.setCheckable(True)
         toggle.setAccessibleName("添加 MCP 服务")
         self.add_toggle = toggle
         row = SettingRow("尚未添加服务" if empty else "添加工具服务", toggle,
                          "连接外部工具，扩展 Agent 能力。" if empty else
-                         "添加到当前项目，下条消息生效。")
+                         "配置本地命令或远程 HTTP MCP 服务，保存后下一条消息生效。")
         row.search_text += " mcp 工具服务 添加工具服务 新增 stdio http"
         self.register_row(row)
         self._registered_rows.append(row)

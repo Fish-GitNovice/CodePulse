@@ -115,7 +115,7 @@ def stylesheet(p):
     QPushButton#providerAddRow:hover { background:@hover; border-color:@faint; }
     /* 页面内联的编辑面板（参考稿的灰色圆角块）。底色要非常淡：面板本身不是
        控件，白底字段浮在上面才是主角。 */
-    QFrame#providerInlineHost { background:@wash; border:none; border-radius:16px; }
+    QFrame#providerInlineHost { background:@wash; border:1px solid @line_strong; border-radius:16px; }
     QFrame#providerInlineHost QFrame#providerEditor { background:transparent; border:none; border-radius:0; }
     /* 分组之间的细线：靠留白 + 一条线分节，比一路堆间距干净。 */
     QFrame#providerDivider { background:@line; border:none; }
@@ -142,13 +142,13 @@ def stylesheet(p):
        这里，光靠 setFont 是压不过样式表的。 */
     QLabel#settingsFieldLabel { color:@ink_soft; font-size:14px; font-weight:500; }
     QLabel#settingsSectionLabel { color:@ink; font-size:15px; font-weight:500; }
-    QWidget#providerModeTabs { background:@selected; border-radius:10px; }
+    QWidget#providerModeTabs { background:@selected; border:1px solid @line; border-radius:10px; }
     QPushButton#providerMode {
-        background:@panel; border:1px solid @border_strong; border-radius:8px;
+        background:transparent; border:1px solid transparent; border-radius:8px;
         color:@muted; padding:5px 16px; font-size:13px;
     }
-    QPushButton#providerMode:checked { background:@panel; border-color:@line; color:@text; }
-    QPushButton#providerMode:hover:!checked { color:@text; }
+    QPushButton#providerMode:checked { background:@panel; border-color:@border_strong; color:@text; }
+    QPushButton#providerMode:hover:!checked { color:@text; background:@hover; }
     QFrame#providerEditor QLineEdit, QFrame#providerEditor QComboBox {
         background:@panel; color:@text; border:1px solid @line;
         border-radius:10px; padding:8px 14px; min-height:24px; font-size:13px;
@@ -268,9 +268,9 @@ def stylesheet(p):
     QLabel#settingsNavCaption { color: @muted; font-size:12px; }
     QLineEdit#settingsSearch {
         background: @card; color: @text; border: 1px solid @border;
-        border-radius: 6px; padding: 7px 10px; font-size:13px;
+        border-radius: 8px; padding: 7px 10px; font-size:13px;
     }
-    QLineEdit#settingsSearch:focus { background: @panel; }
+    QLineEdit#settingsSearch:focus { background: @panel; border-color: @focus; }
     /* 左侧分类条是「黑框」的竖边：填 @nav，右下角跟窗框圆角走。
        右缘不画分隔线——黑底上那条 1px 灰线几乎不可见，两侧靠面色差分层
        （参考图就是这样切开的）。 */
@@ -366,6 +366,14 @@ def stylesheet(p):
     QScrollArea#modelFormScroll > QWidget > QWidget { background: transparent; }
     QWidget#preferencesHeader, QFrame#preferencesFooter { background: @shell; border:0; border-bottom:1px solid @border; }
     QFrame#preferencesFooter { border-top:1px solid @border; border-bottom:0; }
+    QLabel#settingsFeedback { font-size:12px; color:@muted; }
+    QLabel#settingsFeedback[feedbackState="ok"] { color:@positive; }
+    QLabel#settingsFeedback[feedbackState="fail"] { color:@danger_ink; }
+    QPushButton#settingsClearSearch {
+        background:@panel; border:1px solid @border_strong; border-radius:8px;
+        color:@text; padding:6px 14px; font-size:13px;
+    }
+    QPushButton#settingsClearSearch:hover { background:@hover; border-color:@faint; }
     QListWidget#settingsCategories::item { border:1px solid transparent; border-radius:10px; margin:2px 0; padding:6px 10px; }
     QListWidget#settingsCategories::item:selected { background:@selected; border:1px solid transparent; color:@text; }
     QPushButton#settingsPrimary { background:@accent; color:@primary_ink; border:1px solid @accent; padding:6px 18px; }
@@ -449,6 +457,36 @@ def stylesheet(p):
     /* 抽屉里的下拉与输入组同一高度，并排时底边才对得上。 */
     QWidget#mediaEngineDrawer QComboBox { min-height:34px; padding:0 12px; }
     QCheckBox#mediaEngineSync { color:@sub; font-size:13px; spacing:7px; }
+    /* ── MCP 服务详情与添加表单：与主题内衬、圆角输入框保持一致 ── */
+    QFrame[mcpDetailCard="true"], QFrame#mcpAddForm {
+        background:@preview; border:1px solid @line; border-radius:10px;
+    }
+    QFrame[mcpDetailDivider="true"] { background:@line; border:none; }
+    QLabel[mcpMetaKey="true"] { color:@muted; font-size:12px; }
+    QLabel[mcpMetaValue="true"] { color:@sub; font-size:12px; }
+    QLabel[mcpFieldLabel="true"] { color:@sub; font-size:13px; }
+    QFrame#mcpAddForm QLineEdit, QFrame#mcpAddForm QComboBox, QFrame#mcpAddForm QPlainTextEdit {
+        background:@panel; color:@text; border:1px solid @line;
+        border-radius:9px; padding:7px 11px; font-size:13px;
+    }
+    QFrame#mcpAddForm QLineEdit:hover:!focus, QFrame#mcpAddForm QComboBox:hover:!focus,
+    QFrame#mcpAddForm QPlainTextEdit:hover:!focus {
+        border-color:@line_strong;
+    }
+    QFrame#mcpAddForm QLineEdit:focus, QFrame#mcpAddForm QComboBox:focus,
+    QFrame#mcpAddForm QPlainTextEdit:focus {
+        border-color:@focus; background:@panel;
+    }
+    QLabel#mcpAddError {
+        background:@danger_bg; color:@danger; border-radius:8px;
+        padding:6px 10px; font-size:12px;
+    }
+    QPushButton#mcpAddSave {
+        background:@text; color:@shell; border:1px solid @text;
+        border-radius:9px; padding:7px 16px; font-size:13px;
+    }
+    QPushButton#mcpAddSave:hover { background:@sub; border-color:@sub; }
+    QPushButton#mcpAddSave:pressed { background:@muted; border-color:@muted; }
     """
     from pathlib import Path
     from codepulse.font_catalog import UI_FONT_STACK_CSS

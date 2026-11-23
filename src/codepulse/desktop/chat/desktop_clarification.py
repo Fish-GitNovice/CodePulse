@@ -37,6 +37,43 @@ REVEAL_MS = 200
 QUESTION_TEXT_CHARS = 90
 QUESTION_HINT = '选择一项，或在下方自由说明中直接输入'
 QUESTION_FREE_TEXT_HINT = '输入自由说明后按 Enter 或点提交'
+SKIP_REPLY_TEXT = '跳过，按推荐默认值继续'
+
+
+def format_clarification_reply(question: Clarification, *, choice_index: int | None = None,
+                               details: str = '', skipped: bool = False) -> tuple[str, str]:
+    """Return ``(visible_reply, model_context)`` for a clarification response.
+
+    The chat bubble shows only what the user actually chose or typed—without
+    echoing the full question or exposing internal option ``value`` tokens.
+    Full question/value metadata travels in ``attachment_context`` so the
+    model retains unambiguous context across turns and protocols.
+    """
+    question_text = ' '.join(str(question.question).split())
+    context_lines = ['[追问回复]', f'问题：{question_text}']
+    if skipped:
+        context_lines.append('操作：跳过此问题，按推荐默认值继续。')
+        return SKIP_REPLY_TEXT, '\n'.join(context_lines)
+
+    details = str(details or '').strip()
+    visible_parts = []
+    if choice_index is not None and 0 <= choice_index < len(question.options):
+        option = question.options[choice_index]
+        label = option['label']
+        value = option['value']
+        visible_parts.append(label)
+        if value != label:
+            context_lines.append(f'选择：{label}（value: {value}）')
+        else:
+            context_lines.append(f'选择：{label}')
+        if details:
+            visible_parts.append(f'补充：{details}')
+            context_lines.append(f'补充说明：{details}')
+    elif details:
+        visible_parts.append(details)
+        context_lines.append(f'回答：{details}')
+
+    return '\n'.join(visible_parts), '\n'.join(context_lines)
 
 QUESTION_STYLE = """
 QWidget { font-family:__QUESTION_FONT__; }
@@ -442,12 +479,13 @@ class ClarificationCard(QWidget):
         w = self.owner
         if not self._can_submit():
             return
+        reply, context = format_clarification_reply(self.question, skipped=True)
         self._submitted = True
         self.submit_button.setEnabled(False)
         self.skip_button.setEnabled(False)
         self.answer_field.clear()
         close_question(w)
-        w._submit(f'关于“{self.question.question}”：跳过此问题，请按推荐默认值继续。')
+        w._submit(reply, extra_context=context)
 
     def submit(self):
         w = self.owner
@@ -457,18 +495,14 @@ class ClarificationCard(QWidget):
         details = self.answer_field.text().strip()
         if selected < 0 and not details:
             return
-        parts = [f'关于“{self.question.question}”：']
-        if selected >= 0:
-            option = self.question.options[selected]
-            choice = option['label']
-            if option['value'] != choice:
-                choice += f"（{option['value']}）"
-            parts.append(f'我的选择：{choice}')
-        if details:
-            parts.append(f'补充说明：{details}')
+        reply, context = format_clarification_reply(
+            self.question,
+            choice_index=selected if selected >= 0 else None,
+            details=details,
+        )
         self._submitted = True
         self.submit_button.setEnabled(False)
         self.skip_button.setEnabled(False)
         self.answer_field.clear()
         close_question(w)
-        w._submit('\n'.join(parts))
+        w._submit(reply, extra_context=context)

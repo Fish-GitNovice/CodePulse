@@ -430,6 +430,9 @@ class AnimatedComboBox(QComboBox):
     """
 
     _ARROW_OFF = (
+        'QComboBox[animatedChevron="true"]::drop-down'
+        " { subcontrol-origin: padding; subcontrol-position: center right;"
+        " border: none; background: transparent; width: 24px; }\n"
         'QComboBox[animatedChevron="true"]::down-arrow'
         " { image: none; width: 0px; height: 0px; }"
     )

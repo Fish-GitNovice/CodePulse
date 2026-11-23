@@ -175,6 +175,8 @@ def test_tools_page_groups_servers_by_origin_with_badges(window):
     QTest.mouseClick(row, Qt.MouseButton.LeftButton)
     settle()
     assert detail.isVisible()
+    assert detail.geometry().top() >= row.copy.geometry().bottom()
+    assert detail.geometry().top() >= row.control.geometry().bottom()
     assert any("信任指纹" in label.text() for label in detail.findChildren(QLabel))
     assert not any("存储 mcp_servers" in label.text() for label in detail.findChildren(QLabel))
     # 徽标是行右侧控件，行走 SettingRow 通道参与搜索过滤。
@@ -193,6 +195,17 @@ def test_trust_button_flips_badge_and_persists_trust(window):
     from codepulse.mcp.trust import load_trust
     trust = load_trust(window.mcp_trust_path)
     assert any("echo" in entries for entries in trust.values())
+
+
+def test_refresh_preserves_expanded_server_row_state(window):
+    """启用/停用或信任触发整块刷新后，原本展开看详情的条目不能莫名塌缩。"""
+    page = open_tools(window)
+    row = mcp_row(page, "echo")
+    row.set_expanded(True)
+    assert page.findChild(QWidget, "mcpDetail_echo").isVisible()
+    QTest.mouseClick(page.findChild(QPushButton, "mcpToggle_echo"), Qt.MouseButton.LeftButton)
+    settle()
+    assert page.findChild(QWidget, "mcpDetail_echo").isVisible()
 
 
 def test_remove_needs_double_confirm_and_updates_project_yaml(window):

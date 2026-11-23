@@ -307,7 +307,7 @@ class DesktopConversationView:
                 last = w.conversation.history[-1]
                 if last.turn_status == "failed" or last.content == ERROR_NOTICE:
                     w._last_error = last.turn_error or "请求失败"
-                if last.turn_status == "cancelled" or last.content == CANCELLED_NOTICE:
+                if last.turn_status == "cancelled" or last.content in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}:
                     w._stopped = True
             # Skill tools close over ActiveSkills; create a separate binding for
             # a first visit rather than sharing another session's activated SOPs.
@@ -689,13 +689,17 @@ class DesktopConversationView:
                                 event.user_message,
                                 created_at=record.created_at if record is not None else None,
                                 history_index=event.user_history_index,
+                                suppress_footer=True,
                             )
                             if record is not None:
                                 _row.set_images(record.images)
                         else:
                             _row.history_index = _index
+                            _row.suppress_footer = True
                             if record is not None and record.created_at is not None:
                                 _row.set_timestamp(record.created_at)
+                            else:
+                                _row._refresh_footer()
                             w.transcript.current = _row
                         if _segment is not None and _segment is _live:
                             # 这一段的工具行刚好收完，阶段行切回「等待模型响应」，
@@ -758,8 +762,11 @@ class DesktopConversationView:
                     w.transcript.reasoning(event.thinking)
                     w._stage("正在思考")
                 if event.text:
-                    w._append(event.text)
-                    w._stage("正在回复")
+                    from codepulse.agent import CANCELLED_NOTICE
+                    if not (getattr(event, "stop_reason", None) == "cancelled"
+                            and event.text in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}):
+                        w._append(event.text)
+                        w._stage("正在回复")
                 if getattr(event, 'text_done', False):
                     activity = w.transcript.activity()
                     if activity is not None:
@@ -2166,7 +2173,8 @@ class DesktopConversationView:
             if message.turn_status == 'steering_pending':
                 continue
             if is_user_turn_record(message):
-                if turn_head is not None and is_turn_continuation_user(history, index):
+                continuation_user = is_turn_continuation_user(history, index)
+                if turn_head is not None and continuation_user:
                     seal_history_segment()
                     needs_input = False
                     assistant_row = None
@@ -2184,18 +2192,19 @@ class DesktopConversationView:
                     turn_started = message.created_at
                     turn_ended = None
                     records.clear()
-                # 执行中的补充与普通用户消息同一呈现：它就是对话里的一条消息，
-                # 只是当初夹在一轮中间提交（steering_id 仍保留在历史里备用）。
+                # 执行中的补充与追问回复在页脚上不重复展示时间/编辑/复制，
+                # 仅保留首次发起该轮对话的用户消息页脚。
                 row = transcript.start_message("user", message.content[:ASSISTANT_PREVIEW_CHARS], created_at=message.created_at,
-                                          history_index=index, historical=True)
+                                          history_index=index, historical=True, suppress_footer=continuation_user)
                 if len(message.content) > ASSISTANT_PREVIEW_CHARS:
                     row.set_body_preview(message.content)
                 row.set_images(message.images)
             elif message.role == "assistant":
-                from codepulse.agent import ERROR_NOTICE
+                from codepulse.agent import CANCELLED_NOTICE, ERROR_NOTICE
+                cancelled_notices = {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}
                 needs_input = message.turn_status == 'needs_input'
                 failed = failed or message.turn_status == 'failed' or message.content == ERROR_NOTICE
-                stopped = stopped or message.turn_status == 'cancelled'
+                stopped = stopped or message.turn_status == 'cancelled' or message.content in cancelled_notices
                 turn_error = message.turn_error or turn_error
                 turn_ended = message.created_at or turn_ended
                 if assistant_row is None:
@@ -2218,7 +2227,7 @@ class DesktopConversationView:
                         assistant_row.activity.add_reasoning(block.thinking, preview_limit=ASSISTANT_PREVIEW_CHARS)
                 # Tool boundaries seal public progress into the timeline;
                 # the final response remains in the independent answer body.
-                if message.content and message.content != ERROR_NOTICE:
+                if message.content and message.content != ERROR_NOTICE and message.content not in cancelled_notices:
                     chunk = ("\n\n" if assistant_body_parts else "") + message.content
                     assistant_body_parts.append(chunk)
                     # 切点先吸到围栏边界再截：直接按字符数切会把代码块切一半，

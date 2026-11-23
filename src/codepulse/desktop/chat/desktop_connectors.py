@@ -12,14 +12,15 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from codepulse.desktop.settings.desktop_mcp import (
     mcp_definition_from_config, mcp_definition_from_form, mcp_transport_summary)
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import ui_px
-from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, ui_px
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, elide, ui_font
 
 
 def _field_group(parent, title: str, control: QWidget, *, note: str = "") -> tuple[QWidget, QLabel]:
@@ -70,6 +71,94 @@ def connector_entries(rows, *, on_toggle=None, on_edit=None) -> list[dict]:
     return [connector_entry(row, on_toggle=on_toggle, on_edit=on_edit) for row in rows]
 
 
+class _ConnectorKindCombo(AnimatedComboBox):
+    """与 FormField 同走 `theme.paint_surface` 的下拉框，消除 QSS border-radius 的灰块毛边。"""
+
+    def __init__(self, parent=None, *, radius: int = 10):
+        super().__init__(parent)
+        self._radius = radius
+        self._hovered = False
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        from PySide6.QtCore import QPointF, QRectF
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            active = self._hovered or self.hasFocus() or self._choice_popup is not None
+            theme.paint_surface(
+                painter,
+                self.rect(),
+                self._radius,
+                fill=theme.token_color("sheet"),
+                border=theme.token_color("focus" if active else "border_strong"),
+            )
+            painter.setFont(self.font())
+            painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
+            text_rect = QRectF(ui_px(12), 0, max(1, self.width() - ui_px(44)), self.height())
+            draw_text_centred(painter, text_rect, elide(self.currentText(), self.font(), text_rect.width()))
+            draw_chevron(
+                painter,
+                QPointF(self.width() - 13, self.height() / 2),
+                size=3.2,
+                color=theme.token_color("muted" if self.isEnabled() else "faint"),
+                direction="down",
+                angle=self.chevron.angle,
+            )
+
+
+class _ConnectorKvBox(QWidget):
+    """把多行编辑框包进与 FormField 同款的 `theme.paint_surface` 外框里。"""
+
+    def __init__(self, parent=None, *, radius: int = 10):
+        super().__init__(parent)
+        self._radius = radius
+        self._focused = False
+        box = QVBoxLayout(self)
+        box.setContentsMargins(ui_px(10), ui_px(6), ui_px(6), ui_px(6))
+        box.setSpacing(0)
+        self.editor = QPlainTextEdit(self)
+        self.editor.setObjectName("connectorKv")
+        self.editor.setFrameShape(QPlainTextEdit.Shape.NoFrame)
+        self.editor.viewport().setAutoFillBackground(False)
+        theme.style_widget(
+            self.editor,
+            "QPlainTextEdit#connectorKv { background:transparent; border:0; padding:0;"
+            " color:@ink; font-size:14px; font-weight:400; }",
+        )
+        self.editor.installEventFilter(self)
+        box.addWidget(self.editor)
+
+    def eventFilter(self, watched, event):
+        if watched is self.editor:
+            if event.type() == QEvent.Type.FocusIn and not self._focused:
+                self._focused = True
+                self.update()
+            elif event.type() == QEvent.Type.FocusOut and self._focused:
+                self._focused = False
+                self.update()
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            theme.paint_surface(
+                painter,
+                self.rect(),
+                self._radius,
+                fill=theme.token_color("sheet"),
+                border=theme.token_color("focus" if self._focused else "border_strong"),
+            )
+
+
 class ConnectorEditorDialog:
     """连接器配置窗的工厂：字段、校验与「移除」两步确认。
 
@@ -105,16 +194,16 @@ class ConnectorEditorDialog:
             dialog, "名称", name_field, note="不可修改" if editing else "")
         dialog.add_body(name_group)
 
-        kind = AnimatedComboBox(dialog)
+        kind = _ConnectorKindCombo(dialog)
         kind.setObjectName("connectorKind")
         kind.setFixedHeight(ui_px(ROW_HEIGHT))
         kind.setFont(ui_font(15, 500))
         kind.addItem("stdio（本地命令）", "stdio")
         kind.addItem("http（远程地址）", "http")
         theme.style_widget(kind,
-            "QComboBox#connectorKind { background:@sheet; border:1px solid @border_strong;"
-            " border-radius:10px; padding:0 32px 0 12px; color:@ink; font-size:15px; font-weight:500; }"
-            "QComboBox#connectorKind:hover, QComboBox#connectorKind:focus { border-color:@focus; }")
+            "QComboBox#connectorKind { background:transparent; border:none;"
+            " padding:0 32px 0 12px; color:@ink; font-size:15px; font-weight:500; }"
+            "QComboBox#connectorKind::drop-down { border:none; background:transparent; width:28px; }")
         kind_group, _ = _field_group(dialog, "连接方式", kind)
         dialog.add_body(kind_group)
 
@@ -126,17 +215,13 @@ class ConnectorEditorDialog:
         endpoint_group, endpoint_label = _field_group(dialog, "启动命令", endpoint)
         dialog.add_body(endpoint_group)
 
-        kv = QPlainTextEdit(dialog)
-        kv.setObjectName("connectorKv")
+        kv_box = _ConnectorKvBox(dialog)
+        kv = kv_box.editor
         kv.setPlaceholderText("每行一条 KEY=VALUE")
-        kv.setFixedHeight(ui_px(76))
-        dialog._scale_callbacks.append(lambda _sx, sy: kv.setFixedHeight(max(ui_px(56), ui_px(round(76 * sy)))))
+        kv_box.setFixedHeight(ui_px(76))
+        dialog._scale_callbacks.append(lambda _sx, sy: kv_box.setFixedHeight(max(ui_px(56), ui_px(round(76 * sy)))))
         kv.setFont(ui_font(14, 400))
-        theme.style_widget(kv,
-            "QPlainTextEdit#connectorKv { background:@sheet; border:1px solid @border_strong;"
-            " border-radius:10px; padding:8px 12px; color:@ink; font-size:14px; font-weight:400; }"
-            "QPlainTextEdit#connectorKv:focus { border-color:@focus; }")
-        kv_group, kv_label = _field_group(dialog, "环境变量", kv, note="可选")
+        kv_group, kv_label = _field_group(dialog, "环境变量", kv_box, note="可选")
         dialog.add_body(kv_group)
 
         if editing:

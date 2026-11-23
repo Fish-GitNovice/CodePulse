@@ -143,7 +143,9 @@ def test_question_asked_in_prose_still_opens_the_card(window, monkeypatch):
     card.submit_button.click()
     assert window._clarification_card is None
     answer = window.conversation.history[-1].content
-    assert '我的选择：台词内容不对' in answer
+    assert answer.startswith('台词内容不对')
+    assert '我的选择' not in answer
+    assert 'v7 的声音具体哪里不对？' in window.conversation.history[-1].attachment_context
     assert pending_question(window.conversation) is None
     finish(window)
 
@@ -167,10 +169,18 @@ def test_selection_and_free_text_resume_same_conversation(window, monkeypatch, c
     assert window.conversation is conversation and window.session_id == identity
     assert window.transcript.current.turn_head is first_assistant
     assert conversation.history[0].content.endswith('使用 Java')
-    answer = conversation.history[-1].content
-    assert QUESTION['question'] in answer
+    submitted = conversation.history[-1]
+    answer = submitted.content
+    assert QUESTION['question'] not in answer
+    assert '我的选择' not in answer
+    assert QUESTION['question'] in submitted.attachment_context
     if choice is not None:
         assert QUESTION['options'][choice]['label'] in answer
+        assert QUESTION['options'][choice]['value'] in submitted.attachment_context
+        if choice == 1:
+            assert '(CLI)' not in answer and '（CLI）' not in answer
+    else:
+        assert answer == details
     if details:
         assert details in answer
     assert pending_question(conversation) is None
@@ -365,5 +375,67 @@ def test_skip_button_submits_skip_and_keeps_same_turn(window, monkeypatch):
     assert window._clarification_card is None
     assert window.busy
     assert window.transcript.current.turn_head is head
-    assert '跳过' in window.conversation.history[-1].content
+    submitted = window.conversation.history[-1]
+    assert submitted.content == '跳过，按推荐默认值继续'
+    assert QUESTION['question'] not in submitted.content
+    assert QUESTION['question'] in submitted.attachment_context
+    finish(window)
+
+
+def test_format_clarification_reply_keeps_bubble_clean_and_preserves_model_value():
+    from codepulse.agent.decision import Clarification
+    from codepulse.desktop.chat.desktop_clarification import format_clarification_reply
+
+    question = Clarification.parse({
+        'question': '请在弹出的浏览器窗口里登录你的头歌账号（账号密码由你本人输入）',
+        'missing_information': '登录状态',
+        'reason': '需要登录后继续访问作业页面',
+        'options': [
+            {'label': '我已完成登录，继续', 'value': 'logged_in'},
+            {'label': '暂时取消任务', 'value': 'cancel'},
+        ],
+    })
+    visible, context = format_clarification_reply(question, choice_index=0)
+    assert visible == '我已完成登录，继续'
+    assert 'logged_in' not in visible
+    assert '我的选择' not in visible
+    assert question.question in context
+    assert 'value: logged_in' in context
+
+    skip_visible, skip_context = format_clarification_reply(question, skipped=True)
+    assert skip_visible == '跳过，按推荐默认值继续'
+    assert question.question in skip_context
+
+
+def test_clarification_reply_omits_time_edit_and_copy_footer(window, monkeypatch):
+    """回答模型提问的用户气泡不显示时间、编辑、复制，只有发起该轮的首条消息保留页脚。"""
+    card = suspend(window, monkeypatch)
+    initial_user = window.transcript.messages[0]
+    assert initial_user.footer.isVisible()
+    assert initial_user.time_label.isVisible()
+    assert initial_user.edit_button.isVisible()
+    assert initial_user.copy_button.isVisible()
+
+    card.option_buttons[0].click()
+    card.submit_button.click()
+    QApplication.processEvents()
+    reply_user = [m for m in window.transcript.messages if m.role == 'user'][-1]
+    assert reply_user is not initial_user
+    assert not reply_user.footer_slot.isVisible()
+    assert not reply_user.footer.isVisible()
+    assert not reply_user.time_label.isVisible()
+    assert not reply_user.edit_button.isVisible()
+    assert not reply_user.copy_button.isVisible()
+    finish(window)
+
+    # 下一轮重新发起提问时，新的首条用户消息恢复显示时间、编辑、复制。
+    window._begin_turn('开启新一轮任务')
+    QApplication.processEvents()
+    next_user = [m for m in window.transcript.messages if m.role == 'user'][-1]
+    assert next_user is not reply_user
+    assert next_user.footer_slot.isVisible()
+    assert next_user.footer.isVisible()
+    assert next_user.time_label.isVisible()
+    assert next_user.edit_button.isVisible()
+    assert next_user.copy_button.isVisible()
     finish(window)

@@ -5137,7 +5137,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._start_message('assistant')
         self._launch_turn()
 
-    def _submit(self, prompt: str, draft: str = "", *, include_attachments=True):
+    def _submit(self, prompt: str, draft: str = "", *, include_attachments=True, extra_context: str = ""):
         """Run one user turn; the caller has already decided the text.
 
         有会话级 Hook 时先走一段 worker 上的判定（SessionStart + 拦截类
@@ -5153,12 +5153,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         close_question(self)
         events = self._prompt_gate_events()
         if events:
-            self._hold_prompt_for_gate(prompt, events, draft, include_attachments=include_attachments)
+            self._hold_prompt_for_gate(
+                prompt, events, draft, include_attachments=include_attachments, extra_context=extra_context,
+            )
             return
-        if include_attachments:
-            self._begin_turn(prompt)
-        else:
-            self._begin_turn(prompt, include_attachments=False)
+        self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
 
     def _prompt_gate_events(self) -> tuple[HookEvent, ...]:
         """开轮之前必须同步拿到判定的事件；没有规则时返回空（完全跳过）。
@@ -5176,14 +5175,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             events.append(HookEvent.USER_PROMPT_SUBMIT)
         return tuple(events)
 
-    def _hold_prompt_for_gate(self, prompt: str, events: tuple[HookEvent, ...], draft: str, *, include_attachments=True) -> None:
+    def _hold_prompt_for_gate(self, prompt: str, events: tuple[HookEvent, ...], draft: str, *,
+                              include_attachments=True, extra_context: str = "") -> None:
         """把提交挂起，交 worker 循环判定；结果由 _drain 收回继续。
 
         判定要跑用户脚本，不能在 GUI 线程上等。这里用 run_coroutine_threadsafe
         把判定排到共享 worker 循环上，回调在线程里把结果放进 messages 队列——
         与整轮请求走的是同一条通道，不需要额外线程。
         """
-        self._pending_prompt = (prompt, draft, include_attachments)
+        self._pending_prompt = (prompt, draft, include_attachments, extra_context)
         self.busy = True
         self.send_button.setEnabled(False)
         if HookEvent.USER_PROMPT_SUBMIT in events:
@@ -5223,7 +5223,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._input_changed()
         if pending is None:
             return
-        prompt, draft, include_attachments = pending
+        prompt, draft, include_attachments, *rest = pending
+        extra_context = rest[0] if rest else ""
         if staged is not None:
             if blocked is not None:
                 staged.kind = 'held'
@@ -5247,12 +5248,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._input_changed()
             self._notice(blocked.blocked_result(), error=True)
             return
-        if include_attachments:
-            self._begin_turn(prompt)
-        else:
-            self._begin_turn(prompt, include_attachments=False)
+        self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
 
-    def _begin_turn(self, prompt: str, *, include_attachments=True):
+    def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = ""):
         """实际开一轮：写历史、起后台任务。调用方已决定文本。"""
         prompt_history.append(self.project / ".codepulse", prompt)
         self.prompt_history = prompt_history.load(self.project / ".codepulse")
@@ -5261,11 +5259,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             [{"path": path, "content": content} for path, content in self._attached_files.items()],
             ensure_ascii=False,
         ) if include_attachments and self._attached_files else ""
-        self._turn_attachment_context = (
-            "用户设定的长期任务目标：\n" + self.goal_text + ("\n\n用户添加的文件：\n" + file_context if file_context else "")
-            if self.goal_text else file_context
-        )
-        if self._editing_message is not None:
+        context_parts = []
+        if self.goal_text:
+            context_parts.append("用户设定的长期任务目标：\n" + self.goal_text)
+        if file_context:
+            context_parts.append("用户添加的文件：\n" + file_context)
+        if extra_context:
+            context_parts.append(extra_context)
+        self._turn_attachment_context = "\n\n".join(context_parts)
+        editing_fork = self._editing_message is not None
+        if editing_fork:
             index = self._editing_message.history_index
             original_context = self.conversation.history[index].attachment_context
             if original_context:
@@ -5284,14 +5287,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if not any(message.role == "user" for message in self.conversation.history):
             self._set_chat_title(prompt)
         answering_input = (
-            self._turn_outcome == 'needs_input'
-            or (bool(self.conversation.history)
-                and self.conversation.history[-1].role == 'assistant'
-                and self.conversation.history[-1].turn_status == 'needs_input')
+            not editing_fork
+            and (
+                self._turn_outcome == 'needs_input'
+                or (bool(self.conversation.history)
+                    and self.conversation.history[-1].role == 'assistant'
+                    and self.conversation.history[-1].turn_status == 'needs_input')
+            )
         )
         previous_assistant = (
             next((m for m in reversed(self.transcript.messages) if m.role == 'assistant'), None)
-            if answering_input and self._editing_message is None else None
+            if answering_input else None
         )
         resuming_head = ((previous_assistant.turn_head or previous_assistant)
                          if previous_assistant is not None else None)
@@ -5301,7 +5307,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # and a prompt still waiting at a hook gate keep the project row.
         self._set_chat_mode(True)
         sent = self.conversation.history[-1]
-        row = self._start_message("user", prompt, created_at=sent.created_at, history_index=len(self.conversation.history)-1)
+        row = self._start_message("user", prompt, created_at=sent.created_at,
+                                  history_index=len(self.conversation.history)-1,
+                                  suppress_footer=answering_input)
         row.set_images(sent.images)
         if include_attachments:
             self._attached_files.clear()

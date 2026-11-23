@@ -237,9 +237,11 @@ class DesktopRuns:
         view._view_archive_version = None
         pending = w._pending_prompt
         include_attachments = pending[2] if pending and len(pending) > 2 else True
+        extra_context = pending[3] if pending and len(pending) > 3 else ""
         run = SessionRun(runner, w._current_session_title(), gate={
             "prompt": prompt, "draft": draft,
             "include_attachments": include_attachments,
+            "extra_context": extra_context,
             "files": dict(w._attached_files) if include_attachments else {},
             "images": list(w._attached_images.values()) if include_attachments else [],
             "goal": w.goal_text,
@@ -281,8 +283,14 @@ class DesktopRuns:
         prompt = gate["prompt"]
         files = json.dumps([{"path": path, "content": content}
                             for path, content in gate["files"].items()], ensure_ascii=False) if gate["files"] else ""
-        context = ("用户设定的长期任务目标：\n" + gate["goal"] +
-                   ("\n\n用户添加的文件：\n" + files if files else "")) if gate["goal"] else files
+        context_parts = []
+        if gate["goal"]:
+            context_parts.append("用户设定的长期任务目标：\n" + gate["goal"])
+        if files:
+            context_parts.append("用户添加的文件：\n" + files)
+        if gate.get("extra_context"):
+            context_parts.append(gate["extra_context"])
+        context = "\n\n".join(context_parts)
         if gate["edit"] is not None:
             index = gate["edit"]
             original = controller.conversation.history[index].attachment_context
@@ -322,9 +330,16 @@ class DesktopRuns:
         # run.pending，恢复会话时照常重放；对 None.transcript 取属性才是真事故。
         if page is not None:
             try:
+                from codepulse.desktop.chat.desktop_conversations import is_turn_continuation_user
                 transcript = page.transcript
-                row = transcript.start_message("user", created_at=sent.created_at,
-                                               history_index=len(controller.conversation.history) - 1)
+                history = controller.conversation.history
+                index = len(history) - 1
+                row = transcript.start_message(
+                    "user",
+                    created_at=sent.created_at,
+                    history_index=index,
+                    suppress_footer=is_turn_continuation_user(history, index),
+                )
                 row.append(prompt)
                 row.set_images(sent.images)
                 transcript.start_message("assistant")

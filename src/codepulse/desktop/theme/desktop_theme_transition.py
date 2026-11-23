@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from weakref import WeakSet
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QVariantAnimation
 from PySide6.QtGui import QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+from shiboken6 import isValid
 
 from codepulse.desktop.shell.desktop_window_shape import snap_frame
 from codepulse.desktop.theme import desktop_theme as theme
@@ -152,6 +154,8 @@ class ThemeReveal(QWidget):
         self.radius = 0.
         self.covered = QRegion()
         self.exposed = QRegion()
+        self._opaque_children = []
+        self._deferred_widgets = WeakSet()
         self._finished = False
         self.setGeometry(window.rect())
         self.max_radius = max(math.hypot(corner.x() - self.origin.x(), corner.y() - self.origin.y())
@@ -192,7 +196,56 @@ class ThemeReveal(QWidget):
         covered, exposed = self._regions()
         self.covered = covered
         self.exposed = exposed
+        if covered.isEmpty():
+            # Qt interprets setMask(QRegion()) as clearing the mask, which exposes
+            # the full WA_OpaquePaintEvent overlay while paintEvent clips to
+            # nothing and leaves WA_TranslucentBackground windows at alpha=0.
+            self.clearMask()
+            self.hide()
+            return
         self.setMask(covered)
+
+    def _refresh_opaque_children(self):
+        window = self.parentWidget()
+        if window is None:
+            self._opaque_children = []
+            return
+        self._opaque_children = [
+            child for child in window.findChildren(QWidget)
+            if child is not self and not child.isWindow()
+            and child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        ]
+
+    def _expose_region(self, region):
+        if self._finished or not self.live or region.isEmpty():
+            return
+        window = self.parentWidget()
+        if window is None:
+            return
+        window.update(region)
+        seen = set()
+        for child in (*self._opaque_children, *list(self._deferred_widgets)):
+            if child is self or child in seen or not isValid(child):
+                continue
+            seen.add(child)
+            if child.isWindow() or not child.isVisible():
+                continue
+            is_opaque = child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+            in_deferred = child in self._deferred_widgets
+            if not is_opaque and not in_deferred:
+                continue
+            try:
+                origin = child.mapTo(window, QPoint(0, 0))
+                bounds = child.rect()
+            except RuntimeError:
+                continue
+            local = region.translated(-origin).intersected(bounds)
+            if not local.isEmpty():
+                child.update(local)
+            if in_deferred:
+                area = QRect(origin, bounds.size()).intersected(self.rect())
+                if area.isEmpty() or QRegion(area).subtracted(self.exposed).isEmpty():
+                    self._deferred_widgets.discard(child)
 
     def start(self):
         # 面板/窗口在重贴期间重排，遮罩可能已经被 `finish()` 收掉（Resize）。
@@ -208,6 +261,7 @@ class ThemeReveal(QWidget):
             window = self.parentWidget()
             if window is not None:
                 self.media_rects = tuple(live_media_rects(window))
+            self._refresh_opaque_children()
         if not self.live:
             self.target_snapshot = self.parentWidget().grab()
         self.show()
@@ -216,6 +270,8 @@ class ThemeReveal(QWidget):
         # after the new palette and the overlay's show event have settled.
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._apply_mask()
+        if self.live and not self.exposed.isEmpty():
+            self._expose_region(self.exposed)
         self.animation.start()
 
     def use_live_target(self):
@@ -229,17 +285,20 @@ class ThemeReveal(QWidget):
         # 它们——现算一遍，否则转圈会被旧帧冻到揭示圆扫到为止。
         if window is not None:
             self.media_rects = tuple(live_media_rects(window))
+        self._refresh_opaque_children()
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._apply_mask()
         self._expose_delta(previously_covered)
-        self.update()
+        if not self.covered.isEmpty():
+            self.update()
 
     def set_radius(self, radius):
         previously_covered = self.covered
         self.radius = float(radius)
         self._apply_mask()
         self._expose_delta(previously_covered)
-        self.update()
+        if not self.covered.isEmpty():
+            self.update()
 
     def _expose_delta(self, previously_covered):
         """刚露出来的环让窗口按当前状态补画一圈。
@@ -250,13 +309,13 @@ class ThemeReveal(QWidget):
         """
         if self._finished or not self.live:
             return
-        window = self.parentWidget()
-        if window is not None:
-            newly_exposed = previously_covered - self.covered
-            if not newly_exposed.isEmpty():
-                window.update(newly_exposed)
+        newly_exposed = previously_covered - self.covered
+        if not newly_exposed.isEmpty():
+            self._expose_region(newly_exposed)
 
     def paintEvent(self, event):
+        if self._finished or (self.live and self.covered.isEmpty()):
+            return
         circle = QPainterPath()
         circle.addEllipse(self.origin, self.radius, self.radius)
         with QPainter(self) as painter:
@@ -320,18 +379,26 @@ class ThemeReveal(QWidget):
             rect = event.rect()
             origin = watched.mapTo(self._host, rect.topLeft())
             area = QRect(origin, rect.size()).intersected(self.rect())
-            return not area.isEmpty() and not self.exposed.intersects(area)
+            if not area.isEmpty() and not self.exposed.intersects(area):
+                self._deferred_widgets.add(watched)
+                return True
+            return False
         # UpdateRequest 不带区域：只有控件**整体**都在旧帧底下才敢吃。与洞相交的
         # 大容器（视口等）照常画——它们每帧多画的那点，换来的是圆扫到时
         # 露出来的每一像素都是新鲜的新主题。
         local = watched.mapTo(self._host, QPoint(0, 0))
         area = QRect(local, watched.size()).intersected(self.rect())
-        return not area.isEmpty() and not self.exposed.intersects(area)
+        if not area.isEmpty() and not self.exposed.intersects(area):
+            self._deferred_widgets.add(watched)
+            return True
+        return False
 
     def finish(self):
         if self._finished:
             return
         self._finished = True
+        self._opaque_children.clear()
+        self._deferred_widgets.clear()
         application = QApplication.instance()
         if application is not None:
             application.removeEventFilter(self)

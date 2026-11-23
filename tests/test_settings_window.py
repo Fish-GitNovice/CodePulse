@@ -354,15 +354,21 @@ def test_hiding_the_compact_search_never_strands_an_active_filter(window, monkey
     assert not search.isVisible()
 
 
-def test_hiding_the_compact_search_never_strands_an_active_filter(window, monkeypatch):
-    """窄面板可以把搜索框让给分类标签，但不能把"正在用"的那个也藏了。"""
-    pin_visible_area(monkeypatch, window, (460, 520))
+def test_page_intro_header_aligns_with_content_cards_and_clear_search_button_works(window):
+    """标题列必须与下方卡片左右齐平；无搜索结果页点「清空筛选」可一键还原。"""
     page = open_settings(window)
+    scroll = current_page(page)
+    assert scroll.intro_container.width() == scroll.content.width()
+    intro_left = scroll.intro_container.mapTo(scroll.viewport(), QPoint()).x()
+    content_left = scroll.content.mapTo(scroll.viewport(), QPoint()).x()
+    assert abs(intro_left - content_left) <= 1
+
     search = page.findChild(QLineEdit, 'settingsSearch')
-    assert not search.isVisible()
-    search.setText('字体')
-    page.apply_responsive_nav()
-    assert search.isVisible(), '带着关键字的搜索框被藏掉，过滤结果就没法清空了'
-    search.clear()
-    page.apply_responsive_nav()
-    assert not search.isVisible()
+    search.setText('definitely-no-such-option-xyz')
+    QApplication.processEvents()
+    clear_btn = page.findChild(QPushButton, 'settingsClearSearch')
+    assert clear_btn is not None and clear_btn.isVisible()
+    clear_btn.click()
+    QApplication.processEvents()
+    assert search.text() == ''
+    assert current_page(page) is scroll

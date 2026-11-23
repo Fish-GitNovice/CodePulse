@@ -730,20 +730,27 @@ class ModelsPage:
         self._reveal(panel)
 
     def _reveal(self, widget):
-        """把刚展开的面板滚进视野：列表长的时候它会在屏幕外。"""
-        from PySide6.QtCore import QTimer
+        """把刚展开的面板滚进视野：优先对齐顶部，避免表单过长时顶部模式切换被滚出视口。"""
+        from PySide6.QtCore import QPoint, QTimer
         from PySide6.QtWidgets import QScrollArea
 
         def scroll():
             # 面板可能已经被收起（取消/保存）而 C++ 对象随之销毁。
+            from PySide6.QtCore import QEvent
+            from PySide6.QtWidgets import QApplication
             from shiboken6 import isValid
             if not isValid(widget):
                 return
+            for _ in range(4):
+                QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
             parent = widget.parentWidget()
             while parent is not None and not isinstance(parent, QScrollArea):
                 parent = parent.parentWidget()
-            if parent is not None:
-                parent.ensureWidgetVisible(widget, 0, 12)
+            if parent is not None and parent.widget() is not None:
+                canvas = parent.widget()
+                top_y = widget.mapTo(canvas, QPoint(0, 0)).y()
+                bar = parent.verticalScrollBar()
+                bar.setValue(max(0, min(bar.maximum(), top_y - 12)))
         QTimer.singleShot(0, scroll)
 
     def _on_editor_dialog_closed(self, *_):
