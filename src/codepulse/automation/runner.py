@@ -107,7 +107,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
     from ..permission import PermissionEngine
     from ..memory.instructions import load_instructions
     from ..prompt import build_system_prompt, render_skills_catalog
-    from ..skills import ActiveSkills, Catalog, load_catalog_with_pending
+    from ..skills import ActiveSkills, load_catalog_with_pending
     from ..tool import new_default_registry
     from ..tool.load_skill import LoadSkillTool
     from ..execution import ExecutionJournal, RecoveryBlocked

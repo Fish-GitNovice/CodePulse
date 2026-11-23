@@ -15,7 +15,7 @@ from ..permission.sandbox import PathSandbox
 from .base import BaseTool, MAX_EDIT_BYTES, Result, SandboxViolation, schema
 from ..mutations import BackupError, FileConflict, backup, run_mutation
 from ..document_text import DOCUMENT_SUFFIXES, read_document
-from ..secret_guard import MASK, redact, redact_with_notice
+from ..secret_guard import redact_with_notice
 
 
 def _redact_output(content: str) -> str:

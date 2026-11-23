@@ -28,7 +28,7 @@ from codepulse.desktop.theme.desktop_typography import control_font
 from codepulse.desktop.theme.desktop_ui import (
     ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, ui_font,
 )
-from .surface import ASSETS_DIR, label, paint_lens, paint_panel_surface, permission_icon
+from .surface import label, paint_lens, paint_panel_surface, permission_icon
 
 # 有可发送内容时加深蓝底；空输入等未就绪状态仍使用下方的浅色禁用样式。
 # 浅色档维持原来那枚天蓝；深色档跟着新的中性色板走，用 @accent 的靛蓝，

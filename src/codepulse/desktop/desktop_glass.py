@@ -5725,9 +5725,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if project == self.selected_project:
             return
         if project is None:
-            self.clear_project_selection(silent=True)
+            self.clear_project_selection(silent=True, reveal_in_sidebar=False)
         else:
-            self._set_project(Path(project).resolve(), opened=False, silent=True)
+            self._set_project(Path(project).resolve(), opened=False, silent=True,
+                              reveal_in_sidebar=False)
         if self.selected_project == project:
             self._prepare_new_workspace_session()
 
@@ -5737,7 +5738,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if not selected:
             return
         target = Path(selected).resolve()
-        self._set_project(target, opened=True, silent=True)
+        self._set_project(target, opened=True, silent=True, reveal_in_sidebar=False)
         if self.project == target:
             self._prepare_new_workspace_session()
 
@@ -5923,7 +5924,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             QTimer.singleShot(0, menu, lambda: menu.review_pending(automatic=True))
 
     def _set_project(self, project: Path, *, opened: bool, silent: bool = False,
-                     reveal_in_sidebar: bool = True, for_session: bool = False):
+                     reveal_in_sidebar: bool = False, for_session: bool = False):
         # `opened` 原本决定要不要在输入框里显示「当前工作文件夹」胶囊。那个胶囊已经删掉
         # （它把系统已知的项目回显进输入框，而输入框的内容是要发给 agent 的），所以这个
         # 参数现在不再影响界面；保留签名是因为调用点很多（侧栏 / 顶部菜单 / 测试）。
@@ -5967,10 +5968,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if workspace is not None:
             workspace.sync_context()
         self.project_registry.add(project)
-        # 显式切空间（胶囊选择器、添加空间、项目菜单、「新任务」）才把目标空间
-        # 在空间树里展开——展开态得在 `_refresh_projects()` 之前写进 `expanded`，
-        # 行才能一次建对。打开一条会话不算显式切空间：那条路径传 False，否则
-        # 从「最近」区点别的空间的会话会把上面的项目撑开，把下面整段内容推走。
+        # 选中/切换项目默认不再替用户在左侧空间树里自动展开，保持侧栏原有的折叠态；
+        # 只有显式传入 `reveal_in_sidebar=True` 时才展开并持久化。
         if changed and reveal_in_sidebar:
             navigation = getattr(self, "sidebar_navigation", None)
             if navigation is not None:
@@ -6024,7 +6023,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             elif origin == "current":
                 self._set_status(f"{project.name} 还没有自己的配置，沿用当前模型设置")
 
-    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=True):
+    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False):
         """Leave project chats intact and switch to the separate general workspace.
 
         `reveal_in_sidebar=False` 给**程序性**恢复用（启动时 `project_unselected`

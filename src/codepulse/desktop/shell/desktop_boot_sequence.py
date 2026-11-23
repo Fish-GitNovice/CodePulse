@@ -48,7 +48,7 @@ from pathlib import Path
 
 from codepulse.desktop import ASSETS
 
-from PySide6.QtCore import QEasingCurve, QElapsedTimer, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QImage, QLinearGradient,
     QPainter, QPainterPath, QPen, QPixmap, QRadialGradient,
@@ -699,7 +699,6 @@ class BootSequence(QWidget):
         chrome = self._ease("chrome")
         u = self._u
         ink = palette["ink"]
-        soft = palette["ink_soft"]
         muted = palette["muted"]
 
         # 内框线 + 四角标记

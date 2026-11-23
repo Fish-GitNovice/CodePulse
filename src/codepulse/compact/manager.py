@@ -14,7 +14,6 @@ from ..conversation import Conversation
 from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallStart, ToolCallComplete, stream_request
 from ..llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError
 from .const import (
-    MANUAL_SAFETY_MARGIN,
     RECENT_MESSAGE_MINIMUM,
     RECENT_TOKEN_MINIMUM,
     SUMMARY_MAX_RETRIES,

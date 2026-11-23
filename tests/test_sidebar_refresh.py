@@ -898,6 +898,13 @@ def _seed_default_workspace(client):
     client._settings.setValue(client._project_session_key(general), 'general-10')
     client._refresh_sessions()
     client.sidebar_navigation.select_project(general)
+    # 选中不再自动展开空间树（展开只认点行本身）；这两个用例要量组内列表，
+    # 播种后先显式把默认工作区撑开。
+    navigation = client.sidebar_navigation
+    if not client.project_buttons[general].property('expanded'):
+        client.project_buttons[general].click()
+        QTest.qWait(HeightDisclosure.DURATION + 40)
+        QApplication.processEvents()
     return general
 
 
@@ -2416,8 +2423,8 @@ def test_clicking_recent_row_does_not_unfold_the_space_tree(client, qapp):
     assert group is None or not group.reveal.expanded
 
 
-def test_switching_space_by_gesture_still_unfolds_it(client, qapp):
-    """显式切空间（胶囊选择器 / 添加空间 / 项目菜单）照旧展开目标空间。"""
+def test_selecting_project_does_not_unfold_it_in_sidebar(client, qapp):
+    """通过空间胶囊或项目切换选中项目后，左侧空间树里的该项目保持折叠，不自动打开。"""
     other = _peer_space(client)
     conversation = Conversation()
     conversation.add_user("另一个空间的问题")
@@ -2427,11 +2434,26 @@ def test_switching_space_by_gesture_still_unfolds_it(client, qapp):
     navigation = client.sidebar_navigation
     assert other not in navigation.expanded
 
-    client._set_project(other, opened=True, silent=True)
+    client._select_workspace(other)
     qapp.processEvents()
 
     assert client.project == other
-    assert other in navigation.expanded, "用户自己切过来的空间要展开，才看得见它的会话"
+    assert other not in navigation.expanded, "选中项目后左侧面板里的项目不应该自动展开"
+    assert client.project_buttons[other].property("expanded") is False
+    group = navigation.project_groups.get(other)
+    assert group is None or not group.reveal.expanded
+
+    # 在已选中状态下建新任务，同样不自动撑开左侧项目。
+    navigation.new_chat()
+    qapp.processEvents()
+    assert other not in navigation.expanded
+    assert client.project_buttons[other].property("expanded") is False
+
+    # 用户显式点击左侧项目行本身时，仍可正常手动展开。
+    client.project_buttons[other].click()
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    qapp.processEvents()
+    assert other in navigation.expanded
     assert client.project_buttons[other].property("expanded") is True
 
 
@@ -2447,6 +2469,10 @@ def test_sidebar_and_workspace_picker_have_no_redundant_tooltips(client, qapp):
     conversation.add_user("占位消息")
     save_session(str(other), "tip-chat", conversation, title="占位会话")
     client._refresh_sessions()
+    # 侧栏重建被合并到 16ms 定时器上，等它落位再取按钮。
+    deadline = monotonic() + 2
+    while client.sidebar_navigation._project_refresh_timer.isActive() and monotonic() < deadline:
+        QTest.qWait(10)
     qapp.processEvents()
 
     assert client.project_buttons[general].toolTip() == ""

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import NamedTuple
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QCursor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QFrame, QLayout
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -983,9 +983,6 @@ class SidebarNavigation:
         if toggle:
             self._toggle_project(project)
             return
-        self.collapsed_projects.discard(project)
-        self.expanded.add(project)
-        self.save_expanded()
         switched = project != w.project
         if switched:
             # `_set_project` 已经把空间上次的会话、草稿恢复回来了。这里再调一次
@@ -1083,9 +1080,6 @@ class SidebarNavigation:
         """
         w = self.w
         self._hide_session_card()
-        self.collapsed_projects.discard(project)
-        self.expanded.add(project)
-        self.save_expanded()
         if project != w.project:
             if project == w._general_project:
                 w.clear_project_selection()
@@ -1138,9 +1132,6 @@ class SidebarNavigation:
         except OSError as exc:
             w._set_status(f"无法创建新任务：{exc}")
             return
-        if w.selected_project is not None:
-            self.expanded.add(w.project)
-            self.save_expanded()
         w._set_chat_title("新任务")
         w._remember_project_view()
         w._refresh_sessions()
