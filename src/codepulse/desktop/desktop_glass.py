@@ -603,6 +603,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.chat_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.chat_title.setMinimumWidth(0)
         self.chat_title.setMaximumWidth(380)
+        self.chat_title.hide()
         heading.addWidget(self.chat_title)
         heading.addStretch(1)
         top.insertWidget(1, self.conversation_header, 1)
@@ -1376,6 +1377,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             workspace.sync_context()
         self.welcome.setVisible(not active)
         self.transcript.setVisible(active)
+        self.chat_title.setVisible(active)
         picker = getattr(self, "workspace_picker", None)
         if picker is not None:
             if not active:

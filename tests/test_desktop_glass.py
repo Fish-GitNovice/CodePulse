@@ -1730,6 +1730,7 @@ def test_topbar_breadcrumb_removed_and_sidebar_toggle_remains_usable(window):
     assert window.side_toggle.toolTip() == "展开 / 收起导航 · Ctrl+\\"
     assert not hasattr(window, "crumb_project")
     assert window.chat_title.text() == "新会话"
+    assert window.chat_title.isHidden()
     assert not window.busy
 
     window.side_toggle.click()
@@ -2237,6 +2238,7 @@ def test_history_restore_and_new_chat(window):
     window._open_selected_session(window.sessions_box.item(0))
     assert window.session_id == "saved"
     assert window.chat_title.text() == "已保存的会话"
+    assert window.chat_title.isVisible()
     assert "之前的回答" in window.transcript.toPlainText()
     assert_composer_visible(window)
     window.new_chat()
@@ -2244,6 +2246,7 @@ def test_history_restore_and_new_chat(window):
     assert window.welcome.isVisible()
     assert window.transcript.isHidden()
     assert window.chat_title.text() == "新会话"
+    assert window.chat_title.isHidden()
     window.sessions_box.clear()
     window._open_session_by_id("saved")
     assert window.chat_title.text() == "已保存的会话"

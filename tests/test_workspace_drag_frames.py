@@ -254,6 +254,7 @@ def center_y(widget, rect=None):
 @pytest.mark.parametrize('size', [13, 14, 16, 18])
 def test_headers_and_toolbar_controls_share_vertical_centers_at_every_font_size(window, mode, size):
     _, workspace = open_workspace(window)
+    window._set_chat_mode(True)
     workspace.open_in_browser()
     workspace.tabs.setTabText(0, 'DeepSeek 浏览器')
     workspace.new_tab()
