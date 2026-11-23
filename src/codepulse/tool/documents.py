@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 from io import BytesIO
+from threading import Event
 from typing import Any
 
 from ..llm import ImageBlock
@@ -27,7 +28,7 @@ class ReadDocumentImage(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         path = self.path(args['path'])
-        def read(cancelled):
+        def read(cancelled: Event) -> Result:
             from ..document_images import document_image
             image, label = document_image(path, args.get('index', 1), cancelled, args.get('mode', 'page'))
             try:

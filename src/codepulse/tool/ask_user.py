@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import json
 
+from collections.abc import Sequence
+from typing import Any
+
+from ..llm import Message
 from .base import Result
 
 
@@ -12,11 +16,11 @@ MAX_QUESTION_CHAIN = 2
 _CHAIN_SCAN_LIMIT = 60
 
 
-def _normalized(text) -> str:
+def _normalized(text: object) -> str:
     return ' '.join(str(text).split()).casefold()
 
 
-def asked_in_chain(history) -> list[str]:
+def asked_in_chain(history: Sequence[Message]) -> list[str]:
     """当前任务里已经问过的问题（同一件事不该问第二遍）。
 
     任务链靠 `turn_status` 划界：一路往回收，遇到已收尾的回合就停。要注意
@@ -77,7 +81,7 @@ class AskUser:
     requires_permission = False
     is_system = True
 
-    async def execute(self, args):
+    async def execute(self, args: str | dict[str, Any]) -> Result:
         from ..agent.context import current_caller
         from ..agent.decision import Clarification
         try:

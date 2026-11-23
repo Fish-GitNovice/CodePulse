@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..permission.sandbox import PathSandbox
 from .base import BaseTool, MAX_EDIT_BYTES, Result, SandboxViolation, schema
 from ..mutations import BackupError, FileConflict, backup, run_mutation
 from ..document_text import DOCUMENT_SUFFIXES, read_document
@@ -57,7 +58,7 @@ class ReadFile(BaseTool):
         "column": {"type": "string", "description": "stat查询的列名，必须与唯一的表头精确匹配；该列所有非空记录都必须是有限数值。"},
     })
 
-    def __init__(self, cwd: Path | str, sandbox=None) -> None:
+    def __init__(self, cwd: Path | str, sandbox: PathSandbox | None = None) -> None:
         super().__init__(cwd, sandbox)
         # 会话级读取记录：路径 -> (文件戳, 起始行, 结束行, 是否完整, 时间)。
         # 模型忘了自己读过、或探索阶段来回翻同一个文件时，直接提示而不是
@@ -237,7 +238,7 @@ class ReadFile(BaseTool):
         return Result(json.dumps(payload, ensure_ascii=False))
 
     @staticmethod
-    def _read_document(path, offset: int, limit: int) -> Result:
+    def _read_document(path: Path, offset: int, limit: int) -> Result:
         try:
             document = read_document(path)
         except ValueError as exc:
@@ -277,7 +278,7 @@ class WriteFile(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         path = self.path(args["path"])
-        def write(operation, history) -> Result:
+        def write(operation: Any, history: Any) -> Result:
             if path.is_dir():
                 return Result('目标是目录而非文件，不能覆盖写入：' + str(args['path']), True, 'is_a_directory')
             data = args["content"].encode("utf-8")
@@ -319,7 +320,7 @@ class EditFile(BaseTool):
         if not args["old_string"]:
             return Result("old_string 不能为空", True, "invalid_arguments")
         path = self.path(args["path"])
-        def edit(operation, history) -> Result:
+        def edit(operation: Any, history: Any) -> Result:
             if path.is_dir():
                 return Result('目标是目录而非文件，不能编辑：' + str(args['path']), True, 'is_a_directory')
             with path.open("rb") as handle:

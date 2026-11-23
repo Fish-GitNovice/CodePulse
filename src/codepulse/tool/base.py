@@ -37,7 +37,7 @@ class Result:
     # Successful read snapshot captured atomically by ReadFile, never serialized.
     file_snapshot: tuple[str, str] | None = field(default=None, repr=False)
     image: ImageBlock | None = field(default=None, repr=False)
-    verification: dict | None = field(default=None, repr=False)
+    verification: dict[str, Any] | None = field(default=None, repr=False)
 
     def to_content(self) -> str:
         """发给模型的统一结果；失败标记在三个协议下均不会丢失。

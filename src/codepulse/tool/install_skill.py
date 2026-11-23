@@ -17,13 +17,13 @@ from .base import Result, schema
 # 使用点，与 desktop_glass 对同一重依赖的处理一致（2026-11-19 性能审计 P-2）。
 
 
-def _default_skills_dir():
+def _default_skills_dir() -> Path:
     from ..skills.install import default_skills_dir
 
     return default_skills_dir()
 
 
-def _install_from_url(*args, **kwargs):
+def _install_from_url(*args: Any, **kwargs: Any) -> Any:
     from ..skills.install import install_from_url
 
     return install_from_url(*args, **kwargs)
@@ -50,6 +50,8 @@ class InstallSkillTool:
         try:
             if isinstance(args, str):
                 args = json.loads(args or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("参数必须是 JSON 对象")
             source = args.get("source")
             if not isinstance(source, str) or not source.strip():
                 raise ValueError("参数 source 必须为非空字符串")

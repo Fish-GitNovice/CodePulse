@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from .errors import AutomationError, AutomationPreconditionError
 
 
-def http_url(value):
+def http_url(value: str) -> str:
     try:
         parsed = urlsplit(value)
         if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password

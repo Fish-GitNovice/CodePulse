@@ -82,7 +82,7 @@ class Registry:
         self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
         self._tools: dict[str, Tool] = {}
         self._disabled: set[str] = set()
-        self._validators = {}
+        self._validators: dict[str, tuple[str, Any]] = {}
 
     def register(self, tool: Tool) -> None:
         if tool.name in self._tools:
@@ -260,20 +260,20 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(Deliver(root, sandbox=registry.sandbox))
     registry.register(StartPreview(root, sandbox=registry.sandbox))
-    for cls in (VerifyTask, TaskExecutions, ContinueTask):
-        registry.register(cls(root, sandbox=registry.sandbox))
+    for task_cls in (VerifyTask, TaskExecutions, ContinueTask):
+        registry.register(task_cls(root, sandbox=registry.sandbox))
     registry.register(GenerateImage(root, sandbox=registry.sandbox))
     registry.register(GenerateVideo(root, sandbox=registry.sandbox))
     registry.register(Bash(root, sandbox=registry.sandbox, timeout=bash_timeout))
     registry.register(TerminalScreenshot(root, sandbox=registry.sandbox))
     for tool in git_tools(root, registry.sandbox):
         registry.register(tool)
-    for cls in (Glob, Grep):
-        registry.register(cls(root, sandbox=registry.sandbox))
+    for search_cls in (Glob, Grep):
+        registry.register(search_cls(root, sandbox=registry.sandbox))
     registry.register(AskUser())
     registry.register(UpdatePlan())
-    for cls in (WebSearch, WebFetch, GetWeather):
-        registry.register(cls(root, sandbox=registry.sandbox))
-    for cls in (Browser, BrowserSnapshot, Schedule, ScheduleList):
-        registry.register(cls(root, sandbox=registry.sandbox))
+    for network_cls in (WebSearch, WebFetch, GetWeather):
+        registry.register(network_cls(root, sandbox=registry.sandbox))
+    for automation_cls in (Browser, BrowserSnapshot, Schedule, ScheduleList):
+        registry.register(automation_cls(root, sandbox=registry.sandbox))
     return registry

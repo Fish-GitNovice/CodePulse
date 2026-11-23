@@ -10,8 +10,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from typing import TYPE_CHECKING
+
 from ..skills import ActiveSkills, Catalog, fresh_body
 from ..skills.types import SkillSource
+
+if TYPE_CHECKING:  # pragma: no cover
+    from . import Registry
 from .base import Result, schema
 from .skill_tool import SkillTool
 
@@ -27,7 +32,7 @@ class LoadSkillTool:
     read_only = True
     is_system = True
 
-    def __init__(self, catalog: Catalog, active: ActiveSkills, registry) -> None:
+    def __init__(self, catalog: Catalog, active: ActiveSkills, registry: Registry) -> None:
         self.catalog = catalog
         self.active = active
         self.registry = registry
@@ -46,6 +51,8 @@ class LoadSkillTool:
         try:
             if isinstance(args, str):
                 args = json.loads(args or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("参数必须是 JSON 对象")
             name = args.get("name")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("参数 name 必须为非空字符串")

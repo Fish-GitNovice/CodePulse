@@ -6,15 +6,19 @@ import atexit
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+from io import BytesIO
+from os import PathLike
+from typing import BinaryIO
 from pathlib import Path
 import threading
+from typing import Any
 from urllib.parse import quote
 from urllib.request import build_opener, ProxyHandler, Request
 
 from .base import BaseTool, Result, SandboxViolation, schema
 
 
-def validate_preview_path(args):
+def validate_preview_path(args: object) -> None:
     if (not isinstance(args, dict) or set(args) != {'path'}
             or not isinstance(args['path'], str) or not args['path'].strip()
             or any(char in args['path'] for char in '\r\n\x00')
@@ -23,7 +27,7 @@ def validate_preview_path(args):
 
 
 class _Handler(SimpleHTTPRequestHandler):
-    def log_message(self, *args):
+    def log_message(self, *args: Any) -> None:
         pass
 
     # 预览服务的根是"入口 HTML 所在的整个目录"（2026-11-17 审计 P2-10），
@@ -40,7 +44,7 @@ class _Handler(SimpleHTTPRequestHandler):
         '.csv', '.md', '.vtt',
     })
 
-    def handle_one_request(self):
+    def handle_one_request(self) -> None:
         try:
             super().handle_one_request()
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
@@ -48,7 +52,7 @@ class _Handler(SimpleHTTPRequestHandler):
             # 就断了。这不是服务端错误，别把 traceback 打到宿主控制台。
             self.close_connection = True
 
-    def _host_allowed(self):
+    def _host_allowed(self) -> bool:
         """只接受直接访问本机地址的请求。
 
         服务已经绑在 127.0.0.1，但这拦不住 DNS 重绑定：恶意页面把自己的域名
@@ -61,11 +65,11 @@ class _Handler(SimpleHTTPRequestHandler):
             return True
         return (self.headers.get('Host') or '').strip().lower() in allowed
 
-    def list_directory(self, path):
+    def list_directory(self, path: str | PathLike[str]) -> BytesIO | None:
         self.send_error(403, 'Directory listing is disabled')
         return None
 
-    def send_head(self):
+    def send_head(self) -> BytesIO | BinaryIO | None:
         # GET 与 HEAD 都汇到这里，Host 校验放在唯一入口上。
         if not self._host_allowed():
             self.send_error(403, 'Host not allowed')
@@ -86,7 +90,7 @@ class _Handler(SimpleHTTPRequestHandler):
             return None
         return super().send_head()
 
-    def end_headers(self):
+    def end_headers(self) -> None:
         self.send_header('Cache-Control', 'no-store')
         # 一律限本源：预览页不需要出网，connect-src 'self' 掐断 fetch/XHR 外带，
         # default-src 'self' 掐断 <img>/<script> 指向第三方（外带通道的最后一环）。
@@ -100,11 +104,11 @@ class _Handler(SimpleHTTPRequestHandler):
 
 
 class StaticPreviews:
-    def __init__(self):
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._servers = {}
+        self._servers: dict[Path, tuple[ThreadingHTTPServer, threading.Thread]] = {}
 
-    def start(self, entry):
+    def start(self, entry: Path) -> dict[str, Any]:
         root = entry.parent
         with self._lock:
             item = self._servers.get(root)
@@ -116,7 +120,7 @@ class StaticPreviews:
                 server.daemon_threads = True
                 # 端口是动态分配的，白名单只能在绑定之后算。两个名字都要：
                 # 探活与 open_preview 用 127.0.0.1，用户手敲地址常用 localhost。
-                server.allowed_hosts = {
+                server.allowed_hosts = {  # type: ignore[attr-defined]
                     f'127.0.0.1:{server.server_port}',
                     f'localhost:{server.server_port}',
                 }
@@ -133,7 +137,7 @@ class StaticPreviews:
         return {'status': 'ready', 'url': url, 'path': str(entry), 'reused': reused,
                 'scope': '静态文件服务已探活；尚未进行页面交互或视觉验收'}
 
-    def close(self):
+    def close(self) -> None:
         with self._lock:
             items, self._servers = list(self._servers.values()), {}
         for server, thread in items:
@@ -155,7 +159,7 @@ class StartPreview(BaseTool):
                    '仅支持静态 HTML；Vite/Next 等已有开发服务应按项目命令启动并探活。')
     parameters = schema(['path'], path='项目中 HTML 入口文件路径')
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         validate_preview_path(args)
         entry = self.path(args['path'])
         if not self.sandbox.contains(entry.parent):

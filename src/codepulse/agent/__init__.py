@@ -23,7 +23,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, cast
 from collections.abc import Collection, Sequence
 
 from ..conversation import Conversation
@@ -64,6 +64,7 @@ from .repair_guard import RepairGuard
 from .plan import PlanDoc, PlanStore
 from .reply_review import review_reply, review_visible_chars
 from .spec_check import audit as audit_spec, checklist_reminder, extract_constraints, snapshot_workspace_files
+from ..skills import ActiveSkills
 from .steering import SteeringInbox, SteerResult, wrap_steering_content
 from ..request_trace import TurnTrace
 from ..mutations import mutation_history
@@ -266,13 +267,6 @@ class _Response:
     thinking: list[ThinkingBlock] = field(default_factory=list)
     end: StreamEnd | None = None
     visible_chars: int = 0
-
-
-class ActiveSkills(Protocol):
-    """激活中的 Skill 集合（duck 类型，见 skills.active）：条目可为映射或具名元组。"""
-
-    def prompt_entries(self) -> Sequence[Any]: ...
-    def snapshot(self) -> Sequence[Any]: ...
 
 
 class Agent:
@@ -1325,7 +1319,7 @@ class Agent:
             history[-1] = replace(history[-1], turn_status=status)
             conv.replace_messages(history)
 
-    async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncIterator[Event]:
+    async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncGenerator[Event, None]:
         budget = TurnBudget(self.turn_limits)
         # Never leave a timeout active across yield: it would cancel UI work in
         # the consumer's task. Cancellation still drains tools and repairs history.

@@ -1,9 +1,12 @@
 """Generate and publish one video through a configured remote ComfyUI workflow."""
 import json
+from pathlib import Path
+from typing import Any
 
 from ..comfyui_presets import MAX_COMFY_TIMEOUT, MAX_STEPS
 from ..config import ConfigError
 from ..mutations import BackupError, backup, run_mutation
+from ..permission.sandbox import PathSandbox
 from .base import BaseTool, Result, schema
 
 
@@ -40,14 +43,14 @@ class GenerateVideo(BaseTool):
         "type": "integer", "minimum": 1, "maximum": MAX_STEPS,
         "description": "可选的 MiniMax 采样步数，覆盖设置和默认档位，按用户要求传；步数越多通常越慢。"}
 
-    def __init__(self, cwd, sandbox=None, *, config_path=None):
+    def __init__(self, cwd: str | Path, sandbox: PathSandbox | None = None, *, config_path: str | Path | None = None) -> None:
         super().__init__(cwd, sandbox)
         self.config_path = config_path
         self.user_config = None
         self.fallback_config = None
         self.trust_path = None
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         # 与生图同理：视频生成是低频重操作，ComfyUI 客户端与 httpx 只在真正
         # 调用时加载，不让一个登记动作拖慢启动。
         from ..comfyui_video import (VIDEO_SUFFIXES, generate_video, load_video_config,
@@ -64,7 +67,8 @@ class GenerateVideo(BaseTool):
             return Result("目标视频文件名已存在，请使用新的文件名。", True, "file_exists")
         try:
             if self.config_path:
-                config_path, fallbacks = self.config_path, ()
+                config_path = self.config_path
+                fallbacks: list[Path] = []
             else:
                 # 工作流留在主配置里；地址被信任门忽略时，允许顺着候选清单借一条
                 # 用户自己写过的地址，别让第一次调用就死在「没有地址」上。
@@ -83,7 +87,7 @@ class GenerateVideo(BaseTool):
                                                  duration_seconds=duration, **options)
             # Re-resolve after the network wait, including the actual container suffix.
             path = self.path(str(path.with_suffix(suffix)))
-            def publish(operation, history):
+            def publish(operation: Any, history: Any) -> None:
                 if path.exists():
                     raise FileExistsError(path)
                 backup(history, path)

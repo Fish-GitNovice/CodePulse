@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from collections.abc import Mapping, Sequence
+from typing import Any
 import json
 import time
 from threading import Lock
@@ -19,16 +21,16 @@ FORECAST_API = "https://api.open-meteo.com/v1/forecast"
 MODELS = (("ecmwf_ifs025", "ECMWF"), ("gfs_seamless", "GFS"), ("icon_seamless", "ICON"))
 DAILY_VARS = ("weather_code", "temperature_2m_min", "temperature_2m_max", "precipitation_probability_max")
 SOURCE_TIMEOUT = 8.0
-_CACHE = {}
+_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _CACHE_LOCK = Lock()
-WMO_CODES = {0: "晴", 1: "基本晴", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇",
+WMO_CODES: dict[float, str] = {0: "晴", 1: "基本晴", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇",
              51: "小毛毛雨", 53: "毛毛雨", 55: "较强毛毛雨", 56: "轻微冻毛毛雨", 57: "冻毛毛雨",
              61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "强冻雨",
              71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒", 80: "小阵雨", 81: "阵雨", 82: "强阵雨",
              85: "小阵雪", 86: "强阵雪", 95: "雷暴", 96: "雷暴伴冰雹", 99: "强雷暴伴冰雹"}
 
 
-def _median(values):
+def _median(values: Sequence[float]) -> float:
     ordered = sorted(values)
     middle = len(ordered) // 2
     if len(ordered) % 2:
@@ -36,12 +38,12 @@ def _median(values):
     return (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def _readings(daily, index):
+def _readings(daily: dict[str, Any], index: int) -> dict[str, dict[str, float]]:
     """取某一天各模式的读数；没有模式后缀时按单模式返回（兼容 best_match 响应）。"""
-    readings = {}
+    readings: dict[str, dict[str, float]] = {}
     suffixed = any(f'{name}_{model}' in daily for model, _ in MODELS for name in DAILY_VARS)
     for model, label in (MODELS if suffixed else ((None, 'best_match'),)):
-        row = {}
+        row: dict[str, float] = {}
         for name in DAILY_VARS:
             series = daily.get(f'{name}_{model}' if model else name)
             raw = series[index] if isinstance(series, list) and index < len(series) else None
@@ -55,7 +57,7 @@ def _readings(daily, index):
     return readings
 
 
-def _agreement(readings):
+def _agreement(readings: Mapping[str, Mapping[str, float]]) -> tuple[str, float]:
     if len(readings) < 2:
         return "单一模式", 0
     high = [row["temperature_2m_max"] for row in readings.values()]
@@ -70,13 +72,13 @@ def _agreement(readings):
     return "低", spread_temp
 
 
-def _merge_day(readings, date):
+def _merge_day(readings: Mapping[str, Mapping[str, float]], date: str) -> dict[str, Any]:
     """以中位数作结论，天气现象取多数；分歧大时附各模式读数。"""
     codes = [row["weather_code"] for row in readings.values()]
     # 稳定排序：票数相同时保留 MODELS 顺序里靠前的模式（ECMWF 优先）。
     code = sorted(codes, key=lambda item: -codes.count(item))[0]
     verdict, spread = _agreement(readings)
-    day = {"日期": date, "天气": WMO_CODES.get(code, "未知"),
+    day: dict[str, Any] = {"日期": date, "天气": WMO_CODES.get(code, "未知"),
            "最低气温°C": round(_median([row["temperature_2m_min"] for row in readings.values()]), 1),
            "最高气温°C": round(_median([row["temperature_2m_max"] for row in readings.values()]), 1),
            "模式一致性": verdict}
@@ -93,7 +95,7 @@ def _merge_day(readings, date):
     return day
 
 
-async def _get_json(url, params):
+async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
     # Fixed provider endpoints only; bounded cache also respects MET's Expires.
     import httpx
     key = (url, urlencode(params))
@@ -101,7 +103,7 @@ async def _get_json(url, params):
         cached = _CACHE.get(key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-    last_error = None
+    last_error: httpx.HTTPError | None = None
     for trust_env in (False, True):
         try:
             async with httpx.AsyncClient(timeout=3.5, trust_env=trust_env,
@@ -126,23 +128,26 @@ async def _get_json(url, params):
                 return data
         except httpx.TransportError as exc:
             last_error = exc
-    raise last_error
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError('天气服务未能建立连接')
 
 
-def _today():
+def _today() -> date:
     return datetime.now(CHINA_TIME).date()
 
 
-async def _bounded_json(url, params):
+async def _bounded_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
     # Includes both connection plans and response parsing, not just socket IO.
     return await asyncio.wait_for(_get_json(url, params), SOURCE_TIMEOUT)
 
 
-def _open_meteo(data, location, today):
+def _open_meteo(data: dict[str, Any], location: Mapping[str, Any], today: date) -> tuple[dict[str, dict[str, Any]], list[str]]:
     if 'latitude' in data and not nearby(data.get('latitude'), data.get('longitude'), location):
         raise ValueError('返回位置与目标城市不符')
     daily = data.get('daily') or {}
-    days, used = {}, []
+    days: dict[str, dict[str, Any]] = {}
+    used: list[str] = []
     for index, day in enumerate(daily.get('time') or []):
         if not in_horizon(day, today):
             continue
@@ -153,12 +158,12 @@ def _open_meteo(data, location, today):
     return days, used
 
 
-def _current(name, data):
+def _current(name: str, data: dict[str, Any]) -> dict[str, Any] | None:
     if name == 'Open-Meteo':
         # A multi-model response may only expose suffixed current variables.
         current = data.get('current') or {}
         suffix = next((f'_{model}' for model, _ in MODELS if f'temperature_2m_{model}' in current), '')
-        return current_reference(name, current.get('time'), [
+        return current_reference(name, current.get('time') or '', [
             (label, current.get(key + suffix), low, high) for label, key, low, high in (
                 ('气温°C', 'temperature_2m', -100, 100), ('湿度%', 'relative_humidity_2m', 0, 100),
                 ('风速km/h', 'wind_speed_10m', 0, 500), ('风向角度', 'wind_direction_10m', 0, 360))])
@@ -190,11 +195,11 @@ def _current(name, data):
         ('风向角度', details.get('wind_from_direction'), 0, 360)])
 
 
-async def _provider(name, url, params, location, today):
+async def _provider(name: str, url: str, params: dict[str, Any], location: Mapping[str, Any], today: date) -> dict[str, Any]:
     import httpx
     try:
         data = await _bounded_json(url, params)
-        used = []
+        used: list[str] = []
         if name == 'Open-Meteo':
             days, used = _open_meteo(data, location, today)
         else:
@@ -216,7 +221,7 @@ async def _provider(name, url, params, location, today):
         return {'name': name, 'error': 'invalid_data'}
 
 
-async def _air_quality(location):
+async def _air_quality(location: Mapping[str, Any]) -> dict[str, Any] | None:
     import httpx
     params = {'latitude': location['latitude'], 'longitude': location['longitude'],
               'current': 'us_aqi,pm2_5', 'timezone': 'Asia/Shanghai', 'domains': 'cams_global', 'forecast_days': 1}
@@ -225,7 +230,7 @@ async def _air_quality(location):
         if not nearby(data.get('latitude'), data.get('longitude'), location):
             return None
         current = data.get('current') or {}
-        row = current_reference('Open-Meteo / CAMS', current.get('time'), [
+        row = current_reference('Open-Meteo / CAMS', current.get('time') or '', [
             ('US AQI', current.get('us_aqi'), 0, 1000), ('PM2.5 μg/m³', current.get('pm2_5'), 0, 5000)])
         if not row:
             return None
@@ -258,7 +263,7 @@ class GetWeather(BaseTool):
     parameters = schema(["city"], city="用户原文的中国城市名，如玉林", province="可选省份，如广西",
                         location_id="有多个真实候选时，可传入返回的地点标识")
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         import httpx
         city = args["city"].strip()
         province = args.get("province", "").strip()
@@ -300,8 +305,8 @@ class GetWeather(BaseTool):
                 code = 'network_timeout' if all(result.get('error') == 'timeout' for result in results) else 'weather_data_unavailable'
                 return Result(json.dumps({'status': 'unavailable', 'message': '所有天气来源暂不可用，未生成天气结论。',
                                           '失败来源': results}, ensure_ascii=False), True, code)
-            used = next((result['models'] for result in available if result['name'] == 'Open-Meteo'), [])
-            payload = {"status": "ok", "地点": "".join(str(location.get(k, "")) for k in ("admin1", "name")),
+            used: list[str] = next((result['models'] for result in available if result['name'] == 'Open-Meteo'), [])
+            payload: dict[str, Any] = {"status": "ok", "地点": "".join(str(location.get(k, "")) for k in ("admin1", "name")),
                        'timezone': 'Asia/Shanghai', 'retrieved_at': datetime.now(timezone.utc).isoformat(),
                        '天气来源数量': len(available), '成功天气来源': [result['name'] for result in available],
                        '失败天气来源': [{result['name']: result['error']} for result in results if 'error' in result],

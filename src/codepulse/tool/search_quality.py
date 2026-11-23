@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import re
+from typing import Any
 import unicodedata
 
 from ..entities import mentions
@@ -62,7 +63,7 @@ def terms(query: str) -> list[str]:
 def focus_from_query(query: str, explicit: str = '') -> str:
     if explicit:
         return explicit.strip()
-    quoted = re.findall(r'["“「]([^"”」]{2,80})["”」]', query)
+    quoted: list[str] = re.findall(r'["“「]([^"”」]{2,80})["”」]', query)
     for value in quoted:
         if not is_date_focus(value):
             return value.strip()
@@ -71,7 +72,8 @@ def focus_from_query(query: str, explicit: str = '') -> str:
     counts = Counter(re.findall(r'[a-zA-Z0-9_+.-]+|[\u3400-\u9fff]+', query))
     repeated = [word for word, count in counts.items() if count > 1 and normalize(word) not in GENERIC
                 and not word.isdigit() and not is_date_focus(word) and 1 < len(word) <= 80]
-    return max(repeated, key=counts.get) if repeated else ''
+    # counts 的键即 repeated 的来源，用下标取值让 max 的 key 有精确类型。
+    return max(repeated, key=lambda word: counts[word]) if repeated else ''
 
 
 def rewrite_queries(query: str, focus: str = '') -> list[str]:
@@ -139,7 +141,7 @@ def excerpt_around(text: str, focus: str, width: int) -> str:
     return flat[:width]
 
 
-def select_relevant(results: list[dict], query: str, focus: str = '') -> tuple[list[dict], int]:
+def select_relevant(results: list[dict[str, Any]], query: str, focus: str = '') -> tuple[list[dict[str, Any]], int]:
     keywords = terms(query)
     # 没有核心名称时，只命中一个词就收货等于把“OpenAI 招生页”当成
     # “OpenAI 最新模型发布说明”。内容词多于两个时至少要求命中两个。

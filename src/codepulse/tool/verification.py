@@ -5,6 +5,10 @@ import json
 
 from .base import BaseTool, Result, SandboxViolation
 from .background import _background
+from collections.abc import Callable
+from threading import Event
+from typing import Any
+from pathlib import Path
 from ..automation.specs import BROWSER_READ_SCHEMA
 
 
@@ -39,7 +43,7 @@ class VerifyTask(BaseTool):
                 'tool_id': {'type': 'string', 'description': '可选：将文件或页面条件关联到实际产生该成果的已成功工具步骤 ID；tool_result 与 ui 必填（tool_result 须同时提供非空 contains）'},
             }}}}}
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         from ..agent.context import current_caller
         caller = current_caller()
         reports = []
@@ -68,7 +72,7 @@ class VerifyTask(BaseTool):
                             raise SandboxViolation('当前工具或权限范围不允许读取这个文件')
                     else:
                         path = self.path(check['path'])
-                    def inspect_file(cancelled):
+                    def inspect_file(cancelled: Event) -> Any:
                         if kind == 'presentation':
                             from ..presentation_validation import check_presentation
                             return check_presentation(path, check.get('rules'), check.get('slide'), cancelled)
@@ -128,7 +132,7 @@ class VerifyTask(BaseTool):
                         raise ValueError('UI 证据必须来自实际 run 测试，不接受文件写入或结构检查')
                     from ..ui_quality import ui_test_evidence
                     from .ctx import resolve_path
-                    def resolve_screenshot(value):
+                    def resolve_screenshot(value: str) -> Path:
                         path = self.sandbox.resolve(resolve_path(value))
                         agent = caller[0]
                         if (not agent._tool_allowed('read') or (agent.tool_filter and not agent.tool_filter('read'))
@@ -138,7 +142,7 @@ class VerifyTask(BaseTool):
                     evidence = await _background(lambda cancelled: ui_test_evidence(record, resolve_screenshot))
                     passed = True
                 else:
-                    if caller is None or not check.get('tool_id') or not check.get('contains'):
+                    if caller is None or not check.get('tool_id') or not check.get('contains') or record is None:
                         raise ValueError('需要已执行的 tool_id 和要核对的具体结果 contains')
                     content = record.content
                     try:

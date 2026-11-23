@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from .base import BaseTool, Result, schema
@@ -32,7 +33,7 @@ class Deliver(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..agent.context import current_caller
         caller = current_caller()
-        def declare(cancelled) -> Result:
+        def declare(cancelled: Event) -> Result:
             # 不走沙箱：成品常在项目外（如桌面上的作业），登记也不受目录限制。
             raw = resolve_path(args["path"])
             candidate = Path(raw).expanduser()

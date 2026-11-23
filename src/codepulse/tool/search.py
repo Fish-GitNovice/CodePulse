@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from collections import deque
 from collections.abc import Iterator, Iterable
+from typing import Any
 from dataclasses import dataclass, field
 from time import monotonic
 from pathlib import Path
@@ -189,7 +190,7 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
     # Spooling bounds Python memory and keeps directory traversal out of the UI.
     try:
         with tempfile.TemporaryFile() as output:
-            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
             result = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
                                     stdout=output, stderr=subprocess.DEVNULL, timeout=min(5, max(.01, budget.deadline - monotonic())) if budget else 5,
                                     env=inspection_environment(), **options)
@@ -267,7 +268,7 @@ class Glob(BaseTool):
         return await asyncio.to_thread(self._search, root, args["pattern"])
 
     def _search(self, root: Path, pattern: str) -> Result:
-        results = []
+        results: list[str] = []
         clipped = False
         budget = ScanBudget()
         directory = root.is_dir()
@@ -337,7 +338,7 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
         # 结果路径的展示基准（当前工作目录）；直接调用 grep_sync 的测试与
         # 旧调用方不带该键，回退绝对路径。
         base = Path(args["base"]) if args.get("base") else None
-        results = []
+        results: list[str] = []
         clipped = False
         skipped = 0
         decode_errors = 0

@@ -8,7 +8,7 @@ from .search import grep_sync
 from .search_worker import MAX_PACKET_BYTES
 
 
-def serve():
+def serve() -> None:
     while raw := sys.stdin.buffer.readline(MAX_PACKET_BYTES + 1):
         if len(raw) > MAX_PACKET_BYTES or not raw.endswith(b'\n'):
             return

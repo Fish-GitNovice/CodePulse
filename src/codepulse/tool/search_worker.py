@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 
 from ..child_env import filtered_environment
 from .base import Result
@@ -20,7 +21,7 @@ from .base import Result
 MAX_PACKET_BYTES = 8 * 1024 * 1024
 
 
-def _kill(process):
+def _kill(process: subprocess.Popen[Any] | None) -> None:
     if process is not None and process.poll() is None:
         try:
             process.kill()
@@ -28,7 +29,7 @@ def _kill(process):
             pass
 
 
-def _stop(process):
+def _stop(process: subprocess.Popen[Any] | None) -> None:
     if process is None:
         return
     _kill(process)
@@ -43,41 +44,41 @@ def _stop(process):
 
 
 class _Job:
-    def __init__(self):
+    def __init__(self) -> None:
         self.lock = threading.Lock()
         self.cancelled = False
-        self.process = None
+        self.process: subprocess.Popen[Any] | None = None
 
-    def attach(self, process):
+    def attach(self, process: subprocess.Popen[Any]) -> None:
         with self.lock:
             self.process = process
             if self.cancelled:
                 _kill(process)
                 raise InterruptedError('search cancelled')
 
-    def cancel(self):
+    def cancel(self) -> None:
         with self.lock:
             self.cancelled = True
             _kill(self.process)
 
 
 class _Worker:
-    def __init__(self):
-        self.process = None
+    def __init__(self) -> None:
+        self.process: subprocess.Popen[Any] | None = None
         self.busy = True
         self.last_used = time.monotonic()
 
 
 class SearchPool:
-    def __init__(self, *, capacity=2, idle_seconds=30.):
+    def __init__(self, *, capacity: int = 2, idle_seconds: float = 30.) -> None:
         self.capacity, self.idle_seconds = capacity, idle_seconds
-        self.workers = []
+        self.workers: list[_Worker] = []
         self.condition = threading.Condition()
         self.closed = False
         self.reaper = threading.Thread(target=self._reap, daemon=True, name='codepulse-search-idle')
         self.reaper.start()
 
-    def _lease(self, job):
+    def _lease(self, job: _Job) -> _Worker:
         with self.condition:
             while not self.closed and not job.cancelled:
                 for worker in self.workers:
@@ -91,7 +92,7 @@ class SearchPool:
                 self.condition.wait(.1)
         raise InterruptedError('search pool closed or request cancelled')
 
-    def _run(self, job, payload):
+    def _run(self, job: _Job, payload: dict[str, Any]) -> Result:
         worker = None
         healthy = False
         try:
@@ -99,24 +100,30 @@ class SearchPool:
             if len(encoded) > MAX_PACKET_BYTES:
                 return Result('搜索文件清单过大，请缩小搜索范围。', True, 'size_limit')
             worker = self._lease(job)
-            if worker.process is not None and worker.process.poll() is not None:
-                _stop(worker.process)
-                worker.process = None
-            if worker.process is None:
+            process = worker.process
+            if process is not None and process.poll() is not None:
+                _stop(process)
+                process = None
+            if process is None:
                 # Publish the handle to the job immediately after creation;
                 # cancellation during Popen is remembered and kills it here.
-                worker.process = subprocess.Popen(
+                extra: dict[str, Any] = ({'creationflags': subprocess.CREATE_NO_WINDOW}
+                                         if os.name == 'nt' else {})
+                process = subprocess.Popen(
                     [sys.executable, '-m', 'codepulse.tool._grep_worker', '--serve'],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    env=filtered_environment(),
-                    **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}),
+                    env=filtered_environment(), **extra,
                 )
-            job.attach(worker.process)
+                worker.process = process
+            job.attach(process)
             if self.closed:
                 raise InterruptedError('search pool closed')
-            worker.process.stdin.write(encoded)
-            worker.process.stdin.flush()
-            raw = worker.process.stdout.readline(MAX_PACKET_BYTES + 1)
+            if process.stdin is None or process.stdout is None:
+                # 构造时 stdin/stdout 都是 PIPE，运行时不可达；写这条守卫让类型收窄。
+                raise ValueError('search worker pipes unavailable')
+            process.stdin.write(encoded)
+            process.stdin.flush()
+            raw = process.stdout.readline(MAX_PACKET_BYTES + 1)
             if not raw.endswith(b'\n') or len(raw) > MAX_PACKET_BYTES:
                 raise ValueError('invalid search worker response')
             result = Result(**json.loads(raw))
@@ -142,7 +149,7 @@ class SearchPool:
                 if not healthy:
                     _stop(worker.process)
 
-    async def execute(self, args, files):
+    async def execute(self, args: dict[str, Any], files: list[str]) -> Result:
         job = _Job()
         task = asyncio.create_task(asyncio.to_thread(self._run, job, {'args': args, 'files': files}))
         # A caller can be cancelled while its thread is still acquiring a slot.
@@ -154,7 +161,7 @@ class SearchPool:
             job.cancel()
             raise
 
-    def _reap(self):
+    def _reap(self) -> None:
         while True:
             with self.condition:
                 if self.closed:
@@ -169,7 +176,7 @@ class SearchPool:
             for worker in expired:
                 _stop(worker.process)
 
-    def close(self):
+    def close(self) -> None:
         with self.condition:
             self.closed = True
             workers, self.workers = self.workers, []
@@ -178,11 +185,11 @@ class SearchPool:
             _stop(worker.process)
 
 
-_pool = None
+_pool: SearchPool | None = None
 _pool_lock = threading.Lock()
 
 
-def search_pool():
+def search_pool() -> SearchPool:
     global _pool
     with _pool_lock:
         if _pool is None or _pool.closed:

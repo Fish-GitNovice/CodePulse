@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import replace
+from typing import Any
 import hashlib
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from ..config import ConfigError, _config_project_root, load, resolve_config_pat
 from ..llm import Message, Request, StreamEnd, System, TextDelta, new_provider
 from ..llm.output import OutputContract, OutputFormatError
 from ..reasoning import background_config
+from ..permission.sandbox import PathSandbox
 from .base import BaseTool, Result, schema
 from .images import MAX_IMAGE_BYTES, ReadImage
 
@@ -33,13 +35,13 @@ class ReviewUI(BaseTool):
                         reference_path='可选：用于对照的本地参考截图路径；尽量选择相同区域、相近视口',
                         model='可选：已配置视觉模型的配置名称，或无歧义的模型 ID')
 
-    def __init__(self, cwd, sandbox=None, *, config_path=None):
+    def __init__(self, cwd: str | Path, sandbox: PathSandbox | None = None, *, config_path: str | Path | None = None) -> None:
         super().__init__(cwd, sandbox)
         self.config_path = config_path
         self.user_config = None
         self.trust_path = None
 
-    def _select(self, requested):
+    def _select(self, requested: str) -> Any:
         path = self.config_path or resolve_config_path(self.cwd, user_config=self.user_config)
         if path is None:
             raise ConfigError('尚未配置视觉审查模型。请在设置 → 模型中添加支持图片输入的模型。')
@@ -54,7 +56,7 @@ class ReviewUI(BaseTool):
                               '仅在端点确实支持图片输入时声明 vision；不能靠修改标签赋予能力。')
         return candidates[0]
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         if not 1 <= len(args['goal'].strip()) <= 4000:
             return Result('goal 需要为 1–4000 字符。', True, 'invalid_arguments')
         if 'reference_path' in args and not args['reference_path'].strip():

@@ -7,10 +7,14 @@ from urllib.parse import urlsplit
 
 from ..automation.browser import http_url
 from ..events import PreviewRequested
+from pathlib import Path
+from typing import Any
+
+from ..permission.sandbox import PathSandbox
 from .base import BaseTool, Result, schema
 
 
-def preview_url(args):
+def preview_url(args: object) -> str:
     if (not isinstance(args, dict) or set(args) != {'url'}
             or not isinstance(args['url'], str) or not args['url'].strip()
             or any(char in args['url'] for char in '\r\n\x00')
@@ -31,11 +35,11 @@ class OpenPreview(BaseTool):
         '此工具用于展示页面，不提供点击或表单自动化，也不等于完整功能验收。')
     parameters = schema(['url'], url='已启动项目的前端地址，例如 http://localhost:5173；也支持 HTTPS')
 
-    def __init__(self, cwd, sink, *, sandbox=None):
+    def __init__(self, cwd: str | Path, sink: Any, *, sandbox: PathSandbox | None = None) -> None:
         super().__init__(cwd, sandbox=sandbox)
         self.sink = sink
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         url = preview_url(args)
         loop = asyncio.get_running_loop()
         future = loop.create_future()

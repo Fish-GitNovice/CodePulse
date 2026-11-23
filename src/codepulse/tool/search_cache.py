@@ -2,16 +2,23 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import threading
 import time
+from typing import TYPE_CHECKING, Callable, NoReturn
 
 from ..permission.sandbox import PathSandbox
 
+if TYPE_CHECKING:  # pragma: no cover
+    from .search import ScanBudget
 
-def _stamp(path):
+_Stamp = tuple[int, int, int, int]
+
+
+def _stamp(path: Path) -> _Stamp | None:
     try:
         stat = path.stat()
         return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
@@ -23,23 +30,24 @@ def _stamp(path):
 class _Entry:
     lock: threading.Lock = field(default_factory=threading.Lock)
     paths: tuple[Path, ...] = ()
-    watched: dict = field(default_factory=dict)
+    watched: dict[Path, _Stamp | None] = field(default_factory=dict)
     expires: float = 0.
 
 
 class FileListCache:
-    def __init__(self, *, ttl=2., capacity=8, max_directories=512, max_bytes=4 * 1024 * 1024):
+    def __init__(self, *, ttl: float = 2., capacity: int = 8,
+                 max_directories: int = 512, max_bytes: int = 4 * 1024 * 1024) -> None:
         self.ttl, self.capacity = ttl, capacity
         self.max_directories, self.max_bytes = max_directories, max_bytes
-        self.entries = OrderedDict()
+        self.entries: OrderedDict[Path, _Entry] = OrderedDict()
         self.lock = threading.Lock()
 
-    def _watch(self, root, ignored):
-        watched = {}
+    def _watch(self, root: Path, ignored: Collection[str]) -> dict[Path, _Stamp | None] | None:
+        watched: dict[Path, _Stamp | None] = {}
         sandbox = PathSandbox(root)
         # Existing empty directories matter too: a new untracked file does
         # not change the Git index or its more distant ancestors' mtimes.
-        def fail(error):
+        def fail(error: OSError) -> NoReturn:
             raise error
         for directory, dirs, _files in os.walk(root, followlinks=False, onerror=fail):
             path = Path(directory)
@@ -93,14 +101,14 @@ class FileListCache:
             return entry.paths
         return None
 
-    def _safe_watch(self, root: Path, ignored) -> dict | None:
+    def _safe_watch(self, root: Path, ignored: Collection[str]) -> dict[Path, _Stamp | None] | None:
         try:
             return self._watch(root, ignored)
         except (OSError, ValueError, RuntimeError):
             return None
 
-    def _maybe_store(self, entry: _Entry, paths: list[Path], watched: dict | None,
-                     budget=None, *, store_locked: bool = False) -> tuple[Path, ...]:
+    def _maybe_store(self, entry: _Entry, paths: list[Path], watched: dict[Path, _Stamp | None] | None,
+                     budget: 'ScanBudget | None' = None, *, store_locked: bool = False) -> tuple[Path, ...]:
         result = tuple(paths)
         # budget 被 deadline/上限打断（reasons 非空）说明清单只是部分结果：
         # 不能当完整清单缓存，否则 2s 内的后续搜索会拿残缺列表。
@@ -117,7 +125,9 @@ class FileListCache:
                     entry.expires = time.monotonic() + self.ttl
         return result
 
-    def stream(self, root, loader, *, ignored, limit, budget=None):
+    def stream(self, root: Path, loader: Callable[[Path], Iterable[Path]], *,
+               ignored: Collection[str], limit: int,
+               budget: 'ScanBudget | None' = None) -> Iterator[tuple[Path, bool]]:
         """Yield ``(path, from_cache)`` lazily so early-break searches stay bounded.
 
         Cache hits replay stored paths immediately with ``from_cache=True`` so
@@ -135,7 +145,7 @@ class FileListCache:
             return
 
         watched = self._safe_watch(root, ignored)
-        paths = []
+        paths: list[Path] = []
         exhausted = False
         iterator = iter(loader(root))
         try:
@@ -157,7 +167,9 @@ class FileListCache:
         if exhausted:
             self._maybe_store(entry, paths, watched, budget)
 
-    def files(self, root, loader, *, ignored, limit, budget=None):
+    def files(self, root: Path, loader: Callable[[Path], Iterable[Path]], *,
+              ignored: Collection[str], limit: int,
+              budget: 'ScanBudget | None' = None) -> tuple[Path, ...]:
         root = root.resolve()
         entry = self._acquire_entry(root)
         # Separate roots do not serialize their Git processes behind one lock.
@@ -167,7 +179,7 @@ class FileListCache:
                 return cached
             entry.expires = 0.
             watched = self._safe_watch(root, ignored)
-            paths = []
+            paths: list[Path] = []
             for path in loader(root):
                 paths.append(path)
                 if len(paths) >= limit:

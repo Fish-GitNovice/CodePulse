@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 from ..comfyui_presets import MAX_STEPS
 from ..config import ConfigError
+from ..permission.sandbox import PathSandbox
 from .base import BaseTool, Result, schema
 from ..mutations import BackupError, Operation, backup, run_mutation
 
@@ -38,13 +40,13 @@ class GenerateImage(BaseTool):
         "type": "integer", "minimum": 1, "maximum": MAX_STEPS,
         "description": "可选的 MOSS 采样步数，覆盖设置和默认档位；步数越多通常越慢，按用户要求传。"}
 
-    def __init__(self, cwd, sandbox=None, *, config_path=None):
+    def __init__(self, cwd: str | Path, sandbox: PathSandbox | None = None, *, config_path: str | Path | None = None) -> None:
         super().__init__(cwd, sandbox)
         self.config_path = config_path
         self.user_config = None
         self.fallback_config = None
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         # 生图是低频重操作，真正的网络栈（image_generation → httpx）推迟到这里：
         # 启动时这个工具只是登记进清单，没必要为它把 httpx 一并拉起来。
         from ..image_generation import (ImageGenerationError, encode_image, generate_image,
@@ -58,7 +60,8 @@ class GenerateImage(BaseTool):
             return Result("目标文件已存在，请使用新的图片文件名。", True, "file_exists")
         try:
             if self.config_path:
-                config_path, fallbacks = self.config_path, ()
+                config_path = self.config_path
+                fallbacks: list[Path] = []
             else:
                 # 与视频一致：地址缺失时允许顺着候选清单借一条用户配置里的地址。
                 candidates = image_config_paths(self.cwd, user_config=self.user_config,
@@ -75,7 +78,7 @@ class GenerateImage(BaseTool):
             # Recheck the sandbox after the network wait and publish a complete
             # file exclusively, so another writer's new asset is never replaced.
             path = self.path(args["path"])
-            def publish(operation, history):
+            def publish(operation: Any, history: Any) -> None:
                 if path.exists():
                     raise FileExistsError(path)
                 backup(history, path)
@@ -102,5 +105,5 @@ class GenerateImage(BaseTool):
                       verification=verification)
 
     @staticmethod
-    def _publish(path: Path, data: bytes):
+    def _publish(path: Path, data: bytes) -> None:
         Operation().publish(path, data, None, exclusive=True)

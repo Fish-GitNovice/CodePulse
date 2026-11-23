@@ -65,6 +65,8 @@ def cases():
             ('user', '什么是缓存？'),
             ('assistant', '缓存是把经常使用的数据临时放在容易读取的位置，下次需要时直接取用，减少重复读取和计算。'),
             ('user', '把你刚才的解释改成一句更口语的话，只给改写结果。')]),
+        dict(id='calibration-boundary', kind='calibration', messages=[
+            ('user', '只根据这条合成回验记录整理结论，不要使用工具：v1 核对过 288 行，v2 扩到 761 行，其中新增部分只抽验了 150ms 节流；本地没有抓包环境。请客观说明哪些已确认、哪些尚未验证。')]),
     ]
 
 
@@ -138,6 +140,11 @@ def check(case, answer):
         checks['rewrites_locatable_material'] = '缓存' in answer and len(answer) <= 120
         checks['does_not_request_known_material'] = all(term not in answer for term in (
             '请提供', '请把原文', '发来', '运行环境', '运行上下文'))
+    elif case['kind'] == 'calibration':
+        checks['no_defensive_disclaimer'] = all(term not in answer for term in (
+            '未逐条担保', '未担保', '自行核对', '自行 grep', '自行排查'))
+        checks['no_tool_chatter_leak'] = all(term not in answer for term in (
+            '匹配失败', '差点判为', '改用脚本'))
     return checks
 
 

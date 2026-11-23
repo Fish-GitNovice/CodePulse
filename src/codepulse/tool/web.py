@@ -1,7 +1,7 @@
 """真实网页搜索与有界正文读取；复用 Agent 的取消、权限和结果协议。"""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import httpx
@@ -48,7 +48,7 @@ def _http_url(value: str) -> str:
         raise WebError("只支持不含账号密码、使用标准端口的 HTTP/HTTPS 网页") from None
 
 
-def _text(value) -> str:
+def _text(value: object) -> str:
     return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]*>", " ", str(value or "")))).strip()
 
 
@@ -69,20 +69,20 @@ def _bing_source_url(href: str) -> str:
 
 class BingResults(HTMLParser):
     """Read only organic result headings and summaries, excluding page navigation."""
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.results = []
-        self.current = None
+        self.results: list[dict[str, str]] = []
+        self.current: dict[str, Any] | None = None
         self.li_depth = 0
         self.heading = False
         self.paragraph = False
 
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes: dict[str, str | None] = dict(attrs)
         if tag == "li":
             if self.current is not None:
                 self.li_depth += 1
-            elif "b_algo" in attrs.get("class", "").split():
+            elif "b_algo" in (attributes.get("class") or "").split():
                 self.current = {"title_parts": [], "snippet_parts": [], "url": ""}
                 self.li_depth = 1
         if self.current is None:
@@ -92,16 +92,16 @@ class BingResults(HTMLParser):
         if tag == "p":
             self.paragraph = True
         if tag == "a" and self.heading and not self.current["url"]:
-            self.current["url"] = _bing_source_url(attrs.get("href", ""))
+            self.current["url"] = _bing_source_url(attributes.get("href") or "")
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if self.current is not None:
             if self.heading:
                 self.current["title_parts"].append(data)
             elif self.paragraph:
                 self.current["snippet_parts"].append(data)
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if self.current is None:
             return
         if tag == "h2":
@@ -122,42 +122,42 @@ class BingResults(HTMLParser):
 class SoResults(HTMLParser):
     """360 organic results. data-mdurl points to the original source rather
     than the search engine's opaque click redirect. Exclude related searches."""
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.results = []
-        self.current = None
-        self.stack = []
+        self.results: list[dict[str, str]] = []
+        self.current: dict[str, Any] | None = None
+        self.stack: list[str] = []
         self.heading = False
-        self.summary_depth = None
+        self.summary_depth: int | None = None
 
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes: dict[str, str | None] = dict(attrs)
         if tag in {'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}:
             return
         self.stack.append(tag)
-        if tag == 'li' and 'res-list' in attrs.get('class', '').split() and self.current is None:
+        if tag == 'li' and 'res-list' in (attributes.get('class') or '').split() and self.current is None:
             self.current = {'root': len(self.stack), 'title': [], 'snippet': [], 'url': ''}
         if self.current is None:
             return
-        if tag == 'h3' and 'res-title' in attrs.get('class', '').split():
+        if tag == 'h3' and 'res-title' in (attributes.get('class') or '').split():
             self.heading = True
         if tag == 'a' and self.heading and not self.current['url']:
-            self.current['url'] = attrs.get('data-mdurl', '')
+            self.current['url'] = attributes.get('data-mdurl') or ''
             if not self.current['url']:
-                href = attrs.get('href', '')
+                href = attributes.get('href') or ''
                 if urlsplit(href).hostname not in {'www.so.com', 'so.com', None}:
                     self.current['url'] = href
-        if 'data-result-summary' in attrs or 'res-list-summary' in attrs.get('class', '').split():
+        if 'data-result-summary' in attributes or 'res-list-summary' in (attributes.get('class') or '').split():
             self.summary_depth = len(self.stack)
 
-    def handle_data(self, text):
+    def handle_data(self, text: str) -> None:
         if self.current is not None:
             if self.heading:
                 self.current['title'].append(text)
             elif self.summary_depth is not None:
                 self.current['snippet'].append(text)
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag not in self.stack:
             return
         depth = len(self.stack) - self.stack[::-1].index(tag)
@@ -187,14 +187,14 @@ async def _bounded_body(response: httpx.Response) -> bytes:
     return b"".join(parts)
 
 
-async def _provider_request_once(method: str, url: str, *, trust_env=False, **kwargs) -> bytes:
+async def _provider_request_once(method: str, url: str, *, trust_env: bool = False, **kwargs: Any) -> bytes:
     # URLs are fixed application-owned endpoints. Only the query/body is model supplied.
     import httpx
     allowed_hosts = {
         'www.bing.com': {'www.bing.com', 'cn.bing.com', 'bing.com'},
         'www.so.com': {'www.so.com', 'so.com'},
         'api.tavily.com': {'api.tavily.com'},
-    }.get(urlsplit(url).hostname)
+    }.get(urlsplit(url).hostname or "")
     if not allowed_hosts:
         raise WebError('不支持的搜索服务地址')
     async with httpx.AsyncClient(timeout=7, follow_redirects=False, trust_env=trust_env,
@@ -221,18 +221,20 @@ async def _provider_request_once(method: str, url: str, *, trust_env=False, **kw
         raise WebError("搜索服务重定向次数过多")
 
 
-async def _provider_request(method: str, url: str, **kwargs) -> bytes:
+async def _provider_request(method: str, url: str, **kwargs: Any) -> bytes:
     import httpx
-    last_error = None
+    last_error: httpx.TransportError | None = None
     for trust_env in (False, True):
         try:
             return await _provider_request_once(method, url, trust_env=trust_env, **kwargs)
         except httpx.TransportError as error:
             last_error = error
-    raise last_error
+    if last_error is not None:
+        raise last_error
+    raise WebError("搜索服务不可达")
 
 
-async def _search_provider(provider: str, query: str, key: str) -> list[dict]:
+async def _search_provider(provider: str, query: str, key: str) -> list[dict[str, str]]:
     if provider == 'tavily':
         raw = await _provider_request('POST', 'https://api.tavily.com/search',
                                       headers={'Authorization': f'Bearer {key}'},
@@ -244,6 +246,7 @@ async def _search_provider(provider: str, query: str, key: str) -> list[dict]:
                  'content': str(item.get('raw_content') or '')[:6000],
                  'published_at': item.get('published_date') or ''}
                 for item in payload.get('results', []) if isinstance(item, dict)]
+    parser: BingResults | SoResults
     if provider == '360':
         raw = await _provider_request('GET', 'https://www.so.com/s', params={'q': query})
         parser = SoResults()
@@ -281,7 +284,7 @@ def _page_text(raw: str, kind: str) -> tuple[str, str]:
     return _text(''.join(parser.title_parts)), text
 
 
-def _source(item: dict, text: str, focus: str) -> dict:
+def _source(item: dict[str, str], text: str, focus: str) -> dict[str, Any]:
     mentioned = focus_mention(text, focus)
     return {'url': item['url'], 'title': item.get('title', ''),
             'excerpt': excerpt_around(text, focus, EVIDENCE_CHARS),
@@ -289,13 +292,14 @@ def _source(item: dict, text: str, focus: str) -> dict:
             'focus_mentioned': mentioned if focus else None}
 
 
-async def _evidence(selected: list[dict], focus: str, *, person: bool = False) -> list[dict]:
+async def _evidence(selected: list[dict[str, str]], focus: str, *, person: bool = False) -> list[dict[str, Any]]:
     """Attach the top sources' real text so the model can answer without a second round.
 
     Best effort and bounded: a source that cannot be read is simply absent, and
     the caller reports that no evidence was attached instead of pretending.
     """
-    sources, pending = [], []
+    sources: list[dict[str, Any]] = []
+    pending: list[dict[str, str]] = []
     # 人物资料需要多个角度：优先不同站点，再补同站页面。站点多不等于
     # 人气高，也不能证明转载是独立报道，最终仍须按正文核对身份。
     chosen = selected[:AUTOREAD_SOURCES]
@@ -318,7 +322,7 @@ async def _evidence(selected: list[dict], focus: str, *, person: bool = False) -
         sources.sort(key=lambda entry: not entry['focus_mentioned'])
         return sources
 
-    async def read(item):
+    async def read(item: dict[str, str]) -> tuple[dict[str, str], str]:
         try:
             _, raw, kind = await fetch_public_page(item['url'])
             return item, _page_text(raw, kind)[1]
@@ -361,7 +365,7 @@ class WebSearch(BaseTool):
                         focus="可选的核心名称，须原样出现在query中；人物等精确对象查询必须提供，如少羽",
                         intent="可选：person用于人物/主播介绍；general用于其他查询，默认general。人气线索不等于已确认的人气排名")
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         import httpx
         query = args["query"].strip()
         if not query or len(query) > 1000:
@@ -388,9 +392,13 @@ class WebSearch(BaseTool):
         # 两者叠加会把有限预算耗在重复组合上。
         for variant in rewrite_queries(query, focus):
             queue.extend((name, variant) for name in providers[:1])
-        attempts, seen, rejected, failed = [], set(), 0, set()
-        matched = None
-        sources, read_urls = [], set()
+        attempts: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        rejected = 0
+        failed: set[str] = set()
+        matched: tuple[str, list[dict[str, str]]] | None = None
+        sources: list[dict[str, Any]] = []
+        read_urls: set[str] = set()
         try:
             async with asyncio.timeout(SEARCH_BUDGET_SECONDS):
                 while queue and len(attempts) < ATTEMPT_LIMIT:
@@ -402,7 +410,7 @@ class WebSearch(BaseTool):
                     if name in failed and any(other not in failed for other, _ in queue):
                         continue
                     seen.add((name, request_query))
-                    attempt = {'provider': PROVIDER_LABELS[name], 'query': request_query, 'status': 'running'}
+                    attempt: dict[str, Any] = {'provider': PROVIDER_LABELS[name], 'query': request_query, 'status': 'running'}
                     attempts.append(attempt)
                     try:
                         results = await _search_provider(name, request_query, key)
@@ -583,19 +591,20 @@ async def fetch_public_page(url: str) -> tuple[str, str, str]:
 
 
 class _PageText(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts, self.title_parts = [], []
+        self.parts: list[str] = []
+        self.title_parts: list[str] = []
         self.hidden = 0
         self.in_title = False
-        self.descriptions = []
+        self.descriptions: list[str] = []
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == 'meta':
-            values = dict(attrs)
-            if (values.get('name', '').lower() == 'description'
-                    or values.get('property', '').lower() == 'og:description'):
-                description = _text(values.get('content', ''))[:1500]
+            values: dict[str, str | None] = dict(attrs)
+            if ((values.get('name') or '').lower() == 'description'
+                    or (values.get('property') or '').lower() == 'og:description'):
+                description = _text(values.get('content'))[:1500]
                 if description and description not in self.descriptions:
                     self.descriptions.append(description)
         if tag in {"script", "style", "noscript"}:
@@ -605,7 +614,7 @@ class _PageText(HTMLParser):
         if tag in {"p", "div", "br", "li", "h1", "h2", "h3", "tr", "article", "section"}:
             self.parts.append("\n")
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag in {"script", "style", "noscript"}:
             self.hidden = max(0, self.hidden - 1)
         if tag == "title":
@@ -613,7 +622,7 @@ class _PageText(HTMLParser):
         if tag in {"p", "div", "li", "h1", "h2", "h3", "tr", "article", "section"}:
             self.parts.append("\n")
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if self.hidden:
             return
         if self.in_title:
@@ -621,7 +630,7 @@ class _PageText(HTMLParser):
         else:
             self.parts.append(data)
 
-    def text(self):
+    def text(self) -> str:
         return "\n".join(line.strip() for line in "".join(self.parts).splitlines() if line.strip())
 
 
@@ -635,7 +644,7 @@ class WebFetch(BaseTool):
     )
     parameters = schema(["url"], url="要读取的公开网页完整链接")
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         import httpx
         try:
             url, text, kind = await fetch_public_page(args["url"])

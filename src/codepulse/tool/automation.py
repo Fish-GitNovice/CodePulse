@@ -7,13 +7,15 @@ import json
 from ..automation.client import AutomationUnavailable, call
 from ..automation.errors import AutomationError
 from ..automation.specs import TOOL_SCHEMAS, validate
+from typing import Any
+
 from .base import BaseTool, Result, truncate
 
 
 class AutomationTool(BaseTool):
     timeout = 75
 
-    async def execute(self, args):
+    async def execute(self, args: str | dict[str, Any]) -> Result:
         try:
             args = json.loads(args) if isinstance(args, str) else dict(args)
             validate(self.name, args)

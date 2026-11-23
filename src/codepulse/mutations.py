@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from collections.abc import Callable
 from contextvars import ContextVar
 import hashlib
 import os
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 from weakref import WeakValueDictionary
+from typing import TYPE_CHECKING, Any, TypeVar
 
 _locks = WeakValueDictionary()
 _guard = threading.Lock()
@@ -140,7 +142,14 @@ class Operation:
             temporary.unlink(missing_ok=True)
 
 
-async def run_mutation(root, path, action):
+if TYPE_CHECKING:  # pragma: no cover
+    from .tool import Result
+
+_MutationResult = TypeVar('_MutationResult')
+
+
+async def run_mutation(root: Path | str, path: Path,
+                       action: Callable[[Any, Any], _MutationResult]) -> _MutationResult:
     operation = Operation()
     history = _history.get()
 

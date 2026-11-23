@@ -53,7 +53,7 @@ class SkillTool:
             return Result(str(exc), True, "invalid_arguments")
         try:
             captured = await run_process(
-                argv=self._argv(), stdin=payload, cwd=cwd_from_ctx() or self.spec.base_dir,
+                argv=self._argv(), stdin=payload, cwd=str(cwd_from_ctx() or self.spec.base_dir),
                 # Skill 是过了信任门的本机脚本（未确认的根本不会加载），所以按
                 # "用户自己的代码"给全继承、只剔凭据。用白名单会静默砍掉脚本依赖
                 # 的自定义变量（EDITOR / GIT_SSH_COMMAND / 自己的 *_CONFIG），

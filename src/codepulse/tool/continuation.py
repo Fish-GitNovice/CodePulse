@@ -5,6 +5,8 @@ import asyncio
 from contextlib import aclosing
 import json
 
+from typing import Any
+
 from .base import BaseTool, Result, schema
 
 
@@ -14,7 +16,7 @@ class TaskExecutions(BaseTool):
     description = '查看当前工作区的持久化执行记录。无参数列出最近记录；execution_id 返回步骤与验收状态，不返回历史对话。'
     parameters = schema([], execution_id='执行记录 ID（不是定时任务定义 ID）')
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         from ..execution import ExecutionJournal
         from ..agent.context import current_caller
         from .ctx import cwd_from_ctx
@@ -39,7 +41,7 @@ class ContinueTask(BaseTool):
                    '同时遵守当前授权。已确认完成的同参数操作复用结果；结果未知的外部操作须由用户核对，不能自动重试。')
     parameters = schema(['execution_id'], execution_id='task_executions 返回的执行记录 ID')
 
-    async def _execute(self, args):
+    async def _execute(self, args: dict[str, Any]) -> Result:
         from ..agent import Agent
         from ..agent.context import current_caller
         from ..execution import ExecutionJournal, RecoveryBlocked

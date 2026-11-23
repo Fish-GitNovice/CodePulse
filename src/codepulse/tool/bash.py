@@ -20,7 +20,10 @@ import math
 import os
 import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
+
+from ..permission.sandbox import PathSandbox
 
 from .base import (
     DEFAULT_BASH_TIMEOUT,
@@ -144,7 +147,7 @@ class Bash(BaseTool):
     default_timeout = DEFAULT_BASH_TIMEOUT
     max_timeout = MAX_BASH_TIMEOUT
 
-    def __init__(self, cwd, sandbox=None, timeout: float | None = None) -> None:
+    def __init__(self, cwd: str | Path, sandbox: PathSandbox | None = None, timeout: float | None = None) -> None:
         super().__init__(cwd, sandbox)
         override = timeout if timeout is not None else _env_timeout()
         if override is not None:
@@ -242,7 +245,7 @@ class Bash(BaseTool):
         err_text, err_hits = redact(err_text)
         stdout = truncate(out_text + ("\n[truncated]" if captured.stdout_truncated else ""), OUTPUT_LIMIT // 2)
         stderr = truncate(err_text + ("\n[truncated]" if captured.stderr_truncated else ""), OUTPUT_LIMIT // 2)
-        metadata = {'output_complete': captured.output_complete,
+        metadata: dict[str, Any] = {'output_complete': captured.output_complete,
                     'output_truncated': captured.stdout_truncated or captured.stderr_truncated
                     or len(out_text) > OUTPUT_LIMIT // 2 or len(err_text) > OUTPUT_LIMIT // 2}
         if out_hits or err_hits:
