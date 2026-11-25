@@ -5,13 +5,13 @@ import math
 import json
 import hashlib
 from pathlib import Path
-from typing import Any, Awaitable, Callable, cast
+from typing import Any, Awaitable, Callable
 
 from .blacklist import dangerous_command_reason
 from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
 from ..shell_runtime import SHELL_NAMES, command_identity, validate_run_options
-from .models import PermissionDecision, PermissionEffect, PermissionMode
+from .models import PermissionDecision, PermissionMode
 from .models import PermissionRequest as PermissionRequest
 from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
@@ -82,6 +82,42 @@ def _content(tool: str, args: dict[str, Any]) -> str:
     if tool == "install_skill":
         return str(args.get("source", ""))
     return str(args.get("pattern", ""))
+
+
+_BUILTIN_REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
+    "run": ("command",),
+    "read": ("path",),
+    "read_image": ("path",),
+    "review_ui": ("path", "goal"),
+    "read_document_image": ("path",),
+    "validate_file": ("path",),
+    "generate_image": ("prompt", "path"),
+    "generate_video": ("prompt", "path"),
+    "write": ("path", "content"),
+    "edit": ("path", "old_string", "new_string"),
+    "find": ("pattern",),
+    "search": ("pattern",),
+    "load_skill": ("name",),
+    "install_skill": ("source",),
+}
+
+_BUILTIN_OPTIONAL_ARGS: dict[str, set[str]] = {
+    "review_ui": {"model"},
+    "search": {"path", "glob"},
+    "find": {"path"},
+    "generate_video": {"size", "duration_seconds", "preset", "audio", "steps"},
+    "generate_image": {"size", "preset", "steps"},
+    "run": {"timeout", "shell", "env", "expected_exit_codes", "description", "run_in_background"},
+    "read": {"offset", "limit", "force", "count_rows", "stat", "column"},
+    "read_document_image": {"index", "mode"},
+}
+
+_GIT_VERB_ALIASES = {
+    "stage": "add",
+    "unstage": "restore",
+    "branches": "branch",
+    "remotes": "remote",
+}
 
 
 class PermissionEngine:
@@ -183,207 +219,259 @@ class PermissionEngine:
             if not isinstance(args.get("path"), str) or not args["path"].strip():
                 return PermissionDecision("deny", "参数 path 必须为有效字符串", "invalid_arguments")
             return PermissionDecision("allow", "产物交付声明", "deliver_declaration")
-        if tool not in FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS | NETWORK_TOOLS | AUTOMATION_TOOLS and not external and not dynamic and not managed:
+        known_builtin = FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS | NETWORK_TOOLS | AUTOMATION_TOOLS
+        if tool not in known_builtin and not external and not dynamic and not managed:
             return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
         if not isinstance(args, dict):
             return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
         if tool in GIT_TOOL_NAMES:
-            try:
-                validate_git(tool, args)
-            except (ValueError, TypeError) as exc:
-                return PermissionDecision('deny', str(exc), 'invalid_arguments')
-            from ..tool.ctx import resolve_path
-            if not self.sandbox.contains(resolve_path(args.get('path', '.'))):
-                return PermissionDecision('deny', 'Git 仓库须在项目或受信任目录内', 'path_outside_project')
-            value = self._grant_value(tool, args)
-            rule = self.rules.evaluate(tool, value)
-            # Respect broad existing shell Git denies as well as typed tool rules.
-            verb = {'stage': 'add', 'unstage': 'restore', 'branches': 'branch', 'remotes': 'remote'}.get(tool[4:], tool[4:])
-            suffix = (' '.join(args.get('paths', [])) or args.get('name') or args.get('remote')
-                      or ('origin' if tool in {'git_push', 'git_pull', 'git_fetch'} else args.get('message', '.')))
-            shell_rules = [self.rules.evaluate('run', command) for command in
-                           ('git ' + verb, 'git ' + verb + ' ' + suffix)]
-            if (rule and rule[0] == 'deny') or any(item and item[0] == 'deny' for item in shell_rules):
-                return PermissionDecision('deny', 'Git 操作被权限规则拒绝', 'rule')
-            if self.mode == 'plan' and tool not in GIT_READ_TOOLS:
-                return PermissionDecision('deny', '规划模式不能修改仓库或同步远端', 'plan_mode_blocked')
-            if tool in GIT_READ_TOOLS:
-                return PermissionDecision('allow', '只读 Git 查询', 'read_only')
-            if self.scope is not None and self.scope.active:
-                return PermissionDecision('ask', '本轮是文档任务，Git 修改超出任务范围', 'task_scope')
-            if rule:
-                return PermissionDecision(rule[0], rule[1], 'rule')
-            if (tool, value) in self._session_allows:
-                return PermissionDecision('allow', '本次会话已允许此 Git 操作', 'session_allow')
-            if self.mode == 'bypassPermissions':
-                return PermissionDecision('allow', 'bypassPermissions 模式', 'mode_allow')
-            return PermissionDecision('ask', '将执行指定 Git 操作；请核对仓库、文件、分支或远端', 'command_confirmation')
-        if tool == 'terminal_screenshot':
-            from ..tool.terminal import validate_terminal
-            try:
-                validate_terminal(args)
-            except (ValueError, TypeError) as exc:
-                return PermissionDecision('deny', str(exc), 'invalid_arguments')
-            # Compose both existing defenses; an allow for the screenshot must
-            # never override a denied command, protected process or output path.
-            decisions = [self.check('run', {key: value for key, value in args.items() if key != 'path'}),
-                         self.check('write', {'path': args['path'], 'content': ''})]
-            denied = next((item for item in decisions if item.effect == 'deny'), None)
-            if denied:
-                return denied
-            if not self.sandbox.contains(args['path']):
-                return PermissionDecision('deny', '截图请保存到项目或受信任目录。', 'path_outside_project')
-            value = _content(tool, args)
-            rule = self.rules.evaluate(tool, value)
-            if rule and rule[0] == 'deny':
-                return PermissionDecision('deny', rule[1], 'rule')
-            scoped = next((item for item in decisions if item.code == 'task_scope'), None)
-            if scoped:
-                return scoped
-            if rule:
-                return PermissionDecision(rule[0], rule[1], 'rule')
-            if (tool, value) in self._session_allows:
-                return PermissionDecision('allow', '本次会话已允许此命令及截图路径', 'session_allow')
-            if all(item.effect == 'allow' for item in decisions):
-                return PermissionDecision('allow', '命令执行与截图保存均已获准', 'mode_allow')
-            return PermissionDecision('ask', '将在独立终端执行指定命令并保存该窗口截图', 'command_confirmation')
-        if tool == 'review_ui' and 'reference_path' in args:
-            reference = args['reference_path']
-            if not isinstance(reference, str) or not reference.strip() or '\0' in reference:
-                return PermissionDecision('deny', 'reference_path 必须为有效图片路径', 'invalid_arguments')
-            main = {key: value for key, value in args.items() if key != 'reference_path'}
-            decisions = [self.check(tool, main), self.check(tool, {**main, 'path': reference})]
-            # A grant for the current screenshot cannot authorize sending a
-            # different reference file. Denies on either path always win.
-            return next((item for item in decisions if item.effect == 'deny'),
-                        next((item for item in decisions if item.effect == 'ask'), decisions[0]))
+            return self._check_git(tool, args)
+        if tool == "terminal_screenshot":
+            return self._check_terminal_screenshot(tool, args)
+        if tool == "review_ui" and "reference_path" in args:
+            return self._check_review_ui_reference(tool, args)
         if tool in AUTOMATION_TOOLS:
-            from ..automation.specs import validate
-            try:
-                if tool == 'open_preview':
-                    from ..tool.preview import preview_url
-                    preview_url(args)
-                elif tool == 'start_preview':
-                    from ..tool.static_preview import validate_preview_path
-                    validate_preview_path(args)
-                    if not self.sandbox.contains(self.sandbox.resolve(args['path']).parent):
-                        return PermissionDecision('deny', '静态预览目录不在项目或受信任目录内', 'path_outside_project')
-                else:
-                    validate(tool, args)
-            except ValueError as exc:
-                return PermissionDecision('deny', str(exc), 'invalid_arguments')
-            value = _content(tool, args)
-            rule = self.rules.evaluate(tool, value)
-            if rule and rule[0] == 'deny':
-                return PermissionDecision('deny', rule[1], 'rule')
-            if tool in {'browser_snapshot', 'schedule_list'}:
-                return PermissionDecision('allow', '只读自动化状态', 'read_only')
-            if self.mode == 'plan':
-                return PermissionDecision('deny', '规划模式不能控制浏览器或修改定时任务', 'plan_mode_blocked')
-            if rule:
-                return PermissionDecision(rule[0], rule[1], 'rule')
-            if tool == 'browser':
-                # 下载与截图的落盘目标：与 write 的越界语义一致，项目外路径要确认。
-                # 系统持久化目录（登录启动项、System32 等）在工具层硬拒，到不了这里。
-                target = args.get('path')
-                if isinstance(target, str) and target and not self.sandbox.contains(target):
-                    return PermissionDecision(
-                        'ask',
-                        f'浏览器将把内容写入工作目录之外：{target}；'
-                        '确认后执行，或将目标目录加入 permissions.yaml 的 additionalDirectories',
-                        'path_outside_project',
-                    )
-            if tool == 'start_preview':
-                return PermissionDecision('allow', '仅在本机提供项目内静态页面预览', 'local_preview')
-            if (tool, value) in self._session_allows:
-                return PermissionDecision('allow', '本次会话已允许此操作', 'session_allow')
-            if self.mode == 'bypassPermissions':
-                return PermissionDecision('allow', 'bypassPermissions 模式', 'mode_allow')
-            reason = ('将在右侧浏览器加载指定网址，需要确认访问地址' if tool == 'open_preview'
-                      else '浏览器操作可能提交表单、访问账号或保存文件，需要确认具体操作' if tool == 'browser'
-                      else '将修改持久化任务，关闭应用后仍可执行；后台沿用当前权限，待确认操作会停止')
-            return PermissionDecision('ask', reason, 'automation_confirmation')
+            return self._check_automation(tool, args)
         if tool in NETWORK_TOOLS:
-            key = {"web_search": "query", "web_fetch": "url", "get_weather": "city"}[tool]
-            optional = {"province", "location_id"} if tool == "get_weather" else {"focus", "intent"} if tool == "web_search" else set()
-            if (key not in args or not set(args) <= {key} | optional
-                    or not isinstance(args[key], str) or not args[key].strip()
-                    or any(not isinstance(item, str) for item in args.values())):
-                return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-            value = _content(tool, args)
-            rule = self.rules.evaluate(tool, value)
-            if rule:
-                return PermissionDecision(rule[0], rule[1], "rule")
-            if (tool, value) in self._session_allows:
-                return PermissionDecision("allow", "本次会话已允许", "session_allow")
-            # Built-in research tools only query weather/search providers or
-            # read public pages. They neither control an authenticated browser
-            # nor run arbitrary MCP actions, and are available in default/plan
-            # mode too. Explicit rules above still take precedence.
-            return PermissionDecision("allow", "只读联网查询", "read_only")
+            return self._check_network(tool, args)
+        if external or dynamic or managed:
+            return self._check_registered_tool(tool, args, external=external, dynamic=dynamic)
+        invalid = self._validate_builtin_args(tool, args)
+        if invalid is not None:
+            return invalid
+        return self._evaluate_builtin_decision(tool, args)
+
+    def _check_git(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
+        try:
+            validate_git(tool, args)
+        except (ValueError, TypeError) as exc:
+            return PermissionDecision("deny", str(exc), "invalid_arguments")
+        from ..tool.ctx import resolve_path
+
+        if not self.sandbox.contains(resolve_path(args.get("path", "."))):
+            return PermissionDecision("deny", "Git 仓库须在项目或受信任目录内", "path_outside_project")
+        value = self._grant_value(tool, args)
+        rule = self.rules.evaluate(tool, value)
+        # Respect broad existing shell Git denies as well as typed tool rules.
+        verb = _GIT_VERB_ALIASES.get(tool[4:], tool[4:])
+        suffix = (
+            " ".join(args.get("paths", []))
+            or args.get("name")
+            or args.get("remote")
+            or ("origin" if tool in {"git_push", "git_pull", "git_fetch"} else args.get("message", "."))
+        )
+        shell_rules = [self.rules.evaluate("run", command) for command in ("git " + verb, "git " + verb + " " + suffix)]
+        if (rule and rule[0] == "deny") or any(item and item[0] == "deny" for item in shell_rules):
+            return PermissionDecision("deny", "Git 操作被权限规则拒绝", "rule")
+        if self.mode == "plan" and tool not in GIT_READ_TOOLS:
+            return PermissionDecision("deny", "规划模式不能修改仓库或同步远端", "plan_mode_blocked")
+        if tool in GIT_READ_TOOLS:
+            return PermissionDecision("allow", "只读 Git 查询", "read_only")
+        if self.scope is not None and self.scope.active:
+            return PermissionDecision("ask", "本轮是文档任务，Git 修改超出任务范围", "task_scope")
+        if rule:
+            return PermissionDecision(rule[0], rule[1], "rule")
+        if (tool, value) in self._session_allows:
+            return PermissionDecision("allow", "本次会话已允许此 Git 操作", "session_allow")
+        if self.mode == "bypassPermissions":
+            return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
+        return PermissionDecision("ask", "将执行指定 Git 操作；请核对仓库、文件、分支或远端", "command_confirmation")
+
+    def _check_terminal_screenshot(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
+        from ..tool.terminal import validate_terminal
+
+        try:
+            validate_terminal(args)
+        except (ValueError, TypeError) as exc:
+            return PermissionDecision("deny", str(exc), "invalid_arguments")
+        # Compose both existing defenses; an allow for the screenshot must
+        # never override a denied command, protected process or output path.
+        decisions = [
+            self.check("run", {key: value for key, value in args.items() if key != "path"}),
+            self.check("write", {"path": args["path"], "content": ""}),
+        ]
+        denied = next((item for item in decisions if item.effect == "deny"), None)
+        if denied:
+            return denied
+        if not self.sandbox.contains(args["path"]):
+            return PermissionDecision("deny", "截图请保存到项目或受信任目录。", "path_outside_project")
+        value = _content(tool, args)
+        rule = self.rules.evaluate(tool, value)
+        if rule and rule[0] == "deny":
+            return PermissionDecision("deny", rule[1], "rule")
+        scoped = next((item for item in decisions if item.code == "task_scope"), None)
+        if scoped:
+            return scoped
+        if rule:
+            return PermissionDecision(rule[0], rule[1], "rule")
+        if (tool, value) in self._session_allows:
+            return PermissionDecision("allow", "本次会话已允许此命令及截图路径", "session_allow")
+        if all(item.effect == "allow" for item in decisions):
+            return PermissionDecision("allow", "命令执行与截图保存均已获准", "mode_allow")
+        return PermissionDecision("ask", "将在独立终端执行指定命令并保存该窗口截图", "command_confirmation")
+
+    def _check_review_ui_reference(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
+        reference = args["reference_path"]
+        if not isinstance(reference, str) or not reference.strip() or "\0" in reference:
+            return PermissionDecision("deny", "reference_path 必须为有效图片路径", "invalid_arguments")
+        main = {key: value for key, value in args.items() if key != "reference_path"}
+        decisions = [self.check(tool, main), self.check(tool, {**main, "path": reference})]
+        # A grant for the current screenshot cannot authorize sending a
+        # different reference file. Denies on either path always win.
+        return next(
+            (item for item in decisions if item.effect == "deny"),
+            next((item for item in decisions if item.effect == "ask"), decisions[0]),
+        )
+
+    def _check_automation(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
+        from ..automation.specs import validate
+
+        try:
+            if tool == "open_preview":
+                from ..tool.preview import preview_url
+
+                preview_url(args)
+            elif tool == "start_preview":
+                from ..tool.static_preview import validate_preview_path
+
+                validate_preview_path(args)
+                if not self.sandbox.contains(self.sandbox.resolve(args["path"]).parent):
+                    return PermissionDecision("deny", "静态预览目录不在项目或受信任目录内", "path_outside_project")
+            else:
+                validate(tool, args)
+        except ValueError as exc:
+            return PermissionDecision("deny", str(exc), "invalid_arguments")
+        value = _content(tool, args)
+        rule = self.rules.evaluate(tool, value)
+        if rule and rule[0] == "deny":
+            return PermissionDecision("deny", rule[1], "rule")
+        if tool in {"browser_snapshot", "schedule_list"}:
+            return PermissionDecision("allow", "只读自动化状态", "read_only")
+        if self.mode == "plan":
+            return PermissionDecision("deny", "规划模式不能控制浏览器或修改定时任务", "plan_mode_blocked")
+        if rule:
+            return PermissionDecision(rule[0], rule[1], "rule")
+        if tool == "browser":
+            # 下载与截图的落盘目标：与 write 的越界语义一致，项目外路径要确认。
+            # 系统持久化目录（登录启动项、System32 等）在工具层硬拒，到不了这里。
+            target = args.get("path")
+            if isinstance(target, str) and target and not self.sandbox.contains(target):
+                return PermissionDecision(
+                    "ask",
+                    f"浏览器将把内容写入工作目录之外：{target}；"
+                    "确认后执行，或将目标目录加入 permissions.yaml 的 additionalDirectories",
+                    "path_outside_project",
+                )
+        if tool == "start_preview":
+            return PermissionDecision("allow", "仅在本机提供项目内静态页面预览", "local_preview")
+        if (tool, value) in self._session_allows:
+            return PermissionDecision("allow", "本次会话已允许此操作", "session_allow")
+        if self.mode == "bypassPermissions":
+            return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
+        reason = (
+            "将在右侧浏览器加载指定网址，需要确认访问地址"
+            if tool == "open_preview"
+            else "浏览器操作可能提交表单、访问账号或保存文件，需要确认具体操作"
+            if tool == "browser"
+            else "将修改持久化任务，关闭应用后仍可执行；后台沿用当前权限，待确认操作会停止"
+        )
+        return PermissionDecision("ask", reason, "automation_confirmation")
+
+    def _check_network(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
+        key = {"web_search": "query", "web_fetch": "url", "get_weather": "city"}[tool]
+        optional = (
+            {"province", "location_id"}
+            if tool == "get_weather"
+            else {"focus", "intent"}
+            if tool == "web_search"
+            else set()
+        )
+        if (
+            key not in args
+            or not set(args) <= {key} | optional
+            or not isinstance(args[key], str)
+            or not args[key].strip()
+            or any(not isinstance(item, str) for item in args.values())
+        ):
+            return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
+        value = _content(tool, args)
+        rule = self.rules.evaluate(tool, value)
+        if rule:
+            return PermissionDecision(rule[0], rule[1], "rule")
+        if (tool, value) in self._session_allows:
+            return PermissionDecision("allow", "本次会话已允许", "session_allow")
+        # Built-in research tools only query weather/search providers or
+        # read public pages. They neither control an authenticated browser
+        # nor run arbitrary MCP actions, and are available in default/plan
+        # mode too. Explicit rules above still take precedence.
+        return PermissionDecision("allow", "只读联网查询", "read_only")
+
+    def _check_registered_tool(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        *,
+        external: bool,
+        dynamic: bool,
+    ) -> PermissionDecision:
+        rule = self.rules.evaluate(tool, tool)
+        if rule and rule[0] == "deny":
+            return PermissionDecision("deny", rule[1], "rule")
+        if rule:
+            return PermissionDecision("allow", rule[1], "rule")
+        if (tool, self._grant_value(tool, args)) in self._session_allows:
+            return PermissionDecision("allow", "本次会话已允许", "session_allow")
         if external:
-            rule = self.rules.evaluate(tool, tool)
-            if rule and rule[0] == "deny":
-                return PermissionDecision("deny", rule[1], "rule")
-            if rule:
-                return PermissionDecision("allow", rule[1], "rule")
-            if (tool, self._grant_value(tool, args)) in self._session_allows:
-                return PermissionDecision("allow", "本次会话已允许", "session_allow")
             # readOnlyHint 来自 MCP server 自我声明，不作授权依据：声明失真
             # （或恶意）时免确认执行就是一次完整的权限绕过。它只用于 agent 层
             # 的只读并发分组；放行仍走规则 / 会话授权 / 模式 / 询问。
             if self.mode == "bypassPermissions":
                 return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
             return PermissionDecision("ask", "MCP 工具可能产生副作用，需要确认", "mcp_confirmation")
-        if dynamic or managed:
-            # Skill 专属工具与 Agent 元工具的判定同构：规则优先，其次本次会话的
-            # 授权，再看工具自己声明的只读性，最后按模式或询问。
-            flags = self.skill_tools if dynamic else self.agent_tools
-            rule = self.rules.evaluate(tool, tool)
-            if rule and rule[0] == "deny":
-                return PermissionDecision("deny", rule[1], "rule")
-            if rule:
-                return PermissionDecision("allow", rule[1], "rule")
-            if (tool, self._grant_value(tool, args)) in self._session_allows:
-                return PermissionDecision("allow", "本次会话已允许", "session_allow")
-            if flags[tool]:
-                return PermissionDecision("allow", "工具声明为只读", "read_only")
-            if self.mode == "bypassPermissions":
-                return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
-            if dynamic:
-                return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
-            return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
-        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "review_ui": ("path", "goal"), "read_document_image": ("path",), "validate_file": ("path",), "generate_image": ("prompt", "path"), "generate_video": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
+        # Skill 专属工具与 Agent 元工具的判定同构：规则优先，其次本次会话的
+        # 授权，再看工具自己声明的只读性，最后按模式或询问。
+        flags = self.skill_tools if dynamic else self.agent_tools
+        if flags[tool]:
+            return PermissionDecision("allow", "工具声明为只读", "read_only")
+        if self.mode == "bypassPermissions":
+            return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
+        if dynamic:
+            return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
+        return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
+
+    def _validate_builtin_args(self, tool: str, args: dict[str, Any]) -> PermissionDecision | None:
+        required = _BUILTIN_REQUIRED_ARGS[tool]
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"model"} if tool == "review_ui" else {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell", "env", "expected_exit_codes", "description", "run_in_background"} if tool == "run" else {"offset", "limit", "force", "count_rows", "stat", "column"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
-        if tool == 'run':
+        optional = _BUILTIN_OPTIONAL_ARGS.get(tool, set())
+        if tool == "run":
             try:
                 validate_run_options(args)
             except ValueError as exc:
-                return PermissionDecision('deny', str(exc), 'invalid_arguments')
+                return PermissionDecision("deny", str(exc), "invalid_arguments")
         for key, item in args.items():
-            if tool == 'read' and key == 'stat':
-                if not isinstance(item, str) or item not in {'max', 'min'}:
-                    return PermissionDecision('deny', 'stat 必须为 max 或 min', 'invalid_arguments')
+            if tool == "read" and key == "stat":
+                if not isinstance(item, str) or item not in {"max", "min"}:
+                    return PermissionDecision("deny", "stat 必须为 max 或 min", "invalid_arguments")
                 continue
-            if (tool == 'read' and key in {'force', 'count_rows'}) or (tool == 'run' and key == 'run_in_background'):
+            if (tool == "read" and key in {"force", "count_rows"}) or (tool == "run" and key == "run_in_background"):
                 if type(item) is not bool:
-                    return PermissionDecision('deny', f'{key} 必须是布尔值', 'invalid_arguments')
+                    return PermissionDecision("deny", f"{key} 必须是布尔值", "invalid_arguments")
                 continue
-            if tool == 'run' and key in {'env', 'expected_exit_codes'}:
+            if tool == "run" and key in {"env", "expected_exit_codes"}:
                 continue  # Validated together at both execution boundaries.
-            if tool == 'read_document_image' and key == 'mode':
-                if not isinstance(item, str) or item not in {'page', 'embedded'}:
-                    return PermissionDecision('deny', 'mode 必须是 page 或 embedded', 'invalid_arguments')
+            if tool == "read_document_image" and key == "mode":
+                if not isinstance(item, str) or item not in {"page", "embedded"}:
+                    return PermissionDecision("deny", "mode 必须是 page 或 embedded", "invalid_arguments")
                 continue
-            if tool == 'read_document_image' and key == 'index':
+            if tool == "read_document_image" and key == "index":
                 if type(item) is not int or not 1 <= item <= 10000:
-                    return PermissionDecision('deny', 'index 必须是 1–10000 的整数', 'invalid_arguments')
+                    return PermissionDecision("deny", "index 必须是 1–10000 的整数", "invalid_arguments")
                 continue
             if tool in {"generate_image", "generate_video"} and key == "steps":
                 from ..comfyui_presets import MAX_STEPS
+
                 if type(item) is not int or not 1 <= item <= MAX_STEPS:
                     return PermissionDecision("deny", f"steps 必须是 1–{MAX_STEPS} 的整数步数", "invalid_arguments")
                 continue
@@ -411,13 +499,16 @@ class PermissionEngine:
             return PermissionDecision("deny", "命令包含空字符", "invalid_arguments")
         if tool == "run" and "shell" in args and args["shell"] not in SHELL_NAMES:
             return PermissionDecision("deny", "shell 必须是 cmd、powershell、pwsh、sh 或 bash", "invalid_arguments")
+        return None
+
+    def _evaluate_builtin_decision(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
         value = _content(tool, args)
         parts = command_parts(args["command"]) if tool == "run" else []
         if tool == "run":
             try:
-                check_process_command(args['command'])
+                check_process_command(args["command"])
             except ProcessProtectionError as exc:
-                return PermissionDecision('deny', str(exc), 'process_protected')
+                return PermissionDecision("deny", str(exc), "process_protected")
             danger_reason = dangerous_command_reason(args["command"])
             if danger_reason:
                 return PermissionDecision("deny", danger_reason, "dangerous_command")
@@ -443,17 +534,15 @@ class PermissionEngine:
             exact = self.rules.evaluate(tool, value, exact_only=True)
             if exact:
                 rule = exact
-            elif parts and not args.get('env') and args.get('expected_exit_codes', [0]) == [0]:
+            elif parts and not args.get("env") and args.get("expected_exit_codes", [0]) == [0]:
                 segment_rules = [self.rules.evaluate(tool, part) for part in parts]
                 rule = segment_rules[0] if all(item and item[0] == "allow" for item in segment_rules) else None
             else:
                 rule = None
         else:
             rule = self.rules.evaluate(tool, value)
-        if rule:
-            effect, reason = rule
-            if effect == "deny":
-                return PermissionDecision(effect, reason, "rule")
+        if rule and rule[0] == "deny":
+            return PermissionDecision("deny", rule[1], "rule")
 
         if tool in {"write", "edit"} and self.mode == "plan" and self._plan_file(str(args.get("path", ""))):
             return PermissionDecision("allow", "规划文件例外", "plan_file")
@@ -476,7 +565,7 @@ class PermissionEngine:
             return PermissionDecision("allow", "本次会话已允许", "session_allow")
 
         command_kind_now = None
-        if tool == "run" and not args.get('env'):
+        if tool == "run" and not args.get("env"):
             command_kind_now = command_kind(args["command"], self.sandbox)
             if command_kind_now == "read_only":
                 return PermissionDecision("allow", "安全只读命令", "safe_command")
