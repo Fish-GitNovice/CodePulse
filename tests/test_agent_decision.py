@@ -301,6 +301,28 @@ def test_clarification_respects_agent_boundaries(tmp_path, policy, code):
     assert agent.pending_clarification is None and events[-1].outcome == 'answered'
 
 
+def test_batched_questions_parse_render_and_trigger_needs_input(tmp_path):
+    batch = {
+        'questions': [
+            {'question': '用哪套接口？', 'missing_information': '接口', 'reason': '决定协议',
+             'options': [{'label': 'REST', 'value': 'rest'}, {'label': 'GraphQL', 'value': 'gql'}]},
+            {'question': '部署到哪里？', 'missing_information': '目标环境', 'reason': '决定打包配置',
+             'options': [{'label': 'Docker', 'value': 'docker'}, {'label': '本地运行', 'value': 'local'}]},
+        ],
+    }
+    parsed = Clarification.parse(batch)
+    assert len(parsed.items) == 2
+    assert '问题 1/2' in parsed.render() and '问题 2/2' in parsed.render()
+    with pytest.raises(ValueError):
+        Clarification.parse({'questions': [batch['questions'][0], batch['questions'][0]]})
+
+    _, _, events, agent = run(tmp_path, '初始化服务', [
+        [ToolCallComplete('q-batch', 'ask_user', batch), StreamEnd(stop_reason='tool_calls')],
+    ])
+    assert events[-1].outcome == 'needs_input'
+    assert len(agent.pending_clarification.items) == 2
+
+
 def test_explicit_permission_deny_still_blocks_clarification(tmp_path):
     settings = tmp_path/'.codepulse'
     settings.mkdir()

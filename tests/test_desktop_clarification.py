@@ -332,11 +332,14 @@ def test_free_text_option_puts_the_caret_straight_into_the_card_input(window, mo
 
 
 def test_heading_shows_where_this_question_sits_in_the_chain(window, monkeypatch):
-    """抬头不能永远写 1/1：追问上限是 2，第一个问题就该显示 1/2。"""
+    """单题追问直接以问题作抬头、不显示多余前缀和翻页控件，链式上限仍由 chain_position 追踪。"""
     from codepulse.desktop.chat.desktop_clarification import chain_position
 
     card = suspend(window, monkeypatch)
-    assert card.heading.text() == '需要你的输入 · 1/2'
+    assert card.heading.text() == QUESTION['question']
+    assert not card.prev_button.isVisible()
+    assert not card.page_label.isVisible()
+    assert not card.next_button.isVisible()
     assert chain_position(window.conversation) == (1, 2)
 
 
@@ -438,4 +441,100 @@ def test_clarification_reply_omits_time_edit_and_copy_footer(window, monkeypatch
     assert next_user.time_label.isVisible()
     assert next_user.edit_button.isVisible()
     assert next_user.copy_button.isVisible()
+    finish(window)
+
+
+def test_multi_question_card_switches_back_and_forth_and_submits_all_answers(window, monkeypatch):
+    """一次多题追问在抬头显示 ‹ 1/2 ›，支持前后翻页调整各题回答后一次提交。"""
+    batch = {
+        'questions': [
+            {
+                'question': '用哪套语言方案？',
+                'missing_information': '技术栈',
+                'reason': '决定工程脚手架与构建方式。',
+                'options': [
+                    {'label': 'Java 17（推荐）', 'value': 'java17'},
+                    {'label': 'Kotlin', 'value': 'kotlin'},
+                ],
+            },
+            {
+                'question': '数据持久化用什么？',
+                'missing_information': '存储方案',
+                'reason': '决定本地或数据库依赖。',
+                'options': [
+                    {'label': 'SQLite（推荐）', 'value': 'sqlite'},
+                    {'label': 'JSON 文件', 'value': 'json'},
+                ],
+            },
+        ],
+    }
+    monkeypatch.setattr(window, '_run_turn', lambda: None)
+    window._begin_turn('帮我写一个图书管理系统')
+    provider = Provider([[
+        ToolCallComplete('question-batch', 'ask_user', batch),
+        StreamEnd(stop_reason='tool_calls'),
+    ]])
+    agent = Agent(provider, new_default_registry(window.project), cwd=str(window.project),
+                  permission_engine=PermissionEngine(window.project, user_dir=window.project / 'user'))
+
+    async def collect():
+        return [event async for event in agent.run(window.conversation)]
+
+    events = asyncio.run(collect())
+    assert events[-1].outcome == 'needs_input'
+    for event in events:
+        window.messages.put(ModelEvent(event))
+    window.messages.put(Finished())
+    window._drain()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window.busy
+
+    card = window._clarification_card
+    settle(card)
+    assert card.heading is card.question_label
+    assert card.prev_button.isVisible() and not card.prev_button.isEnabled()
+    assert card.page_label.isVisible() and card.page_label.text() == '1/2'
+    assert card.next_button.isVisible() and card.next_button.isEnabled()
+    assert card.question_label.text() == '用哪套语言方案？'
+
+    # 选完第 1 题后主按钮变为「下一步」，点击直达第 2 题。
+    card.option_buttons[0].click()
+    assert card.submit_button.text() == '下一步'
+    assert card.submit_button.isEnabled()
+    card.submit_button.click()
+    QApplication.processEvents()
+    assert card.page_label.text() == '2/2'
+    assert card.prev_button.isEnabled() and not card.next_button.isEnabled()
+    assert card.submit_button.text() == '提交'
+    assert not card.submit_button.isEnabled()
+    assert card.question_label.text() == '数据持久化用什么？'
+
+    # 第 2 题选「其他 / 自由说明」并输入；再切回第 1 题改选第 2 项。
+    card.other.click()
+    card.other_input.setText('内存存储即可')
+    assert card.submit_button.isEnabled()
+    card.prev_button.click()
+    QApplication.processEvents()
+    assert card.page_label.text() == '1/2'
+    assert card.option_buttons[0].isChecked()
+    card.option_buttons[1].click()
+
+    # 切到第 2 题确认此前输入的自由说明完整保留，随后一次提交。
+    card.next_button.click()
+    QApplication.processEvents()
+    assert card.other.isChecked()
+    assert card.other_input.text() == '内存存储即可'
+    assert card.submit_button.isEnabled()
+    card.submit_button.click()
+
+    assert window._clarification_card is None
+    assert window.busy
+    submitted = window.conversation.history[-1]
+    assert 'Kotlin' in submitted.content and '内存存储即可' in submitted.content
+    assert '问题 1：用哪套语言方案？' in submitted.attachment_context
+    assert 'value: kotlin' in submitted.attachment_context
+    assert '问题 2：数据持久化用什么？' in submitted.attachment_context
+    assert '内存存储即可' in submitted.attachment_context
     finish(window)

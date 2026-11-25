@@ -3112,7 +3112,7 @@ class ChatMessage(CodeCardMixin, QWidget):
     stream_animation = True
 
     def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False,
-                 literal=False, appearance=None, suppress_footer=False):
+                 literal=False, appearance=None, suppress_footer=False, clarification_reply=False):
         super().__init__(parent)
         self.role = role
         self._typography_scale = typography.ui_scale()
@@ -3177,6 +3177,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.turn_head = None
         self.turn_segments = []
         self.suppress_footer = bool(suppress_footer)
+        self.clarification_reply = bool(clarification_reply)
         self.summary_card = None
         self.artifacts = None
         # 本轮还在跑时收到的交付物先记账（路径, 标注），收尾再建卡：卡片是这条
@@ -3285,16 +3286,16 @@ class ChatMessage(CodeCardMixin, QWidget):
         if role == "user":
             footer.addWidget(self.time_label)
             footer.addSpacing(2)
-        self.edit_button = MessageAction("edit") if role == "user" else None
-        if self.edit_button is not None:
-            # 编辑入口常驻页脚，夹在时间与复制之间：用户消息的右键菜单已经关掉，
-            # 这是唯一的编辑入口（2026-10-21 用户要求）。
-            self.edit_button.clicked.connect(lambda: self.editRequested.emit(self))
-            self.edit_button.setParent(self.footer)
-            footer.addWidget(self.edit_button)
         self.copy_button = MessageAction("copy")
         self.copy_button.clicked.connect(self._copy)
         footer.addWidget(self.copy_button)
+        self.edit_button = MessageAction("edit") if role == "user" else None
+        if self.edit_button is not None:
+            # 撤回入口常驻页脚，放在复制右侧（时间 → 复制 → 撤回）：
+            # 用户消息的右键菜单已经关掉，这是唯一的编辑/撤回入口。
+            self.edit_button.clicked.connect(lambda: self.editRequested.emit(self))
+            self.edit_button.setParent(self.footer)
+            footer.addWidget(self.edit_button)
         # 未读取的执行中补充：模型读到之前还能整条撤回。
         self.withdraw_button = None
         if role != "user":
@@ -3341,7 +3342,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         button.setToolTip("撤回补充")
         button.setFont(ui.ui_font(12))
         theme.style_widget(button, "QPushButton {background:transparent; border:none;"
-                                   " color:@muted; font-size:12px; padding:0 6px;}"
+                                   " color:@muted; font-size:12px; padding:0 6px 2px 6px;}"
                                    "QPushButton:hover {color:@ink;}")
         button.clicked.connect(callback)
         layout = self.footer.layout()

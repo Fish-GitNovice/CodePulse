@@ -84,13 +84,11 @@ def is_user_turn_record(message) -> bool:
             and not message.tool_results)
 
 
-def is_turn_continuation_user(history, index: int) -> bool:
-    """True when the user message at *index* continues the same assistant turn."""
+def is_clarification_reply_record(history, index: int) -> bool:
+    """True when the user message at *index* answers a model clarification prompt."""
     message = history[index]
-    if not is_user_turn_record(message):
+    if not is_user_turn_record(message) or getattr(message, 'steering_id', ''):
         return False
-    if getattr(message, 'steering_id', ''):
-        return True
     for prior in reversed(history[:index]):
         if prior.role == 'user' and not prior.tool_results:
             return False
@@ -99,10 +97,21 @@ def is_turn_continuation_user(history, index: int) -> bool:
     return False
 
 
+def is_turn_continuation_user(history, index: int) -> bool:
+    """True when the user message at *index* continues the same assistant turn."""
+    message = history[index]
+    if not is_user_turn_record(message):
+        return False
+    return bool(getattr(message, 'steering_id', '')) or is_clarification_reply_record(history, index)
+
+
 def count_user_turns(history, end: int) -> int:
-    """Count visible user turns in ``history[:end]`` for paginated turn totals."""
+    """Count visible top-level user turns in ``history[:end]``, excluding clarification replies."""
     limit = max(0, min(end, len(history)))
-    return sum(1 for message in history[:limit] if is_user_turn_record(message))
+    return sum(
+        1 for index in range(limit)
+        if is_user_turn_record(history[index]) and not is_clarification_reply_record(history, index)
+    )
 
 
 class _SessionLoadBridge(QObject):
@@ -644,6 +653,14 @@ class DesktopConversationView:
                 w._start_compact()
             elif isinstance(item, events.Stage):
                 w._stage_status(item.text)
+            elif isinstance(item, events.TurnStateSync):
+                w.tool_count = item.tool_count
+                w.mcp_summary = list(item.mcp_summary)
+                if item.context_window:
+                    w.context_window = item.context_window
+                w.live_provider = item.live_provider
+                w.live_registry = item.live_registry
+                w.live_permission = item.live_permission
             elif isinstance(item, events.ModelEvent):
                 event = item.event
                 if getattr(event, 'user_message', ''):
@@ -2173,7 +2190,8 @@ class DesktopConversationView:
             if message.turn_status == 'steering_pending':
                 continue
             if is_user_turn_record(message):
-                continuation_user = is_turn_continuation_user(history, index)
+                clarification_reply = is_clarification_reply_record(history, index)
+                continuation_user = bool(getattr(message, 'steering_id', '')) or clarification_reply
                 if turn_head is not None and continuation_user:
                     seal_history_segment()
                     needs_input = False
@@ -2193,9 +2211,10 @@ class DesktopConversationView:
                     turn_ended = None
                     records.clear()
                 # 执行中的补充与追问回复在页脚上不重复展示时间/编辑/复制，
-                # 仅保留首次发起该轮对话的用户消息页脚。
+                # 仅保留首次发起该轮对话的用户消息页脚；其中追问回复不单独计入右侧导航条。
                 row = transcript.start_message("user", message.content[:ASSISTANT_PREVIEW_CHARS], created_at=message.created_at,
-                                          history_index=index, historical=True, suppress_footer=continuation_user)
+                                          history_index=index, historical=True, suppress_footer=continuation_user,
+                                          clarification_reply=clarification_reply)
                 if len(message.content) > ASSISTANT_PREVIEW_CHARS:
                     row.set_body_preview(message.content)
                 row.set_images(message.images)

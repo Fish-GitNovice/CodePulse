@@ -213,3 +213,31 @@ def test_switching_back_to_a_space_restores_its_chat_instead_of_a_new_task(windo
     assert window.input.toPlainText() == "未发送的草稿"
     assert [session.session_id for session in list_sessions(str(original))] == ["kept"]
 
+
+def test_new_task_pill_matches_recent_session_pill_size_and_alignment(window):
+    """「新任务」胶囊与下方「最近」会话行胶囊左右对齐、宽高完全一致。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QListWidgetItem
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    window.recent_box.clear()
+    item = QListWidgetItem("你知道一人之下吗？")
+    window.recent_box.addItem(item)
+    window.recent_heading.show()
+    window.recent_box.show()
+    row_h = max(34, window.recent_box.sizeHintForRow(0) + 2)
+    window.recent_box.setFixedHeight(row_h)
+    window.recent_reveal.set_expanded(True, row_h)
+    QTest.qWait(40)
+
+    sidebar = window.navigation_sidebar
+    button_area = theme.sidebar_row_area(window.new_button.rect()).translated(
+        window.new_button.mapTo(sidebar, QPoint(0, 0)))
+    item_rect = window.recent_box.visualItemRect(item)
+    session_area = theme.sidebar_row_area(item_rect).translated(
+        window.recent_box.viewport().mapTo(sidebar, QPoint(0, 0)))
+    assert button_area.left() == session_area.left()
+    assert button_area.right() == session_area.right()
+    assert button_area.width() == session_area.width()
+    assert button_area.height() == session_area.height()
+

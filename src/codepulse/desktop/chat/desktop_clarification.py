@@ -14,8 +14,8 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QSize, Qt, QVariantAnimation
-from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation
+from PySide6.QtGui import QColor, QFontMetrics, QKeyEvent, QKeySequence, QPainter, QPalette, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -25,6 +25,7 @@ from codepulse.agent.decision import Clarification
 from codepulse.agent.pending_question import pending_choice
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.font_catalog import UI_FONT_STACK_CSS
 
 
@@ -35,30 +36,82 @@ CARD_GAP = 8
 REVEAL_MS = 200
 # 问题行最多显示这么多字：模型的背景叙述不该把卡片撑成一篇文章，全文留在 tooltip。
 QUESTION_TEXT_CHARS = 90
-QUESTION_HINT = '选择一项，或在下方自由说明中直接输入'
-QUESTION_FREE_TEXT_HINT = '输入自由说明后按 Enter 或点提交'
+QUESTION_HINT = ''
+QUESTION_FREE_TEXT_HINT = '输入后按 Enter 提交'
 SKIP_REPLY_TEXT = '跳过，按推荐默认值继续'
 
 
+def _clarification_items(question) -> tuple:
+    """Return all sub-questions in order (works for Clarification and test stubs)."""
+    nested = getattr(question, 'questions', None)
+    if nested:
+        return tuple(nested)
+    return (question,)
+
+
+def _format_single_reply(question, *, choice_index: int | None = None,
+                         details: str = '') -> tuple[str, list[str]]:
+    question_text = ' '.join(str(question.question).split())
+    context_lines = [f'问题：{question_text}']
+    details = str(details or '').strip()
+    visible_parts = []
+    if choice_index is not None and 0 <= choice_index < len(question.options):
+        option = question.options[choice_index]
+        label = option['label']
+        value = option['value']
+        visible_parts.append(label)
+        if value != label:
+            context_lines.append(f'选择：{label}（value: {value}）')
+        else:
+            context_lines.append(f'选择：{label}')
+        if details:
+            visible_parts.append(f'补充：{details}')
+            context_lines.append(f'补充说明：{details}')
+    elif details:
+        visible_parts.append(details)
+        context_lines.append(f'回答：{details}')
+    return '；'.join(visible_parts) if len(visible_parts) > 1 else ''.join(visible_parts), context_lines
+
+
 def format_clarification_reply(question: Clarification, *, choice_index: int | None = None,
-                               details: str = '', skipped: bool = False) -> tuple[str, str]:
-    """Return ``(visible_reply, model_context)`` for a clarification response.
+                               details: str = '', skipped: bool = False,
+                               answers: list[tuple[int | None, str]] | None = None) -> tuple[str, str]:
+    """Return ``(visible_reply, model_context)`` for single or batched clarification responses.
 
     The chat bubble shows only what the user actually chose or typed—without
     echoing the full question or exposing internal option ``value`` tokens.
     Full question/value metadata travels in ``attachment_context`` so the
     model retains unambiguous context across turns and protocols.
     """
-    question_text = ' '.join(str(question.question).split())
-    context_lines = ['[追问回复]', f'问题：{question_text}']
+    items = _clarification_items(question)
     if skipped:
+        context_lines = ['[追问回复]']
+        for idx, item in enumerate(items, 1):
+            prefix = f'问题 {idx}：' if len(items) > 1 else '问题：'
+            context_lines.append(prefix + ' '.join(str(item.question).split()))
         context_lines.append('操作：跳过此问题，按推荐默认值继续。')
         return SKIP_REPLY_TEXT, '\n'.join(context_lines)
 
+    if answers is not None and len(items) > 1:
+        visible_lines = []
+        context_lines = ['[追问回复]']
+        for idx, (item, (sub_choice, sub_details)) in enumerate(zip(items, answers), 1):
+            sub_visible, sub_ctx = _format_single_reply(item, choice_index=sub_choice, details=sub_details)
+            if sub_visible:
+                visible_lines.append(f'{idx}. {sub_visible}')
+            for line_idx, line in enumerate(sub_ctx):
+                if line_idx == 0 and line.startswith('问题：'):
+                    context_lines.append(f'问题 {idx}：' + line[len('问题：'):])
+                else:
+                    context_lines.append(line)
+        return '\n'.join(visible_lines), '\n'.join(context_lines)
+
     details = str(details or '').strip()
+    target = items[0]
     visible_parts = []
-    if choice_index is not None and 0 <= choice_index < len(question.options):
-        option = question.options[choice_index]
+    context_lines = ['[追问回复]', f'问题：{" ".join(str(target.question).split())}']
+    if choice_index is not None and 0 <= choice_index < len(target.options):
+        option = target.options[choice_index]
         label = option['label']
         value = option['value']
         visible_parts.append(label)
@@ -77,26 +130,29 @@ def format_clarification_reply(question: Clarification, *, choice_index: int | N
 
 QUESTION_STYLE = """
 QWidget { font-family:__QUESTION_FONT__; }
-QFrame#clarificationCard { background:@sheet; border:1px solid @line; border-radius:14px; }
+QFrame#clarificationCard { background:transparent; border:none; }
 QLabel { background:transparent; border:none; color:@ink; font-size:13px; }
-QLabel#clarificationHeading, QLabel#clarificationHint { color:@muted; font-size:11px; }
-QLabel#clarificationQuestion { font-size:14px; font-weight:500; }
-QPushButton[questionOption="true"] { text-align:left; color:@ink; background:transparent;
-    border:1px solid @border; border-radius:7px; padding:5px 9px; font-size:13px; }
-QPushButton[questionOption="true"]:hover { background:@hover; }
-QPushButton[questionOption="true"]:checked { background:@selected; border-color:@ink_soft; }
-QPushButton[questionOption="true"]:focus { border-color:@ink_soft; }
+QLabel#clarificationPager { color:@muted; font-size:11px; font-weight:500; }
+QLabel#clarificationHint { color:@faint; font-size:11px; }
+QLabel#clarificationQuestion { color:@ink; font-size:14px; font-weight:600; }
 QLineEdit#clarificationOtherInput { color:@ink; background:transparent;
-    border:1px solid @border; border-radius:7px; padding:5px 9px; font-size:13px; }
-QLineEdit#clarificationOtherInput:focus { border-color:@ink_soft; }
+    border:none; padding:0; font-size:13px; }
 QPushButton#clarificationSkip { color:@muted; background:transparent;
-    border:1px solid @border; border-radius:7px; padding:5px 10px; font-size:12px; }
-QPushButton#clarificationSkip:hover { color:@ink; background:@hover; }
+    border:1px solid @line; border-radius:7px; padding:0 11px 2px 11px; min-height:26px; font-size:12px; font-weight:500; }
+QPushButton#clarificationSkip:hover { color:@ink; background:@hover; border-color:@line_strong; }
 QPushButton#clarificationSubmit { background:@ink; color:@canvas;
-    border:none; border-radius:7px; padding:5px 12px; font-size:12px; }
-QPushButton#clarificationSubmit:disabled { background:@selected; color:@muted; }
-QPushButton#clarificationDismiss { color:@muted; background:transparent; border:none;
-    padding:0; font-size:13px; }
+    border:none; border-radius:7px; padding:0 13px 2px 13px; min-height:26px; font-size:12px; font-weight:600; }
+QPushButton#clarificationSubmit:hover { background:@ink_soft; }
+QPushButton#clarificationSubmit:disabled { background:@hover; color:@faint; }
+QScrollArea#clarificationScroll, QScrollArea#clarificationScroll > QWidget > QWidget {
+    background:transparent; border:none; }
+QScrollArea#clarificationScroll QScrollBar:vertical { width:6px; background:transparent; margin:6px 2px; }
+QScrollArea#clarificationScroll QScrollBar::handle:vertical {
+    background:@line_strong; min-height:20px; border-radius:3px; }
+QScrollArea#clarificationScroll QScrollBar::add-line:vertical,
+QScrollArea#clarificationScroll QScrollBar::sub-line:vertical { height:0; }
+QScrollArea#clarificationScroll QScrollBar::add-page:vertical,
+QScrollArea#clarificationScroll QScrollBar::sub-page:vertical { background:transparent; }
 """.replace('__QUESTION_FONT__', UI_FONT_STACK_CSS)
 
 
@@ -195,11 +251,301 @@ def show_question(window):
         card.setFocus()
 
 
+class _ClarificationSurface(QFrame):
+    """Floating composer-anchored card frame painted with crisp 1px neutral outer borders."""
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            radius = ui_px(12)
+            if not theme.paint_animation_surface(self, painter, self.rect(), radius):
+                theme.paint_surface(painter, self.rect(), radius, fill='sheet', border='line_strong')
+
+
+class _HoverButton(QPushButton):
+    """QPushButton base that tracks clean hover state across hide and window changes."""
+
+    def __init__(self, text: str = '', parent=None):
+        super().__init__(text, parent)
+        self._hovered = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def enterEvent(self, event):
+        if not self._hovered:
+            self._hovered = True
+            self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hovered:
+            self._hovered = False
+            self.update()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.update()
+        return super().event(event)
+
+
+class _DismissButton(_HoverButton):
+    """Subtle circular close button drawing a crisp vector hairline cross."""
+
+    def __init__(self, parent=None):
+        super().__init__('', parent)
+        self.setObjectName('clarificationDismiss')
+        self.setFixedSize(ui_px(20), ui_px(20))
+        self.setToolTip('稍后回答')
+        self.setAccessibleName('稍后回答')
+
+    def paintEvent(self, event):
+        hovered = self._hovered and self.isEnabled()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if hovered:
+                theme.paint_surface(painter, self.rect(), self.width() / 2.0, fill='hover', border=None)
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            half = ui_px(3.5)
+            pen = QPen(theme.token_color('ink' if hovered else 'faint'), 1.3)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx - half, cy - half), QPointF(cx + half, cy + half))
+            painter.drawLine(QPointF(cx + half, cy - half), QPointF(cx - half, cy + half))
+
+
+class _StepButton(_HoverButton):
+    """Compact circular prev/next chevron button for multi-question cards."""
+
+    def __init__(self, direction: int, parent=None):
+        super().__init__('', parent)
+        self._direction = -1 if direction < 0 else 1
+        self.setObjectName('clarificationPrev' if self._direction < 0 else 'clarificationNext')
+        self.setFixedSize(ui_px(20), ui_px(20))
+        tip = '上一题' if self._direction < 0 else '下一题'
+        self.setToolTip(tip)
+        self.setAccessibleName(tip)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.EnabledChange:
+            self.setCursor(Qt.CursorShape.PointingHandCursor if self.isEnabled() else Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().changeEvent(event)
+
+    def paintEvent(self, event):
+        enabled = self.isEnabled()
+        hovered = self._hovered and enabled
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if hovered:
+                theme.paint_surface(painter, self.rect(), self.width() / 2.0, fill='hover', border=None)
+            color = theme.token_color('ink' if hovered else ('muted' if enabled else 'faint'))
+            if not enabled:
+                color = QColor(color)
+                color.setAlpha(110)
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            dx = ui_px(2.0) * self._direction
+            dy = ui_px(3.5)
+            pen = QPen(color, 1.35)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy))
+            painter.drawLine(QPointF(cx + dx, cy), QPointF(cx - dx, cy + dy))
+
+
+def _split_recommended_tag(label: str) -> tuple[str, str]:
+    """Split a trailing/leading ``（推荐）`` or ``(Recommended)`` marker into a soft pill tag."""
+    text = str(label).strip()
+    for suffix in ('（推荐）', '(推荐)', '（Recommended）', '(Recommended)'):
+        if text.endswith(suffix) and len(text) > len(suffix):
+            return text[:-len(suffix)].rstrip(), '推荐'
+    for prefix in ('(Recommended) ', '(推荐) ', '（推荐）'):
+        if text.startswith(prefix) and len(text) > len(prefix):
+            return text[len(prefix):].lstrip(), '推荐'
+    return text, ''
+
+
+class ClarificationOptionButton(_HoverButton):
+    """Compact monochrome option row with pill numeral, optional 推荐 badge, and inline editor."""
+
+    def __init__(self, badge: str, label: str, parent=None, *, subdued: bool = False):
+        super().__init__(f'{badge}   {label}', parent)
+        self._badge = str(badge)
+        self._label = str(label)
+        self._display_label, self._tag = _split_recommended_tag(self._label)
+        self._subdued = subdued
+        self._inline_editor: QLineEdit | None = None
+        self.setProperty('questionOption', True)
+        self.setCheckable(True)
+        self.setFont(ui_font(13, 400))
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def attach_inline_editor(self, editor: QLineEdit):
+        """Host ``editor`` directly inside this option row's text region."""
+        self._inline_editor = editor
+        editor.setParent(self)
+        editor.hide()
+        self._layout_inline_editor()
+
+    def _layout_inline_editor(self):
+        if self._inline_editor is None:
+            return
+        left = ui_px(12) + ui_px(14) + ui_px(10)
+        right = ui_px(12)
+        self._inline_editor.setGeometry(
+            int(left),
+            ui_px(1),
+            max(40, int(self.width() - left - right)),
+            max(18, self.height() - ui_px(2)),
+        )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_inline_editor()
+
+    def _tag_reserve(self) -> int:
+        return ui_px(42) if self._tag else 0
+
+    def _text_width(self, total_width: int) -> int:
+        # Left pad (12) + radio (14) + gap (10) + right pad (12) + optional tag pill reserve.
+        return max(40, total_width - ui_px(48) - self._tag_reserve())
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        metrics = QFontMetrics(self.font())
+        rect = metrics.boundingRect(
+            0, 0, self._text_width(width), 1000,
+            Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
+            self._display_label,
+        )
+        return max(ui_px(30), rect.height() + ui_px(10))
+
+    def sizeHint(self):
+        width = self.width() if self.width() > 40 else ui_px(420)
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSizeHint(self):
+        return QSize(ui_px(140), ui_px(30))
+
+    def paintEvent(self, event):
+        checked = self.isChecked()
+        hovered = self._hovered and self.isEnabled()
+        editing = self._inline_editor is not None and self._inline_editor.isVisible()
+        editor_focused = editing and self._inline_editor.hasFocus()
+        focused = self.hasFocus() or editor_focused
+        if editing and editor_focused:
+            fill = 'sheet'
+            border = 'focus'
+        elif checked:
+            fill = 'selected'
+            border = 'line_strong'
+        elif editing:
+            fill = 'sheet_alt'
+            border = 'line'
+        elif hovered:
+            fill = 'hover'
+            border = 'focus' if focused else None
+        elif focused:
+            fill = None
+            border = 'line_strong'
+        else:
+            fill = None
+            border = None
+
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if fill is not None or border is not None:
+                theme.paint_surface(painter, self.rect(), ui_px(8), fill=fill, border=border)
+
+            # Antigravity-style circular radio indicator on the left.
+            ring = ui_px(14)
+            rx = ui_px(12)
+            ry = (self.height() - ring) / 2.0
+            ring_rect = QRectF(rx, ry, ring, ring)
+            active_ring = checked or editor_focused
+            ring_color = theme.token_color('ink' if active_ring else ('muted' if hovered else 'faint'))
+            pen = QPen(ring_color, 1.45 if active_ring else 1.25)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(ring_rect)
+            if active_ring:
+                dot = ui_px(6)
+                dx = rx + (ring - dot) / 2.0
+                dy = ry + (ring - dot) / 2.0
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color('ink'))
+                painter.drawEllipse(QRectF(dx, dy, dot, dot))
+
+            # Wrapped option label + soft 推荐 pill (skipped while inline editor renders inside this row).
+            if not editing:
+                text_left = rx + ring + ui_px(10)
+                text_right = self.width() - ui_px(12) - self._tag_reserve()
+                avail_w = max(20, int(text_right - text_left))
+                text_rect = QRect(
+                    int(text_left),
+                    ui_px(3),
+                    avail_w,
+                    max(18, self.height() - ui_px(6)),
+                )
+                label_font = ui_font(13, 500 if checked else 400)
+                painter.setFont(label_font)
+                text_token = 'ink' if (checked or hovered or not self._subdued) else 'ink_soft'
+                painter.setPen(theme.token_color(text_token))
+                painter.drawText(
+                    text_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+                    self._display_label,
+                )
+
+                if self._tag:
+                    fm = QFontMetrics(label_font)
+                    tag_font = ui_font(10, 500)
+                    tag_fm = QFontMetrics(tag_font)
+                    tight = tag_fm.tightBoundingRect(self._tag)
+                    tag_w = round(tight.width()) + ui_px(12)
+                    tag_h = ui_px(18)
+                    text_w = fm.horizontalAdvance(self._display_label)
+                    if text_w + ui_px(8) + tag_w <= self.width() - text_left - ui_px(12):
+                        tag_x = round(text_left + text_w + ui_px(8))
+                    else:
+                        tag_x = self.width() - ui_px(12) - tag_w
+                    tag_y = round((self.height() - tag_h) / 2.0)
+                    tag_rect = QRect(int(tag_x), int(tag_y), int(tag_w), int(tag_h))
+                    theme.paint_surface(
+                        painter, tag_rect, ui_px(5),
+                        fill='canvas' if checked else 'hover',
+                        border=None,
+                    )
+                    painter.setFont(tag_font)
+                    painter.setPen(theme.token_color('muted'))
+                    rect_center = QRectF(tag_rect).center()
+                    baseline = QPointF(
+                        rect_center.x() - tight.center().x(),
+                        rect_center.y() - tight.center().y(),
+                    )
+                    painter.drawText(baseline, self._tag)
+
+
 class ClarificationCard(QWidget):
     def __init__(self, window, question):
         super().__init__(window.stage)
         self.owner = window
         self.question = question
+        self._items = _clarification_items(question)
+        self.current_index = 0
+        self._answers = [{'choice': None, 'details': ''} for _ in self._items]
+        self._restoring = False
         self.conversation = window.conversation
         self.identity = window.session_controller.identity
         self.message = window.conversation.history[-1]
@@ -212,11 +558,11 @@ class ClarificationCard(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         # 外层只是个"剪窗口"：它按进度长高，把定好尺寸的卡片一点点让出来。
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.body = QFrame(self)
+        self.body = _ClarificationSurface(self)
         self.body.setObjectName('clarificationCard')
         theme.style_widget(self.body, QUESTION_STYLE)
         body_layout = QVBoxLayout(self.body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setContentsMargins(1, 1, 1, 1)
         body_layout.setSpacing(0)
         # 高度被上方的可用空间卡住时，内容在里面滚，绝不去压输入框。
         self.scroll = QScrollArea(self.body)
@@ -224,80 +570,91 @@ class ClarificationCard(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        theme.style_widget(self.scroll,
-            'QScrollArea, QScrollArea > QWidget > QWidget { background:transparent; border:none; }')
+        self.scroll.viewport().setAutoFillBackground(False)
         self.content = QWidget()
         self.scroll.setWidget(self.content)
         body_layout.addWidget(self.scroll)
         layout = QVBoxLayout(self.content)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(6)
+        layout.setContentsMargins(ui_px(16), ui_px(13), ui_px(16), ui_px(11))
+        layout.setSpacing(ui_px(2))
         header = QHBoxLayout()
-        header.setSpacing(6)
-        heading = QLabel('需要你的输入 · %d/%d' % chain_position(window.conversation), self.content)
-        heading.setObjectName('clarificationHeading')
-        self.heading = heading
-        header.addWidget(heading)
-        header.addStretch()
-        later = QPushButton('×', self.content)
-        later.setObjectName('clarificationDismiss')
-        later.setFixedSize(18, 18)
-        later.setToolTip('稍后回答')
-        later.setAccessibleName('稍后回答')
+        header.setSpacing(ui_px(4))
+        self.question_label = QLabel('', self.content)
+        self.question_label.setObjectName('clarificationQuestion')
+        self.question_label.setFont(ui_font(14, 600))
+        self.question_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.question_label.setWordWrap(True)
+        self.question_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.heading = self.question_label
+        header.addWidget(self.question_label, 1)
+        header.addSpacing(ui_px(8))
+        self.prev_button = _StepButton(-1, self.content)
+        self.prev_button.clicked.connect(self.go_previous)
+        self.page_label = QLabel('', self.content)
+        self.page_label.setObjectName('clarificationPager')
+        self.page_label.setFont(ui_font(11, 500))
+        self.page_label.setFixedHeight(ui_px(20))
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.next_button = _StepButton(1, self.content)
+        self.next_button.clicked.connect(self.go_next)
+        later = _DismissButton(self.content)
         later.clicked.connect(self.dismiss)
-        header.addWidget(later)
+        for widget in (self.prev_button, self.page_label, self.next_button):
+            header.addWidget(widget, 0, Qt.AlignmentFlag.AlignTop)
+        header.addSpacing(ui_px(2))
+        header.addWidget(later, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
-        shown_question = short_question(question.question)
-        title = QLabel(shown_question, self.content)
-        title.setObjectName('clarificationQuestion')
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        title.setWordWrap(True)
-        if shown_question != question.question and question.reason:
-            title.setToolTip(question.question + '\n\n' + question.reason)
-        elif shown_question != question.question:
-            title.setToolTip(question.question)
-        elif question.reason:
-            title.setToolTip(question.reason)
-        layout.addWidget(title)
+        layout.addSpacing(ui_px(6))
         self.options = QButtonGroup(self)
         self.option_buttons = []
-        for index, option in enumerate(question.options):
-            button = self.make_option(f"{index + 1}   {option['label']}", index)
-            self.option_buttons.append(button)
-            layout.addWidget(button)
-        self.other = self.make_option(f'{len(question.options) + 1}   其他 / 自由说明', -2)
-        self.other.clicked.connect(self.details_focus)
-        layout.addWidget(self.other)
+        self.other = None
+        self._options_layout = QVBoxLayout()
+        self._options_layout.setContentsMargins(0, 0, 0, 0)
+        self._options_layout.setSpacing(ui_px(2))
+        layout.addLayout(self._options_layout)
         self.other_input = QLineEdit(self.content)
         self.other_input.setObjectName('clarificationOtherInput')
+        self.other_input.setFont(ui_font(13, 400))
         self.other_input.setPlaceholderText('输入其他或补充说明…')
         self.other_input.installEventFilter(self)
         self.other_input.textChanged.connect(self._on_other_text_changed)
-        self.other_input.returnPressed.connect(self.submit)
-        layout.addWidget(self.other_input)
+        self.other_input.returnPressed.connect(self._on_primary_clicked)
+        self.other_input.hide()
+        layout.addSpacing(ui_px(5))
         actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions.setSpacing(ui_px(6))
         self.hint = QLabel(QUESTION_HINT, self.content)
         self.hint.setObjectName('clarificationHint')
+        self.hint.setFont(ui_font(11, 400))
         self.hint.setWordWrap(True)
+        self.hint.hide()
         actions.addWidget(self.hint, 1)
+        actions.addStretch()
         self.skip_button = QPushButton('跳过', self.content)
         self.skip_button.setObjectName('clarificationSkip')
+        self.skip_button.setFont(ui_font(12, 500))
         self.skip_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.skip_button.clicked.connect(self.skip)
         actions.addWidget(self.skip_button)
-        self.submit_button = QPushButton('提交 ↑', self.content)
+        self.submit_button = QPushButton('提交', self.content)
         self.submit_button.setObjectName('clarificationSubmit')
+        self.submit_button.setFont(ui_font(12, 600))
+        self.submit_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.submit_button.setEnabled(False)
-        self.submit_button.clicked.connect(self.submit)
+        self.submit_button.clicked.connect(self._on_primary_clicked)
         actions.addWidget(self.submit_button)
         layout.addLayout(actions)
+        self._populate_question(0)
+        self._refresh_theme_palette()
         # 内容多时卡片内部滚动；宽度由 `relayout()` 跟着输入框走。
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.options.buttonToggled.connect(self.update_submit)
-        shortcut = QShortcut(QKeySequence('Ctrl+Return'), self)
-        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        shortcut.activated.connect(self.submit)
+        for seq, slot in (('Ctrl+Return', self.submit),
+                          ('Alt+Left', self.go_previous),
+                          ('Alt+Right', self.go_next)):
+            shortcut = QShortcut(QKeySequence(seq), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(slot)
         self.animation = QVariantAnimation(self)
         self.animation.setStartValue(0.0)
         self.animation.setEndValue(1.0)
@@ -305,11 +662,108 @@ class ClarificationCard(QWidget):
         self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.animation.valueChanged.connect(self._frame)
 
-    def make_option(self, text, index):
-        button = QPushButton(text, self.content)
-        button.setProperty('questionOption', True)
-        button.setCheckable(True)
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
+    def _refresh_theme_palette(self):
+        palette = self.other_input.palette()
+        palette.setColor(QPalette.ColorRole.PlaceholderText, theme.token_color('faint'))
+        self.other_input.setPalette(palette)
+        self.body.update()
+
+    def _populate_question(self, index: int):
+        total = len(self._items)
+        index = max(0, min(index, total - 1))
+        self.current_index = index
+        item = self._items[index]
+
+        multi = total > 1
+        self.prev_button.setVisible(multi)
+        self.page_label.setVisible(multi)
+        self.next_button.setVisible(multi)
+        if multi:
+            self.page_label.setText(f'{index + 1}/{total}')
+            self.prev_button.setEnabled(index > 0)
+            self.next_button.setEnabled(index < total - 1)
+
+        shown_question = short_question(item.question)
+        self.question_label.setText(shown_question)
+        if shown_question != item.question and item.reason:
+            self.question_label.setToolTip(item.question + '\n\n' + item.reason)
+        elif shown_question != item.question:
+            self.question_label.setToolTip(item.question)
+        elif item.reason:
+            self.question_label.setToolTip(item.reason)
+        else:
+            self.question_label.setToolTip('')
+
+        self._restoring = True
+        try:
+            self.other_input.hide()
+            self.other_input.setParent(self.content)
+            old_buttons = list(self.option_buttons) + ([self.other] if self.other is not None else [])
+            for btn in old_buttons:
+                self.options.removeButton(btn)
+                self._options_layout.removeWidget(btn)
+                btn.setParent(None)
+                btn.deleteLater()
+            self.option_buttons = []
+
+            for opt_idx, option in enumerate(item.options):
+                button = self.make_option(option['label'], opt_idx, badge=str(opt_idx + 1))
+                self.option_buttons.append(button)
+                self._options_layout.addWidget(button)
+                button.show()
+            self.other = self.make_option('其他 / 自由说明', -2, badge=str(len(item.options) + 1), subdued=True)
+            self.other.clicked.connect(self.details_focus)
+            self._options_layout.addWidget(self.other)
+            self.other.show()
+            self.other.attach_inline_editor(self.other_input)
+
+            saved = self._answers[index]
+            self.other_input.setText(saved['details'])
+            choice = saved['choice']
+            if choice is not None:
+                target = self.options.button(choice)
+                if target is not None:
+                    target.setChecked(True)
+        finally:
+            self._restoring = False
+        self.update_submit()
+
+    def _sync_current_answer(self):
+        selected = self.options.checkedId()
+        choice = selected if selected in range(len(self.option_buttons)) or selected == -2 else None
+        self._answers[self.current_index] = {
+            'choice': choice,
+            'details': self.other_input.text(),
+        }
+
+    def _is_answered(self, index: int) -> bool:
+        entry = self._answers[index]
+        choice = entry['choice']
+        details = entry['details'].strip()
+        return (choice is not None and choice >= 0) or bool(details)
+
+    def _all_answered(self) -> bool:
+        return all(self._is_answered(i) for i in range(len(self._items)))
+
+    def go_to(self, index: int):
+        """Switch the visible card page to question ``index`` while preserving answers."""
+        if self._disposed or not (0 <= index < len(self._items)) or index == self.current_index:
+            return
+        self._sync_current_answer()
+        self._populate_question(index)
+        if self._progress >= 1.0:
+            self.relayout()
+
+    def go_previous(self):
+        self.go_to(self.current_index - 1)
+
+    def go_next(self):
+        self.go_to(self.current_index + 1)
+
+    def make_option(self, text, index, *, badge=None, subdued=False):
+        if badge is None:
+            badge = str(index + 1 if index >= 0 else len(self.option_buttons) + 1)
+        button = ClarificationOptionButton(badge, text, self.content, subdued=subdued)
         self.options.addButton(button, index)
         return button
 
@@ -353,6 +807,8 @@ class ClarificationCard(QWidget):
         """
         if self.content.width() != inner:
             self.content.setFixedWidth(inner)
+        self._options_layout.invalidate()
+        self._options_layout.activate()
         layout = self.content.layout()
         layout.invalidate()
         layout.activate()
@@ -395,22 +851,52 @@ class ClarificationCard(QWidget):
         """自由说明的落点：直接内嵌在提问卡第四个选项下方。"""
         return self.other_input
 
+    def _sync_other_inline(self):
+        active = self.other.isChecked() or bool(self.other_input.text().strip())
+        if active != self.other_input.isVisible():
+            self.other_input.setVisible(active)
+        if active:
+            self.other._layout_inline_editor()
+        self.other.update()
+
     def eventFilter(self, watched, event):
-        if watched is self.other_input and event.type() == QEvent.Type.FocusIn:
-            if self.options.checkedId() < 0:
-                self.other.setChecked(True)
-            if self.options.checkedId() == -2:
-                self.hint.setText(QUESTION_FREE_TEXT_HINT)
+        if watched is self.other_input and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            if event.type() == QEvent.Type.FocusIn:
+                if self.options.checkedId() < 0:
+                    self.other.setChecked(True)
+                if self.options.checkedId() == -2:
+                    self.hint.setText(QUESTION_FREE_TEXT_HINT)
+            self.other.update()
         return super().eventFilter(watched, event)
 
     def _on_other_text_changed(self, text):
+        if self._restoring:
+            return
         if text.strip() and self.options.checkedId() < 0:
             self.other.setChecked(True)
         self.update_submit()
 
+    def _first_unanswered_after(self, start: int) -> int | None:
+        total = len(self._items)
+        for offset in range(1, total):
+            candidate = (start + offset) % total
+            if not self._is_answered(candidate):
+                return candidate
+        return None
+
+    def _on_primary_clicked(self):
+        if self._all_answered():
+            self.submit()
+            return
+        if len(self._items) > 1 and self._is_answered(self.current_index):
+            target = self._first_unanswered_after(self.current_index)
+            if target is not None:
+                self.go_to(target)
+
     def details_focus(self):
-        """点「其他 / 自由说明」后直接把光标交给卡片内的输入框。"""
+        """点「其他 / 自由说明」后直接在该行内聚焦输入。"""
         self.hint.setText(QUESTION_FREE_TEXT_HINT)
+        self._sync_other_inline()
         field = self.answer_field
         field.setFocus(Qt.FocusReason.OtherFocusReason)
         field.setCursorPosition(len(field.text()))
@@ -418,8 +904,20 @@ class ClarificationCard(QWidget):
     def update_submit(self, *_):
         if self._disposed:
             return
-        typed = bool(self.answer_field.text().strip())
-        self.submit_button.setEnabled(self.options.checkedId() >= 0 or typed)
+        self._sync_other_inline()
+        if not self._restoring:
+            self._sync_current_answer()
+        all_done = self._all_answered()
+        total = len(self._items)
+        if all_done:
+            self.submit_button.setText('提交')
+            self.submit_button.setEnabled(True)
+        elif total > 1 and self.current_index < total - 1:
+            self.submit_button.setText('下一步')
+            self.submit_button.setEnabled(self._is_answered(self.current_index))
+        else:
+            self.submit_button.setText('提交')
+            self.submit_button.setEnabled(False)
         # 选了具体选项后，页脚回到"选择一项"的说法；只有"其他"才提示在卡片内输入。
         if self.options.checkedId() != -2:
             self.hint.setText(QUESTION_HINT)
@@ -430,8 +928,12 @@ class ClarificationCard(QWidget):
             self.option_buttons[index].click()
         elif index == len(self.option_buttons):
             self.other.click()
-        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.submit_button.isEnabled():
-            self.submit()
+        elif event.key() == Qt.Key.Key_Left and len(self._items) > 1:
+            self.go_previous()
+        elif event.key() == Qt.Key.Key_Right and len(self._items) > 1:
+            self.go_next()
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._on_primary_clicked()
         elif self.forward_typing(event):
             return
         else:
@@ -445,6 +947,7 @@ class ClarificationCard(QWidget):
         if not text or not text.strip() or event.modifiers() & blocked:
             return False
         self.other.setChecked(True)
+        self._sync_other_inline()
         field = self.answer_field
         field.setFocus(Qt.FocusReason.OtherFocusReason)
         QApplication.sendEvent(field, QKeyEvent(event.type(), event.key(), event.modifiers(), text))
@@ -472,6 +975,7 @@ class ClarificationCard(QWidget):
                 or w.session_controller.identity != self.identity
                 or not w.conversation.history or w.conversation.history[-1] is not self.message):
             self.hint.setText('当前会话状态已改变，请回到对应会话后再回答。')
+            self.hint.show()
             return False
         return True
 
@@ -491,15 +995,26 @@ class ClarificationCard(QWidget):
         w = self.owner
         if not self._can_submit():
             return
-        selected = self.options.checkedId()
-        details = self.answer_field.text().strip()
-        if selected < 0 and not details:
+        self._sync_current_answer()
+        if not self._all_answered():
             return
-        reply, context = format_clarification_reply(
-            self.question,
-            choice_index=selected if selected >= 0 else None,
-            details=details,
-        )
+        if len(self._items) > 1:
+            pairs = [
+                (
+                    entry['choice'] if entry['choice'] is not None and entry['choice'] >= 0 else None,
+                    entry['details'].strip(),
+                )
+                for entry in self._answers
+            ]
+            reply, context = format_clarification_reply(self.question, answers=pairs)
+        else:
+            selected = self.options.checkedId()
+            details = self.answer_field.text().strip()
+            reply, context = format_clarification_reply(
+                self.question,
+                choice_index=selected if selected >= 0 else None,
+                details=details,
+            )
         self._submitted = True
         self.submit_button.setEnabled(False)
         self.skip_button.setEnabled(False)
