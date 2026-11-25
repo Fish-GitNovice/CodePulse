@@ -106,7 +106,7 @@ class ThemeToggleButton(QPushButton):
         super().__init__(window)
         self.owner = window
         self.setObjectName('themeToggle')
-        self.setFixedSize(32, 32)
+        self.setFixedSize(28, 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.clicked.connect(lambda: toggle_theme(window))

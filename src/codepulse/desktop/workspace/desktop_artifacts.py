@@ -104,7 +104,7 @@ class ArtifactCard(QPushButton):
 
         self.view_button = QPushButton('查看', self)
         self.view_button.setObjectName('artifactView')
-        self.view_button.setToolTip('在右侧工作台查看')
+        self.view_button.setToolTip('查看')
         self.view_button.setAccessibleName(f'查看 {path.name}')
         self.view_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.view_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
@@ -121,7 +121,7 @@ class ArtifactCard(QPushButton):
 
         self.more_button = QPushButton('', self)
         self.more_button.setObjectName('artifactMore')
-        self.more_button.setToolTip('更多文件操作')
+        self.more_button.setToolTip('更多')
         self.more_button.setAccessibleName(f'{path.name}，更多文件操作')
         self.more_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)

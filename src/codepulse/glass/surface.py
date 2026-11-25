@@ -493,7 +493,8 @@ def paint_effects_header(widget, painter, *, height=None, divider=False,
     painter.fillRect(bounds, veil)
     if divider:
         from codepulse.desktop.theme.desktop_ui import draw_hairline
-        draw_hairline(painter, 0, bounds.height() - 1, widget.width())
+        ratio = painter.device().devicePixelRatioF() or 1.0
+        draw_hairline(painter, 0, bounds.height() - 1 / ratio, widget.width())
     painter.restore()
     return True
 

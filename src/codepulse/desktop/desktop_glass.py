@@ -515,7 +515,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.side_toggle.setCheckable(True)
         self.side_toggle.setFixedSize(28, 28)
         self.side_toggle.clicked.connect(self._toggle_sidebar)
-        self.side_toggle.setToolTip("展开 / 收起导航 · Ctrl+\\")
+        self.side_toggle.setToolTip("导航栏 · Ctrl+\\")
         self.side_toggle.setAccessibleName('展开 / 收起项目与会话栏')
         top.addWidget(self.side_toggle)
         top.addStretch()
@@ -1633,7 +1633,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 移除附件：叉号本身是红色，和芯片上的文件名分开。
             theme.style_widget(remove, "QPushButton { background: transparent; border: none; padding: 0;"
                                        " font-size: 14px; color: @danger_ink; }")
-            remove.setToolTip("移除 " + file_path.name)
+            remove.setToolTip("移除")
             row.addWidget(remove)
             self.attachment_layout.insertWidget(self.attachment_layout.count()-1, chip)
             self.file_chip_buttons.append(chip)

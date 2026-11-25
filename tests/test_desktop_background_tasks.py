@@ -303,3 +303,20 @@ def test_task_entry_does_not_move_chat_and_compacts_with_right_panel(window, hub
     assert capsule.popup.isVisible()
     capsule.collapse()
     hub.cancel(view.terminal_id)
+
+
+def test_detail_output_uses_reveal_scrollbars_and_keeps_horizontal_origin(window, hub):
+    from codepulse.desktop.theme.desktop_scrollbars import RevealPlainTextEdit, RevealScrollBar
+
+    long_line = '127.0.0.1 - - [25/Nov/2026 16:01:28] "GET /src/very/long/asset/path/for/scroll/check.js HTTP/1.1" 200 -'
+    source = f"import time\nfor _ in range(3):\n    print({long_line!r}, flush=True)\ntime.sleep(30)\n"
+    view = start_task(hub, window, description="滚动条检查", source=source)
+    window.file_workspace.open_background_task(view.terminal_id)
+    QApplication.processEvents()
+    detail = window.file_workspace._background_pages[view.terminal_id]
+    assert isinstance(detail.output, RevealPlainTextEdit)
+    assert isinstance(detail.output.verticalScrollBar(), RevealScrollBar)
+    assert isinstance(detail.output.horizontalScrollBar(), RevealScrollBar)
+    assert pump(window, lambda: "check.js" in detail.output.toPlainText(), timeout=20)
+    assert detail.output.horizontalScrollBar().value() == 0
+    hub.cancel(view.terminal_id)

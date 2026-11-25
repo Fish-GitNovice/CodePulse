@@ -299,7 +299,7 @@ class FileEditPreview(QFrame):
         line.addStretch()
         self.copy_button = MessageAction('copy', self, ink='muted')
         self.copy_button.setAccessibleName('复制修改后的内容')
-        self.copy_button.setToolTip('复制修改后的内容')
+        self.copy_button.setToolTip('复制')
         self.copy_button.clicked.connect(self.copy_source)
         line.addWidget(self.copy_button)
         layout.addWidget(header)

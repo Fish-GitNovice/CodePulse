@@ -714,10 +714,10 @@ class TopBar(QWidget):
     def _paint_busy_line(self, painter, *, divider: bool = True, ink=None, divider_color=None):
         """A fine divider with a short, monochrome running indicator."""
         painter.save()
-        y = self.height() - 1
         if divider:
             from codepulse.desktop.theme.desktop_ui import draw_hairline
-            draw_hairline(painter, 0, y, self.width(), color=divider_color)
+            ratio = painter.device().devicePixelRatioF() or 1.0
+            draw_hairline(painter, 0, self.height() - 1 / ratio, self.width(), color=divider_color)
         if self._busy_spread > .004 and not getattr(self, "_suppress_busy_grab", False):
             tone = QColor(ink) if ink is not None else theme.token_color("ink")
             tone.setAlpha(round(180 * self._busy_spread))

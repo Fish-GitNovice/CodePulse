@@ -108,7 +108,7 @@ class BrowserToolDetail(QFrame):
                 heading.addWidget(browser_label('部分内容', muted=True, size=12))
             heading.addStretch()
             copy = MessageAction('copy', self, ink='muted')
-            copy.setToolTip('复制页面内容')
+            copy.setToolTip('复制')
             copy.setAccessibleName('复制页面内容')
             def copy_snapshot():
                 QApplication.clipboard().setText(snapshot)

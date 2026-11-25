@@ -15,7 +15,7 @@ from codepulse.glass.surface import paint_effects_header, window_corner_radius, 
 from shiboken6 import isValid
 
 WINDOW_BAR_HEIGHT = 30
-WORKSPACE_HEADER_HEIGHT = 46
+WORKSPACE_HEADER_HEIGHT = 36
 # 菜单栏下拉的菜单行：左侧不放图标，缩进比右键菜单小一档。
 MENU_BAR_ITEMS = (
     'QMenu::item { padding:7px 24px 7px 12px; border-radius:4px; }'

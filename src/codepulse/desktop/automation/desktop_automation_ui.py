@@ -992,7 +992,7 @@ class TaskForm(QWidget):
         for title, mode in [('默认权限', 'default'), ('允许编辑', 'acceptEdits'), ('完全访问', 'bypassPermissions')]:
             self.permission.addItem(title, mode)
         self.permission.setAccessibleName('执行权限')
-        self.permission.setToolTip('定时任务执行权限')
+        self.permission.setToolTip('执行权限')
 
         self.trigger = AnimatedComboBox()
         for title, key in [('一次性', 'date'), ('每天', 'daily'), ('每周', 'weekly'),
@@ -1015,7 +1015,7 @@ class TaskForm(QWidget):
         self.cron.setObjectName('taskCronEdit')
         self.cron.setPlaceholderText('分 时 日 月 周，例如 0 9 * * 0-4')
         self.cron.setAccessibleName('Cron 表达式')
-        self.cron.setToolTip('分 时 日 月 周，如 0 9 * * 0-4')
+        self.cron.setToolTip('Cron 表达式')
 
         self.timing = QStackedWidget()
         for widget in (self.when, self.minutes, self.cron):

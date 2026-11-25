@@ -163,8 +163,9 @@ class MainPanelShell(QWidget):
                 painter.restore()
                 if getattr(window, "_wallpaper_effects_active", False):
                     if not theme.is_dark():
+                        from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
                         topbar = getattr(window, "topbar", None)
-                        header_h = topbar.height() if topbar is not None else 46
+                        header_h = topbar.height() if topbar is not None else WORKSPACE_HEADER_HEIGHT
                         painter.save()
                         painter.setClipRect(event.rect())
                         painter.setClipPath(surface, Qt.ClipOperation.IntersectClip)
@@ -293,9 +294,10 @@ class MainPanelFrame(QWidget):
                 painter.translate(origin.x(), origin.y())
                 if getattr(window, "_wallpaper_effects_active", False):
                     if not theme.is_dark():
+                        from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
                         from codepulse.glass.surface import _EFFECTS_LIGHT_HEADER_VEIL
                         topbar = getattr(window, "topbar", None)
-                        header_h = topbar.height() if topbar is not None else 46
+                        header_h = topbar.height() if topbar is not None else WORKSPACE_HEADER_HEIGHT
                         painter.fillRect(QRectF(0, 0, self.width(), header_h), QColor(*_EFFECTS_LIGHT_HEADER_VEIL))
                 else:
                     veil = QColor(theme.token("canvas_shell"))

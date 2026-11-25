@@ -185,7 +185,7 @@ class BuiltinToolsSection:
             with QSignalBlocker(box):
                 box.setCheckState(state)
             box.setEnabled(not (state == Qt.CheckState.Checked and selected == count))
-            box.setToolTip('部分启用，点击启用整组' if state == Qt.CheckState.PartiallyChecked else
+            box.setToolTip('点击启用整组' if state == Qt.CheckState.PartiallyChecked else
                            '至少保留一项' if not box.isEnabled() else '')
         visible_count = sum(self.states[name] for name in self.boxes)
         self.summary.setText(f'{visible_count} / {len(self.boxes)} 项工具已启用')

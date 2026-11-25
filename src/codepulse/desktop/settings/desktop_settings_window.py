@@ -38,7 +38,7 @@ class SettingsTitleBar(QFrame):
         close.setObjectName("settingsClose")
         close.setFixedSize(30, 30)
         close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setToolTip("关闭设置 · Esc")
+        close.setToolTip("关闭 · Esc")
         close.setAccessibleName("关闭设置")
         close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close.setAutoDefault(False)

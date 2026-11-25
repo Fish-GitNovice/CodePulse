@@ -332,8 +332,8 @@ def test_conversation_and_workbench_dividers_align_at_midpoint(window, qapp, wid
     workspace = window.file_workspace
     workspace.set_open(True)
     qapp.processEvents()
-    assert WORKSPACE_HEADER_HEIGHT == 46
-    assert window.topbar.height() == workspace.header.height() == 46
+    assert WORKSPACE_HEADER_HEIGHT == 36
+    assert window.topbar.height() == workspace.header.height() == 36
     chat_edge = window.topbar.mapTo(window, QPoint(0, window.topbar.height())).y()
     workspace_edge = workspace.header.mapTo(window, QPoint(0, workspace.header.height())).y()
     assert chat_edge == workspace_edge

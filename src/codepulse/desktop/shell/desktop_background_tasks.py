@@ -18,7 +18,7 @@ import logging
 from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QIcon, QTextCursor
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea,
+    QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -27,6 +27,7 @@ from codepulse.background import (
     background_hub, completed, failed, format_duration, killed, running, scope_key,
 )
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup, PopupToggle
+from codepulse.desktop.theme.desktop_scrollbars import RevealPlainTextEdit, RevealScrollArea
 from codepulse.desktop.theme.desktop_tooltip import TIP_GAP, anchored_position
 from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px, workspace_mono_font
 from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK_CSS
@@ -393,7 +394,7 @@ class BackgroundTaskCapsule(QWidget):
         self.divider.setFixedHeight(1)
         theme.style_widget(self.divider, "background:@hairline; border:none;")
         panel.addWidget(self.divider)
-        self.scroll = QScrollArea()
+        self.scroll = RevealScrollArea()
         self.scroll.setObjectName("backgroundTaskScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -638,16 +639,18 @@ class BackgroundTaskDetail(QWidget):
         self.cancel_button.clicked.connect(self._confirm_cancel)
         header.addWidget(self.cancel_button, 0)
         layout.addLayout(header)
-        self.output = QPlainTextEdit()
+        self.output = RevealPlainTextEdit()
         self.output.setObjectName("backgroundTaskOutput")
         self.output.setReadOnly(True)
         self.output.setFont(workspace_mono_font(13))
-        self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.output.setLineWrapMode(RevealPlainTextEdit.LineWrapMode.NoWrap)
         self.output.setPlaceholderText("命令还没有产生输出…")
         theme.style_widget(self.output,
             "QPlainTextEdit#backgroundTaskOutput { background:@code_bg; color:@code_ink;"
             f" border:1px solid @code_border; border-radius:10px; padding:10px 12px; font-family:{WORKSPACE_MONO_FONT_STACK_CSS}; }}")
         layout.addWidget(self.output, 1)
+        if hasattr(workspace, "sync_scrollbars"):
+            workspace.sync_scrollbars()
         self._sync_icons()
         self.board.add_listener(self.refresh)
         self.destroyed.connect(self._detach)
@@ -688,29 +691,37 @@ class BackgroundTaskDetail(QWidget):
 
     def _write_header(self, view) -> None:
         self._header_written = True
-        bar = self.output.verticalScrollBar()
+        vbar = self.output.verticalScrollBar()
+        hbar = self.output.horizontalScrollBar()
         self.output.setPlainText(f"$ {view.command}\n\n")
-        bar.setValue(bar.maximum())
+        vbar.setValue(vbar.maximum())
+        hbar.setValue(0)
 
     def _append(self, text: str) -> None:
-        bar = self.output.verticalScrollBar()
-        follow = bar.value() >= bar.maximum() - 4
-        cursor = self.output.textCursor()
+        vbar = self.output.verticalScrollBar()
+        hbar = self.output.horizontalScrollBar()
+        follow = vbar.value() >= vbar.maximum() - 4
+        hpos = hbar.value()
+        # Write via a detached document cursor so appending long lines never
+        # triggers ensureCursorVisible() and yanks the horizontal scroll right.
+        cursor = QTextCursor(self.output.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        self.output.setTextCursor(cursor)
-        self.output.insertPlainText(text)
+        cursor.insertText(text)
         if self.output.document().characterCount() > DISPLAY_LIMIT:
             self._trim()
         if follow:
-            bar.setValue(bar.maximum())
+            vbar.setValue(vbar.maximum())
+        hbar.setValue(hpos)
 
     def _trim(self) -> None:
         """只保留尾部：注册表本身有 2MB 上限，展示层再收一道免得滚动卡顿。"""
         text = self.output.toPlainText()
         keep = text[-DISPLAY_LIMIT // 2:]
-        bar = self.output.verticalScrollBar()
+        vbar = self.output.verticalScrollBar()
+        hbar = self.output.horizontalScrollBar()
         self.output.setPlainText("…（更早的输出已省略）\n" + keep)
-        bar.setValue(bar.maximum())
+        vbar.setValue(vbar.maximum())
+        hbar.setValue(0)
 
     def copy_output(self) -> None:
         from PySide6.QtWidgets import QApplication

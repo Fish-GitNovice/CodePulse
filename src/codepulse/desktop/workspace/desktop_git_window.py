@@ -21,7 +21,7 @@ from codepulse.desktop.workspace.desktop_workspace import (
     DiffHighlighter, _HairlineSplitter, _PaneHeaderBar, icon, icon_pixmap,
 )
 from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
-from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK_CSS
+from codepulse.font_catalog import UI_FONT_STACK_CSS, WORKSPACE_MONO_FONT_STACK_CSS
 from codepulse.glass.dialog import DIALOG_EDGE, GlassDialog, fit_dialog_to_screen
 
 WINDOW_MIN_WIDTH = 640
@@ -61,7 +61,7 @@ class GitTitleBar(QFrame):
         self.close_button.setIcon(icon('close', theme.token('muted'), self.devicePixelRatioF(), size=16))
         self.close_button.setIconSize(QSize(16, 16))
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_button.setToolTip('关闭 Git 窗口 · Esc')
+        self.close_button.setToolTip('关闭 · Esc')
         self.close_button.setAccessibleName('关闭 Git 窗口')
         self.close_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.close_button.setAutoDefault(False)
@@ -161,6 +161,7 @@ class GitWindow(GlassDialog):
         self.diff.setFont(workspace_mono_font(12))
         self.diff.setPlaceholderText('暂存或提交之后，这里会显示逐行改动')
         self.diff_highlighter = DiffHighlighter(self.diff.document())
+        self.diff_highlighter.band_mode = True
         detail_layout.addWidget(self.diff, 1)
         self.splitter.addWidget(detail)
         self.splitter.setStretchFactor(0, 0)
@@ -187,7 +188,7 @@ class GitWindow(GlassDialog):
 
     def apply_palette(self):
         self.dark = theme.is_dark()
-        ui_sans_css = "'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Resource Han Rounded CN'"
+        ui_sans_css = UI_FONT_STACK_CSS
         theme.style_widget(self, f'''
             QWidget#gitWindow {{ background:@sheet; font-family:{ui_sans_css}; }}
             QWidget#gitWindow QWidget {{ font-family:{ui_sans_css}; font-weight:400; }}

@@ -268,7 +268,7 @@ def test_headers_and_toolbar_controls_share_vertical_centers_at_every_font_size(
         baseline = center_y(window.topbar)
         sidebar_header = window.findChild(QWidget, 'sidebarHeader')
         for header in (window.topbar, sidebar_header, workspace.header):
-            assert header.height() == typography.ui_px(46)
+            assert header.height() == typography.ui_px(36)
             assert abs(center_y(header) - baseline) <= 1
         assert abs(center_y(window.chat_title) - baseline) <= 1
         for control in (workspace.open_button, workspace.expand_button, workspace.close_panel):

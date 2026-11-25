@@ -1726,7 +1726,7 @@ def test_topbar_breadcrumb_removed_and_sidebar_toggle_remains_usable(window):
     assert window.side_toggle.objectName() == "shellDestination"
     assert window.side_toggle.text() == ""
     assert window.side_toggle.parent() is window.window_bar
-    assert window.side_toggle.toolTip() == "展开 / 收起导航 · Ctrl+\\"
+    assert window.side_toggle.toolTip() == "导航栏 · Ctrl+\\"
     assert not hasattr(window, "crumb_project")
     assert window.chat_title.text() == "新会话"
     assert window.chat_title.isHidden()

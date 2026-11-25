@@ -132,7 +132,7 @@ def test_three_columns_have_independent_aligned_headers(window, mode):
     assert origin(side, window).x() + side.width() == origin(conversation, window).x()
     assert origin(files, window).x() > origin(conversation, window).x()
     assert origin(sidebar_header, window).y() == origin(conversation, window).y() == origin(files, window).y()
-    assert sidebar_header.height() == conversation.height() == files.height() == 46
+    assert sidebar_header.height() == conversation.height() == files.height() == 36
     assert window.window_bar.height() == origin(files, window).y()
     assert window.window_controls.parentWidget() is window.window_bar
     assert window.file_workspace.tabs.parentWidget() is files
