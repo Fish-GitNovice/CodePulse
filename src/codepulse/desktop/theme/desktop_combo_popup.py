@@ -180,8 +180,9 @@ class ChoiceDelegate(QStyledItemDelegate):
             painter.restore()
             return
         if role == 'separator':
-            painter.setPen(theme.border_pen())
-            painter.drawLine(QPointF(rect.left()+10, rect.center().y()), QPointF(rect.right()-10, rect.center().y()))
+            from codepulse.desktop.theme.desktop_ui import draw_hairline
+            draw_hairline(painter, rect.left() + 10, rect.center().y(), rect.right() - 10,
+                          color=theme.token('border'))
             painter.restore()
             return
         chosen = self.source_row(index) == self.combo.currentIndex()

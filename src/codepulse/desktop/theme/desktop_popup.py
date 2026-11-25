@@ -577,7 +577,7 @@ def glyph_pixmap(name: str, colour: str, size: int = 14, dpr: float = 1.0) -> QP
     pixmap.fill(Qt.GlobalColor.transparent)
     with QPainter(pixmap) as painter:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        renderer.render(painter, QRectF(0, 0, size, size))
+        renderer.render(painter, QRectF(0, 0, pixmap.width() / ratio, pixmap.height() / ratio))
     _GLYPH_CACHE[key] = pixmap
     return pixmap
 

@@ -1350,7 +1350,15 @@ class ThemeSlicer:
             self._mark = perf_counter()
 
 
-def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
+_restyle_depth = 0
+
+
+def is_restyle_active() -> bool:
+    """Return True while `refresh_widgets` is actively walking and slicing the tree."""
+    return _restyle_depth > 0
+
+
+def refresh_widgets(root=None, *, yield_ms: float | None = None, update_widgets: bool = True) -> None:
     """主题切换后重算所有登记过的样式表，并让绘制型控件重新上色。
 
     `yield_ms` 是给"屏幕上还有东西在自己动"的场景（视频、网页预览、进行中
@@ -1361,11 +1369,22 @@ def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
     （`ExcludeUserInputEvents`：不吃鼠标键盘，避免重入），
     让 Qt 有机会把积压的帧合成出去。默认 `None` 仍是原来的同步全量行为。
     """
+    global _restyle_depth
     from PySide6.QtWidgets import QApplication, QWidget
     from shiboken6 import isValid
     from time import perf_counter
 
     from PySide6.QtCore import QEventLoop
+    _restyle_depth += 1
+    try:
+        _refresh_widgets_inner(root, yield_ms=yield_ms, update_widgets=update_widgets,
+                               QApplication=QApplication, QWidget=QWidget,
+                               QEventLoop=QEventLoop, isValid=isValid, perf_counter=perf_counter)
+    finally:
+        _restyle_depth -= 1
+
+
+def _refresh_widgets_inner(root, *, yield_ms, update_widgets, QApplication, QWidget, QEventLoop, isValid, perf_counter) -> None:
     slice_start = perf_counter()
 
     def _yield_if_due():
@@ -1416,7 +1435,7 @@ def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
                     parent = parent.parentWidget()
             for widget in widgets:
                 if widget not in ancestors and widget.parentWidget() in ancestors:
-                    if not widget.property('_codepulseScopeStyle'):
+                    if not widget.property('_codepulseScopeStyle') and not widget.property('_codepulseStandaloneStyle'):
                         local = widget.property(STYLE_TEMPLATE_PROPERTY) or widget.styleSheet()
                         widget.setProperty('_codepulseScopeStyle', template)
                         widget.setProperty(STYLE_TEMPLATE_PROPERTY, local)
@@ -1433,7 +1452,8 @@ def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
             rendered = _scaled_for(widget, rendered)
             if widget.styleSheet() != rendered:
                 widget.setStyleSheet(rendered)
-        widget.update()
+        if update_widgets:
+            widget.update()
         refresh = getattr(widget, '_refresh_theme_palette', None)
         if callable(refresh):
             refresh()

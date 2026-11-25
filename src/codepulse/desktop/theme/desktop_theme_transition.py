@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import replace
 from weakref import WeakSet
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QVariantAnimation
-from PySide6.QtGui import QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 from shiboken6 import isValid
 
@@ -70,8 +71,22 @@ def live_media_rects(window):
     return rects
 
 
+def _has_running_sidebar_spinner(window):
+    """左侧栏会话列表是否有正在转动的运行中圆环。"""
+    sidebar = getattr(window, 'navigation_sidebar', None)
+    if sidebar is None or not sidebar.isVisible():
+        return False
+    from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
+    for delegate in sidebar.findChildren(ConversationDelegate):
+        listing = delegate.parent()
+        if (listing is not None and listing.isVisible()
+                and listing.property('runningIndicator') and delegate._running_rows):
+            return True
+    return False
+
+
 def turn_animating(window):
-    """本轮对话是否还在进行——流光圆环、顶部忙线这些"自己会动"的指示器都在跑。
+    """本轮对话是否还在进行——流光圆环、侧栏运行圈、顶部忙线都在跑。
 
     两个决策共用这一份判断：
 
@@ -82,7 +97,8 @@ def turn_animating(window):
     transcript = getattr(window, 'transcript', None)
     activity = transcript.activity() if transcript is not None else None
     return bool(getattr(window, 'busy', False) or getattr(transcript, 'busy', False)
-                or activity is not None and activity.running)
+                or (activity is not None and activity.running)
+                or _has_running_sidebar_spinner(window))
 
 
 class ThemeToggleButton(QPushButton):
@@ -146,6 +162,7 @@ class ThemeReveal(QWidget):
         # 遮罩内的每个像素都由旧帧/目标帧画满。
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.live = live
+        self._old_theme = theme.current()
         self.snapshot = snapshot
         self.target_snapshot = QPixmap()
         # 视频 / 网页预览所在的矩形：遮罩在这里留空，画面照常自己刷新。
@@ -156,6 +173,12 @@ class ThemeReveal(QWidget):
         self.exposed = QRegion()
         self._opaque_children = []
         self._deferred_widgets = WeakSet()
+        self._cached_labels = ()
+        self._cached_delegates = ()
+        self._indicator_targets_ready = False
+        self._outside_key = None
+        self._outside_path = None
+        self._last_radius_tick = 0.0
         self._finished = False
         self.setGeometry(window.rect())
         self.max_radius = max(math.hypot(corner.x() - self.origin.x(), corner.y() - self.origin.y())
@@ -168,10 +191,15 @@ class ThemeReveal(QWidget):
         self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.animation.valueChanged.connect(self.set_radius)
         self.animation.finished.connect(self.finish)
+        self._indicator_timer = QTimer(self)
+        self._indicator_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._indicator_timer.setInterval(16)
+        self._indicator_timer.timeout.connect(self._tick_indicators)
         # 应用级过滤器：重贴期间旧帧底下的重绘全是白画（实测一次切换里
         # 被遮住的控件要陪跑十几帧整窗重刷，这正是"切主题卡一下"的大头）。
         # 洞里的画面、揭示圆扫到的地方照常画。
         QApplication.instance().installEventFilter(self)
+        self._refresh_indicator_targets()
         self._apply_mask()
 
     def _circle_region(self):
@@ -222,7 +250,6 @@ class ThemeReveal(QWidget):
         window = self.parentWidget()
         if window is None:
             return
-        window.update(region)
         seen = set()
         for child in (*self._opaque_children, *list(self._deferred_widgets)):
             if child is self or child in seen or not isValid(child):
@@ -262,6 +289,7 @@ class ThemeReveal(QWidget):
             if window is not None:
                 self.media_rects = tuple(live_media_rects(window))
             self._refresh_opaque_children()
+            self._refresh_indicator_targets()
         if not self.live:
             self.target_snapshot = self.parentWidget().grab()
         self.show()
@@ -272,6 +300,9 @@ class ThemeReveal(QWidget):
         self._apply_mask()
         if self.live and not self.exposed.isEmpty():
             self._expose_region(self.exposed)
+        if self.live and turn_animating(self.parentWidget()) and not self.covered.isEmpty():
+            if not self._indicator_timer.isActive():
+                self._indicator_timer.start()
         self.animation.start()
 
     def use_live_target(self):
@@ -286,19 +317,41 @@ class ThemeReveal(QWidget):
         if window is not None:
             self.media_rects = tuple(live_media_rects(window))
         self._refresh_opaque_children()
+        self._refresh_indicator_targets()
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._apply_mask()
         self._expose_delta(previously_covered)
+        if turn_animating(window) and not self.covered.isEmpty() and not self._indicator_timer.isActive():
+            self._indicator_timer.start()
         if not self.covered.isEmpty():
             self.update()
 
     def set_radius(self, radius):
         previously_covered = self.covered
+        prev_circle = None if self.live else (self._circle_region() if self.radius > 0 else QRegion())
         self.radius = float(radius)
+        self._last_radius_tick = time.monotonic()
         self._apply_mask()
         self._expose_delta(previously_covered)
         if not self.covered.isEmpty():
-            self.update()
+            if self.live:
+                delta = (previously_covered ^ self.covered).intersected(self.covered)
+            else:
+                delta = prev_circle ^ (self._circle_region() if self.radius > 0 else QRegion())
+            dirty = QRegion()
+            if not delta.isEmpty():
+                dirty += delta.boundingRect().adjusted(-4, -4, 4, 4)
+            if self.live and self._indicator_timer.isActive():
+                topbar_entry, labels, spinners = self._indicator_entries()
+                if topbar_entry is not None:
+                    dirty += topbar_entry[1]
+                for _label, rect in labels:
+                    dirty += rect
+                for _delegate, _spin_win, cell, _area_right in spinners:
+                    dirty += cell
+            dirty = dirty.intersected(self.rect())
+            if not dirty.isEmpty():
+                self.update(dirty)
 
     def _expose_delta(self, previously_covered):
         """刚露出来的环让窗口按当前状态补画一圈。
@@ -313,32 +366,299 @@ class ThemeReveal(QWidget):
         if not newly_exposed.isEmpty():
             self._expose_region(newly_exposed)
 
+    def _refresh_indicator_targets(self):
+        window = self.parentWidget()
+        if window is None:
+            self._cached_labels = ()
+            self._cached_delegates = ()
+            self._indicator_targets_ready = False
+            return
+        from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
+        from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
+
+        transcript = getattr(window, 'transcript', None)
+        self._cached_labels = tuple(transcript.findChildren(ThinkingLabel)) if transcript is not None else ()
+        sidebar = getattr(window, 'navigation_sidebar', None)
+        self._cached_delegates = tuple(sidebar.findChildren(ConversationDelegate)) if sidebar is not None else ()
+        self._indicator_targets_ready = True
+
+    def _sidebar_spinner_entries(self, window):
+        sidebar = getattr(window, 'navigation_sidebar', None)
+        if sidebar is None or not sidebar.isVisible():
+            return ()
+        from codepulse.desktop.theme import desktop_typography as typography
+
+        clip_rect = QRect(sidebar.mapTo(window, QPoint(0, 0)), sidebar.size()).intersected(self.rect())
+        nav_scroll = getattr(window, 'navigation_scroll', None)
+        if nav_scroll is not None and nav_scroll.isVisible():
+            nav_vp = nav_scroll.viewport()
+            if nav_vp is not None:
+                clip_rect = clip_rect.intersected(QRect(nav_vp.mapTo(window, QPoint(0, 0)), nav_vp.size()))
+        if clip_rect.isEmpty():
+            return ()
+
+        spinners = []
+        for delegate in self._cached_delegates:
+            if not isValid(delegate) or not delegate._running_rows:
+                continue
+            listing = delegate.parent()
+            if listing is None or not isValid(listing) or not listing.isVisible():
+                continue
+            if not listing.property('runningIndicator'):
+                continue
+            viewport = listing.viewport()
+            if viewport is None or not viewport.isVisible():
+                continue
+            vp_origin = viewport.mapTo(window, QPoint(0, 0))
+            list_clip = clip_rect.intersected(QRect(vp_origin, viewport.size()))
+            if list_clip.isEmpty():
+                continue
+            compact = bool(listing.property('compactConversation'))
+            size = delegate.SPIN_SIZE
+            for row in delegate._running_rows:
+                item = listing.item(row)
+                if item is None:
+                    continue
+                item_rect = listing.visualItemRect(item)
+                if not item_rect.isValid() or item_rect.isEmpty():
+                    continue
+                area = (theme.sidebar_row_area(item_rect) if compact
+                        else QRectF(item_rect).adjusted(1, 3, -2, -3))
+                top = area.top() + (0 if compact else typography.ui_px(4))
+                title_height = area.height() if compact else typography.ui_px(23)
+                center = QPointF(area.right() - 17, top + title_height / 2)
+                spin_local = QRectF(center.x() - size / 2, center.y() - size / 2, size, size)
+                spin_win = spin_local.translated(vp_origin)
+                cell = QRect(
+                    math.floor(spin_win.left()) - 2,
+                    math.floor(spin_win.top()) - 2,
+                    math.ceil(spin_win.width()) + 5,
+                    math.ceil(spin_win.height()) + 5,
+                ).intersected(list_clip)
+                if not cell.isEmpty() and self.covered.intersects(cell):
+                    win_area_right = vp_origin.x() + area.right()
+                    spinners.append((delegate, spin_win, cell, win_area_right))
+        return tuple(spinners)
+
+    def _indicator_entries(self):
+        """Return active turn indicator rectangles still covered by the old snapshot."""
+        window = self.parentWidget()
+        if window is None:
+            return None, (), ()
+        if not self._indicator_targets_ready:
+            self._refresh_indicator_targets()
+        topbar = getattr(window, 'topbar', None)
+        topbar_entry = None
+        if topbar is not None and topbar.isVisible() and (topbar._timer.isActive() or topbar._busy_spread > .004):
+            strip = QRect(
+                topbar.mapTo(window, QPoint(0, max(0, topbar.height() - 4))),
+                QSize(topbar.width(), 4),
+            ).intersected(self.rect())
+            if not strip.isEmpty() and self.covered.intersects(strip):
+                topbar_entry = (topbar, strip)
+
+        labels = []
+        transcript = getattr(window, 'transcript', None)
+        if transcript is not None and transcript.isVisible():
+            viewport = transcript.viewport()
+            clip_rect = (
+                QRect(viewport.mapTo(window, QPoint(0, 0)), viewport.size()).intersected(self.rect())
+                if viewport is not None else self.rect()
+            )
+            stale = False
+            for label in self._cached_labels:
+                if not isValid(label):
+                    stale = True
+                    continue
+                if not label.isVisible() or not label._shimmer:
+                    continue
+                rect = QRect(label.mapTo(window, QPoint(0, 0)), label.size()).intersected(clip_rect)
+                if not rect.isEmpty() and self.covered.intersects(rect):
+                    labels.append((label, rect))
+            if stale:
+                self._refresh_indicator_targets()
+        spinners = self._sidebar_spinner_entries(window)
+        return topbar_entry, tuple(labels), spinners
+
+    def _tick_indicators(self):
+        if self._finished or not self.isVisible() or not self.live or self.covered.isEmpty():
+            self._indicator_timer.stop()
+            return
+        if (self.animation.state() == QVariantAnimation.State.Running
+                and (time.monotonic() - self._last_radius_tick) < 0.014):
+            return
+        topbar_entry, labels, spinners = self._indicator_entries()
+        if topbar_entry is not None:
+            self.update(topbar_entry[1])
+        for _label, rect in labels:
+            self.update(rect)
+        for _delegate, _spin_win, cell, _area_right in spinners:
+            self.update(cell)
+        if topbar_entry is None and not labels and not spinners:
+            self._indicator_timer.stop()
+
+    def _paint_live_indicators(self, painter, dirty_rect):
+        if not self.live:
+            return
+        topbar_entry, labels, spinners = self._indicator_entries()
+        if topbar_entry is None and not labels and not spinners:
+            return
+        window = self._host
+        old_tokens = theme.DESIGN_TOKENS.get(self._old_theme, theme.DESIGN_TOKENS[theme.LIGHT])
+        old_ink = QColor(old_tokens['ink'])
+        old_muted = QColor(old_tokens['muted'])
+        old_topbar = QColor(old_tokens['topbar'])
+        old_canvas = QColor(old_tokens['canvas'])
+        old_sidebar = QColor(old_tokens['sidebar'])
+        old_border = old_tokens['sidebar_border']
+        bg = getattr(window, '_background_pixmap', None)
+        solid = bg is None or bg.isNull()
+        dpr = self.snapshot.devicePixelRatioF() or 1.0
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        if topbar_entry is not None:
+            topbar, strip = topbar_entry
+            if dirty_rect.intersects(strip):
+                snapped_strip = snap_frame(QRectF(strip), dpr)
+                if solid:
+                    painter.fillRect(snapped_strip, old_topbar)
+                else:
+                    src = snapped_strip.translated(0, -min(3.0, snapped_strip.top()))
+                    painter.drawPixmap(
+                        snapped_strip,
+                        self.snapshot,
+                        QRectF(src.x() * dpr, src.y() * dpr, src.width() * dpr, src.height() * dpr),
+                    )
+                painter.save()
+                painter.setClipRect(snapped_strip, Qt.ClipOperation.IntersectClip)
+                painter.translate(topbar.mapTo(window, QPoint(0, 0)))
+                topbar._paint_busy_line(
+                    painter,
+                    divider=not topbar._shows_chat_panel(),
+                    ink=old_ink,
+                    divider_color=old_border,
+                )
+                painter.restore()
+
+        for label, rect in labels:
+            if not dirty_rect.intersects(rect):
+                continue
+            if solid:
+                painter.fillRect(rect, old_canvas)
+            else:
+                sample = QRect(max(rect.left(), rect.right() - 2), rect.top(), min(2, rect.width()), rect.height())
+                painter.drawPixmap(
+                    QRectF(rect),
+                    self.snapshot,
+                    QRectF(sample.x() * dpr, sample.y() * dpr, sample.width() * dpr, sample.height() * dpr),
+                )
+            painter.save()
+            painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+            painter.translate(label.mapTo(window, QPoint(0, 0)))
+            label._paint_contents(painter, muted=old_muted, ink=old_ink)
+            painter.restore()
+
+        if spinners:
+            from codepulse.desktop.shell.desktop_navigation import SPIN_PERIOD
+            from codepulse.desktop.theme.desktop_spinner import paint_spinner
+            now = time.monotonic()
+            for delegate, spin_win, cell, win_area_right in spinners:
+                if not dirty_rect.intersects(cell):
+                    continue
+                sample_left = math.floor(spin_win.right()) + 2
+                sample_right = math.floor(win_area_right) - 3
+                if sample_right >= sample_left:
+                    sample_w = min(3, sample_right - sample_left + 1)
+                    painter.drawPixmap(
+                        QRectF(cell),
+                        self.snapshot,
+                        QRectF(sample_left * dpr, cell.top() * dpr, sample_w * dpr, cell.height() * dpr),
+                    )
+                else:
+                    painter.fillRect(cell, old_sidebar)
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setClipRect(cell, Qt.ClipOperation.IntersectClip)
+                paint_spinner(
+                    painter,
+                    spin_win,
+                    old_ink,
+                    (now - delegate._spin_started) / SPIN_PERIOD % 1.0,
+                    thickness=1.3,
+                )
+                painter.restore()
+
+    def _outside_clip_path(self, circle, dpr):
+        key = (self.radius, self.media_rects, self.size(), dpr)
+        if self._outside_key != key or self._outside_path is None:
+            area = QPainterPath()
+            outer = snap_frame(QRectF(self.rect()), dpr)
+            if not self.media_rects:
+                area.setFillRule(Qt.FillRule.OddEvenFill)
+                area.addRect(outer)
+                area.addPath(circle)
+                self._outside_path = area
+            else:
+                area.addRect(outer)
+                for rect in self.media_rects:
+                    hole = QPainterPath()
+                    hole.addRect(QRectF(rect))
+                    area = area.subtracted(hole)
+                self._outside_path = area.subtracted(circle)
+            self._outside_key = key
+        return self._outside_path
+
     def paintEvent(self, event):
         if self._finished or (self.live and self.covered.isEmpty()):
             return
         circle = QPainterPath()
         circle.addEllipse(self.origin, self.radius, self.radius)
+        dpr = self.devicePixelRatioF() or 1.0
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             # 用 Source 直接替换覆盖区像素（含四角透明像素），避免半透明圆角边缘
             # 与底层二次叠色导致四角突然变粗、多露一圈。
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            dirty = event.rect()
             if self.live:
-                # 实时画面的矩形从遮罩里挖掉：那里的像素由画面自己负责。
-                # 外框先按设备像素向外取整，避免奇数逻辑尺寸在 150% DPI 下底边/右边
-                # 被抗锯齿裁剪劈成 50% 半透明。
-                area = QPainterPath()
-                area.addRect(snap_frame(QRectF(self.rect()), self.devicePixelRatioF() or 1.0))
-                for rect in self.media_rects:
-                    hole = QPainterPath()
-                    hole.addRect(QRectF(rect))
-                    area = area.subtracted(hole)
-                outside = area.subtracted(circle)
-                painter.setClipPath(outside)
-            painter.drawPixmap(0, 0, self.snapshot)
+                rad = math.ceil(self.radius) + 2
+                cx = round(self.origin.x())
+                cy = round(self.origin.y())
+                circle_box = QRect(cx - rad, cy - rad, rad * 2, rad * 2)
+                needs_clip = (
+                    dirty == self.rect()
+                    or dirty.isEmpty()
+                    or dirty.intersects(circle_box)
+                    or any(dirty.intersects(rect) for rect in self.media_rects)
+                )
+                if needs_clip:
+                    painter.setClipPath(self._outside_clip_path(circle, dpr))
+            if dirty == self.rect() or dirty.isEmpty():
+                painter.drawPixmap(0, 0, self.snapshot)
+            else:
+                snap_dpr = self.snapshot.devicePixelRatioF() or dpr
+                target = snap_frame(QRectF(dirty), snap_dpr)
+                painter.drawPixmap(
+                    target,
+                    self.snapshot,
+                    QRectF(target.x() * snap_dpr, target.y() * snap_dpr,
+                           target.width() * snap_dpr, target.height() * snap_dpr),
+                )
+            if self.live:
+                self._paint_live_indicators(painter, dirty)
             if not self.target_snapshot.isNull():
                 painter.setClipPath(circle)
-                painter.drawPixmap(0, 0, self.target_snapshot)
+                if dirty == self.rect() or dirty.isEmpty():
+                    painter.drawPixmap(0, 0, self.target_snapshot)
+                else:
+                    target_dpr = self.target_snapshot.devicePixelRatioF() or dpr
+                    target = snap_frame(QRectF(dirty), target_dpr)
+                    painter.drawPixmap(
+                        target,
+                        self.target_snapshot,
+                        QRectF(target.x() * target_dpr, target.y() * target_dpr,
+                               target.width() * target_dpr, target.height() * target_dpr),
+                    )
 
     def mousePressEvent(self, event):
         event.accept()
@@ -397,8 +717,13 @@ class ThemeReveal(QWidget):
         if self._finished:
             return
         self._finished = True
+        self._indicator_timer.stop()
         self._opaque_children.clear()
         self._deferred_widgets.clear()
+        self._cached_labels = ()
+        self._cached_delegates = ()
+        self._outside_path = None
+        self._outside_key = None
         application = QApplication.instance()
         if application is not None:
             application.removeEventFilter(self)
@@ -432,7 +757,14 @@ def toggle_theme(window):
     # 切片不会让半新半旧的状态露出来。
     workspace = getattr(window, 'file_workspace', None)
     panel_open = workspace is not None and workspace.isVisible()
-    snapshot = window.grab() if window.isVisible() else None
+    topbar = getattr(window, 'topbar', None)
+    if topbar is not None:
+        topbar._suppress_busy_grab = True
+    try:
+        snapshot = window.grab() if window.isVisible() else None
+    finally:
+        if topbar is not None:
+            topbar._suppress_busy_grab = False
     reveal = None
     if snapshot is not None and not snapshot.isNull():
         origin = window.rect().topRight()

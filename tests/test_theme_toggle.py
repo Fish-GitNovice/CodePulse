@@ -190,9 +190,7 @@ def test_running_turn_reveals_theme_while_animation_keeps_advancing(window, app,
     reveal = window._theme_reveal
     assert isinstance(reveal, ThemeReveal) and reveal.live
     assert reveal.isVisible() and reveal.target_snapshot.isNull()
-    # 遮罩层整体不透明，但"露面"里必须有圆环所在的洞：小圈圈在切换全程照转。
-    label_rect = QRect(label.mapTo(window, QPoint(0, 0)), label.size())
-    assert reveal.exposed.contains(label_rect)
+    # 对话进行中切主题不提前给阶段条/顶栏挖反色洞，圆还没扫到左上角前保持旧帧。
     assert reveal.mask().contains(QPoint(20, 20)), '左上角此刻仍应被旧帧盖着'
     monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Live animation must not recapture the window.'))
     assert theme.current() == ('dark' if initial == 'light' else 'light')
@@ -487,7 +485,7 @@ def test_live_video_restyles_the_window_in_slices(window, app, monkeypatch):
         assert toggle_theme(window)
     finally:
         timer.stop()
-    assert seen and all(value == 8 for value in seen), seen
+    assert seen and all(value == 4 for value in seen), seen
     assert ticks, '整树重贴必须把事件循环还回去，否则视频帧全被堵住'
     window._theme_reveal.finish()
 
@@ -517,24 +515,9 @@ def _start_running_turn(window, app):
     return row, activity
 
 
-def test_turn_indicators_declare_the_live_surface_hook():
-    """进行中的一轮里自己会动的两个指示器必须向主题揭示层自报家门。"""
-    from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
-    from codepulse.glass.chrome import TopBar
-
-    assert callable(getattr(TopBar, 'theme_live_surface', None))
-    assert callable(getattr(TopBar, 'theme_live_rect', None))
-    assert callable(getattr(ThinkingLabel, 'theme_live_surface', None))
-
-
-def test_running_turn_indicators_are_punched_out_of_the_reveal_mask(window, app):
-    """流光圆环（思考中的小圈圈）与顶部忙线必须从旧帧遮罩里挖洞。
-
-    不挖洞时它们要等揭示圆扫到才重新动起来：圆环在窗口底部、忙线横贯顶栏，
-    圆从右上角张开，两者的绝大部分像素在整个 560ms 里都被静止旧帧盖着——
-    用户看到的就是"切主题把动画卡住了"。洞外的普通区域必须保持静止，
-    证明挖洞只给真正在动的指示器。
-    """
+def test_turn_indicators_do_not_punch_inverted_holes_into_unrevealed_chrome(window, app):
+    """进行中切主题时，未揭示区不得挖洞反色，同时阶段条小圈与顶栏流动条继续平滑动画。"""
+    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
     row, activity = _start_running_turn(window, app)
     label = activity.phase_label
     assert label._shimmer and label._timer.isActive()
@@ -542,30 +525,78 @@ def test_running_turn_indicators_are_punched_out_of_the_reveal_mask(window, app)
     assert toggle_theme(window)
     reveal = window._theme_reveal
     reveal.animation.pause()
-    reveal.animation.setCurrentTime(0)      # 圆还没张开：整窗除洞外都是旧帧
+    reveal.animation.setCurrentTime(0)
     label_rect = QRect(label.mapTo(window, QPoint(0, 0)), label.size())
     strip_rect = QRect(window.topbar.mapTo(window, QPoint(0, window.topbar.height() - 3)),
                        QSize(window.topbar.width(), 3))
-    assert label_rect in reveal.media_rects
-    assert strip_rect in reveal.media_rects
-    assert reveal.exposed.contains(label_rect), '圆环必须整个落在露面里，切换全程照转'
-    assert reveal.exposed.contains(strip_rect), '忙线必须整个落在露面里，切换全程照流'
+    assert not reveal.exposed.intersects(label_rect)
+    assert not reveal.exposed.intersects(strip_rect)
 
     def crop(image, rect):
         scale = image.devicePixelRatio()
         return image.copy(round(rect.x() * scale), round(rect.y() * scale),
                           round(rect.width() * scale), round(rect.height() * scale))
 
-    title_rect = QRect(window.theme_toggle.mapTo(window, QPoint(0, 0)),
-                       window.theme_toggle.size())
-    before = window.grab().toImage()
-    QTest.qWait(160)
+    during = window.grab().toImage()
+    # 未揭示区背景保持旧浅色主题，不会提前翻成深色整行反色条
+    label_bg = during.pixelColor(round((label_rect.right() - 4) * during.devicePixelRatio()),
+                                 round(label_rect.center().y() * during.devicePixelRatio()))
+    assert label_bg.red() > 240 and label_bg.green() > 240 and label_bg.blue() > 240
+    topbar_bg = during.pixelColor(round((strip_rect.left() + 8) * during.devicePixelRatio()),
+                                  round((strip_rect.top() - 4) * during.devicePixelRatio()))
+    assert topbar_bg.red() > 240 and topbar_bg.green() > 240 and topbar_bg.blue() > 240
+
+    QTest.qWait(180)
     after = window.grab().toImage()
-    assert crop(before, label_rect) != crop(after, label_rect), '流光圆环被主题遮罩冻住了'
-    assert crop(before, strip_rect) != crop(after, strip_rect), '顶部忙线被主题遮罩冻住了'
-    assert crop(before, title_rect) == crop(after, title_rect), '洞外的旧帧必须保持静止'
+    assert crop(after, label_rect) != crop(during, label_rect), '遮罩下阶段条小圈/闪光应继续转动'
+    assert crop(after, strip_rect) != crop(during, strip_rect), '遮罩下顶栏流动条应继续滑动'
     reveal.finish()
     assert window.busy and row.activity.running
+
+
+def test_sidebar_running_spinner_keeps_spinning_under_reveal_without_inverting(window, app):
+    """左侧栏会话列表的运行中小圈圈在切主题遮罩下也保持旧底色并继续转动。"""
+    from PySide6.QtWidgets import QListWidgetItem
+    from codepulse.desktop.shell.desktop_navigation import RUNNING_ROLE
+
+    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+    window.recent_box.clear()
+    item = QListWidgetItem('Running session')
+    item.setData(RUNNING_ROLE, True)
+    window.recent_box.addItem(item)
+    window.recent_heading.show()
+    window.recent_box.show()
+    height = max(34, window.recent_box.sizeHintForRow(0) + 4)
+    window.recent_box.setFixedHeight(height)
+    window.recent_reveal.set_expanded(True, height)
+    settle(window)
+
+    delegate = window.recent_box.itemDelegate()
+    assert delegate._running_rows and delegate._spin_timer.isActive()
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    reveal.animation.pause()
+    reveal.animation.setCurrentTime(0)
+
+    viewport = window.recent_box.viewport()
+    item_rect = window.recent_box.visualItemRect(item)
+    spinner_rect = QRect(viewport.mapTo(window, QPoint(max(0, item_rect.right() - 28), item_rect.top())),
+                         QSize(26, item_rect.height()))
+    assert not reveal.exposed.intersects(spinner_rect)
+
+    def crop(image, rect):
+        scale = image.devicePixelRatio()
+        return image.copy(round(rect.x() * scale), round(rect.y() * scale),
+                          round(rect.width() * scale), round(rect.height() * scale))
+
+    during = window.grab().toImage()
+    bg_px = during.pixelColor(round((spinner_rect.right() - 3) * during.devicePixelRatio()),
+                              round(spinner_rect.center().y() * during.devicePixelRatio()))
+    assert bg_px.red() > 235 and bg_px.green() > 235 and bg_px.blue() > 235
+    QTest.qWait(160)
+    after = window.grab().toImage()
+    assert crop(after, spinner_rect) != crop(during, spinner_rect), '遮罩下左侧栏运行小圈圈应继续转动'
+    reveal.finish()
 
 
 def test_running_turn_restyles_the_window_in_slices(window, app, monkeypatch):
@@ -592,7 +623,7 @@ def test_running_turn_restyles_the_window_in_slices(window, app, monkeypatch):
         assert toggle_theme(window)
     finally:
         timer.stop()
-    assert seen and all(value == 8 for value in seen), seen
+    assert seen and all(value == 4 for value in seen), seen
     assert ticks, '整树重贴必须把事件循环还回去，否则圆环和忙线全被堵住'
     window._theme_reveal.finish()
 
@@ -615,7 +646,7 @@ def test_apply_theme_during_a_running_turn_slices_even_without_the_toggle(window
     monkeypatch.setattr(theme, 'refresh_widgets', spy)
     try:
         window.apply_theme('dark')
-        assert seen == [8]
+        assert seen == [4]
         window.busy = False
         seen.clear()
         window.apply_theme('light')
@@ -731,3 +762,36 @@ def test_live_reveal_repaints_opaque_viewports_and_never_blanks_window(window, a
     nav_done = _backing_pixel(window, nav_vp, nav_point)
     assert tx_done.alpha() == 255 and tx_done.name() == expected_canvas
     assert nav_done.alpha() == 255 and nav_done.name() == expected_sidebar
+
+
+@pytest.mark.parametrize('initial', ['dark', 'light'])
+def test_topbar_busy_line_leaves_no_frozen_ghost_in_reveal_snapshot(window, app, initial):
+    """切换主题抓拍旧帧时不得把旧顶栏流动条烤进 snapshot，避免动画期间出现双重拖影。"""
+    window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    _start_running_turn(window, app)
+    topbar = window.topbar
+    topbar._busy_spread = 1.0
+    topbar._busy_phase = 0.20
+    settle(window)
+
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    reveal.animation.pause()
+    reveal.animation.setCurrentTime(0)
+    topbar._busy_phase = 0.72
+    reveal.update()
+    app.processEvents()
+
+    frame = window.grab().toImage()
+    dpr = frame.devicePixelRatio()
+    old_bg = theme.DESIGN_TOKENS[initial]['topbar']
+    snap_x = round((topbar.mapTo(window, QPoint(0, 0)).x() + topbar.width() * 0.22) * dpr)
+    base_y = topbar.mapTo(window, QPoint(0, 0)).y() + topbar.height()
+    for dy in range(-4, 1):
+        px = frame.pixelColor(snap_x, round((base_y + dy) * dpr))
+        assert px.name() == old_bg, f'旧位置 dy={dy} 仍残留流动条拖影 {px.name()}'
+
+    reveal.finish()
+    app.processEvents()
+    assert not theme.is_restyle_active()
+    assert window.navigation_sidebar.property('_codepulseStandaloneStyle') is True

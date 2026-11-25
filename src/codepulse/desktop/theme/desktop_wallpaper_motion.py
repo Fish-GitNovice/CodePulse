@@ -288,9 +288,13 @@ class WallpaperMotion(QObject):
         # 交互降帧，壁纸不至于在打字时也完全停住。
         if self._scrolling() or self._live_workspace_occluded():
             return
-        # 网页画布或视频正在自己刷新时，壁纸让出帧预算：24fps 的整窗重绘会
-        # 直接吃掉画布的 1/4 帧。
-        if (self._live_media_visible() and self._frame_clock.isValid()
+        transcript = getattr(self.window, 'transcript', None)
+        if transcript is not None and (getattr(transcript, '_restore_depth', 0) > 0 or getattr(transcript, '_live_resize', False)):
+            return
+        # 网页画布、视频或对话流式输出正在自己刷新时，壁纸让出帧预算：24fps 的整窗重绘会
+        # 直接吃掉大量 GUI 帧时间。
+        busy = bool(getattr(self.window, 'busy', False))
+        if ((busy or self._live_media_visible()) and self._frame_clock.isValid()
                 and self._frame_clock.elapsed() < LIVE_MEDIA_INTERVAL_MS):
             return
         # The source is already 24 fps. Windows delivers adjacent frames in

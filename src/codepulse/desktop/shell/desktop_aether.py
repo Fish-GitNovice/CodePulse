@@ -162,7 +162,10 @@ class NavigationButton(QPushButton):
         super().__init__(title)
         self.symbol, self.elevated = symbol, elevated
         self.compact = compact
-        self.setFixedHeight(34 if compact else 42)
+        if compact:
+            set_ui_height(self, theme.SIDEBAR_ROW_HEIGHT)
+        else:
+            self.setFixedHeight(42)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def fill_token(self, active: bool) -> str:
@@ -188,9 +191,9 @@ class NavigationButton(QPushButton):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             fill = self.fill_token(self.isChecked() or self.underMouse() or self.hasFocus())
-            # 悬停/选中底一律圆角：侧栏底部的「设置」以前画直角矩形，比上面
-            # 每一项都硬一截，用户报过「就它是方角」。
-            radius = 8 if self.compact else 10
+            # 悬停/选中底一律圆角；compact 档与会话行共用同一块内缩胶囊尺寸（`sidebar_row_area` + 圆角 7）。
+            area = theme.sidebar_row_area(self.rect()) if self.compact else QRectF(self.rect())
+            radius = 7 if self.compact else 10
             color = theme.token_color(fill)
             if getattr(self.window(), "_wallpaper_effects_active", False):
                 color.setAlpha(65 if self.elevated or fill == "session_selected" else 0)
@@ -203,16 +206,16 @@ class NavigationButton(QPushButton):
                     ring = "#54545b" if hover else "#464648"
                 else:
                     ring = "#d4d4d5" if hover else "#e0e0e0"
-                paint_crisp_card(p, self.rect(), radius, fill=color, border=QColor(ring))
+                paint_crisp_card(p, area.toRect() if self.compact else self.rect(), radius, fill=color, border=QColor(ring))
             else:
-                theme.paint_surface(p, self.rect(), radius, fill=color, border=None)
+                theme.paint_surface(p, area, radius, fill=color, border=None)
             ink = "ink_soft"
             icon_size = 16 if self.compact else 20
             glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=icon_size).paint(
-                p, 12, (self.height()-icon_size)//2, icon_size, icon_size)
+                p, 12, round(area.center().y() - icon_size / 2), icon_size, icon_size)
             p.setPen(theme.token_color(ink))
             p.setFont(ui_font(13 if self.compact else 15, 500))
-            draw_text_centred(p, QRectF(34 if self.compact else 38, 0, self.width()-90, self.height()),
+            draw_text_centred(p, QRectF(34 if self.compact else 38, area.top(), self.width() - 90, area.height()),
                               self.text())
             trailing = self.property("trailing") or ""
             p.setPen(theme.token_color("muted"))
@@ -220,7 +223,7 @@ class NavigationButton(QPushButton):
             # 行尾元信息右对齐、离右缘 12px。这里原来引用了一个不存在的 `area`，
             # 每次重绘都抛 NameError（整枚按钮的 paintEvent 直接中断，行尾文字
             # 从来没画出来过）。矩形按按钮自身尺寸算。
-            draw_text_centred(p, QRectF(self.rect()).adjusted(0, 0, -12, 0), str(trailing),
+            draw_text_centred(p, QRectF(area).adjusted(0, 0, -11 if self.compact else -12, 0), str(trailing),
                               Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
 
@@ -1137,7 +1140,7 @@ def build_navigation(n):
     side.setSpacing(0)
     header = QWidget()
     header_layout = QVBoxLayout(header)
-    header_layout.setContentsMargins(12, 0, 12, 0)
+    header_layout.setContentsMargins(12, 0, 8, 0)
     header_layout.setSpacing(4)
     from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
     n.sidebar_header = QWidget()
@@ -1153,7 +1156,6 @@ def build_navigation(n):
     w.new_button = NavigationButton("新任务", "plus", elevated=True, compact=True)
     w.new_button.clicked.connect(n.new_chat)
     w.new_button.setObjectName("aetherNewChat")
-    w.new_button.setFixedHeight(36)
     w.new_button.setProperty("navigationGlyph", "plus")
     header_layout.addWidget(w.new_button)
     w.schedules_button = NavigationButton("定时任务", "clock", compact=True)
@@ -1370,13 +1372,15 @@ def refresh_navigation(n):
     w = n.w
     # 注：`aetherNewChat` 是自绘控件（`NavigationButton.paintEvent`），下面
     # QSS 里的 background/border 不参与绘制，改它的边缘/颜色要去 paintEvent。
+    w.navigation_sidebar.setProperty("_codepulseStandaloneStyle", True)
     theme.style_widget(w.navigation_sidebar,
         "QFrame#aetherSidebar { background:transparent; border:0; }"
         "QPushButton#aetherNav { text-align:left; padding:8px 12px; border-radius:10px; color:@ink_soft; }"
         "QPushButton#aetherNav:checked { background:@sidebar_selected; color:@ink_soft; }"
         "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"
         "QPushButton#aetherNewChat:hover { border-color:@border_strong; }"
-        "QLabel#brand { font-size:15px; font-weight:700; }"
+        "QLabel#brand { font-size:15px; font-weight:700; color:@ink; }"
+        "QLabel#navigationEmpty { color:@muted; font-size:13px; padding:24px 6px; }"
         "QPushButton#sideTool { border:0; border-radius:6px; padding:0; background:transparent; }"
         "QPushButton#sideTool:hover { background:@sidebar_hover; }"
         "QPushButton#sideTool:focus { background:@sidebar_hover; }"
@@ -1389,9 +1393,10 @@ def refresh_navigation(n):
         name = button.property("navigationGlyph")
         if name:
             tool = button.objectName() == "sideTool"
-            button.setIcon(glyph(name, theme.token("muted" if tool else "ink_soft"), w.devicePixelRatioF()))
-            button.setIconSize(QSize(14, 14) if tool else QSize(16, 16))
-    w.side_toggle.setIcon(glyph("tree", theme.token("muted"), w.devicePixelRatioF()))
+            size = 14 if tool else 16
+            button.setIcon(glyph(name, theme.token("muted" if tool else "ink_soft"), w.devicePixelRatioF(), size=size))
+            button.setIconSize(QSize(size, size))
+    w.side_toggle.setIcon(glyph("tree", theme.token("muted"), w.devicePixelRatioF(), size=18))
     w.side_toggle.setIconSize(QSize(18, 18))
 
 

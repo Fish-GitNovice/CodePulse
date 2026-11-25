@@ -20,7 +20,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
                           QGuiApplication, QImage, QLinearGradient, QPainter, QPen)
 
-from codepulse.font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, font_css, font_families, font_weight
+from codepulse.font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, WORKSPACE_MONO_FONT_STACK, font_css, font_families, font_weight
 from codepulse.font_catalog import BUNDLED_FAMILY, UI_FONT_FAMILY, UI_FONT_STACK
 
 # The rounded family is bundled with its SIL OFL license. Medium (500) keeps
@@ -388,11 +388,13 @@ def load_user_fonts(user_dir: str | Path | None = None) -> list[str]:
     return list(dict.fromkeys([*bundled, *families]))
 
 
-def text_font(size=BODY_SIZE, *, mono=False, family=None, scaled=True):
+def text_font(size=BODY_SIZE, *, mono=False, family=None, families=None, scaled=True):
     # Controls constructed outside main() must resolve the same bundled face.
     load_bundled_fonts()
-    font = QFont("Consolas" if mono else family or FONT_FAMILY)
-    font.setFamilies(font_families(family, mono=mono))
+    resolved_families = list(families) if families is not None else font_families(family, mono=mono)
+    primary = resolved_families[0] if resolved_families else ("Consolas" if mono else family or FONT_FAMILY)
+    font = QFont(primary)
+    font.setFamilies(resolved_families)
     font.setPixelSize(ui_px(size) if scaled else round(size))
     font.setWeight(QFont.Weight(font_weight(family, mono=mono)))
     # Request fitted glyph outlines at the actual screen DPI. Keep normal
@@ -405,6 +407,11 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None, scaled=True):
     font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, CHAT_LETTER_SPACING)
     font.setFixedPitch(mono)
     return remember_font(font, size) if scaled else font
+
+
+def workspace_mono_font(size=BODY_SIZE, *, scaled=True):
+    """Right-panel monospace font stack for code, diff, terminal, and markdown code."""
+    return text_font(size, mono=True, families=WORKSPACE_MONO_FONT_STACK, scaled=scaled)
 
 
 def control_font(size=UI_SIZE, *, mono=False, scaled=True):

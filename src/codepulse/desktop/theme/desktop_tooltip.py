@@ -56,8 +56,11 @@ TOOLTIP_BG = "#34373c"
 TOOLTIP_FG = "#f5f6f7"
 TOOLTIP_FONT_SIZE = 11
 TOOLTIP_RADIUS = 6
+# CJK 字形偏下（Qt 按 ascent+descent 行盒居中）：顶留 2、底留 5 才能让文字墨迹上下对称。
+TOOLTIP_PADDING_TOP = 2
+TOOLTIP_PADDING_BOTTOM = 5
 TOOLTIP_PADDING_Y = 3
-TOOLTIP_PADDING_X = 7
+TOOLTIP_PADDING_X = 8
 
 TOOLTIP_STYLE = f"""
 QToolTip, QLabel {{
@@ -65,7 +68,7 @@ QToolTip, QLabel {{
     color: {TOOLTIP_FG};
     border: none;
     border-radius: {TOOLTIP_RADIUS}px;
-    padding: {TOOLTIP_PADDING_Y}px {TOOLTIP_PADDING_X}px;
+    padding: {TOOLTIP_PADDING_TOP}px {TOOLTIP_PADDING_X}px {TOOLTIP_PADDING_BOTTOM}px {TOOLTIP_PADDING_X}px;
     font-family: {UI_FONT_STACK_CSS};
     font-size:{TOOLTIP_FONT_SIZE}px;
     font-weight: 500;

@@ -242,7 +242,7 @@ class TypographyController(QObject):
         self._holds += 1
         self.busy = True
 
-    def release(self, root=None, *, fonts=True) -> None:
+    def release(self, root=None, *, fonts=True, slicer=None) -> None:
         """结束挂起；最外层释放时对 ``root`` 子树补一遍样式与字号。
 
         ``fonts=False`` 只补样式表：主题切换不改变字号档，字体本身不用重算，
@@ -253,9 +253,9 @@ class TypographyController(QObject):
             return
         self.busy = False
         if root is not None:
-            self.refresh_subtree(root, fonts=fonts)
+            self.refresh_subtree(root, fonts=fonts, slicer=slicer)
 
-    def refresh_subtree(self, root, *, fonts=True) -> None:
+    def refresh_subtree(self, root, *, fonts=True, slicer=None) -> None:
         """把 ``root`` 及其后代按当前档位重新落一遍样式、字号与控制高度。
 
         全程占着 ``busy``：补的过程中自己 setStyleSheet/setFont 引发的事件不必再
@@ -268,21 +268,40 @@ class TypographyController(QObject):
         """
         self.busy = True
         try:
+            if not fonts:
+                pending = [root]
+                while pending:
+                    widget = pending.pop()
+                    if not isValid(widget):
+                        continue
+                    if widget is not root and widget.property("_codepulseDeferredTheme"):
+                        self._style(widget)
+                        continue
+                    self._style(widget)
+                    if slicer is not None:
+                        slicer.tick()
+                    pending.extend(widget.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))
+                return
             widgets = [root, *root.findChildren(QWidget)]
             for widget in widgets:
+                if not isValid(widget):
+                    continue
                 self._style(widget)
-                if fonts:
-                    self._font(widget)
-            if not fonts:
-                return
+                self._font(widget)
+                if slicer is not None:
+                    slicer.tick()
             current_scale = typography.ui_scale()
             for widget in widgets:
+                if not isValid(widget):
+                    continue
                 if hasattr(widget, "_typography_scale"):
                     widget._typography_scale = current_scale
                 if (widget.property("_typographyControlHeight") is not None
                         or isinstance(widget, (QAbstractButton, QComboBox, QLineEdit,
                                                QAbstractSpinBox, QLabel))):
                     self._fit_control(widget)
+                if slicer is not None:
+                    slicer.tick()
         finally:
             self.busy = False
 
