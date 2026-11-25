@@ -2189,3 +2189,29 @@ def test_change_totals_never_clips_or_overlaps_refresh_button(window, qapp):
     refresh = workspace.change_refresh_button
     assert totals.geometry().right() < refresh.geometry().left()
     assert totals.contentsRect().width() >= totals.fontMetrics().horizontalAdvance(totals.text())
+
+
+def test_workspace_gutter_and_shell_chip_rescale_on_font_size_change(window, qapp):
+    """Live font-size changes expand WorkspaceCode gutter and terminal _ShellChip proportionally."""
+    from dataclasses import replace
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_terminal()
+    workspace.show_turn_changes(
+        [("Big.java", 1000, 0, "@@ -0,0 +1,1000 @@\n" + "".join(f"+int x{i} = {i};\n" for i in range(1000)))],
+        title="本轮代码变更",
+    )
+    qapp.processEvents()
+    gutter_14 = workspace.diff.gutter_width
+    chip = workspace.terminal_page._shell_badge
+    chip_w_14 = chip.width()
+    prefs = window.preferences
+    try:
+        window._apply_appearance(replace(prefs, chat_font_size=18), fields={"chat_font_size"})
+        qapp.processEvents()
+        assert workspace.diff.gutter_width > gutter_14
+        assert chip.width() > chip_w_14
+        assert chip.width() >= chip.fontMetrics().horizontalAdvance(chip.text()) + 10
+    finally:
+        window._apply_appearance(prefs, fields={"chat_font_size"})

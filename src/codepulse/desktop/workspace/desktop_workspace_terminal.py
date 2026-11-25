@@ -9,7 +9,7 @@ import threading
 import time
 
 import pyte
-from PySide6.QtCore import QObject, QPointF, QRectF, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPalette, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_typography import draw_text_centred, ui_px, workspace_mono_font
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, ui_px, workspace_mono_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
 
 
@@ -335,8 +335,21 @@ class _ShellChip(QLabel):
         super().__init__(text, parent)
         self.setObjectName('workspaceTerminalShell')
         self.setFont(workspace_mono_font(11))
-        self.setFixedHeight(20)
-        self.setFixedWidth(max(38, self.fontMetrics().horizontalAdvance(text) + 14))
+        self._sync_chip_size()
+
+    def _sync_chip_size(self):
+        # Guard unchanged sizes so StyleChange/Polish never emits spurious host LayoutRequests.
+        width = max(ui_px(38), self.fontMetrics().horizontalAdvance(self.text()) + ui_px(14))
+        height = ui_px(20)
+        if self.minimumWidth() != width or self.maximumWidth() != width:
+            self.setFixedWidth(width)
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._sync_chip_size()
 
     def paintEvent(self, event):
         with QPainter(self) as painter:

@@ -72,11 +72,19 @@ class ToolLoading:
                 -sum(word in (name + ' ' + by_name[name]['description']).casefold() for word in words), name))
             requested.update(name for name in ranked[:8]
                              if any(word in (name + ' ' + by_name[name]['description']).casefold() for word in words))
-        fallback = args.get('load_all', False) or unavailable or not requested
+        fallback = bool(args.get('load_all', False) or not requested)
         if fallback:
             self.full = True
             requested = set(by_name)
         self.loaded.update(requested)
+        if fallback:
+            next_hint = ('已回退到当前获准的完整目录；请选用实际工具继续任务。'
+                         if unavailable else '已加载；在下一次请求中依据工具定义调用。')
+        elif unavailable:
+            # Keep unknown and permission-filtered misses indistinguishable without
+            # expanding unrelated deferred tools into the request budget.
+            next_hint = '已加载匹配工具；未命中项可能不存在或当前未获准，未再展开其余工具。在下一次请求中依据工具定义调用。'
+        else:
+            next_hint = '已加载；在下一次请求中依据工具定义调用。'
         return Result(json.dumps({'loaded': sorted(requested), 'full_fallback': fallback,
-                                  'next': ('已回退到当前获准的完整目录；请选用实际工具继续任务。' if unavailable
-                                           else '已加载；在下一次请求中依据工具定义调用。')}, ensure_ascii=False))
+                                  'next': next_hint}, ensure_ascii=False))

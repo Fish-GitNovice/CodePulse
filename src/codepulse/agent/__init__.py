@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -37,6 +38,7 @@ from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_
 from ..llm import ImageBlock, Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
 from ..llm.output import OutputContract, OutputFormatError, infer_output_contract
+from ..llm.serialization import sanitize_request_messages
 from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
 from ..permission.models import PermissionDecision, PermissionMode, PermissionRequest
 from ..prompt import build_system_prompt, gather_environment, plan_reminder, reply_reminder, render_active_skills_block, render_capabilities, system_reminder
@@ -133,6 +135,11 @@ _SYNTHETIC_TEXTS = frozenset({MAX_ITERATIONS_NOTICE, UNKNOWN_TOOL_NOTICE, CANCEL
 # 工具依赖的模型能力。未声明对应能力时不暴露、也拒绝执行：把本地图片塞进
 # 请求再等上游「看不见」，只会制造几分钟的静默超时和一张昂贵的无效请求。
 _CAPABILITY_TOOLS = {"read_image": "vision", "read_document_image": "vision"}
+# TeamCreate 成功后下一轮紧接着就会用到队员/任务/消息工具，提前把已注册的同族工具载入按需目录。
+_TEAM_SIBLING_TOOLS = (
+    "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams",
+    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "SendMessage",
+)
 
 
 def max_iterations_notice(limit: int) -> str:
@@ -350,6 +357,7 @@ class Agent:
         if self.tool_loading not in {'full', 'adaptive'}:
             raise ValueError('tool_loading must be full or adaptive')
         self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
+        self._base_request_overhead = 0
         self._repair_guard = RepairGuard('', str(cwd or registry.cwd))
         self._input_failures: dict[str, str] = {}
         self._untrusted_directive_seen = False
@@ -457,10 +465,10 @@ class Agent:
         # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
         # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
         self.hook_engine = hook_engine
-        runtime = context_runtime or new_session_runtime(self.cwd)
-        runtime.hook_engine = hook_engine
-        self.context_manager = ContextManager(provider, runtime, summary_provider=summary_provider)
-        self.plan_store = PlanStore(runtime.root, runtime.session_id)
+        session_runtime = context_runtime or new_session_runtime(self.cwd)
+        session_runtime.hook_engine = hook_engine
+        self.context_manager = ContextManager(provider, session_runtime, summary_provider=summary_provider)
+        self.plan_store = PlanStore(session_runtime.root, session_runtime.session_id)
         self.plan: PlanDoc | None = None
 
     @property
@@ -992,6 +1000,17 @@ class Agent:
                             and call.tool_name not in {'ask_user', 'update_plan'} else None)
             result = precondition if precondition is not None else await self._execute_call(
                 call, mode, conv, approval_lock, on_state=on_state)
+        if (
+            not result.is_error
+            and self._tool_loading is not None
+            and (
+                call.tool_name in _TEAM_SIBLING_TOOLS
+                or (call.tool_name == "Agent" and bool(call.arguments.get("team_name")))
+            )
+        ):
+            for sibling in _TEAM_SIBLING_TOOLS:
+                if self.registry.get(sibling) is not None:
+                    self._tool_loading.loaded.add(sibling)
         if call.tool_name == 'read' and not result.is_error and result.file_snapshot is not None:
             self._repair_guard.observe(result.file_snapshot)
         elif call.tool_name == 'read' and not result.is_error and isinstance(call.arguments.get('path'), str):
@@ -1029,24 +1048,60 @@ class Agent:
         with active_agent(self, conv):
             return await self._execute_guarded(call, mode, approval_lock, on_state=on_state)
 
+    def _would_exceed_tool_budget(self, available: list[dict[str, Any]]) -> bool:
+        """Check whether newly selected tool schemas would exhaust the safe window."""
+        if self.context_manager is None or self._tool_loading is None:
+            return False
+        selected, directory = self._tool_loading.select(available)
+        tools_overhead = request_overhead(Request(tools=selected))
+        directory_overhead = math.ceil(len(directory.encode('utf-8')) / 3) if directory else 0
+        output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
+        safety = safety_margin(self.context_manager.context_window)
+        return (self._base_request_overhead + directory_overhead + tools_overhead + output_budget + safety
+                >= self.context_manager.context_window)
+
     async def _execute_guarded(self, call: ToolCallComplete, mode: PlanMode, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
         if call.error:
             return Result(call.error, True, "invalid_arguments")
         if call.tool_name == DISCOVERY_NAME and self._discovery_allowed():
             assert self._tool_loading is not None
             available = self._available_tool_definitions(mode)
+            prev_loaded = set(self._tool_loading.loaded)
+            prev_full = self._tool_loading.full
             try:
-                return self._tool_loading.discover(call.arguments, available)
+                result = self._tool_loading.discover(call.arguments, available)
             except Exception:
+                self._tool_loading.loaded = prev_loaded
                 self._tool_loading.full = True
                 logging.getLogger(__name__).warning('Tool discovery failed; using authorized full set', exc_info=True)
-                return Result('加载检索失败；下一轮恢复当前获准的完整工具集。', code='tool_loading_fallback')
+                result = Result('加载检索失败；下一轮恢复当前获准的完整工具集。', code='tool_loading_fallback')
+            if self._would_exceed_tool_budget(available):
+                self._tool_loading.loaded = prev_loaded
+                self._tool_loading.full = prev_full
+                return Result(
+                    '请求加载的工具定义将超出当前上下文安全预算，已保留原有工具集；'
+                    '请改用 discover_tools(names=[...]) 或 discover_tools(query=...) 仅加载当前步骤必需的少量工具。',
+                    True,
+                    'tool_budget_exceeded',
+                )
+            return result
         if self.registry.get(call.tool_name) is None:
             return Result(f"工具未注册或已禁用：{call.tool_name}", True, "unknown_tool")
+        was_deferred = (
+            self._tool_loading is not None
+            and not self._tool_loading.full
+            and call.tool_name not in self._tool_loading.loaded
+        )
         if self._tool_loading is not None:
             self._tool_loading.loaded.add(call.tool_name)
         invalid = self.registry.validate_arguments(call.tool_name, call.arguments)
         if invalid is not None:
+            if was_deferred:
+                return Result(
+                    f"{invalid.content}（已为下一轮加载该工具完整 schema，请按上述字段定义重试）",
+                    True,
+                    invalid.code,
+                )
             return invalid
         if not self._tool_allowed(call.tool_name):
             return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
@@ -1720,16 +1775,19 @@ class Agent:
         compact_started = time.perf_counter()
         yield Event(compact=CompactEvent("emergency", "before", before))
         await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="emergency")
+        compacted = False
         try:
             request.messages, _, compacted = await self.context_manager.aprepare(conv, tool_defs, force=True)
         finally:
+            after_tokens = conv.estimate_tokens(request.messages)
             # 无论压缩是否成功，PreCompact 都已经发生，必须配对收尾。
             await self._dispatch_hook(
                 HookEvent.POST_COMPACT, trigger="emergency",
-                before_tokens=before, after_tokens=conv.estimate_tokens(request.messages),
+                before_tokens=before, after_tokens=after_tokens,
             )
             assert self._trace is not None
             self._trace.write('compaction', reason='emergency', before_tokens=before,
+                              after_tokens=after_tokens if compacted else before,
                               duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
         if not compacted:
             raise ContextCompactionError(
@@ -1743,7 +1801,7 @@ class Agent:
         request.messages = self._project_steering_input(request.messages)
         if active_block:
             request.messages = [Message('user', active_block)] + request.messages
-        request.messages = deduplicate_results(request.messages)
+        request.messages = deduplicate_results(sanitize_request_messages(request.messages))
         full_input = estimate_request(request, conv)
         if full_input + output_budget + safety >= self.context_manager.context_window:
             raise ContextCompactionError("压缩后仍超过上下文安全预算，未继续重试；请开始新会话或选择更大窗口的模型")
@@ -2047,10 +2105,16 @@ class Agent:
                         yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
                     # 引导投影只进请求不进历史：随后的压缩判定与估算仍用未投影
                     # 的 messages，压缩成功重建历史后会在 Request 组装处再投影。
-                    projected_messages = self._project_steering_input(messages)
+                    projected_messages = sanitize_request_messages(self._project_steering_input(messages))
                     budget_request = Request(messages=deduplicate_results([Message('user', active_block)] + projected_messages if active_block else projected_messages), tools=[] if final_round else tool_defs,
                                              system=System(stable=stable_system, environment=env_text), reminder=reminder,
                                              output_contract=turn_contract)
+                    non_tool_overhead = request_overhead(Request(
+                        system=budget_request.system, reminder=budget_request.reminder,
+                        output_contract=budget_request.output_contract,
+                    ))
+                    dir_overhead = math.ceil(len(tool_directory.encode('utf-8')) / 3) if (tool_directory and not final_round) else 0
+                    self._base_request_overhead = max(0, non_tool_overhead - dir_overhead)
                     full_input = estimate_request(budget_request, conv)
                     reuse_budget = True
                     output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -2108,10 +2172,11 @@ class Agent:
                     request = budget_request
                     request.managed_retries = True
                 else:
+                    projected_messages = sanitize_request_messages(self._project_steering_input(messages))
                     request = Request(
                         messages=deduplicate_results([Message('user', active_block)]
-                                                     + self._project_steering_input(messages)
-                                                     if active_block else self._project_steering_input(messages)),
+                                                     + projected_messages
+                                                     if active_block else projected_messages),
                         tools=tool_defs,
                         system=System(stable=stable_system, environment=env_text),
                         reminder=reminder,
@@ -2149,84 +2214,85 @@ class Agent:
                 yield Event(usage_by_category=request.usage_by_category,
                             context_used=sum(request.usage_by_category.values()),
                             context_size=self.context_manager.context_window)
-                try:
-                    truncated = 0
-                    pending_tools: dict[str, tuple[str, dict[str, Any]]] = {}
-                    while True:
-                        emitted = False
-                        try:
-                            async for event in self._stream_until_steering(
-                                    conv, active_response, request,
-                                    cuttable=not final_round and turn_contract is None):
-                                emitted = True
-                                # 记下"只发出、没提交"的工具卡：截断后要把它收尾成
-                                # 未执行，否则重试会多出一张永远停在请求中的幽灵卡。
-                                if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
-                                    pending_tools[event.tool.tool_id] = (event.tool.name,
-                                                                         event.tool.arguments)
-                                yield event
-                            break
-                        except ResponseIncompleteError as exc:
-                            # 输出被单轮上限截断。同样的输入按同样的上限重跑，
-                            # 只会得到同样长的废稿——唯一有效的动作是把这一轮的
-                            # 上限抬上去，而不是像网络抖动那样原样重试。
-                            truncated += 1
-                            grown = grow_output_budget(
-                                output_budget,
-                                available=(self.context_manager.context_window
-                                           - full_input - safety))
-                            # 工具尚未执行（执行发生在这一轮流结束之后），所以
-                            # 作废半截响应重来不会产生副作用；预算也加不上去时，
-                            # 只能如实收尾并给出改法。
-                            if truncated > TRUNCATION_MAX_RETRIES or not grown:
-                                raise _truncation_exhausted(
-                                    exc, output_budget,
-                                    code=bool(pending_tools) or completion.ui.active) from exc
-                            for tool_id, (name, arguments) in pending_tools.items():
-                                yield Event(tool=ToolEvent(
-                                    tool_id, name, arguments, ToolPhase.END,
-                                    Result('输出被截断，此步骤未执行。', True, 'output_truncated'),
-                                    'not_applied'))
-                            pending_tools.clear()
-                            # 半截正文与半截调用一起作废，界面从头重放这一轮。
-                            yield Event(reset_text=True)
-                            active_response = _Response()
-                            yield Event(notice=(
-                                f"输出达到单轮上限（{output_budget:,} tokens），"
-                                f"已把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"),
-                                notice_kind="retry")
-                            output_budget = grown
-                            request.max_output_tokens = grown
-                        except (RateLimitError, NetworkError) as exc:
-                            retried += 1
-                            if emitted:
-                                raise
-                            if retried > STREAM_MAX_RETRIES:
-                                # 到这里才是真的放弃了：错误文案要跟着改，
-                                # 不能还留着 provider 那边「将自动重试」的口气。
-                                raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
-                            default_delay = min(2.0 ** retried, STREAM_RETRY_MAX_DELAY)
-                            delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
-                            # 上游让我们等的时间超过自己愿意等的时间：不再傻等，
-                            # 也不提前去撞（提前重试只会再吃一个 429）。
-                            if delay > STREAM_RETRY_MAX_DELAY:
-                                raise _retry_too_long(exc, delay) from exc
-                            # _stream_once 已向 response 累积部分状态（如 thinking），
-                            # 重试必须从干净的 _Response 开始，避免内容重复。
-                            active_response = _Response()
-                            retry = RetryStatus(_retry_reason(exc), retried, STREAM_MAX_RETRIES, time.monotonic() + delay)
-                            yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {retried}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
-                            await asyncio.sleep(delay)
-                            yield Event(retry=replace(retry, retry_at=None))
-                except PromptTooLongError as exc:
-                    active_response = _Response()
-                    async for ev in self._prepare_emergency_compaction(
-                            conv, request, tool_defs, active_block, output_budget, safety, exc, auto_compaction_failed):
-                        yield ev
-                    async for event in self._stream_until_steering(
-                            conv, active_response, request,
-                            cuttable=not final_round and turn_contract is None):
-                        yield event
+                truncated = 0
+                emergency_compacted = False
+                pending_tools: dict[str, tuple[str, dict[str, Any]]] = {}
+                while True:
+                    emitted = False
+                    try:
+                        async for event in self._stream_until_steering(
+                                conv, active_response, request,
+                                cuttable=not final_round and turn_contract is None):
+                            emitted = True
+                            # 记下"只发出、没提交"的工具卡：截断后要把它收尾成
+                            # 未执行，否则重试会多出一张永远停在请求中的幽灵卡。
+                            if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
+                                pending_tools[event.tool.tool_id] = (event.tool.name,
+                                                                     event.tool.arguments)
+                            yield event
+                        break
+                    except PromptTooLongError as exc:
+                        if emergency_compacted:
+                            raise
+                        emergency_compacted = True
+                        active_response = _Response()
+                        pending_tools.clear()
+                        async for ev in self._prepare_emergency_compaction(
+                                conv, request, tool_defs, active_block, output_budget, safety, exc, auto_compaction_failed):
+                            yield ev
+                        full_input = estimate_request(request, conv)
+                    except ResponseIncompleteError as exc:
+                        # 输出被单轮上限截断。同样的输入按同样的上限重跑，
+                        # 只会得到同样长的废稿——唯一有效的动作是把这一轮的
+                        # 上限抬上去，而不是像网络抖动那样原样重试。
+                        truncated += 1
+                        grown = grow_output_budget(
+                            output_budget,
+                            available=(self.context_manager.context_window
+                                       - full_input - safety))
+                        # 工具尚未执行（执行发生在这一轮流结束之后），所以
+                        # 作废半截响应重来不会产生副作用；预算也加不上去时，
+                        # 只能如实收尾并给出改法。
+                        if truncated > TRUNCATION_MAX_RETRIES or not grown:
+                            raise _truncation_exhausted(
+                                exc, output_budget,
+                                code=bool(pending_tools) or completion.ui.active) from exc
+                        for tool_id, (name, arguments) in pending_tools.items():
+                            yield Event(tool=ToolEvent(
+                                tool_id, name, arguments, ToolPhase.END,
+                                Result('输出被截断，此步骤未执行。', True, 'output_truncated'),
+                                'not_applied'))
+                        pending_tools.clear()
+                        # 半截正文与半截调用一起作废，界面从头重放这一轮。
+                        yield Event(reset_text=True)
+                        active_response = _Response()
+                        yield Event(notice=(
+                            f"输出达到单轮上限（{output_budget:,} tokens），"
+                            f"已把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"),
+                            notice_kind="retry")
+                        output_budget = grown
+                        request.max_output_tokens = grown
+                    except (RateLimitError, NetworkError) as exc:
+                        retried += 1
+                        if emitted:
+                            raise
+                        if retried > STREAM_MAX_RETRIES:
+                            # 到这里才是真的放弃了：错误文案要跟着改，
+                            # 不能还留着 provider 那边「将自动重试」的口气。
+                            raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
+                        default_delay = min(2.0 ** retried, STREAM_RETRY_MAX_DELAY)
+                        delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
+                        # 上游让我们等的时间超过自己愿意等的时间：不再傻等，
+                        # 也不提前去撞（提前重试只会再吃一个 429）。
+                        if delay > STREAM_RETRY_MAX_DELAY:
+                            raise _retry_too_long(exc, delay) from exc
+                        # _stream_once 已向 response 累积部分状态（如 thinking），
+                        # 重试必须从干净的 _Response 开始，避免内容重复。
+                        active_response = _Response()
+                        retry = RetryStatus(_retry_reason(exc), retried, STREAM_MAX_RETRIES, time.monotonic() + delay)
+                        yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {retried}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
+                        await asyncio.sleep(delay)
+                        yield Event(retry=replace(retry, retry_at=None))
                 if self._steering_cut_stream:
                     # 生成中途被补充叫停：已经流给用户的正文不能收回去，把它定格成
                     # 这一段的回复；没执行的工具卡逐个收尾成「未执行」，历史里不留

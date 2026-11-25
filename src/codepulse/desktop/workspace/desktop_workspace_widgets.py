@@ -128,11 +128,29 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         if overlay is not None:
             overlay.sync()
 
+    def _sync_gutter_metrics(self):
+        if getattr(self, '_diff_bands', False):
+            digits = len(str(max((n for n in self.line_numbers if n is not None), default=1)))
+            width = max(36, self.fontMetrics().horizontalAdvance('9') * digits + 18)
+        else:
+            digits = len(str(max(1, self.blockCount())))
+            width = max(48, self.fontMetrics().horizontalAdvance('9') * digits + 24)
+        self.gutter_width = width
+        if self.viewportMargins().left() != width:
+            self.setViewportMargins(width, 0, 0, 0)
+        tab_stop = self.fontMetrics().horizontalAdvance(' ') * 4
+        if abs(self.tabStopDistance() - tab_stop) > 0.1:
+            self.setTabStopDistance(tab_stop)
+        self.place_gutter()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(self, '_diff_bands'):
+            self._sync_gutter_metrics()
+
     def _sync_lines(self, *_):
         self.line_numbers = range(1, self.blockCount() + 1)
-        self.gutter_width = max(48, self.fontMetrics().horizontalAdvance('9') * len(str(self.blockCount())) + 24)
-        self.setViewportMargins(self.gutter_width, 0, 0, 0)
-        self.place_gutter()
+        self._sync_gutter_metrics()
 
     def set_patch(self, patch):
         self.setPlainText(patch)
@@ -161,10 +179,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         if hid_header:
             doc.markContentsDirty(0, doc.characterCount())
         self.line_numbers = numbers
-        digits = len(str(max((number for number in numbers if number is not None), default=1)))
-        self.gutter_width = max(36, self.fontMetrics().horizontalAdvance('9') * digits + 18)
-        self.setViewportMargins(self.gutter_width, 0, 0, 0)
-        self.place_gutter()
+        self._sync_gutter_metrics()
 
 
 def drop_item_focus_ring(view):

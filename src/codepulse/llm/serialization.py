@@ -11,8 +11,9 @@ from __future__ import annotations
 import json
 import hashlib
 from collections import Counter
+from dataclasses import replace
 
-from . import ImageBlock, Message
+from . import ImageBlock, Message, ToolResultBlock
 
 
 def _data_url(image: ImageBlock) -> str:
@@ -93,6 +94,9 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant":
+            has_text = bool(m.content and m.content.strip())
+            if not has_text and not m.tool_uses:
+                continue
             blocks: list[dict] = []
             for tb in m.thinking_blocks:
                 # Other providers' reasoning has no Anthropic signature. A
@@ -105,7 +109,7 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
                     "thinking": tb.thinking,
                     "signature": tb.signature,
                 })
-            if m.content:
+            if has_text:
                 blocks.append({"type": "text", "text": m.content})
             for tu in m.tool_uses:
                 blocks.append({
@@ -115,10 +119,19 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
                     "input": tu.input,
                 })
             if blocks:  # 空 assistant 消息没有意义，跳过
-                result.append({"role": "assistant", "content": blocks})
+                if result and result[-1]["role"] == "assistant":
+                    # Anthropic requires role alternation and thinking blocks before text/tool_use.
+                    existing = result[-1]["content"]
+                    merged = existing + blocks
+                    result[-1]["content"] = [b for b in merged if b.get("type") == "thinking"] + [
+                        b for b in merged if b.get("type") != "thinking"
+                    ]
+                else:
+                    result.append({"role": "assistant", "content": blocks})
             continue
 
         # ── user 消息 ──
+        has_user_text = bool(text and text.strip())
         if m.tool_results:
             # 带 tool_result 的 user 消息：content 必须是 block 列表
             content: list[dict] | str = []
@@ -130,7 +143,7 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
                         {"type": "image", "source": {"type": "base64", "media_type": tr.image.media_type, "data": tr.image.data}},
                     ]
                 content.append({"type": "tool_result", "tool_use_id": tr.tool_use_id, "content": payload, "is_error": tr.is_error})
-            if text:
+            if has_user_text:
                 content.append({"type": "text", "text": text})
             content.extend(
                 {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
@@ -138,11 +151,13 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
             )
             result.append({"role": "user", "content": content})
         elif m.images:
-            content = ([{"type": "text", "text": text}] if text else []) + [
+            content = ([{"type": "text", "text": text}] if has_user_text else []) + [
                 {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
                 for image in m.images
             ]
             result.append({"role": "user", "content": content})
+        elif not has_user_text:
+            continue
         elif (
             result
             and result[-1]["role"] == "user"
@@ -166,6 +181,10 @@ def build_openai_input(messages: list[Message]) -> list[dict]:
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant" and m.response_items:
+            if not m.content and not m.tool_uses and all(
+                isinstance(item, dict) and item.get("type") == "reasoning" for item in m.response_items
+            ):
+                continue
             result.extend(m.response_items)
             continue
         if m.role == "user":
@@ -214,11 +233,11 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant":
-            has_reasoning = include_reasoning and bool(m.thinking_blocks)
-            if not m.content and not m.tool_uses and not has_reasoning:
+            has_text = bool(m.content and m.content.strip())
+            if not has_text and not m.tool_uses:
                 continue
             # content 允许为 None：只有 tool_calls 的消息某些端点拒绝空串
-            msg: dict = {"role": "assistant", "content": m.content or None}
+            msg: dict = {"role": "assistant", "content": m.content if has_text else None}
             if include_reasoning:
                 msg["reasoning_content"] = "".join(block.thinking for block in m.thinking_blocks)
             if m.tool_uses:
@@ -235,6 +254,7 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
                 ]
             result.append(msg)
         elif m.tool_results:
+            has_user_text = bool(text and text.strip())
             # 每个工具结果一条 role="tool" 消息
             for tr in m.tool_results:
                 result.append({
@@ -253,17 +273,112 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
                         ],
                     })
             if m.images:
-                content = ([{"type": "text", "text": text}] if text else []) + [
+                content = ([{"type": "text", "text": text}] if has_user_text else []) + [
                     {"type": "image_url", "image_url": {"url": _data_url(image)}} for image in m.images
                 ]
                 result.append({"role": "user", "content": content})
-            elif text:
+            elif has_user_text:
                 result.append({"role": "user", "content": text})
         else:
+            has_user_text = bool(text and text.strip())
+            if not has_user_text and not m.images:
+                continue
             content = text
             if m.images:
-                content = ([{"type": "text", "text": text}] if text else []) + [
+                content = ([{"type": "text", "text": text}] if has_user_text else []) + [
                     {"type": "image_url", "image_url": {"url": _data_url(image)}} for image in m.images
                 ]
             result.append({"role": "user", "content": content})
     return result
+
+
+_MISSING_TOOL_RESULT_NOTICE = "执行中断，未返回工具结果。"
+
+
+def _assistant_has_wire_payload(message: Message) -> bool:
+    if (message.content and message.content.strip()) or message.tool_uses:
+        return True
+    return bool(message.response_items) and any(
+        not isinstance(item, dict) or item.get("type") != "reasoning"
+        for item in message.response_items
+    )
+
+
+def sanitize_request_messages(messages: list[Message]) -> list[Message]:
+    """Project ``messages`` into a protocol-valid sequence without mutating inputs.
+
+    Drops empty/thinking-only assistant records and empty user shells, strips
+    orphan tool_results, and synthesizes immediate error tool_results for any
+    unanswered tool_use so downstream providers never reject the whole session.
+    """
+    cleaned: list[Message] = []
+    pending_ids: list[str] = []
+    changed = False
+
+    def flush_missing() -> None:
+        nonlocal changed
+        if not pending_ids:
+            return
+        missing_blocks = [
+            ToolResultBlock(call_id, _MISSING_TOOL_RESULT_NOTICE, True)
+            for call_id in pending_ids
+        ]
+        if (
+            cleaned
+            and cleaned[-1].role == "user"
+            and cleaned[-1].tool_results
+            and not _user_text(cleaned[-1])
+            and not cleaned[-1].images
+        ):
+            cleaned[-1] = replace(
+                cleaned[-1],
+                tool_results=[*cleaned[-1].tool_results, *missing_blocks],
+            )
+        else:
+            cleaned.append(Message(role="user", content="", tool_results=missing_blocks))
+        pending_ids.clear()
+        changed = True
+
+    for m in messages:
+        if m.role == "assistant":
+            if not _assistant_has_wire_payload(m):
+                changed = True
+                continue
+            flush_missing()
+            cleaned.append(m)
+            if m.tool_uses:
+                pending_ids = list(dict.fromkeys(call.tool_use_id for call in m.tool_uses if call.tool_use_id))
+            continue
+
+        # user message
+        user_text = _user_text(m)
+        has_user_body = bool((user_text and user_text.strip()) or m.images)
+        if m.tool_results:
+            pending_set = set(pending_ids)
+            matched = []
+            for tr in m.tool_results:
+                if tr.tool_use_id in pending_set:
+                    matched.append(tr)
+                    pending_set.remove(tr.tool_use_id)
+            if len(matched) != len(m.tool_results):
+                changed = True
+            pending_ids = [call_id for call_id in pending_ids if call_id in pending_set]
+            if matched:
+                if len(matched) == len(m.tool_results):
+                    cleaned.append(m)
+                else:
+                    cleaned.append(replace(m, tool_results=matched))
+            elif has_user_body:
+                flush_missing()
+                cleaned.append(replace(m, tool_results=[]))
+            # If user had ONLY orphan tool_results and no body, drop it.
+            continue
+
+        if not has_user_body:
+            changed = True
+            continue
+        flush_missing()
+        cleaned.append(m)
+
+    flush_missing()
+    return cleaned if changed else messages

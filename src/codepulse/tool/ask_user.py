@@ -36,8 +36,27 @@ def asked_in_chain(history: Sequence[Message]) -> list[str]:
             break
         for call in message.tool_uses:
             if call.name == 'ask_user' and isinstance(call.input, dict):
-                asked.append(_normalized(call.input.get('question', '')))
+                items = call.input.get('questions')
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            asked.append(_normalized(item.get('question', '')))
+                else:
+                    asked.append(_normalized(call.input.get('question', '')))
     return asked
+
+
+_QUESTION_ITEM_PROPERTIES = {
+    'question': {'type': 'string', 'description':
+                 '给用户的一句话问题，尽量不超过 40 字，只写需要用户决定的那一句；'
+                 '背景、解释和"为什么问你"放 reason（界面折叠在提示里），不要写进 question。'},
+    'missing_information': {'type': 'string', 'description': '具体缺少哪个必要信息'},
+    'reason': {'type': 'string', 'description': '为何会影响下一步，已有上下文/查询为何无法确定'},
+    'options': {'type': 'array', 'maxItems': 3, 'description': '优先提供3个清晰、可区分的选项；仅有2个真实候选时提供2个，无合理选项时省略。自由说明由界面提供，不占选项。', 'items': {
+        'type': 'object', 'additionalProperties': False,
+        'properties': {'label': {'type': 'string'}, 'value': {'type': 'string'}},
+        'required': ['label', 'value']}},
+}
 
 
 class AskUser:
@@ -49,6 +68,8 @@ class AskUser:
                    '本机配置值、设置项、依赖、路径、版本、运行结果都用工具去查，不要问用户。'
                    '技术选型、命名、目录结构等可逆选择自行决定，并在回复里一句话说明假设。'
                    '同一个问题在一个任务里只问一次；连续追问不超过两次，之后的项按现有信息决定。'
+                   '若确实需要同时确认 2–4 个独立决策，请通过 questions 数组在一次调用中一并提出，'
+                   '界面会提供前后切换按钮让用户逐题作答并统一提交，不要分多次轮流打断用户。'
                    '程序已经给出唯一修复路径的（信任门、缺配置、设置项保存、装依赖），把那条路径写清即可，'
                    '不要做成选择题。'
                    '需要说明缺失项及原因；不要因同音、相近拼写或名称相似而制造歧义。'
@@ -65,17 +86,20 @@ class AskUser:
     parameters = {
         'type': 'object', 'additionalProperties': False,
         'properties': {
-            'question': {'type': 'string', 'description':
-                         '给用户的一句话问题，尽量不超过 40 字，只写需要用户决定的那一句；'
-                         '背景、解释和"为什么问你"放 reason（界面折叠在提示里），不要写进 question。'
-                         '需要用户确认多件事时，把它们压成一个能一次答完的选择，而不是在 question 里逐条列清单。'},
-            'missing_information': {'type': 'string', 'description': '具体缺少哪个必要信息'},
-            'reason': {'type': 'string', 'description': '为何会影响下一步，已有上下文/查询为何无法确定'},
-            'options': {'type': 'array', 'maxItems': 3, 'description': '优先提供3个清晰、可区分的选项；仅有2个真实候选时提供2个，无合理选项时省略。自由说明由界面提供，不占选项。', 'items': {
-                'type': 'object', 'additionalProperties': False,
-                'properties': {'label': {'type': 'string'}, 'value': {'type': 'string'}},
-                'required': ['label', 'value']}},
-        }, 'required': ['question', 'missing_information', 'reason'],
+            **_QUESTION_ITEM_PROPERTIES,
+            'questions': {
+                'type': 'array',
+                'minItems': 2,
+                'maxItems': 4,
+                'description': '一次提出多个互不依赖的问题（2–4 个）时使用此字段；与单题字段二选一，不要混用。',
+                'items': {
+                    'type': 'object',
+                    'additionalProperties': False,
+                    'properties': _QUESTION_ITEM_PROPERTIES,
+                    'required': ['question', 'missing_information', 'reason'],
+                },
+            },
+        },
     }
     read_only = True
     requires_permission = False
@@ -105,7 +129,7 @@ class AskUser:
         # 追问是打断：同一任务里问过的不再问第二遍，整条链也不超过 MAX_QUESTION_CHAIN 次。
         # 提示词已经要求模型自己判断，这里是模型没照做时的硬拦截。
         asked = asked_in_chain(conversation.history)
-        if _normalized(clarification.question) in asked:
+        if any(_normalized(item.question) in asked for item in clarification.items):
             return Result(json.dumps({'status': 'already_asked',
                                       'message': '这个问题在本任务里已经问过一次；按用户上次的选择继续，'
                                                  '不要再问同一件事。'},
@@ -117,5 +141,6 @@ class AskUser:
                                                  '不要再追问。'},
                                      ensure_ascii=False), True, 'clarification_budget')
         agent.pending_clarification = clarification
-        return Result(json.dumps({'status': 'needs_input', 'missing_information': clarification.missing_information},
+        summary_missing = '；'.join(item.missing_information for item in clarification.items)
+        return Result(json.dumps({'status': 'needs_input', 'missing_information': summary_missing},
                                  ensure_ascii=False), False, 'needs_input')

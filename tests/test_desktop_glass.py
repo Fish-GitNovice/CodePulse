@@ -1111,11 +1111,10 @@ def test_schedules_workspace_preserves_navigation_and_chat(window, monkeypatch, 
         assert navigation.geometry() == sidebar_geometry
         assert window.project_tree_scroll is project_tree
         assert window.schedules_button.isChecked()
-        assert page.sidebar.isVisible() and page.gallery.isVisible()
-        assert page.sidebar.geometry().right() < page.content.geometry().left()
+        assert page.hub.isVisible() and page.hub.templates_section.isVisible()
         assert page.content.width() > 0
-        assert page.gallery.width() <= page.gallery_scroll.viewport().width()
-        assert page.gallery.columns == (2 if width == 1600 else 1)
+        assert page.hub.width() <= page.hub_scroll.viewport().width()
+        assert page.hub.columns == (2 if width == 1600 else 1)
         assert window.destination_title.text() == '定时任务'
         window.window_bar.prepare_view()
         assert not window.window_bar.files_action.isEnabled()

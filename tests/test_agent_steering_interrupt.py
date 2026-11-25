@@ -343,5 +343,53 @@ def test_empty_response_before_steering_emits_no_canned_placeholder(tmp_path):
     assert conv.history[-1].content == '好的，已通过 MCP 连接器接入。'
 
 
+def test_steering_during_thinking_before_text_keeps_deepseek_chat_payload_valid(tmp_path):
+    """模型仅输出 thinking 时被插话打断：历史保留思考，但发给 DeepSeek 的消息不能带无 tool_calls 的 content=None。"""
+    from codepulse.llm import ThinkingBlock, ThinkingComplete, ThinkingDelta
+    from codepulse.llm.serialization import build_chat_completion_messages
+
+    seen = asyncio.Event()
+
+    class ThinkingBeforeSteer(Provider):
+        async def stream(self, request):
+            from copy import deepcopy
+            index = len(self.requests)
+            self.requests.append(deepcopy(request))
+            if index == 0:
+                yield ThinkingDelta('先检查截图')
+                yield ThinkingComplete('先检查截图')
+                seen.set()
+                await asyncio.sleep(0.05)
+                yield StreamEnd()
+            else:
+                payload = build_chat_completion_messages(request.messages, include_reasoning=True)
+                for msg in payload:
+                    if msg.get('role') == 'assistant' and not msg.get('tool_calls'):
+                        assert msg.get('content') is not None
+                yield TextDelta('已结合新补充继续处理。')
+                yield StreamEnd()
+
+    provider = ThinkingBeforeSteer([])
+    agent = agent_for(tmp_path, provider)
+    conv = Conversation()
+    conv.add_user('继续验收')
+
+    async def run():
+        async def submit():
+            await seen.wait()
+            return agent.steer('改成这种')
+
+        task = asyncio.create_task(submit())
+        events = [event async for event in agent.run(conv)]
+        return events, await task
+
+    events, steered = asyncio.run(run())
+    assert steered
+    assert not any(event.err for event in events)
+    assert any(m.role == 'assistant' and not m.content and not m.tool_uses
+               and m.thinking_blocks == [ThinkingBlock('先检查截图')] for m in conv.history)
+    assert conv.history[-1].content == '已结合新补充继续处理。'
+
+
 async def _collect_events(agent, conv):
     return [event async for event in agent.run(conv)]

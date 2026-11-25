@@ -203,8 +203,17 @@ class Registry:
             error = next(cached[1].iter_errors(args), None)
             if error is not None:
                 path = '.'.join(str(part) for part in error.absolute_path) or '<arguments>'
-                return Result(f"参数 {path} 不符合工具 schema（{error.validator}）：{error.message}",
-                              True, 'invalid_arguments')
+                detail = f"参数 {path} 不符合工具 schema（{error.validator}）：{error.message}"
+                if error.validator in {"required", "additionalProperties"} and isinstance(error.schema, dict):
+                    props = error.schema.get("properties")
+                    if isinstance(props, dict) and props:
+                        hints = []
+                        req = error.schema.get("required")
+                        if isinstance(req, list) and req:
+                            hints.append("必填字段：" + ", ".join(str(k) for k in req))
+                        hints.append("允许字段：" + ", ".join(str(k) for k in props))
+                        detail += f"（{'；'.join(hints)}）"
+                return Result(detail, True, 'invalid_arguments')
         except SchemaError:
             return Result('工具声明的参数 schema 无效。', True, 'invalid_tool_schema')
         except Exception:

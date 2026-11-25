@@ -57,7 +57,7 @@ def failure_state(is_error: bool, code: str, execution_status: str = '', *, tool
     if not is_error:
         return 'end'
     if canonical_tool_name(tool_name) in {'find', 'search', 'discover_tools'} and code in {
-            'timeout', 'search_error', 'file_not_found', 'tool_filtered'}:
+            'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded'}:
         return 'notice'  # Read-only discovery has no uncertain external mutation.
     if execution_status == 'uncertain':
         return 'uncertain'

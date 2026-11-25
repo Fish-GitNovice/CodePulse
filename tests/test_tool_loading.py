@@ -11,7 +11,7 @@ from codepulse.conversation import Conversation
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.permission import PermissionEngine
-from codepulse.tool import BaseTool, new_default_registry
+from codepulse.tool import BaseTool, Result, new_default_registry
 
 
 class Provider:
@@ -242,3 +242,116 @@ def test_invalid_discovery_arguments_do_not_expand(args):
     loading = ToolLoading()
     assert loading.discover(args, []).code == 'invalid_arguments'
     assert not loading.full
+
+
+def test_deferred_tool_validation_error_includes_schema_fields_and_loads_definition(tmp_path):
+    provider = Provider([
+        call('web_fetch', {'unknown_key': 'https://example.com'}),
+        finish(),
+    ])
+    agent = agent_for(tmp_path, provider)
+    events = run(agent)
+    err = next(e.tool.result for e in events if e.tool and e.tool.result and e.tool.result.is_error)
+    assert err.code == 'invalid_arguments'
+    assert '必填字段：' in err.content
+    assert '允许字段：' in err.content
+    assert '已为下一轮加载该工具完整 schema' in err.content
+    assert 'web_fetch' in names(provider.requests[1])
+
+
+def test_team_create_preloads_sibling_team_tools(tmp_path):
+    from codepulse.team import TeamManager, tools as team_tools
+
+    registry = new_default_registry(tmp_path)
+    mgr = TeamManager(tmp_path)
+    for cls in (team_tools.TeamCreateTool, team_tools.ListTeamsTool, team_tools.SpawnTeammateTool, team_tools.TaskCreateTool, team_tools.SendMessageTool):
+        registry.register(cls(mgr))
+    provider = Provider([
+        call('TeamCreate', {'name': 'alpha'}),
+        finish(),
+        call('ListTeams', {}),
+        finish(),
+    ])
+    agent = Agent(
+        provider, registry, tool_loading='adaptive',
+        permission_engine=PermissionEngine(tmp_path, user_dir=tmp_path / 'user', mode='bypassPermissions'),
+    )
+    run(agent)
+    assert 'SpawnTeammate' not in names(provider.requests[0])
+    assert {'TeamCreate', 'SpawnTeammate', 'TaskCreate', 'SendMessage'} <= names(provider.requests[1])
+    run(agent)
+    assert 'SpawnTeammate' not in names(provider.requests[2])
+    assert {'SpawnTeammate', 'TaskCreate', 'SendMessage'} <= names(provider.requests[3])
+
+
+def test_partial_miss_loads_matched_tools_without_full_fallback(tmp_path):
+    """Mixing an unknown or disabled/denied name with valid names must not dump every deferred tool."""
+    provider = Provider([
+        call(DISCOVERY_NAME, {'names': ['start_preview', 'web_fetch', 'generate_image']}),
+        finish(),
+    ])
+    agent = agent_for(tmp_path, provider, denied_tools=['generate_image'])
+    agent.registry.disable('start_preview')
+    events = run(agent)
+    assert 'web_fetch' in names(provider.requests[1])
+    assert 'browser' not in names(provider.requests[1])
+    assert 'generate_image' not in names(provider.requests[1])
+    discovery = next(e.tool.result for e in events if e.tool and e.tool.result and not e.tool.result.is_error)
+    payload = json.loads(discovery.content)
+    assert payload['full_fallback'] is False
+    assert payload['loaded'] == ['web_fetch']
+    assert 'start_preview' not in discovery.content and 'generate_image' not in discovery.content
+
+
+def test_discovery_rolls_back_when_expanded_tools_exceed_context_budget(tmp_path):
+    """If full fallback or load_all would overflow the window, keep prior tools instead of crashing."""
+    class FatTool(BaseTool):
+        def __init__(self, index: int):
+            self.name = f'mcp__rea__op_{index:03}'
+            self.description = f'Reverse engineering helper {index}'
+            self.parameters = {
+                'type': 'object',
+                'properties': {'payload': {'type': 'string', 'description': 'x' * 1500}},
+            }
+
+        async def execute(self, **kwargs):
+            return Result('ok')
+
+    registry = new_default_registry(tmp_path)
+    for i in range(40):
+        registry.register(FatTool(i))
+
+    provider = Provider([
+        call(DISCOVERY_NAME, {'names': ['nonexistent_tool']}),
+        call(DISCOVERY_NAME, {'names': ['web_fetch']}),
+        finish(),
+    ])
+    provider.context_window = 30_000
+    provider._max_output_tokens = 8_000
+    agent = Agent(
+        provider, registry, tool_loading='adaptive',
+        permission_engine=PermissionEngine(tmp_path, user_dir=tmp_path / 'user', mode='bypassPermissions'),
+    )
+    events = run(agent)
+    results = [e.tool.result for e in events if e.tool and e.tool.result]
+    assert results[0].is_error and results[0].code == 'tool_budget_exceeded'
+    assert not results[1].is_error
+    assert 'web_fetch' in names(provider.requests[2])
+    assert 'mcp__rea__op_000' not in names(provider.requests[2])
+
+
+def test_ui_workflow_reminder_omits_disabled_preview_tools(tmp_path):
+    """Do not instruct the model to call start_preview when it is disabled in settings."""
+    from codepulse.failure_visibility import failure_state
+
+    provider = Provider([finish()])
+    agent = agent_for(tmp_path, provider)
+    agent.registry.disable('start_preview')
+    conv = Conversation()
+    conv.add_user('做一个 HTML5 植物大战僵尸网页版游戏')
+    async def collect():
+        return [event async for event in agent.run(conv, PlanMode.NORMAL)]
+    events = asyncio.run(collect())
+    assert not any(event.err for event in events)
+    assert 'start_preview' not in provider.requests[0].reminder
+    assert failure_state(True, 'tool_budget_exceeded', tool_name='discover_tools') == 'notice'

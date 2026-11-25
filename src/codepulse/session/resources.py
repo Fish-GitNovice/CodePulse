@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import logging
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(eq=False)
@@ -67,7 +70,7 @@ class ConnectionPool:
                 try:
                     await resource.close()
                 except Exception:
-                    pass
+                    _LOG.debug("关闭已拒收连接池资源失败", exc_info=True)
                 raise RuntimeError('Project connection pool is closed')
 
     async def release(self, leases, *, background_active=False):

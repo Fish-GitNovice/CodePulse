@@ -214,7 +214,7 @@ class AgentTool:
         if isolated and self.worktree_mgr is None:
             return Result(
                 "请求了 Worktree 隔离（isolation: worktree），但当前目录不是 git 仓库根目录，"
-                "Worktree 功能不可用",
+                "Worktree 功能不可用；如无需隔离请省略 isolation 参数，或改用其他不依赖 Worktree 的方式",
                 True,
                 "worktree_unavailable",
             )

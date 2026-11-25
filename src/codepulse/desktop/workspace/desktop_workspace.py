@@ -2840,7 +2840,8 @@ class FileWorkspace(QWidget):
                 item.setToolTip(name)
                 self.change_list.addItem(item)
             if self._showing_changes:
-                self._search_changed(self.search.text())
+                self._search_changed(self.change_filter.text() if self.change_filter.text() else self.search.text())
+            self._sync_change_sidebar_size()
             if rows:
                 index = next((i for i, row in enumerate(rows) if row[0] == selected),
                              0 if self.change_source.currentIndex() == TURN_SOURCE else -1)
@@ -2933,6 +2934,7 @@ class FileWorkspace(QWidget):
             for index in range(self.change_list.count()):
                 item = self.change_list.item(index)
                 item.setHidden(query not in item.text().casefold())
+            self._sync_change_sidebar_size()
             return
         self._invalidate("search")
         self.results.clear()
@@ -3568,6 +3570,33 @@ class FileWorkspace(QWidget):
         if self._showing_changes:
             for control in (self.copy_artifact, self.find_button):
                 control.setVisible(has_rows)
+        if has_rows:
+            self._sync_change_sidebar_size(force=True)
+
+    def _sync_change_sidebar_size(self, *, force=False):
+        if not hasattr(self, 'change_splitter'):
+            return
+        narrow = bool(getattr(self, '_last_change_narrow', False))
+        if narrow:
+            visible = sum(
+                not self.change_list.item(i).isHidden()
+                for i in range(self.change_list.count())
+            )
+            rows = min(3, max(1, visible))
+            # 顶部统计栏(40) + 筛选栏(34) + 列表上下内边距(12) + rows*30：
+            # 贴合实际行数（最多显示 3 行），不再把垂直分割区按 50% 分摊留出大段黑空。
+            sidebar_h = 40 + 34 + 12 + rows * 30
+            if force or getattr(self, '_last_change_sidebar_h', None) != sidebar_h:
+                self._last_change_sidebar_h = sidebar_h
+                self.change_sidebar.setMaximumHeight(sidebar_h)
+                total = max(sidebar_h + 1, self.change_splitter.height())
+                self.change_splitter.setSizes([sidebar_h, total - sidebar_h])
+        else:
+            self._last_change_sidebar_h = None
+            self.change_sidebar.setMaximumHeight(16_777_215)
+            if force:
+                total = max(800, self.change_splitter.width())
+                self.change_splitter.setSizes([235, total - 235])
 
     def _place_change_list(self):
         # Change review owns its sidebar independently of the optional file tree.
@@ -3581,7 +3610,9 @@ class FileWorkspace(QWidget):
                 self.change_splitter.setOrientation(
                     Qt.Orientation.Vertical if narrow else Qt.Orientation.Horizontal)
                 self.change_sidebar.setMinimumWidth(0 if narrow else 225)
-                self.change_sidebar.setMaximumHeight(168 if narrow else 16_777_215)
+                self.change_splitter.setStretchFactor(0, 0)
+                self.change_splitter.setStretchFactor(1, 1)
+                self._sync_change_sidebar_size(force=True)
 
     def _close_change_menu(self):
         if popup_open(self.change_menu_popup):
