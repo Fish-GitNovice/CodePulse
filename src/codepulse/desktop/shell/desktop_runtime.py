@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 
 from codepulse.llm import Request
 from codepulse.llm.errors import UpstreamError
@@ -68,6 +68,23 @@ async def pool_provider_client(provider, config, pool, leases):
     return True
 
 
+def desktop_transport_config(config):
+    """Apply desktop SDK transport defaults before client creation and pooling.
+
+    Keep watchdog budgets bound to the caller's original ``config`` while
+    constructing and pooling ``openai``/``openai-compat`` SDK clients with the
+    exact ``timeout``/``max_retries`` they will run with.
+    """
+    if getattr(config, "protocol", "") not in {"openai", "openai-compat"} or not is_dataclass(config):
+        return config
+    updates = {}
+    if getattr(config, "timeout", None) is None:
+        updates["timeout"] = 600.0
+    if getattr(config, "max_retries", None) is None:
+        updates["max_retries"] = 0
+    return replace(config, **updates) if updates else config
+
+
 class DesktopProvider:
     def __init__(self, provider, config, attachment_context=""):
         self.provider = provider
@@ -79,13 +96,13 @@ class DesktopProvider:
             # The agent owns visible retries; SDK retries would silently hold
             # the desktop at "thinking" for several minutes after a relay 502.
             defaults = {}
-            if getattr(config, 'timeout', None) is None:
+            if getattr(config, 'timeout', None) is None and getattr(client, 'timeout', None) != 600.0:
                 # The watchdog is the user-facing guard (300s first byte, 120s
                 # mid-stream silence). The HTTP read timeout is only a backstop
                 # for a truly hung socket, so it must not be tighter than the
                 # image upload / upstream queueing path we intentionally allow.
                 defaults['timeout'] = 600.0
-            if getattr(config, 'max_retries', None) is None:
+            if getattr(config, 'max_retries', None) is None and getattr(client, 'max_retries', None) != 0:
                 defaults['max_retries'] = 0
             if defaults:
                 provider._client = client.with_options(**defaults)

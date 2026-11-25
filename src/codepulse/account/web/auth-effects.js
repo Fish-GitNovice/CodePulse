@@ -310,6 +310,14 @@
         gridX += (pointerClientX - gridX) * gridBlend;
         gridY += (pointerClientY - gridY) * gridBlend;
 
+        if (motionPreference.matches || !hoverPreference.matches) {
+          document.documentElement.style.setProperty('--bg-px', '0px');
+          document.documentElement.style.setProperty('--bg-py', '0px');
+        } else {
+          document.documentElement.style.setProperty('--bg-px', `${((smoothMX - 0.5) * 18).toFixed(2)}px`);
+          document.documentElement.style.setProperty('--bg-py', `${((0.5 - smoothMY) * 14).toFixed(2)}px`);
+        }
+
         if (gl && glProgram && !contextLost) {
           gl.uniform1f(uTime, elapsed);
           gl.uniform2f(uRes, glCanvas.width, glCanvas.height);

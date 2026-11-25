@@ -209,3 +209,30 @@ def test_unhealthy_connection_is_replaced_and_failed_factory_keeps_old_lease():
         await pool.release([old, replacement, still_current])
         await pool.close()
     asyncio.run(check())
+
+
+def test_desktop_provider_preserves_pooled_openai_client_identity():
+    from codepulse.desktop.shell.desktop_runtime import DesktopProvider, desktop_transport_config
+    from codepulse.llm.openai_provider import OpenAIProvider
+
+    async def check():
+        pool = ConnectionPool()
+        config = ProviderConfig(name='test', model='gpt-5.2', protocol='openai', api_key='offline')
+        transport_cfg = desktop_transport_config(config)
+        leases = []
+        first_raw = OpenAIProvider(transport_cfg)
+        second_raw = OpenAIProvider(transport_cfg)
+        await pool_provider_client(first_raw, transport_cfg, pool, leases)
+        await pool_provider_client(second_raw, transport_cfg, pool, leases)
+        first = DesktopProvider(first_raw, config)
+        second = DesktopProvider(second_raw, config)
+        assert first.provider._client is leases[0].resource
+        assert second.provider._client is leases[0].resource
+        assert first._first_event_timeout == 300.0
+        assert first._idle_timeout == 120.0
+        assert first.provider._client.max_retries == 0
+        assert first.provider._client.timeout == 600.0
+        await pool.release(leases)
+        await pool.close()
+
+    asyncio.run(check())

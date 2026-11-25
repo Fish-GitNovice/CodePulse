@@ -50,6 +50,29 @@
       --icon-active-glow: rgba(37, 99, 235, 0.24);
       --icon-valid: #059669;
       --icon-valid-glow: rgba(5, 150, 105, 0.22);
+
+      /* Background Typography & Crystal Glass Accents (Light: Alabaster & Sapphire Silk) */
+      --typo-wm-stroke: rgba(59, 130, 246, 0.16);
+      --typo-wm-top: rgba(255, 255, 255, 0.65);
+      --typo-wm-bot: rgba(99, 102, 241, 0.035);
+      --typo-wm-sheen: rgba(255, 255, 255, 0.96);
+      --typo-wm-shadow: drop-shadow(0 1px 0 rgba(255, 255, 255, 0.85)) drop-shadow(0 10px 24px rgba(59, 130, 246, 0.06));
+      --typo-ring-a: rgba(59, 130, 246, 0.20);
+      --typo-ring-mid: rgba(129, 140, 248, 0.06);
+      --typo-ring-b: rgba(167, 139, 250, 0.18);
+      --typo-pill-bg: rgba(255, 255, 255, 0.62);
+      --typo-pill-border: rgba(255, 255, 255, 0.92);
+      --typo-pill-shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.045);
+      --typo-rule: rgba(37, 99, 235, 0.14);
+      --typo-ink-strong: rgba(15, 23, 42, 0.84);
+      --typo-ink-mid: rgba(30, 41, 59, 0.68);
+      --typo-ink-soft: rgba(71, 85, 105, 0.68);
+      --typo-ink-faint: rgba(100, 116, 139, 0.56);
+      --typo-accent: #2563eb;
+      --typo-accent-2: #7c3aed;
+      --typo-accent-soft: rgba(59, 130, 246, 0.24);
+      --typo-dot-ring: rgba(59, 130, 246, 0.16);
+      --typo-wave-track: rgba(15, 23, 42, 0.08);
     }
 
     .dark {
@@ -98,6 +121,29 @@
       --icon-active-glow: rgba(56, 189, 248, 0.4);
       --icon-valid: #34d399;
       --icon-valid-glow: rgba(52, 211, 153, 0.35);
+
+      /* Background Typography & Crystal Glass Accents (Dark: Obsidian & Glacier Aurora) */
+      --typo-wm-stroke: rgba(148, 163, 184, 0.14);
+      --typo-wm-top: rgba(255, 255, 255, 0.068);
+      --typo-wm-bot: rgba(56, 189, 248, 0.012);
+      --typo-wm-sheen: rgba(186, 230, 253, 0.28);
+      --typo-wm-shadow: drop-shadow(0 1px 0 rgba(255, 255, 255, 0.06)) drop-shadow(0 16px 32px rgba(0, 0, 0, 0.55));
+      --typo-ring-a: rgba(56, 189, 248, 0.24);
+      --typo-ring-mid: rgba(129, 140, 248, 0.06);
+      --typo-ring-b: rgba(192, 132, 252, 0.20);
+      --typo-pill-bg: rgba(15, 23, 42, 0.52);
+      --typo-pill-border: rgba(255, 255, 255, 0.10);
+      --typo-pill-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      --typo-rule: rgba(56, 189, 248, 0.22);
+      --typo-ink-strong: rgba(244, 244, 245, 0.88);
+      --typo-ink-mid: rgba(212, 212, 216, 0.70);
+      --typo-ink-soft: rgba(161, 161, 170, 0.66);
+      --typo-ink-faint: rgba(161, 161, 170, 0.50);
+      --typo-accent: #38bdf8;
+      --typo-accent-2: #a78bfa;
+      --typo-accent-soft: rgba(56, 189, 248, 0.34);
+      --typo-dot-ring: rgba(56, 189, 248, 0.26);
+      --typo-wave-track: rgba(255, 255, 255, 0.09);
     }
 
     * {
@@ -547,3 +593,385 @@
 .pulse-stop-1{stop-color: var(--pulse-stop-2); transition: stop-color 0.4s ease;}
 
 .pulse-stop-2{stop-color: var(--pulse-stop-3); transition: stop-color 0.4s ease;}
+
+/* ==========================================================================
+   Poetic Spatial Typography & Luminous Halo Background System
+   ========================================================================== */
+.spatial-typo-stage {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+
+@keyframes watermarkSheen {
+  0%, 100% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+}
+
+.bg-watermark {
+  position: absolute;
+  font-family: 'Inter', sans-serif;
+  font-weight: 400;
+  font-size: clamp(6rem, 17.5vw, 16.5rem);
+  line-height: 0.9;
+  letter-spacing: -0.05em;
+  white-space: nowrap;
+  color: transparent;
+  background-image: linear-gradient(
+    118deg,
+    var(--typo-wm-top) 0%,
+    var(--typo-wm-bot) 34%,
+    var(--typo-wm-sheen) 50%,
+    var(--typo-wm-bot) 66%,
+    var(--typo-wm-top) 100%
+  );
+  background-size: 220% 220%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-stroke: 0.9px var(--typo-wm-stroke);
+  filter: var(--typo-wm-shadow);
+  animation: watermarkSheen 16s ease-in-out infinite;
+  will-change: transform, background-position;
+  transition: -webkit-text-stroke-color 0.45s ease, opacity 0.45s ease;
+}
+
+.bg-watermark-code {
+  top: clamp(2.4rem, 6.5vh, 4.8rem);
+  left: clamp(1rem, 3.2vw, 3.8rem);
+  transform: translate3d(calc(var(--bg-px, 0px) * -0.7), calc(var(--bg-py, 0px) * -0.7), 0);
+  -webkit-mask-image: linear-gradient(155deg, rgba(0, 0, 0, 0.96) 24%, rgba(0, 0, 0, 0.28) 76%, transparent 100%);
+  mask-image: linear-gradient(155deg, rgba(0, 0, 0, 0.96) 24%, rgba(0, 0, 0, 0.28) 76%, transparent 100%);
+}
+
+.bg-watermark-pulse {
+  bottom: clamp(2.2rem, 5.5vh, 4.4rem);
+  right: clamp(1rem, 3.2vw, 3.8rem);
+  transform: translate3d(calc(var(--bg-px, 0px) * 0.7), calc(var(--bg-py, 0px) * 0.7), 0);
+  -webkit-mask-image: linear-gradient(335deg, rgba(0, 0, 0, 0.96) 24%, rgba(0, 0, 0, 0.28) 76%, transparent 100%);
+  mask-image: linear-gradient(335deg, rgba(0, 0, 0, 0.96) 24%, rgba(0, 0, 0, 0.28) 76%, transparent 100%);
+}
+
+/* Serene Luminous Halo Rings Cradling the Center Card */
+.bg-halo-ring-wrap {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(86vw, 760px);
+  height: min(86vw, 760px);
+  transform: translate3d(calc(-50% + var(--bg-px, 0px) * 0.18), calc(-50% + var(--bg-py, 0px) * 0.18), 0);
+  will-change: transform;
+}
+
+.bg-halo-ring-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.bg-ring-stop-a { stop-color: var(--typo-ring-a); transition: stop-color 0.45s ease; }
+.bg-ring-stop-mid { stop-color: var(--typo-ring-mid); transition: stop-color 0.45s ease; }
+.bg-ring-stop-b { stop-color: var(--typo-ring-b); transition: stop-color 0.45s ease; }
+.bg-ring-stop-fade { stop-color: transparent; }
+
+.bg-halo-circle {
+  stroke-width: 1;
+  transform-origin: 400px 400px;
+}
+
+@keyframes haloOrbitSlow {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes haloOrbitReverse {
+  to { transform: rotate(-360deg); }
+}
+
+.bg-halo-outer {
+  animation: haloOrbitSlow 64s linear infinite;
+}
+
+.bg-halo-inner {
+  animation: haloOrbitReverse 48s linear infinite;
+}
+
+/* Editorial Layer */
+.bg-editorial-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Top-Left Serene Brand Signature */
+.bg-top-brand {
+  position: absolute;
+  top: 20px;
+  left: 20px;
+  max-width: calc(100vw - 175px);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bg-brand-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.2;
+}
+
+@keyframes liveDotPulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 3px var(--typo-dot-ring), 0 0 8px var(--typo-accent-soft);
+  }
+  50% {
+    transform: scale(1.16);
+    box-shadow: 0 0 0 5px transparent, 0 0 12px var(--typo-accent-soft);
+  }
+}
+
+.bg-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--typo-accent);
+  box-shadow: 0 0 0 3px var(--typo-dot-ring);
+  animation: liveDotPulse 3.6s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+.bg-brand-name {
+  font-family: 'Inter', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--typo-ink-strong);
+  transition: color 0.35s ease;
+}
+
+.bg-brand-sub {
+  margin: 0;
+  padding-left: 14px;
+  font-family: 'Noto Sans SC', 'Inter', sans-serif;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  color: var(--typo-ink-faint);
+  transition: color 0.35s ease;
+}
+
+/* Desktop Peripheral Poetic Flanks */
+.bg-flank {
+  display: none;
+  position: absolute;
+  top: 50%;
+  flex-direction: column;
+  will-change: transform;
+}
+
+.bg-flank-left {
+  left: clamp(48px, 5.5vw, 108px);
+  width: 300px;
+  transform: translate3d(calc(var(--bg-px, 0px) * 0.24), calc(-50% + var(--bg-py, 0px) * 0.24), 0);
+}
+
+.bg-flank-right {
+  right: clamp(48px, 5.5vw, 108px);
+  width: 280px;
+  align-items: flex-end;
+  text-align: right;
+  transform: translate3d(calc(var(--bg-px, 0px) * 0.24), calc(-50% + var(--bg-py, 0px) * 0.24), 0);
+}
+
+.bg-glass-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  margin-bottom: 18px;
+  padding: 6px 13px;
+  border-radius: 9999px;
+  background: var(--typo-pill-bg);
+  border: 1px solid var(--typo-pill-border);
+  box-shadow: var(--typo-pill-shadow);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  font-family: 'Inter', sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--typo-ink-mid);
+  transition: background 0.4s ease, border-color 0.4s ease, color 0.35s ease, box-shadow 0.4s ease;
+}
+
+.bg-pill-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: linear-gradient(135deg, var(--typo-accent), var(--typo-accent-2));
+  box-shadow: 0 0 8px var(--typo-accent-soft);
+}
+
+.bg-pill-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--typo-rule);
+}
+
+.bg-manifesto-title {
+  margin: 0 0 12px 0;
+  font-family: 'Noto Sans SC', 'Inter', sans-serif;
+  font-size: clamp(25px, 1.95vw, 32px);
+  font-weight: 400;
+  line-height: 1.44;
+  letter-spacing: 0.02em;
+  color: var(--typo-ink-strong);
+  transition: color 0.35s ease;
+}
+
+.bg-manifesto-accent {
+  font-weight: 600;
+  background: linear-gradient(120deg, var(--typo-accent) 0%, var(--typo-accent-2) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.bg-manifesto-en {
+  margin: 0 0 20px 0;
+  font-family: 'Inter', sans-serif;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  white-space: nowrap;
+  color: var(--typo-ink-faint);
+  transition: color 0.35s ease;
+}
+
+.bg-ambient-wave {
+  width: 184px;
+  height: 26px;
+}
+
+.bg-ambient-wave svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.bg-wave-track {
+  stroke: var(--typo-wave-track);
+  transition: stroke 0.35s ease;
+}
+
+@keyframes bgWaveTravel {
+  0% { stroke-dashoffset: 240; opacity: 0.16; }
+  45% { opacity: 0.96; }
+  100% { stroke-dashoffset: 0; opacity: 0.16; }
+}
+
+.bg-wave-signal {
+  stroke-dasharray: 56 184;
+  stroke-dashoffset: 240;
+  animation: bgWaveTravel 4.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  filter: drop-shadow(0 0 6px var(--typo-accent-soft));
+}
+
+/* Right Flank: Frosted Identity Pill, Verse & Diamond Ornament */
+.bg-right-verse {
+  margin: 0 0 20px 0;
+  font-family: 'Noto Sans SC', 'Inter', sans-serif;
+  font-size: 14.5px;
+  font-weight: 400;
+  line-height: 1.92;
+  letter-spacing: 0.03em;
+  color: var(--typo-ink-mid);
+  transition: color 0.35s ease;
+}
+
+.bg-right-ornament {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bg-right-rule {
+  display: block;
+  width: 52px;
+  height: 1.5px;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, transparent, var(--typo-accent), var(--typo-accent-2));
+  opacity: 0.6;
+}
+
+.bg-right-diamond {
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  transform: rotate(45deg);
+  background: linear-gradient(135deg, var(--typo-accent), var(--typo-accent-2));
+  box-shadow: 0 0 8px var(--typo-accent-soft);
+}
+
+/* Quiet Centered Bottom Caption */
+.bg-footer-strip {
+  position: absolute;
+  bottom: 20px;
+  left: 20px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: 'Inter', 'Noto Sans SC', sans-serif;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--typo-ink-faint);
+  transition: color 0.35s ease;
+}
+
+.bg-footer-center {
+  white-space: nowrap;
+}
+
+@media (min-width: 640px) {
+  .bg-top-brand {
+    top: 28px;
+    left: 36px;
+  }
+  .bg-footer-strip {
+    bottom: 24px;
+  }
+}
+
+@media (max-width: 479px) {
+  .bg-top-brand {
+    top: 26px;
+    left: 18px;
+  }
+  .bg-brand-sub {
+    display: none;
+  }
+  .bg-watermark {
+    opacity: 0.72;
+  }
+  .bg-halo-ring-wrap {
+    width: 114vw;
+    height: 114vw;
+    opacity: 0.6;
+  }
+}
+
+@media (min-width: 1200px) and (min-height: 560px) {
+  .bg-flank {
+    display: flex;
+  }
+}
+
+@media (max-height: 640px) {
+  .bg-footer-strip {
+    display: none;
+  }
+}

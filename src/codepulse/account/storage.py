@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import threading
@@ -376,7 +377,7 @@ class SessionWatcher:
         try:
             self.callback()
         except Exception:                # 回调失败不能拖死监视线程
-            pass
+            logging.getLogger(__name__).debug("账号会话监听回调失败", exc_info=True)
         return True
 
     def start(self) -> "SessionWatcher":

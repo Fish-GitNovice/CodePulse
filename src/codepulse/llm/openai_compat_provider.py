@@ -44,6 +44,7 @@ from .errors import (
     TRANSIENT_STATUS,
     UpstreamError,
     looks_like_prompt_too_long,
+    parse_retry_after,
 )
 from .serialization import build_chat_completion_messages
 from .tools import build_tool_definitions, complete_tool_call
@@ -253,12 +254,7 @@ class OpenAICompatProvider:
         except _openai.AuthenticationError as e:
             raise AuthenticationError(f"OpenAI 认证失败：{e}") from e
         except _openai.RateLimitError as e:
-            retry: float | None = None
-            try:
-                retry = float(e.response.headers.get("retry-after"))
-            except Exception:
-                pass
-            raise RateLimitError(f"OpenAI 限流：{e}", retry_after=retry) from e
+            raise RateLimitError(f"OpenAI 限流：{e}", retry_after=parse_retry_after(e)) from e
         except _openai.APIConnectionError as e:
             raise NetworkError(f"OpenAI 连接失败：{e}") from e
         except _openai.APIStatusError as e:

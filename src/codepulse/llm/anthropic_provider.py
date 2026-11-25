@@ -55,6 +55,7 @@ from .errors import (
     TRANSIENT_STATUS,
     UpstreamError,
     looks_like_prompt_too_long,
+    parse_retry_after,
 )
 from .serialization import build_anthropic_messages
 from .tools import build_tool_definitions, complete_tool_call
@@ -344,12 +345,7 @@ class AnthropicProvider:
             raise AuthenticationError(f"Anthropic 认证失败：{e}") from e
         except _anthropic.RateLimitError as e:
             # retry-after 头告诉上层等多久（秒）；缺失时给 None
-            retry: float | None = None
-            try:
-                retry = float(e.response.headers.get("retry-after"))
-            except Exception:
-                pass
-            raise RateLimitError(f"Anthropic 限流：{e}", retry_after=retry) from e
+            raise RateLimitError(f"Anthropic 限流：{e}", retry_after=parse_retry_after(e)) from e
         except _anthropic.APIConnectionError as e:
             # 代理挂掉、DNS 失败等都归到这里（真实踩过：127.0.0.1:7897 代理死亡）
             raise NetworkError(f"Anthropic 连接失败：{e}") from e

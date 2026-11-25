@@ -17,18 +17,115 @@
 <body class="h-full text-slate-900 dark:text-zinc-100 select-none overflow-x-hidden">
 
   <!-- 1. Multi-Engine Shader & Volumetric Spatial Background System -->
-  <div class="fixed inset-0 pointer-events-none z-0 overflow-hidden">
+  <div class="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
     <!-- Layer 1: Real-Time Native WebGL GLSL Shader Canvas (Liquid Silk Aurora / Prism Caustics / Minimal) -->
     <canvas id="webgl-canvas" class="absolute inset-0 w-full h-full"></canvas>
     <!-- Layer 2: Precision Architectural Crosshair Grid & Photon Data Beams Canvas -->
     <canvas id="spatial-canvas" class="absolute inset-0 w-full h-full"></canvas>
-    <!-- Layer 3: 2% Ultra-Fine Optical Film Grain Overlay -->
+    <!-- Layer 3: Crystal-Sculpted Display Typography & Iridescent Halo Rings -->
+    <div id="spatial-typo-stage" class="spatial-typo-stage">
+      <span class="bg-watermark bg-watermark-code">Code</span>
+      <span class="bg-watermark bg-watermark-pulse">Pulse</span>
+
+      <!-- Iridescent Silk Halo Rings Cradling the Center Card -->
+      <div class="bg-halo-ring-wrap">
+        <svg class="bg-halo-ring-svg" viewBox="0 0 800 800" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="halo-ring-grad-a" x1="80" y1="80" x2="720" y2="720" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" class="bg-ring-stop-a" />
+              <stop offset="45%" class="bg-ring-stop-mid" />
+              <stop offset="100%" class="bg-ring-stop-b" />
+            </linearGradient>
+            <linearGradient id="halo-ring-grad-b" x1="720" y1="120" x2="100" y2="680" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" class="bg-ring-stop-b" />
+              <stop offset="50%" class="bg-ring-stop-fade" />
+              <stop offset="100%" class="bg-ring-stop-a" />
+            </linearGradient>
+          </defs>
+          <circle class="bg-halo-circle bg-halo-outer" cx="400" cy="400" r="356" stroke="url(#halo-ring-grad-a)" />
+          <circle class="bg-halo-circle bg-halo-inner" cx="400" cy="400" r="286" stroke="url(#halo-ring-grad-b)" />
+        </svg>
+      </div>
+    </div>
+    <!-- Layer 4: 2% Ultra-Fine Optical Film Grain Overlay -->
     <svg class="absolute inset-0 w-full h-full opacity-[0.02] dark:opacity-[0.026] mix-blend-overlay" xmlns="http://www.w3.org/2000/svg">
       <filter id="luxury-grain">
         <feTurbulence type="fractalNoise" baseFrequency="0.82" numOctaves="3" stitchTiles="stitch" />
       </filter>
       <rect width="100%" height="100%" filter="url(#luxury-grain)" />
     </svg>
+    <!-- Layer 5: Bespoke Frosted Studio Typography & Editorial Balance -->
+    <div class="bg-editorial-layer">
+      <!-- Top-Left Studio Signature -->
+      <div class="bg-top-brand">
+        <div class="bg-brand-kicker">
+          <span class="bg-live-dot"></span>
+          <span class="bg-brand-name">CodePulse</span>
+        </div>
+        <p class="bg-brand-sub">代码脉搏 · 身份认证工作台</p>
+      </div>
+
+      <!-- Left Flank: Glass Studio Pill + Delicate Poetic Headline + Pulse Wave -->
+      <aside class="bg-flank bg-flank-left">
+        <div class="bg-glass-pill">
+          <span class="bg-pill-dot"></span>
+          <span>CodePulse Studio</span>
+        </div>
+        <h2 class="bg-manifesto-title">
+          于静谧之中，<br />
+          听见代码的<span class="bg-manifesto-accent">脉搏</span>
+        </h2>
+        <p class="bg-manifesto-en">PRECISION CODING · EFFORTLESS FLOW</p>
+        <div class="bg-ambient-wave" role="presentation">
+          <svg viewBox="0 0 184 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path
+              class="bg-wave-track"
+              d="M2 15H46L55 15L61 7L69 22L77 4L85 20L91 15H182"
+              stroke-width="1.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              class="bg-wave-signal"
+              d="M2 15H46L55 15L61 7L69 22L77 4L85 20L91 15H182"
+              stroke="url(#bg-wave-grad)"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <defs>
+              <linearGradient id="bg-wave-grad" x1="2" y1="15" x2="182" y2="15" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" class="pulse-stop-0" />
+                <stop offset="50%" class="pulse-stop-1" />
+                <stop offset="100%" class="pulse-stop-2" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+      </aside>
+
+      <!-- Right Flank: Frosted Identity Badge + Poetic Echo -->
+      <aside class="bg-flank bg-flank-right">
+        <div class="bg-glass-pill bg-glass-pill-right">
+          <span>Identity Gateway</span>
+          <span class="bg-pill-sep"></span>
+          <span>Local Vault</span>
+        </div>
+        <p class="bg-right-verse">
+          一次轻盈的授权确认，<br />
+          开启纯粹专注的桌面工程视界。
+        </p>
+        <div class="bg-right-ornament">
+          <span class="bg-right-rule"></span>
+          <span class="bg-right-diamond"></span>
+        </div>
+      </aside>
+
+      <!-- Quiet Centered Bottom Colophon -->
+      <div class="bg-footer-strip">
+        <span class="bg-footer-center">CodePulse · 安全授权直达桌面工作区</span>
+      </div>
+    </div>
   </div>
 
   <!-- 2. Floating Top-Right Theme Switcher -->

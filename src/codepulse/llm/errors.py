@@ -83,3 +83,15 @@ def looks_like_prompt_too_long(detail: object) -> bool:
 # 这些统一归入 NetworkError 家族，交给 Agent 的重试循环自动重试；
 # 归成基类 LLMError 会被当作终态失败直接抛给用户（中转站抖一下就失败）。
 TRANSIENT_STATUS: frozenset[int] = frozenset({408, 409, 500, 502, 503, 504, 529})
+
+
+def parse_retry_after(error: object) -> float | None:
+    """Extract numeric ``retry-after`` seconds from an HTTP SDK error, or None."""
+    try:
+        headers = getattr(getattr(error, "response", None), "headers", None)
+        if headers is None:
+            return None
+        value = headers.get("retry-after")
+        return float(value) if value is not None else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None

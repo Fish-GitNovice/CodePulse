@@ -109,10 +109,7 @@ def test_clicking_the_chip_opens_the_account_menu(signed_in, window):
 
     anchor = QRect(chip.mapToGlobal(QPoint()), chip.size())
     surface = popup.geometry().adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
-    # 卡面左缘对齐账号入口；投影环加宽到 16 后（2026-11-21），胶囊离窗口左缘
-    # 只有一个旧环宽（8px）时窗口塞不下，按窗口夹取，卡面贴到窗口内沿。
-    window_left = window.mapToGlobal(QPoint()).x()
-    assert surface.left() == max(anchor.left(), window_left + POPUP_MARGIN)
+    assert surface.left() == anchor.left()
     assert popup.width() == ui_px(AccountPopup.WIDTH)
     assert surface.bottom() + 1 <= chip.mapToGlobal(QPoint(0, 0)).y()
     footer = window.navigation_sidebar.account_footer
@@ -164,15 +161,16 @@ def test_menu_stays_inside_the_window_when_the_window_is_off_screen_edge(signed_
     chip, popup = open_menu(window)
     frame = window.geometry()
     box = popup.geometry()
-    assert box.left() >= frame.left()
-    assert box.top() >= frame.top()
-    assert box.right() <= frame.right()
-    assert box.bottom() <= frame.bottom()
     from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
 
-    # 卡面左缘对齐胶囊；塞不下（胶囊离窗口左缘 < 环宽）时窗口贴窗口左缘。
+    # 按卡面检查：透明投影环允许探出窗口左缘，卡面本身严格落在窗口内且左缘对齐胶囊。
+    surface = box.adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
+    assert surface.left() >= frame.left()
+    assert surface.right() <= frame.right()
+    assert box.top() >= frame.top()
+    assert box.bottom() <= frame.bottom()
     chip_x = chip.mapToGlobal(QPoint()).x()
-    assert box.left() == max(chip_x - POPUP_MARGIN, frame.left())
+    assert surface.left() == max(chip_x, frame.left())
     assert popup.width() == ui_px(AccountPopup.WIDTH)
     popup.close()
     QApplication.processEvents()
@@ -185,15 +183,16 @@ def test_menu_narrows_instead_of_spilling_out_of_a_narrow_window(signed_in, wind
     面板整体仍要落在边界内。
     """
     from codepulse.desktop.shell.desktop_account import place_account_menu
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
 
     chip, popup = open_menu(window)
     origin = chip.mapToGlobal(QPoint(0, 0))
     narrow = QRect(0, origin.y() - 400, 260, 440)
     place_account_menu(popup, chip, bounds=narrow)
     assert popup.width() <= narrow.width()
-    box = popup.geometry()
-    assert box.left() >= narrow.left()
-    assert box.right() <= narrow.right()
+    surface = popup.geometry().adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
+    assert surface.left() >= narrow.left()
+    assert surface.right() <= narrow.right()
     popup.close()
     QApplication.processEvents()
 
