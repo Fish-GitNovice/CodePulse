@@ -58,7 +58,8 @@ def glyph_pixmap(body: str, color: str, size: int, dpr: float = 0.0, *, stroke: 
     pixmap.fill(Qt.GlobalColor.transparent)
     with QPainter(pixmap) as painter:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        QSvgRenderer(QByteArray(svg.encode())).render(painter, QRectF(0, 0, size, size))
+        QSvgRenderer(QByteArray(svg.encode())).render(
+            painter, QRectF(0, 0, pixmap.width() / dpr, pixmap.height() / dpr))
     return pixmap
 
 
@@ -254,8 +255,7 @@ class FormField(QFrame):
         if icon:
             self.icon_label = glyph_label(icon, 18, dpr=dpr)
             row.addWidget(self.icon_label)
-        # 延迟导入：desktop_chat 体量大，glass 层在它之前被导入。
-        from codepulse.desktop.chat.desktop_chat import ChatLineEdit
+        from .editors import ChatLineEdit
         self.editor = ChatLineEdit(initial, self)
         self.editor.setFrame(False)
         self.editor.setPlaceholderText(placeholder)

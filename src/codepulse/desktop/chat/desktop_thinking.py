@@ -25,8 +25,9 @@ class ThinkingLabel(QLabel):
         self._shimmer = False
         self._fade_started = None
         self._started = time.monotonic()
+        self._text_metrics_cache = None
         self._timer = QTimer(self)
-        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         # The sweep uses monotonic time, so fewer wakeups preserve its speed.
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
@@ -76,6 +77,9 @@ class ThinkingLabel(QLabel):
         if self._fade_started is not None and time.monotonic()-self._fade_started >= self.FADE_SECONDS:
             self._complete_dismiss()
         else:
+            win = self.window()
+            if win is not None and win is not self and win.isMinimized():
+                return
             # update() lets Qt coalesce repaints. No document or layout work.
             self.update()
 
@@ -88,37 +92,41 @@ class ThinkingLabel(QLabel):
         self._timer.stop()
         super().hideEvent(event)
 
-    def theme_live_surface(self):
-        """主题揭示遮罩的挖洞钩子（见 desktop_theme_transition）。
-
-        流光和「思考中」的旋转圆环都靠 `time.monotonic()` 相位现算：遮罩若用
-        旧帧位图盖住这一行，相位还在走、像素却是定格的——用户看到的就是
-        "切主题把转圈的小圈圈卡住了"。只要 shimmer 在跑就自报家门；隐藏中
-        没有可挖的像素，不报。
-        """
-        return self._shimmer and self.isVisible()
-
     def paintEvent(self, event):
-        now = time.monotonic()
+        with QPainter(self) as painter:
+            self._paint_contents(painter)
+
+    def _shaped_text(self, raw_text: str, avail_width: int) -> tuple[str, float]:
+        font = self.font()
+        key = (raw_text, avail_width, font.key())
+        cached = getattr(self, "_text_metrics_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
         metrics = self.fontMetrics()
-        text = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width())
-        muted = theme.color(typography.MUTED)
-        pen = QPen(muted)
+        elided = metrics.elidedText(raw_text, Qt.TextElideMode.ElideRight, max(0, avail_width))
+        advance = float(metrics.horizontalAdvance(elided))
+        self._text_metrics_cache = (key, elided, advance)
+        return elided, advance
+
+    def _paint_contents(self, painter, *, muted=None, ink=None):
+        now = time.monotonic()
+        text, width = self._shaped_text(self.text(), self.width())
+        muted_color = muted if muted is not None else theme.color(typography.MUTED)
+        ink_color = ink if ink is not None else theme.color(typography.INK)
+        pen = QPen(muted_color)
         if self._shimmer:
-            width = metrics.horizontalAdvance(text)
             band = max(24., width*.65)
             phase = ((now-self._started)/self.SWEEP_SECONDS) % 1.
             left = -band+(width+band)*phase
             gradient = QLinearGradient(left, 0, left+band, 0)
-            gradient.setColorAt(0, muted)
-            gradient.setColorAt(.5, theme.color(typography.INK))
-            gradient.setColorAt(1, muted)
+            gradient.setColorAt(0, muted_color)
+            gradient.setColorAt(.5, ink_color)
+            gradient.setColorAt(1, muted_color)
             pen = QPen(QBrush(gradient), 1)
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            painter.setFont(self.font())
-            if self._fade_started is not None:
-                progress = min(1., max(0., (now-self._fade_started)/self.FADE_SECONDS))
-                painter.setOpacity((1.-progress)**2)
-            painter.setPen(pen)
-            typography.draw_text_centred(painter, QRectF(self.rect()), text)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(self.font())
+        if self._fade_started is not None:
+            progress = min(1., max(0., (now-self._fade_started)/self.FADE_SECONDS))
+            painter.setOpacity((1.-progress)**2)
+        painter.setPen(pen)
+        typography.draw_text_centred(painter, QRectF(self.rect()), text)

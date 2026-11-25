@@ -154,7 +154,8 @@ class MainPanelShell(QWidget):
                 has_wallpaper = False
             if has_wallpaper:
                 painter.save()
-                painter.setClipPath(surface)
+                painter.setClipRect(event.rect())
+                painter.setClipPath(surface, Qt.ClipOperation.IntersectClip)
                 origin = self.mapTo(window, QPoint(0, 0))
                 painter.translate(-origin.x(), -origin.y())
                 window._paint_background_image(
@@ -165,14 +166,19 @@ class MainPanelShell(QWidget):
                         topbar = getattr(window, "topbar", None)
                         header_h = topbar.height() if topbar is not None else 46
                         painter.save()
-                        painter.setClipPath(surface)
+                        painter.setClipRect(event.rect())
+                        painter.setClipPath(surface, Qt.ClipOperation.IntersectClip)
                         painter.fillRect(QRectF(0, 0, self.width(), header_h), QColor(*_EFFECTS_LIGHT_HEADER_VEIL))
                         painter.restore()
                 else:
                     veil = QColor(theme.token("canvas_shell"))
                     veil.setAlpha(246 if theme.is_dark() else 242)
+                    painter.save()
+                    painter.setClipRect(event.rect())
                     painter.fillPath(surface, veil)
+                    painter.restore()
                 return
+            painter.setClipRect(event.rect())
             painter.fillPath(surface, theme.token_color("canvas_shell"))
 
 
@@ -186,6 +192,7 @@ class MainPanelFrame(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._sync_key = None
+        self._frame_path_cache = None
         panel.installEventFilter(self)
         window = panel.window()
         if window is not None and window is not panel:
@@ -230,14 +237,35 @@ class MainPanelFrame(QWidget):
             self.sync()
         return False
 
+    def _frame_paths(self, radius: float, scale: float):
+        from codepulse.desktop.shell.desktop_window_shape import (
+            WINDOW_BORDER_THICKNESS,
+            snap_inside_frame,
+            window_edge_path,
+        )
+        key = (self.width(), self.height(), radius, scale)
+        cached = self._frame_path_cache
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        bounds = self.rect()
+        corners = inset_outside_corners(bounds, radius, ratio=scale)
+        frame = snap_inside_frame(QRectF(bounds), scale)
+        r = min(float(radius), frame.width() / 2, frame.height() / 2)
+        edge_ring = window_edge_path(frame, r, WINDOW_BORDER_THICKNESS, scale) if r > 0 else None
+        self._frame_path_cache = (key, corners, edge_ring)
+        return corners, edge_ring
+
     def paintEvent(self, event):
         panel = self.parentWidget()
         window = self.window()
         if panel is None or window is None:
             return
+        dirty = event.rect()
+        if dirty.isEmpty():
+            return
         margin = math.ceil(MAIN_PANEL_RADIUS) + 2
         inner = self.rect().adjusted(margin, margin, -margin, -margin)
-        if inner.isValid() and inner.contains(event.rect()):
+        if inner.isValid() and inner.contains(dirty):
             return
         scale = self.devicePixelRatioF() or 1.0
         radius = min(float(MAIN_PANEL_RADIUS), self.width() / 2, self.height() / 2)
@@ -251,12 +279,13 @@ class MainPanelFrame(QWidget):
             has_wallpaper = not window._background_pixmap.isNull()
         except (AttributeError, RuntimeError):
             has_wallpaper = False
+        corners, edge_ring = self._frame_paths(radius, scale)
         with QPainter(self) as painter:
+            painter.setClipRect(dirty)
             if has_wallpaper:
-                corners = inset_outside_corners(self.rect(), radius, ratio=scale)
                 painter.save()
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setClipPath(corners)
+                painter.setClipPath(corners, Qt.ClipOperation.IntersectClip)
                 origin = self.mapTo(window, QPoint(0, 0))
                 painter.translate(-origin.x(), -origin.y())
                 window._paint_background_image(
@@ -273,11 +302,15 @@ class MainPanelFrame(QWidget):
                     veil.setAlpha(246 if theme.is_dark() else 242)
                     painter.fillPath(corners, veil)
                 painter.restore()
-                paint_inset_frame(painter, self.rect(), radius, border, outer_fill=None, ratio=scale)
+                if edge_ring is not None:
+                    painter.save()
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.fillPath(edge_ring, border)
+                    painter.restore()
             else:
                 top_left_fill = theme.token_color("sidebar" if sidebar_visible else "canvas_shell")
                 other_fill = theme.token_color("canvas_shell")
-                corners = inset_outside_corners(self.rect(), radius, ratio=scale)
                 painter.save()
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -287,10 +320,15 @@ class MainPanelFrame(QWidget):
                     mid_x = self.width() / 2.0
                     mid_y = self.height() / 2.0
                     painter.fillPath(corners, other_fill)
-                    painter.setClipRect(QRectF(0, 0, mid_x, mid_y))
+                    painter.setClipRect(QRectF(0, 0, mid_x, mid_y), Qt.ClipOperation.IntersectClip)
                     painter.fillPath(corners, top_left_fill)
                 painter.restore()
-                paint_inset_frame(painter, self.rect(), radius, border, outer_fill=None, ratio=scale)
+                if edge_ring is not None:
+                    painter.save()
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.fillPath(edge_ring, border)
+                    painter.restore()
 
 
 class _QueueWake(QObject):

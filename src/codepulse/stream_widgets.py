@@ -4,7 +4,7 @@ import re
 import time
 
 from PySide6.QtCore import Qt, QRectF, Signal
-from PySide6.QtGui import QBrush, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_typography as typography
@@ -219,42 +219,45 @@ class PhaseBar(ThinkingLabel):
         return size
 
     def paintEvent(self, event):
-        if not self._shimmer and self.elapsed_origin is None:
-            return super().paintEvent(event)
-        now = time.monotonic()
         with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if self._fade_started is not None:
-                painter.setOpacity(max(0., 1-(now-self._fade_started)/self.FADE_SECONDS))
-            muted = theme.color(typography.MUTED)
-            if self._shimmer:
-                # 14px / 2px / 0.8s, painted independently of streamed glyphs.
-                ring = QRectF(1, (self.height()-14)/2, 14, 14)
-                track = theme.color(typography.MUTED)
-                track.setAlpha(55)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(track, 2))
-                painter.drawEllipse(ring)
-                painter.setPen(QPen(muted, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                # Qt takes a signed 32-bit angle. Bound the phase before converting,
-                # including clock resets and windows kept open for many days.
-                phase = ((now - self._started) / .8) % 1.0
-                painter.drawArc(ring, -int(phase * 360 * 16), 100*16)
-            painter.setFont(self.font())
-            text = self.text()+(' · '+self.elapsed_text() if self.show_elapsed and self.retry is None else '')
-            inset = 24 if self._shimmer else 0
-            text = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, self.width()-inset))
-            if self._shimmer:
-                width = self.fontMetrics().horizontalAdvance(text)
-                band = max(24., width*.65)
-                progress = ((now-self._started)/self.SWEEP_SECONDS) % 1.
-                left = inset-band+(width+band)*progress
-                sweep = QLinearGradient(left, 0, left+band, 0)
-                sweep.setColorAt(0, muted)
-                sweep.setColorAt(.5, theme.color(typography.INK))
-                sweep.setColorAt(1, muted)
-                painter.setPen(QPen(QBrush(sweep), 1))
-            else:
-                painter.setPen(muted)
-            typography.draw_text_centred(painter, QRectF(inset, 0, max(0, self.width()-inset), self.height()),
-                                         text)
+            self._paint_contents(painter)
+
+    def _paint_contents(self, painter, *, muted=None, ink=None):
+        if not self._shimmer and self.elapsed_origin is None:
+            return super()._paint_contents(painter, muted=muted, ink=ink)
+        now = time.monotonic()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._fade_started is not None:
+            painter.setOpacity(max(0., 1-(now-self._fade_started)/self.FADE_SECONDS))
+        muted_color = muted if muted is not None else theme.color(typography.MUTED)
+        ink_color = ink if ink is not None else theme.color(typography.INK)
+        if self._shimmer:
+            # 14px / 2px / 0.8s, painted independently of streamed glyphs.
+            ring = QRectF(1, (self.height()-14)/2, 14, 14)
+            track = QColor(muted_color)
+            track.setAlpha(55)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(track, 2))
+            painter.drawEllipse(ring)
+            painter.setPen(QPen(muted_color, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            # Qt takes a signed 32-bit angle. Bound the phase before converting,
+            # including clock resets and windows kept open for many days.
+            phase = ((now - self._started) / .8) % 1.0
+            painter.drawArc(ring, -int(phase * 360 * 16), 100*16)
+        painter.setFont(self.font())
+        raw_text = self.text()+(' · '+self.elapsed_text() if self.show_elapsed and self.retry is None else '')
+        inset = 24 if self._shimmer else 0
+        text, width = self._shaped_text(raw_text, max(0, self.width()-inset))
+        if self._shimmer:
+            band = max(24., width*.65)
+            progress = ((now-self._started)/self.SWEEP_SECONDS) % 1.
+            left = inset-band+(width+band)*progress
+            sweep = QLinearGradient(left, 0, left+band, 0)
+            sweep.setColorAt(0, muted_color)
+            sweep.setColorAt(.5, ink_color)
+            sweep.setColorAt(1, muted_color)
+            painter.setPen(QPen(QBrush(sweep), 1))
+        else:
+            painter.setPen(muted_color)
+        typography.draw_text_centred(painter, QRectF(inset, 0, max(0, self.width()-inset), self.height()),
+                                     text)

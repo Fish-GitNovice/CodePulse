@@ -458,7 +458,13 @@ class LiquidButton(QPushButton):
                 # 转到位时端点落 5.5/√2 ≈ 3.9，与旧版「×」完全重合，动画两端
                 # 都没有跳变。
                 painter.save()
-                painter.translate(self.width() / 2, self.height() / 2)
+                ratio = painter.device().devicePixelRatioF() or 1.0
+                if abs(self._glyph_angle) < 0.01:
+                    cx = (round(self.width() / 2 * ratio - 0.5) + 0.5) / ratio
+                    cy = (round(self.height() / 2 * ratio - 0.5) + 0.5) / ratio
+                else:
+                    cx, cy = self.width() / 2, self.height() / 2
+                painter.translate(cx, cy)
                 painter.rotate(self._glyph_angle)
                 painter.drawLine(QPointF(-5.5, 0), QPointF(5.5, 0))
                 painter.drawLine(QPointF(0, -5.5), QPointF(0, 5.5))
@@ -468,6 +474,7 @@ class LiquidButton(QPushButton):
                     or (name == "projectButton" and self.property("sidebarProject")):
                 area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
                 center = area.center()
+                ratio = painter.device().devicePixelRatioF() or 1.0
                 if name == "sidebarNewChat":
                     fill = theme.token_color("accent_strong" if self.underMouse() or self.isDown() else "accent")
                     painter.setPen(Qt.PenStyle.NoPen)
@@ -477,7 +484,8 @@ class LiquidButton(QPushButton):
                     pen = QPen(ink, 1.7)
                     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                     painter.setPen(pen)
-                    x, y = 15.0, center.y()
+                    x = (round(15.0 * ratio - 0.5) + 0.5) / ratio
+                    y = (round(center.y() * ratio - 0.5) + 0.5) / ratio
                     painter.drawLine(QPointF(x-4.5, y), QPointF(x+4.5, y))
                     painter.drawLine(QPointF(x, y-4.5), QPointF(x, y+4.5))
                     painter.setFont(self.font())
@@ -493,8 +501,10 @@ class LiquidButton(QPushButton):
                     pen = QPen(theme.token_color("muted" if not self.underMouse() else "ink"), 1.35)
                     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                     painter.setPen(pen)
-                    painter.drawLine(center+QPointF(-4.5, 0), center+QPointF(4.5, 0))
-                    painter.drawLine(center+QPointF(0, -4.5), center+QPointF(0, 4.5))
+                    cx = (round(center.x() * ratio - 0.5) + 0.5) / ratio
+                    cy = (round(center.y() * ratio - 0.5) + 0.5) / ratio
+                    painter.drawLine(QPointF(cx - 4.5, cy), QPointF(cx + 4.5, cy))
+                    painter.drawLine(QPointF(cx, cy - 4.5), QPointF(cx, cy + 4.5))
                 else:
                     if self.underMouse() or self.isDown():
                         painter.setPen(Qt.PenStyle.NoPen)
@@ -683,7 +693,7 @@ class CaptionButton(QPushButton):
         return theme.token_color("ink") if active else theme.token_color("muted")
 
 
-def flat_button(text, callback, name, *, size=None, focus_policy=Qt.FocusPolicy.NoFocus):
+def flat_button(text, callback, name, *, size=None, focus_policy=Qt.FocusPolicy.NoFocus, radius=6):
     """顶栏和面板工具栏共用的扁平按钮（普通 QPushButton）。
 
     顶栏是不透明实体条：``LiquidButton`` 那套 paint_lens 玻璃透镜压上去会显脏，
@@ -700,7 +710,7 @@ def flat_button(text, callback, name, *, size=None, focus_policy=Qt.FocusPolicy.
         # Toolbars share the ordinary button states. A checked action keeps
         # its behavior without leaving a selected tile behind the icon.
         theme.style_widget(item,
-            'QPushButton { background:transparent; border:0; border-radius:6px; padding:0; color:@muted; }'
+            f'QPushButton {{ background:transparent; border:0; border-radius:{radius}px; padding:0; color:@muted; }}'
             'QPushButton:hover, QPushButton:focus { background:@hover; color:@ink; }'
             'QPushButton:pressed { background:@selected; }'
             'QPushButton:disabled { background:transparent; color:@faint; }')
@@ -915,10 +925,10 @@ class AddMenuRule(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def paintEvent(self, event):
+        from codepulse.desktop.theme.desktop_ui import draw_hairline
         with QPainter(self) as painter:
-            y = self.height() / 2
-            painter.setPen(QPen(theme.token_color("hairline"), 1))
-            painter.drawLine(QPointF(12, y), QPointF(self.width() - 12, y))
+            draw_hairline(painter, 12, self.height() / 2, self.width() - 12,
+                          color=theme.token("hairline"))
 
 
 def add_glyph_path(name):
@@ -1685,8 +1695,8 @@ class SkillRow(QPushButton):
                 painter.setPen(theme.token_color("muted"))
                 detail_rect = QRectF(left, top + title_h + ui_px(1), text_width,
                                      self.height() - top - title_h - ui_px(3))
-                painter.drawText(
-                    detail_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                typography.draw_text_centred(
+                    painter, detail_rect,
                     elide(self.detail, self.detail_font, detail_rect.width()))
             else:
                 typography.draw_text_centred(

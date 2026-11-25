@@ -664,7 +664,7 @@ class ContentHitButton(ui.KeyboardFocusMixin, QPushButton):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.isVisible():
+        if self.isVisible() and (self.underMouse() or self._content_hover):
             self._sync_content_hover(self.mapFromGlobal(QCursor.pos()))
 
     def event(self, event):
@@ -1125,6 +1125,45 @@ def pending_phrase(kept, folded) -> str:
     return f'{len(folded)} 项未成功'
 
 
+_PULSING_TOOL_GLYPHS = weakref.WeakSet()
+_TOOL_PULSE_TIMER = None
+
+
+def _tick_pulsing_tool_glyphs():
+    for glyph in tuple(_PULSING_TOOL_GLYPHS):
+        if not isValid(glyph) or not glyph._pulsing:
+            _PULSING_TOOL_GLYPHS.discard(glyph)
+            continue
+        if not glyph.isVisible():
+            continue
+        win = glyph.window()
+        if win is not None and win is not glyph and win.isMinimized():
+            continue
+        glyph.update()
+    if not _PULSING_TOOL_GLYPHS and _TOOL_PULSE_TIMER is not None:
+        _TOOL_PULSE_TIMER.stop()
+
+
+def _sync_tool_pulse_timer(glyph, active: bool):
+    global _TOOL_PULSE_TIMER
+    if active:
+        _PULSING_TOOL_GLYPHS.add(glyph)
+        if _TOOL_PULSE_TIMER is None:
+            app = QApplication.instance()
+            if app is None:
+                return
+            _TOOL_PULSE_TIMER = QTimer(app)
+            _TOOL_PULSE_TIMER.setTimerType(Qt.TimerType.CoarseTimer)
+            _TOOL_PULSE_TIMER.setInterval(40)
+            _TOOL_PULSE_TIMER.timeout.connect(_tick_pulsing_tool_glyphs)
+        if not _TOOL_PULSE_TIMER.isActive():
+            _TOOL_PULSE_TIMER.start()
+    else:
+        _PULSING_TOOL_GLYPHS.discard(glyph)
+        if not _PULSING_TOOL_GLYPHS and _TOOL_PULSE_TIMER is not None:
+            _TOOL_PULSE_TIMER.stop()
+
+
 class ToolGlyph(QLabel):
     """工具行的矢量图标；执行中做一次呼吸明暗。
 
@@ -1141,11 +1180,9 @@ class ToolGlyph(QLabel):
         self._symbol = None
         self._icon_role = 'activity_ink'
         self._icon_key = None
+        self._pixmap_env_key = None
         self._pulsing = False
         self._origin = 0.0
-        self._timer = QTimer(self)
-        self._timer.setInterval(40)
-        self._timer.timeout.connect(self.update)
 
     def set_symbol(self, symbol, role):
         self._symbol, self._icon_role = symbol, role
@@ -1154,11 +1191,13 @@ class ToolGlyph(QLabel):
     def _refresh_pixmap(self):
         if self._symbol is None:
             return
-        key = self._symbol, theme.token(self._icon_role), self.devicePixelRatioF()
+        env_key = (theme.current(), self.devicePixelRatioF())
+        key = self._symbol, theme.token(self._icon_role), env_key[1]
         if key != self._icon_key:
-            from codepulse.desktop.workspace.desktop_workspace import icon
-            self.setPixmap(icon(*key).pixmap(QSize(18, 18)))
+            from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
+            self.setPixmap(icon_pixmap(*key, size=18))
             self._icon_key = key
+        self._pixmap_env_key = env_key
 
     def set_pulsing(self, on):
         on = bool(on)
@@ -1167,21 +1206,26 @@ class ToolGlyph(QLabel):
         self._pulsing = on
         if on:
             self._origin = time.monotonic()
-            self._timer.start()
-        else:
-            self._timer.stop()
+        _sync_tool_pulse_timer(self, on)
         self.update()
 
     def paintEvent(self, event):
-        self._refresh_pixmap()
+        env_key = (theme.current(), self.devicePixelRatioF())
+        if env_key != self._pixmap_env_key:
+            self._refresh_pixmap()
         pixmap = self.pixmap()
         if not self._pulsing or pixmap is None or pixmap.isNull():
             super().paintEvent(event)
             return
         phase = ((time.monotonic()-self._origin)*1000 % self.PULSE_MS)/self.PULSE_MS
+        ratio = self.devicePixelRatioF() or 1.0
+        w, h = pixmap.width() / ratio, pixmap.height() / ratio
+        origin = QPointF(round((self.width() - w) / 2 * ratio) / ratio,
+                         round((self.height() - h) / 2 * ratio) / ratio)
         with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
             painter.setOpacity(0.35+0.65*(0.5-0.5*math.cos(phase*2*math.pi)))
-            painter.drawPixmap(self.rect(), pixmap)
+            painter.drawPixmap(origin, pixmap)
 
 
 class ToolRecord(QFrame):
@@ -1636,9 +1680,16 @@ class ProcessSummary(ui.KeyboardFocusMixin, QPushButton):
     def paintEvent(self, event):
         super().paintEvent(event)
         if self.has_details and (self.underMouse() or self.paints_keyboard_focus()):
+            fm = QFontMetricsF(self.font())
+            text = self.text()
+            if text:
+                baseline_y = self.height() / 2 + (fm.ascent() - fm.descent()) / 2
+                center_y = baseline_y + fm.tightBoundingRect(text).center().y()
+            else:
+                center_y = self.height() / 2 + typography.visual_centre_shift(self.font())
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                ui.draw_chevron(painter, QPointF(self.width()-11, self.height()/2),
+                ui.draw_chevron(painter, QPointF(self.width()-11, center_y),
                                 size=3.5, color=theme.token_color("muted"),
                                 direction="down" if self.expanded else "right")
 
@@ -4354,8 +4405,15 @@ class TranscriptViewport(QWidget):
                         if origin.y() - 8 < self.height():
                             composer.paint_composer_glow(painter, QRect(origin, composer.size()))
                 return
+            dirty = event.rect()
+            if dirty.isEmpty():
+                return
+            ground = self.ground()
+            ratio = ground.devicePixelRatioF() or 1.0
             with QPainter(self) as painter:
-                painter.drawPixmap(0, 0, self.ground())
+                src = QRectF(dirty.x() * ratio, dirty.y() * ratio,
+                             dirty.width() * ratio, dirty.height() * ratio)
+                painter.drawPixmap(QRectF(dirty), ground, src)
         else:
             super().paintEvent(event)
 
@@ -4463,6 +4521,7 @@ class ChatTranscript(QScrollArea):
         # 分隔条拖动期间的过渡态：只排可见行，松手再全量收口（见 begin_live_resize）。
         self._live_resize = False
         self._live_stale = False
+        self._has_frozen_live_rows = False
         self._reading_position = None
         self._reading_inset = None
         self._scroll_timer = QTimer(self)
@@ -4572,6 +4631,8 @@ class ChatTranscript(QScrollArea):
     def _sync_visible_appearance(self, *, smooth=False, slicer=None):
         if self.appearance is None or self._restore_depth or getattr(self, '_syncing_appearance', False):
             return
+        if slicer is None and theme.is_restyle_active():
+            return
         self._syncing_appearance = True
         try:
             signature = message_appearance_signature(self.appearance)
@@ -4581,7 +4642,7 @@ class ChatTranscript(QScrollArea):
             # 把事件循环又独占十几到几十毫秒（见 `theme.refresh_widgets` 的
             # `yield_ms`）。主题切换期间（调用方传 smooth）逐条之间也 tick 一下
             # 切片阀——那把阀是整条重贴链（窗口 → 消息）共用的 8ms 节拍。
-            yield_ms = 8 if smooth else None
+            yield_ms = 4 if smooth else None
             for message in self._visible_messages():
                 if self._apply_message_appearance(
                         message, self.appearance, None, scale=scale, scaling=scaling,
@@ -4703,8 +4764,15 @@ class ChatTranscript(QScrollArea):
 
     def paintEvent(self, event):
         if getattr(self, '_local_backdrop', False):
+            dirty = event.rect()
+            if dirty.isEmpty():
+                return
+            ground = self.viewport().ground()
+            ratio = ground.devicePixelRatioF() or 1.0
             with QPainter(self.viewport()) as painter:
-                painter.drawPixmap(0, 0, self.viewport().ground())
+                src = QRectF(dirty.x() * ratio, dirty.y() * ratio,
+                             dirty.width() * ratio, dirty.height() * ratio)
+                painter.drawPixmap(QRectF(dirty), ground, src)
         else:
             super().paintEvent(event)
 
@@ -4867,34 +4935,36 @@ class ChatTranscript(QScrollArea):
                 self._unfreeze_all_live_rows()
                 targets = self.messages if reflow_all or changed is None else changed
             any_row_changed = False
-            for message in targets:
-                # Older rows arrive from an offscreen page with its own viewport
-                # width. Reflow them even when this viewport has not resized.
-                row_changed = reflow_all or adopt_width or message._available_width != available
-                if row_changed:
-                    any_row_changed = True
-                    message.set_width(available)
-                    # Commit the column/browser viewport width before measuring
-                    # row heights; these nested layouts otherwise update later.
-                    message.row_layout.activate()
-                    message.column_layout.activate()
+            rows_was_enabled = len(targets) > 1 and self.rows.isEnabled()
+            if rows_was_enabled:
+                self.rows.setEnabled(False)
+            try:
+                for message in targets:
+                    # Older rows arrive from an offscreen page with its own viewport
+                    # width. Reflow them even when this viewport has not resized.
+                    row_changed = reflow_all or adopt_width or message._available_width != available
+                    if row_changed:
+                        any_row_changed = True
+                        before_h = message.body.height() if (transient and not force) else None
+                        message.set_width(available)
+                        if transient and not force and message.body.height() == before_h:
+                            continue
+                    elif transient and not force:
+                        continue
+                    # Rich documents can grow during the inner width/layout pass.
+                    # Invalidate cached QWidgetItem hints from the column outward,
+                    # even on the second pass where the width is already correct.
                     if message.user_bubble is not None:
                         message.user_bubble.layout().activate()
-                    before_h = message.body.height()
-                    message._fit_body()
-                    if transient and not force and message.body.height() == before_h:
-                        continue
-                elif transient and not force:
-                    continue
-                # Rich documents can grow during the inner width/layout pass.
-                # Invalidate cached QWidgetItem hints from the column outward,
-                # even on the second pass where the width is already correct.
-                message.column_layout.invalidate()
-                message.column_layout.activate()
-                message.column.updateGeometry()
-                message.row_layout.invalidate()
-                message.row_layout.activate()
-                message.updateGeometry()
+                    message.column_layout.invalidate()
+                    message.column_layout.activate()
+                    message.column.updateGeometry()
+                    message.row_layout.invalidate()
+                    message.row_layout.activate()
+                    message.updateGeometry()
+            finally:
+                if rows_was_enabled:
+                    self.rows.setEnabled(True)
             # Perf probe: how much of the transcript this call re-measured.
             self._last_reflow = (len(targets), reflow_all)
             if not transient:
@@ -4930,6 +5000,7 @@ class ChatTranscript(QScrollArea):
             bubble.layout().setEnabled(False)
         message.setFixedHeight(max(1, height))
         message._live_frozen = True
+        self._has_frozen_live_rows = True
 
     @staticmethod
     def _unfreeze_live_row(message):
@@ -4944,6 +5015,9 @@ class ChatTranscript(QScrollArea):
         message.row_layout.setEnabled(True)
 
     def _unfreeze_all_live_rows(self):
+        if not self._has_frozen_live_rows:
+            return
+        self._has_frozen_live_rows = False
         for message in self.messages:
             if getattr(message, '_live_frozen', False):
                 self._unfreeze_live_row(message)
@@ -5371,7 +5445,7 @@ class ChatTranscript(QScrollArea):
                     self._appearance_slice_timer.start(0)
             else:
                 if slicer is None and smooth:
-                    slicer = theme.ThemeSlicer(8)
+                    slicer = theme.ThemeSlicer(4)
                 self._sync_visible_appearance(smooth=smooth, slicer=slicer)
         self._schedule_scroll()
 

@@ -24,50 +24,36 @@ from codepulse.desktop.chat.desktop_session_cache import history_version, sessio
 from codepulse.session.controller import SessionController, SessionHost
 
 
+_MODEL_EVENT_OTHER_FIELDS = (
+    "commit", "done", "err", "iteration", "input_tokens", "output_tokens",
+    "stop_reason", "cache_read", "cache_write", "reset_text", "compact",
+    "notice", "notice_kind", "retry", "outcome", "text_done", "user_message",
+    "steering_id", "plan", "usage_by_category", "context_used", "context_size",
+)
+
+
+def _is_plain_model_event(ev, active_field: str) -> bool:
+    for field_name in ("text", "thinking"):
+        if field_name != active_field and getattr(ev, field_name, ""):
+            return False
+    if active_field != "tool" and getattr(ev, "tool", None) is not None:
+        return False
+    if getattr(ev, "user_history_index", -1) != -1:
+        return False
+    return not any(getattr(ev, name, None) for name in _MODEL_EVENT_OTHER_FIELDS)
+
+
 def _is_plain_text_event(ev) -> bool:
-    return bool(
-        getattr(ev, "text", "")
-        and not (
-            ev.thinking or ev.tool is not None or ev.commit or ev.done or ev.err is not None
-            or ev.iteration or ev.input_tokens or ev.output_tokens or ev.stop_reason
-            or ev.cache_read or ev.cache_write or ev.reset_text or ev.compact is not None
-            or ev.notice or ev.notice_kind or ev.retry is not None or ev.outcome or ev.text_done
-            or ev.user_message or ev.user_history_index != -1 or ev.steering_id
-            or ev.plan is not None or ev.usage_by_category is not None
-            or ev.context_used or ev.context_size
-        )
-    )
+    return bool(getattr(ev, "text", "")) and _is_plain_model_event(ev, "text")
 
 
 def _is_plain_thinking_event(ev) -> bool:
-    return bool(
-        getattr(ev, "thinking", "")
-        and not (
-            ev.text or ev.tool is not None or ev.commit or ev.done or ev.err is not None
-            or ev.iteration or ev.input_tokens or ev.output_tokens or ev.stop_reason
-            or ev.cache_read or ev.cache_write or ev.reset_text or ev.compact is not None
-            or ev.notice or ev.notice_kind or ev.retry is not None or ev.outcome or ev.text_done
-            or ev.user_message or ev.user_history_index != -1 or ev.steering_id
-            or ev.plan is not None or ev.usage_by_category is not None
-            or ev.context_used or ev.context_size
-        )
-    )
+    return bool(getattr(ev, "thinking", "")) and _is_plain_model_event(ev, "thinking")
 
 
 def _is_plain_requested_tool_event(ev) -> bool:
     tool = getattr(ev, "tool", None)
-    return bool(
-        tool is not None and tool.phase == ToolPhase.REQUESTED
-        and not (
-            ev.text or ev.thinking or ev.commit or ev.done or ev.err is not None
-            or ev.iteration or ev.input_tokens or ev.output_tokens or ev.stop_reason
-            or ev.cache_read or ev.cache_write or ev.reset_text or ev.compact is not None
-            or ev.notice or ev.notice_kind or ev.retry is not None or ev.outcome or ev.text_done
-            or ev.user_message or ev.user_history_index != -1 or ev.steering_id
-            or ev.plan is not None or ev.usage_by_category is not None
-            or ev.context_used or ev.context_size
-        )
-    )
+    return bool(tool is not None and tool.phase == ToolPhase.REQUESTED and _is_plain_model_event(ev, "tool"))
 
 
 # Resources and UI state that belong to one session, rather than one window.

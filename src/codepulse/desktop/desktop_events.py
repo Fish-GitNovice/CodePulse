@@ -104,6 +104,16 @@ class TeamReport(UiEvent):
     text: str
 
 
+@dataclass(frozen=True)
+class TurnStateSync(UiEvent):
+    tool_count: int
+    mcp_summary: tuple[tuple[str, str], ...]
+    context_window: int
+    live_provider: object = None
+    live_registry: object = None
+    live_permission: object = None
+
+
 def from_legacy(item):
     """Compatibility for old embedders; production producers use dataclasses."""
     kind, *payload = item

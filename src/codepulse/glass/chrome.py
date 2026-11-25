@@ -124,7 +124,54 @@ class PromptEdit(ChatPlainTextEdit):
         # 自动换行折出来的行不会触发 textChanged，只会让文档尺寸变，得单独听。
         self.document().documentLayout().documentSizeChanged.connect(self.sync_height)
         self._init_drag_selection()
-        QApplication.instance().installEventFilter(self)
+        self._app_filter_installed = False
+        self._window_watched = None
+
+    def _sync_window_filter(self):
+        win = self.window()
+        if win is self._window_watched:
+            return
+        if self._window_watched is not None:
+            try:
+                self._window_watched.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        self._window_watched = win if (win is not None and win is not self) else None
+        if self._window_watched is not None:
+            self._window_watched.installEventFilter(self)
+
+    def _set_app_filter(self, active: bool):
+        app = QApplication.instance()
+        if app is None or active == self._app_filter_installed:
+            return
+        if active:
+            win = self.window()
+            if win is not self and getattr(win, "_handles_prompt_focus_dismiss", False):
+                return
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+        else:
+            app.removeEventFilter(self)
+            self._app_filter_installed = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_window_filter()
+        if self.hasFocus():
+            self._set_app_filter(True)
+
+    def hideEvent(self, event):
+        self._set_app_filter(False)
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ParentChange:
+            self._sync_window_filter()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._set_app_filter(True)
 
     # ── 左键拖选：框外自动滚动 ────────────────────────────────
     # 按下-拖动-释放的连续选区由 QPlainTextEdit 原生完成（单选词、三击选行也是它）。
@@ -387,6 +434,7 @@ class PromptEdit(ChatPlainTextEdit):
         super().focusOutEvent(event)
         # 拖选途中焦点被抢走（切窗口等）：停掉自动滚动的拍子，别留一个
         # 在后台继续滚滚动条的定时器。
+        self._set_app_filter(False)
         self._end_drag_selection()
         self._is_composing = False
         self._sync_placeholder()
@@ -521,6 +569,7 @@ class TopBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(TOP_BAR_HEIGHT)
+        self._header_backdrop_cache = None
         self._init_busy_line()
 
     # ---- 底部状态线（空闲=静态线；模型工作=橙黄色脉动）----------------
@@ -557,6 +606,15 @@ class TopBar(QWidget):
         self._timer.timeout.connect(self._on_busy_tick)
         self._last_tick_ms = 0
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_opaque_attribute()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._header_backdrop_cache = None
+        self._sync_opaque_attribute()
+
     def set_busy(self, busy: bool) -> None:
         """模型是否处于工作状态。切到 True 启动动效，切回 False 平滑淡回静态线。"""
         busy = bool(busy)
@@ -564,6 +622,7 @@ class TopBar(QWidget):
             return
         self._busy = busy
         self._busy_target_spread = 1.0 if busy else 0.0
+        self._sync_opaque_attribute()
         if busy and not self._timer.isActive():
             self._last_tick_ms = QDateTime.currentMSecsSinceEpoch()
             self._timer.start()
@@ -590,24 +649,6 @@ class TopBar(QWidget):
     def is_busy(self) -> bool:
         return self._busy
 
-    def theme_live_surface(self):
-        """主题揭示遮罩的挖洞钩子（见 desktop_theme_transition）。
-
-        忙线在流动/呼吸时自己会动：不挖洞就会被切换用的旧帧位图冻住 560ms，
-        用户看到的就是"切主题把顶部的流动条卡住了"。计时器停着（空闲或已
-        淡回静态线）就不算活的——那时整条线是静止的，归旧帧盖着正合适。
-        """
-        return self._timer.isActive()
-
-    def theme_live_rect(self):
-        """会动的只有底部 3px 的状态线：洞只开这一条。
-
-        挖整条顶栏等于让壁纸、标题和右侧开关在圆还没扫到时就按新主题重画；
-        用矩形而不是内层控件，是因为这条线是 TopBar 自己 paintEvent 画的，
-        没有独立的子控件可指（`live_media_rects` 支持 QRect 返回值）。
-        """
-        return QRect(0, max(0, self.height() - 3), self.width(), 3)
-
     def _on_busy_tick(self):
         """推进呼吸与流动。刻意挂在自己身上，窗口销毁随之停止，无需外部清理。"""
         now = QDateTime.currentMSecsSinceEpoch()
@@ -626,9 +667,14 @@ class TopBar(QWidget):
             # 已经淡回静态线，停表省电
             self._busy_spread = 0.0
             self._timer.stop()
+        window = self.window()
+        if (self.parentWidget() is not None and not self.isVisible()) or (
+            window is not None and window is not self and window.isMinimized()
+        ):
+            return
         # Only the bottom divider moves. Repainting the whole header at 60 Hz
         # also redraws its wallpaper and child controls during a long task.
-        self.update(0, max(0, self.height() - 3), self.width(), 3)
+        self.update(0, max(0, self.height() - 4), self.width(), 4)
 
     @staticmethod
     def _breath_brightness(phase: float) -> float:
@@ -665,50 +711,142 @@ class TopBar(QWidget):
         chat = getattr(window, "chat_panel", None)
         return stack is not None and chat is not None and stack.currentWidget() is chat
 
-    def _paint_busy_line(self, painter, *, divider: bool = True):
+    def _paint_busy_line(self, painter, *, divider: bool = True, ink=None, divider_color=None):
         """A fine divider with a short, monochrome running indicator."""
         painter.save()
         y = self.height() - 1
         if divider:
             from codepulse.desktop.theme.desktop_ui import draw_hairline
-            draw_hairline(painter, 0, y, self.width())
-        if self._busy_spread > .004:
-            tone = theme.token_color("ink")
+            draw_hairline(painter, 0, y, self.width(), color=divider_color)
+        if self._busy_spread > .004 and not getattr(self, "_suppress_busy_grab", False):
+            tone = QColor(ink) if ink is not None else theme.token_color("ink")
             tone.setAlpha(round(180 * self._busy_spread))
-            painter.setPen(QPen(tone, 2))
             length = min(140, self.width() * .16)
             x = (self._busy_phase % 1) * (self.width() + length) - length
-            painter.drawLine(QPointF(x, y), QPointF(x + length, y))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.fillRect(QRectF(x, max(0.0, self.height() - 2.0), length, 2.0), tone)
         painter.restore()
 
-    def paintEvent(self, event):
+    def _sync_opaque_attribute(self) -> bool:
         window = self.window()
-        divider = not self._shows_chat_panel()
-        with QPainter(self) as painter:
-            from .surface import paint_effects_header
-            if paint_effects_header(self, painter, divider=divider):
-                self._paint_busy_line(painter, divider=divider)
-                return
-            # 顶栏贴着窗口上缘，必须沿窗口外形填充：矩形填充会把窗口的
-            # 左上/右上圆角盖成直角；但纯矩形路径不要开抗锯齿，否则在 125%/150%
-            # 缩放下底边半像素覆盖会把下方 `canvas_shell` 透出成一条灰线。
-            surface = window_surface_path(self)
-            painter.setRenderHint(
-                QPainter.RenderHint.Antialiasing,
-                bool(window_corner_radius(self)) and surface_has_curves(surface),
-            )
-            has_wallpaper = not window._background_pixmap.isNull()
+        bg = getattr(window, "_background_pixmap", None)
+        has_wallpaper = bg is not None and not bg.isNull()
+        effects_active = bool(getattr(window, "_wallpaper_effects_active", False))
+        radius = window_corner_radius(self)
+        curved = bool(radius) and surface_has_curves(window_surface_path(self))
+        opaque = (not curved) and (
+            has_wallpaper or effects_active or QColor(theme.token("topbar")).alpha() == 255
+        )
+        if self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
+        return opaque
+
+    def _paint_header_backdrop(self, painter, window, *, effects_active: bool, has_wallpaper: bool, curved: bool):
+        from .surface import paint_effects_header
+        if effects_active and paint_effects_header(self, painter, divider=False):
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, curved)
+        if not curved:
+            rect = QRectF(self.rect())
             if has_wallpaper:
                 painter.save()
-                painter.setClipPath(surface)
                 origin = self.mapTo(window, QPoint(0, 0))
                 painter.translate(-origin.x(), -origin.y())
                 window._paint_background_image(painter)
                 painter.restore()
                 veil = QColor(theme.token("topbar"))
                 veil.setAlpha(246 if theme.is_dark() else 242)
-                painter.fillPath(surface, veil)
+                painter.fillRect(rect, veil)
             else:
-                painter.fillPath(surface, QColor(theme.token("topbar")))
+                painter.fillRect(rect, QColor(theme.token("topbar")))
+            return
+        surface = window_surface_path(self)
+        if has_wallpaper:
+            painter.save()
+            painter.setClipPath(surface)
+            origin = self.mapTo(window, QPoint(0, 0))
+            painter.translate(-origin.x(), -origin.y())
+            window._paint_background_image(painter)
+            painter.restore()
+            veil = QColor(theme.token("topbar"))
+            veil.setAlpha(246 if theme.is_dark() else 242)
+            painter.fillPath(surface, veil)
+        else:
+            painter.fillPath(surface, QColor(theme.token("topbar")))
+
+    def paintEvent(self, event):
+        window = self.window()
+        divider = not self._shows_chat_panel()
+        bg = getattr(window, "_background_pixmap", None)
+        has_wallpaper = bg is not None and not bg.isNull()
+        effects_active = bool(getattr(window, "_wallpaper_effects_active", False))
+        radius = window_corner_radius(self)
+        curved = bool(radius) and surface_has_curves(window_surface_path(self))
+        opaque = (not curved) and (
+            has_wallpaper or effects_active or QColor(theme.token("topbar")).alpha() == 255
+        )
+        if self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
+
+        with QPainter(self) as painter:
+            if not effects_active and not has_wallpaper and not curved:
+                painter.fillRect(event.rect(), QColor(theme.token("topbar")))
+                self._paint_busy_line(painter, divider=divider)
+                return
+
+            fading = bool(getattr(window, "_background_fade_start", 0.0))
+            if (has_wallpaper or effects_active) and not fading and self.width() > 0 and self.height() > 0:
+                dpr = self.devicePixelRatioF() or 1.0
+                origin = self.mapTo(window, QPoint(0, 0))
+                bg_painter = getattr(window, "_paint_background_image", None)
+                bg_painter_id = id(getattr(bg_painter, "__func__", bg_painter))
+                anim = theme.animation_enabled()
+                key = (
+                    self.width(), self.height(), dpr, origin.x(), origin.y(),
+                    theme.current(), anim,
+                    bg.cacheKey() if bg is not None else 0,
+                    getattr(window, "_background_cache_key", None),
+                    effects_active, curved, bg_painter_id,
+                )
+                cached = self._header_backdrop_cache
+                if cached is None or cached[0] != key:
+                    pixmap = QPixmap(max(1, math.ceil(self.width() * dpr)),
+                                     max(1, math.ceil(self.height() * dpr)))
+                    pixmap.setDevicePixelRatio(dpr)
+                    pixmap.fill(Qt.GlobalColor.transparent)
+                    with QPainter(pixmap) as cache_painter:
+                        self._paint_header_backdrop(
+                            cache_painter, window,
+                            effects_active=effects_active,
+                            has_wallpaper=has_wallpaper,
+                            curved=curved,
+                        )
+                    bg_painter = getattr(window, "_paint_background_image", None)
+                    key = (
+                        self.width(), self.height(), dpr, origin.x(), origin.y(),
+                        theme.current(), theme.animation_enabled(),
+                        bg.cacheKey() if bg is not None else 0,
+                        getattr(window, "_background_cache_key", None),
+                        effects_active, curved,
+                        id(getattr(bg_painter, "__func__", bg_painter)),
+                    )
+                    self._header_backdrop_cache = (key, pixmap)
+                    cached_pixmap = pixmap
+                else:
+                    cached_pixmap = cached[1]
+                dirty = event.rect()
+                if not dirty.isEmpty():
+                    src = QRectF(dirty.x() * dpr, dirty.y() * dpr,
+                                 dirty.width() * dpr, dirty.height() * dpr)
+                    painter.drawPixmap(QRectF(dirty), cached_pixmap, src)
+                self._paint_busy_line(painter, divider=divider)
+                return
+
+            self._paint_header_backdrop(
+                painter, window,
+                effects_active=effects_active,
+                has_wallpaper=has_wallpaper,
+                curved=curved,
+            )
             self._paint_busy_line(painter, divider=divider)
 
