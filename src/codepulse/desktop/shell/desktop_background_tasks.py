@@ -28,7 +28,8 @@ from codepulse.background import (
 )
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup, PopupToggle
 from codepulse.desktop.theme.desktop_tooltip import TIP_GAP, anchored_position
-from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px, workspace_mono_font
+from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK_CSS
 from codepulse.glass.controls import flat_button
 from codepulse.glass.dialog import GlassDialog
 from codepulse.glass.surface import label
@@ -200,7 +201,7 @@ class CancelTaskDialog(GlassDialog):
         self.keep_button = QPushButton("继续运行")
         self.keep_button.setMinimumHeight(32)
         theme.style_widget(self.keep_button,
-            "QPushButton { background:@sheet; color:@ink; border:1px solid @border; border-radius:9px; padding:5px 14px; }"
+            "QPushButton { background:@sheet; color:@ink; border:1px solid @border; border-radius:9px; padding:4px 14px 6px 14px; }"
             "QPushButton:hover { background:@hover; }")
         self.keep_button.clicked.connect(self.reject)
         actions.addWidget(self.keep_button)
@@ -209,7 +210,7 @@ class CancelTaskDialog(GlassDialog):
         # 与「完全访问」确认框用同一档实心红：白字压在 @danger_ink（浅色档的
         # #f87171）上对比度不够，危险动作的按钮必须两边都看得清。
         theme.style_widget(self.stop_button,
-            "QPushButton { background:#df4052; color:#ffffff; border:none; border-radius:9px; padding:5px 14px; }"
+            "QPushButton { background:#df4052; color:#ffffff; border:none; border-radius:9px; padding:4px 14px 6px 14px; }"
             "QPushButton:hover { background:#ca3042; }")
         self.stop_button.clicked.connect(self.accept)
         actions.addWidget(self.stop_button)
@@ -631,7 +632,7 @@ class BackgroundTaskDetail(QWidget):
         self.cancel_button.setToolTip("终止进程")
         theme.style_widget(self.cancel_button,
             "QPushButton { background:transparent; border:1px solid @border; border-radius:7px;"
-            " padding:3px 9px; color:@danger_ink; font-size:12px; }"
+            " padding:2px 9px 4px 9px; color:@danger_ink; font-size:12px; }"
             "QPushButton:hover { background:@danger_soft; border-color:@danger; }"
             "QPushButton:disabled { color:@faint; border-color:@line; }")
         self.cancel_button.clicked.connect(self._confirm_cancel)
@@ -640,12 +641,12 @@ class BackgroundTaskDetail(QWidget):
         self.output = QPlainTextEdit()
         self.output.setObjectName("backgroundTaskOutput")
         self.output.setReadOnly(True)
-        self.output.setFont(control_font(13, mono=True))
+        self.output.setFont(workspace_mono_font(13))
         self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.output.setPlaceholderText("命令还没有产生输出…")
         theme.style_widget(self.output,
             "QPlainTextEdit#backgroundTaskOutput { background:@code_bg; color:@code_ink;"
-            " border:1px solid @code_border; border-radius:10px; padding:10px 12px; }")
+            f" border:1px solid @code_border; border-radius:10px; padding:10px 12px; font-family:{WORKSPACE_MONO_FONT_STACK_CSS}; }}")
         layout.addWidget(self.output, 1)
         self._sync_icons()
         self.board.add_listener(self.refresh)

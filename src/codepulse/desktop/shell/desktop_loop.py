@@ -30,8 +30,12 @@ from codepulse.desktop import desktop_events as events
 
 import asyncio
 import concurrent.futures
+from dataclasses import dataclass
+import logging
+from pathlib import Path
 import threading
 import time
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from codepulse import __version__
 from codepulse.agent import MAX_ITERATIONS, Agent, Event
@@ -42,12 +46,108 @@ from codepulse.background import background_scope
 from codepulse.compact import ContextManager
 from codepulse.compact.manager import CompactEvent
 from codepulse.desktop.settings.desktop_mcp import DesktopMCP
-from codepulse.desktop.shell.desktop_runtime import DesktopProvider, pool_provider_client
-from codepulse.desktop.desktop_tools import BUILTIN_TOOLS
+from codepulse.desktop.shell.desktop_runtime import DesktopProvider, desktop_transport_config, pool_provider_client
+from codepulse.tool_catalog import BUILTIN_TOOLS
 from codepulse.llm import new_provider, summary_provider_for
 from codepulse.permission import PermissionEngine
 from codepulse.sessions import save_session
 from codepulse.tool import new_default_registry, with_cwd
+
+_LOG = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class TurnHost(Protocol):
+    """Typed contract required from hosts executing turns via ``TurnRunner``."""
+
+    messages: Any
+    project: Path
+    conversation: Any
+    providers: list[Any]
+    provider_index: int
+    session_id: str | None
+
+
+@dataclass(frozen=True)
+class _TurnHostOptions:
+    controller: Any
+    backend: Any
+    pool: Any
+    memory_manager: Any
+    user_config_path: Any
+    config_trust_path: Any
+    mcp_trust_path: Any
+    model_config_path: Path | None
+    register_extra_tools: Callable[[Any], None] | None
+    enabled_tools: Any
+    permission_mode: Any
+    plan_mode: bool
+    capability_mode: str | None
+    attachment_context: str
+    active_cwd: str
+    context_runtime: Any
+    file_history: Any
+    max_iterations: int
+    active_skills: Any
+    hook_engine: Any
+    team_tool_filter: Callable[[str], bool] | None
+
+
+def _read_host_options(host: Any) -> _TurnHostOptions:
+    controller = getattr(host, "session_controller", None)
+    backend = getattr(host, "project_backend", None)
+    config_path_fn = getattr(host, "_model_config_path", None)
+    return _TurnHostOptions(
+        controller=controller,
+        backend=backend,
+        pool=getattr(backend, "connections", None),
+        memory_manager=getattr(host, "memory_manager", None),
+        user_config_path=getattr(host, "user_config_path", None),
+        config_trust_path=getattr(host, "config_trust_path", None),
+        mcp_trust_path=getattr(host, "mcp_trust_path", None),
+        model_config_path=config_path_fn() if callable(config_path_fn) else None,
+        register_extra_tools=getattr(host, "register_extra_tools", None),
+        enabled_tools=getattr(host, "enabled_tools", None),
+        permission_mode=getattr(host, "permission_mode", None),
+        plan_mode=bool(getattr(host, "plan_mode", False)),
+        capability_mode=getattr(host, "capability_mode", None),
+        attachment_context=str(getattr(host, "_turn_attachment_context", "") or ""),
+        active_cwd=str(getattr(host, "active_cwd", "") or ""),
+        context_runtime=getattr(host, "context_runtime", None),
+        file_history=getattr(host, "file_history", None),
+        max_iterations=getattr(host, "max_iterations", MAX_ITERATIONS),
+        active_skills=getattr(host, "active_skills", None),
+        hook_engine=getattr(host, "hook_engine", None),
+        team_tool_filter=getattr(host, "team_tool_filter", None),
+    )
+
+
+async def _close_quietly(resource: Any, label: str) -> None:
+    if resource is None:
+        return
+    try:
+        await resource.close()
+    except Exception:
+        _LOG.debug("清理桌面运行时资源失败：%s", label, exc_info=True)
+
+
+async def _save_turn_session(host: Any, controller: Any, provider_cfg: Any, messages: Any) -> None:
+    try:
+        if controller is not None:
+            await asyncio.to_thread(
+                controller.save, model=provider_cfg.model, provider=provider_cfg.name
+            )
+        else:
+            await asyncio.to_thread(
+                save_session,
+                str(host.project),
+                host.session_id,
+                host.conversation,
+                model=provider_cfg.model,
+                provider=provider_cfg.name,
+            )
+    except Exception as exc:
+        messages.put(events.Failure(f"保存会话失败：{exc}"))
 
 
 def _dispatch_work(worker, coro) -> None:
@@ -174,9 +274,10 @@ class TurnRunner:
             self.task = None
 
     def _run_turn(self) -> None:
-        controller = getattr(self, "session_controller", None)
-        backend = getattr(self, "project_backend", None)
-        pool = getattr(backend, 'connections', None)
+        opts = _read_host_options(self)
+        controller = opts.controller
+        backend = opts.backend
+        pool = opts.pool
         messages = events.bind_events(self.messages, controller.identity if controller is not None else None)
         # 本轮用哪份模型配置由 `_launch_turn` 冻结：运行中换模型只影响下一轮，
         # 不能把正在跑的这轮切到新模型上。
@@ -191,7 +292,8 @@ class TurnRunner:
             messages.put(events.Finished())
             return
 
-        memory_manager = getattr(self, 'memory_manager', None)
+        memory_manager = opts.memory_manager
+
         async def work():
             provider = None
             summary_provider = None
@@ -205,33 +307,29 @@ class TurnRunner:
             try:
                 if controller is not None:
                     await controller.flush_checkpoints()
-                cancel_requested = getattr(self, "_cancel_requested", None)
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError
                 registry = new_default_registry(self.project)
                 reviewer = registry.get('review_ui')
-                review_source = getattr(self, '_model_config_path', None)
-                reviewer.config_path = review_source() if callable(review_source) else None
-                reviewer.user_config = getattr(self, 'user_config_path', None)
-                reviewer.trust_path = getattr(self, 'config_trust_path', None)
+                reviewer.config_path = opts.model_config_path
+                reviewer.user_config = opts.user_config_path
+                reviewer.trust_path = opts.config_trust_path
                 from codepulse.tool.preview import OpenPreview
                 registry.register(OpenPreview(self.project, messages, sandbox=registry.sandbox))
                 for media_tool_name in ("generate_image", "generate_video"):
                     media_tool = registry.get(media_tool_name)
                     if media_tool is not None:
                         # Resolve optional media configuration only when called.
-                        media_tool.user_config = getattr(self, "user_config_path", None)
-                        config_path = getattr(self, "_model_config_path", None)
-                        media_tool.fallback_config = config_path() if callable(config_path) else None
+                        media_tool.user_config = opts.user_config_path
+                        media_tool.fallback_config = opts.model_config_path
                         if hasattr(media_tool, "trust_path"):
-                            media_tool.trust_path = getattr(self, "config_trust_path", None)
-                add_extra_tools = getattr(self, "register_extra_tools", None)
-                if callable(add_extra_tools):
+                            media_tool.trust_path = opts.config_trust_path
+                if callable(opts.register_extra_tools):
                     try:
-                        add_extra_tools(registry)
+                        opts.register_extra_tools(registry)
                     except Exception as exc:
                         messages.put(events.Failure(f"加载扩展工具失败：{exc}"))
-                enabled = getattr(self, "enabled_tools", None)
+                enabled = opts.enabled_tools
                 if enabled is not None:
                     if 'browser' not in enabled:
                         registry.disable('open_preview')
@@ -242,15 +340,18 @@ class TurnRunner:
                             registry.enable(name)
                         else:
                             registry.disable(name)
-                permission = PermissionEngine(self.project, mode="plan" if getattr(self, "plan_mode", False)
-                                              else getattr(self, "permission_mode", None), sandbox=registry.sandbox)
+                permission = PermissionEngine(
+                    self.project,
+                    mode="plan" if opts.plan_mode else opts.permission_mode,
+                    sandbox=registry.sandbox,
+                )
                 if controller is not None:
                     permission.bind_session_grants(controller.permission_grants)
                 mcp = DesktopMCP(self.project, registry,
                                  lambda request: self._permission_through(messages, request)
                                  if hasattr(self, '_permission_through') else self._ask_permission(request),
                                  lambda text: messages.put(events.ModelEvent(Event(notice=text))),
-                                 trust_path=getattr(self, "mcp_trust_path", None),
+                                 trust_path=opts.mcp_trust_path,
                                  session_grants=controller.mcp_session_grants if controller is not None else None)
                 if mcp.manager.servers:
                     messages.put(events.Stage("正在连接工具服务"))
@@ -274,7 +375,8 @@ class TurnRunner:
                     await mcp.connect()
                     startup['mcp_reused'] = False
                 startup['mcp_connect_ms'] = round((time.perf_counter() - connect_started) * 1000, 3)
-                self.tool_count = registry.count()
+                tool_count = registry.count()
+                self.tool_count = tool_count
                 summary = [
                     (name, f"已连接 · {len(mcp.manager.tools_of(name))} 个工具")
                     for name in mcp.manager.clients
@@ -284,34 +386,35 @@ class TurnRunner:
                 ]
                 self.mcp_summary = summary
                 provider_started = time.perf_counter()
+                transport_cfg = desktop_transport_config(provider_cfg)
                 # SDK client init synchronously loads OS root CA certificates (~25-30 ms per client
                 # on Windows); build candidate providers off the shared worker event loop so other
                 # active sessions keep streaming without jitter.
-                raw_provider = await asyncio.to_thread(new_provider, provider_cfg)
+                raw_provider = await asyncio.to_thread(new_provider, transport_cfg)
                 client = getattr(raw_provider, '_client', None)
-                pooled_provider = await pool_provider_client(raw_provider, provider_cfg, pool, leases)
+                pooled_provider = await pool_provider_client(raw_provider, transport_cfg, pool, leases)
                 startup['http_reused'] = pooled_provider and raw_provider._client is not client
                 provider = DesktopProvider(raw_provider, provider_cfg,
-                                           attachment_context=getattr(self, "_turn_attachment_context", ""))
+                                           attachment_context=opts.attachment_context)
                 from codepulse.config import ProviderConfig
                 if isinstance(provider_cfg, ProviderConfig):
                     from codepulse.reasoning import background_config
                     review_config = background_config(provider_cfg, max_output_tokens=1024)
-                    review_raw = await asyncio.to_thread(new_provider, review_config)
-                    pooled_review = await pool_provider_client(review_raw, review_config, pool, leases)
+                    review_transport_cfg = desktop_transport_config(review_config)
+                    review_raw = await asyncio.to_thread(new_provider, review_transport_cfg)
+                    pooled_review = await pool_provider_client(review_raw, review_transport_cfg, pool, leases)
                     reply_review_provider = DesktopProvider(review_raw, review_config)
                 # Model roles keep separate request options and borrow the same
                 # project-owned connection when their transport settings match.
-                summary_raw = await asyncio.to_thread(summary_provider_for, provider_cfg)
+                summary_raw = await asyncio.to_thread(summary_provider_for, transport_cfg)
                 if summary_raw is not None:
-                    pooled_summary = await pool_provider_client(summary_raw, provider_cfg, pool, leases)
+                    pooled_summary = await pool_provider_client(summary_raw, transport_cfg, pool, leases)
                     summary_provider = DesktopProvider(summary_raw, provider_cfg)
                 startup['provider_prepare_ms'] = round((time.perf_counter() - provider_started) * 1000, 3)
                 # 能力模式的底层生效：按档位改写单轮 token 预算（硬约束）。快速档压到
                 # 1024，极致档放大到 8192；均匀档不覆盖、沿用 config 原值。三个 provider
                 # 都读 self._max_output_tokens，直接改底层 provider 实例即可。
-                capability_mode = getattr(self, "capability_mode", None)
-                apply_output_budget(provider, capability_mode)
+                apply_output_budget(provider, opts.capability_mode)
                 # Sub-Agent 工具在调用时才读这些引用，所以它们要指向本轮真实的
                 # provider / 注册表 / 权限引擎，而不是某一份启动期快照。
                 self.live_provider = provider
@@ -327,25 +430,34 @@ class TurnRunner:
                 live_window = int(getattr(provider, "context_window", 0) or 0)
                 if live_window:
                     self.context_window = live_window
+                if isinstance(self.messages, events.EventQueue):
+                    messages.put(events.TurnStateSync(
+                        tool_count=tool_count,
+                        mcp_summary=tuple(summary),
+                        context_window=live_window,
+                        live_provider=provider,
+                        live_registry=registry,
+                        live_permission=permission,
+                    ))
                 messages.put(events.Stage("正在连接模型"))
                 prompt_builder = getattr(self, "_agent_system_prompt", None)
                 system_prompt = prompt_builder(provider_cfg) if callable(prompt_builder) else None
                 # 进入 Worktree 后本轮的工作目录换成副本路径：cwd 决定 Agent 采集的
                 # 环境与权限判定的基准，with_cwd 让工具的相对路径也跟着走。两者必须
                 # 用同一个值，否则会出现"环境说是 A、文件写进 B"的分叉。
-                active_cwd = str(getattr(self, "active_cwd", "") or "")
+                active_cwd = opts.active_cwd
                 factory = controller.create_agent if controller is not None else Agent
                 options = {"agent_factory": Agent} if controller is not None else {
-                    "context_runtime": getattr(self, "context_runtime", None),
-                    "file_history": getattr(self, "file_history", None)}
+                    "context_runtime": opts.context_runtime,
+                    "file_history": opts.file_history}
                 self.agent = factory(provider, registry, system_prompt,
                                    cwd=active_cwd or str(self.project),
                                    version=__version__, permission_engine=permission,
                                    permission_prompt=permission_prompt if hasattr(self, "_permission_through") else self._ask_permission,
-                                   max_iterations=getattr(self, "max_iterations", MAX_ITERATIONS),
-                                   active_skills=getattr(self, "active_skills", None),
-                                   hook_engine=getattr(self, "hook_engine", None),
-                                   tool_filter=getattr(self, "team_tool_filter", None),
+                                   max_iterations=opts.max_iterations,
+                                   active_skills=opts.active_skills,
+                                   hook_engine=opts.hook_engine,
+                                   tool_filter=opts.team_tool_filter,
                                    summary_provider=summary_provider, reply_review_provider=reply_review_provider, **options)
                 from codepulse.model_scope import execution_source
                 self.agent.model_source = execution_source(self)
@@ -385,48 +497,25 @@ class TurnRunner:
                 messages.put(events.Failure(f"{type(exc).__name__}: {exc}"))
             finally:
                 # 每一步独立兜底：任何一步抛异常都不能跳过后面的资源释放。
-                try:
-                    if pool is not None:
+                if pool is not None:
+                    try:
                         await pool.release(leases, background_active=backend.background_active())
-                except Exception:
-                    pass
-                try:
-                    if backend is not None:
+                    except Exception:
+                        _LOG.debug("释放项目连接池租约失败", exc_info=True)
+                if backend is not None:
+                    try:
                         await backend.release_resources(None if pooled_provider else provider,
                                                         None if pooled_mcp else mcp)
-                    else:
-                        if mcp is not None:
-                            await mcp.close()
-                        if provider is not None:
-                            await provider.close()
-                except Exception:
-                    pass
-                try:
-                    if summary_provider is not None and not pooled_summary:
-                        await summary_provider.close()
-                except Exception:
-                    pass
-                try:
-                    if reply_review_provider is not None and not pooled_review:
-                        await reply_review_provider.close()
-                except Exception:
-                    pass
-                try:
-                    if controller is not None:
-                        await asyncio.to_thread(
-                            controller.save, model=provider_cfg.model, provider=provider_cfg.name
-                        )
-                    else:
-                        await asyncio.to_thread(
-                            save_session,
-                            str(self.project),
-                            self.session_id,
-                            self.conversation,
-                            model=provider_cfg.model,
-                            provider=provider_cfg.name,
-                        )
-                except Exception as exc:
-                    messages.put(events.Failure(f"保存会话失败：{exc}"))
+                    except Exception:
+                        _LOG.debug("释放项目后台资源失败", exc_info=True)
+                else:
+                    await _close_quietly(mcp, "mcp")
+                    await _close_quietly(provider, "provider")
+                if not pooled_summary:
+                    await _close_quietly(summary_provider, "summary_provider")
+                if not pooled_review:
+                    await _close_quietly(reply_review_provider, "reply_review_provider")
+                await _save_turn_session(self, controller, provider_cfg, messages)
 
         try:
             _dispatch_work(self, work())
@@ -451,9 +540,10 @@ class TurnRunner:
                     messages.put(events.CommandOutput("当前没有可压缩的对话。", False))
                     return
                 registry = await asyncio.to_thread(new_default_registry, self.project)
-                raw_provider = await asyncio.to_thread(new_provider, provider_cfg)
+                transport_cfg = desktop_transport_config(provider_cfg)
+                raw_provider = await asyncio.to_thread(new_provider, transport_cfg)
                 provider = DesktopProvider(raw_provider, provider_cfg)
-                summary_raw = await asyncio.to_thread(summary_provider_for, provider_cfg)
+                summary_raw = await asyncio.to_thread(summary_provider_for, transport_cfg)
                 if summary_raw is not None:
                     summary_provider = DesktopProvider(summary_raw, provider_cfg)
                 manager = ContextManager(provider, runtime, summary_provider=summary_provider)
@@ -471,33 +561,10 @@ class TurnRunner:
             except Exception as exc:
                 messages.put(events.Failure(f"压缩失败：{type(exc).__name__}: {exc}"))
             finally:
-                if provider is not None:
-                    try:
-                        await provider.close()
-                    except Exception:
-                        pass
-                if summary_provider is not None:
-                    try:
-                        await summary_provider.close()
-                    except Exception:
-                        pass
+                await _close_quietly(provider, "compact_provider")
+                await _close_quietly(summary_provider, "compact_summary_provider")
                 if self.session_id is not None:
-                    try:
-                        if controller is not None:
-                            await asyncio.to_thread(
-                                controller.save, model=provider_cfg.model, provider=provider_cfg.name
-                            )
-                        else:
-                            await asyncio.to_thread(
-                                save_session,
-                                str(self.project),
-                                self.session_id,
-                                self.conversation,
-                                model=provider_cfg.model,
-                                provider=provider_cfg.name,
-                            )
-                    except Exception as exc:
-                        messages.put(events.Failure(f"保存会话失败：{exc}"))
+                    await _save_turn_session(self, controller, provider_cfg, messages)
 
         try:
             _dispatch_work(self, work())
@@ -506,4 +573,4 @@ class TurnRunner:
             messages.put(events.Finished())
 
 
-__all__ = ["TurnRunner"]
+__all__ = ["TurnHost", "TurnRunner"]

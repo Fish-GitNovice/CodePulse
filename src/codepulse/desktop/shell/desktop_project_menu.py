@@ -38,18 +38,10 @@ _PATHS = {
 }
 
 
-def action_icon(kind, dpr, *, color=None):
-    ink = color or theme.token("ink_soft")
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-           f'fill="none" color="{ink}" stroke="{ink}" stroke-width="1.6" stroke-linecap="round" '
-           f'stroke-linejoin="round">{_PATHS[kind]}</svg>')
-    pixmap = QPixmap(round(18 * dpr), round(18 * dpr))
-    pixmap.setDevicePixelRatio(dpr)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    with QPainter(pixmap) as painter:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        QSvgRenderer(QByteArray(svg.encode())).render(painter, QRectF(0, 0, 18, 18))
-    return QIcon(pixmap)
+def action_icon(kind, dpr, *, color=None, size=16):
+    from codepulse.desktop.workspace.desktop_workspace import svg_icon
+
+    return svg_icon(_PATHS[kind], color or theme.token("ink_soft"), dpr, size=size)
 
 
 class ProjectActions:

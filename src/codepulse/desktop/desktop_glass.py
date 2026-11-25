@@ -240,6 +240,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     tk 宿主用；现在 tkinter 层已经删掉，界面只依赖这一个显式基类。
     """
 
+    _handles_prompt_focus_dismiss = True
+
     @staticmethod
     def _general_chat_project():
         # 走 `userdirs` 而不是写死 `~/.codepulse/chats`：账号登录之后用户态全部
@@ -839,11 +841,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._keep_animating()
 
     def event(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.WindowActivate:
+            self._sync_appearance()
         handled = super().event(event)
-        if event.type() == QEvent.Type.DevicePixelRatioChange:
+        if kind == QEvent.Type.DevicePixelRatioChange:
             self._sync_window_shape()
             self.update()
-        elif event.type() in {QEvent.Type.Move, QEvent.Type.Resize} \
+        elif kind in {QEvent.Type.Move, QEvent.Type.Resize} \
                 and (self._add_menu is not None or self._add_panel is not None):
             # 浮层是独立顶层窗口，不会跟着宿主走：挪窗口/拉大小之后要重挂。
             self._reposition_open_popups()
@@ -857,29 +862,34 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             relayout = getattr(self, "_compose_relayout", None)
             if relayout is not None:
                 relayout.start()
-        elif kind == QEvent.Type.WindowActivate and watched is self:
-            self._sync_appearance()
-            return super().eventFilter(watched, event)
-        elif kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton \
-                and belongs_to(self, watched):
-            self._clear_editor_selection(watched)
+        elif kind == QEvent.Type.MouseButtonPress and belongs_to(self, watched):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._clear_editor_selection(watched)
+            focused = QApplication.focusWidget()
+            if (isinstance(focused, PromptEdit) and watched is not focused
+                    and not focused.isAncestorOf(watched)):
+                focused.clearFocus()
         motion = getattr(self, '_wallpaper_motion', None)
+        motion_active = bool(motion is not None and getattr(motion, '_active', False))
+        needs_light = bool(self._busy and not self._light_timer.isActive())
         # 500Hz hover mouse moves over WebGL / child resize cascades only need activity
-        # tracking when busy or dragging with a pressed mouse button.
-        active_input = (
-            self._busy
-            or (kind != QEvent.Type.Resize
-                and (kind != QEvent.Type.MouseMove
-                     or event.buttons() != Qt.MouseButton.NoButton))
-        )
-        if kind in _ACTIVITY_EVENTS and active_input and belongs_to(self, watched):
-            self._keep_animating()
-            if motion is not None:
-                # Accepted wheel events stop at child viewports. The window's
-                # own event filter never sees them, so forward real activity
-                # here to keep video repaints out of the scrolling interval.
-                motion.note_input(kind, buttons=event.buttons() if kind == QEvent.Type.MouseMove
-                                  else Qt.MouseButton.NoButton)
+        # tracking when busy (with timer stopped) or when animated wallpaper is active.
+        if (needs_light or motion_active) and kind in _ACTIVITY_EVENTS:
+            active_input = (
+                self._busy
+                or (kind != QEvent.Type.Resize
+                    and (kind != QEvent.Type.MouseMove
+                         or event.buttons() != Qt.MouseButton.NoButton))
+            )
+            if active_input and belongs_to(self, watched):
+                if needs_light:
+                    self._keep_animating()
+                if motion_active:
+                    # Accepted wheel events stop at child viewports. The window's
+                    # own event filter never sees them, so forward real activity
+                    # here to keep video repaints out of the scrolling interval.
+                    motion.note_input(kind, buttons=event.buttons() if kind == QEvent.Type.MouseMove
+                                      else Qt.MouseButton.NoButton)
         return super().eventFilter(watched, event)
 
     def _clear_editor_selection(self, watched) -> None:
@@ -918,11 +928,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         super().resizeEvent(event)
         self._sync_window_shape()
         # 原生窗口的尺寸可能比 Qt 的 resize 事件晚一拍才生效，区域再贴一次兜底。
-        QTimer.singleShot(0, self, self._sync_window_shape)
+        if not (self.isMaximized() or self.isFullScreen()) and not getattr(self, "_shape_sync_pending", False):
+            self._shape_sync_pending = True
+            QTimer.singleShot(0, self, self._flush_sync_window_shape)
         if hasattr(self, "stage"):
             # Stage Resize also requests this layout. Share its single-shot
             # timer instead of queuing a second full reflow for each size.
             self._compose_relayout.start()
+
+    def _flush_sync_window_shape(self):
+        self._shape_sync_pending = False
+        self._sync_window_shape()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -976,6 +992,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             opaque = window_corner_radius(main_panel) == 0
             if main_panel.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
                 main_panel.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
+        topbar = getattr(self, "topbar", None)
+        if topbar is not None and hasattr(topbar, "_sync_opaque_attribute"):
+            topbar._sync_opaque_attribute()
 
     def _invalidate_compose_chain(self):
         """把 composer 的三层 sizeHint 缓存全部作废。
@@ -1058,89 +1077,36 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             command_bar.apply_palette()
 
     def _dismiss_topbar_menu(self):
-        popup = getattr(self, "_topbar_popup", None)
-        if popup_open(popup):
-            popup.close()
+        from codepulse.desktop.shell import desktop_session_actions
+
+        desktop_session_actions.dismiss_topbar_menu(self)
 
     def _topbar_menu(self, anchor, actions):
-        """在顶栏按钮正下方弹出动作菜单（复用会话菜单那套玻璃弹窗）。
+        from codepulse.desktop.shell import desktop_session_actions
 
-        右对齐到按钮右缘，再夹进屏幕可用区域——顶栏按钮天生贴着窗口右边，
-        不夹的话菜单会有一半在屏幕外。
-        """
-        menu = GlassSessionPopup(self, actions)
-        self._topbar_popup = menu
-        # 收起时通知锚点按钮（`WhitePopup.closeEvent` 只认 `popup.trigger`；
-        # 这里的父控件是窗口，不是按钮）。
-        menu.trigger = anchor
-        self._topbar_anchor = anchor
-        PopupToggle.attach(
-            anchor,
-            lambda: self._topbar_anchor is anchor and popup_open(self._topbar_popup),
-            self._dismiss_topbar_menu)
-        corner = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
-        screen = QApplication.screenAt(corner) or QApplication.primaryScreen()
-        bounds = screen.availableGeometry()
-        menu.move(max(bounds.left(), min(corner.x() - menu.width(), bounds.right() - menu.width())),
-                  max(bounds.top(), min(corner.y() + 5, bounds.bottom() - menu.height())))
-        menu.show()
+        desktop_session_actions.show_topbar_menu(self, anchor, actions)
 
     # ── 会话动作 ────────────────────────────────────────────────────
-    # 顶栏那三枚按钮（分享 / Spark / ⋯）已整组删除：会话级的重命名 / 导出 / 删除
-    # 在侧栏 ⋯ 与会话右键菜单里，能力模式在输入栏下拉里。下面的方法仍被那些
-    # 入口使用，别再往顶栏加按钮。
 
     def _current_session_title(self):
-        return self.chat_title.toolTip() or self.chat_title.text()
+        from codepulse.desktop.shell import desktop_session_actions
+
+        return desktop_session_actions.current_session_title(self)
 
     def _export_current_session(self, fmt):
-        if not self.session_id or not self.conversation.history:
-            self._set_status("当前还没有可导出的会话")
-            return
-        suffix = "json" if fmt == "json" else "md"
-        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self._current_session_title()).strip(" .")[:48] or "会话"
-        suggested = str(Path.home() / "Desktop" / f"{stem}.{suffix}")
-        filters = "JSON (*.json);;Markdown (*.md)" if fmt == "json" else "Markdown (*.md);;JSON (*.json)"
-        destination, _selected = QFileDialog.getSaveFileName(self, "分享会话", suggested, filters)
-        if not destination:
-            return
-        path = Path(destination)
-        if path.suffix.lower() not in {".md", ".json"}:
-            path = Path(str(path) + f".{suffix}")
-        try:
-            export_session(str(self.project), self.session_id, path,
-                           format="json" if path.suffix.lower() == ".json" else "markdown")
-        except (OSError, ValueError) as exc:
-            self._set_status(f"导出失败：{exc}")
-            return
-        self._set_status(f"已导出到 {path}", timeout_ms=4000)
+        from codepulse.desktop.shell import desktop_session_actions
+
+        desktop_session_actions.export_current_session(self, fmt)
 
     def _copy_conversation(self):
-        """复制全文：按「谁说了什么」拼成纯文本，够贴到别处看。"""
-        blocks = []
-        for message in self.conversation.history:
-            if not message.content.strip():
-                continue
-            blocks.append(f"{'你' if message.role == 'user' else 'CodePulse'}：\n{message.content}")
-        if not blocks:
-            self._set_status("当前会话还没有内容")
-            return
-        QApplication.clipboard().setText("\n\n".join(blocks))
-        self._set_status("已复制会话全文", timeout_ms=3000)
+        from codepulse.desktop.shell import desktop_session_actions
+
+        desktop_session_actions.copy_conversation(self)
 
     def _reveal_folder(self, path) -> None:
-        """在系统文件管理器中打开一个目录。
+        from codepulse.desktop.shell import desktop_session_actions
 
-        composer 上方的「此计算机」按钮走这里（`desktop/shell/desktop_navigation.py`）：选中项目时
-        定位项目目录，没选项目时定位用户目录。它原来绑的是 `w.reveal`，而全项目
-        从来没有这个方法——点了直接 `AttributeError`，界面上看不出任何反应。
-        """
-        target = Path(path)
-        if not target.is_dir():
-            self._set_status(f"目录不存在：{target}")
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
-        self._set_status(f"已在文件管理器中打开 {target}", timeout_ms=3000)
+        desktop_session_actions.reveal_folder(self, path)
 
     def _pick_capability(self, mode):
         if self.busy or mode not in CAPABILITY_PROMPTS:
@@ -1154,32 +1120,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 return
 
     def _rename_current_session(self):
-        if not self.session_id:
-            self._set_status("当前还没有会话")
-            return
-        proposed = self._ask_session_title(self._current_session_title())
-        if proposed is None:
-            return
-        try:
-            title = rename_session(self.project, self.session_id, proposed)
-        except (OSError, ValueError) as exc:
-            self._set_status(f"重命名失败：{exc}")
-            return
-        self._set_chat_title(title)
-        self._refresh_sessions()
-        self._set_status("会话已重命名", timeout_ms=3000)
+        from codepulse.desktop.shell import desktop_session_actions
+
+        desktop_session_actions.rename_current_session(self)
 
     def _delete_current_session(self):
-        if not self.session_id:
-            self._set_status("当前还没有会话")
-            return
-        # 侧栏菜单里删的是"选中的那条"，这里是**正在看的这条**，破坏性更大，
-        # 所以与「回滚检查点」一样先要一次明确确认。
-        if not self._confirm("删除会话", f"删除会话「{self._current_session_title()}」？此操作不可撤销。", "删除"):
-            return
-        # 走会话视图里那条统一流程：先放 writer 句柄再删档，顺序不能在这个入口
-        # 另写一份（旧实现直接 delete_session，当前会话必 WinError 32）。
-        self.conversation_view.delete_session_files(self.project, self.session_id)
+        from codepulse.desktop.shell import desktop_session_actions
+
+        desktop_session_actions.delete_current_session(self)
 
     def _sync_greeting(self):
         """同步空会话欢迎语；文本不变时不动 QLabel。"""
@@ -3124,7 +3072,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         except (OSError, ConfigError):
             pass
 
-    def _restore_preferences(self, changed_fields=None):
+    def _restore_preferences(self, changed_fields=None, *, refresh_appearance=True):
         """Apply runtime choices and the latest shared appearance to this window.
 
         `changed_fields` 是本次真正改动的字段：设置页改成"即改即存"之后，
@@ -3133,7 +3081,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         controller = self._appearance_controller
         if controller is not None:
-            controller.refresh()
+            if refresh_appearance:
+                controller.refresh()
             self.preferences = merge_appearance(self.preferences, controller.committed)
         preferences = self.preferences
         # 旧档位（acceptEdits）安全降级到「默认」，但只说一次实话——每次设置
@@ -3177,8 +3126,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.stream_animation = preferences.stream_animation
         appearance = controller.effective if controller is not None else preferences
         theme.set_animation_theme(preferences.wallpaper_effects_enabled)
-        self.apply_theme(appearance.theme)
-        self._apply_appearance(appearance, fields=changed_fields)
+        if refresh_appearance or changed_fields is None or not set(changed_fields).issubset({'theme'}):
+            self.apply_theme(appearance.theme)
+            self._apply_appearance(appearance, fields=changed_fields)
         from codepulse.desktop.theme.desktop_wallpaper_effects import sync_wallpaper_effects
         sync_wallpaper_effects(self)
 
@@ -3224,7 +3174,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         style(self.plan_badge,
               "QLabel { color: @warning; background: @warning_soft;"
               " border: none; border-radius: 12px;"
-              " padding: 3px 7px; font-size: 12px; }")
+              " padding: 2px 8px 5px 8px; font-size: 12px; }")
         for item in (self.add_button, self.send_button, self.stop_button,
                      self.cancel_edit_button):
             item.setProperty("lightIsland", False)
@@ -3301,7 +3251,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             scaling.hold()
         # 切片阀贯穿整条重贴链：refresh_widgets、composer/图标/transcript 落账/
         # automation/亚克力/scaling 收尾之间的接缝也不许把事件循环堵死。
-        slicer = theme.ThemeSlicer(8 if smooth else None)
+        slicer = theme.ThemeSlicer(4 if smooth else None)
         try:
             # 揭示圆从右上角（正是右侧面板那一角）张开，所以面板必须**第一个**
             # 换好：反过来时圆已经扫过面板，面板却还是旧色/旧白底，
@@ -3310,7 +3260,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if workspace is not None:
                 workspace.sync_theme()
             slicer.tick()
-            theme.refresh_widgets(self, yield_ms=8 if smooth else None)
+            theme.refresh_widgets(
+                self,
+                yield_ms=4 if smooth else None,
+                update_widgets=getattr(self, '_theme_reveal', None) is None,
+            )
             slicer.tick()
             self._style_composer_surface()
             self._refresh_topbar_icons()
@@ -3349,7 +3303,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         finally:
             if scaling is not None:
                 # 只补样式表：字号档没变，`_font()` 那 2000+ 次 QFont 复制是白跑。
-                scaling.release(self, fonts=False)
+                scaling.release(self, fonts=False, slicer=slicer)
             slicer.tick()
         self._rendered_theme = chosen
         self._rendered_animation_theme = theme.animation_enabled()
@@ -3373,6 +3327,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         controller = self._appearance_controller
         self.preferences = merge_appearance(self.preferences, controller.committed)
         self._appearance_preview = controller.preview_preferences
+        self._appearance_preferences = replace(
+            appearance,
+            show_elapsed=self.show_elapsed,
+            show_usage=self.show_usage,
+            show_thinking=self.show_thinking,
+            stream_animation=getattr(self, 'stream_animation', True),
+        )
         if getattr(controller, "_forcing", False):
             self._rendered_theme = None
         self.apply_theme(appearance.theme)
@@ -3424,8 +3385,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if fields is not None and not fields:
             return
         full = fields is None or "theme" in fields
-        fonts = full or bool(fields & {"chat_font_size", "chat_font_family"})
-        if fonts:
+        fonts_changed = fields is None or bool(fields & {"chat_font_size", "chat_font_family"})
+        if fonts_changed:
             from codepulse.desktop.theme.desktop_scaling import apply_font_size
             apply_font_size(self, preferences.chat_font_size)
         # 容器部分（滚动条、边距）永远当场生效；逐条重排消息由 `live` 决定。
@@ -3442,17 +3403,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._appearance_preferences, None if full else fields, live=live)
         # 拖动中的中间态若输入框不可见（设置页嵌在 main_stack 里就是这种情况），
         # 就不必为它重贴一次样式表——setStyleSheet 会触发整棵子树的样式重抛光。
-        if fonts and not (live and not self.input.isVisible()):
-            self.input.setProperty("codepulseAbsoluteTypography", True)
-            font = text_font(preferences.chat_font_size, family=preferences.chat_font_family, scaled=False)
-            self.input.setFont(font)
+        if (fonts_changed or full) and not (live and not self.input.isVisible()):
+            if fonts_changed:
+                self.input.setProperty("codepulseAbsoluteTypography", True)
+                font = text_font(preferences.chat_font_size, family=preferences.chat_font_family, scaled=False)
+                self.input.setFont(font)
             # 字号和白卡墨色必须同一条 setStyleSheet 路径（见 _apply_input_surface_style）。
             self._apply_input_surface_style(preferences.chat_font_size)
-            # 字号变了行高就变了，单行基准高度和最大行数都要重新折算。
-            self.input.sync_height()
-        self.main_panel.update()
-        self.stage.update()
-        self.file_workspace.update()
+            if fonts_changed:
+                # 字号变了行高就变了，单行基准高度和最大行数都要重新折算。
+                self.input.sync_height()
+        if getattr(self, '_theme_reveal', None) is None:
+            self.main_panel.update()
+            self.stage.update()
+            self.file_workspace.update()
 
     # ── 账号 ────────────────────────────────────────────────────────────
     def account_store(self):
@@ -3767,7 +3731,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.preferences = desktop_panels.load_window_preferences(
             self.project, len(self.providers), settings=self._settings, persist=False)
         self._appearance_controller.refresh()
-        self._restore_preferences(changed_fields=changed_fields)
+        self._restore_preferences(changed_fields=changed_fields, refresh_appearance=False)
         # 即改即存时不再逐次弹"设置已保存"：改动本身就看得出来，刷状态栏反而是噪音。
         # 这里回落到常规内容（用量文本 / 空），顺手把上一条通知和它的定时器清掉。
         self._set_status("设置已保存" if announce else "", timeout_ms=3000 if announce else 0)
@@ -5309,7 +5273,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         sent = self.conversation.history[-1]
         row = self._start_message("user", prompt, created_at=sent.created_at,
                                   history_index=len(self.conversation.history)-1,
-                                  suppress_footer=answering_input)
+                                  suppress_footer=answering_input,
+                                  clarification_reply=answering_input)
         row.set_images(sent.images)
         if include_attachments:
             self._attached_files.clear()
@@ -5661,17 +5626,29 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _show_chat(self):
         """Return from the settings page to the current task."""
-        self._plugin_return = False
-        from codepulse.desktop.settings.desktop_plugins import close_plugins
-        close_plugins(self)
-        from codepulse.desktop.automation.desktop_automation import close_automation
-        close_automation(self)
-        settings = getattr(self, "_settings_dialog", None)
-        if settings is not None:
-            settings.reject()
-        self.main_stack.setCurrentWidget(self.chat_panel)
-        self.file_workspace.sync_visibility()
-        self._sync_sidebar_toggle()
+        stage = getattr(self, "main_card", None)
+        prev_updates = stage.updatesEnabled() if stage is not None else True
+        if stage is not None:
+            stage.setUpdatesEnabled(False)
+        try:
+            self._plugin_return = False
+            from codepulse.desktop.settings.desktop_plugins import close_plugins
+            close_plugins(self)
+            from codepulse.desktop.automation.desktop_automation import close_automation
+            close_automation(self)
+            settings = getattr(self, "_settings_dialog", None)
+            if settings is not None:
+                settings.reject()
+            self.file_workspace.sync_visibility()
+            self.reference_chrome.sync()
+            self.main_stack.setCurrentWidget(self.chat_panel)
+            self._sync_sidebar_toggle()
+            self._layout_stage()
+            if self.input.isVisibleTo(self):
+                self.input.setFocus()
+        finally:
+            if stage is not None:
+                stage.setUpdatesEnabled(prev_updates)
         QTimer.singleShot(0, self, self._layout_stage)
         QTimer.singleShot(0, self.input, self.input.setFocus)
 

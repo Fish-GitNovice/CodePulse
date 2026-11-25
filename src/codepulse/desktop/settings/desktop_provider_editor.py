@@ -1430,7 +1430,7 @@ class ProviderEditor:
         detail.setVisible(bool(checked))
         button.setIcon(QIcon(permission_icon(
             "chevron-down" if checked else "chevron-right",
-            theme.token("muted" if checked else "faint"), 15,
+            theme.token("muted" if checked else "faint"), 16,
             dpr=self.panel.devicePixelRatioF())))
         button.setAccessibleName(
             f"收起 {model} 的更多设置" if checked else f"展开 {model} 的更多设置")

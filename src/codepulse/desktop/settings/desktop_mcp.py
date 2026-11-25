@@ -5,19 +5,18 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from codepulse.desktop import PROJECT_ROOT
-
 from codepulse.config import (load_mcp_servers, project_mcp_server_names, user_config_path)
 from codepulse.mcp import MCPManager
-from codepulse.mcp.trust import describe_config, is_trusted, load_trust, remember_trust, server_fingerprint
+from codepulse.mcp.trust import (
+    describe_config,
+    is_bundled_server,
+    is_trusted,
+    load_trust,
+    remember_trust,
+    server_fingerprint,
+)
 from codepulse.permission.models import PermissionRequest
 from codepulse.request_trace import digest
-
-
-_BUNDLED_SERVERS = {
-    "weather": ("mcp_servers/weather_server.py",),
-    "fetch": ("-m", "mcp_server_fetch"),
-}
 
 # 工具服务的三种来源（设置页分组用）：
 # bundled = 随应用分发的固定入口；project = 当前项目 .codepulse.yaml；
@@ -95,19 +94,6 @@ def mcp_definition_from_config(config) -> dict:
                       "env": dict(config.env)}
     definition["enabled"] = config.enabled
     return definition
-
-
-def is_bundled_server(project: Path, config) -> bool:
-    """The app's own fixed MCP entrypoints share the trust of its running code."""
-    app_root = PROJECT_ROOT
-    return (
-        project == app_root
-        and config.type == "stdio"
-        and config.name in _BUNDLED_SERVERS
-        and config.command == ".venv/Scripts/python.exe"
-        and config.args == _BUNDLED_SERVERS[config.name]
-        and not config.env
-    )
 
 
 def mcp_server_origins(project, *, user_config=None) -> dict[str, str]:

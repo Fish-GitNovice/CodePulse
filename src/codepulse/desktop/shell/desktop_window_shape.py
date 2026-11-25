@@ -223,7 +223,7 @@ def inset_outside_corners(bounds, radius=MAIN_PANEL_RADIUS, *, ratio: float = 1.
     inner = frame.adjusted(half, half, -half, -half)
     r = max(0.0, min(radius, frame.width() / 2, frame.height() / 2) - half)
     outer = QPainterPath()
-    outer.addRect(QRectF(bounds))
+    outer.addRect(snap_frame(QRectF(bounds), ratio))
     rounded = QPainterPath()
     rounded.addRoundedRect(inner, r, r)
     return outer.subtracted(rounded)

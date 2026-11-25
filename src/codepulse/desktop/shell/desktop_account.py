@@ -622,7 +622,11 @@ def _place_account_menu(popup: "AccountPopup", chip, *, bounds: QRect | None) ->
         below = anchor.bottom() + 1 + ui_px(MENU_GAP) - POPUP_MARGIN
         if y < bounds.top() and below + popup.height() <= bounds.bottom() + 1:
             y = below
-        x = max(bounds.left(), min(x, bounds.right() + 1 - popup.width()))
+        # 按**卡面**（扣掉透明投影环 POPUP_MARGIN）水平夹取：胶囊离窗口左缘仅 8px，
+        # 小于 16px 环宽——按外框夹取会把卡面往右推 8px，导致卡面左缘与胶囊错位。
+        min_x = bounds.left() - POPUP_MARGIN
+        max_x = max(min_x, bounds.right() + 1 - popup.width() + POPUP_MARGIN)
+        x = max(min_x, min(x, max_x))
         y = max(bounds.top(), min(y, bounds.bottom() + 1 - popup.height()))
     popup.move(x, y)
 

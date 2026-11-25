@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QWidget, QPushButton
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_tooltip import (
-    TOOLTIP_FONT_SIZE, TOOLTIP_PADDING_X, TOOLTIP_PADDING_Y, TOOLTIP_RADIUS,
+    TOOLTIP_FONT_SIZE, TOOLTIP_PADDING_BOTTOM, TOOLTIP_PADDING_TOP, TOOLTIP_PADDING_X, TOOLTIP_RADIUS,
 )
 from codepulse.desktop.theme.desktop_typography import LIGHT_MUTED
 
@@ -129,11 +129,11 @@ def stylesheet(p):
        下面那条 `QFrame#providerEditor QLineEdit` 之后：两条选择器权重相同，
        后写的赢。 */
     /* 文字按钮（「获取可用模型」）：比说明文字深一档，否则读起来像禁用态。 */
-    QPushButton#providerLink { background:@panel; border:1px solid @border_strong; border-radius:8px; color:@sub; padding:4px 10px; font-size:14px; }
+    QPushButton#providerLink { background:@panel; border:1px solid @border_strong; border-radius:8px; color:@sub; padding:3px 10px 5px 10px; font-size:14px; }
     QPushButton#providerLink:hover { color:@text; }
     QPushButton#providerLink:disabled { color:@faint; }
     /* Token 档位按钮走紧凑尺寸：四个档位并排时别把整列撑到 640 以上。 */
-    QPushButton#providerTokenPreset { padding:3px 8px; font-size:12px; border-radius:8px; }
+    QPushButton#providerTokenPreset { padding:2px 8px 4px 8px; font-size:12px; border-radius:8px; }
     QFrame#providerEditor { background:@card; border:1px solid @border; border-radius:14px; }
     /* 弹窗里的表单铺满滚动区：不要卡片底色，免得窗里再套一层框。 */
     QFrame#providerEditor[providerForm="dialog"] { background:transparent; border:none; border-radius:0; }
@@ -225,17 +225,17 @@ def stylesheet(p):
     }
     QPushButton#providerAction, QPushButton#providerRevealKey {
         background:@panel; color:@text; border:1px solid @border_strong;
-        border-radius:10px; padding:8px 14px; font-size:13px;
+        border-radius:10px; padding:7px 14px 9px 14px; font-size:13px;
     }
     QPushButton#providerAction:hover, QPushButton#providerRevealKey:hover { background:@hover; }
     /* 主按钮走实心墨色（深色档自动反成浅色）：表单面板本身是灰底，
        渐变在深色档里和面板糊成一块，反而看不出这是主操作。 */
     QPushButton#providerPrimary {
         background:@text; color:@shell; border:1px solid @text;
-        border-radius:10px; padding:9px 18px; font-size:13px;
+        border-radius:10px; padding:8px 18px 10px 18px; font-size:13px;
     }
     QPushButton#providerPrimary:hover { background:@sub; border-color:@sub; }
-    QPushButton#providerPrimary:pressed { background:@muted; border-color:@muted; padding:9px 18px; }
+    QPushButton#providerPrimary:pressed { background:@muted; border-color:@muted; padding:8px 18px 10px 18px; }
     QPushButton#providerPrimary:disabled { background:@disabled; border-color:@disabled; color:@shell; }
     QPushButton#providerAction:disabled { color:@disabled; }
     QPushButton#providerDisclosure {
@@ -376,7 +376,7 @@ def stylesheet(p):
     QPushButton#settingsClearSearch:hover { background:@hover; border-color:@faint; }
     QListWidget#settingsCategories::item { border:1px solid transparent; border-radius:10px; margin:2px 0; padding:6px 10px; }
     QListWidget#settingsCategories::item:selected { background:@selected; border:1px solid transparent; color:@text; }
-    QPushButton#settingsPrimary { background:@accent; color:@primary_ink; border:1px solid @accent; padding:6px 18px; }
+    QPushButton#settingsPrimary { background:@accent; color:@primary_ink; border:1px solid @accent; padding:5px 18px 7px 18px; }
     QPushButton#settingsPrimary:hover { background:@accent_end; }
     QFrame#preferenceSection { border:0; border-top:1px solid @soft; }
     /* 通用设置与工具页的分区各自成卡片，沿用媒体引擎卡片的圆角细边。 */
@@ -387,7 +387,7 @@ def stylesheet(p):
     QFrame#typographySpecimen { background:@card; border:1px solid @border; border-radius:14px; }
     QToolTip {
         background: @text; color: @shell; border: none; border-radius: __TIP_RADIUS__px;
-        padding: __TIP_PAD_Y__px __TIP_PAD_X__px; font-size:__TIP_SIZE__px;
+        padding: __TIP_PAD_TOP__px __TIP_PAD_X__px __TIP_PAD_BOTTOM__px __TIP_PAD_X__px; font-size:__TIP_SIZE__px;
     }
     /* ── 多模态生成引擎：状态卡片 + 内联抽屉 ──────────────────────────
        两张引擎卡片沿用提供商卡片的语言（白底、@line_strong 1px 边、圆角 14），
@@ -404,11 +404,11 @@ def stylesheet(p):
     /* 方式徽标 / 复用徽标：胶囊底 + 1px 边，压在白卡片上是一层很淡的灰。 */
     QLabel#mediaEngineBadge {
         background:@wash; color:@sub; border:1px solid @line; border-radius:7px;
-        padding:1px 8px; font-size:12px;
+        padding:0px 8px 2px 8px; font-size:12px;
     }
     QLabel#mediaEngineShare {
         background:@accent_soft; color:@accent; border:1px solid @accent_soft;
-        border-radius:7px; padding:1px 8px; font-size:12px;
+        border-radius:7px; padding:0px 8px 2px 8px; font-size:12px;
     }
     QLabel#mediaEngineState { color:@muted; font-size:12px; }
     QLabel#mediaEngineState[mediaTone="ok"] { color:@positive; }
@@ -423,7 +423,7 @@ def stylesheet(p):
        出口，跟「测速」同一档视觉重量，不能抢过主按钮。 */
     QPushButton#mediaEnginePing, QPushButton#mediaEngineImport {
         background:@panel; border:1px solid @border_strong; border-radius:8px;
-        color:@muted; padding:0 10px; font-size:13px;
+        color:@muted; padding:0 10px 2px 10px; font-size:13px;
     }
     QPushButton#mediaEnginePing:hover, QPushButton#mediaEngineImport:hover {
         background:@hover; color:@text;
@@ -497,7 +497,8 @@ def stylesheet(p):
     sheet = sheet.replace("__UI_FONT_STACK_CSS__", UI_FONT_STACK_CSS)
     sheet = sheet.replace('__CHECK__', (assets / 'field-check.svg').as_posix())
     sheet = sheet.replace("__TIP_RADIUS__", str(TOOLTIP_RADIUS))
-    sheet = sheet.replace("__TIP_PAD_Y__", str(TOOLTIP_PADDING_Y))
+    sheet = sheet.replace("__TIP_PAD_TOP__", str(TOOLTIP_PADDING_TOP))
+    sheet = sheet.replace("__TIP_PAD_BOTTOM__", str(TOOLTIP_PADDING_BOTTOM))
     sheet = sheet.replace("__TIP_PAD_X__", str(TOOLTIP_PADDING_X))
     sheet = sheet.replace("__TIP_SIZE__", str(TOOLTIP_FONT_SIZE))
     for key in sorted(p, key=len, reverse=True):
