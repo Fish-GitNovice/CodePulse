@@ -4,15 +4,16 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import subprocess
-import sys
+import threading
 import time
 from urllib.error import URLError
 from urllib.request import Request, build_opener, ProxyHandler
 
 from .paths import automation_home, ensure_home
-from .spawn import detach
+from .spawn import detach, windowless_python, windows_hidden_process_kwargs
 from .errors import AutomationError
+
+_START_LOCK = threading.Lock()
 
 # service.log 以追加模式诊断自动化后台；超过这个大小就轮转一代（.log.1），
 # 常驻服务不重定向的话它会无限增长。
@@ -66,39 +67,57 @@ def _resume_legacy_scheduler(home):
     marker.unlink(missing_ok=True)
 
 
-def ensure_service(*, home=None):
-    home = ensure_home(Path(home or automation_home()))
+def _reuse_live_service(home):
     try:
         health = request('health', home, home=home, timeout=1)
     except AutomationUnavailable:
-        pass
-    else:
-        _resume_legacy_scheduler(home)
-        return health
-    executable = Path(sys.executable)
-    if os.name == 'nt' and (executable.parent / 'pythonw.exe').exists():
-        executable = executable.parent / 'pythonw.exe'
-    kwargs = ({'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS}
-              if os.name == 'nt' else {'start_new_session': True})
-    log = home / 'service.log'
-    try:
-        if log.exists() and log.stat().st_size > MAX_LOG_BYTES:
-            log.replace(home / 'service.log.1')
-    except OSError:
-        pass
-    with log.open('ab') as output:
-        detach([str(executable), '-m', 'codepulse.automation', 'serve', '--home', str(home)],
-               stdout=output, stderr=output, cwd=str(home), **kwargs)
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
+        return None
+    if health.get('scheduler_running') and not health.get('windowless_spawn'):
+        # Replace older pre-fix daemons so runner/notify spawns also stay windowless.
         try:
-            health = request('health', home, home=home, timeout=.5)
-        except AutomationUnavailable:
-            time.sleep(.1)
-        else:
-            _resume_legacy_scheduler(home)
+            request('shutdown', home, home=home, timeout=1)
+        except (AutomationUnavailable, AutomationError):
+            return None
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                request('health', home, home=home, timeout=.3)
+                time.sleep(.05)
+            except AutomationUnavailable:
+                break
+        return None
+    _resume_legacy_scheduler(home)
+    return health
+
+
+def ensure_service(*, home=None):
+    home = ensure_home(Path(home or automation_home()))
+    if health := _reuse_live_service(home):
+        return health
+    with _START_LOCK:
+        if health := _reuse_live_service(home):
             return health
-    raise AutomationUnavailable(f'自动化后台启动失败；诊断日志：{home / "service.log"}')
+        executable = windowless_python()
+        kwargs = windows_hidden_process_kwargs(detached=True)
+        log = home / 'service.log'
+        try:
+            if log.exists() and log.stat().st_size > MAX_LOG_BYTES:
+                log.replace(home / 'service.log.1')
+        except OSError:
+            pass
+        with log.open('ab') as output:
+            detach([executable, '-m', 'codepulse.automation', 'serve', '--home', str(home)],
+                   stdout=output, stderr=output, cwd=str(home), **kwargs)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            try:
+                health = request('health', home, home=home, timeout=.5)
+            except AutomationUnavailable:
+                time.sleep(.1)
+            else:
+                _resume_legacy_scheduler(home)
+                return health
+        raise AutomationUnavailable(f'自动化后台启动失败；诊断日志：{home / "service.log"}')
 
 
 def call(method, project, arguments=None, *, home=None):

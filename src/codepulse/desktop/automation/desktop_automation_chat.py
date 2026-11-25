@@ -4,64 +4,52 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QPalette
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QSizePolicy,
+    QFrame, QHBoxLayout, QLabel, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 
-from codepulse.desktop.automation.desktop_automation_ui import TaskIcon, button
+from codepulse.desktop.automation.desktop_automation_ui import (
+    TaskIcon, button, format_next_time, format_recurrence,
+)
 from codepulse.desktop.chat.desktop_chat import ChatTranscript
 from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
-from codepulse.desktop.theme.desktop_typography import text_font
+from codepulse.desktop.theme.desktop_typography import text_font, ui_px
+from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.glass import LiquidPanel, PromptEdit, button as chat_button, label
 from codepulse.glass.controls import GlassSelector, GlassSessionPopup
 from codepulse.preferences import Preferences
 from codepulse.provider_catalog import model_display_name, model_selector_labels
-from codepulse.desktop.theme import desktop_theme as theme
 
 
-WEEKDAYS = ('一', '二', '三', '四', '五', '六', '日')
+next_time = format_next_time
+recurrence = format_recurrence
 
 
-def next_time(task):
-    """Display the scheduler's actual next time in the task's zone."""
-    value = task.get('next_run_time')
+def format_run_time(value: str, timezone: str | None = None) -> str:
+    """Format an ISO run timestamp cleanly for display inside task conversation results."""
     if not value:
-        return {'paused': '已暂停', 'expired': '已到期', 'completed': '已完成',
-                'missed': '已错过'}.get(task['state'], '暂无安排')
+        return ''
     try:
         stamp = datetime.fromisoformat(value)
-        if zone := task['spec'].get('timezone'):
-            stamp = stamp.astimezone(ZoneInfo(zone))
-        return f'{stamp.month}月{stamp.day}日 · 星期{WEEKDAYS[stamp.weekday()]} {stamp:%H:%M}'
+        if timezone:
+            stamp = stamp.astimezone(ZoneInfo(timezone))
+        return stamp.strftime('%Y-%m-%d %H:%M')
     except (ValueError, KeyError):
-        return value
-
-
-def recurrence(spec):
-    if spec.get('trigger') == 'interval':
-        return f"每 {spec['seconds'] // 60} 分钟"
-    if spec.get('trigger') == 'date':
-        return '一次性任务'
-    parts = spec.get('cron', '').split()
-    if len(parts) == 5:
-        minute, hour, day, month, week = parts
-        if minute.isdigit() and hour.isdigit() and day == month == '*':
-            prefix = '每天' if week == '*' else ('每周' + WEEKDAYS[int(week)]
-                                                if week.isdigit() and int(week) < 7 else '按计划')
-            return f'{prefix} {int(hour):02d}:{int(minute):02d}'
-    return '按计划执行'
+        return value[:16].replace('T', ' ')
 
 
 class TaskConversation(QWidget):
     permission_requested = Signal(str)
 
-    def __init__(self, edit, mutate, send, host):
+    def __init__(self, edit, mutate, send, host, back=None):
         super().__init__()
         self.task_id = None
+        self.task_state = None
         self.drafts = {}
         self.model_choices = {}
         self.host = host
@@ -70,33 +58,66 @@ class TaskConversation(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        header = QHBoxLayout()
-        header.setContentsMargins(24, 16, 20, 16)
+
+        header_bar = QWidget(objectName='taskDetailHeader')
+        header = QHBoxLayout(header_bar)
+        header.setContentsMargins(ui_px(20), ui_px(12), ui_px(20), ui_px(12))
+        header.setSpacing(ui_px(10))
+
+        self.back_button = button('‹  全部任务', back or (lambda: None), 'taskBackLink')
+        self.back_button.setFont(ui_font(13, 500))
+        self.back_button.setAccessibleName('返回任务列表')
+        header.addWidget(self.back_button)
+
+        sep = QFrame(objectName='taskCardDivider')
+        sep.setFixedSize(1, ui_px(16))
+        header.addWidget(sep)
+
         self.title = label('', font_size=16)
         self.title.setMinimumWidth(0)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header.addWidget(self.title, 1)
+
+        self.state_pill = QLabel('', objectName='hubStatusPill')
+        self.state_pill.setFont(ui_font(12, 500))
+        header.addWidget(self.state_pill)
+
+        self.toggle_button = button('暂停', lambda: mutate('resume' if self.task_state == 'paused' else 'pause'), 'taskCardAction')
+        self.toggle_button.setFont(ui_font(12, 500))
+        header.addWidget(self.toggle_button)
+
+        self.run_now_button = button('立即执行', lambda: mutate('run_now'), 'taskCardAction')
+        self.run_now_button.setFont(ui_font(12, 500))
+        header.addWidget(self.run_now_button)
+
+        self.edit_button = button('编辑', edit, 'taskCardAction')
+        self.edit_button.setFont(ui_font(12, 500))
+        header.addWidget(self.edit_button)
+
         self._action_popup = None
         self.action_controls = {}
         settings_action = QAction('任务设置', self)
         settings_action.triggered.connect(edit)
         self._menu_actions = [settings_action, None]
-        for title, action in [('暂停', 'pause'), ('恢复', 'resume'), ('续做上次任务', 'continue_run'), ('立即执行', 'run_now'), ('删除', 'delete')]:
+        for title, action in [('暂停', 'pause'), ('恢复', 'resume'), ('续做上次任务', 'continue_run'),
+                              ('立即执行', 'run_now'), ('删除', 'delete')]:
             control = QAction(title, self)
             control.triggered.connect(lambda _checked=False, key=action: mutate(key))
-            # 删除任务不可逆，菜单里单独标红（`_show_actions` 读这个标记）。
             control.setProperty('dangerAction', action == 'delete')
             self.action_controls[action] = control
             self._menu_actions.append(control)
-        self.more = button('⋯', self._show_actions, 'taskFlat')
+
+        self.more = button('⋯', self._show_actions, 'taskCardIconBtn')
+        self.more.setFixedSize(ui_px(30), ui_px(28))
         self.more.setAccessibleName('任务操作')
         self.more.popup_toggle = PopupToggle.attach(
             self.more, lambda: popup_open(self._action_popup), self._dismiss_actions)
         header.addWidget(self.more)
-        root.addLayout(header)
+        root.addWidget(header_bar)
+
         lane = QWidget()
         outer = QHBoxLayout(lane)
-        outer.setContentsMargins(24, 24, 24, 24)
+        outer.setContentsMargins(24, 20, 24, 20)
         outer.addStretch(1)
         self.transcript = self.scroll = ChatTranscript()
         self.transcript.project = host.project
@@ -109,11 +130,12 @@ class TaskConversation(QWidget):
         self.confirmation_message = self.transcript.start_message('assistant', historical=True, literal=True)
         self.prompt = self.user_message.body
         self.confirmation = self.confirmation_message.body
+
         card = QFrame(objectName='taskSettingRow')
         row = QHBoxLayout(card)
         row.setContentsMargins(16, 14, 16, 14)
         row.setSpacing(14)
-        row.addWidget(TaskIcon('clock', 28))
+        row.addWidget(TaskIcon('task_pulse', 22, 'ink_soft'))
         text = QVBoxLayout()
         self.card_title = label('', font_size=14)
         self.card_title.setWordWrap(True)
@@ -122,15 +144,19 @@ class TaskConversation(QWidget):
         text.addWidget(self.card_title)
         text.addWidget(self.next_run)
         row.addLayout(text, 1)
-        self.open_button = button('打开', edit)
+        self.open_button = button('修改配置', edit, 'taskCardAction')
+        self.open_button.setFont(ui_font(12, 500))
+        self._style_open_button()
         row.addWidget(self.open_button)
         self.confirmation_message.column_layout.insertWidget(
             self.confirmation_message.column_layout.indexOf(self.confirmation_message.footer_slot), card)
+
         self.results_message = self.transcript.start_message('assistant', historical=True, literal=True)
         self.results = self.results_message.body
         outer.addWidget(self.transcript, 100)
         outer.addStretch(1)
         root.addWidget(lane, 1)
+
         bottom = QHBoxLayout()
         bottom.setContentsMargins(24, 8, 24, 20)
         bottom.addStretch(1)
@@ -155,9 +181,8 @@ class TaskConversation(QWidget):
         self.input.viewport().setAcceptDrops(False)
         self.input.textChanged.connect(self.draft_changed)
         compose.addWidget(self.input)
+
         toolbar = QHBoxLayout()
-        # 权限档与模型选择都用普通聊天输入栏的同款组件：同字体、同扁平画法、
-        # 「完全访问」同强调色——任务详情和会话页看上去必须是同一根输入栏。
         from codepulse.desktop.chat.desktop_permissions import PERMISSION_CHOICES, PERMISSION_SHORT_TITLES
         self.permission = GlassSelector("工具权限")
         self.permission.setProperty("composerFlat", True)
@@ -168,11 +193,13 @@ class TaskConversation(QWidget):
         self.permission.currentIndexChanged.connect(self._permission_picked)
         toolbar.addWidget(self.permission)
         toolbar.addStretch(1)
+
         self.model = ModelReasoningSelector()
         self.model.setProperty("composerFlat", True)
         self.model.setFont(text_font(15))
         self.model.currentIndexChanged.connect(self.model_changed)
         toolbar.addWidget(self.model)
+
         self.send_button = chat_button('↑', send, 'send', 34)
         self.send_button.setFixedHeight(34)
         self.send_button.setAccessibleName('保存补充要求')
@@ -181,9 +208,38 @@ class TaskConversation(QWidget):
         bottom.addWidget(composer, 100)
         bottom.addStretch(1)
         root.addLayout(bottom)
+
+        self._state_pill_tone = ('hover', 'ink_soft')
         self.apply_appearance(getattr(host, '_appearance_preferences', None)
                               or getattr(host, 'preferences', None) or Preferences())
         self.sync_ready()
+
+    def _style_open_button(self):
+        theme.style_widget(self.card_title, 'color:@ink; background:transparent; border:0;')
+        theme.style_widget(self.next_run, 'color:@muted; background:transparent; border:0;')
+        theme.style_widget(
+            self.open_button,
+            'QPushButton#taskCardAction { background:transparent; color:@ink_soft; border:1px solid @border_strong;'
+            ' border-radius:8px; padding:5px 12px; font-size:12px; }'
+            'QPushButton#taskCardAction:hover { background:@hover; border-color:@focus; color:@ink; }'
+            'QPushButton#taskCardAction:disabled { color:@muted; }',
+        )
+
+    def refresh_theme(self):
+        self._style_open_button()
+        tone = getattr(self, '_state_pill_tone', ('hover', 'ink_soft'))
+        theme.style_widget(
+            self.state_pill,
+            f'QLabel#hubStatusPill {{ background:@{tone[0]}; color:@{tone[1]};'
+            ' border-radius:10px; padding:3px 10px; font-size:12px; }}',
+        )
+        prefs = (getattr(self.host, '_appearance_preferences', None)
+                 or getattr(self.host, 'preferences', None) or Preferences())
+        self.apply_appearance(prefs, None, live=False)
+        for message in self.transcript.messages:
+            message._appearance_signature = None
+            message._row_style_signature = None
+        self.transcript._apply_messages_held(self.transcript.messages, prefs, None)
 
     def _dismiss_actions(self):
         if popup_open(self._action_popup):
@@ -205,10 +261,8 @@ class TaskConversation(QWidget):
             action.enabledChanged.connect(row.setEnabled)
         corner = self.more.mapToGlobal(QPoint(self.more.width(), self.more.height()))
         bounds = self.more.screen().availableGeometry()
-        # 卡面右缘对齐按钮右缘、卡面顶缘离按钮底 5px：坐标按窗口矩形算，先
-        # 补偿弹窗自带的 POPUP_MARGIN 透明投影环。
-        menu.move(max(bounds.left(), min(corner.x()-menu.width()+POPUP_MARGIN, bounds.right()-menu.width()+1)),
-                  max(bounds.top(), min(corner.y()+5-POPUP_MARGIN, bounds.bottom()-menu.height()+1)))
+        menu.move(max(bounds.left(), min(corner.x() - menu.width() + POPUP_MARGIN, bounds.right() - menu.width() + 1)),
+                  max(bounds.top(), min(corner.y() + 5 - POPUP_MARGIN, bounds.bottom() - menu.height() + 1)))
         menu.show()
 
     def hideEvent(self, event):
@@ -222,11 +276,13 @@ class TaskConversation(QWidget):
             size, family = preferences.chat_font_size, preferences.chat_font_family
             self.input.setProperty("codepulseAbsoluteTypography", True)
             self.input.setFont(text_font(size, family=family, scaled=False))
-            theme.style_widget(self.input,
+            theme.style_widget(
+                self.input,
                 'QPlainTextEdit { background:transparent; color:@ink; border:0; padding:0;'
                 ' selection-background-color:@text_selection; selection-color:@ink;'
                 f' font-family:{typography.font_css(family)}; font-size:{size}px;'
-                f' font-weight:{typography.font_weight(family)}; }}')
+                f' font-weight:{typography.font_weight(family)}; }}',
+            )
             palette = self.input.palette()
             palette.setColor(QPalette.ColorRole.PlaceholderText, theme.token_color('faint'))
             self.input.setPalette(palette)
@@ -247,14 +303,19 @@ class TaskConversation(QWidget):
             self.permission_requested.emit(mode)
 
     def sync_ready(self):
+        ready = bool(self.task_id) and not self.busy
         self.send_button.setEnabled(bool(self.task_id and self.input.toPlainText().strip()) and not self.busy)
-        self.open_button.setEnabled(bool(self.task_id) and not self.busy)
-        self.permission.setEnabled(bool(self.task_id) and not self.busy)
+        self.open_button.setEnabled(ready)
+        self.edit_button.setEnabled(ready)
+        self.run_now_button.setEnabled(ready)
+        self.toggle_button.setEnabled(ready and self.task_state in {'active', 'paused'})
+        self.permission.setEnabled(ready)
 
     def display(self, task, runs, providers, states, run_states):
         task_id, spec = task['id'], task['spec']
         changed = task_id != self.task_id
         self.task_id = task_id
+        self.task_state = task['state']
         if changed:
             self.input.setPlainText(self.drafts.get(task_id, ''))
             self.scroll.verticalScrollBar().setValue(0)
@@ -269,9 +330,9 @@ class TaskConversation(QWidget):
             self.model.clear()
             for provider in providers:
                 self.model.add_provider(provider, data=(provider.name, provider.model,
-                                                       source['model_scope'], source['model_config_path']))
+                                                        source['model_scope'], source['model_config_path']))
             preferred = self.model_choices.get(task_id, (policy.get('provider_name'), policy.get('provider_model'),
-                                                         policy.get('model_scope', ''), policy.get('model_config_path', '')))
+                                                          policy.get('model_scope', ''), policy.get('model_config_path', '')))
             index = next((index for index in range(self.model.count())
                           if tuple(self.model.itemData(index)) == tuple(preferred)), -1)
             if index < 0 and all(preferred[:2]):
@@ -290,6 +351,20 @@ class TaskConversation(QWidget):
         self.permission.blockSignals(False)
         self.permission.setVisible(spec['kind'] == 'agent')
         self.title.setText(spec['name'])
+
+        state_text = states.get(task['state'], task['state'])
+        self.state_pill.setText(state_text)
+        tone = {'active': ('positive_soft', 'positive'), 'paused': ('hover', 'muted'),
+                'missed': ('danger_soft', 'danger'), 'expired': ('warning_soft', 'warning'),
+                'completed': ('positive_soft', 'positive')}.get(task['state'], ('hover', 'ink_soft'))
+        self._state_pill_tone = tone
+        theme.style_widget(
+            self.state_pill,
+            f'QLabel#hubStatusPill {{ background:@{tone[0]}; color:@{tone[1]};'
+            ' border-radius:10px; padding:3px 10px; font-size:12px; }}',
+        )
+        self.toggle_button.setText('恢复' if task['state'] == 'paused' else '暂停')
+
         key = repr((task_id, spec, task['state'], task.get('next_run_time'),
                     task.get('created'), task.get('updated'), runs))
         if key != self.rendered:
@@ -297,17 +372,14 @@ class TaskConversation(QWidget):
             self.card_title.setText(spec['name'])
             timing = next_time(task)
             self.next_run.setText(recurrence(spec) + ' · ' + timing)
-            state = states.get(task['state'], task['state'])
-            prefix = '已设置' if task['state'] == 'active' else state
+            prefix = '已设置' if task['state'] == 'active' else state_text
             confirmation = (f'{prefix}：{recurrence(spec)}，按你的要求执行任务。\n'
                             + ('下次执行：' + timing if task.get('next_run_time') else timing))
             lines = []
             for run in reversed(runs):
-                lines.extend([run_states.get(run['status'], run['status']) + ' · ' + run.get('started', ''),
-                              run.get('result', '') or '执行中，结果完成后保存在此处。', ''])
-            # 无人值守没人看过程区：执行记录里存下的成品路径在这里摆成卡片，标注带上
-            # 执行时间——多次执行产出的同名文件才分得清是哪一次的。卡片取最新的在前，
-            # 面板只展示四张，翻旧任务时最先看到的应该是最近一次的成果。
+                started = format_run_time(run.get('started', ''), spec.get('timezone'))
+                header_line = ' · '.join(part for part in (run_states.get(run['status'], run['status']), started) if part)
+                lines.extend([header_line, run.get('result', '') or '执行中，结果完成后保存在此处。', ''])
             entries = []
             for run in runs:
                 when = (run.get('started') or '')[:16].replace('T', ' ')
@@ -333,4 +405,7 @@ class TaskConversation(QWidget):
                 elif self.transcript.rows.indexOf(self.results_message) < 0:
                     self.transcript.rows.addWidget(self.results_message)
             self.results_message.setVisible(bool(runs))
+        if changed:
+            self.scroll.verticalScrollBar().setValue(0)
+            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
         self.sync_ready()

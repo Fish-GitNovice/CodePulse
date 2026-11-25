@@ -6,9 +6,36 @@ notify 与 ensure_service 都是 Popen 之后即不管：没有人 wait，POSIX 
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import subprocess
+import sys
 
 _RECENT: list[subprocess.Popen] = []
+
+
+def windowless_python() -> str:
+    """Prefer pythonw.exe on Windows so background tasks never allocate a console."""
+    executable = Path(sys.executable)
+    if os.name == 'nt' and executable.name.lower() != 'pythonw.exe':
+        candidate = executable.with_name('pythonw.exe')
+        if candidate.exists():
+            return str(candidate)
+    return str(executable)
+
+
+def windows_hidden_process_kwargs(*, detached: bool = False) -> dict:
+    """Return Popen/run kwargs that suppress console windows on Windows."""
+    if os.name != 'nt':
+        return {'start_new_session': True} if detached else {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS (mutually exclusive in Win32).
+    flags = subprocess.CREATE_NO_WINDOW
+    if detached:
+        flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+    return {'creationflags': flags, 'startupinfo': startupinfo}
 
 
 def _reap() -> None:

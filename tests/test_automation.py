@@ -752,3 +752,38 @@ def test_unattended_run_excludes_project_skills_outside_the_trust_gate(tmp_path,
                                skill_trust.skill_fingerprint(parsed))
     run_once()
     assert 'deploy' in seen['system']
+
+
+def test_ensure_service_upgrades_pre_windowless_daemon(tmp_path, monkeypatch):
+    from codepulse.automation import client
+
+    home = tmp_path / 'upgrade'
+    calls = []
+    alive = [True]
+
+    def fake_request(method, project, arguments=None, *, home=None, timeout=60):
+        calls.append(method)
+        if method == 'health':
+            if alive[0]:
+                return {'status': 'ok', 'pid': 999, 'scheduler_running': True}
+            raise client.AutomationUnavailable('stopped')
+        if method == 'shutdown':
+            alive[0] = False
+            return {'status': 'ok'}
+        raise AssertionError(method)
+
+    spawned = []
+    monkeypatch.setattr(client, 'request', fake_request)
+    monkeypatch.setattr(client, 'detach', lambda cmd, **_kw: spawned.append(cmd))
+
+    def fake_request_after(method, project, arguments=None, *, home=None, timeout=60):
+        if spawned and method == 'health':
+            return {'status': 'ok', 'pid': 1000, 'scheduler_running': True, 'windowless_spawn': True}
+        return fake_request(method, project, arguments, home=home, timeout=timeout)
+
+    monkeypatch.setattr(client, 'request', fake_request_after)
+    result = ensure_service(home=home)
+    assert result['pid'] == 1000
+    assert result['windowless_spawn'] is True
+    assert 'shutdown' in calls
+    assert len(spawned) == 1

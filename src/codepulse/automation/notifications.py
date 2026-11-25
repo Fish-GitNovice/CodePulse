@@ -6,18 +6,15 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .spawn import detach
+from .spawn import detach, windowless_python, windows_hidden_process_kwargs
 
 
 def notify(home, run_id):
     if os.environ.get('CODEPULSE_DISABLE_NOTIFICATIONS') == '1':
         return
-    executable = Path(sys.executable)
-    if os.name == 'nt' and (executable.parent / 'pythonw.exe').exists():
-        executable = executable.parent / 'pythonw.exe'
     try:
-        detach([str(executable), '-m', 'codepulse.automation', 'notify', '--home', str(home), '--run-id', run_id],
-               **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}))
+        detach([windowless_python(), '-m', 'codepulse.automation', 'notify', '--home', str(home), '--run-id', run_id],
+               **windows_hidden_process_kwargs(detached=True))
     except OSError:
         pass  # Delivery may be disabled by the OS; the completed run is persisted.
 

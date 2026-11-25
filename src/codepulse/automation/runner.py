@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import logging
 import os
 import signal
 from pathlib import Path
@@ -12,6 +13,7 @@ import sys
 from filelock import FileLock, Timeout
 
 from ..child_env import config_search_paths, task_environment
+from .spawn import windowless_python, windows_hidden_process_kwargs
 from .store import Store
 from .notifications import notify
 
@@ -54,18 +56,18 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     # 否则"key 只写在 ~/.codepulse/config.yaml"的用法会静默失败。
                     with logfile.open('wb') as output:
                         process = subprocess.Popen(
-                            [sys.executable, '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
+                            [windowless_python(), '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
                              '--task-id', task_id, '--run-id', run_id] + (['--resume-from', resume_from] if resume_from else []),
                             cwd=task['project'], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                             env=task_environment(config_search_paths(task['project'])),
-                            **({'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {'start_new_session': True}),
+                            **windows_hidden_process_kwargs(detached=True),
                         )
                         try:
                             process.wait(timeout=spec.get('timeout_seconds', 300))
                         except subprocess.TimeoutExpired:
                             if os.name == 'nt':
                                 subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
-                                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+                                               **windows_hidden_process_kwargs(), timeout=10)
                             else:
                                 os.killpg(process.pid, signal.SIGKILL)
                             process.kill()
@@ -254,4 +256,4 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
                 else:
                     await close_provider(resource)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("关闭后台任务资源失败", exc_info=True)

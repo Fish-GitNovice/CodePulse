@@ -1,35 +1,60 @@
-"""Two-column task workspace: an introductory gallery and a real creation form."""
+"""Clean, monochrome CodePulse automation hub and task editor."""
 from __future__ import annotations
 
-from PySide6.QtCore import QDateTime, QPointF, QTime, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
+from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRectF, QTime, Qt, Signal
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QDateTimeEdit, QFrame, QGridLayout, QHBoxLayout, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
-    QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QDateTimeEdit, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
+from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
 from codepulse.glass import label
+from codepulse.glass.controls import GlassSessionPopup
 from codepulse.provider_catalog import model_display_name, model_selector_labels
+
+
+WEEKDAYS = ('一', '二', '三', '四', '五', '六', '日')
+
+AUTOMATION_ICONS = {
+    'task_pulse': '<path d="M2.5 12h4.2l2.3-5.8 3.6 11.6 2.6-5.8h6.3"/>',
+    'task_shield': (
+        '<path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.6 7.5 9.8 4.3-1.2 7.5-5.2 7.5-9.8V6L12 3Z"/>'
+        '<path d="m9 12 2.2 2.2 4-4.2"/>'
+    ),
+    'task_doc': (
+        '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/>'
+        '<path d="M14 3v5h5M9 13h6M9 17h4"/>'
+    ),
+    'task_break': (
+        '<path d="M4 10h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5v-5Z"/>'
+        '<path d="M16 11h2.2a2.3 2.3 0 0 1 0 4.6H16M7 4.5c0 1.2 1 1.5 1 2.7M11 4.5c0 1.2 1 1.5 1 2.7"/>'
+    ),
+}
+
+
+def _ensure_icons():
+    from codepulse.desktop.workspace.desktop_workspace import ICONS
+    for key, path in AUTOMATION_ICONS.items():
+        if key not in ICONS:
+            ICONS[key] = path
 
 
 def button(text, callback, name=''):
     control = QPushButton(text)
-    control.setObjectName(name)
+    if name:
+        control.setObjectName(name)
     control.setCursor(Qt.CursorShape.PointingHandCursor)
     control.clicked.connect(callback)
     return control
-
-
-class TaskListDelegate(QStyledItemDelegate):
-    """Paint selection behind the explicit two-label row, without duplicate text."""
-    def paint(self, painter, option, index):
-        option = QStyleOptionViewItem(option)
-        self.initStyleOption(option, index)
-        option.text = ''
-        option.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, option, painter, option.widget)
 
 
 def paint_chevron(widget, x, *, expanded=False):
@@ -45,56 +70,185 @@ class TaskDateTimeEdit(QDateTimeEdit):
     def paintEvent(self, event):
         super().paintEvent(event)
         if 'y' in self.displayFormat():
-            paint_chevron(self, self.width() - 13)
+            paint_chevron(self, self.width() - 12)
 
 
 class AdvancedButton(QPushButton):
     def __init__(self, callback):
-        super().__init__('高级')
+        super().__init__('高级 · 模型与推理')
         self.setObjectName('taskFlat')
         self.setCheckable(True)
-        self.setMinimumWidth(82)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clicked.connect(callback)
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        paint_chevron(self, self.width() - 17, expanded=self.isChecked())
+        paint_chevron(self, self.width() - 14, expanded=self.isChecked())
 
 
 class TaskIcon(QWidget):
-    def __init__(self, symbol, size=24):
+    def __init__(self, symbol, size=20, color_token='ink_soft'):
         super().__init__()
         self.symbol = symbol
-        self.setFixedSize(size, size)
+        self.color_token = color_token
+        self.setFixedSize(ui_px(size), ui_px(size))
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def paintEvent(self, event):
-        from codepulse.desktop.workspace.desktop_workspace import ICONS, icon
-        ICONS.update({
-            'task_book': '<path d="M12 5c-3-2-7-2-9-1v15c3-1 6-1 9 1 3-2 6-2 9-1V4c-2-1-6-1-9 1v15"/>',
-            'task_price': '<path d="M3 4h9l9 9-8 8-10-10V4Z"/><circle cx="7.5" cy="8" r="1"/>',
-            'task_music': '<path d="M9 18V5l11-2v13M9 8l11-2"/><ellipse cx="6" cy="18" rx="3" ry="2"/><ellipse cx="17" cy="16" rx="3" ry="2"/>',
-            'task_meal': '<path d="M4 3v6c0 3 6 3 6 0V3M7 3v18M20 21V3c-5 1-6 10 0 10"/>',
-            'task_sleep': '<path d="M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z"/>',
-            'task_plane': '<path d="m22 2-7 20-4-9-9-4 20-7ZM11 13l6-6"/>',
-        })
+        from codepulse.desktop.workspace.desktop_workspace import paint_icon
+        _ensure_icons()
         with QPainter(self) as painter:
-            icon(self.symbol, theme.token('ink_soft'), self.devicePixelRatioF(), self.width()).paint(painter, self.rect())
+            paint_icon(painter, self.symbol, theme.token(self.color_token), QRectF(self.rect()))
 
 
+class PulseSwitch(QCheckBox):
+    """Native-accessible switch using the workbench's shared switch painting."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(ui_px(36), ui_px(20))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hovered = False
+
+    def _set_hovered(self, hovered):
+        if self._hovered != hovered:
+            self._hovered = hovered
+            self.update()
+
+    def enterEvent(self, event):
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hovered(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self._set_hovered(False)
+        return super().event(event)
+
+    def hitButton(self, point):
+        return self.rect().contains(point)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            theme.paint_switch(
+                painter,
+                QRectF(1, 1, self.width() - 2, self.height() - 2),
+                self.isChecked(),
+                hover=self._hovered,
+                muted=not self.isEnabled(),
+            )
+
+
+# CodePulse workspace-aligned scenario presets:
+# (symbol, category, name, summary, prompt, trigger, schedule_spec, schedule_label, kind)
 TEMPLATES = (
-    ('task_book', '找些周末读物', '每周六，为我推荐一篇值得一读的文章。', '0 9 * * 5', 'agent'),
-    ('task_price', '价格提醒', '每天查看关注商品的价格，整理价格变化。', '0 9 * * *', 'agent'),
-    ('task_music', '查找演出', '每周查找我所在城市的音乐演出。', '0 10 * * 4', 'agent'),
-    ('task_meal', '每周饮食计划', '规划下一周的餐食，并列出食材采购清单。', '0 10 * * 6', 'agent'),
-    ('task_sleep', '睡眠提醒', '该放下手机、准备休息了。', '0 22 * * *', 'reminder'),
-    ('task_plane', '为旅行搜索航班', '查询旅行航班并整理价格。', '0 9 * * *', 'agent'),
+    (
+        'changes',
+        '研发',
+        '代码变更日报',
+        '总结当日 Git 提交、改动文件与待办事项。',
+        '每天梳理当前工作区的 Git 提交记录、未暂存改动和待处理 TODO，按模块整理一份简明变更日报，重点标注潜在风险或遗漏测试。',
+        'cron',
+        '30 18 * * *',
+        '每天 18:30',
+        'agent',
+    ),
+    (
+        'terminal',
+        '研发',
+        '测试与构建巡检',
+        '运行项目测试与检查，汇总失败堆栈。',
+        '运行当前项目核心测试与 lint 检查；若全部通过只输出简报，若出现失败则定位具体用例、错误堆栈和最近相关改动。',
+        'cron',
+        '0 9 * * *',
+        '每天 09:00',
+        'agent',
+    ),
+    (
+        'task_shield',
+        '研发',
+        '依赖与安全检查',
+        '排查过期依赖与安全公告，提供升级建议。',
+        '每周检查项目依赖清单（pyproject.toml / package.json 等），排查过期包、版本冲突与已知安全公告，按优先级输出升级建议清单。',
+        'cron',
+        '30 9 * * 0',
+        '每周一 09:30',
+        'agent',
+    ),
+    (
+        'browser',
+        '追踪',
+        '技术动态早报',
+        '检索关注领域的开源更新与技术文章摘要。',
+        '检索最近 24 小时内 AI 工程、开发工具或你关注领域的高质量开源更新与技术文章，筛选 3-5 条并附上来源链接和核心要点。',
+        'cron',
+        '30 8 * * *',
+        '每天 08:30',
+        'agent',
+    ),
+    (
+        'task_doc',
+        '研发',
+        '文档同步检查',
+        '核对 README 与近期代码改动，提示过时内容。',
+        '对比近期源码结构、CLI 参数或配置项变化，检查 README 和 docs 中是否存在过时描述，并列出工作区可清理的临时产物。',
+        'cron',
+        '0 17 * * 4',
+        '每周五 17:00',
+        'agent',
+    ),
+    (
+        'task_break',
+        '节律',
+        '专注休息提醒',
+        '提醒离开屏幕远眺放松、补充水分。',
+        '已经连续专注编码一小时了：请起身活动肩颈、远眺放松眼睛 2 分钟，顺便喝一杯水。',
+        'interval',
+        60,
+        '每 60 分钟',
+        'reminder',
+    ),
 )
 
-WEEKEND_PROMPT = ('每周六，帮我找一篇最近两周内发表、可免费阅读的优秀文章或随笔。'
-                  '根据你对我兴趣的了解来挑选，或在科学、文化和历史三个主题之间轮换。'
-                  '附上发布日期、原文链接、预计阅读时长和推荐理由，尽量避免重复推荐。')
+
+def format_next_time(task):
+    """Display the scheduler's actual next time in the task's zone."""
+    value = task.get('next_run_time')
+    if not value:
+        return {'paused': '已暂停', 'expired': '已到期', 'completed': '已完成',
+                'missed': '已错过'}.get(task['state'], '暂无安排')
+    try:
+        stamp = datetime.fromisoformat(value)
+        if zone := task['spec'].get('timezone'):
+            stamp = stamp.astimezone(ZoneInfo(zone))
+        return f'{stamp.month}月{stamp.day}日 · 星期{WEEKDAYS[stamp.weekday()]} {stamp:%H:%M}'
+    except (ValueError, KeyError):
+        return value
+
+
+def format_recurrence(spec):
+    if spec.get('trigger') == 'interval':
+        mins = max(1, spec['seconds'] // 60)
+        if mins % 60 == 0 and mins >= 60:
+            return f'每 {mins // 60} 小时'
+        return f'每 {mins} 分钟'
+    if spec.get('trigger') == 'date':
+        return '一次性'
+    parts = spec.get('cron', '').split()
+    if len(parts) == 5:
+        minute, hour, day, month, week = parts
+        if minute.isdigit() and hour.isdigit() and day == month == '*':
+            prefix = '每天' if week == '*' else ('每周' + WEEKDAYS[int(week)]
+                                                if week.isdigit() and int(week) < 7 else '按计划')
+            return f'{prefix} {int(hour):02d}:{int(minute):02d}'
+    return 'Cron'
 
 
 def scroll_page():
@@ -108,202 +262,835 @@ def scroll_page():
     return scroll, body
 
 
-class TaskGallery(QWidget):
-    def __init__(self, choose):
-        super().__init__()
-        # Allow the scroll area to shrink to the current layout minimum instead
-        # of retaining a taller size hint from the previous single-column layout.
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(28, 32, 28, 32)
-        outer.addStretch(1)
-        content = self.inner = QWidget()
-        content.setMaximumWidth(820)
-        column = QVBoxLayout(content)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(14)
-        column.addWidget(TaskIcon('clock', 54), 0, Qt.AlignmentFlag.AlignHCenter)
-        title = label('安排任务', font_size=23)
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        column.addWidget(title)
-        hint = label('让 CodePulse 定期处理任务，在需要时提醒你。', 'taskMuted', font_size=14)
-        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint.setWordWrap(True)
-        column.addWidget(hint)
-        column.addSpacing(22)
-        self.grid = QGridLayout()
-        self.grid.setSpacing(16)
-        self.cards = []
-        for index, (symbol, name, prompt, _cron, _kind) in enumerate(TEMPLATES):
-            card = QPushButton()
-            card.setObjectName('taskTemplate')
-            card.setAccessibleName(name)
-            card.setCursor(Qt.CursorShape.PointingHandCursor)
-            card.setMinimumHeight(98)
-            row = QHBoxLayout(card)
-            row.setContentsMargins(20, 18, 20, 18)
-            row.setSpacing(16)
-            row.addWidget(TaskIcon(symbol))
-            text = QVBoxLayout()
-            heading = label(name, font_size=16)
-            detail = label(prompt, 'taskMuted', font_size=13)
-            for widget in (heading, detail):
-                widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-                widget.setWordWrap(True)
-                text.addWidget(widget)
-            row.addLayout(text, 1)
-            card.clicked.connect(lambda _=False, i=index: choose(i))
-            self.cards.append(card)
-        column.addLayout(self.grid)
-        centered = QHBoxLayout()
-        centered.addStretch(1)
-        centered.addWidget(content, 100)
-        centered.addStretch(1)
-        outer.addLayout(centered)
-        outer.addStretch(1)
-        self.columns = 0
-        self.reflow()
+@contextmanager
+def suspend_updates(widget: QWidget | None):
+    """Pause repaints only when the widget is currently paintable so nested calls stay safe."""
+    if widget is None or not widget.updatesEnabled():
+        yield
+        return
+    widget.setUpdatesEnabled(False)
+    try:
+        yield
+    finally:
+        widget.setUpdatesEnabled(True)
 
-    def reflow(self):
-        columns = 2 if self.width() >= 660 else 1
-        if columns == self.columns:
+
+def _paint_card_surface(widget: QFrame, painter: QPainter, *, hovered: bool, hover_fill: str) -> None:
+    """Paint an automation card with a crisp outer border in standard and animation modes."""
+    radius = ui_px(14)
+    if not theme.paint_animation_surface(widget, painter, widget.rect(), radius, hover=hovered):
+        fill = hover_fill if hovered else 'sheet'
+        theme.paint_surface(painter, widget.rect(), radius, fill=fill, border='border_strong')
+
+
+class TemplateCard(QFrame):
+    """Minimal monochrome scenario card matching CodePulse's workbench surfaces."""
+
+    clicked = Signal()
+
+    def __init__(self, index, spec, choose, parent=None):
+        super().__init__(parent)
+        symbol, category, name, summary, _prompt, _trigger, _val, schedule_label, _kind = spec
+        self.index = index
+        self.category = category
+        self.search_text = f'{name} {summary} {category} {schedule_label}'.casefold()
+        self._hovered = False
+        self.setObjectName('taskTemplateCard')
+        self.setAccessibleName(name)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setMinimumHeight(ui_px(92))
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(ui_px(18), ui_px(16), ui_px(18), ui_px(16))
+        row.setSpacing(ui_px(14))
+
+        row.addWidget(TaskIcon(symbol, 20, 'ink_soft'), 0, Qt.AlignmentFlag.AlignTop)
+
+        text = QVBoxLayout()
+        text.setSpacing(ui_px(5))
+        top = QHBoxLayout()
+        top.setSpacing(ui_px(8))
+        title = QLabel(name, objectName='taskCardTitle')
+        title.setFont(ui_font(14, 600))
+        top.addWidget(title, 1)
+
+        sched = QLabel(schedule_label, objectName='taskFaint')
+        sched.setFont(ui_font(12, 400))
+        top.addWidget(sched)
+        text.addLayout(top)
+
+        desc = QLabel(summary, objectName='taskCardSummary')
+        desc.setFont(ui_font(13, 400))
+        desc.setWordWrap(True)
+        text.addWidget(desc)
+        row.addLayout(text, 1)
+
+        for child in self.findChildren(QLabel):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.clicked.connect(lambda: choose(self.index))
+
+    def _set_hovered(self, hovered):
+        if self._hovered != hovered:
+            self._hovered = hovered
+            self.update()
+
+    def enterEvent(self, event):
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hovered(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self._set_hovered(False)
+        return super().event(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            _paint_card_surface(self, painter, hovered=self._hovered, hover_fill='hover')
+
+
+class TaskCard(QFrame):
+    """Minimal monochrome scheduled task card with inline switch and run status."""
+
+    def __init__(self, task, runs, *, on_open, on_toggle, on_run_now, on_edit, on_continue, on_delete, parent=None):
+        super().__init__(parent)
+        self.task = task
+        self.task_id = task['id']
+        self.runs = runs
+        self._hovered = False
+        self._action_popup = None
+        self.on_open = on_open
+        self.on_toggle = on_toggle
+        self.on_run_now = on_run_now
+        self.on_edit = on_edit
+        self.on_continue = on_continue
+        self.on_delete = on_delete
+
+        spec = task['spec']
+        state = task['state']
+        is_agent = spec.get('kind', 'agent') == 'agent'
+        self.search_text = f"{spec.get('name', '')} {spec.get('prompt', '')}".casefold()
+
+        self.setObjectName('pulseTaskCard')
+        self.setAccessibleName(spec.get('name', ''))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(ui_px(18), ui_px(15), ui_px(18), ui_px(13))
+        root.setSpacing(ui_px(8))
+
+        # Top row: monochrome icon + title + inline switch + more button
+        header = QHBoxLayout()
+        header.setSpacing(ui_px(10))
+        header.addWidget(TaskIcon('task_pulse' if is_agent else 'clock', 18, 'ink_soft'), 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.title_label = QLabel(spec.get('name', ''), objectName='taskCardTitle')
+        self.title_label.setFont(ui_font(15, 600))
+        self.title_label.setMinimumWidth(0)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self.title_label, 1)
+
+        self.switch = PulseSwitch()
+        self.switch.setAccessibleName(f"启用 {spec.get('name', '')}")
+        self.switch.setChecked(state == 'active')
+        self.switch.setEnabled(state in {'active', 'paused'})
+        self.switch.clicked.connect(lambda checked: self.on_toggle(self.task_id, checked))
+        header.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.more_button = button('⋯', self._show_menu, 'taskCardIconBtn')
+        self.more_button.setFixedSize(ui_px(26), ui_px(24))
+        self.more_button.setAccessibleName('任务操作')
+        self.more_button.popup_toggle = PopupToggle.attach(
+            self.more_button, lambda: popup_open(self._action_popup), self._dismiss_menu)
+        header.addWidget(self.more_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(header)
+
+        # Schedule & next run line
+        sched_row = QHBoxLayout()
+        sched_row.setSpacing(ui_px(6))
+        dot = self.status_dot = QLabel('●')
+        dot.setFont(ui_font(8, 400))
+        self._dot_token = {'active': 'live', 'paused': 'faint', 'missed': 'danger',
+                           'expired': 'warning', 'completed': 'positive'}.get(state, 'muted')
+        theme.style_widget(dot, f'color:@{self._dot_token}; background:transparent; border:0;')
+        sched_row.addWidget(dot)
+
+        timing_text = f"{format_recurrence(spec)}  ·  {format_next_time(task)}"
+        self.timing_label = QLabel(timing_text, objectName='taskMuted')
+        self.timing_label.setFont(ui_font(12, 400))
+        self.timing_label.setMinimumWidth(0)
+        self.timing_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sched_row.addWidget(self.timing_label, 1)
+        root.addLayout(sched_row)
+
+        # Prompt snippet
+        prompt_text = ' '.join((spec.get('prompt') or '').split())
+        if len(prompt_text) > 72:
+            prompt_text = prompt_text[:69] + '…'
+        self.prompt_label = QLabel(prompt_text, objectName='taskCardSummary')
+        self.prompt_label.setFont(ui_font(13, 400))
+        self.prompt_label.setWordWrap(True)
+        self.prompt_label.setMinimumHeight(ui_px(38))
+        root.addWidget(self.prompt_label)
+
+        # Subtle divider + footer
+        divider = QFrame(objectName='taskCardDivider')
+        divider.setFixedHeight(1)
+        root.addWidget(divider)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(ui_px(8))
+        receipt, self._receipt_tone = self._build_receipt_label(runs)
+        self.receipt_label = receipt
+        receipt.setMinimumWidth(0)
+        receipt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        footer.addWidget(receipt, 1)
+
+        self.run_btn = button('立即执行', lambda: self.on_run_now(self.task_id), 'taskCardAction')
+        self.run_btn.setFont(ui_font(12, 500))
+        footer.addWidget(self.run_btn)
+
+        self.detail_btn = button('详情 ›', lambda: self.on_open(self.task_id), 'taskCardLinkBtn')
+        self.detail_btn.setFont(ui_font(12, 500))
+        footer.addWidget(self.detail_btn)
+        root.addLayout(footer)
+
+        self._hover_children = (self.switch, self.more_button, self.run_btn, self.detail_btn)
+        for interactive in self._hover_children:
+            interactive.installEventFilter(self)
+
+        for child in (self.title_label, dot, self.timing_label, self.prompt_label, divider, receipt):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    @staticmethod
+    def _build_receipt_label(runs):
+        if not runs:
+            lbl = QLabel('等待首次执行', objectName='taskFaint')
+            lbl.setFont(ui_font(12, 400))
+            return lbl, None
+        latest = runs[0]
+        status = latest.get('status', '')
+        status_map = {
+            'completed': ('已完成', 'positive'),
+            'running': ('执行中', 'running'),
+            'partial': ('部分完成', 'warning'),
+            'needs_attention': ('需要处理', 'warning'),
+            'failed': ('失败', 'danger'),
+            'timeout': ('超时', 'danger'),
+            'interrupted': ('已中断', 'warning'),
+            'missed': ('已错过', 'danger'),
+            'skipped': ('已跳过', 'muted'),
+        }
+        text, tone = status_map.get(status, (status, 'muted'))
+        when = (latest.get('started') or '')[:16].replace('T', ' ')
+        artifacts = latest.get('artifacts') or []
+        parts = [text]
+        if when:
+            parts.append(when[5:].replace('-', '/') if len(when) >= 16 else when)
+        if artifacts:
+            parts.append(f'{len(artifacts)} 产物')
+        lbl = QLabel(' · '.join(parts), objectName='taskReceipt')
+        lbl.setFont(ui_font(12, 400))
+        theme.style_widget(lbl, f'color:@{tone}; background:transparent; border:0;')
+        return lbl, tone
+
+    def refresh_theme(self):
+        theme.style_widget(self.status_dot, f'color:@{self._dot_token}; background:transparent; border:0;')
+        if self._receipt_tone:
+            theme.style_widget(self.receipt_label, f'color:@{self._receipt_tone}; background:transparent; border:0;')
+        self.update()
+
+    def _dismiss_menu(self):
+        if popup_open(self._action_popup):
+            self._action_popup.close()
+
+    def _show_menu(self):
+        if popup_open(self._action_popup):
+            self._dismiss_menu()
             return
-        self.columns = columns
-        for index, card in enumerate(self.cards):
-            self.grid.addWidget(card, index // columns, index % columns)
-        self.grid.setColumnStretch(0, 1)
-        self.grid.setColumnStretch(1, 1 if columns == 2 else 0)
+        state = self.task['state']
+        can_continue = bool(self.runs) and self.runs[0].get('status') in {
+            'interrupted', 'timeout', 'partial', 'needs_attention', 'failed'
+        }
+        entries = [
+            {'title': '编辑设置', 'callback': lambda: self.on_edit(self.task_id), 'enabled': True},
+            (None, None),
+            {'title': '暂停' if state == 'active' else '恢复',
+             'callback': lambda: self.on_toggle(self.task_id, state != 'active'),
+             'enabled': state in {'active', 'paused'}},
+            {'title': '续做上次任务', 'callback': lambda: self.on_continue(self.task_id), 'enabled': can_continue},
+            {'title': '立即执行', 'callback': lambda: self.on_run_now(self.task_id), 'enabled': True},
+            {'title': '删除', 'callback': lambda: self.on_delete(self.task_id), 'enabled': True, 'danger': True},
+        ]
+        menu = GlassSessionPopup(self, entries, width=196)
+        menu.trigger = self.more_button
+        self._action_popup = menu
+        corner = self.more_button.mapToGlobal(QPoint(self.more_button.width(), self.more_button.height()))
+        bounds = self.more_button.screen().availableGeometry()
+        menu.move(
+            max(bounds.left(), min(corner.x() - menu.width() + POPUP_MARGIN, bounds.right() - menu.width() + 1)),
+            max(bounds.top(), min(corner.y() + 5 - POPUP_MARGIN, bounds.bottom() - menu.height() + 1)),
+        )
+        menu.show()
+
+    def set_busy(self, busy):
+        state = self.task['state']
+        self.switch.setEnabled(not busy and state in {'active', 'paused'})
+        self.run_btn.setEnabled(not busy)
+        self.detail_btn.setEnabled(not busy)
+        self.more_button.setEnabled(not busy)
+
+    def _set_hovered(self, hovered):
+        if self._hovered != hovered:
+            self._hovered = hovered
+            self.update()
+
+    def enterEvent(self, event):
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        under = QApplication.widgetAt(QCursor.pos())
+        if under is None or under is self or not self.isAncestorOf(under):
+            self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hovered(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            under = QApplication.widgetAt(QCursor.pos())
+            if under is None or under is self or not self.isAncestorOf(under):
+                self._set_hovered(False)
+        return super().event(event)
+
+    def eventFilter(self, watched, event):
+        if watched in self._hover_children and event.type() == QEvent.Type.Leave:
+            under = QApplication.widgetAt(QCursor.pos())
+            if under is None or (under is not self and not self.isAncestorOf(under)):
+                self._set_hovered(False)
+        return super().eventFilter(watched, event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            child = self.childAt(event.position().toPoint())
+            if child not in (self.switch, self.more_button, self.run_btn, self.detail_btn):
+                self.on_open(self.task_id)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            _paint_card_surface(self, painter, hovered=self._hovered, hover_fill='sheet_alt')
+
+
+class TaskHub(QWidget):
+    """Minimal single-canvas Automation Hub matching CodePulse's monochrome theme."""
+
+    def __init__(self, *, on_new, on_choose_template, on_open, on_toggle,
+                 on_run_now, on_edit, on_continue, on_delete, defer_empty=False):
+        super().__init__()
+        self.setObjectName('taskHub')
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._on_open = on_open
+        self._on_toggle = on_toggle
+        self._on_run_now = on_run_now
+        self._on_edit = on_edit
+        self._on_continue = on_continue
+        self._on_delete = on_delete
+        self._tasks = []
+        self._runs = []
+        self._busy = False
+        self._loaded = not defer_empty
+        self._templates_expanded = False
+        self._task_columns = 0
+        self._template_columns = 0
+        self._task_layout_key = None
+        self._template_layout_key = None
+        self._data_key = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(ui_px(32), ui_px(34), ui_px(32), ui_px(32))
+        outer.setSpacing(0)
+
+        self.inner = QWidget()
+        self.inner.setMaximumWidth(ui_px(920))
+        self.inner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        row_wrap = QHBoxLayout()
+        row_wrap.setContentsMargins(0, 0, 0, 0)
+        row_wrap.addStretch(1)
+        row_wrap.addWidget(self.inner, 100)
+        row_wrap.addStretch(1)
+        outer.addLayout(row_wrap)
+        outer.addStretch(1)
+
+        col = QVBoxLayout(self.inner)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+
+        # ── 1. Clean Header ───────────────────────────────────────
+        header = QHBoxLayout()
+        header.setSpacing(ui_px(16))
+
+        titles = QVBoxLayout()
+        titles.setSpacing(ui_px(4))
+        self.page_title = QLabel('定时任务', objectName='hubTitle')
+        self.page_title.setFont(ui_font(24, 700))
+        titles.addWidget(self.page_title)
+
+        self.tasks_heading = label('' if defer_empty else '暂无安排的任务', 'taskMuted', font_size=13)
+        self.tasks_heading.setWordWrap(True)
+        titles.addWidget(self.tasks_heading)
+        header.addLayout(titles, 1)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(ui_px(10))
+        self.search = QLineEdit(objectName='hubSearch')
+        self.search.setPlaceholderText('搜索任务…')
+        self.search.setAccessibleName('搜索定时任务')
+        self.search.setClearButtonEnabled(True)
+        self.search.setFont(ui_font(13, 400))
+        self.search.setFixedWidth(ui_px(190))
+        self.search.textChanged.connect(self._relayout)
+        self.search.hide()
+        controls.addWidget(self.search)
+
+        self.new_button = button('＋  新建任务', on_new, 'taskPrimaryCTA')
+        self.new_button.setFont(ui_font(13, 600))
+        controls.addWidget(self.new_button)
+        header.addLayout(controls)
+        col.addLayout(header)
+        col.addSpacing(ui_px(26))
+
+        # ── 2. Scheduled Tasks Section (when tasks exist) ─────────
+        self.tasks_section = QWidget()
+        tasks_box = QVBoxLayout(self.tasks_section)
+        tasks_box.setContentsMargins(0, 0, 0, 0)
+        tasks_box.setSpacing(ui_px(14))
+
+        filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(ui_px(4))
+        self.task_filter_group = QButtonGroup(self)
+        self.filter_tabs = {}
+        for key, title in (('all', '全部'), ('active', '运行中'), ('paused', '已暂停'), ('other', '已结束')):
+            tab = button(title, self._relayout, 'hubFilter')
+            tab.setFont(ui_font(13, 500))
+            tab.setCheckable(True)
+            self.task_filter_group.addButton(tab)
+            filter_bar.addWidget(tab)
+            self.filter_tabs[key] = tab
+        self.filter_tabs['all'].setChecked(True)
+        filter_bar.addStretch()
+
+        self.templates_toggle = button('场景模板', self._toggle_templates_drawer, 'hubGhostToggle')
+        self.templates_toggle.setCheckable(True)
+        self.templates_toggle.setFont(ui_font(12, 500))
+        filter_bar.addWidget(self.templates_toggle)
+        tasks_box.addLayout(filter_bar)
+
+        self.task_grid = QGridLayout()
+        self.task_grid.setSpacing(ui_px(14))
+        tasks_box.addLayout(self.task_grid)
+        self.task_cards: list[TaskCard] = []
+
+        self.task_empty = QLabel('没有匹配的任务。', objectName='taskEmptyHint')
+        self.task_empty.setFont(ui_font(13, 400))
+        self.task_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.task_empty.setContentsMargins(0, ui_px(28), 0, ui_px(28))
+        self.task_empty.hide()
+        tasks_box.addWidget(self.task_empty)
+
+        col.addWidget(self.tasks_section)
+        self.tasks_section.hide()
+
+        # ── 3. Quiet Scenario Templates Section ───────────────────
+        self.templates_section = QWidget()
+        tpl_box = QVBoxLayout(self.templates_section)
+        tpl_box.setContentsMargins(0, 0, 0, 0)
+        tpl_box.setSpacing(ui_px(12))
+
+        self.tpl_heading = QLabel('常用工作流', objectName='taskMuted')
+        self.tpl_heading.setFont(ui_font(13, 500))
+        tpl_box.addWidget(self.tpl_heading)
+
+        self.template_grid = QGridLayout()
+        self.template_grid.setSpacing(ui_px(12))
+        self.cards: list[TemplateCard] = []
+        for index, spec in enumerate(TEMPLATES):
+            card = TemplateCard(index, spec, on_choose_template, parent=self.templates_section)
+            self.cards.append(card)
+        tpl_box.addLayout(self.template_grid)
+
+        col.addWidget(self.templates_section)
+        if not self._loaded:
+            self.templates_section.hide()
+        self.inner.installEventFilter(self)
+        self._relayout_templates()
+
+    @property
+    def columns(self):
+        return self._template_columns
+
+    def _toggle_templates_drawer(self, checked):
+        self._templates_expanded = bool(checked)
+        self._sync_section_visibility()
+        self._relayout_templates()
+
+    def _sync_section_visibility(self):
+        if not self._loaded:
+            self.tasks_section.hide()
+            self.search.hide()
+            self.templates_section.hide()
+            return
+        has_tasks = bool(self._tasks)
+        self.tasks_section.setVisible(has_tasks)
+        self.search.setVisible(has_tasks)
+        show_templates = (not has_tasks) or self._templates_expanded
+        self.templates_section.setVisible(show_templates)
+        self.tpl_heading.setText('从模板新建' if has_tasks else '常用工作流')
+
+    def set_data(self, tasks, runs):
+        tasks_list = list(tasks or [])
+        runs_list = list(runs or [])
+        was_loaded = self._loaded
+        self._loaded = True
+        data_key = repr((tasks_list, runs_list))
+        if was_loaded and data_key == self._data_key:
+            return
+        self._data_key = data_key
+        self._tasks = tasks_list
+        self._runs = runs_list
+
+        with suspend_updates(self):
+            while self.task_grid.count():
+                self.task_grid.takeAt(0)
+            for old_card in self.task_cards:
+                old_card.hide()
+                old_card.deleteLater()
+            self.task_cards.clear()
+            self._task_layout_key = None
+
+            runs_by_task = {}
+            for run in self._runs:
+                runs_by_task.setdefault(run.get('task_id'), []).append(run)
+
+            for task in self._tasks:
+                card = TaskCard(
+                    task,
+                    runs_by_task.get(task['id'], []),
+                    on_open=self._on_open,
+                    on_toggle=self._on_toggle,
+                    on_run_now=self._on_run_now,
+                    on_edit=self._on_edit,
+                    on_continue=self._on_continue,
+                    on_delete=self._on_delete,
+                    parent=self.tasks_section,
+                )
+                card.set_busy(self._busy)
+                self.task_cards.append(card)
+
+            total = len(self._tasks)
+            active = sum(1 for t in self._tasks if t['state'] == 'active')
+            paused = sum(1 for t in self._tasks if t['state'] == 'paused')
+            other = total - active - paused
+
+            if total == 0:
+                self.tasks_heading.setText('暂无安排的任务')
+            else:
+                parts = [f'共 {total} 项已安排']
+                if active:
+                    parts.append(f'{active} 运行中')
+                if paused:
+                    parts.append(f'{paused} 已暂停')
+                if other:
+                    parts.append(f'{other} 已结束')
+                self.tasks_heading.setText(' · '.join(parts))
+
+            self.filter_tabs['all'].setText(f'全部 {total}')
+            self.filter_tabs['active'].setText(f'运行中 {active}')
+            self.filter_tabs['paused'].setText(f'已暂停 {paused}')
+            self.filter_tabs['other'].setText(f'已结束 {other}')
+
+            self._sync_section_visibility()
+            self._relayout()
+
+    def set_busy(self, busy):
+        self._busy = bool(busy)
+        self.new_button.setEnabled(not self._busy)
+        for card in self.task_cards:
+            card.set_busy(self._busy)
+        for card in self.cards:
+            card.setEnabled(not self._busy)
+
+    def refresh_theme(self):
+        for card in self.task_cards:
+            card.refresh_theme()
+
+    def _relayout(self, *_):
+        self._relayout_tasks()
+        self._relayout_templates()
+
+    def _relayout_tasks(self):
+        if not self._tasks:
+            return
+        query = self.search.text().strip().casefold()
+        active_filter = next((k for k, tab in self.filter_tabs.items() if tab.isChecked()), 'all')
+
+        def matches(card: TaskCard):
+            state = card.task['state']
+            if active_filter == 'active' and state != 'active':
+                return False
+            if active_filter == 'paused' and state != 'paused':
+                return False
+            if active_filter == 'other' and state in {'active', 'paused'}:
+                return False
+            if query and not all(word in card.search_text for word in query.split()):
+                return False
+            return True
+
+        visible_cards = [card for card in self.task_cards if matches(card)]
+        width = max(self.inner.width(), self.width() - ui_px(64))
+        columns = 2 if width >= ui_px(700) else 1
+        key = (tuple(c.task_id for c in visible_cards), columns)
+        if self._task_layout_key != key:
+            self._task_layout_key = key
+            self._task_columns = columns
+            with suspend_updates(self.tasks_section):
+                while self.task_grid.count():
+                    self.task_grid.takeAt(0)
+                visible_ids = {c.task_id for c in visible_cards}
+                for pos, card in enumerate(visible_cards):
+                    self.task_grid.addWidget(card, pos // columns, pos % columns)
+                for card in self.task_cards:
+                    card.setVisible(card.task_id in visible_ids)
+                self.task_grid.setColumnStretch(0, 1)
+                self.task_grid.setColumnStretch(1, 1 if columns == 2 else 0)
+        self.task_empty.setVisible(not visible_cards)
+
+    def _relayout_templates(self, *_):
+        query = self.search.text().strip().casefold() if self.search.isVisible() else ''
+        visible = [
+            card for card in self.cards
+            if (not query or all(word in card.search_text for word in query.split()))
+        ]
+        width = max(self.inner.width(), self.width() - ui_px(64))
+        columns = 2 if width >= ui_px(660) else 1
+        key = (tuple(c.index for c in visible), columns)
+        if self._template_layout_key != key:
+            self._template_layout_key = key
+            self._template_columns = columns
+            with suspend_updates(self.templates_section):
+                while self.template_grid.count():
+                    self.template_grid.takeAt(0)
+                visible_idx = {c.index for c in visible}
+                for pos, card in enumerate(visible):
+                    self.template_grid.addWidget(card, pos // columns, pos % columns)
+                for card in self.cards:
+                    card.setVisible(card.index in visible_idx)
+                self.template_grid.setColumnStretch(0, 1)
+                self.template_grid.setColumnStretch(1, 1 if columns == 2 else 0)
+
+    def eventFilter(self, watched, event):
+        if watched is self.inner and event.type() == QEvent.Type.Resize:
+            self._relayout()
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.reflow()
+        self._relayout()
 
 
 class TaskForm(QWidget):
+    """Focused, sectioned task creation and configuration form matching CodePulse settings."""
+
     def __init__(self, save, cancel):
         super().__init__()
-        self.setMaximumWidth(940)
+        self.setMaximumWidth(760)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         self.busy = False
         self.task_timezone = None
         self.providers = []
+        self._row_layouts = []
+        self._stacked = None
+
         column = QVBoxLayout(self)
-        column.setContentsMargins(32, 32, 32, 32)
-        column.setSpacing(20)
+        column.setContentsMargins(ui_px(32), ui_px(18), ui_px(32), ui_px(20))
+        column.setSpacing(0)
+
+        # Single clean header: ‹ 返回 + Title
         heading = QHBoxLayout()
-        self.heading = label('新建定时任务', font_size=23)
+        heading.setSpacing(ui_px(10))
+        self.back_button = self.close_button = button('‹  返回', cancel, 'taskBackLink')
+        self.back_button.setAccessibleName('取消新建任务')
+        self.back_button.setFont(ui_font(13, 500))
+        heading.addWidget(self.back_button)
+        self.heading = label('新建定时任务', font_size=21)
         heading.addWidget(self.heading)
         heading.addStretch()
-        self.close_button = button('×', cancel, 'taskClose')
-        self.close_button.setAccessibleName('取消新建任务')
-        self.close_button.setFixedSize(34, 34)
-        heading.addWidget(self.close_button)
         column.addLayout(heading)
+        column.addSpacing(ui_px(12))
+
+        # ── Section 1: 任务内容 ───────────────────────────────────
+        column.addWidget(self._section_title('任务内容'))
+        column.addSpacing(ui_px(6))
+        content_card = QFrame(objectName='taskFormCard')
+        content_box = QVBoxLayout(content_card)
+        content_box.setContentsMargins(0, 0, 0, 0)
+        content_box.setSpacing(0)
+
         self.name = QLineEdit()
-        self.name.setObjectName('taskName')
+        self.name.setObjectName('taskNameInline')
         self.name.setAccessibleName('任务名称')
         self.name.setMaxLength(120)
-        self.name.setPlaceholderText('输入任务名称')
-        self.name.setMinimumHeight(48)
-        column.addWidget(self.name)
-        composer = QFrame(objectName='taskComposer')
-        compose = QVBoxLayout(composer)
-        compose.setContentsMargins(16, 16, 16, 12)
-        compose.setSpacing(12)
+        self.name.setPlaceholderText('任务名称，例如：每日代码变更汇总')
+        self.name.setFont(ui_font(15, 600))
+        self.name.setMinimumHeight(ui_px(42))
+        content_box.addWidget(self.name)
+
+        content_box.addWidget(self._divider())
+
         self.prompt = QPlainTextEdit()
-        self.prompt.setObjectName('taskPrompt')
+        self.prompt.setObjectName('taskPromptInline')
         self.prompt.setAccessibleName('任务提示词')
-        self.prompt.setPlaceholderText('添加提示词，描述你希望定期完成的任务…')
-        self.prompt.setMinimumHeight(180)
-        compose.addWidget(self.prompt)
+        self.prompt.setPlaceholderText('描述希望按节律执行的任务或提醒内容…')
+        self.prompt.setMinimumHeight(ui_px(88))
+        content_box.addWidget(self.prompt)
+        column.addWidget(content_card)
+        column.addSpacing(ui_px(12))
+
+        # ── Section 2: 执行与节律 ─────────────────────────────────
+        column.addWidget(self._section_title('执行与节律'))
+        column.addSpacing(ui_px(6))
+        schedule_card = QFrame(objectName='taskFormCard')
+        schedule_box = QVBoxLayout(schedule_card)
+        schedule_box.setContentsMargins(0, 0, 0, 0)
+        schedule_box.setSpacing(0)
+
         self.kind = AnimatedComboBox()
         self.kind.addItem('自动执行任务', 'agent')
         self.kind.addItem('仅发送提醒', 'reminder')
-        self.kind.setFixedWidth(154)
         self.kind.setAccessibleName('任务类型')
-        toolbar = QHBoxLayout()
-        toolbar.addStretch(1)
-        toolbar.addWidget(self.kind)
-        compose.addLayout(toolbar)
+
         self.permission = AnimatedComboBox()
         for title, mode in [('默认权限', 'default'), ('允许编辑', 'acceptEdits'), ('完全访问', 'bypassPermissions')]:
             self.permission.addItem(title, mode)
         self.permission.setAccessibleName('执行权限')
-        self.permission.setFixedWidth(160)
         self.permission.setToolTip('定时任务执行权限')
-        access = QHBoxLayout()
-        access.addWidget(label('执行权限', 'taskMuted', font_size=13))
-        access.addWidget(self.permission)
-        access.addStretch()
-        compose.addLayout(access)
-        column.addWidget(composer)
+
         self.trigger = AnimatedComboBox()
-        for title, key in [('一次性', 'date'), ('每天', 'daily'), ('每周', 'weekly'), ('固定间隔', 'interval'), ('自定义 cron', 'cron')]:
+        for title, key in [('一次性', 'date'), ('每天', 'daily'), ('每周', 'weekly'),
+                           ('固定间隔', 'interval'), ('自定义 cron', 'cron')]:
             self.trigger.addItem(title, key)
         self.trigger.setAccessibleName('重复频率')
+
         self.when = TaskDateTimeEdit(QDateTime.currentDateTime().addSecs(3600))
         self.when.setDisplayFormat('yyyy-MM-dd HH:mm')
         self.when.setCalendarPopup(True)
         self.when.setAccessibleName('执行时间')
+
         self.minutes = QSpinBox()
         self.minutes.setRange(1, 525600)
         self.minutes.setValue(60)
         self.minutes.setSuffix(' 分钟')
         self.minutes.setAccessibleName('执行间隔')
+
         self.cron = QLineEdit('0 9 * * *')
+        self.cron.setObjectName('taskCronEdit')
         self.cron.setPlaceholderText('分 时 日 月 周，例如 0 9 * * 0-4')
         self.cron.setAccessibleName('Cron 表达式')
         self.cron.setToolTip('分 时 日 月 周，如 0 9 * * 0-4')
+
         self.timing = QStackedWidget()
         for widget in (self.when, self.minutes, self.cron):
             self.timing.addWidget(widget)
+
         self.expiry = AnimatedComboBox()
         self.expiry.addItem('长期有效', 'forever')
         self.expiry.addItem('设置结束时间', 'until')
         self.expiry.setAccessibleName('任务有效期')
+
         self.end_at = TaskDateTimeEdit()
         self.end_at.setDisplayFormat('yyyy-MM-dd HH:mm')
         self.end_at.setCalendarPopup(True)
         self.end_at.setAccessibleName('有效期结束时间')
         self.end_at.hide()
+
         expiry_body = QWidget()
         expiry_layout = QVBoxLayout(expiry_body)
         expiry_layout.setContentsMargins(0, 0, 0, 0)
         expiry_layout.setSpacing(6)
         expiry_layout.addWidget(self.expiry)
         expiry_layout.addWidget(self.end_at)
-        self.schedule_grid = QGridLayout()
-        self.schedule_grid.setSpacing(14)
-        self.schedule_cards = [self.setting_card('重复', self.trigger),
-                               self.setting_card('时间', self.timing),
-                               self.setting_card('有效期', expiry_body)]
+
+        kind_row = self.setting_row('任务模式', self.kind)
+        perm_row = self.setting_row('执行权限', self.permission)
+        trigger_row = self.setting_row('重复频率', self.trigger)
+        timing_row = self.setting_row('触发时间', self.timing)
+        expiry_row = self.setting_row('有效期', expiry_body)
+
+        self.schedule_cards = [trigger_row, timing_row, expiry_row]
         self.schedule_columns = 0
-        column.addLayout(self.schedule_grid)
+
+        rows = [kind_row, perm_row, trigger_row, timing_row, expiry_row]
+        for idx, row in enumerate(rows):
+            if idx:
+                schedule_box.addWidget(self._divider())
+            schedule_box.addWidget(row)
+        column.addWidget(schedule_card)
+        column.addSpacing(ui_px(14))
+
+        # ── Section 3: 高级模型与推理 ─────────────────────────────
         self.advanced_button = AdvancedButton(self.toggle_advanced)
         column.addWidget(self.advanced_button, 0, Qt.AlignmentFlag.AlignLeft)
-        self.advanced = QWidget()
+        column.addSpacing(ui_px(8))
+
+        self.advanced = QFrame(objectName='taskFormCard')
         advanced_layout = QVBoxLayout(self.advanced)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
-        advanced_layout.setSpacing(12)
+        advanced_layout.setSpacing(0)
         self.model = AnimatedComboBox()
         self.model.setAccessibleName('执行模型')
         self.effort = AnimatedComboBox()
         self.effort.setAccessibleName('推理强度')
-        for title, widget in [('模型', self.model), ('强度', self.effort)]:
-            advanced_layout.addWidget(self.setting_row(title, widget))
+        advanced_layout.addWidget(self.setting_row('执行模型', self.model))
+        advanced_layout.addWidget(self._divider())
+        advanced_layout.addWidget(self.setting_row('推理强度', self.effort))
         column.addWidget(self.advanced)
         self.advanced.hide()
+
         self.error = label('', 'taskError', font_size=13)
         self.error.setWordWrap(True)
+        self.error.setContentsMargins(0, ui_px(12), 0, 0)
         column.addWidget(self.error)
+        column.addSpacing(ui_px(18))
+
         actions = QHBoxLayout()
+        actions.setSpacing(ui_px(10))
         actions.addStretch()
         actions.addWidget(button('取消', cancel, 'taskCancel'))
         self.save_button = button('创建', save, 'taskPrimary')
-        self.save_button.setMinimumWidth(86)
+        self.save_button.setMinimumWidth(ui_px(96))
         actions.addWidget(self.save_button)
         column.addLayout(actions)
         column.addStretch(1)
+
         self.trigger.currentIndexChanged.connect(self.sync_trigger)
         self.expiry.currentIndexChanged.connect(self.sync_expiry)
         self.kind.currentIndexChanged.connect(self.sync_kind)
@@ -313,43 +1100,75 @@ class TaskForm(QWidget):
         for control in (self.trigger, self.when, self.minutes, self.cron, self.expiry, self.end_at,
                         self.kind, self.permission, self.model, self.effort):
             control.setMinimumWidth(0)
-            control.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        for control in (self.kind, self.permission):
-            control.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            control.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.reflow()
         self.sync_trigger()
         self.sync_ready()
 
     @staticmethod
-    def setting_card(title, control):
-        card = QFrame(objectName='taskSettingCard')
-        card.setMinimumHeight(76)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(5)
-        layout.addWidget(label(title, 'taskMuted', font_size=12))
-        layout.addWidget(control)
-        return card
+    def _section_title(text):
+        lbl = QLabel(text, objectName='taskMuted')
+        lbl.setFont(ui_font(12, 500))
+        lbl.setContentsMargins(ui_px(4), 0, 0, 0)
+        return lbl
 
     @staticmethod
-    def setting_row(title, control):
-        row = QFrame(objectName='taskSettingRow')
-        row.setMinimumHeight(52)
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(16, 8, 12, 8)
-        layout.addWidget(label(title, font_size=14))
-        layout.addStretch(1)
-        layout.addWidget(control, 2)
+    def _divider():
+        line = QFrame(objectName='taskCardDivider')
+        line.setFixedHeight(1)
+        return line
+
+    def setting_row(self, title, control, description=''):
+        row = QFrame(objectName='taskFormRow')
+        layout = QGridLayout(row)
+        layout.setContentsMargins(ui_px(18), ui_px(8), ui_px(16), ui_px(8))
+        layout.setHorizontalSpacing(ui_px(16))
+        layout.setVerticalSpacing(ui_px(8))
+        copy = QVBoxLayout()
+        copy.setContentsMargins(0, 0, 0, 0)
+        copy.setSpacing(ui_px(2))
+        title_lbl = QLabel(title)
+        title_lbl.setFont(ui_font(14, 500))
+        copy.addWidget(title_lbl)
+        if description:
+            desc_lbl = QLabel(description, objectName='taskMuted')
+            desc_lbl.setFont(ui_font(12, 400))
+            desc_lbl.setWordWrap(True)
+            copy.addWidget(desc_lbl)
+        control_wrap = QWidget()
+        control_wrap.setMinimumWidth(ui_px(210))
+        control_wrap.setMaximumWidth(ui_px(260))
+        cw_layout = QVBoxLayout(control_wrap)
+        cw_layout.setContentsMargins(0, 0, 0, 0)
+        cw_layout.addWidget(control)
+        layout.addLayout(copy, 0, 0)
+        layout.addWidget(control_wrap, 0, 1, Qt.AlignmentFlag.AlignVCenter)
+        layout.setColumnStretch(0, 1)
+        self._row_layouts.append((layout, copy, control_wrap))
         return row
 
     def reflow(self):
-        columns = 3 if self.width() >= 720 else 1
-        if columns != self.schedule_columns:
-            self.schedule_columns = columns
-            for index, card in enumerate(self.schedule_cards):
-                self.schedule_grid.addWidget(card, index // columns, index % columns, Qt.AlignmentFlag.AlignTop)
-            for index in range(3):
-                self.schedule_grid.setColumnStretch(index, 1 if index < columns else 0)
+        stacked = self.width() < ui_px(560)
+        columns = 1 if stacked else 3
+        self.schedule_columns = columns
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        for layout, copy, control_wrap in self._row_layouts:
+            layout.removeItem(copy)
+            layout.removeWidget(control_wrap)
+            if stacked:
+                control_wrap.setMaximumWidth(16777215)
+                layout.addLayout(copy, 0, 0)
+                layout.addWidget(control_wrap, 1, 0)
+                layout.setColumnStretch(0, 1)
+                layout.setColumnStretch(1, 0)
+            else:
+                control_wrap.setMaximumWidth(ui_px(260))
+                layout.addLayout(copy, 0, 0)
+                layout.addWidget(control_wrap, 0, 1, Qt.AlignmentFlag.AlignVCenter)
+                layout.setColumnStretch(0, 1)
+                layout.setColumnStretch(1, 0)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -400,8 +1219,9 @@ class TaskForm(QWidget):
         self.sync_ready()
 
     def sync_ready(self):
-        self.save_button.setEnabled(not self.busy and bool(self.name.text().strip())
-                                    and bool(self.prompt.toPlainText().strip()))
+        self.save_button.setEnabled(
+            not self.busy and bool(self.name.text().strip()) and bool(self.prompt.toPlainText().strip())
+        )
 
     def execution_policy(self, host):
         from codepulse.runtime_services import desktop_execution_policy
@@ -445,14 +1265,15 @@ class TaskForm(QWidget):
         self.toggle_advanced(False)
         self.error.clear()
         if template is not None:
-            _symbol, name, prompt, cron, kind = TEMPLATES[template]
+            _symbol, _cat, name, _summary, prompt, trigger, schedule_val, _lbl, kind = TEMPLATES[template]
             self.name.setText(name)
-            context = {'task_price': '\n商品名称和链接：', 'task_music': '\n城市和喜欢的音乐类型：',
-                       'task_plane': '\n出发地、目的地和出行日期：'}.get(_symbol, '')
-            self.prompt.setPlainText(prompt + context)
-            self.cron.setText(cron)
-            self.trigger.setCurrentIndex(self.trigger.findData('cron'))
+            self.prompt.setPlainText(prompt)
             self.kind.setCurrentIndex(self.kind.findData(kind))
+            self.trigger.setCurrentIndex(self.trigger.findData(trigger))
+            if trigger == 'cron':
+                self.cron.setText(str(schedule_val))
+            elif trigger == 'interval':
+                self.minutes.setValue(int(schedule_val))
 
     def load_task(self, task, host):
         """Restore the complete definition, including non-default execution policy."""
@@ -494,8 +1315,6 @@ class TaskForm(QWidget):
 
     @staticmethod
     def wall_time(value, zone):
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
         stamp = datetime.fromisoformat(value).astimezone(ZoneInfo(zone))
         return QDateTime(stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second)
 
@@ -503,8 +1322,13 @@ class TaskForm(QWidget):
         from tzlocal import get_localzone_name
         from codepulse.automation.triggers import normalize_spec
         from codepulse.automation.specs import validate
-        values = {'action': 'create', 'name': self.name.text().strip(), 'prompt': self.prompt.toPlainText().strip(),
-                  'kind': self.kind.currentData(), 'timezone': self.task_timezone or get_localzone_name()}
+        values = {
+            'action': 'create',
+            'name': self.name.text().strip(),
+            'prompt': self.prompt.toPlainText().strip(),
+            'kind': self.kind.currentData(),
+            'timezone': self.task_timezone or get_localzone_name(),
+        }
         key = self.trigger.currentData()
         if key == 'interval':
             values.update(trigger='interval', seconds=self.minutes.value() * 60)
@@ -515,7 +1339,6 @@ class TaskForm(QWidget):
                     + (str(stamp.date().dayOfWeek() - 1) if key == 'weekly' else '*'))
             values.update(trigger='cron', cron=cron)
         else:
-            # The selected IANA zone defines this wall time, including DST validation.
             values.update(trigger='date', run_at=self.when.dateTime().toString('yyyy-MM-ddTHH:mm:00'))
         if key != 'date' and self.expiry.currentData() == 'until':
             values['end_at'] = self.end_at.dateTime().toString('yyyy-MM-ddTHH:mm:00')
@@ -525,58 +1348,93 @@ class TaskForm(QWidget):
 
 
 def style_workspace(page):
+    dark = theme.is_dark()
+    cta_bg = '@ink' if dark else '@checked'
+    cta_fg = '@canvas' if dark else '@checked_ink'
+    cta_hover = '@ink_soft' if dark else '@ink'
     template = (
-        'QWidget#automationPage, QWidget#taskContent { background:transparent; color:@ink; }'
-        'QWidget#taskSidebar { background:transparent; border-right:1px solid @border; }'
+        'QWidget#automationPage, QWidget#taskContent, QWidget#taskHub { background:transparent; color:@ink; }'
+        'QFrame#taskTemplateCard, QFrame#pulseTaskCard { background:transparent; border:0; }'
+        'QFrame#taskCardDivider { background:@divider; border:0; }'
         'QLabel { color:@ink; background:transparent; border:0; }'
-        'QLabel#taskMuted { color:@muted; } QLabel#taskError { color:@danger; }'
-        'QPushButton { background:transparent; color:@ink_soft; border:1px solid @border;'
-        ' border-radius:9px; padding:8px 12px; }'
+        'QLabel#hubTitle { font-size:24px; font-weight:700; }'
+        'QLabel#taskCardTitle { font-size:15px; font-weight:600; }'
+        'QLabel#taskCardSummary { color:@muted; font-size:13px; }'
+        'QLabel#taskMuted, QLabel#taskEmptyHint { color:@muted; }'
+        'QLabel#taskFaint { color:@faint; }'
+        'QLabel#taskError { color:@danger; }'
+        'QLabel#hubStatusPill { background:@hover; color:@ink_soft; border-radius:10px; padding:2px 10px 4px 10px; font-size:12px; }'
+        'QLineEdit#hubSearch { color:@ink; background:@field; border:1px solid @border_strong;'
+        ' border-radius:10px; padding:6px 10px; font-size:13px; }'
+        'QLineEdit#hubSearch:focus { border-color:@focus; }'
+        'QPushButton { background:transparent; color:@ink_soft; border:1px solid @border_strong;'
+        ' border-radius:9px; padding:7px 12px; }'
         'QPushButton:hover { background:@hover; } QPushButton:disabled { color:@muted; }'
-        'QPushButton#taskFlat { border:0; text-align:left; }'
-        'QPushButton#taskPrimary { background:@accent_soft; color:@accent; border-color:@accent_soft; }'
+        'QPushButton#taskFlat { border:0; text-align:left; padding:7px 26px 7px 4px; }'
+        'QPushButton#taskBackLink { border:0; padding:6px 10px; border-radius:8px; color:@muted; }'
+        'QPushButton#taskBackLink:hover { background:@hover; color:@ink; }'
+        f'QPushButton#taskPrimaryCTA {{ background:{cta_bg}; color:{cta_fg}; border:1px solid {cta_bg};'
+        ' border-radius:10px; padding:7px 15px; font-weight:600; }'
+        f'QPushButton#taskPrimaryCTA:hover {{ background:{cta_hover}; border-color:{cta_hover}; }}'
+        'QPushButton#taskPrimaryCTA:disabled { background:@hover; color:@muted; border-color:transparent; }'
+        'QPushButton#hubFilter { color:@muted; border:0; padding:5px 14px 7px 14px; border-radius:15px; }'
+        'QPushButton#hubFilter:hover { background:@hover; color:@ink; }'
+        'QPushButton#hubFilter:checked { color:@ink; background:@selected; }'
+        'QPushButton#hubGhostToggle { border:1px solid @border_strong; border-radius:14px; padding:4px 12px 6px 12px; color:@muted; }'
+        'QPushButton#hubGhostToggle:checked { background:@selected; color:@ink; border-color:@focus; }'
+        'QPushButton#taskCardIconBtn { border:0; border-radius:7px; padding:0; color:@muted; font-size:16px; }'
+        'QPushButton#taskCardIconBtn:hover { background:@hover; color:@ink; }'
+        'QPushButton#taskCardAction { border:1px solid @border_strong; border-radius:8px; padding:3px 10px 5px 10px; font-size:12px; color:@ink_soft; }'
+        'QPushButton#taskCardAction:hover { background:@hover; border-color:@focus; color:@ink; }'
+        'QPushButton#taskCardLinkBtn { border:0; border-radius:8px; padding:3px 8px 5px 8px; color:@ink_soft; font-size:12px; }'
+        'QPushButton#taskCardLinkBtn:hover { background:@hover; color:@ink; }'
+        f'QPushButton#taskPrimary {{ background:{cta_bg}; color:{cta_fg}; border-color:{cta_bg};'
+        ' border-radius:18px; padding:8px 22px 10px 22px; }'
+        f'QPushButton#taskPrimary:hover {{ background:{cta_hover}; border-color:{cta_hover}; }}'
         'QPushButton#taskPrimary:disabled { background:@hover; color:@muted; border-color:@hover; }'
-        'QPushButton#taskCancel { background:@hover; border-color:transparent; border-radius:18px; padding:9px 22px; }'
+        'QPushButton#taskCancel { background:@hover; border-color:transparent; border-radius:18px; padding:8px 22px 10px 22px; }'
         'QPushButton#taskClose { border:0; font-size:23px; padding:0; }'
-        'QPushButton#taskTemplate { background:@sheet; border:1px solid @border; border-radius:18px; }'
-        'QPushButton#taskTemplate:hover { background:@hover; border-color:@border_strong; }'
-        'QListWidget { background:transparent; color:@ink; border:0; outline:0; }'
-        'QListWidget::item { padding:0; margin:2px 0; border-radius:8px; }'
-        'QListWidget::item:selected { background:@selected; }'
-        'QListWidget::item:hover { background:@hover; }'
         'QLineEdit, QPlainTextEdit, QDateTimeEdit, QSpinBox, QComboBox {'
-        ' background:@sheet; color:@ink; border:1px solid @border; border-radius:7px; padding:8px; }'
+        ' background:@sheet; color:@ink; border:1px solid @border_strong; border-radius:8px; padding:7px 10px; }'
         'QComboBox QAbstractItemView { background:@sheet; color:@ink; selection-background-color:@selected; }'
-        'QComboBox { padding-right:24px; } QComboBox::down-arrow, QDateTimeEdit::down-arrow { image:none; }'
+        'QComboBox { padding-right:24px; }'
+        ' QComboBox::down-arrow, QDateTimeEdit::down-arrow, QDateTimeEdit::up-arrow,'
+        ' QSpinBox::up-arrow, QSpinBox::down-arrow { image:none; width:0; height:0; }'
+        'QDateTimeEdit::up-button, QDateTimeEdit::down-button, QSpinBox::up-button, QSpinBox::down-button {'
+        ' background:transparent; border:0; }'
         'QComboBox#taskChatModel { background:transparent; border:0; }'
         'QComboBox::drop-down, QDateTimeEdit::drop-down { border:0; width:22px; background:transparent; }'
-        'QFrame#taskComposer { background:@sheet; border:1px solid @border; border-radius:22px; }'
-        'QPlainTextEdit#taskPrompt { background:transparent; border:0; padding:4px; font-size:15px; }'
-        'QLineEdit#taskName { border-radius:12px; padding:8px 14px; }'
+        'QFrame#taskFormCard { background:@sheet; border:1px solid @border_strong; border-radius:14px; }'
+        'QFrame#taskFormRow { background:transparent; border:0; }'
+        'QLineEdit#taskNameInline { background:transparent; color:@ink; border:0; padding:10px 18px; }'
+        'QPlainTextEdit#taskPromptInline { background:transparent; color:@ink; border:0; padding:10px 18px; font-size:14px; }'
+        'QFrame#taskFormRow QComboBox, QFrame#taskFormRow QDateTimeEdit, QFrame#taskFormRow QSpinBox {'
+        ' background:@field; color:@ink; border:1px solid @border_strong; border-radius:8px; padding:6px 26px 6px 10px; }'
+        'QLineEdit#taskCronEdit {'
+        ' background:@field; color:@ink; border:1px solid @border_strong; border-radius:8px; padding:6px 10px; }'
+        'QDateTimeEdit QLineEdit, QSpinBox QLineEdit { background:transparent; border:0; padding:0; margin:0; }'
+        'QFrame#taskFormRow QComboBox:hover, QFrame#taskFormRow QDateTimeEdit:hover,'
+        ' QFrame#taskFormRow QSpinBox:hover, QLineEdit#taskCronEdit:hover { border-color:@focus; }'
         'QFrame#taskSettingCard, QFrame#taskSettingRow {'
-        ' background:@sheet; border:1px solid @border; border-radius:16px; }'
-        'QFrame#taskSettingCard QComboBox, QFrame#taskSettingCard QDateTimeEdit,'
-        ' QFrame#taskSettingCard QSpinBox, QFrame#taskSettingCard QLineEdit,'
-        ' QFrame#taskSettingRow QComboBox, QFrame#taskSettingRow QSpinBox, QFrame#taskSettingRow QLineEdit {'
-        ' border:0; background:transparent; padding:6px 24px 6px 2px; }'
-        # 滚动区只负责滚动：底色交给 automationPage 沿窗口外形画。这里的矩形
-        # 底色会把窗口右下圆角盖成直角（用户报过「四个角不一致」）。
+        ' background:@sheet; border:1px solid @border_strong; border-radius:14px; }'
+        'QWidget#taskDetailHeader { border-bottom:1px solid @divider; }'
         'QScrollArea { background:transparent; border:0; }'
-        'QScrollArea#taskFormScroll QScrollBar:vertical { background:transparent; width:10px; margin:0; }'
-        'QScrollArea#taskFormScroll QScrollBar::handle:vertical {'
+        'QScrollArea#taskHubScroll QScrollBar:vertical, QScrollArea#taskFormScroll QScrollBar:vertical {'
+        ' background:transparent; width:10px; margin:0; }'
+        'QScrollArea#taskHubScroll QScrollBar::handle:vertical, QScrollArea#taskFormScroll QScrollBar::handle:vertical {'
         ' background:@border_strong; border-radius:5px; min-height:24px; }'
-        'QScrollArea#taskFormScroll QScrollBar::handle:vertical:disabled { background:transparent; }'
-        'QScrollArea#taskFormScroll QScrollBar::add-line:vertical,'
-        ' QScrollArea#taskFormScroll QScrollBar::sub-line:vertical { height:0; }'
-        'QScrollArea#taskFormScroll QScrollBar::add-page:vertical,'
-        ' QScrollArea#taskFormScroll QScrollBar::sub-page:vertical { background:transparent; }'
+        'QScrollArea#taskHubScroll QScrollBar::handle:vertical:disabled, QScrollArea#taskFormScroll QScrollBar::handle:vertical:disabled {'
+        ' background:transparent; }'
+        'QScrollArea#taskHubScroll QScrollBar::add-line:vertical, QScrollArea#taskHubScroll QScrollBar::sub-line:vertical,'
+        ' QScrollArea#taskFormScroll QScrollBar::add-line:vertical, QScrollArea#taskFormScroll QScrollBar::sub-line:vertical { height:0; }'
+        'QScrollArea#taskHubScroll QScrollBar::add-page:vertical, QScrollArea#taskHubScroll QScrollBar::sub-page:vertical,'
+        ' QScrollArea#taskFormScroll QScrollBar::add-page:vertical, QScrollArea#taskFormScroll QScrollBar::sub-page:vertical { background:transparent; }'
         'QScrollArea > QWidget > QWidget { background:transparent; }'
         'QTextBrowser { background:transparent; color:@ink; border:0; padding:0; }')
     if theme.animation_enabled():
         template = template.replace('@sheet', '@glass_bg')
+    page.setProperty('_codepulseStandaloneStyle', True)
     theme.style_widget(page, template)
-    # The transcript's deferred theme boundary gives sibling branches their
-    # own window stylesheet. Keep task rules local to those same branches so
-    # generic transparent button rules cannot erase the template card surfaces.
-    for branch in (page.sidebar, page.gallery_scroll, page.form_scroll, page.detail):
+    for branch in (page.hub_scroll, page.form_scroll, page.detail):
+        branch.setProperty('_codepulseStandaloneStyle', True)
         theme.style_widget(branch, template)

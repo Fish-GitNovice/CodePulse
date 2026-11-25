@@ -23,6 +23,7 @@ from .browser import BrowserWorker
 from .errors import AutomationError
 from .paths import ensure_home
 from .runner import run_task
+from .spawn import windows_hidden_process_kwargs
 from .specs import validate
 from .store import Store
 from .triggers import build_trigger, normalize_spec
@@ -51,7 +52,7 @@ def _restrict_to_current_user(path: Path) -> None:
         subprocess.run(
             ['icacls', str(path), '/inheritance:r', '/grant:r', f'{principal}:F'],
             capture_output=True, timeout=10, check=False,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            **windows_hidden_process_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logging.getLogger(__name__).warning('无法收紧 %s 的访问权限：%s', path, exc)
@@ -123,7 +124,7 @@ class AutomationService:
     def dispatch(self, method, project, arguments):
         project = str(Path(project).resolve())
         if method == 'health':
-            return {'status': 'ok', 'pid': os.getpid(), 'scheduler_running': self.scheduler.running}
+            return {'status': 'ok', 'pid': os.getpid(), 'scheduler_running': self.scheduler.running, 'windowless_spawn': True}
         if method == 'shutdown':
             return {'status': 'ok'}
         if method in {'browser', 'browser_snapshot'}:
