@@ -34,6 +34,7 @@ HISTORY_ITEMS = 20
 # 跨公网/隧道时单次建连就要 2–3 秒，10 秒的默认值会让"其实连得上"的机器报超时。
 PROBE_TIMEOUT = 30
 OUTPUT_CLASSES = {"SaveImage", "PreviewImage"}
+MIN_TIMEOUT = 10
 
 
 class WorkflowUnavailable(ImageGenerationError):
@@ -244,12 +245,26 @@ def _input(workflow, binding, kind):
     return inputs, key
 
 
+def converge_timeout(value, maximum, default):
+    """把存量配置里的等待时间收敛进 ``[MIN_TIMEOUT, maximum]``。
+
+    上限跟着 `runtime_policy.TURN_HARD_DEADLINE` 走，而且收紧过一次：旧版本把
+    视频默认超时写成 3600 存进了用户配置，上限收到 2700 之后这些存量配置会让每次
+    生成都卡在校验阶段（工具直接报配置错误），设置界面又没有改这个数的入口，
+    用户无路可走。所以加载时就地收敛、不报错；保存与显式校验仍然严格，
+    越界值写不进来也传不出去。
+    """
+    if type(value) is not int:
+        return default
+    return min(max(value, MIN_TIMEOUT), maximum)
+
+
 def validate_settings(settings, *, require_ready=False, output_classes=None, max_timeout=600):
     if not isinstance(settings, dict):
         raise ConfigError("ComfyUI 配置需要为键值映射。")
     timeout = settings.get("timeout", 600)
-    if type(timeout) is not int or not 10 <= timeout <= max_timeout:
-        raise ConfigError(f"ComfyUI 等待时间需在 10–{max_timeout} 秒之间。")
+    if type(timeout) is not int or not MIN_TIMEOUT <= timeout <= max_timeout:
+        raise ConfigError(f"ComfyUI 等待时间需在 {MIN_TIMEOUT}–{max_timeout} 秒之间。")
     validate_auth(settings)
     address = settings.get("base_url", "")
     if address or require_ready:

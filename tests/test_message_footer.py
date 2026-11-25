@@ -103,11 +103,11 @@ def test_clock_and_copy_are_always_visible_and_align_by_role(make_message, role,
     assert bounds(message.footer_slot, message).top() > bounds(content, message).bottom()
     icon = bounds(message.copy_button, message.column)
     if role == "user":
-        assert message.column.width() - 1 - icon.right() <= 1
-        # 编辑入口常驻在「时间」与「复制」之间。
+        # 撤回入口常驻在最右侧（时间 → 复制 → 撤回）。
         edit = bounds(message.edit_button, message.column)
-        assert edit.right() <= icon.left()
-        assert edit.left() >= bounds(message.time_label, message.column).right()
+        assert message.column.width() - 1 - edit.right() <= 1
+        assert icon.right() <= edit.left()
+        assert icon.left() >= bounds(message.time_label, message.column).right()
     else:
         assert icon.left() <= 1
         assert bounds(message.time_label, message.column).left() > icon.right()
@@ -122,10 +122,10 @@ def test_narrow_user_column_keeps_the_full_date_and_actions(make_message, qapp, 
     assert message.column.width() <= 180
     assert message.user_bubble.width() < message.column.width()
     assert message.time_label.width() >= message.time_label.sizeHint().width()
-    clock, edit, copy = [bounds(widget, message.column)
-                         for widget in (message.time_label, message.edit_button, message.copy_button)]
-    assert 0 <= clock.left() < clock.right() < edit.left() < edit.right() < copy.left()
-    assert copy.right() < message.column.width()
+    clock, copy, edit = [bounds(widget, message.column)
+                         for widget in (message.time_label, message.copy_button, message.edit_button)]
+    assert 0 <= clock.left() < clock.right() < copy.left() < copy.right() < edit.left()
+    assert edit.right() < message.column.width()
 
 
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])

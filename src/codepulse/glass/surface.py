@@ -52,7 +52,7 @@ def permission_icon(name: str, color: str, size: int = 18, dpr: float = 1.0) -> 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         # 必须显式给目标矩形：只传 painter 时 QSvgRenderer 对 dpr>1 的目标会算错
         # 视口，把 24x24 的 viewBox 放大画出界，只剩一段弧。
-        renderer.render(painter, QRectF(0, 0, size, size))
+        renderer.render(painter, QRectF(0, 0, pixmap.width() / ratio, pixmap.height() / ratio))
     _ICON_CACHE[key] = pixmap
     return pixmap
 
@@ -75,11 +75,11 @@ QPushButton#railBrand {
 QPushButton#railBrand:hover { background: @accent_strong; }
 QFrame#sidebar { background: transparent; border: none; }
 QFrame#composer { background: transparent; border: none; }
-QPushButton#shellDestination { border:0; border-radius:4px; color:@muted; padding:6px 16px; font-size:14px; }
+QPushButton#shellDestination { border:0; border-radius:4px; color:@muted; padding:5px 16px 7px 16px; font-size:14px; }
 QPushButton#shellDestination:checked { background:@selected; color:@ink; }
 QPushButton#shellDestination:focus { background:@hover; }
 QWidget#conversationHeader { border:0; }
-QPushButton#aetherPrimary { background:@accent; color:@accent_ink; border:0; border-radius:9px; padding:9px 16px; }
+QPushButton#aetherPrimary { background:@accent; color:@accent_ink; border:0; border-radius:9px; padding:8px 16px 10px 16px; }
 QPushButton#aetherPrimary:hover { background:@accent_strong; }
 QLabel#brand {
     font-size:20px; font-weight: 700; color: @ink; letter-spacing: 0.1px;
@@ -92,7 +92,7 @@ QLabel#hero { color: @ink; font-size:26px; font-weight: 500; letter-spacing: -0.
 QLabel#sidebarTitle { color: @ink_soft; font-size:13px; font-weight: 700; }
 QLabel#badge {
     color: @muted; background: @sheet_alt; border: 1px solid @border;
-    border-radius: 5px; padding: 3px 8px; font-size:13px;
+    border-radius: 5px; padding: 2px 8px 4px 8px; font-size:13px;
 }
 QLabel#muted { color: @muted; font-size:14px; }
 QLabel#sideHeading {
@@ -125,12 +125,12 @@ QPushButton#closeButton { border: none; border-radius: 0; padding: 0; color: @mu
 QPushButton#closeButton:hover { color: white; background: transparent; }
 QPushButton#topBarTool { background: transparent; border: none; border-radius: 6px; padding: 0; color: @muted; }
 QPushButton#topBarTool:hover { background: @hover; color: @ink; }
-QPushButton#topBarPill { background: transparent; border: 1px solid @border_strong; border-radius: 14px; padding: 0 13px; color: @ink; font-size:13px; font-weight: 700; }
+QPushButton#topBarPill { background: transparent; border: 1px solid @border_strong; border-radius: 14px; padding: 0 13px 2px 13px; color: @ink; font-size:13px; font-weight: 700; }
 QPushButton#topBarPill:hover { background: @hover; }
 QPushButton#topBarCircle { background: transparent; border: 1px solid @border_strong; border-radius: 14px; padding: 0; }
 QPushButton#topBarCircle:hover { background: @hover; }
 QPushButton#windowButton:hover { background: @window_hover; color: @ink; }
-QPushButton#sparkBadge { background: @accent_soft; border: none; border-radius: 14px; padding: 0 13px; color: @accent; font-size:13px; font-weight: 700; }
+QPushButton#sparkBadge { background: @accent_soft; border: none; border-radius: 14px; padding: 0 13px 2px 13px; color: @accent; font-size:13px; font-weight: 700; }
 QLabel#crumbProject { color: @ink; font-size:15px; font-weight: 700; }
 QLabel#crumbTitle { color: @ink; font-size:15px; font-weight: 500; }
 QLabel#crumbSep { color: @faint; font-size:12px; }

@@ -413,8 +413,9 @@ def test_hover_card_renders_visibly_in_dark_and_light_themes(window, qapp):
             assert card.isVisible()
             image = card.grab().toImage()
             dpr = image.devicePixelRatioF()
-            inset = round((desktop_chat.POPUP_MARGIN + 6) * dpr)
-            centre_bg = image.pixelColor(image.width() // 2, round((desktop_chat.POPUP_MARGIN + 4) * dpr))
+            from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+            inset = round((POPUP_MARGIN + 6) * dpr)
+            centre_bg = image.pixelColor(image.width() // 2, round((POPUP_MARGIN + 4) * dpr))
             assert centre_bg == theme.token_color("sheet")
             unique_colors = {
                 image.pixelColor(x, y).rgb()
@@ -511,3 +512,43 @@ def test_hover_card_syncs_steered_timestamp_image_prompt_and_font_scale(window, 
         desktop_scaling.apply_font_size(window, previous_size)
         window.transcript.set_busy(False)
         settle(qapp)
+
+
+def test_clarification_replies_are_excluded_from_navigator_entries_and_paginated_counts(window, qapp):
+    from codepulse.conversation import Conversation
+    from codepulse.desktop.chat.desktop_conversations import count_user_turns
+
+    history = [
+        Message(role="user", content="帮我打开头歌系统完成作业", created_at=100.0),
+        Message(role="assistant", content="请先登录", turn_status="needs_input", created_at=101.0),
+        Message(role="user", content="我已完成登录，继续", created_at=102.0),
+        Message(role="assistant", content="选择哪个课堂？", turn_status="needs_input", created_at=103.0),
+        Message(role="user", content="跳过此问题，请按推荐默认值继续。", created_at=104.0),
+        Message(role="assistant", content="已进入课堂开始查找作业。", created_at=105.0),
+    ]
+    assert count_user_turns(history, len(history)) == 1
+
+    history.extend([
+        Message(role="user", content="第二轮独立问题", created_at=106.0),
+        Message(role="assistant", content="第二轮已完成。", created_at=107.0),
+    ])
+    assert count_user_turns(history, len(history)) == 2
+    assert count_user_turns(history, 6) == 1
+
+    window.conversation.replace_messages(history)
+    window.conversation_view._render_conversation(start_index=0)
+    window._set_chat_mode(True)
+    settle(qapp)
+
+    nav = window.message_navigator
+    assert [text for _msg, text in nav._entries] == ["帮我打开头歌系统完成作业", "第二轮独立问题"]
+    assert nav.isVisible()
+
+    # Hovering the first dash should summarize across the clarification turns up to the final reply.
+    hover_dash(nav, 0)
+    QTest.qWait(120)
+    settle(qapp)
+    assert nav._card.isVisible()
+    assert nav._card.prompt_text == "帮我打开头歌系统完成作业"
+    assert nav._card.summary_text == "已进入课堂开始查找作业。"
+    assert nav._card.position_text == "1 / 2"

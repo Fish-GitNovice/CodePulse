@@ -1,13 +1,16 @@
 """Native Markdown reading layout, with an independent source view."""
 import re
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat, QTextFrameFormat, QTextLength, QTextListFormat, QTextTable
+from PySide6.QtGui import (
+    QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat, QTextFrameFormat,
+    QTextLength, QTextListFormat, QTextTable,
+)
 from PySide6.QtWidgets import QTextEdit
 
 from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP, _standalone_bold, priority_tier
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.desktop.theme.desktop_typography import text_font
+from codepulse.desktop.theme.desktop_typography import text_font, workspace_mono_font
 
 
 READING_WIDTH = 960
@@ -40,39 +43,79 @@ def preserve_quote_lines(source):
     return ''.join(lines)
 
 
+def _collect_frame_info(frame, code_ranges, tables_out):
+    for child in frame.childFrames():
+        if isinstance(child, QTextTable):
+            tables_out.append(child)
+        elif child.frameFormat().boolProperty(CODE_FRAME):
+            code_ranges.append((child.firstPosition(), child.lastPosition()))
+        _collect_frame_info(child, code_ranges, tables_out)
+
+
+def _pos_in_ranges(pos, ranges, hint_index):
+    n = len(ranges)
+    while hint_index < n and ranges[hint_index][1] < pos:
+        hint_index += 1
+    inside = hint_index < n and ranges[hint_index][0] <= pos <= ranges[hint_index][1]
+    return inside, hint_index
+
+
+def _block_is_code_fast(block, style):
+    return (style.hasProperty(QTextFormat.Property.BlockCodeFence)
+            or style.hasProperty(QTextFormat.Property.BlockCodeLanguage))
+
+
 def frame_code_blocks(document):
     groups = []
     block = document.firstBlock()
     while block.isValid():
-        if not code_block(block):
-            block = block.next()
-            continue
+        if not _block_is_code_fast(block, block.blockFormat()):
+            # Fallback only if block is already inside an existing CODE_FRAME
+            if not QTextCursor(block).currentFrame().frameFormat().boolProperty(CODE_FRAME):
+                block = block.next()
+                continue
         start = block.position()
-        while block.next().isValid() and code_block(block.next()):
-            block = block.next()
+        nxt = block.next()
+        while nxt.isValid() and (
+            _block_is_code_fast(nxt, nxt.blockFormat())
+            or QTextCursor(nxt).currentFrame().frameFormat().boolProperty(CODE_FRAME)
+        ):
+            block = nxt
+            nxt = block.next()
         groups.append((start, block.position() + block.length() - 1))
         block = block.next()
-    for start, end in reversed(groups):
-        cursor = QTextCursor(document)
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        style = QTextFrameFormat()
-        style.setProperty(CODE_FRAME, True)
-        style.setPadding(12)
-        style.setTopMargin(12)
-        style.setBottomMargin(16)
-        # The browser paints a rounded surface underneath this native frame.
-        style.setBorder(0)
-        cursor.insertFrame(style)
-    block = document.firstBlock()
-    while block.isValid():
-        cursor = QTextCursor(block)
-        if not block.text() and not cursor.currentFrame().frameFormat().boolProperty(CODE_FRAME):
-            style = block.blockFormat()
-            style.clearProperty(QTextFormat.Property.BlockCodeFence)
-            style.clearProperty(QTextFormat.Property.BlockCodeLanguage)
-            cursor.setBlockFormat(style)
-        block = block.next()
+    cursor = QTextCursor(document)
+    cursor.beginEditBlock()
+    try:
+        for start, end in reversed(groups):
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            style = QTextFrameFormat()
+            style.setProperty(CODE_FRAME, True)
+            style.setPadding(12)
+            style.setTopMargin(12)
+            style.setBottomMargin(16)
+            # The browser paints a rounded surface underneath this native frame.
+            style.setBorder(0)
+            cursor.insertFrame(style)
+        code_ranges = []
+        _collect_frame_info(document.rootFrame(), code_ranges, [])
+        code_ranges.sort()
+        range_idx = 0
+        block = document.firstBlock()
+        while block.isValid():
+            if not block.text():
+                style = block.blockFormat()
+                if _block_is_code_fast(block, style):
+                    in_code, range_idx = _pos_in_ranges(block.position(), code_ranges, range_idx)
+                    if not in_code:
+                        style.clearProperty(QTextFormat.Property.BlockCodeFence)
+                        style.clearProperty(QTextFormat.Property.BlockCodeLanguage)
+                        cursor.setPosition(block.position())
+                        cursor.setBlockFormat(style)
+            block = block.next()
+    finally:
+        cursor.endEditBlock()
 
 
 def code_block(block):
@@ -86,139 +129,207 @@ def code_block(block):
 
 def style_markdown(document):
     """Qt's Markdown importer ignores CSS for code and relative heading sizes."""
-    document.setIndentWidth(typography.list_indent_width(16))
-    # The native importer can leave a spare paragraph in the first header cell
-    # after a fenced block. It shifts that heading below the rest of the row.
-    for frame in document.rootFrame().childFrames():
-        if isinstance(frame, QTextTable):
-            cell = frame.cellAt(0, 0)
-            cursor = cell.firstCursorPosition()
-            if not cursor.block().text() and cursor.block().next().position() <= cell.lastCursorPosition().position():
-                cursor.deleteChar()
-    frame_code_blocks(document)
-    refresh_markdown_typography(document)
+    cursor = QTextCursor(document)
+    cursor.beginEditBlock()
+    try:
+        document.setIndentWidth(typography.list_indent_width(16))
+        # The native importer can leave a spare paragraph in the first header cell
+        # after a fenced block. It shifts that heading below the rest of the row.
+        for frame in document.rootFrame().childFrames():
+            if isinstance(frame, QTextTable):
+                cell = frame.cellAt(0, 0)
+                cell_cursor = cell.firstCursorPosition()
+                if not cell_cursor.block().text() and cell_cursor.block().next().position() <= cell.lastCursorPosition().position():
+                    cell_cursor.deleteChar()
+        frame_code_blocks(document)
+        refresh_markdown_typography(document)
+    finally:
+        cursor.endEditBlock()
+
+
+def _font_attrs(font):
+    return (
+        font.families(),
+        font.styleHint(),
+        font.styleStrategy(),
+        font.hintingPreference(),
+        font.letterSpacingType(),
+        font.letterSpacing(),
+        font.kerning(),
+    )
+
+
+def _apply_font_attrs(char, attrs, fixed, pixel_size, *, bold=False,
+                      _pt_prop=QTextFormat.Property.FontPointSize,
+                      _adj_prop=QTextFormat.Property.FontSizeAdjustment,
+                      _px_prop=QTextFormat.Property.FontPixelSize):
+    families, style_hint, style_strategy, hinting, spacing_type, spacing, kerning = attrs
+    char.setFontFamilies(families)
+    # The importer gives code a Courier hint and default raster flags;
+    # changing families alone leaves those overrides active.
+    char.setFontStyleHint(style_hint, style_strategy)
+    char.setFontHintingPreference(hinting)
+    char.setFontFixedPitch(fixed)
+    char.setFontLetterSpacingType(spacing_type)
+    char.setFontLetterSpacing(spacing)
+    char.setFontKerning(kerning)
+    char.clearProperty(_pt_prop)
+    char.clearProperty(_adj_prop)
+    char.setProperty(_px_prop, pixel_size)
+    if bold:
+        char.setFontWeight(700)
 
 
 def refresh_markdown_typography(document):
     """Reflow existing native blocks without reparsing or nesting code frames."""
-    body, mono = text_font(16), text_font(15, mono=True)
-    document.setDefaultFont(body)
-    seen_lists = set()
-    block = document.firstBlock()
-    while block.isValid():
-        cursor = QTextCursor(block)
-        style = block.blockFormat()
-        heading, code = style.headingLevel(), code_block(block)
-        quote_level = style.intProperty(QTextFormat.Property.BlockQuoteLevel)
-        listing = block.textList()
-        if not heading and listing is None and not code and not quote_level and _standalone_bold(block):
-            heading = 3
-        style.clearProperty(PRIORITY_TIER_PROP)
-        style.setLeftMargin(0)
-        style.setRightMargin(0)
-        ruler = style.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
-        if ruler:
-            style.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
-            style.setProperty(RULE_BLOCK, True)
-        table = cursor.currentTable()
-        unit = body.pixelSize()
-        # 与聊天气泡同一条阶梯（`typography.CHAT_HEADING_SCALES`）：同一份文档
-        # 在对话里和文档预览里必须一个样。这里以前自带一套 {1: 1.85, 2: 1.5,
-        # 3: 1.25}——两处各调各的，用户改字号时两个面互相对不上。
-        size = (max(unit + (2 if heading <= 3 else 1),
-                    round(unit * typography.CHAT_HEADING_SCALES.get(heading, typography.CHAT_HEADING_TAIL_SCALE)))
-                if heading else unit)
-        # 与聊天正文同一套阅读节奏（`CHAT_*_RATIO`）：段落要分开，标题要"起块"。
-        style.setTopMargin(round(unit * typography.chat_heading_lift_ratio(heading))
-                           if heading and block.position() else 0)
-        style.setBottomMargin(round(unit * (typography.CHAT_HEADING_DROP_RATIO if heading
-                                            else typography.CHAT_PARAGRAPH_GAP_RATIO)))
-        style.setLineHeight(round(size * 1.6), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
-        if heading:
-            tier = priority_tier(block.text())
-            if tier:
-                style.setProperty(PRIORITY_TIER_PROP, tier)
-                style.setLeftMargin(max(10, round(unit * .68)))
-        if code:
-            style.setTopMargin(round(mono.pixelSize() * .45) if code_block(block.previous()) else 0)
-            style.setBottomMargin(0)
+    body, mono = text_font(16), workspace_mono_font(15)
+    body_attrs = _font_attrs(body)
+    mono_attrs = _font_attrs(mono)
+    unit = body.pixelSize()
+    mono_px = mono.pixelSize()
+    code_top_margin = round(mono_px * .45)
+    para_bottom = round(unit * typography.CHAT_PARAGRAPH_GAP_RATIO)
+    heading_drop = round(unit * typography.CHAT_HEADING_DROP_RATIO)
+    fixed_height_mode = QTextBlockFormat.LineHeightTypes.FixedHeight.value
+    min_height_mode = QTextBlockFormat.LineHeightTypes.MinimumHeight.value
+    single_height_mode = QTextBlockFormat.LineHeightTypes.SingleHeight.value
+    pixel_size_prop = QTextFormat.Property.FontPixelSize
+    heading_sizes = {
+        h: max(unit + (2 if h <= 3 else 1),
+               round(unit * typography.CHAT_HEADING_SCALES.get(h, typography.CHAT_HEADING_TAIL_SCALE)))
+        for h in range(1, 7)
+    }
+    heading_lifts = {h: round(unit * typography.chat_heading_lift_ratio(h)) for h in range(1, 7)}
+    unordered_styles = {
+        QTextListFormat.Style.ListDisc,
+        QTextListFormat.Style.ListCircle,
+        QTextListFormat.Style.ListSquare,
+    }
+
+    cursor = QTextCursor(document)
+    cursor.beginEditBlock()
+    try:
+        document.setDefaultFont(body)
+        code_ranges, tables_list = [], []
+        _collect_frame_info(document.rootFrame(), code_ranges, tables_list)
+        code_ranges.sort()
+        has_tables = bool(tables_list)
+        range_idx = 0
+        prev_code = False
+        seen_lists = set()
+        block = document.firstBlock()
+        while block.isValid():
+            pos = block.position()
+            cursor.setPosition(pos)
+            style = block.blockFormat()
+            in_frame, range_idx = _pos_in_ranges(pos, code_ranges, range_idx)
+            code = in_frame or _block_is_code_fast(block, style)
+            heading = style.headingLevel()
+            quote_level = style.intProperty(QTextFormat.Property.BlockQuoteLevel)
+            listing = block.textList()
+            text = block.text()
+            if not heading and listing is None and not code and not quote_level and _standalone_bold(block):
+                heading = 3
+            style.clearProperty(PRIORITY_TIER_PROP)
             style.setLeftMargin(0)
             style.setRightMargin(0)
-            # Proportional height adds leading after the final line too, making
-            # the bottom inset visibly larger. Put spacing between lines only.
-            style.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
-            # Wrap long lines inside fenced code blocks when the reading pane narrows
-            # instead of clipping them at the right edge (matches desktop_chat_code.py).
-            style.setNonBreakableLines(False)
-        elif listing is not None:
-            style.setBottomMargin(typography.list_item_bottom_margin(unit, block))
-            identity = listing.objectIndex()
-            if identity not in seen_lists:
-                seen_lists.add(identity)
-                list_fmt = listing.format()
-                unordered = list_fmt.style() in {
-                    QTextListFormat.Style.ListDisc,
-                    QTextListFormat.Style.ListCircle,
-                    QTextListFormat.Style.ListSquare,
-                }
-                if unordered:
-                    list_fmt.setStyle(
-                        QTextListFormat.Style.ListDisc
-                        if list_fmt.indent() == 1
-                        else QTextListFormat.Style.ListCircle
-                    )
-                else:
-                    list_fmt.setNumberSuffix(list_fmt.numberSuffix().rstrip() + "\u2002")
-                listing.setFormat(list_fmt)
-        elif table:
-            style.setTopMargin(0)
-            style.setBottomMargin(0)
-            style.setNonBreakableLines(False)
-        elif not block.text():
-            # Frame boundary paragraphs must not create a blank prose line.
-            style.setTopMargin(0)
-            style.setBottomMargin(0)
-            style.setLineHeight(1, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-            if style.boolProperty(RULE_BLOCK):
-                style.setTopMargin(12)
-                style.setBottomMargin(16)
-        if quote_level:
-            style.setLeftMargin(typography.quote_indent_width(unit) + (quote_level - 1) * 10)
-            style.setRightMargin(0)
-        cursor.setBlockFormat(style)
-        if code and not block.text():
-            empty = cursor.blockCharFormat()
-            empty.setFont(mono)
-            cursor.setBlockCharFormat(empty)
-        runs = []
-        iterator = block.begin()
-        while not iterator.atEnd():
-            fragment = iterator.fragment()
-            if fragment.isValid():
-                runs.append((fragment.position(), fragment.length(), fragment.charFormat()))
-            iterator += 1
-        for position, length, char in runs:
-            fixed = code or char.fontFixedPitch()
-            font = mono if fixed else body
-            char.setFontFamilies(font.families())
-            # The importer gives code a Courier hint and default raster flags;
-            # changing families alone leaves those overrides active.
-            char.setFontStyleHint(font.styleHint(), font.styleStrategy())
-            char.setFontHintingPreference(font.hintingPreference())
-            char.setFontFixedPitch(fixed)
-            char.setFontLetterSpacingType(font.letterSpacingType())
-            char.setFontLetterSpacing(font.letterSpacing())
-            char.setFontKerning(font.kerning())
-            char.clearProperty(QTextFormat.Property.FontPointSize)
-            char.clearProperty(QTextFormat.Property.FontSizeAdjustment)
-            char.setProperty(QTextFormat.Property.FontPixelSize, mono.pixelSize() if fixed else size)
-            if heading or (table and table.cellAt(cursor).row() == 0):
-                char.setFontWeight(700)
-            cursor.setPosition(position)
-            cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
-            cursor.setCharFormat(char)
-        block = block.next()
-    refresh_markdown_frames(document.rootFrame())
+            if style.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
+                style.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+                style.setProperty(RULE_BLOCK, True)
+            table = cursor.currentTable() if has_tables else None
+            if heading:
+                size = heading_sizes.get(heading) or max(
+                    unit + (2 if heading <= 3 else 1),
+                    round(unit * typography.CHAT_HEADING_SCALES.get(heading, typography.CHAT_HEADING_TAIL_SCALE)),
+                )
+                top_margin = (heading_lifts.get(heading)
+                              or round(unit * typography.chat_heading_lift_ratio(heading))) if pos else 0
+                bottom_margin = heading_drop
+            else:
+                size = unit
+                top_margin = 0
+                bottom_margin = para_bottom
+            style.setTopMargin(top_margin)
+            style.setBottomMargin(bottom_margin)
+            style.setLineHeight(round(size * 1.6), min_height_mode)
+            if heading:
+                tier = priority_tier(text)
+                if tier:
+                    style.setProperty(PRIORITY_TIER_PROP, tier)
+                    style.setLeftMargin(max(10, round(unit * .68)))
+            if code:
+                style.setTopMargin(code_top_margin if prev_code else 0)
+                style.setBottomMargin(0)
+                style.setLeftMargin(0)
+                style.setRightMargin(0)
+                # Proportional height adds leading after the final line too, making
+                # the bottom inset visibly larger. Put spacing between lines only.
+                style.setLineHeight(100, single_height_mode)
+                # Wrap long lines inside fenced code blocks when the reading pane narrows
+                # instead of clipping them at the right edge (matches desktop_chat_code.py).
+                style.setNonBreakableLines(False)
+            elif listing is not None:
+                style.setBottomMargin(typography.list_item_bottom_margin(unit, block))
+                identity = listing.objectIndex()
+                if identity not in seen_lists:
+                    seen_lists.add(identity)
+                    list_fmt = listing.format()
+                    if list_fmt.style() in unordered_styles:
+                        list_fmt.setStyle(
+                            QTextListFormat.Style.ListDisc
+                            if list_fmt.indent() == 1
+                            else QTextListFormat.Style.ListCircle
+                        )
+                    else:
+                        list_fmt.setNumberSuffix(list_fmt.numberSuffix().rstrip() + "\u2002")
+                    listing.setFormat(list_fmt)
+            elif table is not None:
+                style.setTopMargin(0)
+                style.setBottomMargin(0)
+                style.setLineHeight(100, single_height_mode)
+                style.setNonBreakableLines(False)
+            elif not text:
+                # Frame boundary paragraphs must not create a blank prose line.
+                style.setTopMargin(0)
+                style.setBottomMargin(0)
+                style.setLineHeight(1, fixed_height_mode)
+                if style.boolProperty(RULE_BLOCK):
+                    style.setTopMargin(12)
+                    style.setBottomMargin(16)
+            if quote_level:
+                style.setLeftMargin(typography.quote_indent_width(unit) + (quote_level - 1) * 10)
+                style.setRightMargin(0)
+            cursor.setBlockFormat(style)
+            if code and not text:
+                empty = cursor.blockCharFormat()
+                empty.setFont(mono)
+                cursor.setBlockCharFormat(empty)
+            table_hdr = table is not None and table.cellAt(cursor).row() == 0
+            bold_block = bool(heading or table_hdr)
+            runs = []
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                if fragment.isValid():
+                    runs.append((fragment.position(), fragment.length(), fragment.charFormat()))
+                iterator += 1
+            for frag_pos, frag_len, char in runs:
+                fixed = code or char.fontFixedPitch()
+                _apply_font_attrs(
+                    char,
+                    mono_attrs if fixed else body_attrs,
+                    fixed,
+                    mono_px if fixed else size,
+                    bold=bold_block,
+                )
+                cursor.setPosition(frag_pos)
+                cursor.setPosition(frag_pos + frag_len, QTextCursor.MoveMode.KeepAnchor)
+                cursor.setCharFormat(char)
+            prev_code = code
+            block = block.next()
+        refresh_markdown_frames(document.rootFrame())
+    finally:
+        cursor.endEditBlock()
 
 
 def refresh_markdown_frames(frame, avail_width=None):
@@ -266,6 +377,13 @@ def refresh_markdown_frames(frame, avail_width=None):
                 style.setCellPadding(padding)
                 style.setCellSpacing(0)
                 child.setFormat(style)
+            for row in range(child.rows()):
+                for column in range(child.columns()):
+                    cell = child.cellAt(row, column)
+                    cell_fmt = cell.format().toTableCellFormat()
+                    if cell_fmt.verticalAlignment() != QTextCharFormat.VerticalAlignment.AlignMiddle:
+                        cell_fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
+                        cell.setFormat(cell_fmt)
         elif child.format().boolProperty(CODE_FRAME):
             style = child.frameFormat()
             if style.hasProperty(QTextFormat.Property.BackgroundBrush) or style.border() != 0:
@@ -285,28 +403,39 @@ def markdown_code_frames(frame):
 def markdown_selections(document):
     """Palette overlays keep theme changes from reparsing or losing selection."""
     result = []
+    code_ranges = []
+    _collect_frame_info(document.rootFrame(), code_ranges, [])
+    code_ranges.sort()
+    range_idx = 0
+    quote_fmt = QTextCharFormat()
+    quote_fmt.setForeground(theme.token_color('muted'))
+    inline_fmt = QTextCharFormat()
+    inline_fmt.setForeground(theme.token_color('inline_code'))
+    inline_fmt.setBackground(theme.token_color('field'))
     block = document.firstBlock()
     while block.isValid():
-        if block.blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel):
+        pos = block.position()
+        style = block.blockFormat()
+        if style.intProperty(QTextFormat.Property.BlockQuoteLevel):
             selection = QTextEdit.ExtraSelection()
             selection.cursor = QTextCursor(block)
             selection.cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
-            selection.format.setForeground(theme.token_color('muted'))
+            selection.format = quote_fmt
             result.append(selection)
-        if code_block(block):
-            pass  # The browser paints one padded, rounded code surface.
-        else:
+        in_frame, range_idx = _pos_in_ranges(pos, code_ranges, range_idx)
+        if not in_frame and not _block_is_code_fast(block, style):
             iterator = block.begin()
             while not iterator.atEnd():
                 fragment = iterator.fragment()
                 if fragment.isValid() and fragment.charFormat().fontFixedPitch():
                     selection = QTextEdit.ExtraSelection()
-                    selection.cursor = QTextCursor(document)
-                    selection.cursor.setPosition(fragment.position())
-                    selection.cursor.setPosition(fragment.position() + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                    cursor = QTextCursor(document)
+                    frag_pos = fragment.position()
+                    cursor.setPosition(frag_pos)
+                    cursor.setPosition(frag_pos + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                    selection.cursor = cursor
                     # Refresh the text and its highlight as a theme-matched pair.
-                    selection.format.setForeground(theme.token_color('inline_code'))
-                    selection.format.setBackground(theme.token_color('field'))
+                    selection.format = inline_fmt
                     result.append(selection)
                 iterator += 1
         block = block.next()

@@ -25,7 +25,7 @@ class SmoothWheelScroll(QObject):
         self.started = 0.0
         self.applying = False
         self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.setTimerType(Qt.TimerType.CoarseTimer)
         self.timer.setInterval(self._frame_interval())
         self.timer.timeout.connect(self.advance)
         view.installEventFilter(self)
@@ -52,7 +52,7 @@ class SmoothWheelScroll(QObject):
         rate = float(screen.refreshRate()) if screen is not None else 60.0
         if rate <= 0:
             rate = 60.0
-        return max(4, min(16, round(1000.0 / rate)))
+        return max(8, min(16, round(1000.0 / rate)))
 
     def stop(self):
         self.timer.stop()

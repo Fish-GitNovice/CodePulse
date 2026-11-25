@@ -442,8 +442,11 @@ class MessageNavigator(QWidget):
         hovered_msg = (self._entries[self._hovered][0]
                        if 0 <= self._hovered < len(self._entries) else None)
         was_visible = self._card.isVisible() and self._rail_hovered
+        # Clarification replies answer a model prompt within an existing turn,
+        # so they are excluded from the right-edge turn outline.
         messages = [message for message in transcript.messages
-                    if message.role == "user" and message.body is not None]
+                    if message.role == "user" and message.body is not None
+                    and not getattr(message, "clarification_reply", False)]
         texts = [_prompt_preview_text(message) for message in messages]
         signature = (earlier_turns, tuple((id(message), text) for message, text in zip(messages, texts)))
         self._entries = list(zip(messages, texts))

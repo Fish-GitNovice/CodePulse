@@ -1267,6 +1267,10 @@ class CodeCardMixin:
         code's left/right padding intact.
         """
         document = self.body.document()
+        pad_key = (document.revision(), self._generating, self._code_bottom_inset)
+        if getattr(self, "_pad_code_key", None) == pad_key:
+            return
+        self._pad_code_key = pad_key
         first = document.firstBlock()
         starts_with_code = (
             first.isValid()

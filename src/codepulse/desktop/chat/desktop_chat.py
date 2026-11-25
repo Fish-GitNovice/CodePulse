@@ -372,7 +372,12 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        width = self.viewport().width()
+        width = (
+            self.lineWrapColumnOrWidth()
+            if (self.lineWrapMode() == QTextBrowser.LineWrapMode.FixedPixelWidth
+                and self.lineWrapColumnOrWidth() > 0)
+            else self.viewport().width()
+        )
         if width != self._last_reflow_width:
             self._last_reflow_width = width
             reflow_tables(self.document(), width, self.font())
@@ -428,6 +433,8 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             if may_have_tables:
                 paint_tables(self, painter, event.rect())
+                if self._inline_codes:
+                    self._paint_table_inline_pills(painter, event.rect())
             # Each code range has its own full-column surface under the text.
             if self._code_cards:
                 clip = QRectF(event.rect())
@@ -512,44 +519,93 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             if painter is not None:
                 painter.end()
 
-    def inline_code_rects(self):
-        """Diagnostic glyph bounds for wrapped inline code, without painted boxes."""
+    def _inline_code_span_rects(self, begin, end, pad_x=4., pad_y=2., *, uniform_height=False):
         document = self.document()
-        result = []
-        for begin, end in self._inline_codes:
-            cursor = QTextCursor(document)
-            cursor.setPosition(begin)
-            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-            metrics = QFontMetricsF(cursor.charFormat().font().resolve(document.defaultFont()))
-            block = document.findBlock(begin)
-            layout = block.layout()
-            origin = document.documentLayout().blockBoundingRect(block).topLeft()
-            for index in range(layout.lineCount()):
-                line = layout.lineAt(index)
-                first = max(begin-block.position(), line.textStart())
-                last = min(end-block.position(), line.textStart()+line.textLength())
-                if last <= first:
-                    continue
-                # cursorToX 返回的是"笔位"：末位已含字体右侧边距，直接拿它做
-                # 右边界会让右边比左边宽一个 rsb（实测 1~2px），左右看着不对
-                # 称。取整段墨迹的真实左右沿再统一加内边距。
-                x0 = line.cursorToX(first)[0]
-                x1 = line.cursorToX(last)[0]
-                cursor.setPosition(block.position()+first)
-                cursor.setPosition(block.position()+last, QTextCursor.MoveMode.KeepAnchor)
-                ink = metrics.tightBoundingRect(cursor.selectedText())
-                pad_x, pad_y = 4., 2.
-                anchor_x = origin.x()+min(x0, x1)
-                left = anchor_x+ink.left()-pad_x
-                width = max(1., ink.width()+pad_x*2)
-                # 垂直：以墨迹自己的中线为锚，芯片上下各留 pad_y。
-                # 不能用行盒居中——行盒比拉丁字形高出一大截，会把芯片顶到
-                # 中文字缝里去。所以先算墨迹在文档坐标里的上下沿，再对称外扩。
-                baseline = origin.y()+line.y()+line.ascent()
+        cursor = QTextCursor(document)
+        cursor.setPosition(begin)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        fmt = cursor.charFormat()
+        metrics = QFontMetricsF(fmt.font().resolve(document.defaultFont()))
+        block = document.findBlock(begin)
+        layout = block.layout()
+        origin = document.documentLayout().blockBoundingRect(block).topLeft()
+        cap = metrics.capHeight() or metrics.ascent() * .72
+        uniform_above = cap + pad_y + 1.0
+        uniform_below = max(pad_y + 1.0, metrics.descent() * .95)
+        rects = []
+        for index in range(layout.lineCount()):
+            line = layout.lineAt(index)
+            first = max(begin-block.position(), line.textStart())
+            last = min(end-block.position(), line.textStart()+line.textLength())
+            if last <= first:
+                continue
+            # cursorToX 返回的是"笔位"：末位已含字体右侧边距，直接拿它做
+            # 右边界会让右边比左边宽一个 rsb（实测 1~2px），左右看着不对
+            # 称。取整段墨迹的真实左右沿再统一加内边距。
+            x0 = line.cursorToX(first)[0]
+            x1 = line.cursorToX(last)[0]
+            cursor.setPosition(block.position()+first)
+            cursor.setPosition(block.position()+last, QTextCursor.MoveMode.KeepAnchor)
+            ink = metrics.tightBoundingRect(cursor.selectedText())
+            anchor_x = origin.x()+min(x0, x1)
+            left = anchor_x+ink.left()-pad_x
+            width = max(1., ink.width()+pad_x*2)
+            # 垂直：以墨迹自己的中线为锚，芯片上下各留 pad_y。
+            # 不能用行盒居中——行盒比拉丁字形高出一大截，会把芯片顶到
+            # 中文字缝里去。所以先算墨迹在文档坐标里的上下沿，再对称外扩。
+            baseline = origin.y()+line.y()+line.ascent()
+            if uniform_height:
+                top = baseline-uniform_above
+                height = max(1., uniform_above+uniform_below)
+            else:
                 ink_top = baseline+ink.top()
                 top = ink_top-pad_y
                 height = max(1., ink.height()+pad_y*2)
-                result.append(QRectF(left, top, width, height))
+            rects.append(QRectF(left, top, width, height))
+        return rects
+
+    def _paint_table_inline_pills(self, painter, dirty_rect):
+        """Draw subtle pill chips behind inline code spans inside tables."""
+        document = self.document()
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        clip = QRectF(dirty_rect)
+        accent_color = theme.token_color('inline_code_accent')
+        for begin, end in self._inline_codes:
+            cursor = QTextCursor(document)
+            cursor.setPosition(begin)
+            if cursor.currentTable() is None:
+                continue
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            is_accent = cursor.charFormat().foreground().color() == accent_color
+            if is_accent:
+                fill = QColor(theme.token_color('accent_soft'))
+                fill.setAlpha(190 if not theme.is_dark() else 155)
+                stroke = QColor(theme.token_color('accent'))
+                stroke.setAlpha(48)
+            elif theme.animation_enabled():
+                fill = QColor(theme.token_color('table_header'))
+                stroke = QColor(theme.token_color('border'))
+                stroke.setAlpha(120)
+            elif theme.is_dark():
+                fill = QColor(theme.token_color('sheet'))
+                fill.setAlpha(215)
+                stroke = QColor(theme.token_color('border'))
+                stroke.setAlpha(180)
+            else:
+                fill = QColor(theme.token_color('artifact_pill_bg'))
+                stroke = QColor(theme.token_color('border'))
+                stroke.setAlpha(190)
+            for rect in self._inline_code_span_rects(begin, end, pad_x=5.5, pad_y=2.5, uniform_height=True):
+                pill = rect.translated(offset)
+                if not pill.intersects(clip):
+                    continue
+                theme.paint_surface(painter, pill, 5.0, fill=fill, border=stroke)
+
+    def inline_code_rects(self):
+        """Diagnostic glyph bounds for wrapped inline code, without painted boxes."""
+        result = []
+        for begin, end in self._inline_codes:
+            result.extend(self._inline_code_span_rects(begin, end))
         return result
 
     def contextMenuEvent(self, event):
@@ -1760,9 +1816,10 @@ class ActivityDisclosure(ContentHitButton):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             ink = theme.token_color('activity_hover' if self._content_hover else 'activity_ink')
             if self.leading_symbol:
-                from codepulse.desktop.workspace.desktop_workspace import ICONS, icon
+                from codepulse.desktop.workspace.desktop_workspace import ICONS, paint_icon
                 ICONS.setdefault('thought', '<ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(45 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-45 12 12)"/><circle cx="12" cy="12" r="1"/>')
-                icon(self.leading_symbol, ink.name(), self.devicePixelRatioF()).paint(painter, 0, (self.height()-18)//2, 18, 18)
+                paint_icon(painter, self.leading_symbol, ink.name(),
+                           QRectF(0, (self.height() - 18) / 2, 18, 18))
             if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
                 ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), self.height()/2), size=3,
                                 color=ink, direction="down" if self.isChecked() else "right")
@@ -1979,6 +2036,8 @@ class ActivityPanel(QWidget):
         # 不再各自报秒数。关掉后**展开过程区的入口必须留着**，否则工具记录点不开。
         self.show_elapsed = True
         self._records = {}
+        self._waiting_tools = set()
+        self._has_error_records = False
         # 「已查看 N 张图像」折叠条（逆向 WorkBuddy toolImagePreview 的本端口）。
         # 一个回合（ActivityPanel）最多一条；按 tool_id 去重，流式重放同一
         # 工具事件不会重复计数。
@@ -2305,8 +2364,24 @@ class ActivityPanel(QWidget):
             'find': '查找了文件', 'web_search': '搜索了网页', 'web_fetch': '读取了网页',
             'get_weather': '查询了天气',
         }
-        parts = list(dict.fromkeys(labels.get(name, '调用了'+tool_display(name)[0])
-                                   for name in names))
+        visible_names = [name for name in names if name != 'discover_tools'] or list(names)
+        parts = []
+        called = []
+        for name in visible_names:
+            if name in labels:
+                part = labels[name]
+                if part not in parts:
+                    parts.append(part)
+                continue
+            label, kind = tool_display(name)
+            if name.startswith('mcp__') and kind == '工具':
+                target = name[5:].split('__', 1)[0] or label
+            else:
+                target = label
+            if target not in called:
+                called.append(target)
+        if called:
+            parts.append('调用了 ' + '、'.join(called))
         kept, folded = self._failure_rows()
         if self.has_reasoning() and not parts:
             parts.append('进行了思考')
@@ -2644,7 +2719,7 @@ class ActivityPanel(QWidget):
             self.phase_label.start("正在执行工具…")
         if event.phase == ToolPhase.START:
             for previous in self._records.values():
-                if previous.tool_id != event.tool_id and previous.state in {"end", "failed", "notice", "uncertain"} and not previous.user_toggled:
+                if previous.tool_id != event.tool_id and previous.toggle.isChecked() and previous.state in {"end", "failed", "notice", "uncertain"} and not previous.user_toggled:
                     previous.toggle.setChecked(False)
         record = self._records.get(event.tool_id)
         if record is None:
@@ -2659,17 +2734,24 @@ class ActivityPanel(QWidget):
                     and not event.approval_status):
                 self.changed.emit()
                 return
-        if self.running and any(item.state == 'waiting' for item in self._records.values()):
+        if record.state == 'waiting':
+            self._waiting_tools.add(record.tool_id)
+        else:
+            self._waiting_tools.discard(record.tool_id)
+        if record.failed:
+            self._has_error_records = True
+        if self.running and self._waiting_tools:
             self.phase_label.start('等待你的授权')
         owner = getattr(self, '_stream_owner', None)
         if owner is not None and owner.suppress_footer:
             self.phase_label.setVisible(False)
-        recovered = recovered_tool_failures(self._records.values())
-        for previous in self._records.values():
-            hidden = previous.tool_id in recovered
-            if previous._recovered_failure != hidden:
-                previous._recovered_failure = hidden
-                previous._render_title()
+        if event.phase == ToolPhase.END and event.result is not None and self._has_error_records:
+            recovered = recovered_tool_failures(self._records.values())
+            for previous in self._records.values():
+                hidden = previous.tool_id in recovered
+                if previous._recovered_failure != hidden:
+                    previous._recovered_failure = hidden
+                    previous._render_title()
         self._observe_image_views(event, record)
         if self.running:
             self.process_content.show()
@@ -2888,7 +2970,7 @@ class MessageAction(QPushButton):
         self.setFixedSize(28, 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        title = {"edit": "编辑消息", "pin": "标记消息"}.get(action, "复制消息")
+        title = {"edit": "撤回消息", "pin": "标记消息"}.get(action, "复制消息")
         self.title = title
         self.setToolTip(title)
         self.setAccessibleName(title)
@@ -2927,16 +3009,22 @@ class MessageAction(QPushButton):
             scale = .6 if self.action == "pin" else .65
             painter.scale(scale, scale)
             painter.translate(-14, -14)
-            painter.setPen(QPen(theme.token_color(self.ink if self.isEnabled() else "faint"), 1.15))
+            pen = QPen(theme.token_color(self.ink if self.isEnabled() else "faint"), 1.65)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             if self.copied:
                 painter.drawLine(QPointF(7, 14), QPointF(12, 19))
                 painter.drawLine(QPointF(12, 19), QPointF(22, 9))
             elif self.action == "copy":
-                painter.drawRoundedRect(QRectF(10, 10, 12, 12), 2, 2)
-                painter.drawLine(QPointF(16, 6), QPointF(7, 6))
-                painter.drawLine(QPointF(7, 6), QPointF(6, 7))
-                painter.drawLine(QPointF(6, 7), QPointF(6, 16))
+                painter.drawRoundedRect(QRectF(10.0, 6.0, 11.5, 11.5), 2.2, 2.2)
+                back = QPainterPath()
+                back.moveTo(6.5, 10.0)
+                back.lineTo(6.5, 18.5)
+                back.quadTo(6.5, 21.0, 9.0, 21.0)
+                back.lineTo(17.5, 21.0)
+                painter.drawPath(back)
             elif self.action == "pin":
                 if self.isChecked():
                     painter.setBrush(theme.color(typography.INK))
@@ -2947,13 +3035,15 @@ class MessageAction(QPushButton):
                 painter.drawPath(path)
                 painter.drawLine(QPointF(14, 16), QPointF(14, 23))
             else:
-                path = QPainterPath()
-                path.moveTo(7, 18); path.lineTo(8, 14)
-                path.lineTo(18, 4); path.lineTo(22, 8)
-                path.lineTo(12, 18); path.closeSubpath()
-                painter.drawPath(path)
-                painter.drawLine(QPointF(16, 6), QPointF(20, 10))
-                painter.drawLine(QPointF(6, 23), QPointF(22, 23))
+                arrow = QPainterPath()
+                arrow.moveTo(10.5, 7.0)
+                arrow.lineTo(7.0, 10.5)
+                arrow.lineTo(10.5, 14.0)
+                arrow.moveTo(7.0, 10.5)
+                arrow.lineTo(16.5, 10.5)
+                arrow.arcTo(QRectF(11.75, 10.5, 9.5, 9.5), 90.0, -180.0)
+                arrow.lineTo(10.0, 20.0)
+                painter.drawPath(arrow)
 
 
 class ImageThumbnail(QPushButton):
@@ -3092,7 +3182,7 @@ def summary_button(text, callback):
     button.setFixedHeight(28)
     theme.style_widget(
         button,
-        "QPushButton { border: 1px solid @artifact_border; border-radius: 8px; padding: 0 12px;"
+        "QPushButton { border: 1px solid @artifact_border; border-radius: 8px; padding: 0 12px 2px 12px;"
         " font-size:13px; color: @ink; background: @artifact_pill_bg; }"
         "QPushButton:hover { background: @artifact_pill_hover; border-color: @artifact_border_hover; }"
     )
@@ -3842,29 +3932,26 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self._defer_depth:
             self._width_dirty = True
             return
-        with self._render_batch():
-            self._apply_width(available)
+        self._apply_width(available)
 
     def _apply_width(self, available):
-        self.row_layout.setContentsMargins(0, 0, 0, 0)
+        if not self.row_layout.contentsMargins().isNull():
+            self.row_layout.setContentsMargins(0, 0, 0, 0)
         # The row spans the composer; the content column only takes what it
         # needs. Keep long user bubbles narrower while retaining right alignment.
         available = max(1, available)
         user_limit = max(1, int(available * .60))
-        # The date and both actions must fit even when the prompt is short or
-        # the reading lane is narrow. A wider footer must not expand the bubble.
-        footer_visible = not self.footer_slot.isHidden()
-        footer_min_w = self.footer.minimumSizeHint().width() if footer_visible else 0
-        limit = (min(available, max(user_limit, footer_min_w))
-                 if self.role == "user" else available)
         column_margins = self.column_layout.contentsMargins()
         padding = column_margins.left()+column_margins.right()
         if self.user_bubble is not None:
             bubble_margins = self.user_bubble.layout().contentsMargins()
             padding += bubble_margins.left()+bubble_margins.right()
-        # Assistant columns always occupy the full reading lane (`limit`), so
+        # Assistant columns always occupy the full reading lane (`available`), so
         # measuring natural/button/footer widths only matters for user bubbles.
         if self.role == "user":
+            footer_visible = not self.footer_slot.isHidden()
+            footer_min_w = self.footer.minimumSizeHint().width() if footer_visible else 0
+            limit = min(available, max(user_limit, footer_min_w))
             width = (limit if self._generating else
                      max(40, natural_text_width(self.body) + padding))
             if self.activity is not None:
@@ -3889,9 +3976,10 @@ class ChatMessage(CodeCardMixin, QWidget):
             bubble_width = (min(content_width, width, user_limit)
                             if self.user_bubble is not None else width)
         else:
-            width = limit
+            width = available
             bubble_width = width
-        self.body.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
+        if self.body.lineWrapMode() != QTextBrowser.LineWrapMode.FixedPixelWidth:
+            self.body.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
         wrap_width = max(1, bubble_width-padding)
         transcript = getattr(self, 'artifact_transcript', None)
         live_resize = bool(getattr(transcript, '_live_resize', False))
@@ -3902,20 +3990,32 @@ class ChatMessage(CodeCardMixin, QWidget):
             if getattr(doc, '_codepulse_live_resize', False):
                 doc._codepulse_live_resize = False
                 self.body._last_reflow_width = None
-            if self.body._last_reflow_width != wrap_width:
-                self.body._last_reflow_width = wrap_width
-                reflow_tables(doc, wrap_width, self.body.font())
         if self.body.lineWrapColumnOrWidth() != wrap_width:
             self.body.setLineWrapColumnOrWidth(wrap_width)
-        if (self.column.minimumWidth(), self.column.maximumWidth()) != (width, width):
-            self.column.setFixedWidth(width)
-        if self.user_bubble is not None:
-            target_bubble = max(1, bubble_width)
-            if (self.user_bubble.minimumWidth(), self.user_bubble.maximumWidth()) != (target_bubble, target_bubble):
-                self.user_bubble.setFixedWidth(target_bubble)
-        if self.image_strip is not None:
-            self._reflow_images(max(1, width - column_margins.left() - column_margins.right()))
-        self._fit_body()
+        if not live_resize and self.body._last_reflow_width != wrap_width:
+            self.body._last_reflow_width = wrap_width
+            reflow_tables(doc, wrap_width, self.body.font())
+        col_enabled = self.column_layout.isEnabled()
+        row_enabled = self.row_layout.isEnabled()
+        if col_enabled:
+            self.column_layout.setEnabled(False)
+        if row_enabled:
+            self.row_layout.setEnabled(False)
+        try:
+            if (self.column.minimumWidth(), self.column.maximumWidth()) != (width, width):
+                self.column.setFixedWidth(width)
+            if self.user_bubble is not None:
+                target_bubble = max(1, bubble_width)
+                if (self.user_bubble.minimumWidth(), self.user_bubble.maximumWidth()) != (target_bubble, target_bubble):
+                    self.user_bubble.setFixedWidth(target_bubble)
+            if self.image_strip is not None:
+                self._reflow_images(max(1, width - column_margins.left() - column_margins.right()))
+            self._fit_body()
+        finally:
+            if col_enabled:
+                self.column_layout.setEnabled(True)
+            if row_enabled:
+                self.row_layout.setEnabled(True)
 
 
     def _reflow_images(self, width):

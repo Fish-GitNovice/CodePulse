@@ -355,7 +355,11 @@ def load_video_config(path, *, project_root=None, trust_path=None, fallbacks=())
                                           section="video_generation.base_url")
     # 形状保持不变：没有地址就是空串，不是缺键（设置页与工具都按这个读）。
     settings.setdefault("base_url", "")
-    settings.setdefault("timeout", MAX_TIMEOUT)
+    # 等待时间上限跟着整轮硬截止走，收紧后旧配置里的 3600 会一直卡在校验阶段：
+    # 这里收敛成当前允许的最大值，别让一条过期默认值废掉整条视频链路。
+    from .comfyui_presets import VIDEO_DEFAULT_TIMEOUT
+    settings["timeout"] = comfy.converge_timeout(settings.get("timeout"), MAX_TIMEOUT,
+                                                 VIDEO_DEFAULT_TIMEOUT)
     validate_settings(settings)
     return settings
 

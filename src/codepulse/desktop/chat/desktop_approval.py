@@ -101,11 +101,11 @@ class ApprovalCard(QWidget):
             widget.setCursor(Qt.CursorShape.PointingHandCursor)
             widget.setAutoDefault(False)
         theme.style_widget(self.deny_button,
-            'QPushButton { color:@ink_soft; background:@field; border:none; border-radius:10px; padding:0 18px; }'
+            'QPushButton { color:@ink_soft; background:@field; border:none; border-radius:10px; padding:0 18px 2px 18px; }'
             'QPushButton:hover, QPushButton:focus { background:@hover; }')
         theme.style_widget(self.allow_button,
             'QPushButton { color:@accent_ink; background:@accent; border:none; border-radius:0;'
-            'border-top-left-radius:10px; border-bottom-left-radius:10px; padding:0 16px; }'
+            'border-top-left-radius:10px; border-bottom-left-radius:10px; padding:0 16px 2px 16px; }'
             'QPushButton:hover, QPushButton:focus { background:@accent_strong; }')
         theme.style_widget(self.scope_button,
             'QPushButton { color:@accent_ink; background:@accent; border:none; border-radius:0; border-left:1px solid @accent_strong;'

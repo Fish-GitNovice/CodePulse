@@ -527,3 +527,46 @@ def test_a_tip_moved_off_its_anchor_is_pulled_back(qapp, host):
     QTest.qWait(120)
     assert QPoint(tip.pos()) == settled, (
         f"气泡被挪走后没有拉回锚点旁：被挪到 {tip.pos().toTuple()}，应当回到 {settled.toTuple()}")
+
+
+def test_cjk_tooltip_padding_is_visually_symmetric(qapp):
+    """CJK 提示气泡的上下与左右留白必须对称，不能上面空一截、下面贴着边。"""
+    from PySide6.QtGui import QColor, QImage
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_tooltip import ensure_tip_style
+
+    previous_size = typography._ui_font_size
+    typography.load_bundled_fonts()
+    try:
+        for ui_size in (14, 15):
+            typography.set_ui_font_size(ui_size)
+            tip = QLabel("撤回消息")
+            ensure_tip_style(tip)
+            tip.setMargin(0)
+            tip.setIndent(0)
+            tip.adjustSize()
+            dpr = 1.5
+            image = QImage(round(tip.width() * dpr), round(tip.height() * dpr),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(dpr)
+            image.fill(QColor("#111113"))
+            tip.render(image)
+            pill = image.pixelColor(image.width() // 2, 2)
+            xs, ys = [], []
+            for y in range(image.height()):
+                for x in range(image.width()):
+                    c = image.pixelColor(x, y)
+                    if max(abs(c.red() - pill.red()), abs(c.green() - pill.green()),
+                           abs(c.blue() - pill.blue())) > 40:
+                        xs.append(x)
+                        ys.append(y)
+            assert xs and ys
+            top = min(ys)
+            bottom = image.height() - 1 - max(ys)
+            left = min(xs)
+            right = image.width() - 1 - max(xs)
+            assert abs(top - bottom) <= 1, (ui_size, top, bottom)
+            assert abs(left - right) <= 1, (ui_size, left, right)
+            tip.deleteLater()
+    finally:
+        typography.set_ui_font_size(previous_size)

@@ -106,7 +106,7 @@ class FullAccessDialog(GlassDialog):
         self.cancel_button = QPushButton("取消")
         self.cancel_button.setMinimumSize(72, 34)
         theme.style_widget(self.cancel_button,
-            "QPushButton { background:@sheet; color:@ink; font-weight:400; border:1px solid @border; border-radius:9px; padding:5px 14px; }"
+            "QPushButton { background:@sheet; color:@ink; font-weight:400; border:1px solid @border; border-radius:9px; padding:4px 14px 6px 14px; }"
             "QPushButton:hover { background:@hover; }")
         self.cancel_button.clicked.connect(self.reject)
         actions.addWidget(self.cancel_button)
@@ -114,7 +114,7 @@ class FullAccessDialog(GlassDialog):
         self.allow_button.setMinimumHeight(34)
         self.allow_button.setEnabled(False)
         theme.style_widget(self.allow_button,
-            "QPushButton { background:#df4052; color:#ffffff; font-weight:400; border:none; border-radius:9px; padding:6px 14px; }"
+            "QPushButton { background:#df4052; color:#ffffff; font-weight:400; border:none; border-radius:9px; padding:5px 14px 7px 14px; }"
             "QPushButton:hover { background:#ca3042; }"
             "QPushButton:disabled { background:#f5b7bd; color:#ffffff; }")
         self.allow_button.clicked.connect(self.accept)

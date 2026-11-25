@@ -215,6 +215,24 @@ def test_video_config_preserves_image_chat_and_inherits_address(tmp_path, video_
     assert video.load_video_config(p)["base_url"] == video_settings["base_url"]
 
 
+def test_legacy_timeout_above_current_cap_is_converged_on_load(tmp_path, video_settings):
+    """上限从 3600 收到整轮硬截止后，旧配置里的 3600 不能把视频链路卡死。
+
+    这类值不是用户填的，是旧版本的默认值；设置界面也没有改它的入口。
+    加载时就地收敛到当前上限，下一次保存自然写回新值。
+    """
+    p = project_config_path(tmp_path)
+    p.parent.mkdir(parents=True)
+    legacy = dict(video_settings, timeout=3600)
+    p.write_text(yaml.safe_dump({"video_generation": legacy}), encoding="utf-8")
+    settings = video.load_video_config(p)
+    assert settings["timeout"] == video.MAX_TIMEOUT
+    video.validate_settings(settings, require_ready=True)
+    # 收敛后的配置能直接存回去，存回去再读还是同一个数（不再反复收敛）。
+    video.save_video_config(p, settings)
+    assert video.load_video_config(p)["timeout"] == video.MAX_TIMEOUT
+
+
 def test_video_config_source_is_independent_of_project_chat(tmp_path, video_settings):
     user = tmp_path / "user.yaml"
     video.save_video_config(user, video_settings)

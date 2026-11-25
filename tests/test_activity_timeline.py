@@ -350,6 +350,17 @@ def test_summary_uses_actual_operations_deduplicates_and_keeps_unknown_tools(row
     assert row.activity.records['e'].name == 'custom_tool'
 
 
+def test_summary_compacts_mcp_and_discovery_tools(row):
+    tool(row, 'd', 'discover_tools')
+    tool(row, 'n1', 'mcp__notion__API-post-search')
+    tool(row, 'n2', 'mcp__notion__API-retrieve-a-page')
+    tool(row, 't1', 'mcp__tavily__tavily_search')
+    row.activity.finish(elapsed_seconds=2)
+    assert row.activity.activities_toggle.text() == '调用了 notion、tavily'
+    assert row.activity.records['n1'].toggle.verb == '已调用 notion/post-search'
+    assert row.activity.records['t1'].toggle.verb == '已调用 tavily/search'
+
+
 def test_retry_clears_chronological_thought_rows_without_losing_tools(row):
     row.stream.thinking('旧思考')
     row.stream.flush()

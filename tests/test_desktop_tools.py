@@ -65,9 +65,15 @@ def test_builtin_labels_follow_the_naming_policy():
         assert desktop_tools.tool_activity_title(name, 'end') == '已' + label
 
 
-def test_unknown_tools_fall_back_to_their_own_name():
+def test_unknown_tools_fall_back_cleanly():
     assert desktop_tools.tool_display("mcp__weather__forecast") == (
-        "mcp__weather__forecast", desktop_tools.UNKNOWN_TOOL,
+        "weather/forecast", desktop_tools.UNKNOWN_TOOL,
+    )
+    assert desktop_tools.tool_display("mcp__notion__API-post-search") == (
+        "notion/post-search", desktop_tools.UNKNOWN_TOOL,
+    )
+    assert desktop_tools.tool_display("mcp__tavily__tavily_search") == (
+        "tavily/search", desktop_tools.UNKNOWN_TOOL,
     )
     assert desktop_tools.tool_label("nope") == "nope"
 

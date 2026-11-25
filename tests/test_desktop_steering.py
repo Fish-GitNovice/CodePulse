@@ -110,7 +110,10 @@ def test_queue_row_edits_text_image_and_video_back_to_composer(window, tmp_path)
     window.send()
     row = window._pending_guidance_rows[0][0]
     assert row.parent() is window.pending_messages_content
-    assert row.edit_button.text() == '编辑消息'
+    assert row.edit_button.accessibleName() == '编辑消息'
+    assert row.guide_button.toolTip() == '立即发送'
+    assert row.edit_button.toolTip() == '编辑'
+    assert row.remove_button.toolTip() == '删除'
     assert not window.transcript.messages and not window.conversation.history
     assert not window._attached_images and not window._attached_files
     row.edit_button.click()
@@ -314,8 +317,11 @@ def test_saved_delivery_notice_reopens_separately_from_json_answer(window):
     row = window.transcript.messages[-1]
     row.stream.flush()
     assert row.copy_text() == '{"saved":true}'
-    notices = [block.buf for block in row.stream.state.blocks if block.id in row.stream.adapter.notices]
-    assert any('result.txt' in text and '已有相关验收证据' in text for text in notices)
+    assert not [block.buf for block in row.stream.state.blocks if block.id in row.stream.adapter.notices]
+    activity = row.activity
+    assert activity is not None and activity._notices_label is not None
+    rendered = activity._notices_label.text()
+    assert 'result.txt' in rendered and '已有相关验收证据' in rendered
 
 
 def test_overlong_delivery_notice_renders_as_short_separate_lines(window):

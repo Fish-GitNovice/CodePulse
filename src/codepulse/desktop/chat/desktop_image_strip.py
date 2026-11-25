@@ -178,7 +178,7 @@ class ImageThumb(QPushButton):
         else:
             painter.setPen(QPen(theme.token_color('muted'), 1.1))
             painter.setFont(text_font(typography.BODY_SIZE))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '文件不存在')
+            typography.draw_text_centred(painter, self.rect(), '文件不存在', Qt.AlignmentFlag.AlignCenter)
         if self.more_count:
             painter.fillRect(self.rect(), QColor(0, 0, 0, 145))
             painter.setClipping(False)
@@ -187,7 +187,7 @@ class ImageThumb(QPushButton):
             label_font = text_font(12)
             label_font.setWeight(QFont.Weight.Medium)
             painter.setFont(label_font)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '查看全部')
+            typography.draw_text_centred(painter, self.rect(), '查看全部', Qt.AlignmentFlag.AlignCenter)
 
 
 class ImagePreviewStrip(QWidget):
