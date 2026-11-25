@@ -604,6 +604,21 @@ def test_context_compaction_is_visible(window):
     assert "压缩失败：摘要失败" in transcript(window)
 
 
+def test_manual_compact_failure_does_not_corrupt_previous_reply(window):
+    from codepulse.desktop import desktop_events as events
+
+    row = window._start_message("assistant")
+    row.append("上一轮正常完成的回复。")
+    row.stream.finish()
+    row.stream.flush()
+    window.messages.put(
+        events.ModelEvent(Event(compact=CompactEvent("manual", "failed", 12000, error="没有可压缩的更早历史")))
+    )
+    window._drain()
+    assert not hasattr(row, "failure_card")
+    assert "手动压缩失败：没有可压缩的更早历史" in transcript(window)
+
+
 # ── 会话恢复 ─────────────────────────────────────────────────
 
 def test_resume_command_opens_a_saved_session(window):
