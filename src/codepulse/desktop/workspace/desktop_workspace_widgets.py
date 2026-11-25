@@ -3,17 +3,17 @@ from pathlib import Path, PurePosixPath
 import re
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor, QTextOption
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
-    QSizePolicy, QStyledItemDelegate, QStyle, QTreeView, QVBoxLayout, QWidget,
+    QSizePolicy, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.workspace.desktop_file_preview import NumberedCode
 from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR
-from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, SectionHeading
+from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, SectionHeading, draw_chevron
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
-from codepulse.desktop.theme.desktop_typography import draw_text_centred, text_font
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, text_font, workspace_mono_font
 from codepulse.desktop.workspace.desktop_workspace_data import VIDEO_SUFFIXES
 from codepulse.desktop.theme import desktop_theme as theme
 
@@ -23,14 +23,60 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('workspaceCode')
+        self._diff_bands = False
         self.highlighter.visible_blocks = (0, 0)
-        self.setFont(text_font(15, mono=True))
+        self.setFont(workspace_mono_font(15))
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.blockCountChanged.connect(self._sync_lines)
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
         self._sync_lines()
+
+    def set_diff_bands(self, enabled: bool):
+        self._diff_bands = bool(enabled)
+        self.document().setDocumentMargin(4.0)
+        self.viewport().update()
+
+    def diff_row_band(self, text):
+        dark = theme.is_dark()
+        added_bg = QColor('#131f17' if dark else '#f3fbf5')
+        removed_bg = QColor('#231416' if dark else '#fef3f3')
+        hunk_bg = QColor('#1b1b1e' if dark else '#f5f5f7')
+        added_bar = QColor(theme.color(ADDED_COLOR))
+        added_bar.setAlpha(140 if dark else 120)
+        removed_bar = QColor(theme.color(REMOVED_COLOR))
+        removed_bar.setAlpha(140 if dark else 120)
+        if theme.animation_enabled():
+            added_bg.setAlpha(175)
+            removed_bg.setAlpha(175)
+            hunk_bg.setAlpha(170)
+        if text.startswith('@@'):
+            return hunk_bg, None
+        if text.startswith('+') and not text.startswith('+++ '):
+            return added_bg, added_bar
+        if text.startswith('-') and not text.startswith('--- '):
+            return removed_bg, removed_bar
+        return None, None
+
+    def paintEvent(self, event):
+        if self._diff_bands:
+            vw = float(self.viewport().width())
+            clip_top = event.rect().top()
+            clip_bottom = event.rect().bottom()
+            with QPainter(self.viewport()) as painter:
+                block = self.firstVisibleBlock()
+                while block.isValid():
+                    if block.isVisible():
+                        area = self.blockBoundingGeometry(block).translated(self.contentOffset())
+                        if area.top() > clip_bottom:
+                            break
+                        if area.bottom() >= clip_top:
+                            fill, _ = self.diff_row_band(block.text())
+                            if fill is not None:
+                                painter.fillRect(QRectF(0.0, area.top(), vw, area.height()), fill)
+                    block = block.next()
+        super().paintEvent(event)
 
     def setPlainText(self, text):
         self._live_resize = False
@@ -90,8 +136,11 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
 
     def set_patch(self, patch):
         self.setPlainText(patch)
+        lines = patch.split('\n')
         numbers, old, new = [], None, None
-        for line in patch.split('\n'):
+        doc = self.document()
+        hid_header = False
+        for index, line in enumerate(lines):
             hunk = re.match(r'^@@ -(\d+)(?:,\d+)? \+(\d+)', line)
             number = None
             if hunk:
@@ -103,10 +152,17 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
                     number, old = old, old + 1
                 elif line.startswith(' '):
                     number, old, new = new, old + 1, new + 1
+            elif self._diff_bands and line.startswith(('--- ', '+++ ', 'diff --git ', 'index ')):
+                block = doc.findBlockByNumber(index)
+                if block.isValid():
+                    block.setVisible(False)
+                    hid_header = True
             numbers.append(number)
+        if hid_header:
+            doc.markContentsDirty(0, doc.characterCount())
         self.line_numbers = numbers
         digits = len(str(max((number for number in numbers if number is not None), default=1)))
-        self.gutter_width = max(48, self.fontMetrics().horizontalAdvance('9') * digits + 24)
+        self.gutter_width = max(36, self.fontMetrics().horizontalAdvance('9') * digits + 18)
         self.setViewportMargins(self.gutter_width, 0, 0, 0)
         self.place_gutter()
 
@@ -143,30 +199,69 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
         self.setDragEnabled(True)
         self.setDragDropMode(QTreeView.DragDropMode.DragOnly)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self._hover_row_index = None
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+
+    def _set_hover_pos(self, pos):
+        hovered = self.indexAt(pos)
+        next_index = hovered if hovered.isValid() else None
+        if next_index != self._hover_row_index:
+            self._hover_row_index = next_index
+            self.viewport().update()
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.HoverMove:
+            self._set_hover_pos(event.position().toPoint())
+        elif event.type() == QEvent.Type.HoverLeave:
+            if self._hover_row_index is not None:
+                self._hover_row_index = None
+                self.viewport().update()
+        return super().viewportEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self._set_hover_pos(event.pos())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_row_index is not None:
+            self._hover_row_index = None
+            self.viewport().update()
+        super().leaveEvent(event)
+
+    def drawRow(self, painter, option, index):
+        selected = bool(option.state & QStyle.StateFlag.State_Selected) or bool(
+            self.selectionModel() and self.selectionModel().isSelected(index)
+        )
+        hovered = not selected and self._hover_row_index is not None and index == self._hover_row_index
+        if selected or hovered:
+            row_rect = QRectF(option.rect)
+            fill = theme.token_color('selected' if selected else 'hover')
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(row_rect, 3.0, 3.0)
+            painter.restore()
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        super().drawRow(painter, opt, index)
 
     def drawBranches(self, painter, rect, index):
-        super().drawBranches(painter, rect, index)
-        # A QSS branch background suppresses Qt's native disclosure indicator.
-        # Draw it separately so hover and selection cannot replace the arrow.
         if rect.isEmpty() or not self.model().hasChildren(index):
             return
         rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
-        x = rect.left()+self.indentation()/2 if rtl else rect.right()+1-self.indentation()/2
-        y = rect.center().y()+.5
-        if self.isExpanded(index):
-            points = ((x-4, y-2), (x+4, y-2), (x, y+2))
-        else:
-            direction = -1 if rtl else 1
-            points = ((x-2*direction, y-4), (x+2*direction, y), (x-2*direction, y+4))
-        arrow = QPainterPath()
-        arrow.moveTo(*points[0])
-        for point in points[1:]:
-            arrow.lineTo(*point)
-        arrow.closeSubpath()
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillPath(arrow, theme.token_color('muted'))
-        painter.restore()
+        x = rect.left() + self.indentation() / 2 if rtl else rect.right() + 1 - self.indentation() / 2
+        y = rect.center().y() + 0.5
+        selected = bool(self.selectionModel() and self.selectionModel().isSelected(index))
+        hovered = self._hover_row_index is not None and index == self._hover_row_index
+        draw_chevron(
+            painter,
+            QPointF(x, y),
+            direction='down' if self.isExpanded(index) else ('left' if rtl else 'right'),
+            size=3.0,
+            color=theme.token('ink_soft' if (selected or hovered) else 'muted'),
+        )
 
 
 class WorkspaceResults(_NoFocusRing, RevealScrollAreaMixin, QListWidget):
@@ -185,7 +280,7 @@ class ArtifactChipDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         row = option.rect.adjusted(0, 1, 0, -1)
-        font = text_font(14)
+        font = workbench_ui_font(12.5)
         painter.setFont(font)
         metrics = painter.fontMetrics()
         available = max(24, row.width() - 48)
@@ -209,54 +304,59 @@ class ArtifactChipDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+def workbench_ui_font(size=12.5, weight=QFont.Weight.Normal):
+    font = text_font(size)
+    font.setFamilies(['Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Resource Han Rounded CN'])
+    font.setWeight(weight)
+    return font
+
+
 class WorkbenchChangeDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
-        return QSize(0, 42)
+        return QSize(0, 30)
 
     def paint(self, painter, option, index):
         from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
         painter.save()
-        rect = option.rect.adjusted(4, 2, -4, -2)
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color('selected' if option.state & QStyle.StateFlag.State_Selected else 'hover'))
-            painter.drawRoundedRect(rect, 7, 7)
+        rect = QRectF(option.rect).adjusted(6.0, 1.0, -6.0, -1.0)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            theme.paint_surface(
+                painter,
+                rect,
+                6.0,
+                fill=theme.token_color('selected' if selected else 'hover'),
+            )
         path = PurePosixPath(str(index.data() or '').replace('\\', '/'))
-        _, added, removed = index.data(Qt.ItemDataRole.UserRole) or ('M', 0, 0)
+        status, _, _ = index.data(Qt.ItemDataRole.UserRole) or ('M', 0, 0)
         kind = file_icon_kind(path)
-        paint_icon(painter, kind, theme.token('muted'),
-                   QRect(rect.x() + 8, rect.center().y() - 9, 18, 18))
-        painter.setFont(text_font(10, mono=True))
-        stats = [(f'+{added}', ADDED_COLOR)] if added else []
-        if removed:
-            stats.append((f' -{removed}', REMOVED_COLOR))
-        width = sum(painter.fontMetrics().horizontalAdvance(text) for text, _ in stats)
-        x = rect.right() - width - 8
-        for text, color in stats:
-            span = painter.fontMetrics().horizontalAdvance(text)
-            painter.setPen(theme.color(color))
-            draw_text_centred(painter, QRect(x, rect.y(), span, rect.height()), text)
-            x += span
-        painter.setFont(text_font(13, mono=True))
-        painter.setPen(theme.token_color('ink'))
-        available = max(12, rect.width() - width - 54)
+        paint_icon(painter, kind, theme.token('ink_soft' if selected else 'muted'),
+                   QRect(round(rect.x()) + 8, round(rect.center().y()) - 8, 15, 15))
+        badge_w = 14
+        painter.setFont(workbench_ui_font(10))
+        badge_color = QColor(theme.token_color('muted'))
+        badge_color.setAlpha(185 if selected else 140)
+        painter.setPen(badge_color)
+        draw_text_centred(painter, QRectF(rect.right() - badge_w - 6, rect.y(), badge_w, rect.height()),
+                          str(status or 'M'), Qt.AlignmentFlag.AlignCenter)
+        painter.setFont(workbench_ui_font(12.5))
+        painter.setPen(theme.token_color('ink' if selected else 'ink_soft'))
+        available = max(12, int(rect.width() - badge_w - 38))
         title = painter.fontMetrics().elidedText(path.name, Qt.TextElideMode.ElideRight, available)
-        draw_text_centred(painter, QRect(rect.x() + 36, rect.y(), available, rect.height()), title)
+        draw_text_centred(painter, QRectF(rect.x() + 29, rect.y(), available, rect.height()), title)
         painter.restore()
 
 
 class WorkbenchAction(KeyboardFocusMixin, QPushButton):
-    """空面板里的一行动作：图标在左、文字在右，整行可点。
-
-    自绘而不是让按钮原生排图标：原生图标与文字固定 4px 间距，QSS 调不动，
-    参考稿是 11px。分隔线也画在行底，整列因此只有一条 1px 的接缝。
-    """
+    """空面板里的一行动作：图标微卡在左、动作名称在右，整行可点。"""
 
     HEIGHT = 46
     PAD = 14
-    GAP = 11
-    GLYPH = 17
+    TILE = 28
+    GAP = 12
+    GLYPH = 15
 
     def __init__(self, label, kind, pixmap_factory, parent=None):
         super().__init__(label, parent)
@@ -274,49 +374,107 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
         self._glyph = self._factory(self.kind)
         self.update()
 
-    # 自绘的行不经过原生样式，悬停/焦点要自己触发重绘。
-    def enterEvent(self, event):
+    def _is_active(self):
+        return self.underMouse() or self.isDown() or self.paints_keyboard_focus()
+
+    def _repaint_row(self):
         self.update()
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.update()
+
+    # 自绘的行不经过原生样式，悬停/焦点要自己触发重绘并同步父卡片隐藏相邻分隔线。
+    def enterEvent(self, event):
+        self._repaint_row()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        self.update()
+        self._repaint_row()
         super().leaveEvent(event)
 
     def focusInEvent(self, event):
-        self.update()
+        self._repaint_row()
         super().focusInEvent(event)
 
     def focusOutEvent(self, event):
-        self.update()
+        self._repaint_row()
         super().focusOutEvent(event)
 
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        self._repaint_row()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self._repaint_row()
+
     def paintEvent(self, event):
+        from codepulse.desktop.workspace.desktop_workspace import paint_icon
+
+        active = self._is_active()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if self.underMouse() or self.isDown() or self.paints_keyboard_focus():
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(0, 1, 0, -1), 7, 7)
-            from codepulse.desktop.theme.desktop_ui import draw_hairline
-            draw_hairline(painter, 0, self.height() - 1, self.width())
-            if self._glyph is not None:
-                painter.drawPixmap(QPointF(self.PAD, (self.height() - self.GLYPH) / 2), self._glyph)
-            painter.setFont(text_font(14))
+            if active:
+                pill = QRectF(self.rect()).adjusted(6, 3, -6, -3)
+                pill_fill = theme.token_color('selected' if self.isDown() else 'hover')
+                theme.paint_surface(painter, pill, 8, fill=pill_fill)
+            tile = QRectF(self.PAD, (self.height() - self.TILE) / 2, self.TILE, self.TILE)
+            if theme.animation_enabled():
+                tile_fill = QColor(theme.token_color('table_header' if active else 'wash'))
+                tile_fill.setAlpha(210 if active else 155)
+            elif theme.is_dark():
+                tile_fill = QColor(theme.token_color('composer_hover' if active else 'hover'))
+                tile_fill.setAlpha(220 if active else 170)
+            else:
+                tile_fill = QColor(theme.token_color('sheet' if active else 'field'))
+            tile_border = QColor(theme.token_color('border'))
+            tile_border.setAlpha(175 if active else 115)
+            theme.paint_surface(painter, tile, 7, fill=tile_fill, border=tile_border)
+            glyph_inset = (self.TILE - self.GLYPH) / 2
+            icon_rect = QRectF(
+                tile.x() + glyph_inset, tile.y() + glyph_inset, self.GLYPH, self.GLYPH
+            )
+            paint_icon(painter, self.kind, theme.token('ink' if active else 'ink_soft'), icon_rect)
+            painter.setFont(workbench_ui_font(13))
             painter.setPen(theme.token_color('ink'))
-            left = self.PAD + self.GLYPH + self.GAP
-            draw_text_centred(painter, QRectF(left, 0, max(0, self.width() - left - 8), self.height()),
-                              self.text())
+            left = self.PAD + self.TILE + self.GAP
+            draw_text_centred(
+                painter,
+                QRectF(left, 0, max(0, self.width() - left - self.PAD), self.height()),
+                self.text(),
+            )
 
 
 class WorkbenchBlock(QFrame):
-    """动作列：顶边补一条 1px 线，其余分隔线由每行自己画在行底。"""
+    """空面板动作卡片容器：圆角纸面 + 行间内缩极细分隔线（悬停时自动避让）。"""
 
     def paintEvent(self, event):
         super().paintEvent(event)
         with QPainter(self) as painter:
-            from codepulse.desktop.theme.desktop_ui import draw_hairline
-            draw_hairline(painter, 0, 0, self.width())
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if theme.animation_enabled():
+                card_fill = theme.token_color('table_bg')
+            elif theme.is_dark():
+                card_fill = theme.token_color('field')
+            else:
+                card_fill = theme.token_color('sheet')
+            theme.paint_surface(painter, QRectF(self.rect()), 12, fill=card_fill, border='border')
+            actions = [child for child in self.findChildren(WorkbenchAction) if child.isVisible()]
+            if len(actions) < 2:
+                return
+            ratio = painter.device().devicePixelRatioF() or 1.0
+            line_h = 1.0 / ratio
+            divider = QColor(theme.token_color('border'))
+            divider.setAlpha(110 if theme.is_dark() else 155)
+            left = WorkbenchAction.PAD + WorkbenchAction.TILE + WorkbenchAction.GAP
+            right = max(left, self.width() - 16)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            for first, second in zip(actions, actions[1:]):
+                if first._is_active() or second._is_active():
+                    continue
+                mid_y = (first.geometry().bottom() + 1 + second.geometry().top()) / 2
+                y = round(mid_y * ratio) / ratio
+                painter.fillRect(QRectF(left, y, right - left, line_h), divider)
 
 
 class WorkbenchHome(QFrame):
@@ -342,7 +500,7 @@ class WorkbenchHome(QFrame):
         self.block = WorkbenchBlock()
         self.block.setObjectName('workbenchActions')
         column = QVBoxLayout(self.block)
-        column.setContentsMargins(0, 0, 0, 0)
+        column.setContentsMargins(0, 5, 0, 5)
         column.setSpacing(0)
         self.actions = []
         for kind, label, method in self.ACTIONS:
@@ -419,27 +577,95 @@ class WorkbenchHome(QFrame):
         self._size_columns()
 
 
+class WorkbenchEmptyIllustration(QWidget):
+    """Minimalist geometric emblem shared by empty workbench views."""
+
+    def __init__(self, kind='browser', parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.setFixedSize(56, 56)
+
+    def paintEvent(self, event):
+        dark = theme.is_dark()
+        halo = QColor(theme.token_color('ink'))
+        halo.setAlpha(11 if dark else 9)
+        stroke = QColor(theme.token_color('muted'))
+        stroke.setAlpha(185 if dark else 170)
+
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            center = QPointF(self.width() / 2.0, self.height() / 2.0)
+
+            # Soft borderless circular mist instead of a heavy boxed frame.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(halo)
+            painter.drawEllipse(center, 24.0, 24.0)
+
+            pen = QPen(stroke, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+            if self.kind == 'browser':
+                r = 12.5
+                painter.drawEllipse(center, r, r)
+                painter.drawLine(QPointF(center.x() - r, center.y()), QPointF(center.x() + r, center.y()))
+                painter.drawEllipse(QRectF(center.x() - 5.4, center.y() - r, 10.8, r * 2.0))
+            else:
+                top_node = QPointF(center.x() - 6.5, center.y() - 9.0)
+                bot_node = QPointF(center.x() - 6.5, center.y() + 9.0)
+                branch_node = QPointF(center.x() + 6.5, center.y() - 3.5)
+                painter.drawLine(QPointF(top_node.x(), top_node.y() + 3.0),
+                                 QPointF(bot_node.x(), bot_node.y() - 3.0))
+                branch = QPainterPath(QPointF(bot_node.x(), bot_node.y() - 3.5))
+                branch.cubicTo(
+                    QPointF(bot_node.x(), center.y() + 2.0),
+                    QPointF(branch_node.x(), center.y() + 2.5),
+                    QPointF(branch_node.x(), branch_node.y() + 3.0),
+                )
+                painter.drawPath(branch)
+                for node in (top_node, bot_node, branch_node):
+                    painter.drawEllipse(node, 3.0, 3.0)
+
+
 class CodeFind(QWidget):
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
+        self.setObjectName('workspaceFindBar')
         row = QHBoxLayout(self)
-        row.setContentsMargins(12, 6, 12, 6)
+        row.setContentsMargins(14, 6, 12, 6)
+        row.setSpacing(6)
         self.query = QLineEdit()
+        self.query.setObjectName('workspaceFindQuery')
         self.query.setPlaceholderText('在当前文件中查找…')
         self.query.setClearButtonEnabled(True)
         self.query.returnPressed.connect(self.find_next)
         row.addWidget(self.query, 1)
         next_button = QPushButton('下一处')
+        next_button.setObjectName('workspaceFindNext')
+        next_button.setCursor(Qt.CursorShape.PointingHandCursor)
         next_button.clicked.connect(self.find_next)
         row.addWidget(next_button)
-        close = QPushButton('关闭')
+        close = QPushButton()
+        close.setObjectName('workspaceFindClose')
+        close.setProperty('workspaceIcon', 'close')
+        close.setFixedSize(26, 26)
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setToolTip('关闭查找 · Esc')
+        close.setAccessibleName('关闭查找')
         close.clicked.connect(self.close_find)
         row.addWidget(close)
         self.hide()
         self.shortcut = QShortcut(QKeySequence.StandardKey.Find, owner)
         self.shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.shortcut.activated.connect(self._activate_shortcut)
+
+    def paintEvent(self, event):
+        from codepulse.desktop.theme.desktop_ui import draw_hairline
+        with QPainter(self) as painter:
+            color = QColor(theme.token_color('sidebar_border'))
+            color.setAlpha(175 if theme.is_dark() else 190)
+            draw_hairline(painter, 0, self.height() - 1, self.width(), color=color)
 
     def _activate_shortcut(self):
         owner = self.owner

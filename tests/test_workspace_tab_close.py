@@ -1,18 +1,15 @@
-"""页签关闭按钮的底色：静止、悬停、按下都不许出现那块方块。
-
-用户口径（2026-11-14 18:12）：× 上不要底色。悬停只让 × 自己变色（灰 → 正文色），
-不铺圆角块 —— 之前那块 rgba(0,0,0,.30) 已经被否掉两次，别再改回去。
-"""
+"""页签胶囊与关闭按钮：圆形胶囊、悬停才显 ×、悬停 × 出圆形底。"""
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QColor, QEnterEvent, QHoverEvent
 from PySide6.QtWidgets import QApplication, QTabBar
 
 from codepulse.desktop.theme import desktop_theme as theme
 from test_desktop_workspace import qapp, window  # noqa: F401 (fixtures)
 
-CORNERS = ((-7, -7), (7, -7), (-7, 7), (7, 7))
-OUTSIDE = ((-22, 0), (-22, -8), (-22, 8), (-26, 0))
+CORNERS = ((-9, -9), (9, -9), (-9, 9), (9, 9))
+INNER_RING = ((-6, 0), (6, 0), (0, -6), (0, 6))
+OUTSIDE = ((0, -13), (0, 13), (-13, -12), (-13, 12))
 
 
 def _luma(color: QColor) -> float:
@@ -46,7 +43,7 @@ def _same_plate(colors, pill, tolerance=4):
 
 
 @pytest.mark.parametrize("palette", [theme.DARK, theme.LIGHT])
-def test_tab_close_button_never_draws_a_block(window, palette):
+def test_tab_capsule_shows_close_on_hover_with_circular_hover_fill(window, palette):
     previous = theme.current()
     theme.set_theme(palette)
     QApplication.processEvents()
@@ -55,45 +52,69 @@ def test_tab_close_button_never_draws_a_block(window, palette):
         workspace.set_open(True)
         workspace.new_tab()
         QApplication.processEvents()
-        button = workspace.tabs.tabButton(workspace.tabs.currentIndex(),
-                                          QTabBar.ButtonPosition.RightSide)
-        assert button is not None and not button.isHidden()
-        assert button.property('tabCloseHover') is False
+        current = workspace.tabs.currentIndex()
+        button = workspace.tabs.tabButton(current, QTabBar.ButtonPosition.RightSide)
+        assert button is not None
+        # 非悬停态不显示 ×，胶囊四角应当呈圆形（外角与页面底一致而非直角填充）。
+        assert not button.isVisible()
+        tab_rect = workspace.tabs.tabRect(current)
+        img, ratio = _image(workspace)
+        corner_px = img.pixelColor(QPoint(round((tab_rect.left() + 1) * ratio),
+                                          round((tab_rect.top() + 1) * ratio)))
+        mid_px = img.pixelColor(QPoint(round((tab_rect.left() + 20) * ratio),
+                                       round((tab_rect.top() + 2) * ratio)))
+        assert abs(_luma(corner_px) - _luma(mid_px)) > 4, '胶囊左右端应当是完整半圆，而非小圆角矩形'
 
-        # 静止态：按钮四角与页签胶囊同底。原生按钮底 / focus 底都会在这里露馅。
+        # 悬停在页签上：× 出现，此时尚未悬停在 × 上，× 四角与内环仍同胶囊底。
+        tab_center = QPointF(tab_rect.center())
+        QApplication.sendEvent(workspace.tabs, QHoverEvent(QEvent.Type.HoverMove, tab_center, tab_center))
+        QApplication.processEvents()
+        assert button.isVisible()
+        assert button.property('tabCloseHover') is False
         pill = min(_sample(workspace, button, OUTSIDE), key=_luma)
         resting = _sample(workspace, button, CORNERS)
         assert _same_plate(resting, pill), ([tuple(c.getRgb()) for c in resting],
                                             tuple(pill.getRgb()))
         resting_region = _region(workspace, button)
 
-        # 悬停态：只换 × 的颜色，绝不铺那块更深的圆角块。
+        # 悬停到 × 本身：出现圆形底且 × 变色，但按钮外角（圆外）仍保持胶囊底色。
         QApplication.sendEvent(button, QEvent(QEvent.Type.Enter))
         QApplication.processEvents()
         assert button.property('tabCloseHover') is True
-        hovered = _sample(workspace, button, CORNERS)
-        assert _same_plate(hovered, pill), ([tuple(c.getRgb()) for c in hovered],
-                                            tuple(pill.getRgb()))
+        outer_corners = _sample(workspace, button, CORNERS)
+        assert _same_plate(outer_corners, pill), ([tuple(c.getRgb()) for c in outer_corners],
+                                                  tuple(pill.getRgb()))
+        inner_ring = _sample(workspace, button, INNER_RING)
+        assert not _same_plate(inner_ring, pill, tolerance=2), '悬停 × 时应出现圆形底色'
         hovered_region = _region(workspace, button)
-        assert hovered_region != resting_region, '悬停时 × 本身要变色（灰 → 正文色）'
+        assert hovered_region != resting_region
 
-        # 按下时也不许出现一块选中色（setDown 走的是样式表 :pressed 那条状态，
-        # 真发一个裸 MouseButtonPress 事件会因为不是 QMouseEvent 直接崩）。
-        button.setDown(True)
-        QApplication.processEvents()
-        pressed = _sample(workspace, button, CORNERS)
-        assert _same_plate(pressed, pill), ([tuple(c.getRgb()) for c in pressed],
-                                            tuple(pill.getRgb()))
-        button.setDown(False)
-        QApplication.processEvents()
-
-        # 指针离开后回到静止态。
+        # 离开 × 后恢复并隐藏 ×。
         QApplication.sendEvent(button, QEvent(QEvent.Type.Leave))
+        QApplication.sendEvent(workspace.tabs, QEvent(QEvent.Type.HoverLeave))
         QApplication.processEvents()
         assert button.property('tabCloseHover') is False
-        after = _sample(workspace, button, CORNERS)
-        assert _same_plate(after, pill), ([tuple(c.getRgb()) for c in after],
-                                          tuple(pill.getRgb()))
+        assert not button.isVisible()
+
+        # 短标题页签（如「变更」）紧凑自适应宽度，不再固定撑到 144px 拖出大片空白；
+        # 新建标签页「+」按钮为圆形（32×32 + 16px 圆角）。
+        workspace.tabs.setTabText(current, '变更')
+        QApplication.processEvents()
+        assert workspace.tabs.tabRect(current).width() < workspace.tabs.tabRect(0).width()
+        plus = workspace.open_button
+        assert plus.width() == plus.height() == 32
+        assert plus.property('circleTool') is True
+        plus.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+        QApplication.sendEvent(plus, QHoverEvent(QEvent.Type.HoverEnter, QPointF(16, 16), QPointF(16, 16)))
+        plus.setDown(True)
+        QApplication.processEvents()
+        plus_img = plus.grab().toImage()
+        assert plus_img.pixelColor(1, 1).alpha() == 0, '加号按钮四角必须是透明的整圆，不能是方圆角'
+        assert plus_img.pixelColor(round(plus.width() / 2 * plus_img.devicePixelRatio()),
+                                   round(4 * plus_img.devicePixelRatio())).alpha() > 0
+        plus.setDown(False)
+        plus.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+        QApplication.sendEvent(plus, QEvent(QEvent.Type.HoverLeave))
     finally:
         theme.set_theme(previous)
         QApplication.processEvents()

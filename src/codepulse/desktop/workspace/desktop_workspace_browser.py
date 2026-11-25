@@ -3,16 +3,16 @@ import json
 from pathlib import Path
 import re
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_typography import set_ui_height
+from codepulse.desktop.theme.desktop_typography import set_ui_height, text_font, ui_px
 
 PREVIEW_HTTP_CACHE_MAX_BYTES = 16 * 1024 * 1024
 PREVIEW_PERF_GUARD_NAME = "codepulse_preview_perf_guard"
@@ -1586,6 +1586,48 @@ class HtmlPreview(QWidget):
         self._message(f'无法渲染此页面：{self.path}\n可切到「代码」查看源码。')
 
 
+class _BrowserUrlCapsule(QFrame):
+    """一体化圆角地址栏：左侧嵌入搜索图标，消除输入光标与占位字重叠。"""
+
+    def __init__(self, line_edit, parent=None):
+        super().__init__(parent)
+        self.setObjectName('workspaceBrowserUrlWrap')
+        self.line_edit = line_edit
+        set_ui_height(self, 30)
+        set_ui_height(line_edit, 30)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 0, 10, 0)
+        row.setSpacing(7)
+        self.icon_label = QLabel(self)
+        self.icon_label.setFixedSize(14, 14)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self.icon_label)
+        row.addWidget(line_edit, 1)
+        line_edit.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.line_edit and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self.update()
+        return super().eventFilter(watched, event)
+
+    def sync_theme(self):
+        from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
+        self.icon_label.setPixmap(icon_pixmap('search', theme.token('muted'), self.devicePixelRatioF(), 13))
+        self.update()
+
+    def paintEvent(self, event):
+        focused = self.line_edit.hasFocus()
+        with QPainter(self) as painter:
+            if theme.animation_enabled():
+                fill = theme.token_color('hover' if focused else 'glass_bg')
+            elif theme.is_dark():
+                fill = theme.token_color('sheet' if focused else 'field')
+            else:
+                fill = theme.token_color('sheet' if focused else 'field')
+            border_token = 'border_strong' if focused else 'border'
+            theme.paint_surface(painter, QRectF(self.rect()), 10.0, fill=fill, border=border_token)
+
+
 class WorkspaceBrowser(QWidget):
     def __init__(self, owner):
         super().__init__()
@@ -1604,11 +1646,12 @@ class WorkspaceBrowser(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        bar = QWidget()
+        from codepulse.desktop.workspace.desktop_workspace import _PaneHeaderBar
+        bar = _PaneHeaderBar(self, height=None)
         bar.setObjectName('workspaceBrowserBar')
         head = QHBoxLayout(bar)
-        head.setContentsMargins(18, 6, 18, 6)
-        head.setSpacing(10)
+        head.setContentsMargins(14, 5, 14, 5)
+        head.setSpacing(6)
         self.back_button = owner._tool('back', '后退 (Alt+←)', self.back, head)
         self.forward_button = owner._tool('forward', '前进 (Alt+→)', self.forward, head)
         self.back_button.setEnabled(False)
@@ -1618,9 +1661,9 @@ class WorkspaceBrowser(QWidget):
         self.url.setPlaceholderText('搜索或输入网址')
         self.url.setAccessibleName('搜索或输入网址')
         self.url.setMinimumWidth(40)
-        set_ui_height(self.url, 30)
         self.url.returnPressed.connect(self.open_location)
-        head.addWidget(self.url, 1)
+        self._url_capsule = _BrowserUrlCapsule(self.url, bar)
+        head.addWidget(self._url_capsule, 1)
         self.reload_button = owner._tool('refresh', '刷新 (Ctrl+R)', self.reload, head)
         self.menu_button = owner._tool('more', '浏览器菜单', self.show_menu, head)
         layout.addWidget(bar)
@@ -1647,17 +1690,25 @@ class WorkspaceBrowser(QWidget):
         self.pages.installEventFilter(self)
         self.empty = QWidget()
         column = QVBoxLayout(self.empty)
-        column.setContentsMargins(24, 24, 24, 24)
-        column.setSpacing(24)
+        column.setContentsMargins(20, 20, 20, 20)
+        column.setSpacing(8)
         column.addStretch(1)
-        self.mark = QLabel()
-        self.mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        column.addWidget(self.mark)
-        self.hint = QLabel('输入网址，或打开对话中的链接')
+        from codepulse.desktop.workspace.desktop_workspace_widgets import (
+            WorkbenchEmptyIllustration, workbench_ui_font,
+        )
+        self._badge = WorkbenchEmptyIllustration('browser', self.empty)
+        column.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._empty_title = QLabel('网页预览')
+        self._empty_title.setObjectName('workspaceBrowserTitle')
+        self._empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_title.setFont(workbench_ui_font(13))
+        column.addWidget(self._empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.hint = QLabel()
         self.hint.setObjectName('workspaceBrowserHint')
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hint.setWordWrap(True)
-        column.addWidget(self.hint)
+        self.hint.hide()
+        column.addWidget(self.hint, 0, Qt.AlignmentFlag.AlignHCenter)
         self.retry = QPushButton('重新加载')
         self.retry.setObjectName('workspaceBrowserAction')
         self.retry.clicked.connect(self.reload)
@@ -1728,8 +1779,8 @@ class WorkspaceBrowser(QWidget):
         super().paintEvent(event)
 
     def sync_theme(self):
-        from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
-        self.mark.setPixmap(icon_pixmap('browser_empty', theme.token('muted'), self.devicePixelRatioF(), 56))
+        self._url_capsule.sync_theme()
+        self._badge.update()
         self.pages.update()
         if self.view is not None:
             canvas = theme.token_color('canvas')
@@ -1758,6 +1809,7 @@ class WorkspaceBrowser(QWidget):
                 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
             except ImportError:
                 self.hint.setText('浏览器组件未安装，请安装项目依赖后重启。')
+                self.hint.show()
                 return False
             self.view = QWebEngineView(self)
             # A private profile isolates conversation browsing from system cookies.
@@ -1795,7 +1847,8 @@ class WorkspaceBrowser(QWidget):
             self.view.history().clear()
             self.view.setUrl(QUrl('about:blank'))
         self.url.clear()
-        self.hint.setText('输入网址，或打开对话中的链接')
+        self.hint.clear()
+        self.hint.hide()
         self.retry.hide()
         self.pages.setCurrentWidget(self.empty)
 
@@ -1945,6 +1998,7 @@ class WorkspaceBrowser(QWidget):
             self.pages.setCurrentWidget(self.view)
         else:
             self.hint.setText('无法打开此网页\n请检查地址或网络连接')
+            self.hint.show()
             self.retry.show()
             self.pages.setCurrentWidget(self.empty)
 

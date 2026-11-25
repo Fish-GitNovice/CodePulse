@@ -9,13 +9,16 @@ import threading
 import time
 
 import pyte
-from PySide6.QtCore import QObject, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import QApplication, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import QObject, QPointF, QRectF, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPalette, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+    QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
+)
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_typography import text_font
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, ui_px, workspace_mono_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
 
 
@@ -167,7 +170,7 @@ class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
         self.terminal = terminal
         self.setObjectName('workspaceTerminalOutput')
         self.setReadOnly(True)
-        self.setFont(text_font(14, mono=True))
+        self.setFont(workspace_mono_font(14))
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
         self.document().setDocumentMargin(0)
@@ -249,6 +252,102 @@ class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
         menu.exec(event.globalPos())
 
 
+class _TerminalStatusDot(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(10, 10)
+        self._alive = False
+
+    def set_alive(self, alive):
+        alive = bool(alive)
+        if self._alive != alive:
+            self._alive = alive
+            self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color('live' if self._alive else 'muted'))
+            painter.drawEllipse(QRectF(2.0, 2.0, 6.0, 6.0))
+
+
+class _TerminalActionButton(QPushButton):
+    def __init__(self, kind, tip, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.setToolTip(tip)
+        self.setAccessibleName(tip)
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def paintEvent(self, event):
+        from codepulse.desktop.workspace.desktop_workspace import paint_icon
+        active = self.underMouse() or self.isDown()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if active:
+                theme.paint_surface(
+                    painter,
+                    QRectF(self.rect()),
+                    6.0,
+                    fill=theme.token_color('selected' if self.isDown() else 'hover'),
+                )
+            paint_icon(
+                painter,
+                self.kind,
+                theme.token('ink' if active else 'muted'),
+                QRectF(6.0, 6.0, 14.0, 14.0),
+            )
+
+
+class _TerminalHeaderBar(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('workspaceTerminalBar')
+        self.setFixedHeight(38)
+
+    def paintEvent(self, event):
+        from codepulse.desktop.theme.desktop_ui import draw_hairline
+        with QPainter(self) as painter:
+            draw_hairline(painter, 0, self.height() - 1, self.width())
+
+
+class _TerminalSurfaceFrame(QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('workspaceTerminalSurface')
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            if theme.animation_enabled():
+                fill = theme.token_color('table_bg')
+            elif theme.is_dark():
+                fill = QColor('#151517')
+            else:
+                fill = theme.token_color('sheet_alt')
+            theme.paint_surface(painter, QRectF(self.rect()), 12, fill=fill, border='border')
+
+
+class _ShellChip(QLabel):
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setObjectName('workspaceTerminalShell')
+        self.setFont(workspace_mono_font(11))
+        self.setFixedHeight(20)
+        self.setFixedWidth(max(38, self.fontMetrics().horizontalAdvance(text) + 14))
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            fill = QColor(theme.token_color('hover' if theme.is_dark() else 'sheet'))
+            theme.paint_surface(painter, QRectF(self.rect()), 6.0, fill=fill, border='border')
+            painter.setFont(self.font())
+            painter.setPen(theme.token_color('ink_soft'))
+            draw_text_centred(painter, QRectF(self.rect()), self.text(), Qt.AlignmentFlag.AlignCenter)
+
+
 class WorkspaceTerminal(QWidget):
     def __init__(self, owner):
         super().__init__()
@@ -265,9 +364,46 @@ class WorkspaceTerminal(QWidget):
         self.screen = TerminalScreen(80, 24, self.write)
         self.stream = pyte.Stream(self.screen)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 14, 12)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(0)
+        self._surface = _TerminalSurfaceFrame(self)
+        surface_layout = QVBoxLayout(self._surface)
+        surface_layout.setContentsMargins(0, 0, 0, 0)
+        surface_layout.setSpacing(0)
+
+        self._header = _TerminalHeaderBar(self._surface)
+        header_row = QHBoxLayout(self._header)
+        header_row.setContentsMargins(14, 0, 10, 0)
+        header_row.setSpacing(8)
+        self._status_dot = _TerminalStatusDot(self._header)
+        header_row.addWidget(self._status_dot)
+        shell_name = 'bash' if 'bash' in Path(shell_command()[0]).name.lower() else 'cmd'
+        self._shell_badge = _ShellChip(shell_name, self._header)
+        header_row.addWidget(self._shell_badge)
+        self._cwd_label = QLabel(self._format_cwd(self.cwd), self._header)
+        self._cwd_label.setObjectName('workspaceTerminalWhere')
+        self._cwd_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._cwd_label.setToolTip(str(self.cwd))
+        header_row.addWidget(self._cwd_label, 1)
+        self.clear_button = _TerminalActionButton('clear_lines', '清屏 (Ctrl+L)', self._header)
+        self.clear_button.clicked.connect(self._clear_and_prompt)
+        self.interrupt_button = _TerminalActionButton('close', '中断 (Ctrl+C)', self._header)
+        self.interrupt_button.clicked.connect(lambda: self.write('\x03'))
+        self.restart_button = _TerminalActionButton('refresh', '重启终端', self._header)
+        self.restart_button.clicked.connect(self.restart)
+        for button in (self.clear_button, self.interrupt_button, self.restart_button):
+            header_row.addWidget(button)
+        surface_layout.addWidget(self._header)
+
+        body_wrap = QWidget(self._surface)
+        body_layout = QVBoxLayout(body_wrap)
+        body_layout.setContentsMargins(ui_px(14), ui_px(12), ui_px(12), ui_px(12))
+        body_layout.setSpacing(0)
         self.output = TerminalView(self)
-        layout.addWidget(self.output)
+        body_layout.addWidget(self.output)
+        surface_layout.addWidget(body_wrap, 1)
+        layout.addWidget(self._surface)
+
         self.render_timer = QTimer(self)
         self.render_timer.setSingleShot(True)
         self.render_timer.setInterval(30)
@@ -280,9 +416,32 @@ class WorkspaceTerminal(QWidget):
         self.start_timer.setSingleShot(True)
         self.start_timer.timeout.connect(self.start)
 
+    @staticmethod
+    def _format_cwd(path: Path) -> str:
+        text = str(path)
+        home = str(Path.home())
+        if text == home:
+            return '~'
+        if text.startswith(home + os.sep):
+            return '~' + text[len(home):].replace('\\', '/')
+        return path.name or text
+
+    def _clear_and_prompt(self):
+        self.clear()
+        self.write('\x0c')
+        self.focus_input()
+
+    def _sync_cwd_label(self):
+        formatted = self._format_cwd(self.cwd)
+        if self._cwd_label.text() != formatted:
+            self._cwd_label.setText(formatted)
+            self._cwd_label.setToolTip(str(self.cwd))
+
     def reset(self, root):
         self.shutdown()
         self.root = self.cwd = Path(root).resolve()
+        self._sync_cwd_label()
+        self._status_dot.set_alive(False)
         self._pending.clear()
         self._metadata = ''
         self.screen = TerminalScreen(80, 24, self.write)
@@ -309,14 +468,16 @@ class WorkspaceTerminal(QWidget):
     def _ready(self, worker, process):
         if worker is self.worker:
             self.process = process
+            self._status_dot.set_alive(True)
             self._pty_size = worker.size
             self._resize_pty()
 
     def _finished(self, worker, error):
-        if worker is not self.worker:
+        if worker is self.worker:
             return
         self._flush()
         self.process = None
+        self._status_dot.set_alive(False)
         self._receive('\r\n' + ('终端启动失败：' + error if error else '[会话已结束，右键可重启终端]'))
 
     def focus_input(self):
@@ -363,6 +524,7 @@ class WorkspaceTerminal(QWidget):
                     path = path[1:]
                 if path:
                     self.cwd = Path(path)
+                    self._sync_cwd_label()
                 self._metadata = self._metadata[matches[-1].end():]
             self.stream.feed(data)
         self._render()
@@ -421,16 +583,33 @@ class WorkspaceTerminal(QWidget):
 
     def _format(self, style):
         fg, bg, bold, italic, underline, reverse = style
-        palette = {'black': '#202020', 'red': '#c13737', 'green': '#25a000', 'brown': '#b09000',
-                   'blue': '#426dcc', 'magenta': '#8850a2', 'cyan': '#009fae', 'white': '#c9c9c9',
-                   'brightblack': '#7c7c7c', 'brightred': '#f14c4c', 'brightgreen': '#23c540',
-                   'brightbrown': '#d7ba22', 'brightblue': '#619cff', 'brightmagenta': '#c586c0',
-                   'brightcyan': '#29b8db', 'brightwhite': '#ffffff'}
+        if theme.is_dark():
+            palette = {
+                'black': '#1f2328', 'red': '#f85149', 'green': '#3fb950', 'brown': '#d29922',
+                'blue': '#58a6ff', 'magenta': '#bc8cff', 'cyan': '#39c5cf', 'white': '#d0d7de',
+                'brightblack': '#6e7681', 'brightred': '#ff7b72', 'brightgreen': '#56d364',
+                'brightbrown': '#e3b341', 'brightblue': '#79c0ff', 'brightmagenta': '#d2a8ff',
+                'brightcyan': '#56d4dd', 'brightwhite': '#f0f6fc',
+            }
+        else:
+            palette = {
+                'black': '#24292f', 'red': '#cf222e', 'green': '#1a7f37', 'brown': '#9a6700',
+                'blue': '#0969da', 'magenta': '#8250df', 'cyan': '#1b7c83', 'white': '#6e7781',
+                'brightblack': '#57606a', 'brightred': '#a40e26', 'brightgreen': '#116329',
+                'brightbrown': '#7d4e00', 'brightblue': '#218bff', 'brightmagenta': '#a475f9',
+                'brightcyan': '#3192aa', 'brightwhite': '#8c959f',
+            }
+
         def color(value, default):
             return theme.token_color(default) if value == 'default' else QColor(palette.get(value, '#' + value))
-        foreground, background = color(fg, 'ink'), color(bg, 'canvas')
+
+        foreground = color(fg, 'ink')
+        background = QColor(0, 0, 0, 0) if bg == 'default' else QColor(palette.get(bg, '#' + bg))
         if reverse:
-            foreground, background = background, foreground
+            foreground, background = (
+                color(bg, 'canvas'),
+                theme.token_color('ink') if fg == 'default' else foreground,
+            )
         fmt = QTextCharFormat()
         fmt.setForeground(foreground)
         fmt.setBackground(background)
@@ -453,7 +632,7 @@ class WorkspaceTerminal(QWidget):
                 offset = len(prefix.encode('utf-16-le')) // 2
                 selection.cursor.setPosition(min(block.position() + offset, block.position() + block.length() - 1))
                 selection.cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor)
-                selection.format.setBackground(theme.token_color('muted'))
+                selection.format.setBackground(theme.token_color('ink_soft'))
                 selection.format.setForeground(theme.token_color('canvas'))
                 selections.append(selection)
         self.output.setExtraSelections(selections)

@@ -1003,7 +1003,8 @@ def test_markdown_preview_preserves_structure_code_spacing_and_original_source(w
     code = document.find('Browser').charFormat().font()
     inline = document.find('inline_code').charFormat().font()
     assert heading.pixelSize() <= 2 * document.defaultFont().pixelSize()
-    assert code.families()[0] == inline.families()[0] == 'Consolas'
+    from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK
+    assert code.families()[0] == inline.families()[0] == WORKSPACE_MONO_FONT_STACK[0]
     assert code.pixelSize() <= document.defaultFont().pixelSize()
     assert any(selection.format.background().color() == theme.token_color('field')
                for selection in preview.extraSelections())
@@ -1075,7 +1076,7 @@ def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, q
     workspace.open_file(path)
     wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
     document = workspace.document_preview.document()
-    assert workspace.text.font().pixelSize() == typography.ui_px(15)
+    assert workspace.text.font().pixelSize() == typography.ui_px(12)
     assert workspace.text.font().styleStrategy() == typography.TEXT_STRATEGY
     for appearance in ('light', 'dark'):
         window.apply_theme(appearance)
@@ -1083,7 +1084,8 @@ def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, q
         for text, mono in [('正文', False), ('加粗', False), ('斜体', False),
                            ('inline_code', True), ('status', True), ('确认预约', True)]:
             style = document.find(text).charFormat()
-            expected = typography.text_font(15 if mono else 16, mono=mono)
+            expected = typography.workspace_mono_font(15) if mono else typography.text_font(16)
+            assert style.font().families() == expected.families()
             assert style.fontStyleStrategy() == expected.styleStrategy()
             assert style.fontHintingPreference() == expected.hintingPreference()
             assert style.fontStyleHint() == expected.styleHint()
@@ -1143,6 +1145,7 @@ def test_markdown_inline_code_colors_follow_theme_together(window, qapp):
     wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
     preview = workspace.document_preview
     document = preview.document()
+    from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK
     for appearance in ('light', 'dark', 'light'):
         window.apply_theme(appearance)
         qapp.processEvents()
@@ -1150,7 +1153,7 @@ def test_markdown_inline_code_colors_follow_theme_together(window, qapp):
         for text in ('inline code', 'tool start', '{"type": "status"}'):
             match = document.find(text)
             assert match.hasSelection()
-            assert match.charFormat().font().families()[0] == 'Consolas'
+            assert match.charFormat().font().families()[0] == WORKSPACE_MONO_FONT_STACK[0]
             overlay = next(selection for selection in preview.extraSelections()
                            if selection.cursor.selectionStart() <= match.selectionStart()
                            and selection.cursor.selectionEnd() >= match.selectionEnd())
@@ -1379,8 +1382,79 @@ def test_new_workspace_starts_with_a_new_tab_and_changes_stay_reachable(window):
     assert workspace.viewer_name.text() == "工作区变更"
     assert workspace.viewer_bar.isHidden()
     workspace.close_tab(0)
+    assert not workspace.requested_open
+    assert workspace.isHidden()
+    assert workspace.tabs.count() == 0
+    workspace.set_open(True)
     assert workspace.tabs.count() == 1
     assert workspace.pages.currentWidget() is workspace.home
+
+
+def test_closing_last_new_tab_closes_panel_and_reopening_creates_new_tab(window, qapp):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QHoverEvent
+    from PySide6.QtWidgets import QTabBar
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    assert workspace.isVisible()
+    assert workspace.tabs.count() == 1
+    assert workspace._tab_kind(0) == workspace.TAB_HOME
+
+    close = workspace.tabs.tabButton(0, QTabBar.ButtonPosition.RightSide)
+    assert close is not None and not close.isVisible()
+    tab_center = QPointF(workspace.tabs.tabRect(0).center())
+    QApplication.sendEvent(workspace.tabs, QHoverEvent(QEvent.Type.HoverMove, tab_center, tab_center))
+    qapp.processEvents()
+    assert close.isVisible()
+    close.click()
+    qapp.processEvents()
+
+    assert not workspace.requested_open
+    assert workspace.isHidden()
+    assert workspace.tabs.count() == 0
+    assert workspace.toggle_button.isVisible()
+    assert not workspace.toggle_button.isChecked()
+
+    workspace.toggle_button.click()
+    qapp.processEvents()
+
+    assert workspace.requested_open
+    assert workspace.isVisible()
+    assert workspace.tabs.count() == 1
+    assert workspace.tabs.tabText(0) == "新标签页"
+    assert workspace._tab_kind(0) == workspace.TAB_HOME
+    assert workspace.pages.currentWidget() is workspace.home
+
+    # 从「新标签页」进入浏览器后只剩这一张标签时点 ×，同样直接关闭右侧面板。
+    workspace.open_in_browser()
+    assert workspace.tabs.count() == 1
+    assert workspace._tab_kind(0) == workspace.TAB_BROWSER
+    workspace.tabs.tabButton(0, QTabBar.ButtonPosition.RightSide).click()
+    qapp.processEvents()
+    assert not workspace.requested_open
+    assert workspace.isHidden()
+    assert workspace.tabs.count() == 0
+
+    workspace.toggle_button.click()
+    qapp.processEvents()
+    assert workspace.isVisible()
+    assert workspace.tabs.count() == 1
+    assert workspace._tab_kind(0) == workspace.TAB_HOME
+
+    # 展开态点「新标签页」的 × 同样先还原布局再收起，且再开时不会多出重复标签。
+    workspace.toggle_expanded()
+    assert workspace.expanded
+    workspace.tabs.tabButton(0, QTabBar.ButtonPosition.RightSide).click()
+    qapp.processEvents()
+    assert not workspace.expanded
+    assert workspace.isHidden()
+    assert workspace.tabs.count() == 0
+
+    workspace.new_tab()
+    qapp.processEvents()
+    assert workspace.isVisible()
+    assert workspace.tabs.count() == 1
+    assert workspace._tab_kind(0) == workspace.TAB_HOME
 
 
 def test_plus_adds_a_tab_and_file_tabs_keep_their_own_icon(window, qapp):
@@ -1573,6 +1647,7 @@ def test_first_open_terminal_warms_before_show_without_host_layout_request(windo
 
         spy.host_layouts = 0
         workspace.close_tab(index)
+        workspace.set_open(True)
         QTest.qWait(50)
         spy.host_layouts = 0
         workspace.open_terminal()
@@ -2028,3 +2103,89 @@ def test_workspace_code_wraps_on_shrink_and_keeps_numbers_at_first_line(window, 
     assert len(digits) >= 3
     number_mid = (digits[1][0] + digits[1][1]) / 2
     assert first_visual_y <= number_mid <= first_visual_y + first_line_h
+
+
+def test_markdown_preview_batches_render_avoids_text_flash_and_reuses_unchanged_reopen(window, monkeypatch):
+    """打开 .md 时不先闪出源码页、禁用只读撤销栈，且未改文件重新展开面板不重复重载。"""
+    chunks = [
+        f"## Title {i}\n\nParagraph with **bold** and `code_{i}()`.\n\n> quoted line {i}\n\n```py\nx = {i}\n```\n\n"
+        for i in range(40)
+    ]
+    md_path = window.project / "doc.md"
+    md_path.write_text("".join(chunks), encoding="utf-8")
+    workspace = window.file_workspace
+    assert not workspace.document_preview.document().isUndoRedoEnabled()
+
+    switched = []
+    original_set_current = workspace.pages.setCurrentWidget
+
+    def track_page(widget):
+        switched.append(widget)
+        return original_set_current(widget)
+
+    monkeypatch.setattr(workspace.pages, "setCurrentWidget", track_page)
+    workspace.open_file(md_path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    assert workspace.text not in switched
+    assert workspace.document_preview._code_frames
+    assert workspace.document_preview.extraSelections()
+
+    reloads = []
+    original_load = workspace._load_preview
+    monkeypatch.setattr(workspace, "_load_preview", lambda p: (reloads.append(p), original_load(p))[1])
+    workspace.set_open(False)
+    workspace.set_open(True)
+    assert reloads == []
+    assert workspace.pages.currentWidget() is workspace.document_preview
+
+
+def test_right_panel_monospace_widgets_use_workspace_mono_font_stack(window, qapp):
+    """Right-panel diff, code preview, terminal, and stats share WORKSPACE_MONO_FONT_STACK."""
+    from PySide6.QtGui import QFontInfo
+    from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.show_turn_changes(
+        [("Book.java", 1, 0, "@@ -0,0 +1 @@\n+package com.library.model;\n")],
+        title="本轮代码变更",
+    )
+    qapp.processEvents()
+
+    expected = list(WORKSPACE_MONO_FONT_STACK)
+    for widget in (
+        workspace.diff,
+        workspace.text,
+        workspace.terminal_page.output,
+        workspace.terminal_page._shell_badge,
+    ):
+        widget.ensurePolished()
+        assert widget.font().families() == expected
+        assert QFontInfo(widget.font()).family() == WORKSPACE_MONO_FONT_STACK[0]
+    workspace._change_file_stats.ensurePolished()
+    assert workspace._change_file_stats.font().families() == expected
+
+    from codepulse.desktop.workspace.desktop_git_window import open_git_window
+    git_win = open_git_window(workspace, window.project)
+    try:
+        qapp.processEvents()
+        git_win.diff.ensurePolished()
+        assert git_win.diff.font().families() == expected
+        assert QFontInfo(git_win.diff.font()).family() == WORKSPACE_MONO_FONT_STACK[0]
+    finally:
+        git_win.close()
+
+
+def test_change_totals_never_clips_or_overlaps_refresh_button(window, qapp):
+    """Change sidebar header keeps +added -removed separated from the refresh button."""
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.show_turn_changes(
+        [("Book.java", 1212, 0, "@@ -0,0 +1 @@\n+package com.library.model;\n")],
+        title="本轮代码变更",
+    )
+    qapp.processEvents()
+    totals = workspace.change_totals
+    refresh = workspace.change_refresh_button
+    assert totals.geometry().right() < refresh.geometry().left()
+    assert totals.contentsRect().width() >= totals.fontMetrics().horizontalAdvance(totals.text())

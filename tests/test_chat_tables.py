@@ -297,7 +297,7 @@ def test_weather_table_right_border_is_painted_inside_viewport(app, width):
     pixels = capture.toImage()
     scale = capture.devicePixelRatio()
     y = round((rows[0] + rows[1]) / 2 * scale)
-    border = theme.token_color('border_strong')
+    border = theme.token_color('border')
 
     def painted(x):
         color = pixels.pixelColor(x, y)
@@ -315,5 +315,86 @@ def test_weather_table_right_border_is_painted_inside_viewport(app, width):
     for outside in (left_hits[0] - 1, right_hits[-1] + 1):
         if 0 <= outside < pixels.width():
             assert pixels.pixelColor(outside, y).alpha() in (0, 255)
+    row.close()
+    row.deleteLater()
+
+
+def test_table_cells_stay_vertically_centered_for_inline_code_and_wrapped_rows(app):
+    from PySide6.QtGui import QTextCharFormat
+
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(540)
+    row.show()
+    row.append(
+        '| 来源 | 耗时 | 说明 |\n'
+        '| --- | --- | --- |\n'
+        '| `rea` | 12 ms | 这段说明故意写得较长，用来触发多行自动换行并验证短列是否垂直居中 |\n'
+        '| `notion` | 120 ms | 搜索知识库 |\n'
+        '| `context7` | 80 ms | 查询文档 |\n'
+    )
+    row.stream.finish()
+    settle(app)
+    document = row.body.document()
+    table, = tables(document)
+    rect, _, rows = table_geometry(document, table)
+    ys = [rect.top()] + list(rows) + [rect.bottom()]
+    layout = document.documentLayout()
+    for r in range(table.rows()):
+        cell = table.cellAt(r, 0)
+        assert cell.format().verticalAlignment() == QTextCharFormat.VerticalAlignment.AlignMiddle
+        block = cell.firstCursorPosition().block()
+        line = block.layout().lineAt(0)
+        assert line.rect().top() == 0
+        line_top = layout.blockBoundingRect(block).top() + line.rect().top()
+        line_bottom = line_top + line.rect().height()
+        top_gap = line_top - ys[r]
+        bot_gap = ys[r + 1] - line_bottom
+        assert abs(top_gap - bot_gap) <= 1.0
+    row.close()
+    row.deleteLater()
+
+
+@pytest.mark.parametrize('palette', ['light', 'dark'], indirect=True)
+def test_minimalist_table_paints_clean_header_row_and_inline_code_pills(app, palette):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(640)
+    row.show()
+    row.append(
+        '| 来源 | 入口文件 | 说明 |\n'
+        '| --- | --- | --- |\n'
+        '| `rea` | `src/app.py` | 简洁无竖线、无斑马纹 |\n'
+        '| `notion` | `docs` | 保持统一胶囊高度 |\n'
+    )
+    row.stream.finish()
+    settle(app)
+    table, = tables(row.body.document())
+    header_fmt = table.cellAt(0, 0).firstCursorPosition().block().begin().fragment().charFormat()
+    assert header_fmt.fontWeight() == 600
+    assert header_fmt.foreground().color() == theme.token_color('ink_soft')
+
+    capture = row.body.viewport().grab().toImage()
+    scale = capture.devicePixelRatio()
+    canvas = theme.token_color('canvas')
+    rect, columns, rows = table_geometry(row.body.document(), table)
+
+    # Interior column boundaries stay borderless; body rows share clean canvas ground (no zebra stripes).
+    col_x = round(columns[0] * scale)
+    row1_mid_y = round(((rows[0] + rows[1]) / 2) * scale)
+    row2_mid_y = round(((rows[1] + rect.bottom()) / 2) * scale)
+    assert capture.pixelColor(col_x, row1_mid_y) == canvas
+    assert capture.pixelColor(col_x, row2_mid_y) == canvas
+
+    # Inline code inside table cells paints a distinct pill backdrop around its glyphs.
+    pills = row.body._inline_code_span_rects(
+        *row.body._inline_codes[0], pad_x=5.5, pad_y=2.5, uniform_height=True
+    )
+    assert pills
+    pill_edge = capture.pixelColor(
+        round((pills[0].left() + 2) * scale),
+        round((pills[0].top() + 2) * scale),
+    )
+    assert pill_edge != canvas
     row.close()
     row.deleteLater()

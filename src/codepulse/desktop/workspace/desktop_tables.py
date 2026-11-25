@@ -8,7 +8,10 @@ from html import escape
 from dataclasses import dataclass
 
 from PySide6.QtCore import QMimeData, QObject, QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QFontMetricsF, QPainterPath, QPen, QTextCursor, QTextFormat, QTextLength, QTextTable
+from PySide6.QtGui import (
+    QBrush, QColor, QFontMetricsF, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat,
+    QTextCursor, QTextFormat, QTextLength, QTextTable,
+)
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -118,9 +121,31 @@ def tables(document):
         pending.extend(frame.childFrames())
 
 
+def _horizontal_padding(padding):
+    return padding + (max(3, round(padding * .28)) if padding > 6 else 0)
+
+
+def _apply_cell_padding(cell, v_padding, h_padding):
+    cell_fmt = cell.format().toTableCellFormat()
+    changed = (
+        cell_fmt.topPadding() != v_padding
+        or cell_fmt.bottomPadding() != v_padding
+        or cell_fmt.leftPadding() != h_padding
+        or cell_fmt.rightPadding() != h_padding
+    )
+    if changed:
+        cell_fmt.setTopPadding(v_padding)
+        cell_fmt.setBottomPadding(v_padding)
+        cell_fmt.setLeftPadding(h_padding)
+        cell_fmt.setRightPadding(h_padding)
+        cell.setFormat(cell_fmt)
+
+
 def style_tables(document, font):
     """Keep Qt's text layout, selection and wrapping; replace its default grid."""
     metrics = QFontMetricsF(font)
+    base_px = font.pixelSize() if font.pixelSize() > 0 else max(12, round(metrics.height() * .7))
+    header_px = max(11, round(base_px * .93))
     for table in tables(document):
         profile = table_profile(table, metrics)
         fmt = table.format()
@@ -128,17 +153,18 @@ def style_tables(document, font):
         fmt.setProperty(_TABLE_KIND, profile.kind)
         fmt.setProperty(_INDEX_TEXT_WIDTH, profile.index_text_width)
         fmt.setProperty(_COLUMN_WEIGHTS, profile.weights)
-        padding = max(8, round(metrics.height() * (.4 if profile.kind == 'data' else .6)))
+        padding = max(11, round(metrics.height() * .58))
+        h_padding = _horizontal_padding(padding)
         fmt.setProperty(_BASE_PADDING, padding)
         fmt.setBorder(0)
         fmt.setCellSpacing(0)
         fmt.setCellPadding(padding)
-        fmt.setTopMargin(max(12, round(metrics.height() * .7)))
-        fmt.setBottomMargin(max(8, round(metrics.height() * .4)))
+        fmt.setTopMargin(max(14, round(metrics.height() * .75)))
+        fmt.setBottomMargin(max(10, round(metrics.height() * .5)))
         fmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
         width = document.textWidth() - document.documentMargin() * 2
         fmt.setColumnWidthConstraints(_column_constraints(
-            profile.weights, profile.index_text_width, width if width > 0 else 640, padding))
+            profile.weights, profile.index_text_width, width if width > 0 else 640, h_padding))
         fmt.setHeaderRowCount(1)
         fmt.setBackground(QBrush(Qt.BrushStyle.NoBrush))
         table.setFormat(fmt)
@@ -148,6 +174,11 @@ def style_tables(document, font):
                 cell_fmt = cell.format().toTableCellFormat()
                 cell_fmt.setBorder(0)
                 cell_fmt.setBackground(QBrush(Qt.BrushStyle.NoBrush))
+                cell_fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
+                cell_fmt.setTopPadding(padding)
+                cell_fmt.setBottomPadding(padding)
+                cell_fmt.setLeftPadding(h_padding)
+                cell_fmt.setRightPadding(h_padding)
                 cell.setFormat(cell_fmt)
                 cursor = cell.firstCursorPosition()
                 while cursor.position() <= cell.lastCursorPosition().position():
@@ -155,6 +186,9 @@ def style_tables(document, font):
                     layout = block.blockFormat()
                     layout.setTopMargin(0)
                     layout.setBottomMargin(0)
+                    # MinimumHeight places extra leading strictly above glyphs, pushing
+                    # short labels toward the bottom border of each row.
+                    layout.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
                     layout.setNonBreakableLines(False)
                     if column == 0 and profile.index_text_width:
                         layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -162,6 +196,28 @@ def style_tables(document, font):
                         if not layout.alignment() & Qt.AlignmentFlag.AlignHCenter:
                             layout.setAlignment(Qt.AlignmentFlag.AlignRight)
                     cursor.setBlockFormat(layout)
+                    if row == 0:
+                        runs = []
+                        it = block.begin()
+                        while not it.atEnd():
+                            frag = it.fragment()
+                            if frag.isValid():
+                                cf = frag.charFormat()
+                                if not cf.isAnchor() and not cf.fontFixedPitch():
+                                    runs.append((frag.position(), frag.length()))
+                            it += 1
+                        if runs:
+                            hc = QTextCursor(document)
+                            hfmt = QTextCharFormat()
+                            hfmt.setForeground(theme.token_color('ink_soft'))
+                            hfmt.setFontWeight(600)
+                            hfmt.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+                            hfmt.clearProperty(QTextFormat.Property.FontPointSize)
+                            hfmt.setProperty(QTextFormat.Property.FontPixelSize, header_px)
+                            for pos, length in runs:
+                                hc.setPosition(pos)
+                                hc.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
+                                hc.mergeCharFormat(hfmt)
                     if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
                         break
     if document.textWidth() > 0:
@@ -189,13 +245,17 @@ def reflow_tables(document, width, font):
         base = fmt.property(_BASE_PADDING)
         room = width / max(1, table.columns())
         padding = max(4, min(base, round((room - em * 3) / 2)))
+        h_padding = _horizontal_padding(padding)
         changed = fmt.cellPadding() != padding
         if changed:
             fmt.setCellPadding(padding)
+            for row in range(table.rows()):
+                for column in range(table.columns()):
+                    _apply_cell_padding(table.cellAt(row, column), padding, h_padding)
         if fmt.property(_INDEX_TEXT_WIDTH):
             constraints = _column_constraints(
                 fmt.property(_COLUMN_WEIGHTS), fmt.property(_INDEX_TEXT_WIDTH),
-                width - document.documentMargin() * 2, padding)
+                width - document.documentMargin() * 2, h_padding)
             existing = fmt.columnWidthConstraints()
             if (len(existing) != len(constraints)
                     or any(abs(a.rawValue() - b.rawValue()) * max(1.0, width) / 100.0 >= 1.0
@@ -211,11 +271,15 @@ def table_geometry(document, table):
     """Use laid-out cell bounds so font and viewport changes need no fixed sizes."""
     layout = document.documentLayout()
     padding = table.format().cellPadding()
+    h_padding = _horizontal_padding(padding)
     xs, ys, right, bottom = [], [], 0., 0.
     for column in range(table.columns()):
+        cell_fmt = table.cellAt(0, column).format().toTableCellFormat()
+        l_pad = cell_fmt.leftPadding() if cell_fmt.hasProperty(QTextFormat.Property.TableCellLeftPadding) else h_padding
+        r_pad = cell_fmt.rightPadding() if cell_fmt.hasProperty(QTextFormat.Property.TableCellRightPadding) else h_padding
         rect = layout.blockBoundingRect(table.cellAt(0, column).firstCursorPosition().block())
-        xs.append(rect.left() - padding)
-        right = max(right, rect.right() + padding)
+        xs.append(rect.left() - l_pad)
+        right = max(right, rect.right() + r_pad)
     for row in range(table.rows()):
         top = float('inf')
         for column in range(table.columns()):
@@ -345,27 +409,31 @@ def paint_tables(browser, painter, clip=None):
         if not rect.intersects(clip):
             continue
         path = QPainterPath()
-        kind = table_kind(table)
-        radius = 8 if kind == 'data' else 14
+        radius = 10
         path.addRoundedRect(rect, radius, radius)
         painter.save()
         painter.setClipPath(path)
         painter.fillPath(path, theme.token_color('table_bg' if theme.animation_enabled() else 'canvas'))
         header_bottom = rows[0] + offset.y() if rows else rect.bottom()
-        if kind != 'description':
-            painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), header_bottom - rect.top()), theme.token_color('table_header' if theme.animation_enabled() else 'sheet_alt'))
-        if kind == 'data':
-            boundaries = [header_bottom] + [y + offset.y() for y in rows[1:]] + [rect.bottom()]
-            for index in range(1, len(boundaries) - 1, 2):
-                painter.fillRect(QRectF(rect.left(), boundaries[index], rect.width(), boundaries[index + 1] - boundaries[index]), theme.token_color('table_header' if theme.animation_enabled() else 'sheet_alt'))
-        painter.setPen(theme.border_pen('border_strong'))
-        if kind == 'comparison':
-            for x in columns:
-                painter.drawLine(QPointF(x + offset.x(), rect.top()), QPointF(x + offset.x(), rect.bottom()))
-        for y in rows:
-            painter.drawLine(QPointF(rect.left(), y + offset.y()), QPointF(rect.right(), y + offset.y()))
+        if theme.animation_enabled():
+            header_fill = theme.token_color('table_header')
+        elif theme.is_dark():
+            header_fill = QColor(theme.token_color('sheet_alt'))
+            header_fill.setAlpha(140)
+        else:
+            header_fill = theme.token_color('sheet_alt')
+        painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), header_bottom - rect.top()), header_fill)
+        ratio = painter.device().devicePixelRatioF() or 1.0
+        hairline = 1.0 / ratio
+        header_rule = QColor(theme.token_color('border'))
+        header_rule.setAlpha(200 if theme.animation_enabled() else 210)
+        row_rule = QColor(theme.token_color('border'))
+        row_rule.setAlpha(155 if theme.animation_enabled() else 120)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for index, y in enumerate(rows):
+            rule_y = round((y + offset.y()) * ratio) / ratio
+            painter.fillRect(QRectF(rect.left(), rule_y, rect.width(), hairline),
+                             header_rule if index == 0 else row_rule)
         painter.restore()
-        if kind != 'description' or theme.animation_enabled():
-            # 框线走内侧：填充与裁剪用 path（含 .5 内缩的版面），描边单独吸到
-            # 设备像素网格上，1 物理像素整格落在表格里侧。
-            theme.paint_outline(painter, rect, radius, "border_strong")
+        theme.paint_outline(painter, rect, radius, "border")

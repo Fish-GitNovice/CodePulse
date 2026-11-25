@@ -42,6 +42,10 @@ CHAT_FONT_BOUNDS = (13, 18)
 TERMINAL_FONT_STACK = ('Cascadia Mono', 'Cascadia Code', 'Consolas', *FONT_STACK)
 TERMINAL_FONT_STACK_CSS = ', '.join(f"'{name}'" for name in TERMINAL_FONT_STACK)
 
+# Right-panel workspace views (diff, code preview, terminal, markdown code).
+WORKSPACE_MONO_FONT_STACK = ('Consolas', 'DejaVu Sans Mono', 'Cascadia Mono', 'Cascadia Code', *FONT_STACK)
+WORKSPACE_MONO_FONT_STACK_CSS = ', '.join(f"'{name}'" for name in WORKSPACE_MONO_FONT_STACK)
+
 
 def font_weight(family=None, *, mono=False):
     """Regular system text; the optional rounded face has a native Medium face."""

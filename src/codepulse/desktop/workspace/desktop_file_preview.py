@@ -2,7 +2,7 @@
 import re
 from pathlib import PurePosixPath
 
-from PySide6.QtCore import QPointF, QRect, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
@@ -31,6 +31,40 @@ def snapshot_lines(output, arguments):
     return rows, truncated
 
 
+def code_token_formats():
+    mode = theme.current()
+    formats = {}
+    for kind in ('comment', 'string', 'key', 'number', 'keyword', 'method', 'type'):
+        style = QTextCharFormat()
+        style.setForeground(theme.token_color('code_' + kind))
+        formats[kind] = style
+    return mode, formats
+
+
+def tokenize_code_line(text, apply_format, formats, offset=0):
+    from codepulse.desktop.chat.desktop_chat import CODE_KEYWORDS, CODE_TOKEN_RE
+    text = text[:MAX_HIGHLIGHT_CHARS]
+    previous, utf16_position = 0, offset
+    for match in CODE_TOKEN_RE.finditer(text):
+        kind = match.lastgroup
+        following = _NEXT_NONSPACE.search(text, match.end()) if kind in {'string', 'word'} else None
+        next_char = text[following.start()] if following is not None else ''
+        if kind == 'string':
+            kind = 'key' if next_char == ':' else 'string'
+        elif kind == 'word':
+            word = match.group()
+            kind = ('keyword' if word in CODE_KEYWORDS or text[max(0, match.start()-1):match.start()] == '@'
+                    else 'method' if next_char == '('
+                    else 'type' if word[0].isupper() else None)
+        if kind:
+            # QTextDocument counts UTF-16 units, including supplementary characters.
+            utf16_position += len(text[previous:match.start()].encode('utf-16-le')) // 2
+            length = len(match.group().encode('utf-16-le')) // 2
+            apply_format(utf16_position, length, formats[kind])
+            utf16_position += length
+            previous = match.end()
+
+
 class CodeHighlighter(QSyntaxHighlighter):
     # Read-only workbench editors restrict tokenization to their viewport.
     # Inline tool snapshots retain the default whole-snippet behavior.
@@ -42,40 +76,13 @@ class CodeHighlighter(QSyntaxHighlighter):
             if not first <= self.currentBlock().blockNumber() <= last:
                 return
         self.setCurrentBlockState(int(theme.is_dark()))
-        from codepulse.desktop.chat.desktop_chat import CODE_KEYWORDS, CODE_TOKEN_RE
         if text.startswith('… 其余 '):
             self.setFormat(0, len(text), theme.token_color('muted'))
             return
-        # Old tool history can contain minified lines far larger than current
-        # read pages. Keep the full text, but bound the work spent coloring it.
-        text = text[:MAX_HIGHLIGHT_CHARS]
         mode = theme.current()
         if getattr(self, '_format_theme', None) != mode:
-            self._format_theme = mode
-            self._formats = {}
-            for kind in ('comment', 'string', 'key', 'number', 'keyword', 'method', 'type'):
-                style = QTextCharFormat()
-                style.setForeground(theme.token_color('code_' + kind))
-                self._formats[kind] = style
-        previous, utf16_position = 0, 0
-        for match in CODE_TOKEN_RE.finditer(text):
-            kind = match.lastgroup
-            following = _NEXT_NONSPACE.search(text, match.end()) if kind in {'string', 'word'} else None
-            next_char = text[following.start()] if following is not None else ''
-            if kind == 'string':
-                kind = 'key' if next_char == ':' else 'string'
-            elif kind == 'word':
-                word = match.group()
-                kind = ('keyword' if word in CODE_KEYWORDS or text[max(0, match.start()-1):match.start()] == '@' else 'method' if next_char == '('
-                        else 'type' if word[0].isupper() else None)
-            if kind:
-                # QTextDocument counts UTF-16 units, including supplementary characters.
-                # Advance once through the line instead of encoding every prefix.
-                utf16_position += len(text[previous:match.start()].encode('utf-16-le')) // 2
-                length = len(match.group().encode('utf-16-le')) // 2
-                self.setFormat(utf16_position, length, self._formats[kind])
-                utf16_position += length
-                previous = match.end()
+            self._format_theme, self._formats = code_token_formats()
+        tokenize_code_line(text, self.setFormat, self._formats)
 
 
 class LineNumbers(QWidget):
@@ -103,29 +110,36 @@ class LineNumbers(QWidget):
             cached = self._font_metrics_cache = (font_key, gutter_font, code_metrics, gutter_metrics)
         _, gutter_font, code_metrics, gutter_metrics = cached
         with QPainter(self) as painter:
-            painter.setPen(theme.token_color('muted'))
+            band_lookup = getattr(editor, 'diff_row_band', None) if getattr(editor, '_diff_bands', False) else None
             painter.setFont(gutter_font)
             block = editor.firstVisibleBlock()
             while block.isValid():
-                area = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
-                if area.top() > event.rect().bottom():
-                    break
-                index = block.blockNumber()
-                number = editor.line_numbers[index] if index < len(editor.line_numbers) else None
-                if block.isVisible() and area.bottom() >= event.rect().top() and number is not None:
-                    layout = block.layout()
-                    if layout is not None and layout.lineCount() > 0:
-                        line0 = layout.lineAt(0)
-                        baseline_y = area.top() + line0.y() + line0.ascent()
-                    else:
-                        baseline_y = area.top() + code_metrics.ascent()
-                    # Align the gutter digit's cap-height center with the code line's optical center
-                    # (braces/lowercase descenders sit slightly lower than cap-height center).
-                    optical_mid = baseline_y - 0.38 * code_metrics.capHeight()
-                    gutter_baseline = optical_mid + 0.5 * gutter_metrics.capHeight()
-                    label = str(number)
-                    text_x = self.width() - self.GUTTER_INSET - gutter_metrics.horizontalAdvance(label)
-                    painter.drawText(QPointF(text_x, gutter_baseline), label)
+                if block.isVisible():
+                    area = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
+                    if area.top() > event.rect().bottom():
+                        break
+                    if area.bottom() >= event.rect().top():
+                        if band_lookup is not None:
+                            fill, bar = band_lookup(block.text())
+                            if fill is not None:
+                                painter.fillRect(QRectF(0.0, area.top(), float(self.width()), area.height()), fill)
+                            if bar is not None:
+                                painter.fillRect(QRectF(0.0, area.top(), 2.0, area.height()), bar)
+                        index = block.blockNumber()
+                        number = editor.line_numbers[index] if index < len(editor.line_numbers) else None
+                        if number is not None:
+                            painter.setPen(theme.token_color('muted'))
+                            layout = block.layout()
+                            if layout is not None and layout.lineCount() > 0:
+                                line0 = layout.lineAt(0)
+                                baseline_y = area.top() + line0.y() + line0.ascent()
+                            else:
+                                baseline_y = area.top() + code_metrics.ascent()
+                            optical_mid = baseline_y - 0.38 * code_metrics.capHeight()
+                            gutter_baseline = optical_mid + 0.5 * gutter_metrics.capHeight()
+                            label = str(number)
+                            text_x = self.width() - self.GUTTER_INSET - gutter_metrics.horizontalAdvance(label)
+                            painter.drawText(QPointF(text_x, gutter_baseline), label)
                 block = block.next()
 
 

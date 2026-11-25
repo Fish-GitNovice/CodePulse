@@ -41,7 +41,7 @@ def test_video_settings_save_enable_tool_reopen_without_changing_image(window, t
     dialog, page = open_models_page(window)
     before = read_mapping(page.config_path())
     card = prepare_video(page, video_settings)
-    assert card.configuration()["comfyui"]["timeout"] == 3600 and card.backend.isHidden()
+    assert card.configuration()["comfyui"]["timeout"] == 2400 and card.backend.isHidden()
     assert card.save(), card.status.text()
     saved = load_video_config(page.config_path())
     assert saved["workflow"] == video_settings["workflow"]

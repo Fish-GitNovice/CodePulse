@@ -8,15 +8,20 @@
 那段「显示补丁」的逻辑长在 `FileWorkspace` 里，搬到独立窗口后必须由窗口自己
 承担，否则点文件没反应。
 """
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
-                               QPushButton, QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import (control_font, set_ui_height,
-                                                        text_font)
+from codepulse.desktop.theme.desktop_typography import set_ui_height, workspace_mono_font
+from codepulse.desktop.theme.desktop_ui import draw_hairline
+from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
 from codepulse.desktop.workspace.desktop_git_controls import GitControls
+from codepulse.desktop.workspace.desktop_workspace import (
+    DiffHighlighter, _HairlineSplitter, _PaneHeaderBar, icon, icon_pixmap,
+)
+from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
+from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK_CSS
 from codepulse.glass.dialog import DIALOG_EDGE, GlassDialog, fit_dialog_to_screen
 
 WINDOW_MIN_WIDTH = 640
@@ -32,12 +37,12 @@ class GitTitleBar(QFrame):
     def __init__(self, window):
         super().__init__(window)
         self.setObjectName('gitTitleBar')
-        set_ui_height(self, 40)
+        set_ui_height(self, 42)
         self._drag_origin = None
         self._window_origin = None
         row = QHBoxLayout(self)
-        row.setContentsMargins(16, 0, 8, 0)
-        row.setSpacing(8)
+        row.setContentsMargins(16, 0, 10, 0)
+        row.setSpacing(6)
         title = QLabel('Git')
         title.setObjectName('gitTitleText')
         row.addWidget(title)
@@ -47,10 +52,14 @@ class GitTitleBar(QFrame):
         self.project = QLabel()
         self.project.setObjectName('gitProjectText')
         self.project.setTextFormat(Qt.TextFormat.PlainText)
+        self.project.setMinimumWidth(0)
+        self.project.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(self.project, 1)
-        self.close_button = QPushButton('×')
+        self.close_button = QPushButton()
         self.close_button.setObjectName('gitClose')
-        self.close_button.setFixedSize(30, 30)
+        self.close_button.setFixedSize(28, 28)
+        self.close_button.setIcon(icon('close', theme.token('muted'), self.devicePixelRatioF(), size=16))
+        self.close_button.setIconSize(QSize(16, 16))
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_button.setToolTip('关闭 Git 窗口 · Esc')
         self.close_button.setAccessibleName('关闭 Git 窗口')
@@ -58,6 +67,12 @@ class GitTitleBar(QFrame):
         self.close_button.setAutoDefault(False)
         self.close_button.clicked.connect(window.reject)
         row.addWidget(self.close_button)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            color = QColor(theme.token_color('sidebar_border'))
+            color.setAlpha(175 if theme.is_dark() else 190)
+            draw_hairline(painter, 0, self.height() - 1, self.width(), color=color)
 
     def set_project(self, name):
         self.project.setText(name or '')
@@ -111,11 +126,11 @@ class GitWindow(GlassDialog):
         self.title_bar = GitTitleBar(self)
         outer.addWidget(self.title_bar)
 
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.setHandleWidth(1)
+        self.splitter = _HairlineSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(2)
         self.splitter.setChildrenCollapsible(False)
         self.controls = GitControls(self.splitter)
-        self.controls.setMinimumWidth(180)
+        self.controls.setMinimumWidth(200)
         self.splitter.addWidget(self.controls)
 
         detail = QWidget()
@@ -123,18 +138,29 @@ class GitWindow(GlassDialog):
         detail_layout = QVBoxLayout(detail)
         detail_layout.setContentsMargins(0, 0, 0, 0)
         detail_layout.setSpacing(0)
-        self.detail_title = QLabel('选择一个文件查看改动')
+        detail_bar = _PaneHeaderBar(detail, height=40)
+        detail_head = QHBoxLayout(detail_bar)
+        detail_head.setContentsMargins(14, 0, 14, 0)
+        detail_head.setSpacing(6)
+        self._detail_icon = QLabel(detail_bar)
+        self._detail_icon.setFixedSize(16, 16)
+        self._detail_icon.hide()
+        detail_head.addWidget(self._detail_icon)
+        self.detail_title = QLabel('选择一个文件查看改动', detail_bar)
         self.detail_title.setObjectName('gitDetailTitle')
         self.detail_title.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_title.setMinimumWidth(0)
-        self.detail_title.setContentsMargins(14, 9, 14, 9)
-        detail_layout.addWidget(self.detail_title)
-        self.diff = QPlainTextEdit()
+        self.detail_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        detail_head.addWidget(self.detail_title, 1)
+        detail_layout.addWidget(detail_bar)
+        self.diff = WorkspaceCode()
         self.diff.setObjectName('gitDiff')
+        self.diff.set_diff_bands(True)
+        self.diff.highlighter.setDocument(None)
         self.diff.setReadOnly(True)
-        self.diff.setFont(text_font(13, mono=True))
-        self.diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.diff.setFont(workspace_mono_font(12))
         self.diff.setPlaceholderText('暂存或提交之后，这里会显示逐行改动')
+        self.diff_highlighter = DiffHighlighter(self.diff.document())
         detail_layout.addWidget(self.diff, 1)
         self.splitter.addWidget(detail)
         self.splitter.setStretchFactor(0, 0)
@@ -154,27 +180,34 @@ class GitWindow(GlassDialog):
         self._root = root
         self.title_bar.set_project(getattr(root, 'name', '') or str(root or ''))
         self.title_bar.project.setToolTip(str(root or ''))
+        self._detail_icon.hide()
         self.detail_title.setText('选择一个文件查看改动')
         self.diff.clear()
         self.controls.set_root(root)
 
     def apply_palette(self):
         self.dark = theme.is_dark()
-        theme.style_widget(self, '''
-            QWidget#gitWindow { background:@sheet; }
-            QWidget#gitWindow QFrame#gitTitleBar { background:transparent; border:0; border-bottom:1px solid @divider; }
-            QLabel#gitTitleText { color:@ink; font-weight:700; font-size:13px; }
-            QLabel#gitProjectText { color:@muted; font-size:12px; }
-            QPushButton#gitClose { background:transparent; border:0; border-radius:7px; color:@muted; font-size:16px; }
-            QPushButton#gitClose:hover { background:@hover; color:@ink; }
-            QWidget#gitDetail { background:transparent; }
-            QLabel#gitDetailTitle { color:@muted; font-size:12px; border-bottom:1px solid @divider; }
-            QPlainTextEdit#gitDiff { background:transparent; border:0; padding:10px 12px; color:@ink; }
-            QSplitter::handle { background:@divider; }
+        ui_sans_css = "'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Resource Han Rounded CN'"
+        theme.style_widget(self, f'''
+            QWidget#gitWindow {{ background:@sheet; font-family:{ui_sans_css}; }}
+            QWidget#gitWindow QWidget {{ font-family:{ui_sans_css}; font-weight:400; }}
+            QWidget#gitWindow QFrame#gitTitleBar {{ background:transparent; border:0; }}
+            QLabel#gitTitleText {{ color:@ink; font-weight:500; font-size:12.5px; }}
+            QLabel#gitProjectText {{ color:@muted; font-size:12px; }}
+            QPushButton#gitClose {{ background:transparent; border:0; border-radius:6px; padding:0; }}
+            QPushButton#gitClose:hover {{ background:@hover; }}
+            QWidget#gitDetail {{ background:transparent; }}
+            QLabel#gitDetailTitle {{ color:@ink; font-size:12.5px; font-weight:500; }}
+            #gitWindow QPlainTextEdit#gitDiff {{ background:transparent; border:0; padding:10px 14px 14px 0; color:@ink; font-family:{WORKSPACE_MONO_FONT_STACK_CSS}; font-size:12px; }}
         ''')
         self.controls.apply_palette()
-        self.diff.setFont(text_font(13, mono=True))
-        self.title_bar.close_button.setFont(control_font(15))
+        self.diff.setFont(workspace_mono_font(12))
+        self.diff_highlighter.dark = self.dark
+        self.diff_highlighter.rehighlight()
+        self.diff.refresh_colors()
+        self.title_bar.close_button.setIcon(
+            icon('close', theme.token('muted'), self.devicePixelRatioF(), size=16)
+        )
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -195,19 +228,25 @@ class GitWindow(GlassDialog):
     # ── 右侧 diff ───────────────────────────────────────────────
     def show_patch(self, patch):
         self.splitter.widget(1).show()
-        self.diff.setPlainText(patch)
+        self.diff.set_patch(patch)
 
     def _commit_title(self, title):
+        self._detail_icon.hide()
         self.detail_title.setText(title or '提交改动')
         self.detail_title.setToolTip(title or '')
         self.diff.clear()
 
     def _selection(self, path, staged):
         if not path:
+            self._detail_icon.hide()
             self.detail_title.setText('选择一个文件查看改动')
             self.detail_title.setToolTip('')
             self.diff.clear()
             return
+        self._detail_icon.setPixmap(
+            icon_pixmap(file_icon_kind(path), theme.token('ink_soft'), self.devicePixelRatioF(), size=15)
+        )
+        self._detail_icon.show()
         label = path + ('  ·  暂存区' if staged else '  ·  工作区')
         self.detail_title.setText(label)
         self.detail_title.setToolTip(path)

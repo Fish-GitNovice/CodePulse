@@ -14,9 +14,9 @@ from codepulse.git_runtime import GitError, GitRepository
 from codepulse.permission.sandbox import PathSandbox
 
 
-def glyph(name):
+def glyph(name, size=18, dpr=1.0):
     from codepulse.desktop.workspace.desktop_workspace import icon
-    return icon(name, theme.token('muted'))
+    return icon(name, theme.token('muted'), dpr, size=size)
 
 
 class FileButton(QPushButton):
@@ -39,11 +39,13 @@ class FileButton(QPushButton):
 
     def paintEvent(self, event):
         from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
+        from codepulse.desktop.workspace.desktop_workspace import paint_icon
         path = PurePosixPath(self.path)
         with QPainter(self) as painter:
             side = ui_px(16)
-            glyph(file_icon_kind(path)).paint(painter, ui_px(2), (self.height()-side)//2, side, side)
-            painter.setFont(control_font(13))
+            paint_icon(painter, file_icon_kind(path), theme.token('muted'),
+                       QRectF(ui_px(2), (self.height() - side) / 2, side, side))
+            painter.setFont(control_font(12.5))
             x, available = ui_px(26), max(0, self.width()-ui_px(29))
             directory = str(path.parent) if str(path.parent) != '.' else ''
             if directory and self.show_directory:
@@ -55,7 +57,7 @@ class FileButton(QPushButton):
             draw_text_centred(painter, QRectF(x, 0, width, self.height()), title)
             if directory:
                 x += width + ui_px(8)
-                painter.setFont(control_font(11))
+                painter.setFont(control_font(11.5))
                 painter.setPen(theme.token_color('muted'))
                 directory = painter.fontMetrics().elidedText(directory, Qt.TextElideMode.ElideLeft, max(0, self.width()-x))
                 draw_text_centred(painter, QRectF(x, 0, max(0, self.width()-x), self.height()), directory)
@@ -67,7 +69,7 @@ class FileRow(QFrame):
         self.row, self.staged = row, staged
         self.setObjectName('gitFileRow')
         self.setProperty('selected', False)
-        set_ui_height(self, 34)
+        set_ui_height(self, 30)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(6, 0, 5, 0)
         layout.setSpacing(4)
@@ -114,7 +116,7 @@ class GitView:
         self.repository = QLabel('源代码管理')
         self.repository.setObjectName('gitRepositoryName')
         self.repository.setTextFormat(Qt.TextFormat.PlainText)
-        self.repository.setFont(control_font(13))
+        self.repository.setFont(control_font(12.5))
         self.repository.setMinimumWidth(0)
         self.repository.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         top.addWidget(self.repository, 1)
@@ -149,7 +151,7 @@ class GitView:
         self.message.setObjectName('gitCommitMessage')
         self.message.setPlaceholderText('提交说明…')
         self.message.setFixedHeight(ui_px(68))
-        self.message.setFont(control_font(13))
+        self.message.setFont(control_font(12.5))
         self.message.setTabChangesFocus(True)
         self.message.textChanged.connect(self._enable)
         commit.addWidget(self.message, 0, 0)
@@ -235,8 +237,9 @@ class GitView:
         button.setProperty('glyph', name)
         button.setFixedWidth(ui_px(26))
         set_ui_height(button, 26)
-        button.setIcon(glyph(name))
-        button.setIconSize(QSize(ui_px(15), ui_px(15)))
+        side = ui_px(15)
+        button.setIcon(glyph(name, size=side, dpr=self.devicePixelRatioF()))
+        button.setIconSize(QSize(side, side))
         button.setToolTip(title)
         button.setAccessibleName(title)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -244,51 +247,54 @@ class GitView:
         return button
 
     def apply_palette(self):
-        theme.style_widget(self, '''
-            QWidget#gitSourceControl { background:transparent; border-right:1px solid @divider; }
-            #gitSourceControl QLabel { color:@ink; background:transparent; border:0; font-size:13px; }
-            #gitSourceControl QLabel#gitRepositoryName { font-size:13px; font-weight:700; }
-            #gitSourceControl QLabel#gitMuted { color:@muted; font-size:11px; }
-            #gitSourceControl QPushButton { color:@ink; background:transparent; border:0; border-radius:5px; padding:0; font-size:12px; }
-            #gitSourceControl QPushButton:hover { background:@hover; }
-            #gitSourceControl QPushButton:disabled { color:@faint; }
-            #gitSourceControl QPushButton#gitBranchButton { text-align:left; color:@muted; padding:0 7px; }
-            #gitSourceControl QPushButton#gitQuietButton { color:@muted; padding:0 8px; }
-            #gitSourceControl QPushButton#gitCommitButton { background:@checked; color:@checked_ink; font-weight:700; }
-            #gitSourceControl QPushButton#gitCommitButton:hover { background:@ink_soft; }
-            #gitSourceControl QPushButton#gitCommitButton:disabled { background:@selected; color:@faint; }
-            #gitSourceControl QPlainTextEdit#gitCommitMessage { background:@field; color:@ink; border:1px solid @line; border-radius:7px; padding:7px; font-size:13px; }
-            #gitSourceControl QPlainTextEdit#gitCommitMessage:focus { border-color:@border_strong; }
-            #gitSourceControl QLineEdit { color:@ink; background:@field; border:1px solid @line; border-radius:5px; padding:5px; margin:0 14px 6px; }
-            #gitSourceControl #gitFooter { border-top:1px solid @divider; }
-            #gitSourceControl #gitFileRow { border:0; border-radius:5px; background:transparent; }
-            #gitSourceControl #gitFileRow:hover { background:@hover; }
-            #gitSourceControl #gitFileRow[selected="true"] { background:@selected; }
-            #gitSourceControl #gitFileRow QPushButton:hover { background:transparent; }
-            #gitSourceControl #gitFileRow QPushButton#gitIconButton:hover { background:@border; }
-            #gitSourceControl QLabel#gitFileStatus { font-size:11px; font-weight:700; }
-            #gitSourceControl QLabel#gitFileStatus[kind="add"] { color:@positive; }
-            #gitSourceControl QLabel#gitFileStatus[kind="delete"] { color:@danger_ink; }
-            #gitSourceControl QLabel#gitFileStatus[kind="modify"] { color:@muted; }
-            #gitSourceControl QLabel#gitGroupTitle { color:@muted; font-size:12px; font-weight:700; }
-            #gitSourceControl QLabel#gitGroupCount { color:@muted; background:@selected; border-radius:8px; padding:1px 5px; font-size:10px; }
-            #gitSourceControl QLabel#gitEmptyTitle { font-size:13px; font-weight:700; }
-            #gitSourceControl QPushButton#gitInitializeButton { background:@checked; color:@checked_ink; border:0; font-weight:700; padding:0 16px; font-size:12px; }
-            #gitSourceControl QPushButton#gitInitializeButton:hover { background:@ink_soft; }
-            #gitSourceControl QPushButton#gitMoreFiles { text-align:left; color:@muted; font-size:11px; padding:6px 7px; }
-            #gitSourceControl QPushButton#gitStatusLine { text-align:left; color:@muted; font-size:11px; }
-            #gitSourceControl QPushButton#gitStatusLine:hover { color:@ink; }
-            #gitSourceControl QPushButton#gitStatusLine[failed="true"] { color:@danger_ink; }
-            #gitSourceControl QPlainTextEdit#gitOperationDetails { color:@muted; background:@field; border:1px solid @line; border-radius:5px; padding:5px; font-size:11px; }
+        ui_sans_css = "'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Resource Han Rounded CN'"
+        theme.style_widget(self, f'''
+            QWidget#gitSourceControl {{ background:transparent; border:0; font-family:{ui_sans_css}; }}
+            #gitSourceControl QLabel {{ color:@ink; background:transparent; border:0; font-family:{ui_sans_css}; font-size:12.5px; font-weight:400; }}
+            #gitSourceControl QLabel#gitRepositoryName {{ font-size:12.5px; font-weight:500; }}
+            #gitSourceControl QLabel#gitMuted {{ color:@muted; font-size:12px; }}
+            #gitSourceControl QPushButton {{ color:@ink; background:transparent; border:0; border-radius:6px; padding:0; font-family:{ui_sans_css}; font-size:12.5px; font-weight:400; }}
+            #gitSourceControl QPushButton:hover {{ background:@hover; }}
+            #gitSourceControl QPushButton:disabled {{ color:@faint; }}
+            #gitSourceControl QPushButton#gitBranchButton {{ text-align:left; color:@ink_soft; padding:0 7px; }}
+            #gitSourceControl QPushButton#gitQuietButton {{ color:@muted; padding:0 8px; }}
+            #gitSourceControl QPushButton#gitCommitButton {{ background:@checked; color:@checked_ink; font-weight:500; border-radius:7px; }}
+            #gitSourceControl QPushButton#gitCommitButton:hover {{ background:@ink_soft; }}
+            #gitSourceControl QPushButton#gitCommitButton:disabled {{ background:@selected; color:@faint; }}
+            #gitSourceControl QPlainTextEdit#gitCommitMessage {{ background:@field; color:@ink; border:1px solid @line; border-radius:8px; padding:7px 9px; font-family:{ui_sans_css}; font-size:12.5px; }}
+            #gitSourceControl QPlainTextEdit#gitCommitMessage:focus {{ border-color:@border_strong; }}
+            #gitSourceControl QLineEdit {{ color:@ink; background:@field; border:1px solid @line; border-radius:7px; padding:5px 8px; margin:0 14px 6px; font-size:12.5px; }}
+            #gitSourceControl #gitFooter {{ border-top:1px solid @sidebar_border; }}
+            #gitSourceControl #gitFileRow {{ border:0; border-radius:6px; background:transparent; }}
+            #gitSourceControl #gitFileRow:hover {{ background:@hover; }}
+            #gitSourceControl #gitFileRow[selected="true"] {{ background:@selected; }}
+            #gitSourceControl #gitFileRow QPushButton:hover {{ background:transparent; }}
+            #gitSourceControl #gitFileRow QPushButton#gitIconButton:hover {{ background:@border; }}
+            #gitSourceControl QLabel#gitFileStatus {{ font-size:11.5px; font-weight:500; }}
+            #gitSourceControl QLabel#gitFileStatus[kind="add"] {{ color:@positive; }}
+            #gitSourceControl QLabel#gitFileStatus[kind="delete"] {{ color:@danger_ink; }}
+            #gitSourceControl QLabel#gitFileStatus[kind="modify"] {{ color:@muted; }}
+            #gitSourceControl QLabel#gitGroupTitle {{ color:@muted; font-size:12px; font-weight:500; }}
+            #gitSourceControl QLabel#gitGroupCount {{ color:@muted; background:@selected; border-radius:8px; padding:1px 6px; font-size:11px; }}
+            #gitSourceControl QLabel#gitEmptyTitle {{ font-size:13px; font-weight:500; }}
+            #gitSourceControl QPushButton#gitInitializeButton {{ background:@checked; color:@checked_ink; border:0; border-radius:7px; font-weight:500; padding:0 16px; font-size:12.5px; }}
+            #gitSourceControl QPushButton#gitInitializeButton:hover {{ background:@ink_soft; }}
+            #gitSourceControl QPushButton#gitMoreFiles {{ text-align:left; color:@muted; font-size:12px; padding:6px 7px; }}
+            #gitSourceControl QPushButton#gitStatusLine {{ text-align:left; color:@muted; font-size:12px; }}
+            #gitSourceControl QPushButton#gitStatusLine:hover {{ color:@ink; }}
+            #gitSourceControl QPushButton#gitStatusLine[failed="true"] {{ color:@danger_ink; }}
+            #gitSourceControl QPlainTextEdit#gitOperationDetails {{ color:@muted; background:@field; border:1px solid @line; border-radius:6px; padding:6px; font-size:11.5px; }}
         ''')
-        self.branch.setIcon(glyph('changes'))
-        self.refresh_button.setIcon(glyph('refresh'))
-        self.more.setIcon(glyph('more'))
+        dpr = self.devicePixelRatioF()
+        side = ui_px(15)
+        self.branch.setIcon(glyph('changes', size=16, dpr=dpr))
+        self.refresh_button.setIcon(glyph('refresh', size=side, dpr=dpr))
+        self.more.setIcon(glyph('more', size=side, dpr=dpr))
         for row in self.file_rows:
-            row.action.setIcon(glyph('minus' if row.staged else 'plus'))
+            row.action.setIcon(glyph('minus' if row.staged else 'plus', size=side, dpr=dpr))
             row.update()
         for button, _enabled in getattr(self, 'group_actions', []):
-            button.setIcon(glyph(button.property('glyph')))
+            button.setIcon(glyph(button.property('glyph'), size=side, dpr=dpr))
 
     def render_files(self):
         while self.group_layout.count():
@@ -422,8 +428,6 @@ class GitView:
         entries = [{'title': title, 'callback': callback, 'enabled': enabled}
                    for title, callback, enabled in [
                        ('提交历史…', self.history_dialog, bool(self.commits)),
-                       ('新建分支…', self._create_branch, bool(self.state)),
-                       ('添加远端…', self._add_remote, bool(self.state)),
                        ('筛选更改文件…', self.show_filter, bool(self.state))]]
         if self.state and not self.state.get('head'):
             # 只在还没有任何提交时出现：这时撤销初始化不可能丢历史。

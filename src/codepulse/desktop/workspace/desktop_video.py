@@ -479,15 +479,14 @@ class VideoPreview(QWidget):
         return button
 
     def _icon(self, button, symbol):
-        from codepulse.desktop.workspace.desktop_workspace import _render_pixmap
-        from PySide6.QtGui import QIcon
+        from codepulse.desktop.workspace.desktop_workspace import svg_icon
         paths = {
             "play": '<path d="m8 5 11 7-11 7Z" fill="white" stroke="none"/>',
             "pause": '<path d="M8 5v14M16 5v14" stroke-width="4"/>',
             "volume": '<path d="M11 4 6 8H3v8h3l5 4Z"/><path d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>',
             "muted": '<path d="M11 4 6 8H3v8h3l5 4Z"/><path d="m16 9 6 6m0-6-6 6"/>',
         }
-        button.setIcon(QIcon(_render_pixmap(paths[symbol], "#ffffff", self.devicePixelRatioF(), 20)))
+        button.setIcon(svg_icon(paths[symbol], "#ffffff", self.devicePixelRatioF(), 20))
 
     def _setup_autohide(self):
         """播放中空闲自动隐藏控制条；画面里一动鼠标或暂停就立刻恢复。
