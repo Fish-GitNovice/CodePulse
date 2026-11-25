@@ -74,6 +74,14 @@ def collect() -> tuple[Counter[str], list[str]]:
         counts[f"{normalise(match.group('path'))}::{code}"] += 1
     if result.returncode not in (0, 1):  # 1 = "found errors"; anything else is mypy itself failing
         raise SystemExit(f"mypy 无法完成（exit {result.returncode}）：\n{output.strip()[-2000:]}")
+    if result.returncode == 1 and not counts and not unmatched:
+        raise SystemExit(
+            "mypy 未正常执行（返回 exit 1 且无类型报告；可能未安装 mypy，"
+            "可用 `uv run --with mypy==2.4.1 python scripts/check_types.py`）：\n"
+            + output.strip()[-2000:]
+        )
+    if result.returncode == 0 and "Success: no issues found" not in output:
+        raise SystemExit(f"mypy 输出异常（未见到 Success 汇总）：\n{output.strip()[-2000:]}")
     return counts, unmatched
 
 

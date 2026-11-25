@@ -12,7 +12,7 @@ from textual.widgets import Button, Checkbox, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
 from ..permission.settings import MODE_DESCRIPTIONS, MODE_LABELS, PERMISSION_MODES
-from codepulse.desktop.desktop_tools import BUILTIN_TOOLS, tool_label
+from ..tool_catalog import BUILTIN_TOOLS, tool_label
 from ..runtime_policy import MAX_AGENT_ITERATIONS
 from .view import ACCENT, DIM
 

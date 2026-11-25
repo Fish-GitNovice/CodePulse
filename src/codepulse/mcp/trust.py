@@ -26,6 +26,23 @@ from ..config import MCPServerConfig
 from .. import userdirs
 
 DEFAULT_TRUST_PATH = userdirs.path("mcp_trust.yaml")
+APP_ROOT = Path(__file__).resolve().parents[3]
+BUNDLED_SERVERS: dict[str, tuple[str, ...]] = {
+    "weather": ("mcp_servers/weather_server.py",),
+    "fetch": ("-m", "mcp_server_fetch"),
+}
+
+
+def is_bundled_server(project: Path, config: MCPServerConfig) -> bool:
+    """The app's own fixed MCP entrypoints share the trust of its running code."""
+    return (
+        project == APP_ROOT
+        and config.type == "stdio"
+        and config.name in BUNDLED_SERVERS
+        and config.command == ".venv/Scripts/python.exe"
+        and config.args == BUNDLED_SERVERS[config.name]
+        and not config.env
+    )
 
 # 确认框里对明显的凭据值做遮蔽；NODE_OPTIONS 这类能改变执行的变量照原样展示。
 _SECRET_NAME = re.compile(r"(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|AUTH|API[_-]?KEY)", re.I)

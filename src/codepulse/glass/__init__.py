@@ -41,6 +41,15 @@ from .chrome import (
     SessionList,
     TopBar,
 )
+from .editors import (
+    ChatLineEdit,
+    ChatPlainTextEdit,
+    TextContextPopup,
+    TextContextRow,
+    editors_with_selection,
+    open_text_context_popup,
+    show_text_context_popup,
+)
 from .form import (
     FormCard,
     FormDialog,
@@ -52,7 +61,14 @@ from .form import (
 )
 
 __all__ = [
+    "ChatLineEdit",
+    "ChatPlainTextEdit",
     "DIALOG_EDGE",
+    "TextContextPopup",
+    "TextContextRow",
+    "editors_with_selection",
+    "open_text_context_popup",
+    "show_text_context_popup",
     "FormCard",
     "FormDialog",
     "FormField",

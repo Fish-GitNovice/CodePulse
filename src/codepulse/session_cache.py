@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -237,7 +238,7 @@ def _schedule_prune(root: Path, written: int = 0) -> None:
         try:
             prune_budget(root=root)
         except Exception:
-            pass  # Optional maintenance must never affect archive persistence.
+            logging.getLogger(__name__).debug("会话缓存预算清理失败", exc_info=True)
         finally:
             with _prune_lock:
                 _prune_pending.discard(root)

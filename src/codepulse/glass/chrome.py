@@ -4,11 +4,11 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QTextCursor
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap, QTextCursor
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
+from .editors import ChatPlainTextEdit
 from .dialog import belongs_to
 from .surface import surface_has_curves, window_corner_radius, window_surface_path
 

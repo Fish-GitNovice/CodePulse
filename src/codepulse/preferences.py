@@ -11,7 +11,7 @@ from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
 # 老配置里存的是改名前（read_file / bash / glob…）的工具名，读回来先映射，
 # 否则会被下面的"未知工具"过滤全部丢掉——用户看到的是一夜之间所有工具被关掉。
 from .toolnames import LEGACY_TOOL_NAMES
-from codepulse.desktop.desktop_tools import BUILTIN_TOOLS
+from .tool_catalog import BUILTIN_TOOLS
 from .git_specs import GIT_TOOL_NAMES
 
 

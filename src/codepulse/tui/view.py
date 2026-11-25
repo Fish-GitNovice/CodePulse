@@ -607,7 +607,14 @@ def tool_summary(name: str, arguments: dict) -> str:
         value = " ".join(str(arguments.get(key, "")) for key in ("province", "city")).strip()
     elif name == "ask_user":
         # 追问行的摘要是"问的是什么"，不是路径：这是用户唯一能看懂的信息。
-        value = arguments.get("question") or arguments.get("missing_information", "")
+        items = arguments.get("questions")
+        first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+        value = (
+            arguments.get("question")
+            or arguments.get("missing_information")
+            or first.get("question")
+            or first.get("missing_information", "")
+        )
     elif name in {"find", "search"}:
         value = arguments.get("pattern", "")
     else:
@@ -700,7 +707,7 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
 
 def tool_failure_notice(result: Result, state: str) -> Text:
     """One plain, bounded explanation; full diagnostics remain in the result."""
-    from codepulse.desktop.desktop_tools import failure_reason
+    from ..tool_catalog import failure_reason
     label = {'notice': '未完成', 'uncertain': '结果不确定'}.get(state, '执行失败')
     reason = failure_reason(result.content)
     return Text('  ' + label + (' · ' + reason if reason else ''), style=TEXT)

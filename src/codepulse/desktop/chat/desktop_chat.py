@@ -13,10 +13,10 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPixmap, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextListFormat
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPainter, QPixmap, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QStyle, QTextBrowser, QToolButton, QToolTip, QVBoxLayout, QWidget, QMessageBox,
+    QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QPlainTextEdit, QPushButton,
+    QScrollArea, QSizePolicy, QTextBrowser, QToolTip, QVBoxLayout, QWidget, QMessageBox,
 )
 from PySide6.QtGui import QTextDocument, QTextFormat, QTextLayout, QTextOption
 
@@ -40,7 +40,17 @@ from codepulse.desktop.chat import desktop_scrim
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, FONT_STACK, UI_SIZE, text_font
-from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup
+from codepulse.glass.editors import (
+    ChatLineEdit,
+    ChatPlainTextEdit,
+    TextContextPopup,
+    TextContextRow,
+    _EDITORS_WITH_SELECTION,
+    _SelectableEditor,
+    editors_with_selection,
+    open_text_context_popup,
+    show_text_context_popup,
+)
 from codepulse.desktop.chat.desktop_chat_code import (
     CODE_COLORS, CODE_KEYWORDS, CODE_TOKEN_RE,
     CodeCardMixin, MAJOR_DIVIDER_PROP, PRIORITY_TIER_PROP, chat_font,
@@ -133,150 +143,6 @@ def short_duration(seconds):
 # 少于这个行数的围栏块（比如 `javac xxx` 两行命令提示）不上框。
 
 
-class TextContextRow(QPushButton):
-    def __init__(self, title, shortcut, parent):
-        super().__init__(parent)
-        self.title, self.shortcut = title, shortcut
-        self.setAccessibleName(title)
-        typography.set_ui_height(self, 30)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if self.isEnabled() and (self.underMouse() or self.hasFocus()):
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 0.0), 7, 7)
-            painter.setFont(typography.text_font(typography.BODY_SIZE))
-            painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
-            typography.draw_text_centred(painter, QRectF(12, 0, self.width()-24, self.height()), self.title)
-            if self.shortcut:
-                painter.setFont(ui.mono_font(10.5, 500))
-                painter.setPen(theme.token_color("muted" if self.isEnabled() else "faint"))
-                typography.draw_text_centred(painter, QRectF(12, 0, self.width()-24, self.height()),
-                                             self.shortcut,
-                                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
-
-
-class TextContextPopup(WhitePopup):
-    """A readable context menu on the translucent desktop surface."""
-
-    def __init__(self, owner, actions):
-        super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setFixedWidth(typography.ui_px(220))
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+7, POPUP_MARGIN+7, POPUP_MARGIN+7, POPUP_MARGIN+7)
-        layout.setSpacing(2)
-        self.rows = []
-        for title, shortcut, callback, enabled in actions:
-            if self.rows and title in {"剪切", "全选"}:
-                rule = QFrame(self)
-                rule.setFixedHeight(1)
-                theme.style_widget(rule, "background:@hairline; border:none;")
-                layout.addWidget(rule)
-            row = TextContextRow(title, shortcut, self)
-            row.setEnabled(enabled)
-            row.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
-            row.clicked.connect(lambda _checked=False, action=callback: self._choose(action))
-            layout.addWidget(row)
-            self.rows.append(row)
-        self.adjustSize()
-
-    def _choose(self, action):
-        self.close()
-        action()
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self.close()
-            return
-        for shortcut, title in ((QKeySequence.StandardKey.Copy, "复制"),
-                                (QKeySequence.StandardKey.Cut, "剪切"),
-                                (QKeySequence.StandardKey.Paste, "粘贴"),
-                                (QKeySequence.StandardKey.SelectAll, "全选"),
-                                (QKeySequence.StandardKey.Undo, "撤销"),
-                                (QKeySequence.StandardKey.Redo, "重做")):
-            if event.matches(shortcut):
-                row = next((row for row in self.rows if row.title == title and row.isEnabled()), None)
-                if row is not None:
-                    row.click()
-                return
-        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-            enabled = [row for row in self.rows if row.isEnabled()]
-            if enabled:
-                current = next((i for i, row in enumerate(enabled) if row.hasFocus()), 0)
-                enabled[(current + (1 if event.key() == Qt.Key.Key_Down else -1)) % len(enabled)].setFocus()
-            return
-        super().keyPressEvent(event)
-
-
-def show_text_context_popup(editor, event, *, link=""):
-    """Offer localized text actions without Qt's unreadable native popup."""
-    line_edit = isinstance(editor, QLineEdit)
-    text = editor.text() if line_edit else editor.toPlainText()
-    selected = editor.hasSelectedText() if line_edit else editor.textCursor().hasSelection()
-    writable = not editor.isReadOnly()
-    actions = []
-    if writable:
-        actions.extend([
-            ("撤销", "Ctrl+Z", editor.undo, editor.isUndoAvailable() if line_edit else editor.document().isUndoAvailable()),
-            ("重做", "Ctrl+Y", editor.redo, editor.isRedoAvailable() if line_edit else editor.document().isRedoAvailable()),
-            ("剪切", "Ctrl+X", editor.cut, selected),
-        ])
-    actions.append(("复制", "Ctrl+C", lambda: editor.copy() if selected else QApplication.clipboard().setText(text), bool(text)))
-    if isinstance(editor, ChatTextBrowser):
-        table = editor.cursorForPosition(event.pos()).currentTable()
-        if table is not None:
-            # Capture data now: a streaming tail may be replaced while the
-            # context menu is open, invalidating its original QTextTable.
-            data = table_clipboard(table)
-            actions.append(("复制表格", "", lambda: QApplication.clipboard().setMimeData(data), True))
-    if link:
-        actions.append(("复制链接地址", "", lambda: QApplication.clipboard().setText(link), True))
-    if writable:
-        can_paste = bool(QApplication.clipboard().text()) if line_edit else editor.canPaste()
-        actions.append(("粘贴", "Ctrl+V", editor.paste, can_paste))
-    actions.append(("全选", "Ctrl+A", editor.selectAll, bool(text)))
-    for title, callback, enabled in getattr(editor, "message_actions", lambda: [])():
-        actions.append((title, "", callback, enabled))
-    open_text_context_popup(editor, event, actions)
-
-
-def open_text_context_popup(owner, event, actions):
-    """把一组建好的 `(标题, 快捷键, 回调, 可用)` 动作按 TextContextPopup 弹在光标处。
-
-    编辑器共用这套文案弹层；会话标题等 QLabel 出身的控件没有编辑器 API，
-    就自己备好动作再借这一条弹出去。
-    """
-    popup = TextContextPopup(owner, actions)
-    owner._text_context_popup = popup
-    position = event.globalPos()
-    screen = QApplication.screenAt(position) or owner.screen()
-    bounds = screen.availableGeometry()
-    # 卡面落在光标处（与原生 QMenu 一致）：窗口按光标摆会把它自带的
-    # POPUP_MARGIN 透明投影环顶在光标前，先把环减掉。
-    popup.move(max(bounds.left(), min(position.x() - POPUP_MARGIN, bounds.right()-popup.width())),
-               max(bounds.top(), min(position.y() - POPUP_MARGIN, bounds.bottom()-popup.height())))
-    popup.show()
-    for row in popup.rows:
-        if row.isEnabled():
-            row.setFocus()
-            break
-    event.accept()
-
-
-# 点击编辑器外面时要被清掉选区的编辑器。用 WeakSet：控件销毁自动出列，而查询
-# 只遍历"当前真的有选区"的那几个——原先的实现在每次鼠标左键按下时对全窗口做
-# 三遍 findChildren，长会话（上万个控件）下单次点击要 ~10ms。
-_EDITORS_WITH_SELECTION = weakref.WeakSet()
-
-
-def editors_with_selection():
-    """当前存在且有选区的编辑器集合（供窗口的事件过滤器使用）。"""
-    return _EDITORS_WITH_SELECTION
-
-
 def open_workspace_link(widget, url):
     """Use the containing desktop's browser for web and local file links."""
     parent = widget
@@ -288,31 +154,6 @@ def open_workspace_link(widget, url):
         parent = parent.parentWidget()
     from PySide6.QtGui import QDesktopServices
     QDesktopServices.openUrl(url if isinstance(url, QUrl) else QUrl(str(url)))
-
-
-class _SelectableEditor:
-    """把"有选区"这个状态登记到 WeakSet 里，供 eventFilter 精确查找。
-
-    三个可选中文本的编辑器共用：子类只需要实现 `_has_selection()` 和
-    `clear_selection()`——文本编辑框与单行输入框的选区 API 不同。
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        _EDITORS_WITH_SELECTION.discard(self)
-        self.selectionChanged.connect(self._track_selection)
-
-    def _track_selection(self):
-        if self._has_selection():
-            _EDITORS_WITH_SELECTION.add(self)
-        else:
-            _EDITORS_WITH_SELECTION.discard(self)
-
-    def _has_selection(self):  # pragma: no cover - 由子类实现
-        raise NotImplementedError
-
-    def clear_selection(self):  # pragma: no cover - 由子类实现
-        raise NotImplementedError
 
 
 class ChatTextBrowser(_SelectableEditor, QTextBrowser):
@@ -722,37 +563,20 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     def _has_selection(self):
         return self.textCursor().hasSelection()
 
-    def clear_selection(self):
-        cursor = self.textCursor()
-        if cursor.hasSelection():
-            cursor.clearSelection()
-            self.setTextCursor(cursor)
-
-
-class ChatPlainTextEdit(_SelectableEditor, QPlainTextEdit):
-    def contextMenuEvent(self, event):
-        show_text_context_popup(self, event)
-
-    def _has_selection(self):
-        return self.textCursor().hasSelection()
+    def context_actions(self, event):
+        table = self.cursorForPosition(event.pos()).currentTable()
+        if table is None:
+            return []
+        # Capture data now: a streaming tail may be replaced while the
+        # context menu is open, invalidating its original QTextTable.
+        data = table_clipboard(table)
+        return [("复制表格", "", lambda data=data: QApplication.clipboard().setMimeData(data), True)]
 
     def clear_selection(self):
         cursor = self.textCursor()
         if cursor.hasSelection():
             cursor.clearSelection()
             self.setTextCursor(cursor)
-
-
-class ChatLineEdit(_SelectableEditor, QLineEdit):
-    def contextMenuEvent(self, event):
-        show_text_context_popup(self, event)
-
-    def _has_selection(self):
-        return self.hasSelectedText()
-
-    def clear_selection(self):
-        if self.hasSelectedText():
-            self.deselect()
 
 
 class ContentHitButton(ui.KeyboardFocusMixin, QPushButton):

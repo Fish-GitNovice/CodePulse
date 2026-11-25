@@ -369,24 +369,24 @@ class CodePulseApp(SessionHost, App):
                 bar.styles.background = chrome_bg
                 bar.styles.color = foreground
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("跳过未挂载控件样式：%s", selector, exc_info=True)
         for selector in ("#log", "#streaming"):
             try:
                 self.query_one(selector).styles.color = foreground
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("跳过未挂载控件样式：%s", selector, exc_info=True)
         try:
             input_bar = self.query_one("#inputbar")
             input_bar.styles.border = ("round", input_border)
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("跳过未挂载控件样式：#inputbar", exc_info=True)
         try:
             input_area = self.query_one("#input", InputArea)
             input_area.styles.background = input_bg
             input_area.styles.color = foreground
             input_area.styles.background_tint = input_bg + " 0%"
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("跳过未挂载控件样式：#input", exc_info=True)
 
     def _apply_stream_animation(self) -> None:
         """把「流式动画」偏好同步到转录流：关闭时收到即显示，不做逐字揭示。"""
@@ -1746,7 +1746,7 @@ class CodePulseApp(SessionHost, App):
         # 设置页只管理内置工具；MCP 与 Skill 相关工具不在这份清单的管辖
         # 范围内，按旧逻辑全量比对会把后接入的工具整批误关。
         enabled = set(self.preferences.enabled_tools)
-        from codepulse.desktop.desktop_tools import BUILTIN_TOOLS
+        from ..tool_catalog import BUILTIN_TOOLS
         for name in BUILTIN_TOOLS:
             if name in enabled:
                 self.registry.enable(name)
@@ -2699,4 +2699,4 @@ class CodePulseApp(SessionHost, App):
                 try:
                     self.query_one("#input", InputArea).focus()
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("权限提示关闭后恢复输入框焦点失败", exc_info=True)

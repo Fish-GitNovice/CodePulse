@@ -71,6 +71,7 @@ def test_ask_user_line_shows_the_question_not_a_path():
     assert view.tool_summary("ask_user", {"question": "用哪个工作区？"}) == "用哪个工作区？"
     # 只有 missing_information 时也要有话说，不能是空摘要。
     assert view.tool_summary("ask_user", {"missing_information": "目标目录"}) == "目标目录"
+    assert view.tool_summary("ask_user", {"questions": [{"question": "用哪个分支？"}]}) == "用哪个分支？"
 
 
 @pytest.mark.parametrize("legacy,canonical,arguments,expected", [

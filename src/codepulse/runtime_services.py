@@ -5,11 +5,10 @@ from pathlib import Path
 
 from .config import load_mcp_servers, project_mcp_server_names
 from .mcp import MCPManager
-from .mcp.trust import is_trusted, load_trust, server_fingerprint
+from .mcp.trust import is_bundled_server, is_trusted, load_trust, server_fingerprint
 
 
 def trusted(project, config, project_names, trust):
-    from codepulse.desktop.settings.desktop_mcp import is_bundled_server
     return (config.name not in project_names or is_bundled_server(Path(project), config)
             or is_trusted(trust, str(project), config.name, server_fingerprint(config)))
 
