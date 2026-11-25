@@ -132,7 +132,7 @@ class TeamRuntime:
         member.permission_mode = host.permission_engine.mode if host.permission_engine else "default"
         if isolation == "worktree" or definition.isolation == "worktree":
             if self.agent_tool.worktree_mgr is None:
-                raise ValueError("当前目录不支持 Worktree 隔离")
+                raise ValueError("当前目录不支持 Worktree 隔离（仅在打开 Git 仓库根目录作为项目时可用）；请省略 isolation 参数，改为给各队员分配互不冲突的文件或子目录")
             worktree = await self.agent_tool.worktree_mgr.create("agent-" + member.agent_id.removeprefix("member_"), "HEAD", manual=True)
             member.worktree_path, member.branch = worktree.path, worktree.branch
         group.members[name] = member

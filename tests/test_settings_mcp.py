@@ -363,3 +363,41 @@ def test_mcp_form_resizes_its_card_and_pushes_following_cards_down(window, mode,
         assert check_layout() == (closed_height, closed_y)
         mcp.refresh()
         assert check_layout() == (closed_height, closed_y)
+
+
+def test_mcp_test_connection_button_updates_badge_and_detail(window, monkeypatch):
+    from codepulse.desktop.settings import desktop_mcp_settings
+
+    async def fake_probe(config, cwd):
+        if config.name == "echo":
+            return True, "已连接 · 2 个工具", "echo 连接成功，提供 2 个工具：a、b"
+        return False, "连接失败 · bad gateway", "web 连接失败：bad gateway"
+
+    monkeypatch.setattr(desktop_mcp_settings, "probe_mcp_server", fake_probe)
+    page = open_tools(window)
+    row = mcp_row(page, "echo")
+    row.set_expanded(True)
+    test_btn = page.findChild(QPushButton, "mcpTest_echo")
+    assert test_btn is not None
+    reveal(page, test_btn)
+    QTest.mouseClick(test_btn, Qt.MouseButton.LeftButton)
+
+    for _ in range(40):
+        QApplication.processEvents()
+        probe_label = page.findChild(QLabel, "mcpProbe_echo")
+        if probe_label is not None and probe_label.isVisible() and "连接成功" in probe_label.text():
+            break
+        QTest.qWait(20)
+
+    probe_label = page.findChild(QLabel, "mcpProbe_echo")
+    assert probe_label is not None and "提供 2 个工具" in probe_label.text()
+    assert "已连接 · 2 个工具" in page.findChild(StatusBadge, "mcpBadge_echo").text()
+    assert dict(window.mcp_summary)["echo"] == "已连接 · 2 个工具"
+
+    # 若服务在后台探测返回前被停用或移除，过期探测结果不得写回 mcp_summary。
+    section = window._settings_builder._mcp_tools_section
+    QTest.mouseClick(page.findChild(QPushButton, "mcpToggle_echo"), Qt.MouseButton.LeftButton)
+    settle()
+    assert "echo" not in dict(window.mcp_summary)
+    section._on_probe_finished("echo", False, "连接失败 · stale", "stale failure")
+    assert "echo" not in dict(window.mcp_summary)

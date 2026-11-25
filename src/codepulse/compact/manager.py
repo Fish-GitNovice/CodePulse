@@ -65,6 +65,14 @@ def keep_start(messages: list[Message]) -> int:
     return start
 
 
+def _is_summary_message(message: Message) -> bool:
+    return (
+        message.role == "user"
+        and not message.tool_results
+        and message.content.startswith("<context-summary>\n")
+    )
+
+
 def group_by_user_turn(messages: list[Message]) -> list[list[Message]]:
     groups: list[list[Message]] = []
     for message in messages:
@@ -275,7 +283,11 @@ class ContextManager:
             calls += 1
             if calls > 32:
                 raise ContextCompactionError('摘要合并达到请求上限；原对话已保留')
-            return await self._summary_once('合并以下全部分块摘要，保留每段约束、证据和待办：\n' + combined)
+            try:
+                return await self._summary_once('合并以下全部分块摘要，保留每段约束、证据和待办：\n' + combined)
+            except (PromptTooLongError, ResponseIncompleteError) as exc:
+                cause = '输出截断' if isinstance(exc, ResponseIncompleteError) else '输入超限'
+                raise ContextCompactionError(f'摘要合并时{cause}；原对话已保留') from exc
 
         return await summarize(parts)
 
@@ -297,11 +309,17 @@ class ContextManager:
                     self.runtime.auto_compact.failed()
                 self.last_error = '当前输入及工具结果需要完整保留，没有可压缩的更早历史；原始图片和附件已保留'
                 return False
+            active = next((i for i in range(len(source) - 1, -1, -1)
+                           if source[i].role == 'user' and not source[i].tool_results
+                           and not _is_summary_message(source[i])), None)
+            anchors = [source[active]] if active is not None and active < start else []
+            prefix = [m for i, m in enumerate(source[:start]) if not anchors or i != active]
+            if not prefix:
+                if reason == "auto":
+                    self.runtime.auto_compact.failed()
+                self.last_error = '当前输入及工具结果需要完整保留，没有可压缩的更早历史；原始图片和附件已保留'
+                return False
             try:
-                active = next((i for i in range(len(source) - 1, -1, -1)
-                               if source[i].role == 'user' and not source[i].tool_results), None)
-                anchors = [source[active]] if active is not None and active < start else []
-                prefix = [m for i, m in enumerate(source[:start]) if not anchors or i != active]
                 # The recent tail is already retained verbatim. Summarizing it
                 # again increases latency and can duplicate it in every summary.
                 summary = await self.request_summary(prefix)

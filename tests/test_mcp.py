@@ -258,3 +258,46 @@ def test_stdio_mcp_response_is_bounded(monkeypatch):
             raise AssertionError("oversized stdio response was accepted")
 
     asyncio.run(check())
+
+
+def test_stdio_mcp_drains_noisy_stderr_and_surfaces_startup_failure():
+    noisy_server = textwrap.dedent(
+        """
+        import sys
+        sys.stderr.write("warning: startup banner\\n" * 4000)
+        sys.stderr.flush()
+        """
+    ) + _server_script()
+    failing_server = textwrap.dedent(
+        """
+        import sys
+        sys.stderr.write("missing FIGMA_API_KEY\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+        """
+    )
+
+    async def check():
+        noisy_cfg = type("Config", (), {
+            "name": "noisy", "type": "stdio", "command": sys.executable,
+            "args": ("-u", "-c", noisy_server), "env": {}, "url": "", "headers": {},
+        })()
+        manager = MCPManager([noisy_cfg])
+        try:
+            tools = await manager.connect_all()
+            assert [tool.name for tool in tools] == ["mcp__noisy__echo", "mcp__noisy__mutate"]
+        finally:
+            await manager.close()
+
+        failing_cfg = type("Config", (), {
+            "name": "failing", "type": "stdio", "command": sys.executable,
+            "args": ("-u", "-c", failing_server), "env": {}, "url": "", "headers": {},
+        })()
+        failing_manager = MCPManager([failing_cfg])
+        try:
+            assert await failing_manager.connect_all() == []
+            assert "missing FIGMA_API_KEY" in failing_manager.errors["failing"]
+        finally:
+            await failing_manager.close()
+
+    asyncio.run(check())

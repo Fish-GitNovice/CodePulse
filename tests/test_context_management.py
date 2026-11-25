@@ -373,6 +373,65 @@ def test_summary_request_carries_a_real_output_budget(tmp_path):
     assert manager.summary_output_budget > 4096
 
 
+def test_repeated_compaction_does_not_stack_previous_summary_or_send_empty_prefix(tmp_path):
+    """多次压缩时旧 <context-summary> 不能被当作用户锚点叠在下一轮摘要前，也不允许把空 prefix 发给摘要模型。"""
+    provider = ScriptProvider([SUMMARY])
+    runtime = new_session_runtime(tmp_path)
+    manager = ContextManager(provider, runtime)
+
+    # 1. 上一轮压缩产物后紧跟长工具链（中间没有新的纯用户文本）：旧摘要应被并入新摘要，而不是被当成 anchor。
+    conv = Conversation([
+        Message("user", "<context-summary>\n" + "旧摘要" * 200 + "\n</context-summary>\n\n## 边界提示"),
+        Message("assistant", "step1", tool_uses=[ToolUseBlock("c1", "read", {})]),
+        Message("user", "", tool_results=[ToolResultBlock("c1", "data " * 8000)]),
+        Message("assistant", "step2", tool_uses=[ToolUseBlock("c2", "read", {})]),
+        Message("user", "", tool_results=[ToolResultBlock("c2", "data " * 8000)]),
+        Message("assistant", "step3", tool_uses=[ToolUseBlock("c3", "read", {})]),
+        Message("user", "", tool_results=[ToolResultBlock("c3", "data " * 8000)]),
+    ])
+    assert asyncio.run(manager.acompact(conv, [], reason="manual"))
+    assert len(provider.requests) == 1
+    assert "旧摘要" in provider.requests[0].messages[0].content
+    assert sum("<context-summary>" in m.content for m in conv.history) == 1
+
+    # 2. start == 1 且唯一前置消息是用户锚点（prefix 为空）：应直接放弃压缩，不发空摘要请求。
+    empty_prefix_conv = Conversation([
+        Message("user", "最初任务"),
+        Message("assistant", "", tool_uses=[ToolUseBlock("u1", "read", {})]),
+        Message("user", "", tool_results=[ToolResultBlock("u1", "x" * 35_000)]),
+        Message("assistant", "", tool_uses=[ToolUseBlock("u2", "read", {})]),
+        Message("user", "", tool_results=[ToolResultBlock("u2", "ok")]),
+        Message("assistant", "", tool_uses=[ToolUseBlock("u3", "read", {})]),
+        Message("user", "", tool_results=[ToolResultBlock("u3", "ok")]),
+    ])
+    calls_before = len(provider.requests)
+    assert not asyncio.run(manager.acompact(empty_prefix_conv, [], reason="auto"))
+    assert len(provider.requests) == calls_before
+
+
+def test_emergency_compaction_retried_stream_still_recovers_from_transient_error(tmp_path):
+    conv = Conversation()
+    for i in range(12):
+        conv.add_user(f"turn {i}: " + "u" * 6000)
+        conv.add_assistant("a" * 6000)
+    conv.add_user("最后一句")
+
+    provider = ScriptProvider([
+        [PromptTooLongError("too long")],
+        [TextDelta("<summary>压缩后摘要</summary>"), StreamEnd()],
+        [NetworkError("transient blip after emergency compact")],
+        [TextDelta("恢复成功"), StreamEnd()],
+    ])
+    runtime = new_session_runtime(tmp_path)
+    events = asyncio.run(_collect(Agent(provider, new_default_registry(tmp_path), context_runtime=runtime), conv))
+    assert not any(event.err for event in events)
+    assert conv.history[-1].content == "恢复成功"
+
+
+async def _collect(agent, conv):
+    return [event async for event in agent.run(conv)]
+
+
 def test_summary_budget_shrinks_with_a_small_window(tmp_path):
     """小窗口模型不能收到超过窗口的输出预算。"""
     manager = ContextManager(ScriptProvider([SUMMARY]), new_session_runtime(tmp_path), context_window=8_000)

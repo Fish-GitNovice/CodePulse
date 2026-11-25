@@ -2095,7 +2095,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _toggle_connector(self, row):
         """行尾开关：写盘成功才翻转，失败留原状并说明原因。"""
-        from codepulse.desktop.settings.desktop_mcp import mcp_config_layer
+        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary, mcp_config_layer
 
         wanted = not row.enabled
         layer = mcp_config_layer(row.entry.get("origin", "project"))
@@ -2106,6 +2106,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._set_status(f"{'启用' if wanted else '停用'} {row.name} 失败："
                              "配置文件可能已被外部改动", timeout_ms=8000)
             return
+        clear_mcp_summary(self, row.name)
         panel = self._add_panel
         if panel is not None and hasattr(panel, "set_enabled"):
             panel.set_enabled(row.name, wanted,
@@ -2115,6 +2116,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _add_connector(self):
         from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
+        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
         from codepulse.config import mcp_server_names
 
         storage = Path(self.project) / ".codepulse.yaml"
@@ -2129,6 +2131,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             except (ValueError, OSError) as exc:
                 return f"保存失败：{exc}"
             self._remember_connector_trust(name)
+            clear_mcp_summary(self, name)
             self._set_status(f"已添加连接器 {name}，下一条消息生效", timeout_ms=6000)
             return None
 
@@ -2138,7 +2141,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _edit_connector(self, row):
         from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
-        from codepulse.desktop.settings.desktop_mcp import mcp_config_layer
+        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary, mcp_config_layer
 
         entry = row.entry
         layer = mcp_config_layer(entry.get("origin", "project"))
@@ -2151,6 +2154,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             except (ValueError, OSError) as exc:
                 return f"保存失败：{exc}"
             self._remember_connector_trust(name, layer=layer)
+            clear_mcp_summary(self, name)
             self._set_status(f"已保存连接器 {name}，下一条消息生效", timeout_ms=6000)
             return None
 
@@ -2159,6 +2163,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                                      user_config=getattr(self, "user_config_path", None),
                                      layer=layer):
                 return "移除失败：配置文件可能已被外部改动"
+            clear_mcp_summary(self, name)
             self._set_status(f"已移除连接器 {name}，下一条消息生效", timeout_ms=6000)
             return None
 
@@ -4573,26 +4578,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         调用），而连接一个 MCP Server 动辄几十秒，在这里同步等待会把整个界面冻住。
         完成后把结果投回队列，由 `_drain` 在 GUI 线程上渲染。
         """
+        from codepulse.desktop.settings.desktop_mcp import probe_mcp_server
 
         project = self.project
         sink = self.messages.bind()
         def worker():
-            async def probe():
-                manager = MCPManager([config], cwd=project)
-                try:
-                    tools = await manager.connect_one(config)
-                    if tools:
-                        names = "、".join(tool.name for tool in tools)
-                        return True, f"{config.name} 连接成功，提供 {len(tools)} 个工具：{names}"
-                    reason = manager.errors.get(config.name) or "没有返回可用工具"
-                    return False, f"{config.name} 连接失败：{reason}"
-                finally:
-                    await manager.close()
-
             try:
                 loop = self.worker_loop()
-                future = asyncio.run_coroutine_threadsafe(probe(), loop)
-                ok, message = future.result(timeout=MCP_PROBE_TIMEOUT)
+                future = asyncio.run_coroutine_threadsafe(probe_mcp_server(config, project), loop)
+                ok, _badge_summary, message = future.result(timeout=MCP_PROBE_TIMEOUT)
             except Exception as exc:  # 超时 / 连接炸了都要给出结论，不能哑火
                 ok, message = False, f"{config.name} 验证失败：{type(exc).__name__}: {exc}"
             suffix = "发送下一条消息时会自动加载。" if ok else "配置已保留，修正后重试。"

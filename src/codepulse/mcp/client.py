@@ -49,11 +49,15 @@ class _Transport:
 
 
 class _StdioTransport(_Transport):
+    _STDERR_TAIL_BYTES = 4096
+
     def __init__(self, config: MCPServerConfig, cwd: Path | str | None = None) -> None:
         self.config = config
         self.cwd = Path(cwd).resolve() if cwd is not None else None
         self.process: asyncio.subprocess.Process | None = None
         self._write_lock = asyncio.Lock()
+        self._stderr_tail = bytearray()
+        self._stderr_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         # MCP stdio server 是第三方代码：只给运行时变量，再让 server 自己的
@@ -66,34 +70,68 @@ class _StdioTransport(_Transport):
         command = self.config.command
         if self.cwd is not None and not Path(command).is_absolute() and ("/" in command or "\\" in command):
             command = str(self.cwd / command)
-        resolved = shutil.which(command) or command
+        resolved = shutil.which(command, path=env.get("PATH")) or command
         argv: list[str] = [resolved, *self.config.args]
         if resolved.lower().endswith((".cmd", ".bat")):
             argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *argv]
+        # 桌面端由 pythonw.exe 无控制台启动，父进程 stderr 句柄无效；若直接传 stderr=None
+        # 让子进程继承，启动期写 stderr 的服务（如 figma-developer-mcp）会立即崩溃退出。
+        # 用 PIPE 配合后台有界抽干，既保住合法句柄，又避免缓冲写满阻塞且能保留报错尾部。
         self.process = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=None,
+            stderr=asyncio.subprocess.PIPE,
             cwd=self.cwd,
             env=env,
             limit=MAX_RESPONSE_BYTES + 1,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
+        stderr_stream = getattr(self.process, "stderr", None)
+        if stderr_stream is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(stderr_stream))
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while chunk := await stream.read(self._STDERR_TAIL_BYTES):
+                self._stderr_tail.extend(chunk)
+                overflow = len(self._stderr_tail) - self._STDERR_TAIL_BYTES
+                if overflow > 0:
+                    del self._stderr_tail[:overflow]
+        except (asyncio.CancelledError, ValueError, OSError):
+            pass
+
+    async def _stderr_summary(self) -> str:
+        task = self._stderr_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), 0.2)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+        raw = bytes(self._stderr_tail).decode("utf-8", "replace").strip()
+        if not raw:
+            return ""
+        lines = [item.strip() for item in raw.splitlines() if item.strip()]
+        return redact_with_notice(" | ".join(lines[-3:]))
 
     async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.process is None or self.process.stdin is None or self.process.stdout is None:
             raise MCPError("stdio server is not running")
         async with self._write_lock:
-            self.process.stdin.write(_json_line(payload))
-            await self.process.stdin.drain()
+            try:
+                self.process.stdin.write(_json_line(payload))
+                await self.process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                detail = await self._stderr_summary()
+                raise MCPError(f"stdio server closed stdin: {detail}" if detail else f"stdio server closed stdin: {exc}") from exc
             while True:
                 try:
                     line = await self.process.stdout.readline()
                 except ValueError as exc:
                     raise MCPError(f"stdio response exceeds {MAX_RESPONSE_BYTES} bytes") from exc
                 if not line:
-                    raise MCPError("stdio server closed stdout")
+                    detail = await self._stderr_summary()
+                    raise MCPError(f"stdio server closed stdout: {detail}" if detail else "stdio server closed stdout")
                 if len(line) > MAX_RESPONSE_BYTES:
                     raise MCPError(f"stdio response exceeds {MAX_RESPONSE_BYTES} bytes")
                 try:
@@ -104,31 +142,62 @@ class _StdioTransport(_Transport):
                 if isinstance(value, dict) and value.get("id") == payload.get("id"):
                     return value
 
+    @staticmethod
+    async def _terminate_process_tree(process: Any) -> None:
+        pid = getattr(process, "pid", None)
+        if sys.platform == "win32" and isinstance(pid, int) and pid > 0:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/PID", str(pid), "/T", "/F",
+                    env=runtime_environment(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                try:
+                    await asyncio.wait_for(killer.wait(), 2)
+                except asyncio.TimeoutError:
+                    killer.kill()
+                    await killer.wait()
+                if getattr(process, "returncode", None) is not None:
+                    return
+            except OSError:
+                pass
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+
     async def close(self) -> None:
         process = self.process
-        if process is None:
-            return
+        stderr_task = self._stderr_task
+        self._stderr_task = None
         self.process = None
-        if process.stdin is not None and not process.stdin.is_closing():
-            process.stdin.close()
-        if process.returncode is None:
-            try:
-                await asyncio.wait_for(process.wait(), 2)
-            except asyncio.TimeoutError:
-                # The child can exit between the timeout and kill on Windows.
-                # Still drain its pipes and preserve the original cancellation.
+        try:
+            if process is None:
+                return
+            if process.stdin is not None and not process.stdin.is_closing():
+                process.stdin.close()
+            if process.returncode is None:
                 try:
-                    process.kill()
-                except ProcessLookupError:
+                    await asyncio.wait_for(process.wait(), 2)
+                except asyncio.TimeoutError:
+                    # The child can exit between the timeout and kill on Windows.
+                    # Still drain its pipes and preserve the original cancellation.
+                    await self._terminate_process_tree(process)
+                    await process.wait()
+            # process.wait() only observes exit. On Windows the pipe transports may
+            # still be open when the event loop closes, producing unraisable errors.
+            if process.stdin is not None:
+                await process.stdin.wait_closed()
+            if process.stdout is not None:
+                while await process.stdout.read(8192):
                     pass
-                await process.wait()
-        # process.wait() only observes exit. On Windows the pipe transports may
-        # still be open when the event loop closes, producing unraisable errors.
-        if process.stdin is not None:
-            await process.stdin.wait_closed()
-        if process.stdout is not None:
-            while await process.stdout.read(8192):
-                pass
+        finally:
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
 
 
 class _HTTPTransport(_Transport):
@@ -283,8 +352,11 @@ class MCPClient:
     async def transport_process_write_notification(self, method: str, params: dict[str, Any]) -> None:
         transport = self.transport
         if isinstance(transport, _StdioTransport) and transport.process and transport.process.stdin:
-            transport.process.stdin.write(_json_line({"jsonrpc": "2.0", "method": method, "params": params}))
-            await transport.process.stdin.drain()
+            try:
+                transport.process.stdin.write(_json_line({"jsonrpc": "2.0", "method": method, "params": params}))
+                await transport.process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                raise MCPError(f"stdio server closed stdin: {exc}") from exc
         elif transport is not None:
             await transport.request({"jsonrpc": "2.0", "method": method, "params": params})
 
@@ -303,9 +375,13 @@ class MCPClient:
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Result:
         try:
             response = await asyncio.wait_for(self._request("tools/call", {"name": name, "arguments": arguments}), 30)
-            result = response.get("result") or {}
+            result = response.get("result")
+            if result is None:
+                result = {}
+            if not isinstance(result, dict):
+                raise MCPError("tools/call returned an invalid result")
             chunks: list[str] = []
-            for item in result.get("content", []) if isinstance(result, dict) else []:
+            for item in result.get("content", []):
                 if isinstance(item, dict) and item.get("type") == "text":
                     chunks.append(str(item.get("text", "")))
                 elif isinstance(item, dict) and not self._warned_non_text:

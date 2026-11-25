@@ -1,12 +1,15 @@
 """Connect desktop tools using the same project trust boundary as the terminal."""
 from __future__ import annotations
 
+import logging
 import shlex
 import subprocess
 from pathlib import Path
 
 from codepulse.config import (load_mcp_servers, project_mcp_server_names, user_config_path)
 from codepulse.mcp import MCPManager
+
+_LOG = logging.getLogger(__name__)
 from codepulse.mcp.trust import (
     describe_config,
     is_bundled_server,
@@ -252,11 +255,46 @@ class DesktopMCP:
         for tool in tools:
             self.registry.register(tool)
         for name, error in self.manager.errors.items():
+            _LOG.warning("MCP server %s failed to connect: %s", name, error)
             self.notify(f"工具服务 {name} 连接失败：{error}")
         for name in self.manager.clients:
             if not self.manager.tools_of(name):
+                _LOG.warning("MCP server %s connected with no tools", name)
                 self.notify(f"工具服务 {name} 已连接，但没有提供可用工具。")
         return tools
 
     async def close(self):
         await self.manager.close()
+
+
+def clear_mcp_summary(host, name: str) -> None:
+    """Drop stale live status for ``name`` after its config or enabled state changes."""
+    summary = getattr(host, "mcp_summary", None)
+    if summary is None:
+        return
+    updated = [(key, value) for key, value in summary if key != name]
+    if len(updated) != len(summary):
+        host.mcp_summary = updated
+
+
+async def probe_mcp_server(config, cwd) -> tuple[bool, str, str]:
+    """Connect one MCP server temporarily and return ``(ok, badge_summary, detail)``."""
+    manager = MCPManager([config], cwd=cwd)
+    try:
+        tools = await manager.connect_one(config)
+        if tools:
+            names = "、".join(tool.name for tool in tools)
+            return (
+                True,
+                f"已连接 · {len(tools)} 个工具",
+                f"{config.name} 连接成功，提供 {len(tools)} 个工具：{names}",
+            )
+        reason = manager.errors.get(config.name) or "没有返回可用工具"
+        _LOG.warning("MCP probe failed for %s: %s", config.name, reason)
+        return False, f"连接失败 · {reason}", f"{config.name} 连接失败：{reason}"
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        _LOG.warning("MCP probe errored for %s: %s", config.name, reason)
+        return False, f"连接失败 · {reason}", f"{config.name} 验证失败：{reason}"
+    finally:
+        await manager.close()

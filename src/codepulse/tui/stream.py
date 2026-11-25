@@ -36,8 +36,8 @@ async def consume_stream(app) -> None:
         await app.session_controller.flush_checkpoints()
         system = app.agent_system_prompt()
         if app.team_mgr is not None:
-            from ..team.coordinator import LEAD_PROMPT
-            system += LEAD_PROMPT
+            from ..team.coordinator import lead_prompt
+            system += lead_prompt(worktree_enabled=getattr(app, "worktree_mgr", None) is not None)
             if app.team_mgr.list():
                 import json
                 system += "\nCurrent teams: " + json.dumps([t.snapshot() for t in app.team_mgr.list()], ensure_ascii=False)
@@ -86,7 +86,7 @@ async def consume_stream(app) -> None:
                         app.show_notice(event.notice, event.notice_kind)
                     if getattr(event, 'plan', None) is not None:
                         app.show_notice('计划进度：\n' + '\n'.join(
-                            {'pending': '○', 'in_progress': '◉', 'completed': '✓'}[step.status] + ' ' + step.title
+                            {'pending': '○', 'in_progress': '◉', 'completed': '✓'}.get(step.status, '○') + ' ' + step.title
                             for step in event.plan.steps), 'plan')
                     if event.compact:
                         status = event.compact

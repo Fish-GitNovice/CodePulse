@@ -59,7 +59,7 @@ class TeamTool:
                 spec = self.parameters["properties"].get(key)
                 if not spec or not isinstance(value, types[spec["type"]]):
                     raise ValueError(f"参数类型错误：{key}")
-                if isinstance(value, str) and not value.strip():
+                if key in self.parameters["required"] and isinstance(value, str) and not value.strip():
                     raise ValueError(f"{key} 不能为空")
                 if isinstance(value, list) and not all(isinstance(item, str) for item in value):
                     raise ValueError(f"{key} 必须是字符串数组")
@@ -80,7 +80,7 @@ class TeamCreateTool(TeamTool):
     parameters = obj(["name"], name=str, backend=str)
 
     async def run(self, args):
-        return self.manager.create(args["name"], args.get("backend")).snapshot()
+        return self.manager.create(args["name"], args.get("backend") or None).snapshot()
 
 
 class TeamDeleteTool(TeamTool):
@@ -104,13 +104,23 @@ class ListTeamsTool(TeamTool):
 
 class SpawnTeammateTool(TeamTool):
     name = "SpawnTeammate"
-    description = "在团队中启动长期后台队员。完成后保持上下文，可用 SendMessage 续派；可要求 Worktree 隔离或先提交计划。"
-    parameters = obj(["team", "name", "task"], team=str, name=str, task=str, subagent_type=str, model=str, isolation=str, plan_mode_required=bool)
+    description = "在团队中启动长期后台队员（未传 team 时默认当前活跃团队）。完成后保持上下文，可用 SendMessage 续派；在 Git 仓库根目录工作区可要求 Worktree 隔离或先提交计划。"
+    parameters = obj(["name", "task"], team=str, name=str, task=str, subagent_type=str, model=str, isolation=str, plan_mode_required=bool)
 
     async def run(self, args):
         if self.manager.runtime is None:
             raise ValueError("团队执行环境尚未就绪")
-        return await self.manager.runtime.spawn(**args)
+        team_name = args.get("team") or self.manager.active_team
+        if not team_name:
+            raise ValueError("请指定 team 或先创建团队")
+        payload = {
+            **args,
+            "team": team_name,
+            "subagent_type": args.get("subagent_type") or "general-purpose",
+            "model": args.get("model") or "inherit",
+            "isolation": args.get("isolation") or "",
+        }
+        return await self.manager.runtime.spawn(**payload)
 
 
 class SendMessageTool(TeamTool):
@@ -119,12 +129,17 @@ class SendMessageTool(TeamTool):
     parameters = obj(["message"], team=str, to=str, name=str, message=str, summary=str, type=str, payload=dict)
 
     async def run(self, args):
-        if not current_team.get() and "team" not in args and "to" not in args and self.fallback:
+        if not current_team.get() and not args.get("team") and not args.get("to") and self.fallback:
             return await self.fallback.execute({"name": args.get("name", ""), "message": args["message"]})
         ctx = self.context(args)
-        if not args.get("to"):
+        if not str(args.get("to") or "").strip():
             raise ValueError("团队消息需要 to")
-        recipients = await self.manager.send(ctx.team, ctx.member, args["to"], args["message"], summary=args.get("summary", args["message"][:80]), type=args.get("type", "text"), payload=args.get("payload"))
+        recipients = await self.manager.send(
+            ctx.team, ctx.member, args["to"], args["message"],
+            summary=args.get("summary") or args["message"][:80],
+            type=args.get("type") or "text",
+            payload=args.get("payload"),
+        )
         return {"delivered_to": recipients}
 
 
@@ -185,12 +200,16 @@ class TaskUpdateTool(TeamTool):
             self.manager.require(ctx.team).resolve(args["assignee"])
         def mutate(rows):
             by_id = {r["id"]: r for r in rows}
-            row = by_id[args["task_id"]]
+            row = by_id.get(args["task_id"])
+            if row is None:
+                raise ValueError("任务不存在")
             for dep in args.get("add_blocked_by", []):
                 if dep not in by_id:
                     raise ValueError("依赖任务不存在")
                 row["blocked_by"] = list(dict.fromkeys([*row["blocked_by"], dep]))
             for target in args.get("add_blocks", []):
+                if target not in by_id:
+                    raise ValueError("目标任务不存在")
                 by_id[target]["blocked_by"] = list(dict.fromkeys([*by_id[target]["blocked_by"], row["id"]]))
             def visit(key, ancestors):
                 if key in ancestors:

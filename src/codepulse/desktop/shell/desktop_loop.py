@@ -197,9 +197,12 @@ class TurnRunner:
         # 少了这段，模型会重新 TeamCreate 一个同名团队，或者忘了向既有队员派活。
         team = getattr(self, "team_manager", None)
         if team is not None:
-            from codepulse.team.coordinator import LEAD_PROMPT
+            from codepulse.team.coordinator import lead_prompt
 
-            prompt += LEAD_PROMPT
+            worktree_mgr = getattr(self, "worktree_manager", None)
+            if worktree_mgr is None:
+                worktree_mgr = getattr(getattr(self, "agent_tool", None), "worktree_mgr", None)
+            prompt += lead_prompt(worktree_enabled=worktree_mgr is not None)
             teams = team.list()
             if teams:
                 import json
@@ -551,15 +554,19 @@ class TurnRunner:
                 messages.put(events.ModelEvent(Event(compact=CompactEvent("manual", "before", before))))
                 replaced = await manager.acompact(self.conversation, registry.definitions(), reason="manual")
                 if not replaced:
-                    # 压缩必须真的变小才替换：没有替换就如实上报，不能报"压缩完成"。
-                    messages.put(events.Failure(f"未压缩：{manager.last_error or '压缩未产生更小的上下文。'}"))
+                    # 压缩必须真的变小才替换：没有替换就如实上报，不能报"压缩完成"，
+                    # 也不要借用 events.Failure 去污染上一条已完成回复的错误卡片。
+                    detail = manager.last_error or "压缩未产生更小的上下文。"
+                    messages.put(events.ModelEvent(Event(compact=CompactEvent("manual", "failed", before, error=detail))))
                     return
                 after = self.conversation.estimate_tokens()
                 messages.put(events.ModelEvent(Event(compact=CompactEvent("manual", "after", before, after))))
             except asyncio.CancelledError:
                 messages.put(events.Cancelled())
             except Exception as exc:
-                messages.put(events.Failure(f"压缩失败：{type(exc).__name__}: {exc}"))
+                detail = str(exc) or type(exc).__name__
+                messages.put(events.ModelEvent(Event(compact=CompactEvent(
+                    "manual", "failed", self.conversation.estimate_tokens(), error=detail))))
             finally:
                 await _close_quietly(provider, "compact_provider")
                 await _close_quietly(summary_provider, "compact_summary_provider")

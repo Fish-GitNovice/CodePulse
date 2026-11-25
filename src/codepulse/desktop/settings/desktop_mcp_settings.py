@@ -6,9 +6,11 @@
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+import threading
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
 
@@ -16,10 +18,10 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import (load_mcp_servers, mcp_server_names, remove_mcp_server,
                               set_mcp_server_enabled, upsert_mcp_server)
 from codepulse.desktop.settings.desktop_mcp import (
-    MCP_ORIGIN_LABELS, mcp_config_layer,
+    MCP_ORIGIN_LABELS, clear_mcp_summary, mcp_config_layer,
     mcp_definition_from_form as _definition_from_form,
     mcp_server_rows, mcp_transport_summary as _transport_summary,
-    parse_kv_lines as _parse_kv)
+    parse_kv_lines as _parse_kv, probe_mcp_server)
 from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, StatusBadge
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
 from codepulse.mcp.trust import remember_trust, server_fingerprint
@@ -82,6 +84,7 @@ class McpServerRow(SettingRow):
         header_box.setSpacing(10)
         badge = StatusBadge(row["status"], row["tone"])
         badge.setObjectName(f"mcpBadge_{row['name']}")
+        self.badge = badge
         header_box.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
         self._chevron = QLabel("▸")
         self._chevron.setObjectName(f"mcpChevron_{row['name']}")
@@ -143,6 +146,14 @@ class McpServerRow(SettingRow):
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(8)
         actions.addStretch(1)
+        self._test_button: QPushButton | None = None
+        if row["enabled"]:
+            self._test_button = _action_button(
+                "测试连接",
+                lambda: self.section.test_connection(self.data),
+                f"mcpTest_{row['name']}",
+            )
+            actions.addWidget(self._test_button)
         toggle = _action_button("停用" if row["enabled"] else "启用",
                                 lambda: self.section.set_enabled(self.data, not self.data["enabled"]),
                                 f"mcpToggle_{row['name']}")
@@ -154,8 +165,29 @@ class McpServerRow(SettingRow):
                                        f"mcpRemove_{row['name']}", danger=True)
         actions.addWidget(remove_button)
         detail_layout.addLayout(actions)
+        self._probe_note = _text_label("", size=12, muted=True, wrap=True, selectable=True)
+        self._probe_note.setObjectName(f"mcpProbe_{row['name']}")
+        self._probe_note.hide()
+        detail_layout.addWidget(self._probe_note)
         self._detail.setVisible(False)
         self._root.addWidget(self._detail)
+
+    def set_probe_pending(self, pending: bool) -> None:
+        if self._test_button is not None:
+            self._test_button.setEnabled(not pending)
+            self._test_button.setText("测试中…" if pending else "测试连接")
+        if pending:
+            theme.style_widget(self._probe_note, "font-size:12px; font-weight:400; color:@muted;")
+            self._probe_note.setText("正在测试连接…")
+            self._probe_note.show()
+
+    def set_probe_result(self, ok: bool, badge_summary: str, detail: str) -> None:
+        self.set_probe_pending(False)
+        self.badge.set_state(badge_summary, "positive" if ok else "danger")
+        tone_color = "@ink_soft" if ok else "@danger_ink"
+        theme.style_widget(self._probe_note, f"font-size:12px; font-weight:400; color:{tone_color};")
+        self._probe_note.setText(detail)
+        self._probe_note.show()
 
     def set_expanded(self, expanded: bool):
         self._detail.setVisible(expanded)
@@ -309,6 +341,8 @@ class McpAddForm(QFrame):
                            str(Path(self.section.app_window.project).resolve()),
                            name, server_fingerprint(config))
         self.clear()
+        self.section._probe_results.pop(name, None)
+        clear_mcp_summary(self.section.app_window, name)
         self.section.refresh()
         self.section.notify("保存成功 · 下一条消息生效")
 
@@ -322,6 +356,12 @@ class McpAddForm(QFrame):
         self.error.setText(message)
         self.error.show()
         return False
+
+
+class _ProbeBridge(QObject):
+    """Marshal background MCP probe results back onto the GUI thread."""
+
+    finished = Signal(str, bool, str, str)
 
 
 class McpToolsSection:
@@ -344,6 +384,10 @@ class McpToolsSection:
         self._registered_rows: list[SettingRow] = []
         self._insert_at: int | None = None
         self._expanded_names: set[str] = set()
+        self._probing: set[str] = set()
+        self._probe_results: dict[str, tuple[bool, str, str]] = {}
+        self._probe_bridge = _ProbeBridge(page_layout)
+        self._probe_bridge.finished.connect(self._on_probe_finished)
         self.add_form: McpAddForm | None = None
 
     @property
@@ -408,6 +452,10 @@ class McpToolsSection:
                 item = McpServerRow(row, self)
                 if row["name"] in self._expanded_names:
                     item.set_expanded(True)
+                if row["name"] in self._probing:
+                    item.set_probe_pending(True)
+                elif row["name"] in self._probe_results and row["enabled"]:
+                    item.set_probe_result(*self._probe_results[row["name"]])
                 self.register_row(item)
                 self._registered_rows.append(item)
                 layout.addWidget(item)
@@ -474,6 +522,8 @@ class McpToolsSection:
         if not removed:
             self.notify(f"保存失败 · 无法移除 {row['name']}（配置文件可能已被外部改动）")
             return
+        self._probe_results.pop(row["name"], None)
+        clear_mcp_summary(self.app_window, row["name"])
         self.refresh()
         self.notify(f"保存成功 · 已移除 {row['name']}，下一条消息生效")
 
@@ -485,5 +535,56 @@ class McpToolsSection:
             self.notify(f"保存失败 · 无法{'启用' if enabled else '停用'} {row['name']}"
                         "（配置文件可能已被外部改动）")
             return
+        self._probe_results.pop(row["name"], None)
+        clear_mcp_summary(self.app_window, row["name"])
         self.refresh()
         self.notify(f"保存成功 · 已{'启用' if enabled else '停用'} {row['name']}，下一条消息生效")
+
+    def _find_server_row(self, name: str) -> McpServerRow | None:
+        from shiboken6 import isValid
+
+        for widget in self._registered_rows:
+            if isinstance(widget, McpServerRow) and isValid(widget) and widget.data["name"] == name:
+                return widget
+        return None
+
+    def test_connection(self, row: dict) -> None:
+        name = row["name"]
+        if name in self._probing:
+            return
+        self._probing.add(name)
+        item = self._find_server_row(name)
+        if item is not None:
+            item.set_expanded(True)
+            item.set_probe_pending(True)
+        config = row["config"]
+        project = self.app_window.project
+        bridge = self._probe_bridge
+
+        def worker():
+            from shiboken6 import isValid
+
+            try:
+                ok, badge_summary, detail = asyncio.run(probe_mcp_server(config, project))
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                ok, badge_summary, detail = False, f"连接失败 · {reason}", f"{name} 验证失败：{reason}"
+            try:
+                if isValid(bridge):
+                    bridge.finished.emit(name, ok, badge_summary, detail)
+            except RuntimeError:
+                pass  # 设置窗口在后台探测期间被关闭销毁
+
+        threading.Thread(target=worker, name=f"mcp-test-{name}", daemon=True).start()
+
+    def _on_probe_finished(self, name: str, ok: bool, badge_summary: str, detail: str) -> None:
+        self._probing.discard(name)
+        item = self._find_server_row(name)
+        if item is None or not item.data["enabled"]:
+            return
+        self._probe_results[name] = (ok, badge_summary, detail)
+        summary_map = dict(getattr(self.app_window, "mcp_summary", []) or [])
+        summary_map[name] = badge_summary
+        self.app_window.mcp_summary = list(summary_map.items())
+        item.set_probe_result(ok, badge_summary, detail)
+        self.notify(detail)

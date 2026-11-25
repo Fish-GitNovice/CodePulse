@@ -6,13 +6,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 
 from ..llm import Message
 from .state import SessionRuntime
 
 
-_SUFFIXES = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif'}
+_SUFFIXES = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+}
 _RECENT_IMAGES = 8
 
 
@@ -36,10 +43,11 @@ def archive_images(messages: list[Message], runtime: SessionRuntime, history_pat
         images.extend((result.image, 'tool_result', result.tool_use_id)
                       for result in message.tool_results if result.image is not None)
         for image, source, call_id in images:
-            suffix = _SUFFIXES.get(image.media_type)
+            media_type = image.media_type.lower().split(';', 1)[0].strip()
+            suffix = _SUFFIXES.get(media_type)
             if suffix is None:
                 raise ValueError('无法归档不支持的图片格式，已保留原始会话')
-            raw = base64.b64decode(image.data, validate=True)
+            raw = base64.b64decode(re.sub(r'\s+', '', image.data), validate=True)
             identity = hashlib.sha256(raw).hexdigest()
             key = identity, image.name, source
             if key in known:

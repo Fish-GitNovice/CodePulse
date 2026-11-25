@@ -545,3 +545,38 @@ def test_separate_manager_refreshes_new_peer_roster(tmp_path):
     team.members["bob"] = Member("bob")
     team.save()
     assert peer.require("demo").resolve("bob").agent_id == team.resolve("bob").agent_id
+
+
+def test_lead_prompt_adapts_to_worktree_availability():
+    from codepulse.team.coordinator import LEAD_PROMPT, lead_prompt
+
+    with_wt = lead_prompt(worktree_enabled=True)
+    without_wt = lead_prompt(worktree_enabled=False)
+    assert with_wt == LEAD_PROMPT
+    assert "isolation=worktree" in with_wt
+    assert 'do NOT pass isolation="worktree"' in without_wt
+    assert "git merge" not in without_wt
+
+
+def test_spawn_teammate_tool_defaults_to_active_team_and_explains_missing_worktree(tmp_path):
+    async def check():
+        mgr, rt, _ = runtime(tmp_path, worktree=None)
+        create = tools.TeamCreateTool(mgr)
+        spawn = tools.SpawnTeammateTool(mgr)
+        task_create = tools.TaskCreateTool(mgr)
+        task_update = tools.TaskUpdateTool(mgr)
+        assert not (await create.execute({"name": "demo", "backend": ""})).is_error
+        res = await spawn.execute({"name": "alice", "task": "Implement", "team": "", "isolation": "", "subagent_type": "", "model": ""})
+        assert not res.is_error
+        assert json.loads(res.content)["team"] == "demo"
+        created_task = await task_create.execute({"title": "Build UI", "description": "", "assignee": ""})
+        assert not created_task.is_error
+        missing_update = await task_update.execute({"task_id": "missing"})
+        assert missing_update.is_error and "任务不存在" in missing_update.content
+        await settled(rt)
+        bad_wt = await spawn.execute({"name": "bob", "task": "Implement", "isolation": "worktree"})
+        assert bad_wt.is_error
+        assert "当前目录不支持 Worktree 隔离" in bad_wt.content
+        assert "省略 isolation 参数" in bad_wt.content
+        await rt.close()
+    asyncio.run(check())

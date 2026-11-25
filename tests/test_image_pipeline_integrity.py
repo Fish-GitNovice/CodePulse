@@ -190,6 +190,18 @@ def test_archived_image_names_are_metadata_and_recovery_index_is_bounded(tmp_pat
     assert '完整图片索引' in recovery
 
 
+def test_archive_images_normalizes_jpg_alias_and_whitespace_base64(tmp_path):
+    runtime = new_session_runtime(tmp_path)
+    encoded = base64.b64encode(PNG).decode('ascii')
+    wrapped = encoded[:16] + '\n  ' + encoded[16:]
+    messages = [Message('user', '附图', images=[ImageBlock('image/JPG; charset=binary', wrapped, 'photo.jpg')])]
+    recovery = archive_images(messages, runtime, runtime.session_dir / 'compactions' / 'raw.json')
+    rows = json.loads((runtime.session_dir / 'compactions' / 'images' / 'index.json').read_text(encoding='utf-8'))
+    assert len(rows) == 1
+    assert rows[0]['path'].endswith('.jpg')
+    assert 'photo.jpg' in recovery
+
+
 def test_failed_image_archival_never_replaces_original_conversation(tmp_path, monkeypatch):
     conversation = long_image_turn()
     conversation.history[0].images = [ImageBlock('image/png', base64.b64encode(PNG).decode('ascii'), 'old.png')]
