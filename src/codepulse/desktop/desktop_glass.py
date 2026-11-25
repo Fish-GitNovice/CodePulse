@@ -4331,6 +4331,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._rewind_command(arguments)
         elif name == "mcp":
             self._mcp_command(arguments)
+        elif name == "doctor":
+            self._doctor_command(arguments)
         elif name == "hooks_allow":
             self._hooks_allow_command(arguments)
         elif name == "skills_allow":
@@ -4594,12 +4596,54 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
         threading.Thread(target=worker, name="mcp-probe", daemon=True).start()
 
+    def _doctor_command(self, arguments=""):
+        from codepulse.desktop.chat.desktop_doctor import run_doctor_check
+
+        mode = arguments.strip().lower()
+        if mode not in {"", "quick"}:
+            self._command_output(
+                "用法：/doctor [quick]\n"
+                "  /doctor       运行完整自检（含并发探测已启用的 MCP 服务）\n"
+                "  /doctor quick 仅检查运行环境、诊断日志与本地配置，不连接 MCP",
+                True,
+            )
+            return
+        probe_mcp = mode != "quick"
+        self._command_output("正在运行自检 …" if probe_mcp else "正在检查本地环境与配置 …")
+        project = self.project
+        user_config = getattr(self, "user_config_path", None)
+        active_cwd = getattr(self, "active_cwd", "") or project
+        model_name = self.command_ui.model_name() if hasattr(self, "command_ui") else ""
+        perm_mode = self.command_ui.mode() if hasattr(self, "command_ui") else getattr(self, "permission_mode", "")
+        sink = self.messages.bind()
+
+        def worker():
+            try:
+                report, _summary = asyncio.run(
+                    run_doctor_check(
+                        project,
+                        user_config=user_config,
+                        active_cwd=active_cwd,
+                        model_name=model_name,
+                        permission_mode=perm_mode,
+                        probe_mcp=probe_mcp,
+                    )
+                )
+                sink.put(events.CommandOutput(report, False))
+            except Exception as exc:
+                sink.put(events.CommandOutput(f"自检失败：{type(exc).__name__}: {exc}", True))
+
+        threading.Thread(target=worker, name="doctor-check", daemon=True).start()
+
     def _mcp_remove_command(self, rest):
         if not rest:
             self._command_output(MCP_COMMAND_USAGE, True)
             return
         name = rest[0]
         if remove_mcp_server(self.project, name):
+            from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
+
+            clear_mcp_summary(self, name)
             self._command_output(f"已从 {Path(self.project) / '.codepulse.yaml'} 移除 {name}；下一条消息起不再连接。")
         else:
             self._command_output(f"项目配置里没有 {name}。")

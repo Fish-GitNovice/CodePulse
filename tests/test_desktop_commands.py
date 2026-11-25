@@ -873,3 +873,14 @@ def test_meta_tag_keeps_notice_outside_the_markdown_reply(window):
     assert "第一段" in text and "提示" not in text and "第二段" in text
     assert '提示' in row.activity.toPlainText()
     assert "**" not in text and "`" not in text
+
+
+def test_doctor_command_prints_self_check_report(window):
+    run(window, "/doctor quick")
+    assert wait_until(window, lambda: "CodePulse 自检报告" in transcript(window))
+    output = transcript(window)
+    assert "【运行环境】" in output
+    assert "【配置与日志】" in output
+    assert "【MCP 工具服务" in output
+    run(window, "/doctor invalid-arg")
+    assert "用法：/doctor" in transcript(window)

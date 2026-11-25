@@ -65,6 +65,9 @@ def main() -> None:
 
     accounts = AccountStore()
     app.aboutToQuit.connect(accounts.close)
+    from codepulse.desktop.shell.desktop_logging import configure_desktop_logging
+
+    configure_desktop_logging(accounts.root / "logs", capture_qt=True)
     # Start the independent renderer before importing the full UI. Importing
     # desktop_glass and warming Chromium can block this event loop for seconds.
     from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash

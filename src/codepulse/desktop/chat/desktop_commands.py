@@ -37,9 +37,13 @@ def new_desktop_registry() -> Registry:
     async def rewind(ui, arguments: str = "") -> None:
         ui.extension("rewind", arguments)
 
+    async def doctor(ui, arguments: str = "") -> None:
+        ui.extension("doctor", arguments)
+
     registry.register(Command("settings", "打开偏好设置", Kind.UI, settings))
     registry.register(Command("mcp", "管理 MCP 工具服务", Kind.UI, mcp, accepts_arguments=True))
     registry.register(Command("rewind", "恢复代码与对话检查点", Kind.UI, rewind, accepts_arguments=True))
+    registry.register(Command("doctor", "运行环境、配置与 MCP 自检", Kind.LOCAL, doctor, accepts_arguments=True))
     return registry
 
 
