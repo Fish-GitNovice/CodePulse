@@ -133,7 +133,13 @@ def graphics_reminder():
             '指标不达标不会生成回执。指标只证明渲染成立，构图与美感仍要自己看图判断。\n')
 
 
-def workflow_reminder(game=False, graphics=False):
+def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has_open_preview=True):
+    preview_line = (
+        '纯静态 HTML 优先用 start_preview(path=入口文件) 获取已探活的本机地址；'
+        if has_start_preview
+        else '纯静态 HTML 可用本地 HTTP 服务（如 python -m http.server）提供访问地址；'
+    )
+    open_preview_line = '展示用 open_preview，独立自动化测试不能替代右侧展示。\n' if has_open_preview else '\n'
     return ('【交互成品制作与验收】\n'
             '先确定适合任务的视觉方向与核心使用路径，直接实现，不把可逆设计选择变成问卷。'
             '复用项目已有组件、素材与测试环境；简洁不等于只交演示骨架。'
@@ -149,10 +155,10 @@ def workflow_reminder(game=False, graphics=False):
             + ('游戏使用时间差更新运动/冷却/难度，处理窗口失焦与触控；检查移动、射击命中反馈、'
                '敌我辨识、难度节奏和重开。按正常玩法测试，不能改血量、跳关来宣称真实战斗通过；'
                '这种隔离测试只能补充验证状态分支。\n' if game else '')
-            + '纯静态 HTML 优先用 start_preview(path=入口文件) 获取已探活的本机地址；'
-            '已有开发服务先探活复用，不要反复换端口/命令写法启动。连续失败先读日志定位原因。'
-            '展示用 open_preview，独立自动化测试不能替代右侧展示。\n'
-            '可用本应用 Python 执行 python -m codepulse.ui_test URL --plan plan.json --output 截图目录；'
+            + preview_line
+            + '已有开发服务先探活复用，不要反复换端口/命令写法启动。连续失败先读日志定位原因。'
+            + open_preview_line
+            + '可用本应用 Python 执行 python -m codepulse.ui_test URL --plan plan.json --output 截图目录；'
             '计划为 {"steps":[{"action":"click","selector":"#openDetails"},'
             '{"action":"expect","selector":"#details","attribute":"data-state","value":"visible",'
             '"name":"打开后显示详情"},第二次操作及断言],"mobile_steps":[窄屏实际操作及断言]}。'
@@ -191,13 +197,18 @@ class UIQuality:
         self.sources = {}
         self.recovery_requested = False
         self.visual_tools = None
+        self.has_start_preview = True
+        self.has_open_preview = True
         self.visual_failures = {}
         # 回执里带实测画面指标时为 True：没有读图通道也能靠数字完成画面验收。
         self.metrics_ready = False
 
     def set_visual_tools(self, exposed):
         """Bind to the filtered request, never to the unfiltered registry."""
-        self.visual_tools = set(exposed) & {'read_image', 'review_ui'}
+        names = set(exposed)
+        self.visual_tools = names & {'read_image', 'review_ui'}
+        self.has_start_preview = 'start_preview' in names
+        self.has_open_preview = 'open_preview' in names
 
     def visual_status(self):
         tools = self.visual_tools
@@ -401,6 +412,8 @@ class UIQuality:
         if blocking:
             details.append('当前截图的严重问题（审查意见，须结合实际实现核对）：'
                            + json.dumps(blocking, ensure_ascii=False))
-        return (workflow_reminder(self.game, self.graphics)
+        return (workflow_reminder(self.game, self.graphics,
+                                  has_start_preview=self.has_start_preview,
+                                  has_open_preview=self.has_open_preview)
                 + ('\n当前尚缺：' + '；'.join(pending) if pending else '')
                 + ('\n' + '\n'.join(details) if details else ''))

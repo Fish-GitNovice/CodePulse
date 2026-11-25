@@ -55,6 +55,8 @@ def failure_text(error):
         return '网络连接失败，请检查网络后重试。'
     if contains('responseincomplete', '响应不完整', '输出被截断'):
         return '回复未完整生成，请重试或继续。'
+    if status == '400' or contains('invalid_parameter_error', 'invalid_request_error', 'bad_request'):
+        return '请求参数或消息格式被模型拒绝，请检查输入内容或切换模型。'
     # Keep useful local notices (e.g. a session save failure), but never echo
     # provider payloads, traceback lines or identifiers into the conversation.
     if (len(message) <= 60 and re.search(r'[\u4e00-\u9fff]', message)
