@@ -361,3 +361,131 @@ def test_reviewer_client_closes_on_service_error_and_cancellation(tmp_path, monk
         assert waiting.closed
 
     asyncio.run(cancelled())
+
+
+def test_user_attached_image_is_materialized_for_review_ui_reference_path(tmp_path, monkeypatch):
+    import base64
+    import re
+    from codepulse.agent import Agent
+    from codepulse.conversation import Conversation
+    from codepulse.llm import ImageBlock, ToolCallComplete
+    from codepulse.tool import new_default_registry
+
+    reviewer_tool, shot = configured(tmp_path)
+    ref_src = tmp_path / 'ref_raw.png'
+    Image.new('RGB', (200, 120), 'forestGreen').save(ref_src)
+    ref_bytes = ref_src.read_bytes()
+    ref_src.unlink()  # Prove review_ui reads the session-materialized file, not the original.
+
+    registry = new_default_registry(tmp_path)
+    registry.get('review_ui').config_path = reviewer_tool.config_path
+    reviewer = Reviewer(review_reply())
+    monkeypatch.setattr('codepulse.tool.ui_review.new_provider', lambda cfg: reviewer)
+
+    class Writer:
+        name = model = 'text-only'
+        capabilities = frozenset({'tool_use'})
+        context_window = 128000
+
+        def __init__(self):
+            self.requests = []
+            self.ref_path = ''
+
+        async def stream(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                env = request.system.environment
+                assert '【本会话用户附件图片路径】' in env
+                match = re.search(r'"reference\.png":\s*(.+)', env)
+                assert match, env
+                self.ref_path = match.group(1).strip()
+                yield ToolCallComplete('rev-1', 'review_ui', {
+                    'path': str(shot),
+                    'reference_path': self.ref_path,
+                    'goal': '对照参考图检查页面',
+                })
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('已完成同屏对比。')
+                yield StreamEnd(stop_reason='stop')
+
+    writer = Writer()
+    agent = Agent(writer, registry, 'system', tool_loading='full')
+    conv = Conversation()
+    conv.add_user(
+        '能不能像这张参考图一样',
+        images=[ImageBlock('image/png', base64.b64encode(ref_bytes).decode('ascii'), 'reference.png')],
+    )
+
+    async def run():
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(run())
+    results = [e.tool.result for e in events if e.tool and e.tool.result]
+    assert results and not results[0].is_error, [r.content for r in results]
+    assert len(reviewer.requests) == 1
+    assert len(reviewer.requests[0].messages[0].images) == 2
+    assert base64.b64decode(reviewer.requests[0].messages[0].images[1].data) == ref_bytes
+    assert Path(writer.ref_path).is_file()
+
+
+def test_duplicate_provider_names_can_be_disambiguated_by_model_id(tmp_path):
+    config_file = tmp_path / 'config.yaml'
+    config_file.write_text(
+        'providers:\n'
+        '- name: dashscope\n  protocol: openai-compat\n  model: qwen3.6-flash\n  api_key: k\n  capabilities: [vision]\n'
+        '- name: dashscope\n  protocol: openai-compat\n  model: deepseek-v4.1-flash-1017\n  api_key: k\n  capabilities: [vision]\n',
+        encoding='utf-8',
+    )
+    shot = tmp_path / 'screen.png'
+    Image.new('RGB', (160, 100), 'navy').save(shot)
+    tool = ReviewUI(tmp_path, config_path=config_file)
+    result = asyncio.run(tool.execute({'path': str(shot), 'goal': '检查首屏'}))
+    assert result.code == 'vision_review_not_configured'
+    assert 'qwen3.6-flash' in result.content and 'deepseek-v4.1-flash-1017' in result.content
+    assert tool._select('deepseek-v4.1-flash-1017').model == 'deepseek-v4.1-flash-1017'
+    assert tool._select('qwen3.6-flash').model == 'qwen3.6-flash'
+
+
+def test_vision_capable_main_model_hides_review_ui_when_read_image_is_available(tmp_path):
+    from codepulse.agent import Agent, PlanMode
+    from codepulse.tool import new_default_registry
+
+    class VisionProvider:
+        name = model = 'deepseek-v4.1-flash-1017'
+        capabilities = frozenset({'tool_use', 'vision'})
+        context_window = 300_000
+
+    registry = new_default_registry(tmp_path)
+    agent = Agent(VisionProvider(), registry, 'system', tool_loading='full')
+    available = {d['name'] for d in agent._available_tool_definitions(PlanMode.NORMAL)}
+    assert 'read_image' in available
+    assert 'review_ui' not in available
+
+    # If the user explicitly disables read_image, review_ui remains available as fallback.
+    registry.disable('read_image')
+    fallback_agent = Agent(VisionProvider(), registry, 'system', tool_loading='full')
+    fallback_available = {d['name'] for d in fallback_agent._available_tool_definitions(PlanMode.NORMAL)}
+    assert 'read_image' not in fallback_available
+    assert 'review_ui' in fallback_available
+
+
+def test_vision_capable_main_model_calling_review_ui_gets_read_image_guidance(tmp_path):
+    from codepulse.agent import Agent, PlanMode
+    from codepulse.conversation import Conversation
+    from codepulse.llm import ToolCallComplete
+    from codepulse.tool import new_default_registry
+
+    class VisionProvider:
+        name = model = 'deepseek-v4.1-flash-1017'
+        capabilities = frozenset({'tool_use', 'vision'})
+        context_window = 300_000
+
+    registry = new_default_registry(tmp_path)
+    agent = Agent(VisionProvider(), registry, 'system', tool_loading='full')
+    call = ToolCallComplete('call-1', 'review_ui', {'path': 'screen.png', 'goal': '检查'})
+    result = asyncio.run(agent._execute_one(call, PlanMode.NORMAL, Conversation()))
+    assert result.is_error
+    assert result.code == 'review_ui_unnecessary'
+    assert 'read_image' in result.content
+    assert '未声明图像输入能力' not in result.content

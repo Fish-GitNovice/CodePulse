@@ -88,7 +88,8 @@ def reduce(s: State, e: CanonicalEvent) -> State:
     result = _reduce(s, e)
     if result is s:
         return s
-    return replace(result, deliveries=s.deliveries.add(e))
+    base = Deliveries() if e.get('t') == 'turn.start' else s.deliveries
+    return replace(result, deliveries=base.add(e))
 
 
 def _reduce(s, e):
@@ -108,7 +109,8 @@ def _reduce(s, e):
     if t == 'usage':
         if e['size'] == 0 and s.usage[1] > 0:
             return s
-        cats = tuple(sorted(e.get('byCat', dict(s.usage[2])).items()))
+        raw_cats = e.get('byCat')
+        cats = tuple(sorted((raw_cats if isinstance(raw_cats, dict) else dict(s.usage[2])).items()))
         return replace(s, usage=(e['used'], e['size'], cats))
     if t == 'plan.set':
         return replace(s, plan=tuple((step['title'], step['status']) for step in e['steps']))
@@ -132,13 +134,14 @@ def _reduce(s, e):
             index = len(s.blocks) - 1
         else:
             index = next((i for i, b in enumerate(s.blocks) if b.id == key), -1)
+        delta_text = e.get('text') or ''
         if index >= 0:
             block = s.blocks[index]
             if block.done:
                 return s
-            blocks = s.blocks[:index]+(replace(block, buf=block.buf+e['text']),)+s.blocks[index+1:]
+            blocks = s.blocks[:index]+(replace(block, buf=block.buf+delta_text),)+s.blocks[index+1:]
         else:
-            blocks = s.blocks+(Block(key, kind, buf=e['text']),)
+            blocks = s.blocks+(Block(key, kind, buf=delta_text),)
         return replace(s, blocks=blocks, phase='streaming', agent_phase='model_streaming', error=None)
     if t == 'tool.start':
         if any(b.id == e['id'] for b in s.blocks):
@@ -149,12 +152,14 @@ def _reduce(s, e):
         return replace(s, blocks=blocks+(block,))
     if t == 'tool.update':
         index = next((i for i, b in enumerate(s.blocks) if b.id == e['id'] and b.kind == 'tool'), -1)
-        if index < 0:
+        if index < 0 or s.blocks[index].done:
             return s
         b = s.blocks[index]
         status = e.get('status', b.status)
-        b = replace(b, buf=b.buf+e.get('output', ''), status=status,
+        output = e.get('output') or ''
+        diffs = e.get('diff') or []
+        b = replace(b, buf=b.buf+output, status=status,
                     title=e.get('title', b.title), done=status in {'completed', 'failed'},
-                    diff=b.diff+tuple((d['path'], d['diff']) for d in e.get('diff', [])))
+                    diff=b.diff+tuple((d['path'], d['diff']) for d in diffs))
         return replace(s, blocks=s.blocks[:index]+(b,)+s.blocks[index+1:])
     return s

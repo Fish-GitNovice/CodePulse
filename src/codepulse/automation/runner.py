@@ -41,8 +41,17 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     raise ValueError('续做记录与任务不匹配')
                 spec = store.run_spec(resume_from)
                 task = {**task, 'spec': spec}
-            if scheduled and spec.get('end_at') and datetime.fromisoformat(spec['end_at']) < datetime.now(timezone.utc):
-                return
+            end_raw = spec.get('end_at')
+            if scheduled and isinstance(end_raw, str) and end_raw.strip():
+                try:
+                    end_at = datetime.fromisoformat(end_raw)
+                except (ValueError, TypeError):
+                    end_at = None
+                if end_at is not None:
+                    if end_at.tzinfo is None:
+                        end_at = end_at.replace(tzinfo=timezone.utc)
+                    if end_at < datetime.now(timezone.utc):
+                        return
             run_id = store.begin(task)
             if spec['kind'] == 'reminder':
                 store.finish(run_id, 'completed', spec['prompt'])
@@ -92,7 +101,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                 pass
             notification = spec.get('notifications', 'all')
             with store.connect() as db:
-                status = db.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()['status']
+                row = db.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()
+            status = row['status'] if row is not None else 'failed'
             if notification == 'all' or (notification == 'important' and status != 'completed'):
                 notify(store.home, run_id)
     except Timeout:
@@ -165,10 +175,23 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             raise RecoveryBlocked('当前模型配置没有可用连接，请先添加模型后再运行任务')
         from ..reasoning import with_reasoning_level
         provider_config = selected[0] if selected else config.providers[0]
-        provider = new_provider(with_reasoning_level(provider_config, policy.get('reasoning_level', '')))
+        effective_provider_config = with_reasoning_level(provider_config, policy.get('reasoning_level', ''))
+        provider = new_provider(effective_provider_config)
         # 摘要路由到同连接的廉价模型（可选）；无人值守长任务里压缩摘要的占比更高。
-        summary_provider = summary_provider_for(provider_config)
+        # 必须传套完 reasoning_level 后的有效配置，避免任务开了推理档却漏建关闭思考的摘要连接。
+        summary_provider = summary_provider_for(effective_provider_config)
         registry = new_default_registry(project)
+        frozen_config_path = validate_execution_source(policy).get('model_config_path')
+        if frozen_config_path:
+            reviewer = registry.get('review_ui')
+            if reviewer is not None:
+                reviewer.config_path = frozen_config_path
+            for media_tool_name in ('generate_image', 'generate_video'):
+                media_tool = registry.get(media_tool_name)
+                if media_tool is not None:
+                    media_tool.fallback_config = frozen_config_path
+                    if policy.get('model_scope') == 'global':
+                        media_tool.user_config = frozen_config_path
         mcp, mcp_problems = await connect_background_mcp(project, policy, registry)
         active = ActiveSkills()
         # 无人值守跑不了确认流程：未通过信任门的项目级 Skill 直接排除，
@@ -203,8 +226,8 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         agent = Agent(provider, registry, system, cwd=project, active_skills=active,
                       permission_engine=engine, permission_prompt=no_interactive_approval,
                       allowed_tools=allowed, denied_tools=denied,
-                      tool_filter=lambda name: name in allowed,
-                      max_iterations=30, summary_provider=summary_provider)
+                      max_iterations=30, summary_provider=summary_provider,
+                      tool_loading='adaptive' if len(allowed) > 16 else 'full')
         agent.execution_journal, agent.requested_execution_id = journal, run_id
         if resume_from:
             agent.resume_execution_id = resume_from

@@ -212,5 +212,25 @@ def test_whitespace_only_and_consecutive_assistants_are_normalized():
     assert [m["content"] for m in chat_out] == ["hi", "第一段", "第二段"]
 
 
+def test_chat_completion_groups_parallel_tool_images_with_filenames():
+    from codepulse.llm import ImageBlock
+
+    msg = Message(
+        "user", "",
+        tool_results=[
+            ToolResultBlock("c1", "ok1", image=ImageBlock("image/png", "AA==", "1280x800-state.png")),
+            ToolResultBlock("c2", "ok2", image=ImageBlock("image/png", "BB==", "390x844-state.png")),
+        ],
+    )
+    out = build_chat_completion_messages([msg])
+    assert [m["role"] for m in out] == ["tool", "tool", "user"]
+    parts = out[2]["content"]
+    assert len(parts) == 4
+    assert "c1" in parts[0]["text"] and "1280x800-state.png" in parts[0]["text"]
+    assert parts[1]["image_url"]["url"] == "data:image/png;base64,AA=="
+    assert "c2" in parts[2]["text"] and "390x844-state.png" in parts[2]["text"]
+    assert parts[3]["image_url"]["url"] == "data:image/png;base64,BB=="
+
+
 
 

@@ -172,23 +172,37 @@ class OpenAIProvider:
                 async for event in stream:
                     etype = event.type
                     if etype == "response.output_text.delta":
-                        yield TextDelta(text=event.delta)
+                        if event.delta:
+                            yield TextDelta(text=event.delta)
                     elif etype == "response.output_text.done":
                         yield TextComplete()
                     elif etype == "response.reasoning_summary_text.delta":
-                        thinking_parts.append(event.delta)
-                        yield ThinkingDelta(text=event.delta)
+                        if event.delta:
+                            thinking_parts.append(event.delta)
+                            yield ThinkingDelta(text=event.delta)
                     elif etype == "response.output_item.added":
                         if getattr(event.item, "type", None) == "function_call":
-                            item_call_ids[event.item.id] = event.item.call_id
-                            yield ToolCallStart(event.item.call_id, event.item.name)
+                            call_id = getattr(event.item, "call_id", None) or getattr(event.item, "id", None) or ""
+                            name = getattr(event.item, "name", None) or ""
+                            item_id = getattr(event.item, "id", None)
+                            if item_id:
+                                item_call_ids[item_id] = call_id
+                            if call_id and name:
+                                yield ToolCallStart(call_id, name)
                     elif etype == "response.function_call_arguments.delta":
-                        yield ToolCallDelta(event.delta, item_call_ids.get(event.item_id, ""))
+                        if event.delta:
+                            yield ToolCallDelta(event.delta, item_call_ids.get(getattr(event, "item_id", ""), ""))
                     elif etype == "response.output_item.done":
-                        output_items.append(event.item.model_dump(mode="json", exclude_none=True))
-                        if getattr(event.item, "type", None) == "function_call":
+                        item = event.item
+                        dumped = item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else (dict(item) if isinstance(item, dict) else None)
+                        if dumped is not None:
+                            output_items.append(dumped)
+                        if getattr(item, "type", None) == "function_call":
                             has_calls = True
-                            yield complete_tool_call(event.item.call_id, event.item.name, event.item.arguments)
+                            call_id = getattr(item, "call_id", None) or getattr(item, "id", None) or ""
+                            name = getattr(item, "name", None) or ""
+                            arguments = getattr(item, "arguments", None) or "{}"
+                            yield complete_tool_call(call_id, name, arguments)
                     elif etype == "response.completed":
                         completed = True
                         response_id = getattr(event.response, 'id', '') or ''
@@ -208,16 +222,24 @@ class OpenAIProvider:
                         cache_read_available = getattr(details, "cached_tokens", None) is not None
                         cache_write = getattr(details, "cache_write_tokens", 0) or 0
                         if event.response.output:
-                            output_items = [item.model_dump(mode="json", exclude_none=True) for item in event.response.output]
+                            output_items = [
+                                item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else dict(item)
+                                for item in event.response.output
+                                if hasattr(item, "model_dump") or isinstance(item, dict)
+                            ]
                         # The response is complete even if a relay keeps the SSE connection open.
                         break
                     elif etype in {"response.failed", "response.incomplete", "error"}:
-                        detail = getattr(getattr(event, "response", None), "error", None)
-                        detail = detail or getattr(getattr(event, "response", None), "incomplete_details", None)
+                        resp = getattr(event, "response", None)
+                        incomplete = getattr(resp, "incomplete_details", None)
+                        reason = getattr(incomplete, "reason", None)
+                        detail = getattr(resp, "error", None) or incomplete
                         text = str(detail or getattr(event, "message", ""))
                         if looks_like_prompt_too_long(text):
                             raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{text}")
-                        raise ResponseIncompleteError(f"OpenAI 响应未成功完成：{etype}；{text}")
+                        if etype == "response.incomplete" and reason in {"max_output_tokens", "length", None}:
+                            raise ResponseIncompleteError(f"OpenAI 响应未成功完成：{etype}；{text}")
+                        raise LLMError(f"OpenAI 请求失败：{etype}；{text}")
             if not completed:
                 raise LLMError("OpenAI 响应异常断流，未收到 response.completed")
             stop_reason = "tool_calls" if has_calls else "end_turn"

@@ -12,6 +12,8 @@ def test_explicit_config_wins():
 @pytest.mark.parametrize('model', [
     'qwen3.6-flash', 'qwen3.6-flash-2026-04-16',
     ' QWEN3.6-FLASH ', 'alibaba/qwen3.6-flash', 'qwen3.6-flash-us',
+    'qwen3.7-flash', 'dashscope/qwen3.7-flash-2026-09-01',
+    'gemini-2.5-pro', 'gemini-3-flash-preview', 'google/gemini-2.5-flash',
 ])
 def test_qwen_flash_window_is_recognized_through_compatible_endpoints(model):
     assert resolve_context_window(None, model, 'openai-compat') == 1_000_000

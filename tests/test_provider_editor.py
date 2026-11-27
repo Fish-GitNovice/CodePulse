@@ -978,3 +978,29 @@ def test_collapsing_custom_section_lands_in_one_frame(qapp, tmp_path):
     assert immediate == settled, (
         "收起后第一帧和最终布局不一致（会闪）："
         f"{ {key: (immediate[key], settled[key]) for key in immediate if immediate[key] != settled[key]} }")
+
+
+def test_per_model_capability_toggles_work_on_builtin_provider_without_affecting_siblings(qapp, tmp_path):
+    """内置供应商每个模型的展开区可独立勾选图片输入/思考模式，且不影响未改动的兄弟模型。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData('dashscope'))
+    editor._api_key.setText('offline-key')
+    editor._catalog_models = ['custom-vl-model']
+    for model in ('qwen3.6-flash', 'custom-vl-model'):
+        editor._model.setCurrentText(model)
+        editor._add_model()
+    qapp.processEvents()
+    rows = [editor._models_layout.itemAt(i).widget() for i in range(editor._models_layout.count())]
+    rows = [w for w in rows if w is not None and w.objectName() == 'providerModelRow']
+    assert len(rows) == 2
+    custom_boxes = [b for b in rows[1].findChildren(QCheckBox) if b.objectName() == 'providerModelCapability']
+    vision_box = next(b for b in custom_boxes if b.property('capability') == 'vision')
+    assert not vision_box.isChecked()
+    vision_box.setChecked(True)
+    editor.save()
+    saved = page.providers()[1:]
+    assert [cfg.model for cfg in saved] == ['qwen3.6-flash', 'custom-vl-model']
+    assert not saved[0].capabilities_explicit and 'vision' in saved[0].capabilities
+    assert saved[1].capabilities_explicit and 'vision' in saved[1].capabilities

@@ -534,6 +534,18 @@ def _positive(value) -> int | None:
     return int(value) if int(value) > 0 else None
 
 
+def _effective_context_window(config) -> int | None:
+    explicit = _positive(getattr(config, "context_window", None))
+    if explicit is not None:
+        return explicit
+    model = str(getattr(config, "model", "") or "").strip()
+    if not model:
+        return None
+    from .llm.validator import resolve_context_window
+
+    return resolve_context_window(None, model, getattr(config, "protocol", None))
+
+
 def _quota_total(config) -> int:
     """档位 → thinking_budget 的分母。
 
@@ -541,7 +553,7 @@ def _quota_total(config) -> int:
     这里只读配置与上下文窗口，口径与 ``output_budget`` 保持一致。
     """
     total = _positive(getattr(config, "max_output_tokens", None)) or DASHSCOPE_THINKING_OUTPUT_BUDGET
-    window = _positive(getattr(config, "context_window", None))
+    window = _effective_context_window(config)
     if window:
         total = min(total, max(MIN_ANSWER_BUDGET * 4, window // 2))
     return total
@@ -598,7 +610,7 @@ def output_budget(config) -> int:
             budget = DEEPSEEK_OUTPUT_BUDGET
     else:
         budget = DEFAULT_OUTPUT_BUDGET
-    window = _positive(getattr(config, "context_window", None))
+    window = _effective_context_window(config)
     if window:
         budget = min(budget, max(MIN_OUTPUT_BUDGET, window // 2))
     return budget

@@ -74,17 +74,35 @@ class Store:
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
         if row is None or (project is not None and row['project'] != str(project)):
             raise ValueError('当前工作区没有这个定时任务')
-        return {**dict(row), 'spec': json.loads(row['spec'])}
+        try:
+            spec = json.loads(row['spec'])
+        except (TypeError, ValueError) as exc:
+            raise ValueError('任务配置格式不正确') from exc
+        if not isinstance(spec, dict):
+            raise ValueError('任务配置格式不正确')
+        return {**dict(row), 'spec': spec}
+
+    @staticmethod
+    def _decode_rows(rows):
+        decoded = []
+        for row in rows:
+            try:
+                spec = json.loads(row['spec'])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(spec, dict):
+                decoded.append({**dict(row), 'spec': spec})
+        return decoded
 
     def tasks(self, project):
         with self.connect() as db:
             rows = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200', (str(project),)).fetchall()
-        return [{**dict(row), 'spec': json.loads(row['spec'])} for row in rows]
+        return self._decode_rows(rows)
 
     def all_tasks(self):
         with self.connect() as db:
             rows = db.execute('SELECT * FROM tasks').fetchall()
-        return [{**dict(row), 'spec': json.loads(row['spec'])} for row in rows]
+        return self._decode_rows(rows)
 
     def state(self, task_id, state):
         with self.connect() as db:
@@ -96,9 +114,10 @@ class Store:
 
     def begin(self, task):
         run_id = uuid.uuid4().hex
+        name = str(task['spec'].get('name') or '定时任务')
         with self.connect() as db:
             db.execute('INSERT INTO runs(id,task_id,project,name,started,status) VALUES (?,?,?,?,?,?)',
-                       (run_id, task['id'], task['project'], task['spec']['name'], utc_now(), 'running'))
+                       (run_id, task['id'], task['project'], name, utc_now(), 'running'))
             db.execute('INSERT INTO run_specs VALUES (?,?)', (run_id, json.dumps(task['spec'], ensure_ascii=False)))
         return run_id
 
@@ -107,7 +126,13 @@ class Store:
             row = db.execute('SELECT spec FROM run_specs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
             raise ValueError('执行快照不存在')
-        return json.loads(row['spec'])
+        try:
+            spec = json.loads(row['spec'])
+        except (TypeError, ValueError) as exc:
+            raise ValueError('执行快照格式不正确') from exc
+        if not isinstance(spec, dict):
+            raise ValueError('执行快照格式不正确')
+        return spec
 
     def finish(self, run_id, status, result, artifacts=()):
         payload = json.dumps([{'path': str(item['path']), 'note': str(item.get('note') or '')}

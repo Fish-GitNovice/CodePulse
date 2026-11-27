@@ -321,3 +321,181 @@ def test_agent_finishes_with_explicit_visual_gap_without_repeating_an_impossible
     assert quality['visual_review']['pending_count'] == 2
     assert '尚未完成验收' in conv.history[-1].content
     assert '本轮未提供 read_image 或 review_ui' in conv.history[-1].content
+
+
+def test_js_canvas_edits_and_followup_turns_keep_ui_quality_active(tmp_path):
+    from codepulse.verification import CompletionTracker
+
+    # 1. 新会话直接修改 .js 渲染文件也能激活 UIQuality。
+    quality = UIQuality(tmp_path)
+    observe(quality, 'edit', {'path': 'src/js/20-art-lawn.js', 'content': 'ctx.fillRect(0, 0, 960, 640);'})
+    assert quality.active and quality.changed
+    assert quality.assessment()['status'] == 'partial'
+
+    # 2. 续聊（如"做的太烂了" -> "那你接着呀"）能向前追溯历史请求继承 ui.active 与 ui.game。
+    agent = Agent(PrematureProvider(), new_default_registry(tmp_path), 'system')
+    conv = Conversation()
+    conv.add_user('使用 HTML 复刻植物大战僵尸网页游戏')
+    conv.add_assistant('初版已完成。')
+    conv.add_user('做的太烂了')
+    conv.add_assistant('收到，我会继续修改。')
+    conv.add_user('那你接着呀')
+    tracker = CompletionTracker(tmp_path)
+    agent._seed_completion_goal(conv, tracker)
+    assert tracker.ui.active and tracker.ui.game
+    # 如果本轮没改文件，不会误判为 partial。
+    assert tracker.ui.assessment()['status'] == 'not_required'
+
+
+def test_direct_ui_test_run_receipt_satisfies_ui_quality_without_extra_verify_task(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('使用 HTML 复刻植物大战僵尸游戏')
+    quality.set_visual_tools({'run', 'read_image'})
+    observe(quality, 'write', {'path': 'game.html', 'content': '<canvas></canvas><script>requestAnimationFrame(()=>{})</script>'})
+    report = receipt(tmp_path)
+    # Directly running ui_test emits CODEPULSE_UI_TEST=JSON; UIQuality validates and records it immediately.
+    observe(quality, 'run', result=command_result(report), tool_id='ui-run')
+    assert '桌面与窄屏' not in ' '.join(quality.assessment()['missing'])
+    assert any('截图' in item for item in quality.assessment()['missing'])
+    for viewport in report['viewports']:
+        observe(quality, 'read_image', {'path': viewport['screenshot']},
+                Result('image', image=ImageBlock('image/png', 'AA==')))
+    assert quality.assessment()['status'] == 'checked'
+
+
+def test_recreate_task_preloads_web_tools_and_flags_black_letterbox_reference(tmp_path):
+    # 1. Adaptive mode automatically exposes web_search + web_fetch on recreate/original tasks.
+    class InspectProvider:
+        name = model = 'offline'
+        context_window = 128000
+        capabilities = {'vision'}
+        def __init__(self):
+            self.requests = []
+        async def stream(self, request):
+            self.requests.append(request)
+            yield TextDelta('ready')
+            yield StreamEnd(stop_reason='stop')
+
+    provider = InspectProvider()
+    agent = Agent(provider, new_default_registry(tmp_path), cwd=tmp_path, tool_loading='adaptive')
+    conv = Conversation()
+    conv.add_user('使用 HTML 复刻《植物大战僵尸》游戏')
+    conv.add_assistant('初版完成。')
+    conv.add_user('重新优化画面还原正版像点')
+
+    async def run():
+        return [ev async for ev in agent.run(conv)]
+    events = asyncio.run(run())
+    assert not any(ev.err for ev in events)
+    tool_names = {t['name'] for t in provider.requests[0].tools}
+    assert {'web_search', 'web_fetch'} <= tool_names
+    assert '原版/复刻视觉参考' in provider.requests[0].reminder
+
+    # 2. ReadImage flags heavily black-bordered thumbnails (like dark lightbox screenshots).
+    bad_ref = tmp_path / 'orig-pvz.png'
+    img = Image.new('RGB', (400, 300), (0, 0, 0))
+    for x in range(170, 230):
+        for y in range(120, 180):
+            img.putpixel((x, y), (90, 200, 70))
+    img.save(bad_ref)
+    res = asyncio.run(new_default_registry(tmp_path).execute('read_image', {'path': 'orig-pvz.png'}))
+    assert not res.is_error and '400x300' in res.content and '纯黑/极暗区域' in res.content
+
+
+def test_game_2d_defaults_to_unified_procedural_art_without_auto_mixing_image_gen(tmp_path):
+    class InspectProvider:
+        name = model = 'offline'
+        context_window = 128000
+        capabilities = {'vision'}
+        def __init__(self):
+            self.requests = []
+        async def stream(self, request):
+            self.requests.append(request)
+            yield TextDelta('ready')
+            yield StreamEnd(stop_reason='stop')
+
+    # 1. Even when generate_image is configured, 2D games default to unified procedural art
+    #    (Approach 1) instead of preloading generate_image and causing background/foreground clash.
+    configured_yaml = tmp_path / 'configured.yaml'
+    configured_yaml.write_text(
+        'image_generation:\n  backend: openai\n  model: gpt-image-1\n  api_key: test-key\n',
+        encoding='utf-8',
+    )
+    reg_ready = new_default_registry(tmp_path)
+    reg_ready.get('generate_image').config_path = configured_yaml
+    provider_ready = InspectProvider()
+    agent_ready = Agent(provider_ready, reg_ready, cwd=tmp_path, tool_loading='adaptive')
+    conv = Conversation()
+    conv.add_user('使用 HTML 复刻《植物大战僵尸》游戏')
+    asyncio.run(_collect_events(agent_ready, conv))
+    req = provider_ready.requests[0]
+    assert 'generate_image' not in {t['name'] for t in req.tools}
+    assert 'Math.min' in req.reminder and 'Math.max' in req.reminder
+    assert '全屏风格 100% 统一' in req.reminder and '离屏纹理预烘焙' in req.reminder
+
+    # 2. Recreate workflow still remembers downloaded reference images and prompts side-by-side re-check.
+    ref_img = tmp_path / 'ref-pvz.png'
+    Image.new('RGB', (400, 260), (40, 150, 40)).save(ref_img)
+    q = UIQuality(tmp_path)
+    q.request('使用 HTML 复刻植物大战僵尸游戏')
+    q.set_visual_tools({'read_image', 'run'})
+    observe(q, 'read_image', {'path': 'ref-pvz.png'}, Result('img', image=ImageBlock('image/png', 'AA==')))
+    observe(q, 'write', {'path': 'game.html', 'content': '<canvas></canvas><script>requestAnimationFrame(()=>{})</script>'})
+    rep = receipt(tmp_path)
+    observe(q, 'run', result=command_result(rep), tool_id='run-ui')
+    rem = q.reminder()
+    assert 'ref-pvz.png' in rem and '并排对照' in rem
+    assert '深度优先于广度' in rem
+
+
+def test_identical_screenshot_bytes_deduplicate_pending_and_viewed_credit(tmp_path):
+    q = UIQuality(tmp_path)
+    q.request('制作网页游戏')
+    q.set_visual_tools({'read_image', 'run'})
+    observe(q, 'write', {'path': 'game.html', 'content': '<canvas></canvas><script>requestAnimationFrame(()=>{})</script>'})
+    rep = receipt(tmp_path)
+    # Add an identical-byte duplicate screenshot alongside the primary desktop capture
+    dup = tmp_path / '1280-dup.png'
+    dup.write_bytes(Path(rep['viewports'][0]['screenshot']).read_bytes())
+    rep['viewports'][0]['screenshots'] = [{'name': '首屏', 'kind': 'initial', 'path': str(dup)}]
+    observe(q, 'run', result=command_result(rep), tool_id='ui-dup')
+    # Pending list deduplicates byte-identical files (only 2 unique viewports pending, not 3)
+    assert q.visual_status()['pending_count'] == 2
+    # Viewing the primary desktop shot automatically satisfies its byte-identical sibling
+    observe(q, 'read_image', {'path': rep['viewports'][0]['screenshot']}, Result('img', image=ImageBlock('image/png', 'AA==')))
+    observe(q, 'read_image', {'path': rep['viewports'][1]['screenshot']}, Result('img', image=ImageBlock('image/png', 'AA==')))
+    assert q.assessment()['status'] == 'checked'
+
+
+def test_2d_game_particles_and_rendering_do_not_trigger_3d_graphics_mode(tmp_path):
+    q = UIQuality(tmp_path)
+    q.request('使用 HTML5 Canvas 渲染复刻植物大战僵尸游戏，带粒子特效和弹道动画')
+    assert q.active and q.game and not q.graphics
+    assert '低多边形' not in q.reminder() and 'ACESFilmic' not in q.reminder()
+
+    # Genuine 3D / Three.js request still activates graphics cleanly.
+    q3d = UIQuality(tmp_path)
+    q3d.request('用 Three.js 做一个 3D 低多边形森林场景')
+    assert q3d.active and q3d.graphics
+
+
+def test_edit_file_mismatch_returns_line_numbers_and_nearest_anchor(tmp_path):
+    target = tmp_path / 'sample.js'
+    target.write_text('function alpha() {\n  const speed = 10;\n  return speed;\n}\n\nfunction beta() {\n  const speed = 10;\n  return speed;\n}\n', encoding='utf-8')
+    reg = new_default_registry(tmp_path)
+
+    # Multi-match reports line numbers
+    multi = asyncio.run(reg.execute('edit', {'path': 'sample.js', 'old_string': 'const speed = 10;', 'new_string': 'const speed = 20;'}))
+    assert multi.is_error and multi.code == 'match_count'
+    assert '2' in multi.content and '7' in multi.content
+
+    # 0-match reports nearest anchor line for quick recovery
+    missed = asyncio.run(reg.execute('edit', {'path': 'sample.js', 'old_string': 'function alpha() {\n    const speed = 999;\n}', 'new_string': 'x'}))
+    assert missed.is_error and missed.code == 'match_count'
+    assert 'L1:' in missed.content and 'function alpha()' in missed.content
+
+
+async def _collect_events(agent, conv):
+    events = [ev async for ev in agent.run(conv)]
+    assert not any(ev.err for ev in events)
+    return events

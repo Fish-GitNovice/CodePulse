@@ -22,7 +22,7 @@ BROWSER_SCHEMA = obj({
     'locator': LOCATOR,
     'value': string('输入文本、按键（如 Enter）或选项的 value', maxLength=16000),
     'path': string('截图或下载的保存位置；已有文件不会被覆盖', maxLength=4096),
-    'headless': {'type': 'boolean', 'description': '仅 open 使用；默认显示独立浏览器窗口'},
+    'headless': {'type': 'boolean', 'description': '仅 open 使用；默认 true（后台无头模式，不在桌面弹窗）。仅在用户明确要求弹出桌面浏览器窗口时才传 false'},
     'full_page': {'type': 'boolean', 'description': 'screenshot 可截取整页，默认仅当前视口；不能与 locator 同用'},
 }, ['action'])
 BROWSER_READ_SCHEMA = obj({

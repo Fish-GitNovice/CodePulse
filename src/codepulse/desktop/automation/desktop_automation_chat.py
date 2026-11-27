@@ -407,5 +407,5 @@ class TaskConversation(QWidget):
             self.results_message.setVisible(bool(runs))
         if changed:
             self.scroll.verticalScrollBar().setValue(0)
-            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+            QTimer.singleShot(0, self, lambda: self.scroll.verticalScrollBar().setValue(0))
         self.sync_ready()

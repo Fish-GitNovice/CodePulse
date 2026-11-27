@@ -91,6 +91,10 @@ def test_blurry_canvas_is_caught_from_real_browser_facts():
     blurry = canvas_failure({'buffer_width': 1280, 'buffer_height': 800, 'css_width': 1280,
                             'css_height': 800, 'device_pixel_ratio': 1.5})
     assert blurry and 'setPixelRatio' in blurry
+    # Single-axis stretched blurry canvas (e.g. wide width but tiny height) must also be caught.
+    squashed = canvas_failure({'buffer_width': 1280, 'buffer_height': 200, 'css_width': 1280,
+                               'css_height': 800, 'device_pixel_ratio': 1})
+    assert squashed and '1280×200' in squashed
     assert canvas_failure({'buffer_width': 2560, 'buffer_height': 1600, 'css_width': 1280,
                            'css_height': 800, 'device_pixel_ratio': 2}) is None
     assert canvas_failure(None) is None
@@ -172,6 +176,27 @@ def test_graphics_delivery_passes_with_measured_metrics_and_real_canvas(tmp_path
         'device_pixel_ratio': 2})
     observe(quality, 'run', result=command_result(report), tool_id='tested')
     verified(quality, report)
+    assert quality.assessment()['status'] == 'checked', quality.assessment()
+
+
+def test_visual_metrics_never_skip_screenshot_review_when_visual_tools_exist(tmp_path):
+    from codepulse.llm import ImageBlock
+
+    quality = UIQuality(tmp_path)
+    quality.request('做一个网页版植物大战僵尸游戏')
+    quality.set_visual_tools({'run', 'verify_task', 'read_image'})
+    observe(quality, 'write', {'path': 'game.html', 'content': '<canvas id="c"></canvas><script>requestAnimationFrame(()=>{})</script>'})
+    report = receipt(tmp_path, visuals=True, canvas={
+        'buffer_width': 2560, 'buffer_height': 1600, 'css_width': 1280, 'css_height': 800,
+        'device_pixel_ratio': 2})
+    observe(quality, 'run', result=command_result(report), tool_id='tested')
+    verified(quality, report)
+    # 有 read_image 时，即便 ui_test 输出了 visual_metrics，也不得跳过看图验收。
+    assert quality.assessment()['status'] == 'partial', quality.assessment()
+    assert any('截图' in item for item in quality.assessment()['missing'])
+    for viewport in report['viewports']:
+        observe(quality, 'read_image', {'path': viewport['screenshot']},
+                Result('image', image=ImageBlock('image/png', 'AA==')))
     assert quality.assessment()['status'] == 'checked', quality.assessment()
 
 
@@ -275,3 +300,59 @@ def test_blurry_canvas_blocks_the_receipt_with_an_actionable_reason(tmp_path, pr
     url = serve(tmp_path, 'blurry.html', 320, 200)
     with pytest.raises(AssertionError, match='setPixelRatio'):
         run_plan(url, scene_plan(), tmp_path / 'shots')
+
+
+def test_game_2d_guide_is_injected_for_game_requests(tmp_path):
+    catalog = Catalog.load(tmp_path, user_dir=tmp_path / 'skills')
+    assert 'game-2d' in catalog.names()
+    registry = new_default_registry(tmp_path)
+    active = ActiveSkills()
+    registry.register(LoadSkillTool(catalog, active, registry))
+    writer = Writer()
+    agent = Agent(writer, registry, 'system', active_skills=active)
+    conversation = Conversation()
+    conversation.add_user('使用 HTML 复刻《植物大战僵尸》游戏')
+
+    async def collect():
+        return [event async for event in agent.run(conversation)]
+
+    events = asyncio.run(collect())
+    assert not [event.err for event in events if event.err]
+    names = [item['name'] for item in guides(writer.requests[0])[0]]
+    assert 'frontend' in names and 'game-2d' in names
+    body = next(item['body'] for item in guides(writer.requests[0])[0] if item['name'] == 'game-2d')
+    assert 'ctx.save()' in body and 'ctx.fill()' in body
+
+
+def test_ui_test_cli_supports_local_html_eval_wait_and_default_smoke(tmp_path):
+    import subprocess
+    import sys
+
+    html = tmp_path / 'game.html'
+    html.write_text(SCENE.replace('{width}', '1280').replace('{height}', '800'), encoding='utf-8')
+    # 1. Default smoke test without --plan on a local HTML canvas file
+    smoke = subprocess.run(
+        [sys.executable, '-m', 'codepulse.ui_test', str(html), '--output', str(tmp_path / 'smoke')],
+        capture_output=True, text=True, check=False,
+    )
+    assert smoke.returncode == 0, smoke.stderr
+    assert ui_test_evidence(Result(json.dumps({'exit_code': 0, 'output_complete': True, 'stdout': smoke.stdout})), Path)
+
+    # 2. Inline --plan-json using wait + eval + screenshot + expect
+    plan = {
+        'steps': [
+            {'action': 'wait', 'ms': 50},
+            {'action': 'eval', 'expression': "document.querySelector('#state').textContent = 'combat'"},
+            {'action': 'screenshot', 'name': '实战态'},
+            {'action': 'expect', 'selector': '#state', 'text': 'combat', 'name': 'eval 触发实战状态'},
+        ],
+    }
+    combat = subprocess.run(
+        [sys.executable, '-m', 'codepulse.ui_test', str(html),
+         '--plan-json', json.dumps(plan, ensure_ascii=False),
+         '--output', str(tmp_path / 'combat')],
+        capture_output=True, text=True, check=False,
+    )
+    assert combat.returncode == 0, combat.stderr
+    evidence = ui_test_evidence(Result(json.dumps({'exit_code': 0, 'output_complete': True, 'stdout': combat.stdout})), Path)
+    assert any(item['name'] == '实战态' for item in evidence['viewports'][0]['screenshots'])

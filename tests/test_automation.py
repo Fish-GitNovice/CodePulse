@@ -787,3 +787,71 @@ def test_ensure_service_upgrades_pre_windowless_daemon(tmp_path, monkeypatch):
     assert result['windowless_spawn'] is True
     assert 'shutdown' in calls
     assert len(spawned) == 1
+
+
+def test_automation_passes_leveled_config_to_summary_and_binds_frozen_tool_configs(tmp_path, monkeypatch):
+    from codepulse.automation.runner import execute_agent
+    from codepulse.automation.store import Store
+
+    project = tmp_path / 'proj'
+    project.mkdir()
+    user_cfg = tmp_path / 'users' / 'u1' / 'config.yaml'
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text(
+        'providers:\n'
+        '  - use: dashscope\n    api_key: k\n    model: qwen3.6-flash\n',
+        encoding='utf-8',
+    )
+    store = Store(tmp_path / 'home')
+    task_id = 'b' * 32
+    spec = definition(kind='agent')
+    spec['name'] = 'reasoning-task'
+    spec['prompt'] = 'Summarize status'
+    spec['execution'] = {
+        'provider_name': 'dashscope',
+        'provider_model': 'qwen3.6-flash',
+        'reasoning_level': 'high',
+        'model_scope': 'global',
+        'model_config_path': str(user_cfg.resolve()),
+        'permission_mode': 'default',
+        'allowed_tools': ['read', 'deliver'],
+    }
+    store.put(task_id, str(project), spec)
+    seen = {}
+
+    from codepulse.llm import StreamEnd, TextDelta
+
+    class DummyProvider:
+        name = 'dashscope'
+        model = 'qwen3.6-flash'
+        context_window = 1_000_000
+        capabilities = frozenset({'tool_use', 'vision'})
+
+        async def stream(self, request):
+            yield TextDelta('done')
+            yield StreamEnd(stop_reason='stop')
+
+    def fake_summary_provider_for(cfg):
+        seen['summary_cfg'] = cfg
+        return DummyProvider()
+
+    orig_agent = __import__('codepulse.agent', fromlist=['Agent']).Agent
+
+    class SpyAgent(orig_agent):
+        def __init__(self, provider, registry, *args, **kwargs):
+            seen['registry'] = registry
+            super().__init__(provider, registry, *args, **kwargs)
+
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda cfg: DummyProvider())
+    monkeypatch.setattr('codepulse.llm.summary_provider_for', fake_summary_provider_for)
+    monkeypatch.setattr('codepulse.agent.Agent', SpyAgent)
+
+    task = store.get(task_id)
+    asyncio.run(execute_agent(store.home, task_id, store.begin(task)))
+
+    from codepulse.reasoning import effective_reasoning_level
+    assert effective_reasoning_level(seen['summary_cfg']) == 'high'
+    reg = seen['registry']
+    assert reg.get('review_ui').config_path == str(user_cfg.resolve())
+    assert reg.get('generate_image').user_config == str(user_cfg.resolve())
+    assert reg.get('generate_video').user_config == str(user_cfg.resolve())

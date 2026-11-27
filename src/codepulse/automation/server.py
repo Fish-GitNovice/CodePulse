@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import threading
+import time
 import uuid
 
 from apscheduler.events import EVENT_JOB_MISSED
@@ -77,7 +78,10 @@ class AutomationService:
         # Reconcile a crash between definition commit and job-store commit.
         tasks = {task['id']: task for task in self.store.all_tasks()}
         for task in tasks.values():
-            self._expire(task)
+            try:
+                self._expire(task)
+            except (ValueError, KeyError, TypeError, LookupError) as exc:
+                logging.getLogger(__name__).warning('跳过过期检查失败的任务 %s: %s', task.get('id'), exc)
         for job in self.scheduler.get_jobs():
             task = tasks.get(job.id.split(':')[0])
             if task is None or (':' not in job.id and task['state'] not in {'active', 'paused'}):
@@ -85,13 +89,16 @@ class AutomationService:
         for task_id, task in tasks.items():
             if task['state'] not in {'active', 'paused'}:
                 continue
-            job = self.scheduler.get_job(task_id)
-            if job is None or job.kwargs.get('revision') != task['spec'].get('revision'):
-                self._add(task_id, task['spec'], paused=task['state'] == 'paused')
-            elif task['state'] == 'paused' and job.next_run_time is not None:
-                self.scheduler.pause_job(task_id)
-            elif task['state'] == 'active' and job.next_run_time is None:
-                self.scheduler.resume_job(task_id)
+            try:
+                job = self.scheduler.get_job(task_id)
+                if job is None or job.kwargs.get('revision') != task['spec'].get('revision'):
+                    self._add(task_id, task['spec'], paused=task['state'] == 'paused')
+                elif task['state'] == 'paused' and job.next_run_time is not None:
+                    self.scheduler.pause_job(task_id)
+                elif task['state'] == 'active' and job.next_run_time is None:
+                    self.scheduler.resume_job(task_id)
+            except (ValueError, KeyError, TypeError, LookupError) as exc:
+                logging.getLogger(__name__).warning('跳过异常定时任务 %s: %s', task_id, exc)
         # Scheduling is a core feature. Retire the previous plugin-wide gate,
         # while preserving each task's own active/paused state.
         (self.home / 'schedule.disabled').unlink(missing_ok=True)
@@ -113,9 +120,18 @@ class AutomationService:
         return self.scheduler.add_job(run_task, build_trigger(spec), args=[str(self.home), task_id], kwargs={'revision': spec.get('revision')},
                                       id=task_id, name=spec['name'], replace_existing=True, **kwargs)
 
+    @staticmethod
+    def _parse_utc(value: object) -> datetime | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+
     def _expire(self, task):
-        end = task['spec'].get('end_at')
-        if task['state'] in {'active', 'paused'} and end and datetime.fromisoformat(end) < datetime.now(timezone.utc):
+        end = self._parse_utc(task['spec'].get('end_at'))
+        if task['state'] in {'active', 'paused'} and end is not None and end < datetime.now(timezone.utc):
             self.store.state(task['id'], 'expired')
             task['state'] = 'expired'
             if self.scheduler.get_job(task['id']):
@@ -214,10 +230,13 @@ class AutomationService:
                         self.scheduler.pause_job(task_id)
                     self.store.state(task_id, 'paused')
                 elif action == 'resume':
-                    if spec.get('end_at') and datetime.fromisoformat(spec['end_at']) <= datetime.now(timezone.utc):
+                    end_at = self._parse_utc(spec.get('end_at'))
+                    if end_at is not None and end_at <= datetime.now(timezone.utc):
                         raise ValueError('任务有效期已结束，请先更新结束时间')
-                    if spec['trigger'] == 'date' and datetime.fromisoformat(spec['run_at']) <= datetime.now(timezone.utc):
-                        raise ValueError('一次性时间已过去，请更新 run_at 或显式 run_now')
+                    if spec['trigger'] == 'date':
+                        run_at = self._parse_utc(spec.get('run_at'))
+                        if run_at is not None and run_at <= datetime.now(timezone.utc):
+                            raise ValueError('一次性时间已过去，请更新 run_at 或显式 run_now')
                     if self.scheduler.get_job(task_id):
                         self.scheduler.resume_job(task_id)
                     else:
@@ -278,6 +297,10 @@ def _serve_locked(home):
     token = secrets.token_hex(32)
 
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(30.0)
+
         def log_message(self, *_args):
             pass  # Never log tokens, browser form values or task text.
 
@@ -326,8 +349,15 @@ def _serve_locked(home):
     temporary.touch()
     _restrict_to_current_user(temporary)
     temporary.write_text(json.dumps({'port': server.server_port, 'token': token, 'pid': os.getpid()}), encoding='utf-8')
-    # os.replace 在同卷上是 rename，ACL 跟着文件走。
-    temporary.replace(endpoint)
+    # os.replace 在同卷上是 rename，ACL 跟着文件走；Windows 上允许短暂重试以避开杀毒或读取句柄竞争。
+    for attempt in range(5):
+        try:
+            temporary.replace(endpoint)
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
     try:
         server.serve_forever(poll_interval=.3)
     finally:

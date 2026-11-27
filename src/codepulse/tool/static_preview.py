@@ -97,7 +97,8 @@ class _Handler(SimpleHTTPRequestHandler):
         # 代价是引用 CDN 资源的页面在预览里加载不出来——预览以安全优先，
         # 需要真联网验收时用 browser 工具打开线上地址。
         self.send_header('Content-Security-Policy',
-                         "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
+                         "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; "
+                         "media-src 'self' data: blob:; "
                          "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
                          "form-action 'self'; object-src 'none'; frame-ancestors 'self'")
         super().end_headers()
@@ -136,6 +137,23 @@ class StaticPreviews:
                 raise ValueError('静态入口探活失败')
         return {'status': 'ready', 'url': url, 'path': str(entry), 'reused': reused,
                 'scope': '静态文件服务已探活；尚未进行页面交互或视觉验收'}
+
+    def close_project(self, project: Path | str) -> int:
+        """Close any static preview servers rooted inside *project* so the folder can be deleted."""
+        target = Path(project).resolve()
+        closing = []
+        with self._lock:
+            for root in list(self._servers):
+                try:
+                    if root.resolve().is_relative_to(target):
+                        closing.append(self._servers.pop(root))
+                except (OSError, ValueError):
+                    continue
+        for server, thread in closing:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        return len(closing)
 
     def close(self) -> None:
         with self._lock:

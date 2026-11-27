@@ -195,34 +195,51 @@ class OpenAICompatProvider:
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]
-                    reasoning = getattr(choice.delta, "reasoning_content", None)
+                    if choice.finish_reason and (stop_reason is None or not (calls and choice.finish_reason == "stop")):
+                        stop_reason = choice.finish_reason
+                    delta_obj = choice.delta
+                    if delta_obj is None:
+                        continue
+                    reasoning = getattr(delta_obj, "reasoning_content", None)
                     if reasoning:
                         thinking_parts.append(reasoning)
                         yield ThinkingDelta(text=reasoning)
-                    if choice.delta.content:
-                        yield TextDelta(text=choice.delta.content)
-                    for delta in choice.delta.tool_calls or []:
-                        state = calls.setdefault(delta.index, {"id": "", "name": "", "args": "", "started": False})
+                    if delta_obj.content:
+                        yield TextDelta(text=delta_obj.content)
+                    for delta in delta_obj.tool_calls or []:
+                        raw_index = delta.index if isinstance(delta.index, int) else None
+                        if raw_index is not None and raw_index in calls and delta.id and calls[raw_index]["id"] and delta.id != calls[raw_index]["id"]:
+                            raw_index = None
+                        if raw_index is None:
+                            if delta.id:
+                                existing = next((idx for idx, item in calls.items() if item["id"] == delta.id), None)
+                                call_index = existing if existing is not None else (max(calls, default=-1) + 1)
+                            else:
+                                call_index = max(calls, default=0)
+                        else:
+                            call_index = raw_index
+                        state = calls.setdefault(call_index, {"id": "", "name": "", "args": "", "started": False})
                         if delta.id:
                             state["id"] = delta.id
                         if delta.function:
                             if delta.function.name:
                                 state["name"] += delta.function.name
-                            if state["id"] and state["name"] and not state["started"]:
-                                state["started"] = True
-                                yield ToolCallStart(state["id"], state["name"])
-                                if state['args']:
-                                    yield ToolCallDelta(state['args'], state['id'])
                             if delta.function.arguments:
                                 state["args"] += delta.function.arguments
-                                if state['started']:
-                                    yield ToolCallDelta(delta.function.arguments, state["id"])
-                    if choice.finish_reason:
-                        stop_reason = choice.finish_reason
+                            if state["id"] and state["name"] and not state["started"] and (delta.function.arguments or state["args"]):
+                                state["started"] = True
+                                yield ToolCallStart(state["id"], state["name"])
+                                yield ToolCallDelta(state["args"], state["id"])
+                            elif state["started"] and delta.function.arguments:
+                                yield ToolCallDelta(delta.function.arguments, state["id"])
             if stop_reason is None:
                 raise LLMError("Chat Completions 异常断流，未收到 finish_reason")
-            if stop_reason in {"length", "content_filter"}:
+            if stop_reason == "length":
                 raise ResponseIncompleteError(f"Chat Completions 响应不完整：{stop_reason}")
+            if stop_reason == "content_filter":
+                raise LLMError("Chat Completions 输出被内容安全策略拦截（content_filter）")
+            if calls and stop_reason == "function_call":
+                stop_reason = "tool_calls"
             if thinking_parts:
                 yield ThinkingComplete(thinking="".join(thinking_parts))
             for index in sorted(calls):

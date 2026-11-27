@@ -255,3 +255,30 @@ def test_resumed_preview_probes_instead_of_replaying_old_port(frontend, tmp_path
     events = asyncio.run(collect())
     assert not any(event.err for event in events), [event.err for event in events if event.err]
     assert len(provider.requests) == 2
+
+
+def test_preview_csp_allows_same_origin_blob_images_and_media(frontend):
+    url, _ = frontend
+    with urlopen(url, timeout=3) as response:
+        csp = response.headers['Content-Security-Policy']
+    assert "default-src 'self'" in csp
+    assert "connect-src 'self'" in csp
+    assert "img-src 'self' data: blob:" in csp
+    assert "media-src 'self' data: blob:" in csp
+
+
+def test_close_project_releases_preview_server_for_clean_folder_removal(tmp_path):
+    import shutil
+    from codepulse.tool.static_preview import previews
+
+    space = tmp_path / 'space-a'
+    dist = space / 'dist'
+    dist.mkdir(parents=True)
+    entry = dist / 'index.html'
+    entry.write_text('<!doctype html><h1>ok</h1>', encoding='utf-8')
+    info = previews.start(entry)
+    assert info['status'] == 'ready'
+    assert previews.close_project(space) == 1
+    assert previews.close_project(space) == 0
+    shutil.rmtree(space)
+    assert not space.exists()

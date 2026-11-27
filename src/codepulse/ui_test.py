@@ -2,15 +2,52 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
+import threading
+from urllib.parse import quote, urlsplit
 import uuid
-from urllib.parse import urlsplit
 
 from .automation.browser import http_url
 from .ui_metrics import judge, measure, summarize
 from .ui_quality import RECEIPT_PREFIX
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+
+@contextmanager
+def _serve_local_html(target: Path, root: Path | None = None):
+    resolved = target.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f'本地 HTML 文件不存在：{resolved}')
+    if root is not None:
+        base = root.resolve()
+    else:
+        cwd = Path.cwd().resolve()
+        try:
+            resolved.relative_to(cwd)
+            base = cwd
+        except ValueError:
+            base = resolved.parent
+    rel = resolved.relative_to(base).as_posix()
+    handler = partial(_QuietHandler, directory=str(base))
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        yield f'http://127.0.0.1:{port}/{quote(rel)}'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 _CANVAS_FACTS = '''() => {
@@ -35,19 +72,32 @@ def canvas_facts(page):
 
 
 def _check_layout(page, selectors):
-    return page.evaluate('''selectors => {
-        if (document.documentElement.scrollWidth > innerWidth + 1) return false;
+    return page.evaluate(r'''selectors => {
+        const describe = node => {
+            const tag = (node.tagName || '').toLowerCase();
+            const id = node.id ? '#' + node.id : '';
+            const cls = typeof node.className === 'string' && node.className.trim()
+                ? '.' + node.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
+            return (tag + id + cls) || 'element';
+        };
+        if (document.documentElement.scrollWidth > innerWidth + 1) {
+            return {ok: false, reason: `页面横向溢出（scrollWidth ${Math.round(document.documentElement.scrollWidth)}px > 视口 ${innerWidth}px）`};
+        }
         for (const node of document.querySelectorAll(['canvas', ...selectors].join(','))) {
             const rect = node.getBoundingClientRect();
             if (!rect.width || !rect.height) continue;
-            if (rect.left < -1 || rect.right > innerWidth + 1) return false;
+            if (rect.left < -1 || rect.right > innerWidth + 1) {
+                return {ok: false, reason: `${describe(node)} 横向越界/裁切（left=${Math.round(rect.left)}px, right=${Math.round(rect.right)}px, 视口=${innerWidth}px）`};
+            }
             for (let p = node.parentElement; p; p = p.parentElement) {
                 if (!['hidden', 'clip', 'auto', 'scroll'].includes(getComputedStyle(p).overflowX)) continue;
                 const box = p.getBoundingClientRect(), left = box.left + p.clientLeft;
-                if (rect.left < left - 1 || rect.right > left + p.clientWidth + 1) return false;
+                if (rect.left < left - 1 || rect.right > left + p.clientWidth + 1) {
+                    return {ok: false, reason: `${describe(node)} 被容器 ${describe(p)} 横向裁切（容器宽 ${Math.round(p.clientWidth)}px）`};
+                }
             }
         }
-        return true;
+        return {ok: true, reason: ''};
     }''', selectors)
 
 
@@ -134,6 +184,17 @@ def run_plan(url, plan, output):
                             else:
                                 locator.press(step['key'])
                             acted = True
+                        elif action == 'wait':
+                            ms = step.get('ms', 250)
+                            if type(ms) is not int or not 0 <= ms <= 5000:
+                                raise ValueError('等待时间 ms 应为 0-5000 之间的整数')
+                            page.wait_for_timeout(ms)
+                        elif action == 'eval':
+                            expr = step.get('expression')
+                            if not isinstance(expr, str) or not expr.strip():
+                                raise ValueError('eval 步骤需要非空 expression 脚本')
+                            page.evaluate(expr)
+                            acted = True
                         elif action == 'expect':
                             if not acted or not isinstance(step.get('name'), str) or not step['name'].strip():
                                 raise ValueError('每个交互断言前需要实际操作和具体检查名称')
@@ -153,18 +214,21 @@ def run_plan(url, plan, output):
                             capture(step['name'], 'state', step.get('selector'))
                         else:
                             raise ValueError(f'不支持的步骤：{action}')
-                    # 画面验收：画布占屏 ≥40% 才默认量（3D 场景、游戏、全屏可视化）；
-                    # 内联小 canvas（图表、图标）不自动上画质口径。plan 写
-                    # "visual": true/false 可显式开关。
+                    # 画面验收：画布占屏 ≥40% 或横屏画布在窄屏铺满宽度(≥85% 且面积 ≥25%) 时自动开启；
+                    # 内联小 canvas（图表、图标）不自动上画质口径。plan 写 "visual": true/false 可显式开关。
                     facts = canvas_facts(page)
                     wants_visual = plan.get('visual')
                     if wants_visual is None:
-                        wants_visual = bool(facts) and (facts.get('coverage') or 0) >= 0.4
+                        cov = (facts.get('coverage') or 0) if facts else 0
+                        full_width = bool(facts) and (facts.get('rect_width') or 0) >= (facts.get('viewport_width') or 1) * 0.85
+                        wants_visual = bool(facts) and (cov >= 0.4 or (full_width and cov >= 0.25))
                     # 纯展示的 canvas 场景没有两处可交互，画面指标可以顶替交互断言。
                     if len(checks) < 2 and not (wants_visual and facts):
                         raise ValueError('每个视口至少验证两条真实交互路径')
-                    if not _check_layout(page, selectors):
-                        raise AssertionError(f'{width}px 视口出现横向溢出或 canvas/指定元素被裁切')
+                    layout = _check_layout(page, selectors)
+                    if not (layout.get('ok') if isinstance(layout, dict) else layout):
+                        detail = layout.get('reason') if isinstance(layout, dict) and layout.get('reason') else '横向溢出或 canvas/指定元素被裁切'
+                        raise AssertionError(f'{width}px 视口布局失败：{detail}')
                     checks.append({'name': '页面及 canvas/指定元素未横向裁切', 'kind': 'layout', 'passed': True})
                     if errors:
                         raise AssertionError('浏览器运行错误：' + '\n'.join(errors)[:2000])
@@ -177,7 +241,7 @@ def run_plan(url, plan, output):
                         verdict = judge(metrics)
                         checks.append({'name': '画面指标：' + summarize(metrics), 'kind': 'visual',
                                        'passed': verdict['passed'], 'metrics': metrics,
-                                       'failures': verdict['failures']})
+                                       'failures': verdict['failures'], 'warnings': verdict['warnings']})
                         if not verdict['passed']:
                             raise AssertionError('画面指标未达标：' + '；'.join(verdict['failures']))
                     report['viewports'].append({'width': width, 'height': height,
@@ -201,14 +265,35 @@ def run_plan(url, plan, output):
     return report
 
 
+def _default_smoke_plan():
+    smoke = [{'action': 'wait', 'ms': 350}]
+    return {'steps': smoke, 'mobile_steps': list(smoke), 'visual': True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('url')
-    parser.add_argument('--plan', required=True)
+    parser.add_argument('target', help='本机 http:// URL 或本地 HTML 文件路径')
+    parser.add_argument('--plan', help='JSON 测试计划文件路径')
+    parser.add_argument('--plan-json', help='内联 JSON 测试计划字符串')
+    parser.add_argument('--root', help='当 target 为本地 HTML 文件时的静态服务根目录')
     parser.add_argument('--output', default='.codepulse/ui-checks')
     args = parser.parse_args()
     try:
-        report = run_plan(args.url, json.loads(Path(args.plan).read_text(encoding='utf-8')), args.output)
+        if args.plan and args.plan_json:
+            raise ValueError('--plan 与 --plan-json 只能二选一')
+        if args.plan:
+            plan = json.loads(Path(args.plan).read_text(encoding='utf-8'))
+        elif args.plan_json:
+            plan = json.loads(args.plan_json)
+        else:
+            plan = _default_smoke_plan()
+        target = args.target
+        if target.startswith(('http://', 'https://')):
+            report = run_plan(target, plan, args.output)
+        else:
+            root = Path(args.root) if args.root else None
+            with _serve_local_html(Path(target), root=root) as url:
+                report = run_plan(url, plan, args.output)
     except Exception as exc:
         print(f'UI_TEST_FAILED: {type(exc).__name__}: {exc}', file=sys.stderr)
         return 1

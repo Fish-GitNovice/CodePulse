@@ -109,24 +109,26 @@ def _mark_last_user_tail_for_cache(messages: list[dict]) -> None:
 
 
 def _append_context_tail(messages: list[dict], context: str) -> None:
-    """把每轮都会变的运行时上下文（环境快照、模式提醒）追加到最后一条 user 消息尾部。
+    """把每轮都会变的运行时上下文（环境快照、模式提醒）追加到末尾 user 消息。
 
     这些内容不能放进 system：Anthropic 的缓存前缀顺序是 tools → system →
     messages，system 里任何变化都会让其后整段消息历史的缓存失效。放进断点
     之后的 user 消息尾部，上下文变化只影响它自己这几百 token（走全价），
     已缓存的历史继续按 0.1x 命中。逐轮变化的内容也不落库——改的是序列化
     产物，不是会话历史。
+
+    当末尾消息是 assistant（例如交付前修补 / 半途停顿自动续跑写入了状态句）
+    时，不能把上下文挂回前一条 user 而留下 assistant 结尾（开启 thinking 时
+    Anthropic 会拒收 prefill），必须追加新的 user 消息收尾。
     """
     block = {"type": "text", "text": context}
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            content = m["content"]
-            if isinstance(content, str):
-                m["content"] = [content, block] if content else [block]
-            else:
-                m["content"] = list(content) + [block]
-            return
-    # 历史里没有 user 消息（极端情况）：补一条，保证上下文仍能送达模型。
+    if messages and messages[-1].get("role") == "user":
+        content = messages[-1]["content"]
+        if isinstance(content, str):
+            messages[-1]["content"] = [{"type": "text", "text": content}, block] if content else [block]
+        else:
+            messages[-1]["content"] = list(content) + [block]
+        return
     messages.append({"role": "user", "content": [block]})
 
 
@@ -289,17 +291,23 @@ class AnthropicProvider:
                             yield ToolCallStart(tool_id=tool_id, tool_name=tool_name)
                     elif etype == "content_block_delta":
                         delta = event.delta
+                        if delta is None:
+                            continue
                         if delta.type == "text_delta":
-                            yield TextDelta(text=delta.text)
+                            if delta.text:
+                                yield TextDelta(text=delta.text)
                         elif delta.type == "thinking_delta":
-                            # 双通道：实时 yield 给上层 + 本地累积完整块
-                            thinking_acc.append(delta.thinking)
-                            yield ThinkingDelta(text=delta.thinking)
+                            if delta.thinking:
+                                # 双通道：实时 yield 给上层 + 本地累积完整块
+                                thinking_acc.append(delta.thinking)
+                                yield ThinkingDelta(text=delta.thinking)
                         elif delta.type == "signature_delta":
-                            signature_acc.append(delta.signature)  # 只攒不发
+                            if delta.signature:
+                                signature_acc.append(delta.signature)  # 只攒不发
                         elif delta.type == "input_json_delta":
-                            json_accum.append(delta.partial_json)
-                            yield ToolCallDelta(text=delta.partial_json, tool_id=tool_id or "")
+                            if delta.partial_json:
+                                json_accum.append(delta.partial_json)
+                                yield ToolCallDelta(text=delta.partial_json, tool_id=tool_id or "")
                     elif etype == "content_block_stop":
                         if in_thinking:
                             # 思考块收尾：交出完整全文 + 签名（下一轮回传的凭据）
@@ -316,7 +324,8 @@ class AnthropicProvider:
                             tool_id, tool_name = None, None
                     elif etype == "message_delta":
                         # 消息级增量：停止原因 + 累计输出 token（output_tokens 同样可能为 null）
-                        stop_reason = event.delta.stop_reason or stop_reason
+                        delta = getattr(event, "delta", None)
+                        stop_reason = (getattr(delta, "stop_reason", None) or stop_reason) if delta is not None else stop_reason
                         usage_out = getattr(event.usage, "output_tokens", None) or 0
                     elif etype == "message_stop":
                         stopped = True

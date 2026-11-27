@@ -188,7 +188,7 @@ class CodexClient(QObject):
                 if timer:
                     timer.stop()
                     timer.deleteLater()
-                if 'error' in message:
+                if message.get('error') is not None:
                     self.failed.emit(message['error']['message'])
                 elif message['id'] == self.initialize_id:
                     self._write({'method': 'initialized'})

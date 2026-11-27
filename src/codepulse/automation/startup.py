@@ -7,15 +7,19 @@ import subprocess
 import sys
 
 from ..child_env import runtime_environment
+from .spawn import windowless_python
 
 
 def set_startup(enabled, home):
     if os.name != 'nt':
         raise ValueError('此入口适用于 Windows；其他系统请通过系统服务启动 codepulse-automation serve')
-    folder = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs/Startup'
+    appdata = os.environ.get('APPDATA', '').strip()
+    if not appdata:
+        raise ValueError('未检测到 APPDATA 环境变量，无法配置 Windows 登录启动')
+    folder = Path(appdata) / 'Microsoft/Windows/Start Menu/Programs/Startup'
     target = folder / 'CodePulseAutomation.lnk'
     if enabled:
-        executable = Path(sys.executable).with_name('pythonw.exe')
+        executable = Path(windowless_python())
         arguments = subprocess.list2cmdline(['-m', 'codepulse.automation', 'serve', '--home', str(Path(home).resolve())])
         folder.mkdir(parents=True, exist_ok=True)
         def literal(value):

@@ -263,15 +263,19 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
                     "content": tr.content,
                 })
             # All tool call IDs must be answered before introducing a new user image.
+            # Group parallel tool images into one labeled user message with filenames so
+            # vision models (e.g. DeepSeek/DashScope) never confuse desktop/mobile/reference shots.
+            tool_image_parts: list[dict] = []
             for tr in m.tool_results:
                 if tr.image is not None:
-                    result.append({
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": f"图片来自工具调用 {tr.tool_use_id}："},
-                            {"type": "image_url", "image_url": {"url": _data_url(tr.image)}},
-                        ],
-                    })
+                    label = (
+                        f"图片来自工具调用 {tr.tool_use_id}（{tr.image.name}）："
+                        if tr.image.name else f"图片来自工具调用 {tr.tool_use_id}："
+                    )
+                    tool_image_parts.append({"type": "text", "text": label})
+                    tool_image_parts.append({"type": "image_url", "image_url": {"url": _data_url(tr.image)}})
+            if tool_image_parts:
+                result.append({"role": "user", "content": tool_image_parts})
             if m.images:
                 content = ([{"type": "text", "text": text}] if has_user_text else []) + [
                     {"type": "image_url", "image_url": {"url": _data_url(image)}} for image in m.images

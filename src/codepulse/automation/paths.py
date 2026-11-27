@@ -4,9 +4,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .. import userdirs
+
 
 def automation_home() -> Path:
-    return Path(os.environ.get('CODEPULSE_AUTOMATION_HOME') or Path.home() / '.codepulse' / 'automation').resolve()
+    override = os.environ.get('CODEPULSE_AUTOMATION_HOME', '').strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (userdirs.home() / 'automation').resolve()
 
 
 def ensure_home(home: Path) -> Path:

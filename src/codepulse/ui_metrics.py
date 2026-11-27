@@ -93,13 +93,13 @@ def canvas_failure(canvas) -> str | None:
     if not all(isinstance(value, (int, float)) and value > 0
                for value in (width, height, css_width, css_height, dpr)):
         return None
-    expected = max(css_width * dpr, css_height * dpr)
-    actual = max(width, height)
-    if actual >= expected * MIN_CANVAS_RATIO:
+    expected_w, expected_h = css_width * dpr, css_height * dpr
+    ratio_w, ratio_h = width / expected_w, height / expected_h
+    if ratio_w >= MIN_CANVAS_RATIO and ratio_h >= MIN_CANVAS_RATIO:
         return None
-    ratio = actual / expected
-    return (f'canvas 后备缓冲 {int(actual)} 只有 CSS {int(max(css_width, css_height))}×dpr {dpr:g} '
-            f'的 {ratio:.0%}，画面会被拉伸变糊；设置 '
+    worst = min(ratio_w, ratio_h)
+    return (f'canvas 后备缓冲 {int(width)}×{int(height)} 只有 CSS {int(css_width)}×{int(css_height)}×dpr {dpr:g} '
+            f'的 {worst:.0%}，画面会被拉伸变糊；设置 '
             'renderer.setPixelRatio(Math.min(devicePixelRatio, 2)) 并让 CSS 尺寸与画布同步')
 
 
