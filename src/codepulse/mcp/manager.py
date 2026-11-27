@@ -23,6 +23,13 @@ class MCPManager:
 
         供启动时的 connect_all 与运行时的 /mcp add 共用。
         """
+        previous = self.clients.pop(config.name, None)
+        self.tools = [tool for tool in self.tools if tool.client.config.name != config.name]
+        if previous is not None:
+            try:
+                await asyncio.wait_for(previous.close(), 5)
+            except (asyncio.TimeoutError, Exception):
+                pass
         client = MCPClient(config, cwd=self.cwd)
         try:
             await asyncio.wait_for(client.connect(), 30)
@@ -42,8 +49,11 @@ class MCPManager:
         return tools
 
     async def connect_all(self) -> list[MCPTool]:
-        results = await asyncio.gather(*(self.connect_one(config) for config in self.servers))
-        return [tool for group in results for tool in group]
+        results = await asyncio.gather(*(self.connect_one(config) for config in self.servers), return_exceptions=True)
+        for group in results:
+            if isinstance(group, asyncio.CancelledError):
+                raise group
+        return [tool for group in results if isinstance(group, list) for tool in group]
 
     def tools_of(self, name: str) -> list[MCPTool]:
         return [tool for tool in self.tools if tool.client.config.name == name]
@@ -73,8 +83,11 @@ class MCPManager:
 
     async def close(self) -> None:
         if self.clients:
+            clients = list(self.clients.values())
+            self.clients.clear()
+            self.tools.clear()
             try:
-                await asyncio.wait_for(asyncio.gather(*(client.close() for client in self.clients.values()), return_exceptions=True), 5)
+                await asyncio.wait_for(asyncio.gather(*(client.close() for client in clients), return_exceptions=True), 5)
             except asyncio.TimeoutError:
                 print("[mcp] warning: timed out while closing MCP servers", file=sys.stderr)
 

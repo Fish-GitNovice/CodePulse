@@ -64,7 +64,7 @@ def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
         result = subprocess.run(
             [str(_python_executable()), '-m', 'codepulse.pdf_worker'],
             input=json.dumps({'path': str(path)}),
-            capture_output=True, text=True, encoding='utf-8', timeout=timeout,
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout,
             # 解析不可信文件进程没必要读宿主凭据；pypdf 也不依赖任何环境变量。
             env=filtered_environment(), **options,
         )
@@ -73,7 +73,7 @@ def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
             f'PDF 结构解析超过 {int(timeout)} 秒，已终止；'
             '文件可能包含畸形的交叉引用表、页树或加密字典'
         ) from None
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise ValueError(f'PDF 探测进程无法启动：{exc}') from None
 
     if result.returncode:
@@ -89,11 +89,10 @@ def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
         if not isinstance(pages, int) or pages < 0:
             raise ValueError('PDF 结构无法解析，文件可能损坏或不是有效 PDF')
         # 子进程跑完再取指纹：探测的正是这一刻的内容，期间文件被替换也不落脏缓存。
-        if key is None:
-            try:
-                key = _probe_key(path)
-            except OSError:
-                key = None
+        try:
+            key = _probe_key(path)
+        except OSError:
+            key = None
         if key is not None:
             if len(_PROBE_CACHE) >= _PROBE_CACHE_LIMIT:
                 _PROBE_CACHE.clear()

@@ -25,7 +25,7 @@ def _kill(process: subprocess.Popen[Any] | None) -> None:
     if process is not None and process.poll() is None:
         try:
             process.kill()
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError, OSError):
             pass
 
 
@@ -40,7 +40,10 @@ def _stop(process: subprocess.Popen[Any] | None) -> None:
     finally:
         for stream in (process.stdin, process.stdout):
             if stream is not None:
-                stream.close()
+                try:
+                    stream.close()
+                except (OSError, RuntimeError, ValueError):
+                    pass
 
 
 class _Job:
@@ -179,10 +182,16 @@ class SearchPool:
     def close(self) -> None:
         with self.condition:
             self.closed = True
-            workers, self.workers = self.workers, []
+            idle = [w for w in self.workers if not w.busy]
+            busy = [w for w in self.workers if w.busy]
+            self.workers = [w for w in self.workers if w.busy]
             self.condition.notify_all()
-        for worker in workers:
+        for worker in idle:
             _stop(worker.process)
+        # Only terminate busy worker processes here; their owning _run() thread closes
+        # pipes in finally so BufferedReader/BufferedWriter never sees a reentrant close().
+        for worker in busy:
+            _kill(worker.process)
 
 
 _pool: SearchPool | None = None

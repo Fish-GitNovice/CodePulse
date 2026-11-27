@@ -44,19 +44,35 @@ _MCP_DEFINITION = ".codepulse.yaml"
 _SKILL_FILES = {"skill.md", "tool.json"}
 
 
-def sensitive_config_reason(path: str) -> str | None:
+def _clean_segment(segment: str) -> str:
+    return segment.split(":", 1)[0].rstrip(". ").lower()
+
+
+def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
     """写入授权边界文件时返回给确认框的专项警示文案；未命中返回 None。"""
-    parts = [part.lower() for part in Path(path).parts]
-    for index, part in enumerate(parts):
-        if part == _MCP_DEFINITION:
-            return "MCP 服务定义（声明的命令会在本机执行）"
-        if part == ".codepulse" and index + 1 < len(parts):
-            rest = parts[index + 1:]
-            label = _SENSITIVE_CONFIG_FILES.get(rest[0])
-            if label:
-                return label
-            if rest[0] == "skills" and parts[-1] in _SKILL_FILES:
-                return "Skill 定义（指令会直接进入系统提示词）"
+    from ..tool.ctx import resolve_path as _resolve_ctx_path
+
+    raw = _resolve_ctx_path(str(path))
+    candidates: list[Path] = []
+    candidate = Path(raw).expanduser()
+    candidates.append(candidate)
+    base = candidate if candidate.is_absolute() or cwd is None else cwd / candidate
+    try:
+        candidates.append(base.resolve(strict=False))
+    except (OSError, ValueError, RuntimeError):
+        pass
+    for item in candidates:
+        parts = [_clean_segment(part) for part in item.parts if part not in ("", ".")]
+        for index, part in enumerate(parts):
+            if part == _MCP_DEFINITION:
+                return "MCP 服务定义（声明的命令会在本机执行）"
+            if part == ".codepulse" and index + 1 < len(parts):
+                rest = parts[index + 1:]
+                label = _SENSITIVE_CONFIG_FILES.get(rest[0])
+                if label:
+                    return label
+                if rest[0] == "skills" and parts[-1] in _SKILL_FILES:
+                    return "Skill 定义（指令会直接进入系统提示词）"
     return None
 
 
@@ -519,7 +535,9 @@ class PermissionEngine:
                 if part_rule and part_rule[0] == "deny":
                     return PermissionDecision("deny", part_rule[1], "rule")
 
-        outside = tool in FILE_TOOLS and not self.sandbox.contains(str(args.get("path", ".")))
+        from ..tool.ctx import resolve_path as _resolve_ctx_path
+
+        outside = tool in FILE_TOOLS and not self.sandbox.contains(_resolve_ctx_path(str(args.get("path", "."))))
 
         if tool == "run":
             # Allow 规则必须逐段命中：通配 `*` 会跨越 && 等分隔符，整串放行等于把
@@ -586,7 +604,7 @@ class PermissionEngine:
         if self.mode == "bypassPermissions":
             return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
         if tool in {"write", "edit"}:
-            label = sensitive_config_reason(str(args.get("path", "")))
+            label = sensitive_config_reason(str(args.get("path", "")), self.sandbox.root)
             if label:
                 # 授权边界文件不进 acceptEdits 的静默放行：改它就是改授权。
                 # 会话内已批准、用户显式规则在上方已返回，走到这里的是首次。

@@ -45,6 +45,12 @@ class Environment:
             ("当前模型", self.model),
             ("推理强度", self.reasoning),
             ("上下文窗口", self.context_window),
+            (
+                "上下文管理",
+                "应用会在接近阈值时自动压缩较早历史并落盘大型工具结果；模型无法准确估算已用 token，切勿因担心上下文将满或被截断而提前停下或询问是否继续"
+                if self.context_window
+                else "",
+            ),
         )
         return "运行环境：\n" + "\n".join(f"{key}: {value}" for key, value in values if value)
 

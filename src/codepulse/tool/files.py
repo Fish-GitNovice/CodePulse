@@ -7,6 +7,7 @@ import csv
 from decimal import Decimal, InvalidOperation
 import io
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,12 @@ class ReadFile(BaseTool):
         # 模型忘了自己读过、或探索阶段来回翻同一个文件时，直接提示而不是
         # 把同一份内容再灌一遍上下文。
         self._reads: dict[str, dict[str, Any]] = {}
+        self._reads_lock = threading.Lock()
+
+    def clear_read_cache(self) -> None:
+        """清空已读文件缓存（压缩或切换会话后原内容已不在上下文中）。"""
+        with self._reads_lock:
+            self._reads.clear()
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
@@ -87,7 +94,8 @@ class ReadFile(BaseTool):
             stat = path.stat()
             stamp = (stat.st_mtime_ns, stat.st_size)
             key = str(path)
-            cached = self._reads.get(key)
+            with self._reads_lock:
+                cached = self._reads.get(key)
             if (not archived and not force and cached is not None and cached["stamp"] == stamp
                     and cached["complete"] and cached["offset"] <= offset):
                 # complete=True 表示整份文件都已进入上下文：这次请求不管要多少
@@ -155,14 +163,15 @@ class ReadFile(BaseTool):
             content = _redact_output(content)
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
             end = offset + len(shown) - 1
-            if len(self._reads) >= MAX_READ_CACHE_ENTRIES:
-                oldest = min(self._reads, key=lambda key_: self._reads[key_]["at"])
-                self._reads.pop(oldest)
-            self._reads[key] = {
-                "stamp": stamp, "offset": offset, "end": end,
-                "at": time.monotonic(), "complete": snapshot is not None,
-                "snapshot": snapshot,
-            }
+            with self._reads_lock:
+                if len(self._reads) >= MAX_READ_CACHE_ENTRIES:
+                    oldest = min(self._reads, key=lambda key_: self._reads[key_]["at"])
+                    self._reads.pop(oldest)
+                self._reads[key] = {
+                    "stamp": stamp, "offset": offset, "end": end,
+                    "at": time.monotonic(), "complete": snapshot is not None,
+                    "snapshot": snapshot,
+                }
             return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
         try:
             return await asyncio.to_thread(read)
@@ -348,7 +357,27 @@ class EditFile(BaseTool):
                 elif crlf_count > 1:
                     count = crlf_count
             if count != 1:
-                return Result(f"匹配到 {count} 处：" + ("未找到原文" if count == 0 else "原文不唯一，请提供更长上下文"), True, "match_count")
+                if count > 1:
+                    hits, pos = [], 0
+                    while len(hits) < 5:
+                        idx = text.find(old, pos)
+                        if idx < 0:
+                            break
+                        hits.append(str(text.count("\n", 0, idx) + 1))
+                        pos = idx + max(1, len(old))
+                    loc = f"（第 {'、'.join(hits)} 行{'等' if count > len(hits) else ''}）" if hits else ""
+                    return Result(f"匹配到 {count} 处{loc}：原文不唯一，请提供更长上下文", True, "match_count")
+                anchor = next((line.strip() for line in old.splitlines() if len(line.strip()) >= 6), "")
+                hints = []
+                if anchor:
+                    for lineno, line in enumerate(text.splitlines(), 1):
+                        if anchor in line:
+                            preview = line.strip()[:80]
+                            hints.append(f"L{lineno}: {preview}")
+                            if len(hints) >= 3:
+                                break
+                suffix = f"；相近行：{' | '.join(hints)}（请核对缩进与最新内容后重试）" if hints else ""
+                return Result(f"匹配到 0 处：未找到原文{suffix}", True, "match_count")
             data = text.replace(old, new, 1).encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("编辑结果超过 16 MiB 上限", True, "size_limit")

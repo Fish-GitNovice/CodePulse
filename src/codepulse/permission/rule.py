@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import posixpath
 import re
 import sys
 from dataclasses import dataclass
@@ -64,11 +65,17 @@ def _file_name(value: str) -> tuple[str, str]:
     """取 ``(文件名, 父目录名)``，全部小写。
 
     Windows 上同一个文件有多种写法：``dir\\file``、末尾多余的点和空格、
-    ``file::$DATA`` 数据流。判定必须落在"最终落到哪个文件"上，否则加个冒号
-    就能绕过。
+    ``file::$DATA`` 数据流、``./`` 与 ``../``。判定必须落在"最终落到哪个文件"上，
+    否则加个冒号或 ``/./`` 就能绕过。
     """
-    parts = str(value).replace("\\", "/").rstrip("/").split("/")
-    name = parts[-1].split(":", 1)[0].rstrip(". ").lower()
+    normalized = str(value).replace("\\", "/").rstrip("/")
+    if normalized:
+        normalized = posixpath.normpath(normalized)
+    parts = [part for part in normalized.split("/") if part]
+    raw_last = parts[-1] if parts else ""
+    if len(parts) == 1 and len(raw_last) >= 2 and raw_last[1] == ":" and raw_last[0].isalpha():
+        raw_last = raw_last[2:]
+    name = raw_last.split(":", 1)[0].rstrip(". ").lower()
     parent = parts[-2].lower() if len(parts) > 1 else ""
     return name, parent
 
@@ -310,7 +317,10 @@ class RuleSet:
         项目相对 POSIX）；normcase 形式只给精确规则的整串比较用。
         """
         try:
-            candidate = Path(value).expanduser()
+            from ..tool.ctx import resolve_path as _resolve_ctx_path
+
+            effective = _resolve_ctx_path(value)
+            candidate = Path(effective).expanduser()
             if not candidate.is_absolute():
                 candidate = self.cwd / candidate
             resolved = candidate.resolve(strict=False)
@@ -343,13 +353,17 @@ class RuleSet:
 
     def evaluate(self, tool: str, value: str, *, exact_only: bool = False) -> tuple[PermissionEffect, str] | None:
         normalized = normalize_tool(tool)
-        # 内置凭据文件拒绝排在一切规则之前：它必须比用户/项目配置更硬。
-        blocked = secret_file_reason(normalized, value)
-        if blocked is not None:
-            return "deny", blocked
         is_path_tool = normalized in {"read", "read_image", "review_ui", "read_document_image",
                                       "validate_file", "write", "edit", "generate_image", "generate_video"}
         resolved = self._resolved_path(value) if is_path_tool else None
+        # 内置凭据文件拒绝排在一切规则之前：同时核对原始路径与解析/解符号链接后的路径。
+        candidates = [value]
+        if resolved is not None:
+            candidates.extend(resolved[0])
+        for candidate in candidates:
+            blocked = secret_file_reason(normalized, candidate)
+            if blocked is not None:
+                return "deny", blocked
         if is_path_tool and resolved is None:
             return None
         path_values, resolved_normcase = resolved if resolved is not None else (None, None)

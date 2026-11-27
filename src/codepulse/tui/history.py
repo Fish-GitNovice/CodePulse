@@ -110,7 +110,10 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
         if meta is None:
             detail.update("没有匹配的会话。")
             return
-        stamp = datetime.fromtimestamp(meta.updated_at).strftime("%m-%d %H:%M")
+        try:
+            stamp = datetime.fromtimestamp(meta.updated_at).strftime("%m-%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            stamp = "未知"
         detail.update(
             f"{_short(meta.title, 26)}\n\n"
             f"消息  {meta.message_count} 条\n"

@@ -186,13 +186,22 @@ class _StdioTransport(_Transport):
                     # The child can exit between the timeout and kill on Windows.
                     # Still drain its pipes and preserve the original cancellation.
                     await self._terminate_process_tree(process)
-                    await process.wait()
+                    try:
+                        await asyncio.wait_for(process.wait(), 2)
+                    except asyncio.TimeoutError:
+                        pass
             # process.wait() only observes exit. On Windows the pipe transports may
             # still be open when the event loop closes, producing unraisable errors.
             if process.stdin is not None:
-                await process.stdin.wait_closed()
-            if process.stdout is not None:
-                while await process.stdout.read(8192):
+                try:
+                    await process.stdin.wait_closed()
+                except OSError:
+                    pass
+            if process.stdout is not None and process.returncode is not None:
+                try:
+                    while await asyncio.wait_for(process.stdout.read(8192), 1):
+                        pass
+                except (asyncio.TimeoutError, RuntimeError, OSError):
                     pass
         finally:
             if stderr_task is not None and not stderr_task.done():
@@ -262,6 +271,7 @@ class _HTTPTransport(_Transport):
 
     async def close(self) -> None:
         session_id = self.session_id
+        self.session_id = None
         if not session_id:
             return
 
@@ -381,7 +391,9 @@ class MCPClient:
             if not isinstance(result, dict):
                 raise MCPError("tools/call returned an invalid result")
             chunks: list[str] = []
-            for item in result.get("content", []):
+            raw_content = result.get("content")
+            items = raw_content if isinstance(raw_content, list) else []
+            for item in items:
                 if isinstance(item, dict) and item.get("type") == "text":
                     chunks.append(str(item.get("text", "")))
                 elif isinstance(item, dict) and not self._warned_non_text:

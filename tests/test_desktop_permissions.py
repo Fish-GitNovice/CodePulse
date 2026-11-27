@@ -307,3 +307,84 @@ def test_opening_a_project_with_pending_policy_opens_the_review(app, tmp_path, m
         w.close()
         w.deleteLater()
         app.processEvents()
+
+
+def test_permission_selector_stays_clickable_and_syncs_mode_while_busy(window, app, monkeypatch):
+    import asyncio
+    import threading
+    import time
+    from codepulse.desktop.shell import desktop_loop
+    from codepulse.permission import PermissionEngine
+
+    started = threading.Event()
+    release = threading.Event()
+    modes_seen = []
+
+    class PausingAgent:
+        def __init__(self, *args, permission_engine, **kwargs):
+            self.permission_engine = permission_engine
+
+        async def run(self, conv):
+            modes_seen.append(self.permission_engine.mode)
+            started.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            modes_seen.append(self.permission_engine.mode)
+            conv.add_assistant("完成")
+            yield SimpleNamespace(text="完成", tool=None, notice=None, err=None)
+
+    monkeypatch.setattr(desktop_loop, "Agent", PausingAgent)
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
+    monkeypatch.setattr(
+        desktop_loop,
+        "PermissionEngine",
+        lambda cwd, **kwargs: PermissionEngine(cwd, user_dir=window.project / "test-home", **kwargs),
+    )
+
+    selector = window.permission_menu
+    selector.setCurrentIndex(1)
+    assert window.permission_mode == "bypassPermissions"
+
+    window.input.setPlainText("运行中切换权限")
+    window.send()
+    assert started.wait(timeout=5)
+    app.processEvents()
+    assert window.busy
+    assert selector.isEnabled()
+
+    # 运行中点权限按钮必须能弹出菜单，并支持关闭完全访问。
+    QTest.mouseClick(selector, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    assert selector.popup is not None and selector.popup.isVisible()
+    assert selector.popup.switch.isChecked()
+    QTest.mouseClick(selector.popup.switch, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    assert window.permission_mode == selector.currentData() == "default"
+    assert desktop_panels.load_window_preferences(
+        window.project, 1, settings=window._settings
+    ).permission_mode == "default"
+
+    # 运行中再次开启完全访问仍需走确认框，确认后同步到本轮权限引擎。
+    QTest.mouseClick(selector.popup.switch, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    dialog = selector.confirmation_dialog
+    assert dialog is not None and dialog.isVisible()
+    dialog.acknowledgement.setChecked(True)
+    dialog.allow_button.click()
+    app.processEvents()
+    assert window.permission_mode == selector.currentData() == "bypassPermissions"
+
+    # 再切回默认权限后放行本轮结束，验证运行中的 PermissionEngine 已同步到最新档位。
+    selector.showPopup()
+    app.processEvents()
+    QTest.mouseClick(selector.popup.switch, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    selector.popup.close()
+    release.set()
+
+    deadline = time.monotonic() + 5
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(0.01)
+        app.processEvents()
+    assert not window.busy
+    assert modes_seen == ["bypassPermissions", "default"]

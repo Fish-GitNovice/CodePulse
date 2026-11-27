@@ -15,6 +15,7 @@ glob 又分两种场景：Bash / glob / grep 这类「命令串」字段走整�
 from __future__ import annotations
 
 import fnmatch
+from functools import lru_cache
 import os
 import re
 from dataclasses import dataclass
@@ -34,14 +35,10 @@ def match_command(pattern: str, value: str) -> bool:
     return fnmatch.fnmatchcase(value, pattern)
 
 
-def match_path(pattern: str, value: str) -> bool:
-    """段感知 glob：`*` 不跨 `/`，`**/` 匹配任意层级目录。
-
-    与 tool/search.matches 是两套**有意的**相近实现（搜索侧多宽容 `a/**`
-    匹配 `a` 本身）。权限侧的语义改动只影响放行口径，不能顺手"对齐"搜索侧。
-    """
-    pattern = pattern.replace("\\", "/")
-    value = value.replace("\\", "/")
+@lru_cache(maxsize=512)
+def _compile_path_regex(pattern: str, flags: int) -> re.Pattern[str]:
+    # 折叠连续的 **/ 段：多段连续与单段匹配同构，避免在非命中长路径上触发指数级回溯。
+    pattern = re.sub(r"(?:\*\*/){2,}", "**/", pattern.replace("\\", "/"))
     expression = ""
     index = 0
     while index < len(pattern):
@@ -61,7 +58,17 @@ def match_path(pattern: str, value: str) -> bool:
         else:
             expression += re.escape(char)
         index += 1
-    return re.fullmatch(expression, value, re.I if os.name == "nt" else 0) is not None
+    return re.compile(rf"\A(?:{expression})\Z", flags)
+
+
+def match_path(pattern: str, value: str) -> bool:
+    """段感知 glob：`*` 不跨 `/`，`**/` 匹配任意层级目录。
+
+    与 tool/search.matches 是两套**有意的**相近实现（搜索侧多宽容 `a/**`
+    匹配 `a` 本身）。权限侧的语义改动只影响放行口径，不能顺手"对齐"搜索侧。
+    """
+    flags = re.I if os.name == "nt" else 0
+    return _compile_path_regex(pattern, flags).match(value.replace("\\", "/")) is not None
 
 
 @dataclass(frozen=True)

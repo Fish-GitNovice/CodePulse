@@ -22,22 +22,31 @@ from .child_env import filtered_environment
 
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
     if process.returncode is None:
-        killer = await asyncio.create_subprocess_exec(
-            'taskkill', '/PID', str(process.pid), '/T', '/F',
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
         try:
-            await asyncio.wait_for(killer.wait(), 5)
-        except TimeoutError:
-            killer.kill()
-            await killer.wait()
+            killer = await asyncio.create_subprocess_exec(
+                'taskkill', '/PID', str(process.pid), '/T', '/F',
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                await asyncio.wait_for(killer.wait(), 5)
+            except TimeoutError:
+                try:
+                    killer.kill()
+                    await asyncio.wait_for(killer.wait(), 5)
+                except (OSError, TimeoutError):
+                    pass
+        except OSError:
+            pass
         if process.returncode is None:
             try:
                 process.kill()
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError, OSError):
                 pass
-        await asyncio.wait_for(process.wait(), 5)
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except TimeoutError:
+            pass
 
 
 def _publish(image_path: Path, target: Path) -> list[int]:

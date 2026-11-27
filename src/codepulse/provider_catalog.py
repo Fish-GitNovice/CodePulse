@@ -300,10 +300,9 @@ PROVIDERS: dict[str, ProviderPreset] = {
         vendor="Alibaba",
         name_prefix="通义千问",
         models={
-            # 同一端点上的模型识图能力不一致：qwen3.6-flash 实测可用，而
-            # deepseek-v4-flash-0731 会忽略图片并让请求长时间无输出。只给
-            # 已验证的模型声明 vision，其余模型按「未声明」处理，不暴露
-            # read_image。
+            # 同一端点上的模型识图能力不一致：qwen3.6-flash 与 deepseek-v4.1-flash 实测可用，
+            # 而旧版 deepseek-v4-flash-0731 会忽略图片并让请求长时间无输出。只给已验证的
+            # 模型声明 vision，其余模型按「未声明」处理，不暴露 read_image。
             # qwen3.6 是混合思考模型，思考默认开启（enable_thinking），所以这里
             # 声明 thinking：否则用户在设置里勾"开启思考"会被当成无效配置忽略。
             "qwen3.6-flash": ModelPreset(
@@ -312,12 +311,23 @@ PROVIDERS: dict[str, ProviderPreset] = {
                 recommended=True,
                 order=10,
             ),
+            "qwen3.7-flash": ModelPreset(
+                capabilities=frozenset({CAP_VISION, CAP_THINKING}),
+                display_name="Qwen3.7-Flash",
+                order=15,
+            ),
             "deepseek-v4.1-flash": ModelPreset(
                 context_window=1_000_000,
-                capabilities=frozenset({CAP_JSON_MODE, CAP_THINKING}),
+                capabilities=frozenset({CAP_VISION, CAP_JSON_MODE, CAP_THINKING}),
                 display_name="DeepSeek-V4.1-Flash",
                 reasoning=ReasoningPreset("high", ("low", "high", "max"), can_disable_thinking=True),
                 order=20,
+            ),
+            "deepseek-v4-pro": ModelPreset(
+                capabilities=frozenset({CAP_JSON_MODE, CAP_THINKING}),
+                display_name="DeepSeek-V4-Pro",
+                reasoning=ReasoningPreset("high", ("low", "high", "max"), can_disable_thinking=True),
+                order=25,
             ),
         },
     ),
@@ -363,6 +373,7 @@ PROVIDERS: dict[str, ProviderPreset] = {
         protocol="openai-compat",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
         api_key_env="GEMINI_API_KEY",
+        capabilities=frozenset({CAP_VISION, CAP_THINKING}),
         group="standard",
         order=80,
         icon="gemini",

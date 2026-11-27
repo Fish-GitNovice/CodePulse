@@ -308,3 +308,42 @@ def test_bing_search_decodes_source_redirect_and_ignores_navigation():
     parser = web.BingResults()
     parser.feed(f'<a href="https://example.com/navigation">navigation</a><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u={encoded}">天气预报</a></h2><p>明日预报</p></li>')
     assert parser.results == [{'title':'天气预报','url':url,'snippet':'明日预报','published_at':''}]
+
+
+def test_web_fetch_extracts_page_images_and_reads_direct_public_images(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+
+    # 1. HTML pages expose resolved public image URLs while skipping tiny icons & data URIs.
+    async def fetch_html(url):
+        html = (
+            '<head><title>PvZ Wiki</title>'
+            '<meta property="og:image" content="/images/day-1-1.png"></head>'
+            '<body><p>前院白天关卡说明</p>'
+            '<img src="/images/pixel.png" width="16" height="16" alt="tiny">'
+            '<img data-src="https://cdn.example.com/pvz-lawn.jpg" alt="前院草坪">'
+            '<img src="data:image/png;base64,AA==" alt="inline"></body>'
+        )
+        return url, html, "text/html; charset=utf-8"
+
+    monkeypatch.setattr(web, "fetch_public_page", fetch_html)
+    res_html = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://wiki.example.com/pvz"}))
+    assert not res_html.is_error, res_html.content
+    doc = json.loads(res_html.content)
+    urls = [item["url"] for item in doc["images"]]
+    assert urls == ["https://wiki.example.com/images/day-1-1.png", "https://cdn.example.com/pvz-lawn.jpg"]
+
+    # 2. Direct public image URLs return decoded metadata + ImageBlock for vision-capable models.
+    buf = BytesIO()
+    Image.new("RGB", (320, 200), (80, 180, 60)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    monkeypatch.setattr(web, "fetch_public_page", web._DEFAULT_FETCH_PUBLIC_PAGE)
+    async def fetch_img(url):
+        return url, png_bytes, "image/png", "utf-8"
+    monkeypatch.setattr(web, "fetch_public_resource", fetch_img)
+    res_img = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://cdn.example.com/day-1-1.png"}))
+    assert not res_img.is_error, res_img.content
+    assert res_img.image is not None and res_img.image.media_type == "image/png"
+    meta = json.loads(res_img.content)
+    assert meta["width"] == 320 and meta["height"] == 200 and meta["bytes"] == len(png_bytes)

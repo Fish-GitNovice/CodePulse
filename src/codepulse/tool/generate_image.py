@@ -32,7 +32,8 @@ class GenerateImage(BaseTool):
                         prompt="完整的画面描述，包含主体、风格、构图和用途；画面文字只适合少量装饰性字样（标题、招牌），"
                                "多段正文画不准，不要放进画面",
                         path="新图片保存路径，如 public/images/hero.png，必须带 .png/.jpg/.jpeg/.webp 扩展名",
-                        size="可选：服务支持的宽x高，如 1536x1024，或 auto；省略时使用生图设置")
+                        size="可选：服务支持的宽x高，如 1536x1024、1280x768、1024x1024，或 auto；"
+                             "启用 MOSS 预设时宽高必须为 16 的倍数（横图推荐直接传 preset='wide'，方图可省略 size）")
     parameters["properties"]["preset"] = {
         "type": "string", "enum": ["draft", "fast", "best", "ultra", "wide", "portrait"],
         "description": "可选的 MOSS 图片预设；仅在设置中启用 MOSS 预设后使用，省略时沿用设置。"}
@@ -45,6 +46,23 @@ class GenerateImage(BaseTool):
         self.config_path = config_path
         self.user_config = None
         self.fallback_config = None
+
+    def is_configured(self) -> bool:
+        """Return whether an image-generation backend (API or ComfyUI) is configured on disk."""
+        from ..image_generation import image_config_path, image_config_paths, load_image_config
+        try:
+            if self.config_path:
+                config_path = self.config_path
+                fallbacks: list[Path] = []
+            else:
+                candidates = image_config_paths(self.cwd, user_config=self.user_config,
+                                                fallback=self.fallback_config)
+                config_path = image_config_path(self.cwd, user_config=self.user_config,
+                                                fallback=self.fallback_config)
+                fallbacks = [item for item in candidates if item != config_path]
+            return bool(load_image_config(config_path, project_root=self.cwd, fallbacks=fallbacks).configured)
+        except (ConfigError, OSError, ValueError):
+            return False
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         # 生图是低频重操作，真正的网络栈（image_generation → httpx）推迟到这里：

@@ -744,30 +744,35 @@ class CodePulseApp(SessionHost, App):
     async def _consume_team_messages(self) -> None:
         while True:
             await asyncio.sleep(0.5)
-            members = [m for t in self.team_mgr.list() for m in t.members.values() if m.name != "lead" and m.status != "stopped"]
-            self.query_one("#team-status", Static).update(f"● {len(members)} teammate(s) · {sum(m.active for m in members)} running" if members else "")
-            if self.stream_task is not None or self.compacting or self._session_closing or self.provider is None:
-                continue  # leave messages unread until the lead can safely resume
-            messages = self.team_mgr.drain_leads()
-            if not messages:
-                continue
-            self.conversation.add_user("\n".join(messages))
-            self.query_one("#log", Transcript).write(assistant_block("[团队] 收到队员消息，Lead 正在处理。"))
-            # Completion resumes the lead without submitting or clearing user drafts.
-            if self.stream_task is None and self.provider is not None and not self._session_closing:
-                self.turn_mode = PlanMode.PLAN if self.plan_mode else PlanMode.NORMAL
-                self.turn_start = time.monotonic()
-                self.turn_iteration = 0
-                self.first_output_at = None
-                self.turn_input_tokens = self.turn_output_tokens = 0
-                self._tool_started_at.clear()
-                self.query_one("#log", Transcript).begin_stream()
-                self.cur_reply = ""
-                self.frame_index = 0
-                self.input_tokens = self.output_tokens = self.cache_read = self.cache_write = 0
-                self.stream_task = asyncio.create_task(consume_stream(self))
-                self.refresh_timer = self.set_interval(0.1, lambda: tick(self))
-                self.refresh_streaming_view()
+            try:
+                members = [m for t in self.team_mgr.list() for m in t.members.values() if m.name != "lead" and m.status != "stopped"]
+                self.query_one("#team-status", Static).update(f"● {len(members)} teammate(s) · {sum(m.active for m in members)} running" if members else "")
+                if self.stream_task is not None or self.compacting or self._session_closing or self.provider is None:
+                    continue  # leave messages unread until the lead can safely resume
+                messages = self.team_mgr.drain_leads()
+                if not messages:
+                    continue
+                self.conversation.add_user("\n".join(messages))
+                self.query_one("#log", Transcript).write(assistant_block("[团队] 收到队员消息，Lead 正在处理。"))
+                # Completion resumes the lead without submitting or clearing user drafts.
+                if self.stream_task is None and self.provider is not None and not self._session_closing:
+                    self.turn_mode = PlanMode.PLAN if self.plan_mode else PlanMode.NORMAL
+                    self.turn_start = time.monotonic()
+                    self.turn_iteration = 0
+                    self.first_output_at = None
+                    self.turn_input_tokens = self.turn_output_tokens = 0
+                    self._tool_started_at.clear()
+                    self.query_one("#log", Transcript).begin_stream()
+                    self.cur_reply = ""
+                    self.frame_index = 0
+                    self.input_tokens = self.output_tokens = self.cache_read = self.cache_write = 0
+                    self.stream_task = asyncio.create_task(consume_stream(self))
+                    self.refresh_timer = self.set_interval(0.1, lambda: tick(self))
+                    self.refresh_streaming_view()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[team] warning: 团队消息消费异常：{exc}", file=sys.stderr)
 
     def subagent_host(self) -> SubAgentHost | None:
         """给子 Agent 的可共享基础设施；模型未就绪时返回 None。"""
@@ -785,14 +790,16 @@ class CodePulseApp(SessionHost, App):
             file_history=self.file_history,
             max_iterations=self.preferences.max_iterations,
             provider_factory=self._provider_for_model,
+            summary_provider=getattr(self, "summary_provider", None),
         )
 
     def _provider_for_model(self, model: str) -> Provider | None:
-        """按角色定义里的 model 新建 provider；拿不到配置就返回 None。"""
+        """按角色定义里的 model 新建 provider；拿不到配置或跨协议档位别名时返回 None（沿用父 provider）。"""
         if not model or not self.providers:
             return None
         index = min(max(self.current_provider_index, 0), len(self.providers) - 1)
-        return new_provider(self.providers[index].for_model(model))
+        switched = self.providers[index].for_subagent_model(model)
+        return new_provider(switched) if switched is not None else None
 
     def list_agents(self) -> list[AgentSummary]:
         if self.subagent_catalog is None:
@@ -1030,7 +1037,10 @@ class CodePulseApp(SessionHost, App):
             self._background_tasks.add(automation_start)
             automation_start.add_done_callback(self._background_tasks.discard)
         self.query_one("#input", InputArea).load_history(prompt_history.load(Path(self.cwd) / ".codepulse"))
-        self.memory_manager.rebuild_index()
+        try:
+            self.memory_manager.rebuild_index()
+        except OSError as exc:
+            print(f"[memory] warning: 无法重建记忆索引：{exc}", file=sys.stderr)
         cleanup = asyncio.create_task(asyncio.to_thread(sessions.clean_expired_sessions, self.cwd, current_session=self.context_runtime.session_id))
         self._background_tasks.add(cleanup)
         cleanup.add_done_callback(self._background_tasks.discard)
@@ -1573,6 +1583,9 @@ class CodePulseApp(SessionHost, App):
                 # 压缩必须真的变小才替换；否则如实说明，别报"已压缩"。
                 self.query_one("#log", Transcript).write(assistant_block(f"未压缩：{manager.last_error or '压缩未产生更小的上下文。'}"))
                 return
+            reader = self.registry.get("read")
+            if hasattr(reader, "clear_read_cache"):
+                reader.clear_read_cache()
             after = self.conversation.estimate_tokens()
             self.query_one("#log", Transcript).write(assistant_block(f"已压缩上下文：约 {before:,} → {after:,} tokens。"))
             self._save_session()
@@ -1657,7 +1670,7 @@ class CodePulseApp(SessionHost, App):
             show_thinking=values.show_thinking,
             stream_animation=values.stream_animation,
         )
-        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
+        self._save_preferences()
         self.permission_engine.set_mode(values.permission_mode)
         self._persist_permission_default(values.permission_mode)
         self.plan_mode = values.permission_mode == "plan"
@@ -1818,8 +1831,11 @@ class CodePulseApp(SessionHost, App):
         self.session_title = ""
         self.session_controller.bind(self.cwd, self.conversation,
                                      active_skills=self.active_skills, hook_engine=self.hook_engine)
-        # 新会话清空 Hook 的会话级状态：待注入提醒 + only_once 标记。
+        # 新会话清空 Hook 的会话级状态与已读文件缓存：旧会话读过的文件不在新上下文里。
         self.context_runtime.reset_for_new_session()
+        reader = self.registry.get("read")
+        if hasattr(reader, "clear_read_cache"):
+            reader.clear_read_cache()
         self.turn_count = 0
         self.total_input_tokens = self.total_output_tokens = 0
 
@@ -1857,6 +1873,9 @@ class CodePulseApp(SessionHost, App):
         self.session_controller.bind(self.cwd, conversation, meta.session_id,
                                      active_skills=self.active_skills, hook_engine=self.hook_engine)
         self.context_runtime.reset_for_new_session()
+        reader = self.registry.get("read")
+        if hasattr(reader, "clear_read_cache"):
+            reader.clear_read_cache()
         self.turn_count = 0
         try:
             self._ensure_writer()
@@ -2329,10 +2348,16 @@ class CodePulseApp(SessionHost, App):
         # 用 replace 只改权限字段：手工重建 Preferences 时漏掉能力模式，会把用户
         # 选的性能挡位悄悄打回默认档（终端版早期的坑，桌面端同样要避免）。
         self.preferences = replace(self.preferences, permission_mode=mode)
-        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
+        self._save_preferences()
         self._persist_permission_default(mode)
         self._refresh_statusbar()
         self._flash_permission_strip()
+
+    def _save_preferences(self) -> None:
+        try:
+            save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
+        except OSError as exc:
+            print(f"[preferences] warning: 无法保存偏好设置：{exc}", file=sys.stderr)
 
     def _persist_permission_default(self, mode: str) -> None:
         """把默认权限写进用户级 permissions.yaml（项目文件不携带该意图）。"""
@@ -2445,7 +2470,7 @@ class CodePulseApp(SessionHost, App):
         """切换性能挡位：写偏好 + 落盘 + 同步提示词与 token 预算 + 刷新可视化。"""
         self.capability_mode = normalize_capability(mode)
         self.preferences = replace(self.preferences, capability_mode=self.capability_mode)
-        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
+        self._save_preferences()
         self._apply_capability_budget()
         self._render_capability()
         self._refresh_statusbar()
@@ -2614,7 +2639,7 @@ class CodePulseApp(SessionHost, App):
         if clear_history:
             self._clear_and_new_session()
         self.preferences = replace(self.preferences, provider_index=index)
-        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
+        self._save_preferences()
         self._setup_provider(index)
         config = self.providers[index]
         self.query_one("#log", Transcript).write(

@@ -62,13 +62,26 @@ def matches(path: str, pattern: str) -> bool:
     必须两边一起评估，避免搜索口径与权限口径漂移。
     """
     parts = path.replace("\\", "/").split("/")
-    patterns = pattern.replace("\\", "/").removeprefix("./").split("/")
+    patterns: list[str] = []
+    for segment in pattern.replace("\\", "/").removeprefix("./").split("/"):
+        if segment == "**" and patterns and patterns[-1] == "**":
+            continue
+        patterns.append(segment)
+    memo: dict[tuple[int, int], bool] = {}
+
     def match(i: int, j: int) -> bool:
+        state = (i, j)
+        cached = memo.get(state)
+        if cached is not None:
+            return cached
         if j == len(patterns):
-            return i == len(parts)
-        if patterns[j] == "**":
-            return match(i, j + 1) or (i < len(parts) and match(i + 1, j))
-        return i < len(parts) and fnmatch.fnmatch(parts[i], patterns[j]) and match(i + 1, j + 1)
+            matched = i == len(parts)
+        elif patterns[j] == "**":
+            matched = match(i, j + 1) or (i < len(parts) and match(i + 1, j))
+        else:
+            matched = i < len(parts) and fnmatch.fnmatch(parts[i], patterns[j]) and match(i + 1, j + 1)
+        memo[state] = matched
+        return matched
     return match(0, 0)
 
 
@@ -96,7 +109,13 @@ def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path
     同一套名单，见 permission.rule.secret_file_name）。
     """
     for candidate in _iter_paths(root, budget=budget):
-        if secret_file_name(str(candidate)) is None:
+        if secret_file_name(str(candidate)) is not None:
+            continue
+        try:
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        if secret_file_name(str(resolved)) is None:
             yield candidate
 
 

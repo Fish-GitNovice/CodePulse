@@ -9,6 +9,7 @@ from .base import BaseTool, Result, schema
 from .ctx import cwd_from_ctx
 from ..process_guard import check_process_command, ProcessProtectionError
 from ..permission.blacklist import dangerous_command_reason
+from ..secret_guard import redact_with_notice
 
 
 def validate_terminal(args: dict[str, Any]) -> None:
@@ -64,5 +65,8 @@ class TerminalScreenshot(BaseTool):
             return Result(reason, True, 'dangerous_command')
         from ..terminal_capture import capture_terminal
         payload = await capture_terminal(args, cwd_from_ctx() or str(self.cwd), target)
+        for key in ('stdout', 'stderr'):
+            if isinstance(payload.get(key), str):
+                payload[key] = redact_with_notice(payload[key])
         code = payload.pop('code', 'ok')
         return Result(json.dumps(payload, ensure_ascii=False), code != 'ok', code)
