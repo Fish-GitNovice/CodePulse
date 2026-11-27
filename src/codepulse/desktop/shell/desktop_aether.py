@@ -9,7 +9,7 @@ from pathlib import Path
 from codepulse.desktop import ASSETS
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
@@ -1389,13 +1389,25 @@ def refresh_navigation(n):
         "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }"
         "QScrollArea#navigationScroll { background:transparent; border:0; }"
         "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }")
+    dpr = w.devicePixelRatioF()
     for button in w.navigation_sidebar.findChildren(QPushButton):
         name = button.property("navigationGlyph")
         if name:
             tool = button.objectName() == "sideTool"
-            size = 14 if tool else 16
-            button.setIcon(glyph(name, theme.token("muted" if tool else "ink_soft"), w.devicePixelRatioF(), size=size))
-            button.setIconSize(QSize(size, size))
+            if tool and name == "plus":
+                # 与空间行尾的「+」（ProjectRow.NEW_GLYPH = 17, ink_soft / hover ink）保持同款。
+                from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
+                size = ProjectRow.NEW_GLYPH
+                mark = QIcon()
+                for scale in dict.fromkeys((round(max(1.0, dpr), 3), 1.0, 1.25, 1.5, 2.0)):
+                    mark.addPixmap(icon_pixmap(name, theme.token("ink_soft"), scale, size), QIcon.Mode.Normal)
+                    mark.addPixmap(icon_pixmap(name, theme.token("ink"), scale, size), QIcon.Mode.Active)
+                button.setIcon(mark)
+                button.setIconSize(QSize(size, size))
+            else:
+                size = 14 if tool else 16
+                button.setIcon(glyph(name, theme.token("muted" if tool else "ink_soft"), dpr, size=size))
+                button.setIconSize(QSize(size, size))
     w.side_toggle.setIcon(glyph("tree", theme.token("muted"), w.devicePixelRatioF(), size=18))
     w.side_toggle.setIconSize(QSize(18, 18))
 

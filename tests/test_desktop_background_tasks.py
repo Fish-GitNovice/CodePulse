@@ -331,3 +331,44 @@ def test_detail_output_uses_reveal_scrollbars_and_keeps_horizontal_origin(window
     assert pump(window, lambda: "check.js" in detail.output.toPlainText(), timeout=20)
     assert detail.output.horizontalScrollBar().value() == 0
     hub.cancel(view.terminal_id)
+
+
+def test_open_workspace_and_background_detail_refresh_styles_on_theme_switch(window, hub):
+    """Switching from dark to light while the workspace is open must refresh all child style_widget rules."""
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    original = theme.current()
+    view = start_task(hub, window, description="切主题验证")
+    try:
+        window.show()
+        window.apply_theme(theme.DARK, smooth=False)
+        window.file_workspace.open_background_task(view.terminal_id)
+        QApplication.processEvents()
+        workspace = window.file_workspace
+        detail = workspace._background_pages[view.terminal_id]
+        assert workspace.isVisible()
+
+        dark_hover = theme.token("hover")
+        dark_code_bg = theme.token("code_bg")
+        assert dark_hover in workspace.open_button.styleSheet()
+        assert dark_hover in workspace.expand_button.styleSheet()
+        assert dark_code_bg in detail.output.styleSheet()
+
+        window.apply_theme(theme.LIGHT, smooth=False)
+        QApplication.processEvents()
+
+        light_hover = theme.token("hover")
+        light_ink = theme.token("ink")
+        light_code_bg = theme.token("code_bg")
+        assert light_hover != dark_hover
+        assert light_code_bg != dark_code_bg
+        for btn in (workspace.open_button, workspace.expand_button, workspace.close_panel):
+            assert light_hover in btn.styleSheet()
+            assert dark_hover not in btn.styleSheet()
+        assert light_ink in detail.title.styleSheet()
+        assert light_code_bg in detail.output.styleSheet()
+        assert dark_code_bg not in detail.output.styleSheet()
+    finally:
+        hub.cancel(view.terminal_id)
+        window.apply_theme(original, smooth=False)
+        QApplication.processEvents()

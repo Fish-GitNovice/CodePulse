@@ -153,5 +153,9 @@ class TranscriptWheelScroll(SmoothWheelScroll):
     """Short wheel easing for chat; drag, keyboard and touchpad input remain direct."""
 
     def _before_start(self):
-        self.view.follow_bottom = False
-        self.view._scroll_timer.stop()
+        # Only upward scrolling intends to leave bottom-follow mode. Scrolling
+        # downward near the bottom while streaming must not turn follow_bottom
+        # off and let the next stream frame cancel the downward motion.
+        if self.target < self.start:
+            self.view.follow_bottom = False
+            self.view._scroll_timer.stop()

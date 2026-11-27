@@ -566,11 +566,42 @@ def test_wrapped_inline_code_pills_leave_split_edges_open(window, qapp):
     # First slice's right cut edge keeps interior fill color rather than closing a border line.
     first_slice, second_slice = rects[0], rects[-1]
     mid_y_1 = round(first_slice.center().y() * scale)
-    mid_y_2 = round(second_slice.center().y() * scale)
     interior_1 = capture.pixelColor(round((first_slice.right() - 2.5) * scale), mid_y_1)
     right_cut_1 = capture.pixelColor(round((first_slice.right() - 0.6) * scale), mid_y_1)
     assert right_cut_1 == interior_1
-    interior_2 = capture.pixelColor(round((second_slice.left() + 2.5) * scale), mid_y_2)
-    left_cut_2 = capture.pixelColor(round((second_slice.left() + 0.6) * scale), mid_y_2)
+    # Second slice starts at the left wrap edge with glyphs right beside x=0;
+    # sample the lower fill band (clear of glyph ink) to verify no left border closes it.
+    clear_y_2 = round((second_slice.bottom() - 2.0) * scale)
+    interior_2 = capture.pixelColor(round((second_slice.left() + 2.5) * scale), clear_y_2)
+    left_cut_2 = capture.pixelColor(round((second_slice.left() + 0.5) * scale), clear_y_2)
     assert left_cut_2 == interior_2
+    assert_body_fits(row)
+
+
+def test_line_leading_complete_code_pill_keeps_closed_left_border(window, qapp):
+    """行首完整的单行代码芯片（无折行）左右两边都应完整闭合，不被视口左缘裁出缺口。"""
+    source = '```text\n"C:\\Users\\admin\\AppData\\Roaming\\npm\\figma-developer-mcp.cmd" --stdio\n```\n'
+    row = window._start_message("assistant", source)
+    row.set_width(720)
+    settle(qapp)
+    assert len(row.body._inline_codes) == 1
+    begin, end = row.body._inline_codes[0]
+    rects = row.body._inline_code_span_rects(
+        begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+    )
+    assert len(rects) == 1
+    pill = rects[0]
+    assert pill.left() >= 0.0
+    capture = row.body.viewport().grab().toImage()
+    scale = capture.devicePixelRatio()
+    mid_y = round(pill.center().y() * scale)
+    # `paint_surface` snaps outer edges to device pixels and draws a 1px inside stroke.
+    left_x = int(pill.left() * scale)
+    right_x = max(left_x + 2, int(pill.right() * scale + 0.999) - 1)
+    interior = capture.pixelColor(left_x + max(2, round(3.0 * scale)), mid_y)
+    left_edge = capture.pixelColor(left_x, mid_y)
+    right_edge = capture.pixelColor(right_x, mid_y)
+    assert left_edge != interior
+    assert right_edge != interior
+    assert left_edge == right_edge
     assert_body_fits(row)

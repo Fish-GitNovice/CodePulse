@@ -655,6 +655,14 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                     if not (next_ch.isspace() or next_ch in "（《「『【"):
                         right = min(right, origin.x() + max(x0, x1) + 0.6)
                 width = max(1., right - left)
+            # Keep pill borders inside the paintable viewport so a span starting
+            # at column 0 or ending at the right wrap edge never loses its rounded cap.
+            right = left + width
+            left = max(0.0, left)
+            viewport_w = float(self.viewport().width())
+            if viewport_w > 0 and self.horizontalScrollBar().maximum() == 0:
+                right = min(viewport_w, max(left + 1.0, right))
+            width = max(1.0, right - left)
             # 垂直：以墨迹自己的中线为锚，芯片上下各留 pad_y。
             # 不能用行盒居中——行盒比拉丁字形高出一大截，会把芯片顶到
             # 中文字缝里去。所以先算墨迹在文档坐标里的上下沿，再对称外扩。
@@ -863,6 +871,39 @@ class ContentHitButton(ui.KeyboardFocusMixin, QPushButton):
         return super().event(event)
 
 
+_ROW_OPTICAL_CACHE: dict[str, tuple[float, float, float, float]] = {}
+
+
+def _row_optical_metrics(font: QFont) -> tuple[float, float, float, float]:
+    """Cached ``(line_height, ascent, glyph_mid_from_baseline, visual_shift)`` for mixed CJK/Latin rows."""
+    key = font.key()
+    cached = _ROW_OPTICAL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    layout = QTextLayout("已查看图像", font)
+    layout.beginLayout()
+    line = layout.createLine()
+    layout.endLayout()
+    metrics = QFontMetricsF(font)
+    line_height = line.height() if line.isValid() else metrics.height()
+    ascent = line.ascent() if line.isValid() else metrics.ascent()
+    bounds = [run.rawFont().boundingRect(g) for run in layout.glyphRuns() for g in run.glyphIndexes()]
+    if bounds:
+        glyph_mid = (min(b.top() for b in bounds) + max(b.bottom() for b in bounds)) / 2.0
+    else:
+        glyph_mid = -metrics.capHeight() / 2.0
+    result = (line_height, ascent, glyph_mid, typography.visual_centre_shift(font))
+    _ROW_OPTICAL_CACHE[key] = result
+    return result
+
+
+def _row_optical_center_y(font: QFont, height: float) -> float:
+    """Visual vertical midpoint of text painted by ``draw_text_centred`` inside ``height``."""
+    line_height, ascent, glyph_mid, shift = _row_optical_metrics(font)
+    box_top = max(0.0, (height - line_height) / 2.0)
+    return box_top + ascent - shift + glyph_mid
+
+
 class RowTitle(ContentHitButton):
     """工具行标题：统一中性灰，文件链接和统计紧跟动作。
 
@@ -906,7 +947,11 @@ class RowTitle(ContentHitButton):
         theme.style_widget(self,
             "QPushButton { text-align:left; padding:0; border:none; background:transparent;"
             f" font-family:{typography.font_css(family)}; font-size:{size}px; font-weight:400; }}")
-        self.setFixedHeight(max(20, self.fontMetrics().height() + 2))
+        line_height = math.ceil(_row_optical_metrics(self.verb_font)[0])
+        self.setFixedHeight(max(20, self.fontMetrics().height() + 2, line_height + 2))
+        parent = self.parentWidget()
+        if isinstance(parent, ToolRecord):
+            parent._sync_glyph_alignment()
         self._fit_inline_suffix()
         self._sync_tooltip()
         self.updateGeometry()
@@ -1047,7 +1092,8 @@ class RowTitle(ContentHitButton):
                 painter.setPen(ink)
                 typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
             if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
-                ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + 10, self.width()-6), self.height()/2), size=3.2,
+                center_y = _row_optical_center_y(self.verb_font, self.height())
+                ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + 10, self.width()-6), center_y), size=3.2,
                                 color=ink,
                                 direction="down" if self.opened else "right")
 
@@ -1367,6 +1413,15 @@ class ToolGlyph(QLabel):
         self._pixmap_env_key = None
         self._pulsing = False
         self._origin = 0.0
+        self._center_y = None
+
+    def set_row_alignment(self, row_height: int, center_y: float) -> None:
+        """Match sibling RowTitle height and align the 18x18 icon to its text midpoint."""
+        target_height = max(18, int(row_height))
+        if self.height() != target_height or self.width() != 18:
+            self.setFixedSize(18, target_height)
+        self._center_y = float(center_y)
+        self.update()
 
     def set_symbol(self, symbol, role):
         self._symbol, self._icon_role = symbol, role
@@ -1398,17 +1453,19 @@ class ToolGlyph(QLabel):
         if env_key != self._pixmap_env_key:
             self._refresh_pixmap()
         pixmap = self.pixmap()
-        if not self._pulsing or pixmap is None or pixmap.isNull():
+        if pixmap is None or pixmap.isNull():
             super().paintEvent(event)
             return
-        phase = ((time.monotonic()-self._origin)*1000 % self.PULSE_MS)/self.PULSE_MS
         ratio = self.devicePixelRatioF() or 1.0
         w, h = pixmap.width() / ratio, pixmap.height() / ratio
+        center_y = self._center_y if self._center_y is not None else self.height() / 2.0
         origin = QPointF(round((self.width() - w) / 2 * ratio) / ratio,
-                         round((self.height() - h) / 2 * ratio) / ratio)
+                         round((center_y - h / 2.0) * ratio) / ratio)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-            painter.setOpacity(0.35+0.65*(0.5-0.5*math.cos(phase*2*math.pi)))
+            if self._pulsing:
+                phase = ((time.monotonic()-self._origin)*1000 % self.PULSE_MS)/self.PULSE_MS
+                painter.setOpacity(0.35+0.65*(0.5-0.5*math.cos(phase*2*math.pi)))
             painter.drawPixmap(origin, pixmap)
 
 
@@ -1456,14 +1513,15 @@ class ToolRecord(QFrame):
         # 两个图标并排且基线不齐，是最刺眼的一处。
         self.dot = ToolGlyph(self)
         self.dot.setStyleSheet("background:transparent; border:0;")
-        header.addWidget(self.dot, 0)
+        header.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.toggle = RowTitle(self)
         self.toggle.setCheckable(True)
         self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle.toggled.connect(self._toggle)
         self.toggle.clicked.connect(self._user_toggle)
         self.toggle.fileActivated.connect(self._open_edited_file)
-        header.addWidget(self.toggle, 1)
+        header.addWidget(self.toggle, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._sync_glyph_alignment()
         self.stats = DiffStatsLabel()
         self.stats.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(self.stats, "background:transparent; border:none; color:@muted; font-size:13px;")
@@ -1497,6 +1555,13 @@ class ToolRecord(QFrame):
         layout.addWidget(self.details)
         self.details.hide()
         self.update_event(event)
+
+    def _sync_glyph_alignment(self):
+        toggle = getattr(self, 'toggle', None)
+        if toggle is None:
+            return
+        height = toggle.height()
+        self.dot.set_row_alignment(height, _row_optical_center_y(toggle.verb_font, height))
 
     def _toggle(self, checked):
         if checked and self._stats_deferred:
@@ -1943,13 +2008,14 @@ class ActivityDisclosure(ContentHitButton):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             ink = theme.token_color('activity_hover' if self._content_hover else 'activity_ink')
+            center_y = _row_optical_center_y(self.label_font, self.height())
             if self.leading_symbol:
                 from codepulse.desktop.workspace.desktop_workspace import ICONS, paint_icon
                 ICONS.setdefault('thought', '<ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(45 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-45 12 12)"/><circle cx="12" cy="12" r="1"/>')
                 paint_icon(painter, self.leading_symbol, ink.name(),
-                           QRectF(0, (self.height() - 18) / 2, 18, 18))
+                           QRectF(0, center_y - 9.0, 18, 18))
             if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
-                ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), self.height()/2), size=3,
+                ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), center_y), size=3,
                                 color=ink, direction="down" if self.isChecked() else "right")
             painter.setPen(ink)
             painter.setFont(self.label_font)
@@ -1960,7 +2026,7 @@ class ActivityDisclosure(ContentHitButton):
                 painter.save()
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(ink)
-                painter.drawEllipse(QPointF(trailing.left()-10, self.height()/2), 1.9, 1.9)
+                painter.drawEllipse(QPointF(trailing.left()-10, center_y), 1.9, 1.9)
                 painter.restore()
                 typography.draw_text_centred(painter, trailing, self.trailing)
             # 键盘焦点不再画虚线框：那圈点线读起来像"选中了一个调试面板"，
@@ -5285,12 +5351,25 @@ class ChatTranscript(QScrollArea):
                 continue
             self._freeze_live_row(message)
 
+    @staticmethod
+    def _is_inner_scrollable(browser) -> bool:
+        """Whether a child text widget scrolls independently inside a capped viewport.
+
+        Its ``cursorRect().y()`` shifts as its own scrollbar moves; anchoring the
+        outer transcript to such a cursor turns inner downward auto-scroll
+        (for example, live reasoning) into outer upward scrolling.
+        """
+        bar = browser.verticalScrollBar()
+        return (browser.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+                or (bar is not None and (bar.maximum() > bar.minimum() or bar.value() != 0)))
+
     def _reading_anchor(self):
         """Keep the visible text, rather than a stale pixel scroll value."""
         if self._reading_position is not None:
             reference, position, offset = self._reading_position
             widget = reference()
-            if widget is not None and isValid(widget) and widget.isVisible():
+            if (widget is not None and isValid(widget) and widget.isVisible()
+                    and (position is None or not self._is_inner_scrollable(widget))):
                 return widget, position, offset
             self._reading_position = None
         # Rows are ordered by y, so the first row that intersects the viewport
@@ -5306,12 +5385,20 @@ class ChatTranscript(QScrollArea):
                 browsers = [message.body] if message.body.isVisible() else []
             else:
                 browsers = message.findChildren(QTextBrowser) + message.findChildren(QPlainTextEdit)
-                browsers = [browser for browser in browsers if browser.isVisible()]
+                browsers = [browser for browser in browsers
+                            if browser.isVisible() and not self._is_inner_scrollable(browser)]
                 browsers.sort(key=lambda browser: browser.viewport().mapTo(self.viewport(), QPoint()).y())
             for browser in browsers:
+                if self._is_inner_scrollable(browser):
+                    continue
                 origin = browser.viewport().mapTo(self.viewport(), QPoint()).y()
                 if origin + browser.viewport().height() <= 0:
                     continue
+                if origin > 0 and top < 0:
+                    # The viewport top sits in non-document rows above this
+                    # browser (such as tool records or live reasoning). Anchor
+                    # the message row instead of jumping to a lower browser.
+                    break
                 cursor = browser.cursorForPosition(QPoint(0, max(0, -origin)))
                 offset = origin + browser.cursorRect(cursor).y()
                 self._reading_position = weakref.ref(browser), cursor.position(), offset
@@ -5325,13 +5412,24 @@ class ChatTranscript(QScrollArea):
         if anchor is None:
             return
         widget, position, offset = anchor
+        if not isValid(widget) or not widget.isVisible():
+            if self._reading_position is not None and self._reading_position[0]() is widget:
+                self._reading_position = None
+            return
         if position is None:
             y = widget.mapTo(self.content, QPoint()).y()
         else:
+            if self._is_inner_scrollable(widget):
+                if self._reading_position is not None and self._reading_position[0]() is widget:
+                    self._reading_position = None
+                return
             cursor = QTextCursor(widget.document())
             cursor.setPosition(min(position, widget.document().characterCount()-1))
             y = widget.viewport().mapTo(self.content, QPoint()).y() + widget.cursorRect(cursor).y()
-        self.verticalScrollBar().setValue(y-offset)
+        bar = self.verticalScrollBar()
+        target = max(bar.minimum(), min(bar.maximum(), round(y - offset)))
+        if bar.value() != target:
+            bar.setValue(target)
 
     @contextmanager
     def relayout_batch(self, *, anchor=None, changed=None):

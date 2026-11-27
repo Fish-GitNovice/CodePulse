@@ -310,3 +310,110 @@ def test_reveal_scroll_area_and_settings_use_smooth_wheel(qapp):
             widget.close()
             widget.deleteLater()
         qapp.processEvents()
+
+
+def test_live_reasoning_scroll_does_not_push_outer_transcript_upward(qapp):
+    """Inner auto-scroll of ActivityThought must never drift the outer transcript upward."""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.tool import Result
+
+    view = ChatTranscript()
+    view.resize(900, 600)
+    view.show()
+    try:
+        for i in range(6):
+            view.start_message('user', f'用户消息 {i}\n' + '内容 ' * 30)
+            msg = view.start_message('assistant', f'助手回复 {i}\n' + '正文 ' * 40)
+            msg.stream.flush()
+        QTest.qWait(30)
+
+        view.start_message('user', '请深度分析这个问题')
+        reply = view.start_message('assistant')
+        reply.set_generating(True)
+        view.start_activity(time.monotonic())
+        for i in range(20):
+            view.tool_event(ToolEvent(f't{i}', 'read', {'path': f'file_{i}.py'}, ToolPhase.END, Result('ok', False)))
+        reply.stream.flush()
+        for i in range(15):
+            view.reasoning(f'初始思考 {i}：检查代码结构...\n')
+            reply.stream.flush()
+        QTest.qWait(30)
+
+        bar = view.verticalScrollBar()
+        thought = next(iter(reply.activity._thought_rows.values()))
+        assert thought.browser is not None
+        assert thought.browser.verticalScrollBar().maximum() > 0
+
+        # Leave follow_bottom slightly above the bottom while tools sit at the
+        # top of the viewport and the live reasoning box sits below them.
+        bar.setValue(bar.maximum() - 40)
+        QTest.qWait(20)
+        assert not view.follow_bottom
+        before = bar.value()
+        inner_before = thought.browser.verticalScrollBar().value()
+        anchor = view._reading_anchor()
+        assert anchor is not None and anchor[0] is not thought.browser
+
+        for step in range(15):
+            view.reasoning(f'继续思考步骤 {step}：深入追踪状态...\n' * 3)
+            reply.stream.flush()
+        QTest.qWait(20)
+
+        assert thought.browser.verticalScrollBar().value() > inner_before + 300
+        assert not view.follow_bottom
+        assert abs(bar.value() - before) <= 1
+    finally:
+        view.close()
+        view.deleteLater()
+        qapp.processEvents()
+
+
+def test_downward_wheel_near_bottom_preserves_follow_mode_during_streaming(qapp):
+    """Scrolling downward near the bottom while streaming must not disable follow_bottom."""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.tool import Result
+
+    view = ChatTranscript()
+    view.resize(900, 600)
+    view.show()
+    try:
+        for i in range(6):
+            view.start_message('user', f'用户消息 {i}\n' + '内容 ' * 30)
+            msg = view.start_message('assistant', f'助手回复 {i}\n' + '正文 ' * 40)
+            msg.stream.flush()
+        QTest.qWait(30)
+
+        view.start_message('user', '继续分析')
+        reply = view.start_message('assistant')
+        reply.set_generating(True)
+        view.start_activity(time.monotonic())
+        for i in range(20):
+            view.tool_event(ToolEvent(f'd{i}', 'read', {'path': f'mod_{i}.py'}, ToolPhase.END, Result('ok', False)))
+        reply.stream.flush()
+        for i in range(15):
+            view.reasoning(f'思考 {i}...\n')
+            reply.stream.flush()
+        QTest.qWait(30)
+
+        bar = view.verticalScrollBar()
+        view._scroll_timer.stop()
+        bar.setValue(bar.maximum() - 10)
+        assert bar.value() < bar.maximum()
+        assert view.follow_bottom
+
+        assert wheel(view.viewport(), view.viewport().rect().center(), angle=-120)
+        assert view.follow_bottom
+
+        for step in range(10):
+            view.reasoning(f'更多思考 {step}...\n' * 4)
+            reply.stream.flush()
+        QTest.qWait(30)
+
+        assert view.follow_bottom
+        assert bar.value() == bar.maximum()
+    finally:
+        view.close()
+        view.deleteLater()
+        qapp.processEvents()

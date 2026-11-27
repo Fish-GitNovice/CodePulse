@@ -755,7 +755,8 @@ class BackgroundTaskDetail(QWidget):
         self.output.setPlaceholderText("命令还没有产生输出…")
         theme.style_widget(self.output,
             "QPlainTextEdit#backgroundTaskOutput { background:@code_bg; color:@code_ink;"
-            f" border:1px solid @code_border; border-radius:10px; padding:10px 12px; font-family:{WORKSPACE_MONO_FONT_STACK_CSS}; }}")
+            f" border:1px solid @code_border; border-radius:10px; padding:10px 12px;"
+            f" font-family:{WORKSPACE_MONO_FONT_STACK_CSS}; font-size:13px; font-weight:400; }}")
         layout.addWidget(self.output, 1)
         if hasattr(workspace, "sync_scrollbars"):
             workspace.sync_scrollbars()
@@ -765,6 +766,7 @@ class BackgroundTaskDetail(QWidget):
         self.refresh()
 
     def sync_theme(self) -> None:
+        theme.refresh_widgets(self)
         self._sync_icons()
 
     def _detach(self, *_):

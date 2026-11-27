@@ -3395,7 +3395,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 用户看到的就是"主题还没生效，右侧面板周边先变色了"。
             workspace = getattr(self, 'file_workspace', None)
             if workspace is not None:
-                workspace.sync_theme()
+                workspace.sync_theme(
+                    yield_ms=4 if smooth else None,
+                    update_widgets=getattr(self, '_theme_reveal', None) is None,
+                )
             slicer.tick()
             theme.refresh_widgets(
                 self,
@@ -6479,6 +6482,9 @@ def main(*, account_store=None, startup_splash=None):
             warm_chat = getattr(window, "warm_chat_surface", None)
             if callable(warm_chat):
                 warm_chat()
+
+        from codepulse.desktop.workspace.desktop_workspace_terminal import ensure_hidden_console
+        ensure_hidden_console()
 
         from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
         prepare_startup_geometry(window, window._settings, screen=splash.screen())
