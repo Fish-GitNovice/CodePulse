@@ -75,3 +75,54 @@ def test_snapshot_payload_and_tool_description_carry_the_handoff(tmp_path):
     assert '登录' in ask.description and '等待态' in ask.description
     # ask_user 仍然不能替代权限审批，这条语义不能被交接说法冲掉。
     assert '操作审批' in ask.description
+
+
+def test_browser_defaults_to_headless_and_headless_login_handoff_avoids_popup(tmp_path):
+    from types import SimpleNamespace
+    from codepulse.automation.browser import LOGIN_HANDOFF_HEADLESS
+    from codepulse.prompt.capabilities import render_capabilities
+
+    launched = []
+
+    class FakeContext:
+        browser = SimpleNamespace(is_connected=lambda: True)
+        pages = []
+
+        def set_default_timeout(self, ms):
+            pass
+
+        def set_default_navigation_timeout(self, ms):
+            pass
+
+        def on(self, event, cb):
+            pass
+
+        def close(self):
+            pass
+
+    class FakeChromium:
+        def __init__(self, exe):
+            self.executable_path = str(exe)
+
+        def launch_persistent_context(self, profile, *, headless, **kwargs):
+            launched.append(headless)
+            return FakeContext()
+
+    exe = tmp_path / 'chrome.exe'
+    exe.write_bytes(b'')
+    worker = BrowserWorker(tmp_path / 'home')
+    worker.playwright = SimpleNamespace(chromium=FakeChromium(exe), stop=lambda: None)
+    try:
+        worker._start(str(tmp_path), None)
+        assert launched == [True]
+        assert worker.headless[str(tmp_path)] is True
+        worker._forget(str(tmp_path), worker.contexts[str(tmp_path)])
+        worker._start(str(tmp_path), False)
+        assert launched == [True, False]
+        assert worker.headless[str(tmp_path)] is False
+    finally:
+        worker.close()
+
+    assert '不要自行弹出桌面浏览器窗口' in LOGIN_HANDOFF_HEADLESS
+    cap = render_capabilities({'web_search', 'web_fetch', 'browser'})
+    assert 'headless=true' in cap and '禁止弹出桌面浏览器窗口' in cap

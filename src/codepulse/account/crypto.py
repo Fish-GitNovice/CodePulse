@@ -33,9 +33,11 @@ import json
 import os
 import secrets
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .session import KeyMismatchError
@@ -94,10 +96,13 @@ def unseal(key: bytes, envelope: dict, *, purpose: str, resource_id: str,
     key_id = str(envelope.get("key_id", ""))
     if key_id and key_id != derive_key_id(key):
         raise KeyMismatchError("密文与当前密钥不匹配")
-    blob = (base64.b64decode(envelope["ciphertext"]) + base64.b64decode(envelope["auth_tag"]))
-    return AESGCM(key).decrypt(base64.b64decode(envelope["nonce"]), blob,
-                               field_aad(purpose=purpose, resource_id=resource_id,
-                                         field_path=field_path)).decode("utf-8")
+    try:
+        blob = (base64.b64decode(envelope["ciphertext"]) + base64.b64decode(envelope["auth_tag"]))
+        return AESGCM(key).decrypt(base64.b64decode(envelope["nonce"]), blob,
+                                   field_aad(purpose=purpose, resource_id=resource_id,
+                                             field_path=field_path)).decode("utf-8")
+    except (InvalidTag, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("密文校验失败或格式损坏") from exc
 
 
 def is_sealed(value: Any) -> bool:
@@ -243,9 +248,14 @@ class Protector:
                 "blob": base64.b64encode(blob).decode("ascii")}
 
     def unwrap(self, slot: dict) -> bytes:
-        nonce = base64.b64decode(slot["nonce"])
-        aad = f"codepulse-at-rest|v1|{PROTECTOR_PURPOSE}|keyblob|data_key|framing=file".encode()
-        return AESGCM(self.key).decrypt(nonce, base64.b64decode(slot["blob"]), aad)
+        if not isinstance(slot, dict):
+            raise ValueError("密钥槽格式无效")
+        try:
+            nonce = base64.b64decode(slot["nonce"])
+            aad = f"codepulse-at-rest|v1|{PROTECTOR_PURPOSE}|keyblob|data_key|framing=file".encode()
+            return AESGCM(self.key).decrypt(nonce, base64.b64decode(slot["blob"]), aad)
+        except (InvalidTag, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("protector 解密数据密钥失败") from exc
 
 
 def _restrict(path: Path) -> None:
@@ -288,7 +298,13 @@ class Keyring:
             return cls._restore(path, protector, raw)
         data_key = secrets.token_bytes(KEY_BYTES)
         ring = cls(path, protector, data_key)
-        ring._write(first=True)
+        if not ring._write(first=True):
+            try:
+                disk_raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise KeyMismatchError("并发创建密钥环后无法读取已有密钥环") from exc
+            if isinstance(disk_raw, dict) and disk_raw.get("key_id"):
+                return cls._restore(path, protector, disk_raw)
         return ring
 
     @classmethod
@@ -304,13 +320,13 @@ class Keyring:
             raise KeyMismatchError("密钥环里的密钥与当前 protector 不匹配")
         try:
             data_key = protector.unwrap(slot["wrapped"])
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, TypeError, InvalidTag) as exc:
             raise KeyMismatchError("密钥环里的数据密钥无法解开") from exc
         if derive_key_id(data_key) != str(raw.get("key_id")):
             raise KeyMismatchError("密钥环记录的数据密钥指纹不一致")
         return cls(path, protector, data_key)
 
-    def _write(self, *, first: bool = False) -> None:
+    def _write(self, *, first: bool = False) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": self.VERSION,
@@ -319,14 +335,15 @@ class Keyring:
                        "wrapped": self.protector.wrap(self.data_key)}],
         }
         text = json.dumps(payload, ensure_ascii=False, indent=2)
-        temporary = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        temporary = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         temporary.write_text(text, encoding="utf-8")
         _restrict(temporary)
+        won = True
         if first:
             try:
                 os.link(temporary, self.path)     # 独占：并发首启只有一份生效
             except FileExistsError:
-                pass
+                won = False
             except OSError:
                 os.replace(temporary, self.path)
         else:
@@ -335,6 +352,7 @@ class Keyring:
             temporary.unlink()
         except OSError:
             pass
+        return won
 
     def describe(self) -> str:
         return f"{self.protector.mode} · {self.key_id}"

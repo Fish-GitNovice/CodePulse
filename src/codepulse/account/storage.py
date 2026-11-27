@@ -41,6 +41,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from cryptography.exceptions import InvalidTag
 from filelock import FileLock, Timeout
 
 from .crypto import FieldCodec, Keyring
@@ -103,7 +104,7 @@ class FileSessionStorage:
             return getattr(self._codec, "_keyring", None)
         try:
             ring = Keyring.load_or_create(self.config_dir)
-        except (OSError, KeyMismatchError) as exc:
+        except (OSError, KeyMismatchError, ValueError, TypeError, InvalidTag) as exc:
             self._key_error = f"{type(exc).__name__}: {exc}"
             return None
         self._codec = FieldCodec(ring.data_key, purpose=SESSION_PURPOSE,
@@ -137,7 +138,10 @@ class FileSessionStorage:
 
     def _peek_revision(self) -> int:
         try:
-            return int(json.loads(self.path.read_text(encoding="utf-8")).get("revision", 0) or 0)
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return 0
+            return int(raw.get("revision", 0) or 0)
         except (OSError, ValueError, TypeError):
             return 0
 
@@ -155,8 +159,15 @@ class FileSessionStorage:
                     self._quarantine("corrupt")
                 return None
             if not isinstance(raw, dict):
+                if self.path.exists():
+                    self._quarantine("corrupt")
                 return None
-            self._revision = int(raw.get("revision", 0) or 0)
+            try:
+                self._revision = int(raw.get("revision", 0) or 0)
+            except (ValueError, TypeError) as exc:
+                self._quarantine("corrupt")
+                self.last_error = f"会话版本号损坏：{exc}"
+                return None
             body = {key: value for key, value in raw.items() if key != "revision"}
             codec = self._codec or self._ensure_codec()
             if codec is None:
@@ -167,7 +178,7 @@ class FileSessionStorage:
                 self._quarantine("key-mismatch")
                 self.last_error = f"会话无法解密：{exc}"
                 return None
-            except (ValueError, KeyError) as exc:
+            except (ValueError, KeyError, TypeError, InvalidTag) as exc:
                 self._quarantine("corrupt")
                 self.last_error = f"会话文件损坏：{exc}"
                 return None

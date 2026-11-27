@@ -156,7 +156,7 @@
       background-image:
         radial-gradient(circle at 20% 15%, var(--orb-1), transparent 45%),
         radial-gradient(circle at 80% 80%, var(--orb-2), transparent 50%);
-      font-family: 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: 'Google Sans Code', 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
       transition: background-color 0.5s cubic-bezier(0.16, 1, 0.3, 1), color 0.35s ease;
     }
 
@@ -398,7 +398,7 @@
       background: var(--input-bg);
       border: 1px solid var(--input-border);
       box-shadow: var(--input-shadow);
-      font-family: 'JetBrains Mono', monospace;
+      font-family: 'Google Sans Code', 'JetBrains Mono', monospace;
       font-size: 17px;
       font-weight: 600;
       text-align: center;
@@ -612,7 +612,7 @@
 
 .bg-watermark {
   position: absolute;
-  font-family: 'Inter', sans-serif;
+  font-family: 'Google Sans Code', 'Inter', sans-serif;
   font-weight: 400;
   font-size: clamp(6rem, 17.5vw, 16.5rem);
   line-height: 0.9;
@@ -744,7 +744,7 @@
 }
 
 .bg-brand-name {
-  font-family: 'Inter', sans-serif;
+  font-family: 'Google Sans Code', 'Inter', sans-serif;
   font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -755,7 +755,7 @@
 .bg-brand-sub {
   margin: 0;
   padding-left: 14px;
-  font-family: 'Noto Sans SC', 'Inter', sans-serif;
+  font-family: 'Google Sans Code', 'Noto Sans SC', 'Inter', sans-serif;
   font-size: 11px;
   font-weight: 400;
   letter-spacing: 0.04em;
@@ -799,7 +799,7 @@
   box-shadow: var(--typo-pill-shadow);
   backdrop-filter: blur(18px) saturate(160%);
   -webkit-backdrop-filter: blur(18px) saturate(160%);
-  font-family: 'Inter', sans-serif;
+  font-family: 'Google Sans Code', 'Inter', sans-serif;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.04em;
@@ -823,7 +823,7 @@
 
 .bg-manifesto-title {
   margin: 0 0 12px 0;
-  font-family: 'Noto Sans SC', 'Inter', sans-serif;
+  font-family: 'Google Sans Code', 'Noto Sans SC', 'Inter', sans-serif;
   font-size: clamp(25px, 1.95vw, 32px);
   font-weight: 400;
   line-height: 1.44;
@@ -842,7 +842,7 @@
 
 .bg-manifesto-en {
   margin: 0 0 20px 0;
-  font-family: 'Inter', sans-serif;
+  font-family: 'Google Sans Code', 'Inter', sans-serif;
   font-size: 10.5px;
   font-weight: 500;
   letter-spacing: 0.16em;
@@ -883,7 +883,7 @@
 /* Right Flank: Frosted Identity Pill, Verse & Diamond Ornament */
 .bg-right-verse {
   margin: 0 0 20px 0;
-  font-family: 'Noto Sans SC', 'Inter', sans-serif;
+  font-family: 'Google Sans Code', 'Noto Sans SC', 'Inter', sans-serif;
   font-size: 14.5px;
   font-weight: 400;
   line-height: 1.92;
@@ -925,7 +925,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  font-family: 'Inter', 'Noto Sans SC', sans-serif;
+  font-family: 'Google Sans Code', 'Inter', 'Noto Sans SC', sans-serif;
   font-size: 11px;
   letter-spacing: 0.08em;
   color: var(--typo-ink-faint);

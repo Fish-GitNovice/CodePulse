@@ -1,4 +1,16 @@
-# Bundled UI fonts
+# Bundled fonts
+
+All Latin/English text across the project (UI, chat, code, terminal, diff viewer,
+and web sign-in) uses the unmodified Google Sans Code variable TrueType font,
+falling back to CJK families for Chinese characters.
+Its copyright notice and SIL Open Font License are in `GoogleSansCode-OFL.txt`.
+[Google Fonts source](https://github.com/google/fonts/tree/main/ofl/googlesanscode)
+
+## UI fonts
+
+`GoogleSans-Variable.ttf` and its license (`GoogleSans-OFL.txt`) remain bundled
+as an unmodified Google Fonts asset ([source](https://github.com/google/fonts/tree/main/ofl/googlesans));
+active UI/code/reading Latin stacks use `Google Sans Code`.
 
 Resource Han Rounded CN 0.990 is the Simplified Chinese variant of
 [Resource Han Rounded](https://github.com/CyanoHao/Resource-Han-Rounded).

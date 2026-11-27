@@ -5,8 +5,8 @@ module.exports = {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['"Inter"', '"Noto Sans SC"', "-apple-system", "BlinkMacSystemFont", "sans-serif"],
-        mono: ['"JetBrains Mono"', "monospace"],
+        sans: ['"Google Sans Code"', '"Inter"', '"Noto Sans SC"', "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+        mono: ['"Google Sans Code"', '"JetBrains Mono"', "monospace"],
       },
     },
   },

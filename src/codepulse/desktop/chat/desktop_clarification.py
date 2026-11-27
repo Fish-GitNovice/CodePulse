@@ -134,14 +134,14 @@ QFrame#clarificationCard { background:transparent; border:none; }
 QLabel { background:transparent; border:none; color:@ink; font-size:13px; }
 QLabel#clarificationPager { color:@muted; font-size:11px; font-weight:500; }
 QLabel#clarificationHint { color:@faint; font-size:11px; }
-QLabel#clarificationQuestion { color:@ink; font-size:14px; font-weight:600; }
+QLabel#clarificationQuestion { color:@ink; font-size:14px; font-weight:500; }
 QLineEdit#clarificationOtherInput { color:@ink; background:transparent;
     border:none; padding:0; font-size:13px; }
 QPushButton#clarificationSkip { color:@muted; background:transparent;
     border:1px solid @line; border-radius:7px; padding:0 11px 2px 11px; min-height:26px; font-size:12px; font-weight:500; }
 QPushButton#clarificationSkip:hover { color:@ink; background:@hover; border-color:@line_strong; }
 QPushButton#clarificationSubmit { background:@ink; color:@canvas;
-    border:none; border-radius:7px; padding:0 13px 2px 13px; min-height:26px; font-size:12px; font-weight:600; }
+    border:none; border-radius:7px; padding:0 13px 2px 13px; min-height:26px; font-size:12px; font-weight:500; }
 QPushButton#clarificationSubmit:hover { background:@ink_soft; }
 QPushButton#clarificationSubmit:disabled { background:@hover; color:@faint; }
 QScrollArea#clarificationScroll, QScrollArea#clarificationScroll > QWidget > QWidget {

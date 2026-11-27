@@ -58,13 +58,14 @@ def test_selected_family_survives_parent_qss_polish_and_theme_switch(window):
         window.apply_theme(mode)
         window.input.ensurePolished()
         message.body.ensurePolished()
-        assert window.input.font().families()[0] == family
-        assert message.body.font().families()[0] == family
+        assert window.input.font().families()[:2] == [typography.LATIN_FONT_FAMILY, family]
+        assert message.body.font().families()[:2] == [typography.LATIN_FONT_FAMILY, family]
         assert window.input.font().pixelSize() == 18
         assert message.body.font().pixelSize() == 18
         assert typography.font_css(family) in window.input.styleSheet()
         assert typography.font_css(family) in message.body.styleSheet()
-        assert all(fmt.fontFamilies()[0] == family for _, fmt in text_fragments(message.body))
+        assert all(fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, family]
+                   for _, fmt in text_fragments(message.body))
 
 
 @pytest.mark.parametrize("family", [typography.FONT_FAMILY, "Segoe UI"])
@@ -85,7 +86,7 @@ def test_markdown_render_flags_survive_stream_deltas_without_losing_emphasis(win
             expected = typography.emphasis_font(18, family=family)
         assert fmt.fontHintingPreference() == expected.hintingPreference()
         assert fmt.fontStyleStrategy() == expected.styleStrategy()
-        assert fmt.fontFamilies()[0] == ("Consolas" if code else family)
+        assert fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, ("Consolas" if code else family)]
         if code or fmt.fontWeight() < 600:
             assert fmt.fontWeight() == expected.weight()
         assert fmt.foreground().color().alpha() == 255
@@ -121,7 +122,8 @@ def test_tool_output_keeps_regular_monospace_under_rounded_parent_qss(window):
     record = ToolRecord(ToolEvent("font-check", "run", {"command": "echo test"}, ToolPhase.START), window)
     record.content.ensurePolished()
     font = record.content.font()
-    assert font.families()[0] == "Consolas"
+    assert font.families()[0] == typography.LATIN_FONT_FAMILY
+    assert "Consolas" in font.families()
     assert font.weight() == 400
     assert font.styleStrategy() == typography.text_font(14, mono=True).styleStrategy()
 
@@ -146,11 +148,12 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
             QApplication.processEvents()
             for widget in (window, label, menu.rows[0], window.recent_heading):
                 widget.ensurePolished()
-                assert QFontInfo(widget.font()).family() == UI_FONT_FAMILY
-            assert window.input.font().families()[0] == family
+                assert QFontInfo(widget.font()).family() == typography.LATIN_FONT_FAMILY
+                assert widget.font().families()[:2] == [typography.LATIN_FONT_FAMILY, UI_FONT_FAMILY]
+            assert window.input.font().families()[:2] == [typography.LATIN_FONT_FAMILY, family]
             assert window.input.font().pixelSize() == size
             fragments = list(text_fragments(message.body))
-            assert all(fmt.fontFamilies()[0] == ('Consolas' if fmt.fontFixedPitch() else family)
+            assert all(fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, ('Consolas' if fmt.fontFixedPitch() else family)]
                        for _, fmt in fragments)
             assert any(fmt.fontFixedPitch() for _, fmt in fragments)
             assert any(fmt.fontWeight() == 700 for _, fmt in fragments)

@@ -20,7 +20,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
                           QGuiApplication, QImage, QLinearGradient, QPainter, QPen)
 
-from codepulse.font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, WORKSPACE_MONO_FONT_STACK, font_css, font_families, font_weight
+from codepulse.font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, LATIN_FONT_FAMILY, UI_SIZE, WORKSPACE_MONO_FONT_STACK, font_css, font_families, font_weight
 from codepulse.font_catalog import BUNDLED_FAMILY, UI_FONT_FAMILY, UI_FONT_STACK
 
 # The rounded family is bundled with its SIL OFL license. Medium (500) keeps
@@ -188,9 +188,18 @@ def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
     painter.restore()
 
 
-@lru_cache(maxsize=128)
+_SIDEBAR_TEXT_CACHE: dict[tuple, QImage] = {}
+_SIDEBAR_TEXT_CACHE_MAX = 512
+
+
 def _sidebar_text_layer(font, text, bounds, dpr, rgba, flags, fade_width):
     """Keep native hinting while drawing onto alpha, where DirectWrite uses grayscale."""
+    bx, by, bw, bh = bounds
+    key = (font.key(), text, round(bx, 2), round(by, 2), round(bw, 1), round(bh, 1),
+           dpr, rgba, flags, fade_width)
+    hit = _SIDEBAR_TEXT_CACHE.get(key)
+    if hit is not None:
+        return hit
     rect = QRectF(*bounds)
     layer = QImage(max(1, ceil(rect.right() * dpr)), max(1, ceil(rect.bottom() * dpr)),
                    QImage.Format.Format_ARGB32_Premultiplied)
@@ -208,7 +217,16 @@ def _sidebar_text_layer(font, text, bounds, dpr, rgba, flags, fade_width):
             fade.setColorAt(1, color)
             painter.setPen(QPen(QBrush(fade), 1))
         draw_text_centred(painter, rect, text, flags)
+    if len(_SIDEBAR_TEXT_CACHE) >= _SIDEBAR_TEXT_CACHE_MAX:
+        # Evict oldest quarter in insertion order (O(k) without per-hit dict churn).
+        evict = _SIDEBAR_TEXT_CACHE_MAX // 4
+        for old_key in list(_SIDEBAR_TEXT_CACHE.keys())[:evict]:
+            _SIDEBAR_TEXT_CACHE.pop(old_key, None)
+    _SIDEBAR_TEXT_CACHE[key] = layer
     return layer
+
+
+_sidebar_text_layer.cache_clear = _SIDEBAR_TEXT_CACHE.clear
 
 
 def draw_sidebar_text(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
@@ -219,9 +237,19 @@ def draw_sidebar_text(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
         return
     dpr = painter.device().devicePixelRatioF()
     origin = QPointF(floor(rect.left() * dpr) / dpr, floor(rect.top() * dpr) / dpr)
-    bounds = (rect.left() - origin.x(), rect.top() - origin.y(), rect.width(), rect.height())
-    layer = _sidebar_text_layer(QFont(painter.font()), str(text), bounds, dpr,
-                                painter.pen().color().rgba(), int(flags), fade_width)
+    bx = rect.left() - origin.x()
+    by = rect.top() - origin.y()
+    bw = rect.width()
+    bh = rect.height()
+    font = painter.font()
+    rgba = painter.pen().color().rgba()
+    flags_int = int(flags)
+    text_str = str(text)
+    key = (font.key(), text_str, round(bx, 2), round(by, 2), round(bw, 1), round(bh, 1),
+           dpr, rgba, flags_int, fade_width)
+    layer = _SIDEBAR_TEXT_CACHE.get(key)
+    if layer is None:
+        layer = _sidebar_text_layer(QFont(font), text_str, (bx, by, bw, bh), dpr, rgba, flags_int, fade_width)
     painter.drawImage(origin, layer)
 
 
@@ -331,10 +359,10 @@ def apply_font_weight(font: QFont, weight: int) -> QFont:
         if native:
             actual, name = native
             font.setWeight(QFont.Weight(actual))
-            # Static bundled faces resolve by their native weight. A named
-            # style would also be inherited by a child declaring a monospace
-            # family in QSS, making Qt fall back to the parent's rounded face.
-            if font.families()[0] != BUNDLED_FAMILY:
+            # Bundled faces resolve by their native weight. A named style would
+            # also be inherited by a child declaring a different family in QSS,
+            # breaking weight or fallback resolution.
+            if font.families()[0] not in (BUNDLED_FAMILY, LATIN_FONT_FAMILY):
                 font.setStyleName(name)
     return remember_font(font, base) if base is not None else font
 
@@ -392,7 +420,7 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None, families=None, scaled=
     # Controls constructed outside main() must resolve the same bundled face.
     load_bundled_fonts()
     resolved_families = list(families) if families is not None else font_families(family, mono=mono)
-    primary = resolved_families[0] if resolved_families else ("Consolas" if mono else family or FONT_FAMILY)
+    primary = resolved_families[0] if resolved_families else (LATIN_FONT_FAMILY if mono else family or FONT_FAMILY)
     font = QFont(primary)
     font.setFamilies(resolved_families)
     font.setPixelSize(ui_px(size) if scaled else round(size))
@@ -411,7 +439,10 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None, families=None, scaled=
 
 def workspace_mono_font(size=BODY_SIZE, *, scaled=True):
     """Right-panel monospace font stack for code, diff, terminal, and markdown code."""
-    return text_font(size, mono=True, families=WORKSPACE_MONO_FONT_STACK, scaled=scaled)
+    font = text_font(size, mono=True, families=WORKSPACE_MONO_FONT_STACK, scaled=scaled)
+    # DirectWrite vertical hinting keeps diagonal strokes (<, >, /) crisp without stepped pixelation.
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    return font
 
 
 def control_font(size=UI_SIZE, *, mono=False, scaled=True):

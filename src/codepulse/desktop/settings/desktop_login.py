@@ -8,6 +8,7 @@ import webbrowser
 import uuid
 
 from PySide6.QtCore import QObject, Signal
+from shiboken6 import isValid
 
 from codepulse.account import AccountStore, BrowserOpenError, SignCanceled, describe_error
 from codepulse.account.protocol import STEP_BROWSER_OPEN, STEP_STATE_RECEIVED, STEP_TOKEN_RECEIVED, STEP_POLL_RETRY
@@ -131,13 +132,21 @@ class BrowserLogin(QObject):
         self.auth_url = ""
         self._set_state("canceled")
 
+    def _emit_safe(self, signal, *args):
+        if not isValid(self):
+            return
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
+
     def _reopen(self, attempt, url, cancel):
         try:
             opened = bool(self._opener(url)) if not cancel.is_set() else False
         except Exception:
             opened = False
         if not cancel.is_set():
-            self._browser_result.emit(attempt, opened)
+            self._emit_safe(self._browser_result, attempt, opened)
 
     def _on_browser_result(self, attempt, opened):
         if attempt != self._attempt or not self.running:
@@ -154,19 +163,19 @@ class BrowserLogin(QObject):
                 open_browser=True, cancel=cancel, login_session_id=self._login_session_id,
                 device_nonce=self.store.device_nonce(),
                 on_step=lambda name, detail=None: (
-                    self._step.emit(attempt, name, detail or {}) if not cancel.is_set() else None))
+                    self._emit_safe(self._step, attempt, name, detail or {}) if not cancel.is_set() else None))
         except SignCanceled:
             if not cancel.is_set():
-                self._error.emit(attempt, "登录已取消，可以再次点击登录。")
+                self._emit_safe(self._error, attempt, "登录已取消，可以再次点击登录。")
         except BrowserOpenError:
             if not cancel.is_set():
-                self._error.emit(attempt, "没能打开浏览器，请检查默认浏览器后再次点击登录。")
+                self._emit_safe(self._error, attempt, "没能打开浏览器，请检查默认浏览器后再次点击登录。")
         except Exception as exc:
             if not cancel.is_set():
-                self._error.emit(attempt, describe_error(exc))
+                self._emit_safe(self._error, attempt, describe_error(exc))
         else:
             if not cancel.is_set():
-                self._done.emit(attempt, session)
+                self._emit_safe(self._done, attempt, session)
 
     def _on_step(self, attempt, name, detail):
         if attempt != self._attempt or not self.running:

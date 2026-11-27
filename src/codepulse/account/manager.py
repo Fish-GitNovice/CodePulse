@@ -517,8 +517,11 @@ class AuthManager:
                 and self.handle_unauthorized(token=token, path=self._relative(path),
                                              endpoint=str(response.url))):
             merged = self.headers(path=path, extra=headers)
-            response = self.client.request(method, url, params=params, json=json_body,
-                                           headers=merged)
+            try:
+                response = self.client.request(method, url, params=params, json=json_body,
+                                               headers=merged)
+            except httpx.HTTPError as exc:
+                raise UnreachableError(f"连不上服务（{self.config.origin}）：{exc}") from exc
         try:
             payload = response.json()
         except ValueError as exc:
@@ -526,7 +529,10 @@ class AuthManager:
                                status=response.status_code) from exc
         if not isinstance(payload, dict):
             raise ServiceError("服务返回了非对象响应", status=response.status_code)
-        code = int(payload.get("code", 0) or 0)
+        try:
+            code = int(payload.get("code", 0) or 0)
+        except (TypeError, ValueError):
+            code = response.status_code if response.status_code >= 400 else 1
         if response.status_code >= 400 or code != 0:
             raise ServiceError(str(payload.get("msg") or f"HTTP {response.status_code}"),
                                code=code or response.status_code, status=response.status_code)

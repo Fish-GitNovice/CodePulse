@@ -208,6 +208,7 @@ WEB_ASSETS = {
     "fonts.css": (WEB_ROOT / "fonts.css", "text/css; charset=utf-8"),
     "font-medium.ttf": (FONT_ROOT / "ResourceHanRoundedCN-Medium.ttf", "font/ttf"),
     "font-bold.ttf": (FONT_ROOT / "ResourceHanRoundedCN-Bold.ttf", "font/ttf"),
+    "google-sans-code.ttf": (FONT_ROOT / "GoogleSansCode-Variable.ttf", "font/ttf"),
 }
 WEB_ASSETS.update({f"fonts/{path.name}": (path, "font/woff2" if path.suffix == ".woff2" else "font/ttf")
                    for path in (WEB_ROOT / "fonts").glob("*") if path.suffix in {".woff2", ".ttf"}})

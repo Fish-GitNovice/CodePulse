@@ -110,9 +110,9 @@ class AccountDirectory:
         if not matched or row is None:
             raise WebAuthError("账号或密码错误。", status=401, field="login-password")
         if legacy:
-            with self._db:
-                self._db.execute("UPDATE users SET password_hash = ? WHERE uid = ?",
-                                 (_HASH_PREFIX + password_hash(password, salt), row["uid"]))
+            upgraded = _HASH_PREFIX + password_hash(password, salt)
+            with self._lock, self._db:
+                self._db.execute("UPDATE users SET password_hash = ? WHERE uid = ?", (upgraded, row["uid"]))
         return self._public(row)
 
     def close(self):

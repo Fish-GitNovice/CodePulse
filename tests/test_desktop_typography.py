@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QImage, QPain
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.font_catalog import BUNDLED_FAMILY, FONT_FAMILY
+from codepulse.font_catalog import BUNDLED_FAMILY, FONT_FAMILY, LATIN_FONT_FAMILY
 
 
 @pytest.fixture(scope="module")
@@ -19,14 +19,21 @@ def qapp():
 def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
     families = typography.load_bundled_fonts()
     assert BUNDLED_FAMILY in families
+    assert LATIN_FONT_FAMILY in families
     assert set(QFontDatabase.styles(BUNDLED_FAMILY)) >= {"Medium", "Bold"}
+    assert set(QFontDatabase.styles(LATIN_FONT_FAMILY)) >= {"Regular", "Medium", "Bold"}
     font = typography.text_font(family=BUNDLED_FAMILY)
     info = QFontInfo(font)
-    assert info.family() == BUNDLED_FAMILY and info.styleName() == "Medium"
+    assert info.family() == LATIN_FONT_FAMILY and info.styleName() == "Medium"
+    assert font.families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
     font.setWeight(QFont.Weight.Bold)
     assert QFontInfo(font).styleName() == "Bold"
-    raw = QRawFont.fromFont(font)
-    assert all(raw.supportsCharacter(ord(character)) for character in "新任务项目最近取消选择输入框CodePulse0123")
+    latin_raw = QRawFont.fromFont(font)
+    assert all(latin_raw.supportsCharacter(ord(character)) for character in "CodePulse0123")
+    cjk_font = QFont(BUNDLED_FAMILY)
+    cjk_font.setWeight(QFont.Weight.Medium)
+    cjk_raw = QRawFont.fromFont(cjk_font)
+    assert all(cjk_raw.supportsCharacter(ord(character)) for character in "新任务项目最近取消选择输入框")
     assert typography.load_bundled_fonts() == families
 
 
@@ -34,13 +41,13 @@ def test_default_reading_face_uses_clear_native_sans(qapp):
     from codepulse.desktop.theme.desktop_ui import UI_STACK, ui_font
 
     assert FONT_FAMILY == BUNDLED_FAMILY
-    assert UI_STACK[0] == BUNDLED_FAMILY
-    assert typography.text_font(14).families()[0] == FONT_FAMILY
-    assert ui_font(14).families()[0] == BUNDLED_FAMILY
+    assert UI_STACK[:2] == (LATIN_FONT_FAMILY, BUNDLED_FAMILY)
+    assert typography.text_font(14).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
+    assert ui_font(14).families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
     assert QFontInfo(typography.control_font(14)).styleName() == "Medium"
     assert typography.control_font(14).families() == ui_font(14).families()
-    if FONT_FAMILY in QFontDatabase.families():
-        assert QFontInfo(typography.text_font(14)).family() == FONT_FAMILY
+    if LATIN_FONT_FAMILY in QFontDatabase.families():
+        assert QFontInfo(typography.text_font(14)).family() == LATIN_FONT_FAMILY
         assert QFontInfo(typography.emphasis_font(14)).styleName() == "Bold"
 
 
@@ -49,12 +56,48 @@ def test_sidebar_uses_bundled_medium_without_changing_reading_fonts(qapp):
 
     normal = navigation_font(13)
     selected = navigation_font(13, 700)
-    assert QFontInfo(normal).family() == BUNDLED_FAMILY
+    assert QFontInfo(normal).family() == LATIN_FONT_FAMILY
+    assert normal.families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
     assert QFontInfo(normal).styleName() == 'Medium'
     assert QFontInfo(selected).styleName() == 'Bold'
     assert normal.pixelSize() == selected.pixelSize() == typography.ui_px(13)
-    assert ui_font(13).families()[0] == BUNDLED_FAMILY
-    assert typography.text_font(13).families()[0] == FONT_FAMILY
+    assert ui_font(13).families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
+    assert typography.text_font(13).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
+
+
+def test_all_project_fonts_render_english_in_google_sans_code_and_chinese_in_bundled_cjk(qapp):
+    from PySide6.QtGui import QTextLayout
+    from codepulse.desktop.theme.desktop_ui import display_font, mono_font, navigation_font, ui_font
+
+    def families_for(text, font):
+        layout = QTextLayout(text, font)
+        layout.beginLayout()
+        line = layout.createLine()
+        line.setLineWidth(600)
+        layout.endLayout()
+        return {run.rawFont().familyName() for run in layout.glyphRuns()}
+
+    for font in (
+        typography.text_font(14),
+        typography.text_font(14, mono=True),
+        typography.control_font(14),
+        typography.emphasis_font(14),
+        typography.workspace_mono_font(14),
+        ui_font(14),
+        display_font(20),
+        navigation_font(13),
+        mono_font(12),
+    ):
+        assert families_for("Java Web 3.2.0", font) == {LATIN_FONT_FAMILY}
+    for font in (
+        typography.text_font(14),
+        typography.control_font(14),
+        typography.emphasis_font(14),
+        typography.workspace_mono_font(14),
+        ui_font(14),
+        navigation_font(13),
+    ):
+        assert families_for("图书管理系统", font) == {BUNDLED_FAMILY}
 
 
 @pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
@@ -101,7 +144,7 @@ def test_selected_weight_actually_paints_more_ink_instead_of_thin(qapp, ratio):
     ink = []
     for weight in (400, 500, 600, 700):
         font = ui_font(14, weight, tracking=0)
-        assert QFontInfo(font).styleName() in {'Medium', 'Bold'}
+        assert QFontInfo(font).styleName() in {'Regular', 'Medium', 'SemiBold', 'Bold'}
         image = QImage(round(500*ratio), round(44*ratio), QImage.Format.Format_ARGB32_Premultiplied)
         image.setDevicePixelRatio(ratio)
         image.fill(Qt.GlobalColor.transparent)
@@ -112,10 +155,10 @@ def test_selected_weight_actually_paints_more_ink_instead_of_thin(qapp, ratio):
                              'deepseek-r1-distill-llama-70b 15 选择模型')
         ink.append(sum(image.pixelColor(x, y).alpha()
                        for y in range(image.height()) for x in range(image.width())))
-    # The bundled face has Medium/Bold: a Regular request resolves to Medium,
-    # and the intermediate 600 request resolves to the actual Bold face.
-    assert ink[1] == ink[0]
-    assert ink[2] > ink[1] * 1.05 and ink[3] == ink[2]
+    # Google Sans Code resolves native Regular/Medium/SemiBold/Bold while CJK falls
+    # back to bundled Medium/Bold, so ink increases monotonically without Thin regressions.
+    assert ink[1] >= ink[0]
+    assert ink[2] > ink[1] * 1.05 and ink[3] >= ink[2]
 
 
 def test_desktop_styles_only_request_real_native_weights(qapp):
@@ -169,7 +212,8 @@ def test_text_renders_antialiased_outlines_at_target_pixel_ratio(qapp, ratio):
 
 def test_code_keeps_regular_monospace_and_same_rendering_strategy(qapp):
     font = typography.text_font(16, mono=True)
-    assert font.families()[0] == "Consolas"
+    assert font.families()[0] == LATIN_FONT_FAMILY
+    assert "Consolas" in font.families()
     assert font.fixedPitch() and font.weight() == QFont.Weight.Normal
     assert font.styleStrategy() == typography.TEXT_STRATEGY
 
@@ -221,11 +265,11 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
         for tool_font in (title.verb_font, title.argument_font):
             assert not tool_font.fixedPitch()
             assert QFontInfo(tool_font).family() == QFontInfo(typography.text_font(size, scaled=False)).family()
-            assert tool_font.pixelSize() == body_font.pixelSize()
+            assert tool_font.pixelSize() == size
+            assert body_font.pixelSize() == max(1, round(size * typography.INLINE_CODE_SCALE))
             assert tool_font.styleStrategy() == body_font.styleStrategy()
-            tool_metrics = QFontMetricsF(tool_font)
             assert tool_font.letterSpacing() == 100
-            assert tool_metrics.horizontalAdvance('iiii') < tool_metrics.horizontalAdvance('WWWW')
+            assert QFontInfo(tool_font).family() == LATIN_FONT_FAMILY
     finally:
         apply_font_size(message, typography.BODY_SIZE)
         title.deleteLater()

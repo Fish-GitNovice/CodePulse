@@ -34,7 +34,7 @@ def _field_group(parent, title: str, control: QWidget, *, note: str = "") -> tup
     header.setSpacing(ui_px(6))
     title_label = QLabel(title, group)
     title_label.setFont(ui_font(13, 600))
-    theme.style_widget(title_label, "color:@ink_soft; font-size:13px; font-weight:600; background:transparent;")
+    theme.style_widget(title_label, "color:@ink_soft; font-size:13px; font-weight:500; background:transparent;")
     header.addWidget(title_label)
     header.addStretch(1)
     if note:
