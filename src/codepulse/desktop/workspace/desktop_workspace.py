@@ -1381,6 +1381,20 @@ class WorkbenchTabs(QTabBar):
         parent = self.parentWidget()
         return parent if isinstance(parent, _TabStripViewport) else None
 
+    def tooltip_anchor_rect(self, pos=None):
+        """按当前命中的单个页签胶囊定位提示气泡，并裁在可见标签视口内。"""
+        index = self.tabAt(pos) if pos is not None else self._hovered_tab
+        if not (0 <= index < self.count()):
+            return self.rect()
+        rect = self.tabRect(index).adjusted(0, 0, -2, 0)
+        viewport = self._viewport()
+        if viewport is not None:
+            visible = QRect(self.mapFromParent(QPoint(0, 0)), viewport.size())
+            clipped = rect.intersected(visible)
+            if not clipped.isEmpty():
+                rect = clipped
+        return rect
+
     def _hover_tab_from_cursor(self):
         viewport = self._viewport()
         if viewport is not None:

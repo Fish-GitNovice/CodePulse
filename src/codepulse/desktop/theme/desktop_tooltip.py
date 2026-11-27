@@ -43,9 +43,11 @@ Qt 默认把提示摆在**光标**附近，并且在"这一侧没地方了"时�
 `desktop_popup.HoverCard`，两者共用同一个 `anchored_position()` 定位规则——这就是
 "其他组件也采用同样的固定定位方式"。
 """
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt
+import inspect
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPalette, QTextLayout, QTextOption
-from PySide6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QTabBar, QToolTip, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
@@ -301,12 +303,39 @@ def anchored_position(size: QSize, anchor: QRect, side: str, *,
     return QPoint(int(x), int(y))
 
 
-def anchor_rect(anchor: QWidget) -> QRect:
-    """锚点控件在全局坐标里的矩形。"""
+def _custom_anchor_rect(anchor: QWidget, pos: QPoint | None) -> QRect | None:
     content = getattr(anchor, 'tooltip_anchor_rect', None)
-    if callable(content):
-        rect = content()
+    if not callable(content):
+        return None
+    if pos is not None:
+        try:
+            params = inspect.signature(content).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if any(p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                          inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                          inspect.Parameter.VAR_POSITIONAL)
+               for p in params.values()):
+            return content(pos)
+    return content()
+
+
+def anchor_rect(anchor: QWidget, pos: QPoint | None = None) -> QRect:
+    """锚点控件在全局坐标里的矩形。
+
+    容器型控件（如 `QTabBar` 的多个页签）会把 `QEvent.Type.ToolTip` 发给整条容器；
+    传入事件局部坐标 `pos` 后优先定位到当前命中的子项矩形，避免不同页签的提示都
+    叠在容器正中同一个位置。
+    """
+    rect = _custom_anchor_rect(anchor, pos)
+    if rect is not None and not rect.isEmpty():
         return QRect(anchor.mapToGlobal(rect.topLeft()), rect.size())
+    if isinstance(anchor, QTabBar) and pos is not None:
+        index = anchor.tabAt(pos)
+        if 0 <= index < anchor.count():
+            tab_rect = anchor.tabRect(index)
+            if not tab_rect.isEmpty():
+                return QRect(anchor.mapToGlobal(tab_rect.topLeft()), tab_rect.size())
     return QRect(anchor.mapToGlobal(QPoint(0, 0)), anchor.size())
 
 
@@ -357,9 +386,12 @@ def preferred_side(anchor: QWidget) -> str:
 class _TooltipStyle(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
-        # 最近一次请求提示的控件。Qt 不对外暴露 `QTipLabel` 的锚点，只能自己记：
-        # 应用级事件过滤器早于接收者自己的 `event()`，所以提示窗弹出时这里已经记好了。
+        # 最近一次请求提示的控件与事件局部坐标。Qt 不对外暴露 `QTipLabel` 的锚点，
+        # 只能自己记：应用级事件过滤器早于接收者自己的 `event()`，所以提示窗弹出时
+        # 这里已经记好了。局部坐标用于 `QTabBar` 这类一控件多子项的锚点细分。
         self._anchor = None
+        self._anchor_pos = None
+        self._active_tip = None
         self._fitting = False
 
     def eventFilter(self, watched, event):
@@ -368,13 +400,23 @@ class _TooltipStyle(QObject):
             return False
         if kind == QEvent.Type.ToolTip:
             self._anchor = watched
+            self._anchor_pos = QPoint(event.pos()) if hasattr(event, "pos") else None
+            # 同一控件内不同子项（例如两枚都叫「新标签页」的页签）文案相同时，
+            # Qt 的 `QToolTip::showText` 会因文案未变跳过 `placeTip()`，不会再发
+            # `Show`/`Move`。挂一拍 0ms 复核，若提示仍可见就按新锚点挪过去。
+            if self._active_tip is not None or QToolTip.isVisible():
+                QTimer.singleShot(0, self, self._reposition_active_tip)
             return False
         if kind == QEvent.Type.Hide:
             if watched.windowType() == Qt.WindowType.ToolTip:
                 self._anchor = None
+                self._anchor_pos = None
+                if watched is self._active_tip:
+                    self._active_tip = None
             return False
         if watched.windowType() != Qt.WindowType.ToolTip:
             return False
+        self._active_tip = watched
         if self._fitting:
             return False
 
@@ -423,6 +465,26 @@ class _TooltipStyle(QObject):
         finally:
             self._fitting = False
 
+    def _reposition_active_tip(self) -> None:
+        tip = self._active_tip
+        if tip is None:
+            app = QApplication.instance()
+            if app is not None:
+                for widget in app.topLevelWidgets():
+                    if widget.windowType() == Qt.WindowType.ToolTip and widget.isVisible():
+                        tip = widget
+                        self._active_tip = tip
+                        break
+        if tip is None:
+            return
+        try:
+            if not tip.isVisible():
+                return
+        except RuntimeError:
+            self._active_tip = None
+            return
+        self._place(tip)
+
     def _place(self, tip: QWidget) -> None:
         """按锚点把提示摆到固定的一侧。锚点已销毁/不可见时什么都不做。"""
         anchor = self._anchor
@@ -434,11 +496,12 @@ class _TooltipStyle(QObject):
             bounds = window_bounds(anchor)
             if bounds is None:
                 return
-            position = anchored_position(tip.size(), anchor_rect(anchor),
+            position = anchored_position(tip.size(), anchor_rect(anchor, self._anchor_pos),
                                          preferred_side(anchor), bounds=bounds)
         except RuntimeError:
             # 锚点或提示窗的 C++ 对象已经析构（列表刷新把行换掉了是常见原因）。
             self._anchor = None
+            self._anchor_pos = None
             return
         if tip.pos() != position:
             tip.move(position)

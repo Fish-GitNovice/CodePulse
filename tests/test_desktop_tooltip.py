@@ -570,3 +570,108 @@ def test_cjk_tooltip_padding_is_visually_symmetric(qapp):
             tip.deleteLater()
     finally:
         typography.set_ui_font_size(previous_size)
+
+
+def test_anchor_rect_targets_individual_qtabbar_tabs(qapp):
+    """QTabBar 的不同页签必须各自返回自己的矩形，不能共用整条页签栏的中心。"""
+    from PySide6.QtWidgets import QTabBar
+    from codepulse.desktop.theme.desktop_tooltip import anchor_rect
+
+    window = QWidget()
+    window.resize(600, 200)
+    tabs = QTabBar(window)
+    tabs.setGeometry(20, 12, 420, 32)
+    for title in ("变更", "styles.css", "新标签页", "浏览器"):
+        tabs.addTab(title)
+    window.show()
+    QApplication.processEvents()
+    try:
+        rects = []
+        for idx in range(tabs.count()):
+            tab_rect = tabs.tabRect(idx)
+            resolved = anchor_rect(tabs, tab_rect.center())
+            expected = QRect(tabs.mapToGlobal(tab_rect.topLeft()), tab_rect.size())
+            assert resolved == expected
+            rects.append(resolved)
+        # 四个页签的水平中心必须严格递增，而不是同一个值。
+        centers = [r.center().x() for r in rects]
+        assert centers == sorted(centers) and len(set(centers)) == len(centers)
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+def test_workbench_tabs_tooltip_anchor_tracks_each_tab_and_clips_to_viewport(qapp):
+    """WorkbenchTabs 按单枚页签胶囊定位，横向滚动超出视口时裁在可见区域内。"""
+    from codepulse.desktop.theme.desktop_tooltip import anchor_rect
+    from codepulse.desktop.workspace.desktop_workspace import WorkbenchTabs, _TabStripViewport
+
+    window = QWidget()
+    window.resize(600, 200)
+    tabs = WorkbenchTabs()
+    viewport = _TabStripViewport(tabs, window)
+    viewport.setGeometry(20, 12, 180, 28)
+    for title in ("变更", "styles.css", "新标签页", "浏览器"):
+        tabs.addTab(title)
+    viewport.sync_layout(ensure_current=False)
+    window.show()
+    QApplication.processEvents()
+    try:
+        r0 = anchor_rect(tabs, tabs.tabRect(0).center())
+        r1 = anchor_rect(tabs, tabs.tabRect(1).center())
+        assert r0.center().x() < r1.center().x()
+        # 裁掉右缘超出视口的部分，不会锚到视口外。
+        vp_global = QRect(viewport.mapToGlobal(QPoint(0, 0)), viewport.size())
+        for idx in range(tabs.count()):
+            tab_r = tabs.tabRect(idx)
+            vis_point = tab_r.intersected(QRect(tabs.mapFromParent(QPoint(0, 0)), viewport.size())).center()
+            if not tab_r.intersected(QRect(tabs.mapFromParent(QPoint(0, 0)), viewport.size())).isEmpty():
+                anchored = anchor_rect(tabs, vis_point)
+                assert vp_global.contains(anchored)
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_real_tabbar_tips_follow_each_hovered_tab(qapp):
+    """真走 QHelpEvent：悬停不同标签（含相同文案标签）时，提示气泡都落在该标签正下方。"""
+    from PySide6.QtWidgets import QTabBar
+    from codepulse.desktop.theme.desktop_tooltip import anchor_rect
+
+    configure_tooltips()
+    window = QWidget()
+    window.resize(700, 360)
+    tabs = QTabBar(window)
+    tabs.setGeometry(24, 16, 520, 32)
+    entries = [("变更", "23 个更改"), ("styles.css", "styles.css"), ("新标签页", "新标签页"), ("新标签页2", "新标签页")]
+    for idx, (label, tip_text) in enumerate(entries):
+        tabs.addTab(label)
+        tabs.setTabToolTip(idx, tip_text)
+    window.show()
+    QApplication.processEvents()
+    try:
+        tip_centers = []
+        for idx in (0, 2, 3, 1):
+            local = tabs.tabRect(idx).center()
+            QApplication.sendEvent(
+                tabs, QHelpEvent(QEvent.Type.ToolTip, local, tabs.mapToGlobal(local))
+            )
+            QTest.qWait(120)
+            tip = _the_tip()
+            assert tip is not None, f"tab {idx} 未弹出提示窗"
+            expected_anchor = anchor_rect(tabs, local)
+            geom = tip.geometry()
+            assert geom.top() > expected_anchor.bottom(), (
+                f"tab {idx} 提示应落在标签下方：tip={geom} anchor={expected_anchor}"
+            )
+            assert abs(geom.center().x() - expected_anchor.center().x()) <= 2, (
+                f"tab {idx} 提示未对齐该标签中心：tip_cx={geom.center().x()} anchor_cx={expected_anchor.center().x()}"
+            )
+            tip_centers.append((idx, geom.center().x()))
+        assert len({cx for _, cx in tip_centers}) == len(entries)
+    finally:
+        QToolTip.hideText()
+        window.close()
+        window.deleteLater()
+
