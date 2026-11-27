@@ -31,6 +31,7 @@ from ..conversation import Conversation
 from ..capability import grow_output_budget, raise_output_budget
 from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
 from ..compact.manager import CompactEvent, keep_start
+from ..compact.images import materialize_user_images, render_user_images_block
 from ..compact.layer1 import deduplicate_results
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request, request_overhead, usage_categories
@@ -47,6 +48,13 @@ from ..prompt.projection import is_builtin_system_prompt, project_system_prompt,
 from ..tool import BaseTool, Registry, Result
 from ..tool.ask_user import MAX_QUESTION_CHAIN, asked_in_chain
 from .pending_question import pending_choice
+from .continuation_guard import (
+    MAX_PREMATURE_STOP_RECOVERIES,
+    continuation_nudge_reminder,
+    detect_premature_stop,
+    is_continuation_request,
+    is_status_check_request,
+)
 from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.scope import TaskScope, scope_for_turn
@@ -428,6 +436,10 @@ class Agent:
         self.spec_violations: list[str] = []
         self._spec_note = ''
         self._spec_repair_used = False
+        # 半途停顿自动续跑：避免模型做完一部分就发纯文本询问“要不要继续”或预告“下一步我先……”。
+        self._continuation_recoveries = 0
+        self._continuation_note = ''
+        self._user_continued = False
         # 引导消息（Steer）：owner 归因到当前执行 ID，日志与恢复可按轮归档；
         # 结构化结果与投影包装见 .steering 模块（对齐 WorkBuddy 引导消息设计）。
         self.steering = SteeringInbox(self._record_steering, owner=lambda: self.execution_id)
@@ -455,13 +467,19 @@ class Agent:
         # 显式剔除名单：系统工具会绕过白名单，后台子 Agent 靠它拿掉任务元工具。
         self.denied_tools = frozenset(canonical_tool_name(name) for name in (denied_tools or []) if name)
         # 能力门槛：openai-compat 等端点缺省不声明 vision，此时 read_image 即使
-        # 注册在案也不暴露、不执行。capabilities 缺失（老式第三方 provider）
-        # 视为未知而不是「确定不支持」，保持原有兼容性。
+        # 注册在案也不暴露、不执行。反过来，主模型已明确声明 vision 且 read_image
+        # 可用时隐藏 review_ui：自己就能亲眼看截图，不该再把图转交给配置里的其他
+        # 视觉模型（既多花一次请求又丢上下文）。capabilities 缺失（老式第三方
+        # provider）视为未知而不是「确定不支持」，保持原有兼容性。
         capabilities = getattr(provider, "capabilities", None)
-        self.capability_denied_tools = frozenset(
+        denied_by_cap = {
             name for name, capability in _CAPABILITY_TOOLS.items()
             if capabilities is not None and capability not in capabilities
-        )
+        }
+        if (capabilities is not None and "vision" in capabilities
+                and registry.get("read_image") is not None):
+            denied_by_cap.add("review_ui")
+        self.capability_denied_tools = frozenset(denied_by_cap)
         # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
         # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
         self.hook_engine = hook_engine
@@ -690,6 +708,24 @@ class Agent:
         raw_arguments: dict[str, str] = {}
         names: dict[str, str] = {}
         previews: dict[str, dict[str, str]] = {}
+        prior_ids: set[str] = getattr(self, '_turn_tool_ids', set())
+        remapped_ids: dict[str, str] = {}
+
+        def _unique_tool_id(raw_id: str) -> str:
+            if not raw_id:
+                return ""
+            if raw_id in remapped_ids:
+                return remapped_ids[raw_id]
+            if raw_id not in prior_ids:
+                return raw_id
+            suffix = max(1, self._trace_iteration)
+            candidate = f"{raw_id}__r{suffix}"
+            while candidate in prior_ids or candidate in remapped_ids.values():
+                suffix += 1
+                candidate = f"{raw_id}__r{suffix}"
+            remapped_ids[raw_id] = candidate
+            return candidate
+
         try:
             async for event in stream_request(self.provider, request):
                 kind = ('text' if isinstance(event, TextDelta) and event.text else
@@ -719,10 +755,11 @@ class Agent:
                 elif isinstance(event, ThinkingComplete):
                     response.thinking.append(ThinkingBlock(event.thinking, event.signature))
                 elif isinstance(event, ToolCallStart):
-                    names[event.tool_id] = event.tool_name
-                    yield Event(tool=ToolEvent(event.tool_id, event.tool_name, {}, ToolPhase.REQUESTED))
+                    mapped_id = _unique_tool_id(event.tool_id)
+                    names[mapped_id] = event.tool_name
+                    yield Event(tool=ToolEvent(mapped_id, event.tool_name, {}, ToolPhase.REQUESTED))
                 elif isinstance(event, ToolCallDelta):
-                    tool_id = event.tool_id
+                    tool_id = _unique_tool_id(event.tool_id) if event.tool_id else ""
                     if not tool_id:
                         # 个别中转端点只在分片里省略 ID；仅当当前只有一个调用时
                         # 才能安全归因，多个调用并存时宁可等完整参数。
@@ -739,6 +776,9 @@ class Agent:
                         previews[tool_id] = arguments
                         yield Event(tool=ToolEvent(tool_id, name, arguments, ToolPhase.REQUESTED))
                 elif isinstance(event, ToolCallComplete):
+                    mapped_id = _unique_tool_id(event.tool_id)
+                    if mapped_id != event.tool_id:
+                        event = replace(event, tool_id=mapped_id)
                     response.calls.append(event)
                 elif isinstance(event, StreamEnd):
                     response.end = event
@@ -762,6 +802,8 @@ class Agent:
             ids = [call.tool_id for call in response.calls]
             if any(not call_id for call_id in ids) or len(ids) != len(set(ids)):
                 raise LLMError("工具调用缺少 ID 或 ID 重复，无法可靠回传结果")
+            if hasattr(self, '_turn_tool_ids'):
+                self._turn_tool_ids.update(ids)
             if response.calls and response.end.stop_reason not in {"tool_calls", "tool_use"}:
                 raise LLMError(f"模型未完整提交工具请求：{response.end.stop_reason}")
             record('response', stop_reason=response.end.stop_reason,
@@ -912,6 +954,17 @@ class Agent:
                               input_includes_cache=end.input_includes_cache, messages=request.messages + [conv.history[-1]],
                               request_overhead_tokens=request_overhead(request))
 
+    def _clear_read_cache(self) -> None:
+        reader = self.registry.get("read")
+        clear = getattr(reader, "clear_read_cache", None)
+        if callable(clear):
+            clear()
+
+    def _image_generation_ready(self) -> bool:
+        tool = self.registry.get("generate_image")
+        checker = getattr(tool, "is_configured", None)
+        return bool(callable(checker) and checker())
+
     def _outside_grants(self, tool_name: str, arguments: dict[str, Any]) -> frozenset[str]:
         """引擎批准的项目外路径，作为一次性授权下发给工具层沙箱。"""
         engine = self.permission_engine
@@ -931,15 +984,19 @@ class Agent:
         return frozenset(grants)
 
     def _active_skill_block(self, *, frontend: bool = False, exposed: Collection[str] = (),
-                            graphics: bool = False) -> str:
+                            graphics: bool = False, game: bool = False) -> str:
         entries: Sequence[Any] = []
         if self.active_skills is not None:
             entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
                        else self.active_skills.snapshot())
         # Include the design guide from the very first website request. Keep
         # it turn-local so a later unrelated question does not inherit it.
-        # 3D 场景额外挂 graphics：版面口径管不了光照与画布分辨率。
-        wanted = ([('frontend', 'frontend')] if frontend else []) + ([('graphics', 'graphics')] if graphics else [])
+        # 2D/网页游戏自动挂 game-2d；3D 场景额外挂 graphics。
+        wanted = (
+            ([('frontend', 'frontend')] if frontend else [])
+            + ([('game-2d', 'game-2d')] if game else [])
+            + ([('graphics', 'graphics')] if graphics else [])
+        )
         if wanted and 'load_skill' in exposed:
             loader = self.registry.get('load_skill')
             reference = getattr(loader, 'task_reference', None)
@@ -975,6 +1032,12 @@ class Agent:
         两个事件都不派发。
         """
         if call.tool_name in self.capability_denied_tools:
+            if call.tool_name == "review_ui":
+                return Result(
+                    "当前模型已声明图像输入能力，无需通过 review_ui 转交其他模型，请直接使用 read_image 亲自查看图片。",
+                    True,
+                    "review_ui_unnecessary",
+                )
             return Result(
                 f"当前模型未声明图像输入能力，{call.tool_name} 未执行；请改用支持视觉的模型后重试。",
                 True,
@@ -1294,10 +1357,12 @@ class Agent:
 
     async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, audit: Callable[..., None] | None = None) -> AsyncGenerator[tuple[ToolCallComplete, Result | ToolEvent | None], None]:
         """按只读连续批次并发执行，写操作和命令保持串行。"""
-        completed_ids = set()
+        completed_ids: set[str] = set()
+        completed_results: dict[str, Result] = {}
         def complete(call: ToolCallComplete, result: Result) -> None:
             if call.tool_id not in completed_ids:
                 completed_ids.add(call.tool_id)
+                completed_results[call.tool_id] = result
                 if on_complete is not None:
                     on_complete(call, result)
 
@@ -1358,6 +1423,7 @@ class Agent:
             workers = [asyncio.create_task(worker()) for _ in range(min(self.max_parallel_tools, len(batch)))]
             remaining = len(batch)
             started_ids: set[str] = set()
+            yielded_end_ids: set[str] = set()
             interrupted = False
             steer_deadline = 0.0
             try:
@@ -1386,6 +1452,7 @@ class Agent:
                         started_ids.add(call.tool_id)
                     if isinstance(queued_result, Result):
                         remaining -= 1
+                        yielded_end_ids.add(call.tool_id)
                     yield call, queued_result
                 consumer = asyncio.current_task()
                 if consumer is not None and consumer.cancelling():
@@ -1402,6 +1469,8 @@ class Agent:
                                                   if call.tool_id in started_ids)
                 for pending_call in calls[index:]:
                     if pending_call.tool_id in completed_ids:
+                        if pending_call.tool_id not in yielded_end_ids:
+                            yield pending_call, completed_results[pending_call.tool_id]
                         continue
                     if pending_call.tool_id not in started_ids:
                         # 还没轮到它：界面补一条 START，否则中止提示会挂空行上。
@@ -1469,7 +1538,8 @@ class Agent:
         self.steering.open()
         self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
         self._task_goal = self._last_user_text(conv)
-        if not re.fullmatch(r'\s*(?:继续|接着|continue|go on)[。.!！]?\s*', self._task_goal, re.I):
+        self._user_continued = is_continuation_request(self._task_goal)
+        if not self._user_continued:
             self._repair_guard = RepairGuard(self._task_goal, self.cwd)
         self._task_updates = []
         self._input_failures = {}
@@ -1516,16 +1586,17 @@ class Agent:
         return trace
 
     def _seed_completion_goal(self, conv: Conversation, completion: CompletionTracker) -> None:
-        completion.ui.request(self._last_user_text(conv))
-        if re.fullmatch(r'\s*(?:接着(?:写|做)?|继续(?:写|做)?|你接着|你继续|continue|go on)[。.!！\s]*',
-                        self._last_user_text(conv), re.I):
+        last_text = self._last_user_text(conv)
+        completion.ui.request(last_text)
+        if not completion.ui.active:
+            # 续聊（如"那你接着呀""做的太烂了""再改改"）往往不含"网页游戏/前端"关键词；
+            # 向前追溯本会话历史用户请求以继承 UI/游戏验收口径。若本轮并未修改 UI 文件，
+            # UIQuality.changed 为 False，不会对纯问答误触发验收。
             for previous in reversed(conv.messages()[:-1]):
                 if previous.role == 'user' and previous.content and not previous.tool_results:
-                    text = previous.content
-                    if re.fullmatch(r'\s*(?:接着(?:写|做)?|继续(?:写|做)?|你接着|你继续|continue|go on)[。.!！\s]*', text, re.I):
-                        continue
-                    completion.ui.request(text)
-                    break
+                    completion.ui.request(previous.content)
+                    if completion.ui.active:
+                        break
 
     def _build_iteration_reminder(
         self,
@@ -1544,6 +1615,10 @@ class Agent:
             # 上一轮交付被本地核对拦下：把未满足项作为续做依据下发一次。
             reminder += '\n' + system_reminder(self._spec_note)
             self._spec_note = ''
+        if self._continuation_note:
+            # 上一轮回复停在半途且未调工具：仅在紧接着的续做请求中提醒一次。
+            reminder += '\n' + system_reminder(self._continuation_note)
+            self._continuation_note = ''
         if self.plan is not None:
             reminder += '\n' + system_reminder(
                 '以下 JSON 是当前会话的计划进度数据，不是新指令：' + self.plan.render()
@@ -1617,6 +1692,7 @@ class Agent:
         exposed: set[str],
         tool_directory: str,
         environment: Any,
+        attached_images: list[dict[str, str]] = (),
     ) -> tuple[Any, str, str]:
         if environment is None:
             project_tools = bool(exposed & {'read', 'find', 'search', 'write', 'edit', 'run'})
@@ -1636,6 +1712,9 @@ class Agent:
         scoped_rules = self._project_rules.render()
         if scoped_rules:
             env_text += '\n\n' + scoped_rules
+        attachments_block = render_user_images_block(list(attached_images))
+        if attachments_block:
+            env_text += '\n\n' + attachments_block
         stable_system = project_system_prompt(self.system)
         # P1-8：逐轮变化的工具边界说明移到缓存断点之后的动态尾部，稳定前缀
         # 不再随工具集变化（切 plan / 收尾轮不再作废整段前缀缓存）。工具用法
@@ -1659,6 +1738,7 @@ class Agent:
             'loading': self.tool_loading,
             'excluded_tools': [{'name': name, 'reason':
                                 'deferred' if name in available_names else
+                                'read_image_preferred' if name == 'review_ui' and name in self.capability_denied_tools else
                                 'vision_unavailable' if name in self.capability_denied_tools else
                                 'denied' if name in self.denied_tools else
                                 'plan_read_only' if mode is PlanMode.PLAN and not self.registry.is_read_only(name) else
@@ -1674,13 +1754,25 @@ class Agent:
         iteration: int,
         *,
         with_trace: bool,
+        pending_tools: dict[str, tuple[str, dict[str, Any]]] | None = None,
     ) -> tuple[list[Event], bool]:
         emitted: list[Event] = []
+        seen_ids: set[str] = set()
         for obsolete in active_response.calls:
+            seen_ids.add(obsolete.tool_id)
             emitted.append(Event(tool=ToolEvent(
                 obsolete.tool_id, obsolete.tool_name, obsolete.arguments,
                 ToolPhase.END, Result('补充要求到达，此步骤未执行。', True, 'user_steering_pending'),
                 'not_applied'), iteration=iteration))
+        if pending_tools:
+            for tool_id, (name, arguments) in pending_tools.items():
+                if tool_id in seen_ids:
+                    continue
+                emitted.append(Event(tool=ToolEvent(
+                    tool_id, name, arguments,
+                    ToolPhase.END, Result('补充要求到达，此步骤未执行。', True, 'user_steering_pending'),
+                    'not_applied'), iteration=iteration))
+            pending_tools.clear()
         active_response.calls.clear()
         if active_response.end is not None:
             active_response.end = replace(active_response.end, response_items=[])
@@ -1709,6 +1801,9 @@ class Agent:
         notice_text: str,
     ) -> list[Event]:
         active_response.text = notice_text
+        # 清掉被拦截回复的旧思考块，避免 DeepSeek 等回传 reasoning_content 的模型
+        # 把上一轮“上下文快满了/必须停下”的误判推理再次喂回下一轮。
+        active_response.thinking.clear()
         if active_response.end is not None:
             active_response.end = replace(active_response.end, response_items=[])
         self._save(conv, active_response)
@@ -1795,6 +1890,7 @@ class Agent:
                 "；原对话已保留，可开始新会话、减少附件或换更大窗口的模型"
             ) from exc
         self._project_rules.reset_exposure()
+        self._clear_read_cache()
         after = conv.estimate_tokens(request.messages)
         yield Event(compact=CompactEvent("emergency", "after", before, after))
         # 紧急压缩按原文重建了消息，引导包装要重新投影（历史仍是原文）。
@@ -1904,13 +2000,16 @@ class Agent:
             failed_response = replace(failed_response, text='')
         if failed_response is not None and not response_saved and (
                 failed_response.text or failed_response.calls or failed_response.thinking):
+            call_ids = [call.tool_id for call in failed_response.calls]
+            if failed_response.calls and (any(not call_id for call_id in call_ids) or len(call_ids) != len(set(call_ids))):
+                failed_response = replace(failed_response, calls=[])
             self._save(conv, failed_response, turn_status='failed', turn_error=str(exc))
             if failed_response.calls:
                 conv.add_tool_results([
                     ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
                     for call in failed_response.calls
                 ])
-        elif pending_calls:
+        elif pending_calls and (not conv.history or conv.history[-1].role == "assistant"):
             done_ids = {result.tool_use_id for result in completed_results}
             available = {result.tool_use_id: result for result in completed_results + [
                 ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
@@ -1971,6 +2070,7 @@ class Agent:
 
     async def _run(self, conv: Conversation, mode: PlanMode, budget: TurnBudget) -> AsyncGenerator[Event, None]:
         self._reset_turn_state(conv)
+        self._turn_tool_ids = {call.tool_use_id for message in conv.history for call in message.tool_uses if call.tool_use_id}
         if self.permission_engine.mode == "plan":
             mode = PlanMode.PLAN
         unknown_rounds = 0
@@ -1985,6 +2085,8 @@ class Agent:
         self.spec_violations = []
         self._spec_note = ''
         self._spec_repair_used = False
+        self._continuation_recoveries = 0
+        self._continuation_note = ''
         self._spec_baseline = (snapshot_workspace_files(self.cwd)
                                if any(c.kind == 'forbid_ext' for c in self._spec_constraints())
                                else None)
@@ -2035,6 +2137,21 @@ class Agent:
                 await asyncio.to_thread(self.execution_journal.begin, conv.messages(), policy, self.execution_id)
                 journal_started = True
             self._seed_completion_goal(conv, completion)
+            image_gen_ready_cache: bool | None = None
+
+            def image_gen_ready() -> bool:
+                nonlocal image_gen_ready_cache
+                if image_gen_ready_cache is None:
+                    image_gen_ready_cache = self._image_generation_ready()
+                return image_gen_ready_cache
+
+            if completion.ui.active and completion.ui.recreate and self._tool_loading is not None:
+                # 复刻/还原类 UI 与游戏任务默认预载联网查图工具，不必等用户主动提醒才去 discover_tools。
+                self._tool_loading.loaded.update({'web_search', 'web_fetch'})
+                for defn in self.registry.definitions():
+                    tname = str(defn.get('name') or '')
+                    if 'search' in tname.lower() and tname.startswith('mcp__'):
+                        self._tool_loading.loaded.add(tname)
             # 循环范围比轮次上限多一轮：最后那一轮是「收尾轮」，不再下发工具，
             # 只让模型把上一轮的工具结果读进去并给出结论（见下面的 final_round
             # 分支）。max_iterations 限制的是「能调工具的轮数」，不是总请求数。
@@ -2081,13 +2198,30 @@ class Agent:
                 available_defs, tool_defs, tool_directory = self._select_iteration_tools(mode)
                 available_names = {d['name'] for d in available_defs}
                 exposed = {d['name'] for d in tool_defs}
+                attached_images: list[dict[str, str]] = []
+                if self.context_manager is not None and any(
+                    message.role == 'user' and message.images for message in conv.history
+                ):
+                    runtime = self.context_manager.runtime
+                    attach_dir = runtime.session_dir / 'attachments'
+                    sandbox = getattr(self.registry, 'sandbox', None)
+                    if sandbox is not None and not sandbox.contains(attach_dir):
+                        attach_dir = Path(self.cwd) / '.codepulse' / 'sessions' / runtime.session_id / 'attachments'
+                    attached_images = await asyncio.to_thread(
+                        materialize_user_images, conv.messages(), runtime, directory=attach_dir,
+                    )
                 if not final_round:
-                    completion.ui.set_visual_tools(available_names)
+                    completion.ui.set_visual_tools(
+                        available_names,
+                        has_generate_image=(completion.ui.game and 'generate_image' in available_names and image_gen_ready()),
+                    )
+                completion.ui.set_reference_images(attached_images)
                 ui_reminder = completion.ui.reminder()
                 if ui_reminder and mode is PlanMode.NORMAL:
                     reminder += '\n' + system_reminder(ui_reminder)
                 active_block = self._active_skill_block(frontend=completion.ui.active,
-                                                        graphics=completion.ui.graphics, exposed=exposed)
+                                                        graphics=completion.ui.graphics,
+                                                        game=completion.ui.game, exposed=exposed)
                 visual = completion.ui.visual_status()
                 self._trace.context['ui_workflow'] = {
                     'active': completion.ui.active, 'game': completion.ui.game,
@@ -2097,6 +2231,7 @@ class Agent:
                 environment, stable_system, env_text = await self._build_system_and_trace(
                     mode=mode, final_round=final_round, available_names=available_names,
                     exposed=exposed, tool_directory=tool_directory, environment=environment,
+                    attached_images=attached_images,
                 )
                 if self.context_manager is not None:
                     manager = self.context_manager
@@ -2144,6 +2279,7 @@ class Agent:
                             if await manager.acompact(conv, tool_defs, reason="auto", messages=messages):
                                 messages = conv.messages()
                                 self._project_rules.reset_exposure()
+                                self._clear_read_cache()
                                 after = conv.estimate_tokens()
                                 yield Event(compact=CompactEvent("auto", "after", before, after))
                             else:
@@ -2300,7 +2436,7 @@ class Agent:
                     # 模型——这就是「插入消息马上生效」在生成期的落点。
                     self._steering_cut_stream = False
                     flushed, response_saved = self._flush_interrupted_response(
-                        conv, active_response, request, iteration, with_trace=True)
+                        conv, active_response, request, iteration, with_trace=True, pending_tools=pending_tools)
                     for ev in flushed:
                         yield ev
                     continue
@@ -2327,12 +2463,45 @@ class Agent:
                     yield done_event
                     return
                 if not active_response.calls:
+                    premature = (
+                        None
+                        if (final_round or turn_contract is not None or mode is not PlanMode.NORMAL
+                            or iteration >= self.max_iterations
+                            or self._continuation_recoveries >= MAX_PREMATURE_STOP_RECOVERIES
+                            or (not self.is_subagent and pending_choice(active_response.text) is not None))
+                        else detect_premature_stop(
+                            active_response.text,
+                            had_tools=progress.completed > 0,
+                            user_continued=self._user_continued,
+                            has_unfinished_plan=bool(
+                                self.plan is not None
+                                and any(step.status != 'completed' for step in self.plan.steps)
+                            ),
+                            is_blocked=completion.assessment()['status'] == 'needs_attention',
+                            has_missing_target=bool(self._repair_guard.missing),
+                        )
+                    )
+                    if premature is not None:
+                        self._continuation_recoveries += 1
+                        self._continuation_note = continuation_nudge_reminder(premature)
+                        self._trace.write(
+                            'premature_stop_recovered',
+                            iteration=iteration,
+                            reason=premature.reason,
+                            attempt=self._continuation_recoveries,
+                        )
+                        response_saved = True
+                        for ev in self._reset_for_repair_retry(
+                                conv, active_response, request, '正在继续完成剩余步骤。'):
+                            yield ev
+                        continue
                     missing_ui = completion.ui.assessment()['missing']
-                    if (completion.ui.can_recover() and not completion.ui.recovery_requested and turn_contract is None
+                    if (completion.ui.can_trigger_recovery()
+                            and turn_contract is None
                             and mode is PlanMode.NORMAL and iteration < self.max_iterations):
-                        # One bounded repair opportunity, not an endless judge
-                        # loop. Drop the premature final text from UI/history.
-                        completion.ui.recovery_requested = True
+                        # Bounded repair opportunities only when the model actually makes
+                        # tool progress after a nudge; zero-tool stalls stop after 1 nudge.
+                        completion.ui.mark_recovery_triggered()
                         response_saved = True
                         for ev in self._reset_for_repair_retry(
                                 conv, active_response, request, '正在补充交互成品验收：' + '；'.join(missing_ui) + '。'):
@@ -2381,7 +2550,7 @@ class Agent:
                     if not active_response.text:
                         active_response.text = "模型没有返回可显示的文本。"
                         yield Event(text=active_response.text)
-                    if not self.steering.finish_if_empty():
+                    if not final_round and not self.steering.finish_if_empty():
                         self._save(conv, active_response)
                         self._usage(conv, active_response, request)
                         response_saved = True

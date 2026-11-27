@@ -147,7 +147,9 @@ class ToolProgress:
                    '不能把启动进程退出码 0 当作服务探活成功。' if self.preview_failures >= self.policy.preview_warning else '')
         return (f'同一请求已收到 {self.completed} 次工具回执；最近回执（仅状态，不代表业务验收）：'
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
-                + '\n直接依据工具结果执行下一步或交付结论；保留已有进度，不重新复述用户需求和完整计划。'
+                + '\n直接依据工具结果继续执行下一步，直到本轮已授权目标与必要验证全部完成再交付结论；'
+                  '还有明确未完成项或已知缺陷时不要中途停下询问是否继续，也不要因担心上下文长度自行收尾（历史压缩由应用自动处理）。'
+                  '保留已有进度，不重新复述用户需求和完整计划。'
                   '写入成功只代表文件已保存；检查与交互验收仍需根据用户目标继续，'
                   '不能将工具成功当作成品质量通过。' + recovery + preview)
 

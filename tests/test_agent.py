@@ -14,7 +14,7 @@ class FakeProvider:
     model = 'test'
     # Leave room for the full built-in tool schemas plus an image result.
     # Context-budget behavior has dedicated small-window tests.
-    context_window = 20000
+    context_window = 64000
 
     def __init__(self, scripts):
         self.scripts = scripts

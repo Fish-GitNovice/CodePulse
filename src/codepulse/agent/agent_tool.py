@@ -71,6 +71,8 @@ class SubAgentHost:
     file_history: FileHistory | None = None
     # 角色定义了 model 时用它换一个 provider；没有工厂就沿用当前 provider。
     provider_factory: Callable[[str], Provider | None] | None = None
+    # 沿用父 provider 时顺带复用摘要 provider（避免推理模型带思考参数跑压缩摘要）。
+    summary_provider: Provider | None = None
 
 
 @dataclass
@@ -369,8 +371,10 @@ class AgentTool:
         if not base_prompt:
             from ..memory.instructions import load_instructions
             base_prompt = build_system_prompt(instructions=load_instructions(cwd or host.cwd or host.registry.cwd))
+        child_provider = self._provider_for(host, definition, args)
+        child_summary = host.summary_provider if child_provider is host.provider else None
         return Agent(
-            self._provider_for(host, definition, args),
+            child_provider,
             host.registry,
             system_prompt=compose_role_prompt(base_prompt, definition.system_prompt,
                                               source=definition.file_path),
@@ -386,6 +390,7 @@ class AgentTool:
             denied_tools=denied,
             dont_ask=definition.dont_ask,
             origin="fork" if is_fork else "definition",
+            summary_provider=child_summary,
             tool_loading=caller[0].tool_loading if caller is not None else None,
         )
 
@@ -431,7 +436,15 @@ class AgentTool:
                     text = work.result()
                 except asyncio.TimeoutError:
                     return Result("子 Agent 达到执行时限，已停止。", True, "subagent_timeout")
+                except MaxTurnsReached as exc:
+                    return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
+                except Exception as exc:
+                    return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
                 return Result(text or "子 Agent 没有返回文本")
+            if not self.bg_enabled:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                return Result("子 Agent 达到执行时限，且已禁用后台切换，已停止。", True, "subagent_timeout")
             task_id = await self.task_manager.adopt_running(agent, conv, args.name, events, work)
             return Result(json.dumps({"task_id": task_id, "status": "timed_out_to_background"}, ensure_ascii=False))
         except asyncio.CancelledError:
