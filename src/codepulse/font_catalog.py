@@ -52,10 +52,8 @@ WORKSPACE_MONO_FONT_STACK = tuple(dict.fromkeys((
 )))
 WORKSPACE_MONO_FONT_STACK_CSS = ', '.join(f"'{name}'" for name in WORKSPACE_MONO_FONT_STACK)
 
-DIFF_FONT_STACK = tuple(dict.fromkeys((
-    LATIN_FONT_FAMILY, 'SimSun', 'Songti SC', 'Noto Serif CJK SC', *WORKSPACE_MONO_FONT_STACK,
-)))
-DIFF_FONT_STACK_CSS = ', '.join(f"'{name}'" for name in DIFF_FONT_STACK)
+DIFF_FONT_STACK = WORKSPACE_MONO_FONT_STACK
+DIFF_FONT_STACK_CSS = WORKSPACE_MONO_FONT_STACK_CSS
 
 
 def font_weight(family=None, *, mono=False):

@@ -266,7 +266,8 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
             assert not tool_font.fixedPitch()
             assert QFontInfo(tool_font).family() == QFontInfo(typography.text_font(size, scaled=False)).family()
             assert tool_font.pixelSize() == size
-            assert body_font.pixelSize() == max(1, round(size * typography.INLINE_CODE_SCALE))
+            assert body_font.pixelSize() == size
+            assert body_font.weight() == typography.font_weight()
             assert tool_font.styleStrategy() == body_font.styleStrategy()
             assert tool_font.letterSpacing() == 100
             assert QFontInfo(tool_font).family() == LATIN_FONT_FAMILY

@@ -50,13 +50,11 @@ CHAT_QUOTE_GAP_RATIO = .45
 # 15px 正文下 h3=17 / h2=18 / h1=20，既清晰起块又不把列表/长回复撑散。
 CHAT_HEADING_SCALES = {1: 1.32, 2: 1.22, 3: 1.12}
 CHAT_HEADING_TAIL_SCALE = 1.05
-# 行内代码芯片（`permissions.yaml`、`D:\REA`）相对正文的缩放。
+# 行内代码芯片（`permissions.yaml`、`index.html`）相对正文的缩放。
 #
-# 等宽字体的 x-height 与等宽字面都比正文那套中文字面大一圈，同号排下去读成
-# "比正文大一号"（2026-11-17 用户截图：正文里的路径明显顶出来），而且它的
-# 上伸/下伸还会把同一行的行高顶开半像素。浏览器给 `code` 的 0.85~0.9 就是这个
-# 原因，这里取 0.9，使其字面高度与 14px 正文齐平。
-INLINE_CODE_SCALE = .9
+# 正文拉丁字形与行内代码现在共用 Google Sans Code；取 1.0 保持二者字号一致，
+# 避免同一句里的 `index.html` 比紧邻的裸文件名 `styles.css` 小一圈。
+INLINE_CODE_SCALE = 1.0
 # 侧栏会话行的标题字号。会话悬浮卡（`HoverCard`）的标题也是**同一段文字**，
 # 两处必须同一个字号——差 1px 加一个字重，鼠标一移到行上就能看出两个系统。
 # 行高的计算（COMPACT_ROW_HEIGHT）也是按这个字号定的，改它要一起量。
@@ -440,8 +438,8 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None, families=None, scaled=
 def workspace_mono_font(size=BODY_SIZE, *, scaled=True):
     """Right-panel monospace font stack for code, diff, terminal, and markdown code."""
     font = text_font(size, mono=True, families=WORKSPACE_MONO_FONT_STACK, scaled=scaled)
-    # DirectWrite vertical hinting keeps diagonal strokes (<, >, /) crisp without stepped pixelation.
-    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    # Match inline code/file preview crispness (PreferFullHinting + greyscale AA).
+    font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
     return font
 
 

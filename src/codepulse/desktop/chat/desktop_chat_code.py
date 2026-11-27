@@ -35,6 +35,8 @@ from codepulse.stream_markdown import PlainLabelStream, fence_blocks
 # Fallback status offset while a fence has not yet grown into a card.
 CODE_HEADER_HEIGHT = 22
 CODE_VERTICAL_PADDING = 12
+# 行首就是行内代码芯片时，首行右移出左内边距，使胶囊左边框与上下段落齐平且不被裁切。
+INLINE_PILL_EDGE_INSET = 5
 PRIORITY_TIER_PROP = QTextFormat.Property.UserProperty + 106
 MAJOR_DIVIDER_PROP = QTextFormat.Property.UserProperty + 107
 
@@ -538,6 +540,7 @@ class CodeCardMixin:
             layout.setBottomMargin(round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
             layout.setLeftMargin(0)
             layout.setRightMargin(0)
+            layout.setTextIndent(0)
             line_height = typography.chat_line_height(self.font_size)
             if in_code:
                 line_height = self.font_size+10
@@ -644,6 +647,24 @@ class CodeCardMixin:
                                                        - document.indentWidth()*style.indent())
                 if not unordered:
                     layout.setLeftMargin(number_gutters[identity])
+            if (not layout.leftMargin() and listing is None and not quote_level
+                    and cursor.currentTable() is None):
+                first_frag = None
+                it = block.begin()
+                while not it.atEnd():
+                    frag = it.fragment()
+                    if frag.isValid() and frag.text():
+                        first_frag = frag
+                        break
+                    it += 1
+                if first_frag is not None and first_frag.charFormat().fontFixedPitch():
+                    multiline_code = any(
+                        begin <= block.position() < finish
+                        and document.findBlock(begin) != document.findBlock(max(begin, finish - 1))
+                        for begin, finish in code_ranges
+                    )
+                    if not multiline_code:
+                        layout.setTextIndent(INLINE_PILL_EDGE_INSET)
             layout.setLineHeight(line_height, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
             cursor.clearSelection()
             cursor.setPosition(block.position())
@@ -871,7 +892,8 @@ class CodeCardMixin:
         for begin, finish, code, weight, fenced in ranges:
             if finish <= begin:
                 continue
-            size = (self.font_size if fenced or not code
+            inline_code = code and not fenced
+            size = (self.font_size if not inline_code
                     else max(1, round(self.font_size * typography.INLINE_CODE_SCALE)))
             cursor = QTextCursor(document)
             cursor.setPosition(begin)
@@ -890,7 +912,11 @@ class CodeCardMixin:
             style.setFontStyleName(font.styleName())
             style.setFontLetterSpacingType(font.letterSpacingType())
             style.setFontLetterSpacing(font.letterSpacing())
-            if code or weight < 600:
+            if inline_code:
+                # 行内代码与正文拉丁字形共用 Google Sans Code，沿用正文字重，
+                # 避免带底框的行内英文比同句普通英文更细。
+                style.setFontWeight(typography.font_weight(self.font_family, mono=False))
+            elif code or weight < 600:
                 style.setFontWeight(font.weight())
             style.setFontHintingPreference(font.hintingPreference())
             style.setFontStyleStrategy(font.styleStrategy())
@@ -1134,6 +1160,7 @@ class CodeCardMixin:
                     QTextCursor(block).mergeBlockCharFormat(self._plain_stream_format(code=True))
                 layout = block.blockFormat()
                 layout.setLeftMargin(14)
+                layout.setTextIndent(0)
                 # Reserve the copy action beside the first paragraph instead
                 # of adding an otherwise empty toolbar above the content.
                 layout.setRightMargin(48 if index == 0 else 14)
@@ -1142,6 +1169,7 @@ class CodeCardMixin:
                 layout.setNonBreakableLines(False)
                 current = block.blockFormat()
                 if (round(current.leftMargin()) != round(layout.leftMargin())
+                        or round(current.textIndent()) != 0
                         or round(current.rightMargin()) != round(layout.rightMargin())
                         or round(current.topMargin()) != round(layout.topMargin())
                         or round(current.bottomMargin()) != round(layout.bottomMargin())
@@ -1160,7 +1188,8 @@ class CodeCardMixin:
         if not first.isValid():
             return False
         head = first.blockFormat()
-        if (round(head.leftMargin()) != 14 or round(head.rightMargin()) != 48
+        if (round(head.leftMargin()) != 14 or round(head.textIndent()) != 0
+                or round(head.rightMargin()) != 48
                 or round(head.topMargin()) != CODE_VERTICAL_PADDING
                 or head.nonBreakableLines()):
             return False

@@ -79,15 +79,19 @@ def test_markdown_render_flags_survive_stream_deltas_without_losing_emphasis(win
     assert any("加粗文字" in text and fmt.fontWeight() == 700 for text, fmt in fragments)
     assert any("斜体文字" in text and fmt.fontItalic() for text, fmt in fragments)
     assert any("inline code" in text and fmt.fontFixedPitch() for text, fmt in fragments)
-    for _, fmt in fragments:
+    for text, fmt in fragments:
         code = fmt.fontFixedPitch()
+        inline_code = code and "inline code" in text
         expected = typography.text_font(18, mono=code, family=family)
         if not code and fmt.fontWeight() >= 600:
             expected = typography.emphasis_font(18, family=family)
         assert fmt.fontHintingPreference() == expected.hintingPreference()
         assert fmt.fontStyleStrategy() == expected.styleStrategy()
         assert fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, ("Consolas" if code else family)]
-        if code or fmt.fontWeight() < 600:
+        if inline_code:
+            assert fmt.fontWeight() == typography.font_weight(family, mono=False)
+            assert fmt.font().pixelSize() == 18
+        elif code or fmt.fontWeight() < 600:
             assert fmt.fontWeight() == expected.weight()
         assert fmt.foreground().color().alpha() == 255
 
