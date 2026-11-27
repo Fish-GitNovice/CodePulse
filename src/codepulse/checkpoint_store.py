@@ -67,11 +67,19 @@ class MessageStore:
         keep = set()
         for tail in tails:
             while tail is not None and tail not in keep:
-                node = self._read(tail)
-                keep.update((tail, node["message"]))
-                tail = node["parent"]
+                try:
+                    node = self._read(tail)
+                    message_key = node["message"]
+                    parent_key = node["parent"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    break
+                keep.update((tail, message_key))
+                tail = parent_key
         if self.directory.exists():
             for path in self.directory.glob("*.json"):
                 if _FILENAME.fullmatch(path.stem) and base64.urlsafe_b64decode(path.stem + "=").hex() not in keep:
-                    path.unlink()
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         self.known.intersection_update(keep)

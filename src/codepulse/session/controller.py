@@ -233,14 +233,19 @@ class SessionController:
                 if close is not None:
                     await close()
             finally:
-                self.running = False
                 provider = getattr(agent, "provider", None)
                 model_name = getattr(provider, "model", "")
                 provider_name = getattr(provider, "name", "")
+                save_work = asyncio.create_task(asyncio.to_thread(self.save, model=model_name, provider=provider_name))
                 try:
-                    await asyncio.to_thread(self.save, model=model_name, provider=provider_name)
-                except asyncio.CancelledError:
-                    self.save(model=model_name, provider=provider_name)
+                    while not save_work.done():
+                        try:
+                            await asyncio.shield(save_work)
+                        except asyncio.CancelledError:
+                            pass
+                    save_work.result()
+                finally:
+                    self.running = False
 
     def prepare_turn(self):
         if self.running:

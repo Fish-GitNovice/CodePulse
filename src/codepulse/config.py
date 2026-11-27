@@ -123,6 +123,29 @@ class ProviderConfig:
             capabilities=resolve_capabilities(self.protocol, provider=self.provider, model=model),
         )
 
+    def for_subagent_model(self, model: str) -> "ProviderConfig | None":
+        """解析子 Agent 的模型档位或显式模型名；非 Anthropic 端点不把 Claude 档位名直传给接口。
+
+        子 Agent 角色定义允许写 `haiku` / `sonnet` / `opus` 档位别名：
+        - Anthropic 协议映射到目录里的正式型号，避免发裸别名触发 404；
+        - OpenAI / 国产兼容端点（百炼、DeepSeek、智谱等）直接返回 None，让调用方回退
+          沿用父 provider（inherit），而不是把 `model="haiku"` 发出去炸 404。
+        """
+        wanted = str(model or "").strip()
+        if not wanted or wanted == "inherit":
+            return None
+        tier_map = {
+            "haiku": "claude-haiku-4-5",
+            "sonnet": "claude-sonnet-4-5",
+            "opus": "claude-opus-4-1",
+        }
+        lowered = wanted.lower()
+        if lowered in tier_map:
+            if self.protocol == "anthropic" or self.provider == "anthropic":
+                return self.for_model(tier_map[lowered])
+            return None
+        return self.for_model(wanted)
+
     def for_background_model(self, model: str) -> "ProviderConfig":
         """Use the selected model's budget without exceeding a connection cap."""
         from .llm.validator import resolve_context_window
@@ -147,7 +170,15 @@ class Config:
 
     @property
     def all_providers(self) -> list[ProviderConfig]:
-        return list({cfg.name: cfg for cfg in [*self.providers, *self.image_providers]}.values())
+        # 重名条目（例如两段 `use: dashscope` 未手写 name）不能按 name 覆盖吞掉。
+        seen: set[tuple[str, str, str]] = set()
+        merged: list[ProviderConfig] = []
+        for cfg in (*self.providers, *self.image_providers):
+            key = (cfg.name, cfg.model, cfg.base_url or "")
+            if key not in seen:
+                seen.add(key)
+                merged.append(cfg)
+        return merged
 
     def effective_enable_subagent_background(self) -> bool:
         return True if self.enable_subagent_background is None else self.enable_subagent_background
@@ -666,12 +697,18 @@ def save_providers(
                 raise ConfigError(f"{path.name} 顶层必须是键值映射")
             data = loaded
     before = {**data}
-    sources = {str(item.get('name') or item.get('use')): item
-               for item in data.get('providers', []) if isinstance(item, dict)}
+    sources_by_name = {}
+    sources_by_key = {}
+    for item in (data.get('providers') or []):
+        if isinstance(item, dict):
+            item_name = str(item.get('name') or item.get('use') or '')
+            item_model = str(item.get('model') or '')
+            sources_by_name.setdefault(item_name, item)
+            sources_by_key[(item_name, item_model)] = item
     rows = []
     for cfg in providers:
         row = provider_mapping(cfg)
-        source = sources.get(cfg.name, {})
+        source = sources_by_key.get((cfg.name, cfg.model)) or sources_by_name.get(cfg.name, {})
         raw_key = source.get('api_key', '')
         preset = resolve_provider(source.get('use', ''))
         if not raw_key and preset and preset.api_key_env:
@@ -849,8 +886,8 @@ def _read_config_mapping(path: Path):
         raise ConfigError(f"配置文件不存在: {path}\n请参考 .codepulse/config.yaml.example 创建")
     try:
         return yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"YAML 解析失败: {exc}") from exc
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ConfigError(f"读取或解析配置失败: {exc}") from exc
 
 
 def _same_path(left: str | Path, right: str | Path) -> bool:

@@ -27,6 +27,14 @@ ARCHIVE_READ_TOOLS = frozenset({'read', 'search'})
 # 历史里的 write 正文：超过这个长度的写入成功后只留路径和长度，最近两次保持原样。
 WRITE_ELIDE_MIN_CHARS = 1_200
 WRITE_ELIDE_KEEP_RECENT = 2
+# 历史里的 edit 大段 diff 参数：成功落盘后旧替换块不必每轮重复发送，最近 3 次保留原文。
+EDIT_ELIDE_MIN_CHARS = 1_600
+EDIT_ELIDE_KEEP_RECENT = 3
+# 历史里的工具返回截图（read_image / terminal_screenshot 等）：
+# 当前活跃轮次保留最多 8 张（方便同轮桌面+窄屏+多状态对照），更早轮次的旧版截图在请求投影中
+# 剥离 base64（仅保留最近 2 张跨轮上下文与文本路径指针，永不删用户自带参考图 Message.images）。
+TOOL_IMAGE_KEEP_RECENT = 2
+CURRENT_TURN_IMAGE_KEEP = 8
 
 
 def _archive_target(call: ToolUseBlock | None, root: Path, project: Path) -> Path | None:
@@ -189,7 +197,7 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
         # 回读识别退化成普通落盘，_spill 自己会放弃并保留原文。
         archive_root = None
     by_id = {call.tool_use_id: call for message in messages for call in message.tool_uses}
-    archive_reads: Counter[str] = Counter()
+    archive_reads = ledger.archive_reads
     with ledger.lock:
         for message_index, message in enumerate(messages):
             if not message.tool_results:
@@ -209,14 +217,14 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
                 candidates.append((size, block_index, block))
             candidates.sort(key=lambda item: item[0], reverse=True)
             for size, block_index, block in candidates:
-                if size <= SINGLE_RESULT_CHARS and total <= MESSAGE_RESULT_CHARS:
-                    ledger.seen_ids.add(block.tool_use_id)
-                    continue
                 archive = _archive_target(by_id.get(block.tool_use_id), archive_root, runtime.root) if archive_root else None
                 if archive is not None and size > ARCHIVE_REREAD_CHARS:
                     # 回读归档：内联截断，不再落新归档（否则每轮都会产生新文件和新预览）。
                     archive_reads[str(archive)] += 1
                     replacement: str | None = _archive_excerpt(block.content, archive, archive_reads[str(archive)])
+                elif size <= SINGLE_RESULT_CHARS and total <= MESSAGE_RESULT_CHARS:
+                    ledger.seen_ids.add(block.tool_use_id)
+                    continue
                 else:
                     replacement = _spill(block.content, block.tool_use_id, runtime)
                 if replacement is None:
@@ -229,11 +237,14 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
             if any(old is not new for old, new in zip(message.tool_results, blocks)):
                 result[message_index] = replace(message, tool_results=blocks)
         result = _elide_write_payloads(result)
+        result = _elide_edit_payloads(result)
+        result = _elide_stale_tool_images(result)
     return result, spilled
 
 
 def _write_placeholder(call: ToolUseBlock, size: int) -> str:
-    path = call.input.get('path') or call.input.get('file_path') or ''
+    call_input = call.input if isinstance(call.input, dict) else {}
+    path = call_input.get('path') or call_input.get('file_path') or ''
     return (f'[已写入 {size:,} 字符到 {path or "目标文件"}；正文已落盘，'
             '这里不再重发。需要核对原文时用 read/offset 读取该文件。]')
 
@@ -255,6 +266,8 @@ def _elide_write_payloads(messages: list[Message]) -> list[Message]:
                 continue
             tool_result = results.get(call.tool_use_id)
             if tool_result is None or tool_result.is_error:
+                continue
+            if not isinstance(call.input, dict):
                 continue
             content = call.input.get('content')
             if not isinstance(content, str) or len(content) <= WRITE_ELIDE_MIN_CHARS:
@@ -283,7 +296,8 @@ def _elide_write_payloads(messages: list[Message]) -> list[Message]:
 
 def _with_elided_input(call: ToolUseBlock, placeholder: str) -> ToolUseBlock:
     # raw_arguments 优先于 input 被序列化；不清空它，占位符根本不会生效。
-    return replace(call, input={**call.input, 'content': placeholder}, raw_arguments=None)
+    base = call.input if isinstance(call.input, dict) else {}
+    return replace(call, input={**base, 'content': placeholder}, raw_arguments=None)
 
 
 def _with_elided_item(item: dict[str, Any], calls: list[ToolUseBlock], replacements: dict[int, str]) -> dict[str, Any]:
@@ -292,6 +306,137 @@ def _with_elided_item(item: dict[str, Any], calls: list[ToolUseBlock], replaceme
         return item
     for call_index, call in enumerate(calls):
         if call_index in replacements and item.get('call_id') == call.tool_use_id:
+            base = call.input if isinstance(call.input, dict) else {}
             return {**item, 'arguments': json.dumps(
-                {**call.input, 'content': replacements[call_index]}, ensure_ascii=False)}
+                {**base, 'content': replacements[call_index]}, ensure_ascii=False)}
     return item
+
+
+def _edit_placeholder(label: str, size: int, path: str) -> str:
+    return f'[已应用的 edit {label}，共 {size:,} 字符（{path or "目标文件"}）；完整内容已在磁盘上，这里不再重发。]'
+
+
+def _elide_edit_payloads(messages: list[Message]) -> list[Message]:
+    """把历史里较早的大段成功 edit 参数（old_string/new_string）换成紧凑占位符。"""
+    results = {block.tool_use_id: block for message in messages for block in message.tool_results}
+    targets: list[tuple[int, int, str, int, int]] = []
+    for message_index, message in enumerate(messages):
+        for call_index, call in enumerate(message.tool_uses):
+            if call.name != 'edit':
+                continue
+            tool_result = results.get(call.tool_use_id)
+            if tool_result is None or tool_result.is_error or not isinstance(call.input, dict):
+                continue
+            old_s = call.input.get('old_string')
+            new_s = call.input.get('new_string')
+            if not isinstance(old_s, str) or not isinstance(new_s, str):
+                continue
+            if len(old_s) + len(new_s) <= EDIT_ELIDE_MIN_CHARS:
+                continue
+            path = str(call.input.get('path') or call.input.get('file_path') or '')
+            targets.append((message_index, call_index, path, len(old_s), len(new_s)))
+    if len(targets) <= EDIT_ELIDE_KEEP_RECENT:
+        return messages
+    keep = set(range(len(targets) - EDIT_ELIDE_KEEP_RECENT, len(targets)))
+    edits: dict[int, dict[int, dict[str, str]]] = {}
+    for position, (message_index, call_index, path, old_len, new_len) in enumerate(targets):
+        if position in keep:
+            continue
+        edits.setdefault(message_index, {})[call_index] = {
+            'old_string': _edit_placeholder('old_string', old_len, path),
+            'new_string': _edit_placeholder('new_string', new_len, path),
+        }
+    if not edits:
+        return messages
+    result = list(messages)
+    for message_index, replacements in edits.items():
+        message = messages[message_index]
+        calls = [
+            replace(call, input={**(call.input if isinstance(call.input, dict) else {}), **replacements[call_index]}, raw_arguments=None)
+            if call_index in replacements else call
+            for call_index, call in enumerate(message.tool_uses)
+        ]
+        items = []
+        for item in message.response_items:
+            if isinstance(item, dict) and item.get('type') == 'function_call':
+                replaced_item = item
+                for call_index, call in enumerate(message.tool_uses):
+                    if call_index in replacements and item.get('call_id') == call.tool_use_id:
+                        base = call.input if isinstance(call.input, dict) else {}
+                        replaced_item = {**item, 'arguments': json.dumps({**base, **replacements[call_index]}, ensure_ascii=False)}
+                        break
+                items.append(replaced_item)
+            else:
+                items.append(item)
+        result[message_index] = replace(message, tool_uses=calls, response_items=items)
+    return result
+
+
+_REF_IMAGE_PATH = re.compile(r'(?:^|[\\/._-])(?:ref|reference|orig|original|target|mockup)(?:$|[\\/._-])', re.I)
+_REF_IMAGE_PIN_MAX = 2
+
+
+def _elide_stale_tool_images(messages: list[Message]) -> list[Message]:
+    """在请求投影中剥离较早轮次的工具返回图片像素，保留当前活跃轮次与最近参考。
+
+    - 当前活跃轮次（最后一条真实用户消息之后）的截图保留最多 CURRENT_TURN_IMAGE_KEEP 张，
+      保证同一回合内桌面/窄屏/多状态多张 read_image 对照不受影响；
+    - 当前轮次中读取的参考图（路径含 ref/reference/orig 等）优先钉住最多 2 张，不被后续验收截图挤掉；
+    - 更早轮次的旧版截图在总计超出 TOOL_IMAGE_KEEP_RECENT 后剥离 base64，改留路径指针；
+    - 用户直接附带的参考图（Message.images）始终保留；已存储的 conv.history 永不被修改。
+    """
+    last_user_index = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        if msg.role == 'user' and not msg.tool_results:
+            last_user_index = idx
+            break
+    by_id = {call.tool_use_id: call for message in messages for call in message.tool_uses}
+    current_locs: list[tuple[int, int]] = []
+    earlier_locs: list[tuple[int, int]] = []
+    pinned_refs: list[tuple[int, int]] = []
+    for message_index, message in enumerate(messages):
+        for block_index, block in enumerate(message.tool_results):
+            if block.image is not None and not block.is_error:
+                if message_index > last_user_index:
+                    loc = (message_index, block_index)
+                    current_locs.append(loc)
+                    call = by_id.get(block.tool_use_id)
+                    path = str((call.input or {}).get('path', '') if (call and isinstance(call.input, dict)) else '')
+                    if path and _REF_IMAGE_PATH.search(path):
+                        pinned_refs.append(loc)
+                else:
+                    earlier_locs.append((message_index, block_index))
+    drop: set[tuple[int, int]] = set()
+    if len(current_locs) > CURRENT_TURN_IMAGE_KEEP:
+        keep_set = set(pinned_refs[-_REF_IMAGE_PIN_MAX:])
+        for loc in reversed(current_locs):
+            if len(keep_set) >= CURRENT_TURN_IMAGE_KEEP:
+                break
+            keep_set.add(loc)
+        drop.update(loc for loc in current_locs if loc not in keep_set)
+    # 保留最近 1 张上一轮截图用于相邻轮“改前/改后”直观对照（当前轮图不多于 4 张时），
+    # 更早轮次的历史截图一律剥离 base64 改留路径指针。
+    earlier_keep = 1 if (earlier_locs and len(current_locs) <= 4) else max(0, TOOL_IMAGE_KEEP_RECENT - len(current_locs))
+    if not current_locs:
+        earlier_keep = TOOL_IMAGE_KEEP_RECENT
+    if len(earlier_locs) > earlier_keep:
+        drop.update(earlier_locs[:len(earlier_locs) - earlier_keep])
+    if not drop:
+        return messages
+    result = list(messages)
+    for message_index, message in enumerate(messages):
+        if not any((message_index, bi) in drop for bi in range(len(message.tool_results))):
+            continue
+        blocks = list(message.tool_results)
+        for block_index, block in enumerate(blocks):
+            if (message_index, block_index) not in drop:
+                continue
+            call = by_id.get(block.tool_use_id)
+            path = (call.input or {}).get('path', '') if (call and isinstance(call.input, dict)) else ''
+            note = (f'\n[较早工具截图像素已省略以节省上下文；原文件位于 {path}，如需对照可重新调用 read_image。]'
+                    if path else '\n[较早工具截图像素已省略以节省上下文；如需对照可重新读取原文件。]')
+            content = block.content if note.strip() in block.content else (block.content + note)
+            blocks[block_index] = replace(block, content=content, image=None)
+        result[message_index] = replace(message, tool_results=blocks)
+    return result

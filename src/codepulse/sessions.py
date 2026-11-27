@@ -336,6 +336,8 @@ class Writer:
 
     def _write(self, record: dict, *, timestamp: float | None = None, sync: bool = True) -> None:
         with self._lock:
+            if self._file.closed:
+                return
             stamp = max(time.time() if timestamp is None else timestamp, self._timestamp_floor + .000001)
             record = {"model": self.model, "provider": self.provider, **record, "ts": stamp}
             self._file.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -378,6 +380,8 @@ class Writer:
 
     def flush(self) -> None:
         with self._lock:
+            if self._file.closed:
+                return
             self._file.flush()
             if self._dirty_sync:
                 os.fsync(self._file.fileno())
@@ -566,7 +570,8 @@ class _ArchiveReplay:
                 return
             if record.get("type") == "metadata" and record.get("explicitly_created") is True:
                 self.explicitly_created = True
-            timestamp = float(record.get("ts", 0))
+            raw_ts = record.get("ts")
+            timestamp = float(raw_ts) if raw_ts is not None else 0.0
             if not math.isfinite(timestamp) or timestamp < 0:
                 timestamp = 0.0
             kind = record.get("type")
@@ -1070,13 +1075,23 @@ def _load_legacy(path: Path, session_id: str) -> tuple[SessionMeta, Conversation
     if not isinstance(payload, dict):
         raise ValueError("会话文件格式不正确")
     messages = _legacy_messages(payload)
+    raw_ts = payload.get("updated_at")
+    try:
+        updated_at = float(raw_ts) if raw_ts is not None else 0.0
+    except (TypeError, ValueError):
+        updated_at = 0.0
+    if not math.isfinite(updated_at) or updated_at < 0:
+        updated_at = 0.0
+    raw_title = payload.get("title")
+    title = raw_title if isinstance(raw_title, str) and raw_title else "未命名会话"
+    raw_id = payload.get("id")
     meta = SessionMeta(
-        session_id=payload.get("id", session_id),
-        title=payload.get("title", "未命名会话"),
-        updated_at=payload.get("updated_at", 0.0),
+        session_id=raw_id if isinstance(raw_id, str) and raw_id else session_id,
+        title=title,
+        updated_at=updated_at,
         message_count=len(messages),
-        model=payload.get("model", ""),
-        provider=payload.get("provider", ""),
+        model=payload.get("model", "") if isinstance(payload.get("model"), str) else "",
+        provider=payload.get("provider", "") if isinstance(payload.get("provider"), str) else "",
         preview=_last_assistant_preview(messages),
     )
     conversation = Conversation()
@@ -1254,13 +1269,25 @@ def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> Sessio
     if not isinstance(payload, dict):
         raise ValueError("会话文件格式不正确")
     messages = _legacy_messages(payload)
+    raw_id = payload.get("id")
+    session_id = raw_id if isinstance(raw_id, str) and raw_id else path.stem
+    raw_title = payload.get("title")
+    title = raw_title if isinstance(raw_title, str) and raw_title else "未命名会话"
+    try:
+        updated_at = float(payload.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        updated_at = 0.0
+    if not math.isfinite(updated_at) or updated_at < 0:
+        updated_at = 0.0
+    model = payload.get("model") if isinstance(payload.get("model"), str) else ""
+    provider = payload.get("provider") if isinstance(payload.get("provider"), str) else ""
     return SessionMeta(
-        session_id=payload.get("id", path.stem),
-        title=payload.get("title", "未命名会话"),
-        updated_at=float(payload.get("updated_at", 0.0)),
+        session_id=session_id,
+        title=title,
+        updated_at=updated_at,
         message_count=len(messages),
-        model=payload.get("model", ""),
-        provider=payload.get("provider", ""),
+        model=model,
+        provider=provider,
         preview=_last_assistant_preview(messages),
     )
 

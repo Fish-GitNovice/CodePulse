@@ -58,6 +58,17 @@ def test_context_appends_new_user_message_when_history_has_none():
     assert messages[-1] == {"role": "user", "content": [{"type": "text", "text": "ctx"}]}
 
 
+def test_context_appends_new_user_message_after_trailing_assistant_repair():
+    messages = [
+        {"role": "user", "content": "完成任务"},
+        {"role": "assistant", "content": [{"type": "text", "text": "正在继续完成剩余步骤。"}]},
+    ]
+    _mark_last_user_tail_for_cache(messages)
+    _append_context_tail(messages, "续跑提醒")
+    assert messages[-1] == {"role": "user", "content": [{"type": "text", "text": "续跑提醒"}]}
+    assert messages[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
 # ── 2. 固定思考预算给正文留余量 ──────────────────────────────
 
 

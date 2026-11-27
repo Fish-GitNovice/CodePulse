@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 import asyncio
 from pathlib import Path
@@ -16,6 +17,7 @@ from .const import AUTO_FAILURE_LIMIT
 class ReplacementState:
     seen_ids: set[str] = field(default_factory=set)
     replacements: dict[str, str] = field(default_factory=dict)
+    archive_reads: Counter[str] = field(default_factory=Counter)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
 

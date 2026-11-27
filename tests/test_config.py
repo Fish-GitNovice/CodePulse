@@ -485,4 +485,54 @@ def test_for_model_preserves_other_config(tmp_path):
     assert switched.name == "a"
 
 
+def test_all_providers_preserves_duplicate_names_with_distinct_models(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n"
+        "  - use: dashscope\n    api_key: k\n    model: qwen3.6-flash\n"
+        "  - use: dashscope\n    api_key: k\n    model: deepseek-v4.1-flash-1017\n",
+    )
+    cfg = load(f)
+    assert [p.model for p in cfg.all_providers] == ["qwen3.6-flash", "deepseek-v4.1-flash-1017"]
+
+
+def test_for_subagent_model_guards_claude_tiers_on_non_anthropic_providers(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n"
+        "  - use: dashscope\n    api_key: k\n    model: deepseek-v4.1-flash-1017\n"
+        "  - use: anthropic\n    api_key: k\n    model: claude-sonnet-4-5\n",
+    )
+    dash, claude = load(f).providers
+    assert dash.for_subagent_model("haiku") is None
+    assert dash.for_subagent_model("sonnet") is None
+    assert dash.for_subagent_model("opus") is None
+    assert dash.for_subagent_model("qwen3.7-flash").model == "qwen3.7-flash"
+    assert claude.for_subagent_model("haiku").model == "claude-haiku-4-5"
+    assert claude.for_subagent_model("sonnet").model == "claude-sonnet-4-5"
+    assert claude.for_subagent_model("opus").model == "claude-opus-4-1"
+    assert claude.for_subagent_model("inherit") is None
+
+
+def test_save_providers_preserves_distinct_env_placeholders_for_duplicate_names(tmp_path, monkeypatch):
+    from codepulse.config import save_providers
+
+    monkeypatch.setenv("KEY_ONE", "secret-1")
+    monkeypatch.setenv("KEY_TWO", "secret-2")
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "providers:\n"
+        "  - name: dashscope\n    protocol: openai-compat\n    api_key: ${KEY_ONE}\n    model: deepseek-v4-pro-0813\n"
+        "  - name: dashscope\n    protocol: openai-compat\n    api_key: ${KEY_TWO}\n    model: deepseek-v4.1-flash-1017\n",
+        encoding="utf-8",
+    )
+    loaded = load(cfg_path)
+    save_providers(tmp_path, loaded.providers, config_path=cfg_path)
+    saved = cfg_path.read_text(encoding="utf-8")
+    assert "${KEY_ONE}" in saved
+    assert "${KEY_TWO}" in saved
+    assert "secret-1" not in saved
+    assert "secret-2" not in saved
+
+
 

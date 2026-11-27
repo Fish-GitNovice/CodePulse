@@ -92,3 +92,87 @@ def test_responses_protocol_items_are_elided_too(tmp_path):
 
     assert '已写入' in json.loads(arguments)['content']
     assert _body() not in arguments
+
+
+def test_older_tool_result_images_are_pruned_while_user_attachments_remain(tmp_path):
+    from codepulse.compact.layer1 import TOOL_IMAGE_KEEP_RECENT
+    from codepulse.llm import ImageBlock
+
+    runtime = new_session_runtime(tmp_path)
+    user_ref = ImageBlock('image/png', 'USER_REF_B64', 'orig.png')
+    messages = [Message('user', '第一轮对照原图修改', images=[user_ref])]
+    # Earlier turn produces several screenshots.
+    for i in range(TOOL_IMAGE_KEEP_RECENT + 2):
+        shot = ImageBlock('image/png', f'SHOT_{i}_' + 'A' * 500, f'shot-{i}.png')
+        messages.append(Message('assistant', '', tool_uses=[ToolUseBlock(f'img-{i}', 'read_image', {'path': f'shots/s{i}.png'})]))
+        messages.append(Message('user', '', tool_results=[ToolResultBlock(f'img-{i}', f'已读取 shot-{i}.png', False, image=shot)]))
+    # New active user turn reads 3 fresh screenshots (desktop + mobile + state) — all must stay intact.
+    messages.append(Message('user', '继续检查新截图'))
+    for j in range(3):
+        fresh = ImageBlock('image/png', f'FRESH_{j}_' + 'B' * 500, f'fresh-{j}.png')
+        messages.append(Message('assistant', '', tool_uses=[ToolUseBlock(f'new-{j}', 'read_image', {'path': f'shots/new{j}.png'})]))
+        messages.append(Message('user', '', tool_results=[ToolResultBlock(f'new-{j}', f'已读取 fresh-{j}.png', False, image=fresh)]))
+
+    projected, _ = offload_and_snip(messages, runtime)
+
+    # User attachment stays intact; stored history is never mutated.
+    assert projected[0].images == [user_ref]
+    assert messages[2].tool_results[0].image is not None
+
+    tool_blocks = [m.tool_results[0] for m in projected if m.tool_results]
+    # Earlier-turn older screenshots are pruned while the single most recent prior screenshot
+    # stays available for adjacent-turn before/after comparison.
+    for idx in range(TOOL_IMAGE_KEEP_RECENT + 1):
+        assert tool_blocks[idx].image is None and f'shots/s{idx}.png' in tool_blocks[idx].content
+    assert tool_blocks[TOOL_IMAGE_KEEP_RECENT + 1].image is not None
+    # All 3 screenshots from the active current turn remain visible.
+    assert all(block.image is not None for block in tool_blocks[-3:])
+
+
+def test_older_large_successful_edits_are_elided(tmp_path):
+    from codepulse.compact.layer1 import EDIT_ELIDE_KEEP_RECENT, EDIT_ELIDE_MIN_CHARS
+
+    runtime = new_session_runtime(tmp_path)
+    chunk = 'z' * (EDIT_ELIDE_MIN_CHARS // 2 + 200)
+    messages = []
+    for i in range(EDIT_ELIDE_KEEP_RECENT + 2):
+        inp = {'path': f'mod{i}.js', 'old_string': chunk, 'new_string': chunk + '!'}
+        raw = json.dumps(inp, ensure_ascii=False)
+        messages.append(Message(
+            'assistant', '',
+            tool_uses=[ToolUseBlock(f'e{i}', 'edit', inp, raw)],
+            response_items=[{'type': 'function_call', 'name': 'edit', 'call_id': f'e{i}', 'arguments': raw}],
+        ))
+        messages.append(Message('user', '', tool_results=[ToolResultBlock(f'e{i}', 'ok', False)]))
+
+    projected, _ = offload_and_snip(messages, runtime)
+    calls = [m.tool_uses[0] for m in projected if m.tool_uses]
+    assert '已应用的 edit' in calls[0].input['old_string'] and calls[0].raw_arguments is None
+    assert '已应用的 edit' in calls[1].input['new_string']
+    assert calls[-1].input['old_string'] == chunk
+    assert chunk not in projected[0].response_items[0]['arguments']
+
+
+def test_current_turn_reference_images_stay_pinned_across_many_screenshots(tmp_path):
+    from codepulse.compact.layer1 import CURRENT_TURN_IMAGE_KEEP
+    from codepulse.llm import ImageBlock
+
+    runtime = new_session_runtime(tmp_path)
+    messages = [Message('user', '复刻植物大战僵尸并验收')]
+    # First read an original reference image
+    ref = ImageBlock('image/png', 'REF_PIXELS_' + 'R' * 400, 'pvz-ref.png')
+    messages.append(Message('assistant', '', tool_uses=[ToolUseBlock('ref-1', 'read_image', {'path': 'shots/ref/pvz-orig.png'})]))
+    messages.append(Message('user', '', tool_results=[ToolResultBlock('ref-1', '已读取参考图', False, image=ref)]))
+    # Then read more than CURRENT_TURN_IMAGE_KEEP regular screenshots in the same turn
+    for i in range(CURRENT_TURN_IMAGE_KEEP + 3):
+        shot = ImageBlock('image/png', f'SHOT_{i}_' + 'S' * 400, f's{i}.png')
+        messages.append(Message('assistant', '', tool_uses=[ToolUseBlock(f'shot-{i}', 'read_image', {'path': f'shots/s{i}.png'})]))
+        messages.append(Message('user', '', tool_results=[ToolResultBlock(f'shot-{i}', f'已读取 s{i}', False, image=shot)]))
+
+    projected, _ = offload_and_snip(messages, runtime)
+    blocks = [m.tool_results[0] for m in projected if m.tool_results]
+    # Reference image stays pinned; total kept images never exceeds CURRENT_TURN_IMAGE_KEEP.
+    assert blocks[0].image is not None
+    kept = [b for b in blocks if b.image is not None]
+    assert len(kept) == CURRENT_TURN_IMAGE_KEEP
+    assert blocks[-1].image is not None

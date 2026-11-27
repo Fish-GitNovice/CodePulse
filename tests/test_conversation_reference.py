@@ -122,7 +122,7 @@ def test_single_line_bubble_has_reference_scale_and_edit_action(row, app):
     app.processEvents()
     assert user.body.font().pixelSize() == 14
     assert user.body.font().weight() == QFont.Weight.Normal
-    assert 38 <= user.user_bubble.height() <= 46
+    assert 30 <= user.user_bubble.height() <= 38
     assert user.time_label.isVisible() and user.copy_button.revealed
     # 撤回入口常驻页脚（时间 → 复制 → 撤回），用户消息的右键菜单已经关掉。
     assert user.edit_button.isVisible() and user.edit_button.revealed

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import threading
 
 import yaml
 from .font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, CHAT_FONT_CHOICES, LEGACY_FONT_FAMILY
@@ -292,7 +294,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
                      include_permission_mode: bool = True) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(target.suffix + ".tmp")
+    temporary = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     payload = {
         "version": 4,
         "provider_index": preferences.provider_index,
@@ -325,8 +327,11 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
     }
     if include_permission_mode:
         payload["permission_mode"] = preferences.permission_mode
-    temporary.write_text(
-        yaml.safe_dump(payload, sort_keys=False),
-        encoding="utf-8",
-    )
-    temporary.replace(target)
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(yaml.safe_dump(payload, sort_keys=False))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)

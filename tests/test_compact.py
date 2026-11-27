@@ -78,3 +78,24 @@ def test_compact_summary_is_stamped_with_created_at(tmp_path):
 
     asyncio.run(run())
     assert conversation.history[0].created_at is not None
+
+
+def test_read_cache_can_be_cleared_after_compaction(tmp_path):
+    from codepulse.agent import Agent
+    from codepulse.tool import new_default_registry
+
+    sample = tmp_path / "app.py"
+    sample.write_text("x = 1\n", encoding="utf-8")
+    registry = new_default_registry(tmp_path)
+    agent = Agent(SummaryProvider(), registry, "system")
+
+    async def check():
+        first = await registry.execute("read", {"path": "app.py"})
+        assert "x = 1" in first.content
+        second = await registry.execute("read", {"path": "app.py"})
+        assert second.code == "already_read"
+        agent._clear_read_cache()
+        third = await registry.execute("read", {"path": "app.py"})
+        assert third.code != "already_read" and "x = 1" in third.content
+
+    asyncio.run(check())
