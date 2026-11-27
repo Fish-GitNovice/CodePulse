@@ -146,7 +146,8 @@ class GitRepository:
                 raise ValueError('文件路径必须相对仓库根目录')
             full = (root / candidate).resolve()
             if (not full.is_relative_to(root) or not self.sandbox.contains(full)
-                    or any(part.casefold() == '.git' for part in candidate.parts)):
+                    or any(part.casefold() == '.git' for part in candidate.parts)
+                    or any(part.casefold() == '.git' for part in full.relative_to(root).parts)):
                 raise SandboxViolation('文件路径超出仓库或指向 Git 内部目录')
             result.append(full.relative_to(root).as_posix() or '.')
         return result
@@ -188,12 +189,12 @@ class GitRepository:
                 name = parts[-1]
                 if record[0] == '2':
                     original = next(records)
+                if is_internal_path(name):
+                    continue
                 payload['staged_count'] += index != '.'
                 payload['unstaged_count'] += worktree != '.'
                 payload['conflict_count'] += record[0] == 'u'
             else:
-                continue
-            if is_internal_path(name):
                 continue
             payload['clean'] = False
             row = {'path': name, 'index': index, 'worktree': worktree, 'original_path': original}
@@ -227,10 +228,19 @@ class GitRepository:
         if root != requested:
             raise GitError('git_nested_repository', '当前目录位于另一个仓库内部，未删除任何内容。')
         head = await self.call(root, 'rev-parse', '--verify', '--quiet', 'HEAD')
+        if head.timed_out:
+            raise GitError('timeout', '检查仓库历史超时，未删除任何内容。')
         if head.exit_code == 0:
             raise GitError('git_has_commits', '仓库已有提交，不能撤销初始化；请改用删除分支或新建仓库。')
-        for command in (('stash', 'list'), ('for-each-ref', 'refs/heads', 'refs/remotes')):
-            if _decode((await self.call(root, *command)).stdout).strip():
+        if head.exit_code != 1:
+            raise GitError('git_error', '无法核实仓库历史状态，未删除任何内容。')
+        for command in (('stash', 'list'), ('for-each-ref', 'refs/heads', 'refs/remotes', 'refs/tags')):
+            check = await self.call(root, *command)
+            if check.timed_out:
+                raise GitError('timeout', '检查仓库引用超时，未删除任何内容。')
+            if check.exit_code != 0:
+                raise GitError('git_error', '无法核实仓库引用状态，未删除任何内容。')
+            if _decode(check.stdout).strip():
                 raise GitError('git_has_refs', '仓库里还有引用，未删除任何内容。')
         git_dir = root / '.git'
         if not git_dir.is_dir():
@@ -241,8 +251,11 @@ class GitRepository:
         try:
             _remove_tree(retired)
         except OSError as exc:
-            retired.rename(git_dir)
-            raise GitError('git_undo_failed', f'删除 .git 失败，已恢复原状：{exc}') from exc
+            try:
+                retired.rename(git_dir)
+            except OSError as restore_exc:
+                raise GitError('git_undo_failed', f'删除 .git 失败且未能恢复原目录（残留 {retired.name}）：{exc}；{restore_exc}') from exc
+            raise GitError('git_undo_failed', f'删除 .git 中途失败，已尝试恢复原目录：{exc}') from exc
         return {'operation': 'git_discard', 'exit_code': 0, 'timed_out': False, 'stderr': '',
                 'stdout': f'已删除 {git_dir}', 'removed': str(git_dir)}
 
@@ -352,6 +365,8 @@ class GitRepository:
                     command.append(args['branch'])
             else:
                 branch = args.get('branch') or state['branch']
+                if not branch or branch in {'HEAD', '(detached)'}:
+                    raise GitError('git_detached_head', '当前处于 Detached HEAD 状态，请先切换到分支或显式指定 branch。')
                 await self.branch_name(root, branch)
                 if name == 'git_pull':
                     command = ['pull', '--ff-only', '--no-rebase', '--no-autostash', '--', remote, branch]
@@ -373,6 +388,99 @@ class GitRepository:
         if name == 'git_commit' and result.exit_code == 0 and not result.timed_out:
             payload['commit'] = (payload.get('status') or {}).get('head', '')
         return payload
+
+    async def amend_commit(self, root: Path, message: str) -> dict[str, Any]:
+        """Amend the current HEAD commit with optional already-staged changes."""
+        if not isinstance(message, str) or not message.strip() or '\0' in message:
+            raise ValueError('提交说明必须为非空字符串且不包含空字符')
+        state = await self.status(root)
+        if not state['head']:
+            raise GitError('git_no_head', '当前分支尚无提交记录，无法追加提交。')
+        if state['conflict_count']:
+            raise GitError('git_conflict', '仍有未解决冲突，无法追加提交。')
+        result = await self.call(
+            root,
+            'commit', '--amend', '--file=-', '--cleanup=strip',
+            read_only=False,
+            stdin=message.encode('utf-8'),
+            timeout=60,
+            limit=20000,
+        )
+        payload = self.output(result, operation='git_commit_amend')
+        try:
+            payload['status'] = await self.status(root)
+        except GitError as exc:
+            payload['status_error'] = str(exc)
+        if result.exit_code == 0 and not result.timed_out:
+            payload['commit'] = (payload.get('status') or {}).get('head', '')
+        return payload
+
+    async def inspect_commit_actions(self) -> dict[str, Any]:
+        """Inspect repository HEAD, upstream ahead count, and remotes for amend/push availability."""
+        empty = {
+            'is_repo': False,
+            'has_head': False,
+            'branch': '',
+            'upstream': '',
+            'ahead': 0,
+            'behind': 0,
+            'remote': '',
+            'can_amend': False,
+            'can_push': False,
+            'push_subtitle': '没有可推送的提交',
+            'set_upstream': False,
+        }
+        try:
+            repo = await self.root('.')
+        except (GitError, SandboxViolation):
+            return empty
+        state = await self.status(repo)
+        has_head = bool(state.get('head'))
+        branch = str(state.get('branch') or '')
+        upstream = str(state.get('upstream') or '')
+        ahead = int(state.get('ahead') or 0)
+        behind = int(state.get('behind') or 0)
+        can_amend = has_head
+        if not has_head:
+            return {
+                **empty,
+                'is_repo': True,
+                'branch': branch,
+            }
+        if upstream:
+            remote = upstream.split('/', 1)[0]
+            can_push = ahead > 0
+            push_subtitle = f'推送 {ahead} 个提交到 {upstream}' if can_push else '没有可推送的提交'
+            return {
+                'is_repo': True,
+                'has_head': True,
+                'branch': branch,
+                'upstream': upstream,
+                'ahead': ahead,
+                'behind': behind,
+                'remote': remote,
+                'can_amend': can_amend,
+                'can_push': can_push,
+                'push_subtitle': push_subtitle,
+                'set_upstream': False,
+            }
+        remotes = [r.strip() for r in (await self.text(repo, 'remote')).splitlines() if r.strip()]
+        default_remote = 'origin' if 'origin' in remotes else (remotes[0] if remotes else '')
+        can_push = bool(default_remote and branch and branch not in {'HEAD', '(detached)'})
+        push_subtitle = f'推送分支 {branch} 到 {default_remote}' if can_push else '没有可推送的提交'
+        return {
+            'is_repo': True,
+            'has_head': True,
+            'branch': branch,
+            'upstream': '',
+            'ahead': ahead,
+            'behind': behind,
+            'remote': default_remote,
+            'can_amend': can_amend,
+            'can_push': can_push,
+            'push_subtitle': push_subtitle,
+            'set_upstream': can_push,
+        }
 
     @staticmethod
     def output(result: Any, **extra: Any) -> dict[str, Any]:

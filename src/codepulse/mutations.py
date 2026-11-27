@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 _locks = WeakValueDictionary()
 _guard = threading.Lock()
+_thread_file_locks = threading.local()
 _history = ContextVar("codepulse_mutation_history", default=None)
 
 
@@ -65,12 +66,20 @@ def backup(history, path):
 
 
 @contextmanager
-def file_lock(path, operation=None):
+def file_lock(path, operation=None, *, timeout: float = 30.0):
     """The lock file stays in place: unlinking it would race other processes."""
     with path_lock(path):
         key = hashlib.sha256(os.path.normcase(str(Path(path).resolve())).encode()).hexdigest()
+        held = getattr(_thread_file_locks, "held", None)
+        if held is None:
+            held = set()
+            _thread_file_locks.held = held
+        if key in held:
+            yield
+            return
         directory = Path(tempfile.gettempdir()) / "codepulse-file-locks"
         directory.mkdir(exist_ok=True)
+        deadline = time.monotonic() + timeout
         with (directory / key).open("a+b") as handle:
             if handle.tell() == 0:
                 handle.write(b"\0")
@@ -87,11 +96,15 @@ def file_lock(path, operation=None):
                         import fcntl
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
-                except (BlockingIOError, PermissionError):
+                except (BlockingIOError, PermissionError) as exc:
+                    if operation is None and time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待文件锁超时：{path}") from exc
                     time.sleep(.02)
+            held.add(key)
             try:
                 yield
             finally:
+                held.discard(key)
                 if os.name == "nt":
                     import msvcrt
                     handle.seek(0)
@@ -120,7 +133,7 @@ class Operation:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if expected is not None:
+            if expected is not None and os.name != "nt":
                 mode = stat.S_IMODE(path.stat().st_mode)
                 os.chmod(temporary, mode)
             current = None
@@ -139,6 +152,11 @@ class Operation:
                 os.replace(temporary, path)
             self.committed = True
         finally:
+            try:
+                if temporary.exists():
+                    os.chmod(temporary, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
             temporary.unlink(missing_ok=True)
 
 

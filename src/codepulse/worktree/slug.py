@@ -31,9 +31,11 @@ def validate_slug(name: str) -> None:
     if "//" in name:
         raise ValueError(f"Worktree 名称不能包含连续的 //：{name}")
     for segment in name.split("/"):
-        # 点号本身合法（v1.0），但 . 和 .. 是操作系统的特殊路径段，必须显式拒绝。
-        if segment in {".", ".."}:
+        # 点号本身合法（v1.0），但 .、.. 及 Git 分支禁止的段内 .. 或 .lock 必须显式拒绝。
+        if segment in {".", ".."} or ".." in segment:
             raise ValueError(f"Worktree 名称不能包含 . 或 .. 路径段：{name}")
+        if segment.lower().endswith(".lock"):
+            raise ValueError(f"Worktree 名称不能包含 .lock 后缀：{name}")
         if not SEGMENT_PATTERN.fullmatch(segment):
             raise ValueError(f"Worktree 名称包含非法字符：{segment!r}（只允许字母、数字、点、连字符、下划线）")
 

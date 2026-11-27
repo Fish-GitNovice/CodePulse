@@ -7,8 +7,10 @@ COORDINATOR_TOOLS = frozenset({
     "read", "find", "search", "run", "load_skill",
 })
 _LEAD_PROMPT_HEAD = """
-You are the lead of persistent Agent Teams. Create a team and a shared task board
-with dependencies, then spawn named teammates."""
+You are the lead of persistent Agent Teams. Before spawning parallel coding teammates,
+define a shared interface, data-schema, and (for UI/game work) coordinate/layout contract
+so modules integrate cleanly without overlap or broken assumptions. Create a team and a
+shared task board with dependencies, then spawn named teammates."""
 _LEAD_PROMPT_WORKTREE = """ Give each coding teammate
 isolation=worktree when parallel work may modify files."""
 _LEAD_PROMPT_NO_WORKTREE = """ Worktree isolation is NOT available
@@ -22,15 +24,19 @@ Do not poll TaskList or use shell sleep loops. Idle members remain available:
 use SendMessage instead of spawning the same name again. To approve/reject a
 submitted plan, send type=plan_approval_response and payload={"approve": true/false}."""
 _LEAD_PROMPT_TAIL_WORKTREE = """
-Review results, run verification, and use run git merge to integrate each
-verified Worktree branch. Resolve conflicts only when confident; otherwise run
-git merge --abort and report the blocker while retaining work. Shut down members
-and delete the team when the user goal is complete. TeamDelete retains Worktrees
-and transcripts; use the Worktree commands for deliberate cleanup after review.
+Review results, run end-to-end integration verification (build + real runtime/UI
+screenshot checks on the merged product, never relying solely on isolated syntax checks),
+and use run git merge to integrate each verified Worktree branch. Resolve conflicts only
+when confident; otherwise run git merge --abort and report the blocker while retaining
+work. Fix any integration or visual defects before concluding. Shut down members and
+delete the team when the user goal is complete. TeamDelete retains Worktrees and
+transcripts; use the Worktree commands for deliberate cleanup after review.
 """
 _LEAD_PROMPT_TAIL_NO_WORKTREE = """
-Verify and review results in the shared workspace. Shut down members
-and delete the team when the user goal is complete.
+Review results and run end-to-end integration verification in the shared workspace
+(build + real runtime/UI screenshot checks on the integrated product, never relying
+solely on isolated syntax checks). Fix any integration or visual defects before
+concluding. Shut down members and delete the team when the user goal is complete.
 """
 
 

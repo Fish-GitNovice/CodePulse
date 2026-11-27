@@ -580,3 +580,84 @@ def test_spawn_teammate_tool_defaults_to_active_team_and_explains_missing_worktr
         assert "省略 isolation 参数" in bad_wt.content
         await rt.close()
     asyncio.run(check())
+
+
+def test_teammate_defers_large_mcp_catalog_instead_of_overflowing_budget(tmp_path):
+    """Teammates must keep adaptive tool_loading enabled so large MCP catalogs don't blow context_window."""
+    from codepulse.tool import BaseTool, Result
+
+    class HeavyMCPTool(BaseTool):
+        def __init__(self, idx: int):
+            self.name = f"mcp__rea__op_{idx:03d}"
+            self.description = f"Heavy reverse-engineering tool #{idx}"
+            self.parameters = {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "x" * 2400},
+                    "options": {"type": "string", "description": "y" * 2400},
+                },
+            }
+
+        async def execute(self, args):
+            return Result("ok")
+
+    async def check():
+        provider = Provider()
+        provider.context_window = 300_000
+        provider._max_output_tokens = 65_536
+        mgr, rt, _ = runtime(tmp_path, provider=provider)
+        host = rt.agent_tool.host()
+        for i in range(180):
+            host.registry.register(HeavyMCPTool(i))
+        team = mgr.create("pvz", "in-process")
+        await rt.spawn("pvz", "art-lawn", "Draw the lawn")
+        await settled(rt)
+        member = team.resolve("art-lawn")
+        assert member.status == "idle", member.last_message
+        assert len(provider.requests) == 1
+        exposed = {t["name"] for t in provider.requests[0].tools}
+        assert "discover_tools" in exposed
+        assert {"SendMessage", "TaskCreate", "TaskUpdate"} <= exposed
+        assert "mcp__rea__op_000" not in exposed
+        await rt.close()
+
+    asyncio.run(check())
+
+
+def test_teammate_inherits_media_tool_configs_summary_provider_and_provider_model(tmp_path):
+    async def check():
+        provider = Provider()
+        provider.name = "dashscope"
+        provider.model = "deepseek-v4.1-flash-1017"
+        summary = Provider()
+        summary.name = "dashscope-summary"
+        summary.model = "deepseek-v4.1-flash-1017"
+        mgr, rt, _ = runtime(tmp_path, provider=provider)
+        host = rt.agent_tool.host()
+        host.summary_provider = summary
+        user_cfg = tmp_path / "user" / "config.yaml"
+        fallback_cfg = tmp_path / "fallback" / "config.yaml"
+        trust_cfg = tmp_path / "trust.json"
+        for tool_name in ("generate_image", "generate_video"):
+            tool = host.registry.get(tool_name)
+            tool.user_config = user_cfg
+            tool.fallback_config = fallback_cfg
+            if hasattr(tool, "trust_path"):
+                tool.trust_path = trust_cfg
+        team = mgr.create("media", "in-process")
+        await rt.spawn("media", "artist", "Generate art")
+        await settled(rt)
+        member = team.resolve("artist")
+        assert member.provider_name == "dashscope"
+        assert member.provider_model == "deepseek-v4.1-flash-1017"
+        agent = rt._make_agent(team, member)
+        assert agent.context_manager is not None
+        assert agent.context_manager.summary_provider is summary
+        for tool_name in ("generate_image", "generate_video"):
+            child_tool = agent.registry.get(tool_name)
+            assert child_tool.user_config == user_cfg
+            assert child_tool.fallback_config == fallback_cfg
+        assert agent.registry.get("generate_video").trust_path == trust_cfg
+        await rt.close()
+
+    asyncio.run(check())

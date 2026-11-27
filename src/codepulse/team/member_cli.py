@@ -10,7 +10,7 @@ from time import monotonic
 from ..agent.agent_tool import AgentTool, SubAgentHost
 from ..agent import ToolPhase
 from ..config import load_effective
-from ..llm import new_provider
+from ..llm import new_provider, summary_provider_for
 from ..permission import PermissionEngine
 from ..subagent import load_catalog
 from ..task import Manager
@@ -27,18 +27,26 @@ async def run(args):
     manager = TeamManager(root)
     team = manager.require(args.team)
     member = team.resolve(args.member)
-    provider_cfg = next((p for p in cfg.providers if p.name == member.provider_name), None)
+    provider_cfg = (
+        next((p for p in cfg.providers if p.name == member.provider_name and p.model == member.provider_model), None)
+        if member.provider_model else None
+    ) or next((p for p in cfg.providers if p.name == member.provider_name), None)
     if provider_cfg is None:
         raise ValueError(f"找不到队员的 provider：{member.provider_name}")
     provider = new_provider(provider_cfg)
+    summary_provider = summary_provider_for(provider_cfg)
     registry = new_default_registry(root)
     # 与工具层共享同一沙箱实例：否则规则里的 additionalDirectories 只对引擎生效，
     # 工具层仍按项目根判定，受信任目录静默失效。
     engine = PermissionEngine(root, mode=member.permission_mode, sandbox=registry.sandbox)
     # Pane workers inherit explicit modes and persistent rules; interactive Ask
     # remains denied because this process has no lead TUI permission prompt.
+    def _member_provider(model: str):
+        switched = provider_cfg.for_subagent_model(model)
+        return new_provider(switched) if switched is not None else None
+
     host = SubAgentHost(provider, registry, permission_engine=engine, cwd=str(root),
-                        provider_factory=lambda model: new_provider(replace(provider_cfg, model=model)))
+                        provider_factory=_member_provider, summary_provider=summary_provider)
     tool = AgentTool(load_catalog(root), Manager(), lambda: host)
     runtime = TeamRuntime(manager, tool)
     agent = runtime._make_agent(team, member)
@@ -57,7 +65,7 @@ async def run(args):
                 await asyncio.sleep(0.5)
                 continue
             if approvals:
-                member.plan_mode_required = not approvals[-1].payload["approve"]
+                member.plan_mode_required = not bool(approvals[-1].payload.get("approve", False))
                 agent.permission_engine.set_mode("plan" if member.plan_mode_required else engine.mode)
             if not messages:
                 await asyncio.sleep(0.5)
@@ -103,12 +111,25 @@ async def run(args):
         team.mailbox("lead").send(member.name, str(exc), type="idle_notification", summary="failed")
         raise
     finally:
-        if member.status != "failed":
-            member.status = "stopped"
-            team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
-        atomic_json(progress, asdict(member))
+        if team.directory.exists():
+            try:
+                if member.status != "failed":
+                    member.status = "stopped"
+                    team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
+                atomic_json(progress, asdict(member))
+            except OSError:
+                pass
         for writer in runtime.writers.values():
             writer.close()
+        for client_provider in (summary_provider, provider):
+            close = getattr(client_provider, "aclose", None) or getattr(client_provider, "close", None)
+            if close is not None:
+                try:
+                    result = close()
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception:
+                    pass
 
 
 def main(argv):

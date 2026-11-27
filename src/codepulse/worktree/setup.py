@@ -127,6 +127,7 @@ async def _copy_included_ignored(repo_root: Path, wt_path: Path, _dirs: tuple[st
     patterns = read_include_patterns(repo_root)
     if not patterns:
         return
+    repo_resolved = repo_root.resolve()
     matched = 0
     for relative in await list_ignored_files(repo_root, limit=None):
         if relative.endswith("/") or not _matches(relative, patterns):
@@ -135,6 +136,11 @@ async def _copy_included_ignored(repo_root: Path, wt_path: Path, _dirs: tuple[st
         if matched > MAX_INCLUDE_FILES:
             break
         source = repo_root / relative
+        try:
+            if not source.resolve().is_relative_to(repo_resolved):
+                continue
+        except OSError:
+            continue
         if not source.is_file():
             continue
         try:

@@ -71,7 +71,14 @@ def atomic_json(path: Path, value) -> None:
             json.dump(value, handle, ensure_ascii=False, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -95,9 +102,20 @@ class MailMessage:
 
     @classmethod
     def from_dict(cls, value: dict) -> "MailMessage":
-        value = dict(value)
-        value["sender"] = value.pop("from")
-        return cls(**value)
+        raw = dict(value)
+        payload = raw.get("payload")
+        ts = raw.get("timestamp")
+        return cls(
+            sender=str(raw.get("from", raw.get("sender", ""))),
+            to=str(raw.get("to", "")),
+            text=str(raw.get("text", "")),
+            summary=str(raw.get("summary", "")),
+            type=str(raw.get("type", "text")),
+            payload=payload if isinstance(payload, dict) else {},
+            timestamp=float(ts) if isinstance(ts, (int, float)) else time.time(),
+            id=str(raw.get("id") or uuid.uuid4().hex),
+            read=bool(raw.get("read", False)),
+        )
 
 
 class FileMailbox:
@@ -109,7 +127,15 @@ class FileMailbox:
         self.lock = self.path.with_suffix(".lock")
 
     def _read(self) -> list[dict]:
-        return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else []
+        if not self.path.exists():
+            return []
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
 
     def send(self, sender: str, text: str, *, summary: str = "", type: str = "text", payload: dict | None = None) -> MailMessage:
         message = MailMessage(sender, self.recipient, text, summary, type, payload or {})

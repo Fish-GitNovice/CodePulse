@@ -49,15 +49,15 @@ class GitTool(BaseTool):
                 if 'exit_code' in payload and payload['exit_code'] != 0 else 'ok')
         # `git diff` / `git show` 直接把文件原文给模型，和 `read`、`run`、`search`
         # 是同一条出口。少了这一步，用 diff 看一眼明文配置就绕开了其他三条。
-        for key in ('stdout', 'stderr'):
+        for key in ('stdout', 'stderr', 'patch'):
             if isinstance(payload.get(key), str):
                 payload[key] = redact_with_notice(payload[key])
         encoded = json.dumps(payload, ensure_ascii=False)
         if len(encoded) > MAX_CONTENT:
             # Do not let BaseTool cut a JSON object in half. A mutation may
             # already have succeeded, so preserve its exit status and state.
-            for key in ('stdout', 'stderr'):
-                if key in payload:
+            for key in ('stdout', 'stderr', 'patch'):
+                if isinstance(payload.get(key), str):
                     payload[key] = payload[key][:4000]
             payload['output_truncated'] = True
             payload['output_complete'] = False

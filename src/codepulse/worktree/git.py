@@ -46,23 +46,50 @@ async def run_git_config(work_dir: str | Path, *args: str) -> str:
     return await _run_git(work_dir, args, config_environment())
 
 
+async def _kill_git_process(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None and sys.platform == "win32":
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/PID", str(process.pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            await asyncio.wait_for(killer.wait(), 5)
+        except (OSError, TimeoutError):
+            pass
+    if process.returncode is None:
+        try:
+            process.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        await asyncio.wait_for(process.wait(), 5)
+    except TimeoutError:
+        pass
+
+
 async def _run_git(work_dir: str | Path, args, env) -> str:
     # _spawn_protected：取消/超时落在进程创建窗口内时也回收进程树，避免孤儿 git。
-    process = await _spawn_protected(asyncio.create_subprocess_exec(
-        "git", *args,
-        cwd=str(work_dir),
-        env=env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
-    ))
+    try:
+        process = await _spawn_protected(asyncio.create_subprocess_exec(
+            "git", *args,
+            cwd=str(work_dir),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
+        ))
+    except OSError as exc:
+        raise RuntimeError(f"无法启动 git {' '.join(args)}：{exc}") from exc
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), GIT_TIMEOUT)
     except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
+        await _kill_git_process(process)
         raise RuntimeError(f"git {' '.join(args)} 超时（{GIT_TIMEOUT:g}s）") from None
+    except asyncio.CancelledError:
+        await asyncio.shield(_kill_git_process(process))
+        raise
     if process.returncode != 0:
         detail = stderr.decode("utf-8", "replace").strip() or stdout.decode("utf-8", "replace").strip()
         raise RuntimeError(f"git {' '.join(args)} 失败（exit {process.returncode}）：{detail}")
@@ -74,11 +101,11 @@ def git_toplevel(path: str | Path) -> str | None:
     try:
         result = subprocess.run(
             ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             env=_git_env(),
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     if result.returncode != 0:
         return None

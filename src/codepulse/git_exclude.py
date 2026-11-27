@@ -28,12 +28,14 @@ def _run(root: str | Path, *args: str) -> subprocess.CompletedProcess[str] | Non
             ["git", "-C", str(root), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GIT_TIMEOUT,
             env=env,
             stdin=subprocess.DEVNULL,
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
 
 

@@ -16,9 +16,14 @@ from .tools import COLLABORATION_TOOLS, SendMessageTool, TaskCreateTool, TaskGet
 
 TEAM_PROMPT = """
 You are a persistent teammate. Your final reply is reported to the lead.
+Strictly honor the lead's shared interface, schema, and layout/coordinate contract;
+do not silently invent incompatible globals, coordinates, or APIs.
 Use SendMessage to communicate directly with lead or other teammates; plain text
 is not delivered to peers. Use TaskCreate/TaskList/TaskGet/TaskUpdate for the shared
 task board. Report blockers and mark your assigned tasks completed when done.
+Before reporting completion, self-verify your changed files (syntax, unit/render sanity,
+including balanced Canvas save/restore and complete fill/stroke for rendering code) and
+list exact modified files plus verified scope.
 After finishing, you remain idle and can receive follow-up work.
 If assigned a Worktree, make all changes there. Verify your assigned work,
 commit the task changes on that branch, and report the branch and test results
@@ -30,6 +35,12 @@ class TeammateAgent(Agent):
     def __init__(self, *args, team_context: TeamContext, **kwargs):
         super().__init__(*args, **kwargs)
         self.team_context = team_context
+
+    def _select_iteration_tools(self, mode):
+        if self._tool_loading is not None:
+            # 协作工具每轮首回合立即可用，避免队友先多花一轮 discover_tools 才能汇报进度。
+            self._tool_loading.loaded.update(COLLABORATION_TOOLS)
+        return super()._select_iteration_tools(mode)
 
     async def run_to_completion(self, conv, task="", events=None):
         token = current_team.set(self.team_context)
@@ -60,6 +71,19 @@ class TeamRuntime:
         cwd = member.worktree_path or host.cwd
         # Each teammate owns file-read snapshots and a sandbox rooted at its cwd.
         registry = new_default_registry(cwd)
+        for disabled_name in getattr(host.registry, "_disabled", ()):
+            registry.disable(disabled_name)
+        for tool_name, attrs in (
+            ("review_ui", ("config_path", "user_config", "trust_path")),
+            ("generate_image", ("config_path", "user_config", "fallback_config", "trust_path")),
+            ("generate_video", ("config_path", "user_config", "fallback_config", "trust_path")),
+        ):
+            host_tool = host.registry.get(tool_name)
+            child_tool = registry.get(tool_name)
+            if host_tool is not None and child_tool is not None:
+                for attr in attrs:
+                    if hasattr(host_tool, attr) and hasattr(child_tool, attr):
+                        setattr(child_tool, attr, getattr(host_tool, attr))
         for item in host.registry.definitions():
             name = str(item["name"])
             if name.startswith("mcp__"):
@@ -78,6 +102,9 @@ class TeamRuntime:
             system += "\nFirst produce a plan. Wait for lead approval before implementing."
         names = [str(d["name"]) for d in registry.definitions()]
         allowed = [n for n in names if not definition.tools or n in definition.tools or n in COLLABORATION_TOOLS]
+        # 不再额外传 `tool_filter=lambda n: n in allowed`：allowed_tools + denied_tools
+        # 已经完整限定真实工具集合；多套一层只认已注册名的 tool_filter 会把虚拟的
+        # discover_tools 一起过滤掉，迫使队友把全部 MCP schema 一次性塞进首轮请求而爆窗。
         agent = TeammateAgent(
             base.provider, registry, system_prompt=system, cwd=cwd, version=host.version,
             permission_engine=base.permission_engine, approval_upgrader=base.approval_upgrader,
@@ -86,7 +113,8 @@ class TeamRuntime:
             allowed_tools=allowed, denied_tools=list(definition.disallowed_tools),
             dont_ask=definition.dont_ask, origin="team", team_context=TeamContext(team.name, member.name),
             notification_fn=lambda: self.manager.drain(team.name, member.name),
-            tool_filter=lambda name: name in allowed and name not in definition.disallowed_tools,
+            summary_provider=host.summary_provider if base.provider is host.provider else None,
+            tool_loading=base.tool_loading,
         )
         return agent
 
@@ -95,6 +123,9 @@ class TeamRuntime:
             try:
                 _, conv = sessions.load_session(str(self.manager.work_dir), member.session_id)
             except FileNotFoundError:
+                conv = Conversation()
+            except (OSError, ValueError):
+                member.session_id = sessions.new_session_id()
                 conv = Conversation()
         else:
             member.session_id = sessions.new_session_id()
@@ -129,6 +160,7 @@ class TeamRuntime:
         if host is None or host.provider is None:
             raise ValueError("模型尚未就绪")
         member.provider_name = host.provider.name
+        member.provider_model = str(getattr(host.provider, "model", "") or "")
         member.permission_mode = host.permission_engine.mode if host.permission_engine else "default"
         if isolation == "worktree" or definition.isolation == "worktree":
             if self.agent_tool.worktree_mgr is None:
@@ -155,8 +187,22 @@ class TeamRuntime:
             self._watch(group, member)
             return {"team": group.name, "name": name, "task_id": member.task_id, "status": member.status, "worktree_path": member.worktree_path, "branch": member.branch}
         except BaseException as exc:
+            if member.task_id:
+                try:
+                    await self.tasks.stop(member.task_id)
+                except Exception:
+                    pass
+            if member.pane_id:
+                try:
+                    from .pane import kill_pane
+                    await kill_pane(member)
+                except Exception:
+                    pass
             group.members.pop(name, None)
-            group.save()
+            try:
+                group.save()
+            except Exception:
+                pass
             writer = self.writers.pop(member.agent_id, None)
             if writer:
                 writer.close()
@@ -170,25 +216,37 @@ class TeamRuntime:
 
     def _watch(self, team, member):
         bt = self.tasks.get(member.task_id)
+        if bt is None or bt.handle is None:
+            return
         handle = bt.handle
         async def watch():
-            await handle
-            if bt.handle is not handle:
-                return  # a new assignment already owns this member's state
-            if self.closing or self.manager.get(team.name) is not team or member.status == "stopped":
-                return
-            member.status = "awaiting_approval" if member.plan_mode_required and bt.status is Status.COMPLETED else str(bt.status) if bt.status is not Status.COMPLETED else "idle"
-            member.last_message = bt.result or (str(bt.err) if bt.err else str(bt.status))
-            member.tool_count = bt.tool_count
-            member.tokens = bt.usage.input + bt.usage.output
-            member.last_activity = bt.last_activity
-            team.save()
-            team.mailbox("lead").send(member.name, member.last_message,
-                                      type="plan_approval_request" if member.status == "awaiting_approval" else "idle_notification",
-                                      summary=member.status)
-            # Mail delivered during the last model request may not have been read.
-            if not member.plan_mode_required and bt.status is Status.COMPLETED and team.mailbox(member.name).read():
-                await self.wake(team, member, "text", {})
+            try:
+                try:
+                    await handle
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                if bt.handle is not handle:
+                    return  # a new assignment already owns this member's state
+                if self.closing or self.manager.get(team.name) is not team or member.status == "stopped":
+                    return
+                member.status = "awaiting_approval" if member.plan_mode_required and bt.status is Status.COMPLETED else str(bt.status) if bt.status is not Status.COMPLETED else "idle"
+                member.last_message = bt.result or (str(bt.err) if bt.err else str(bt.status))
+                member.tool_count = bt.tool_count
+                member.tokens = bt.usage.input + bt.usage.output
+                member.last_activity = bt.last_activity
+                team.save()
+                team.mailbox("lead").send(member.name, member.last_message,
+                                          type="plan_approval_request" if member.status == "awaiting_approval" else "idle_notification",
+                                          summary=member.status)
+                # Mail delivered during the last model request may not have been read.
+                if not member.plan_mode_required and bt.status is Status.COMPLETED and team.mailbox(member.name).read():
+                    await self.wake(team, member, "text", {})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
         watcher = asyncio.create_task(watch())
         self.watchers.add(watcher)
         watcher.add_done_callback(self.watchers.discard)
@@ -205,7 +263,7 @@ class TeamRuntime:
         if member.backend_type != "in-process":
             from .pane import spawn_pane, wake_pane
             if message_type == "plan_approval_response":
-                member.plan_mode_required = not payload["approve"]
+                member.plan_mode_required = not bool(payload.get("approve", False))
             if not member.pane_id:
                 member.status = "planning" if member.plan_mode_required else "running"
                 team.save()
@@ -223,26 +281,29 @@ class TeamRuntime:
             return  # next loop iteration reads the mailbox
         if member.plan_mode_required and message_type != "plan_approval_response":
             return
+        if bt is not None and bt.status is not Status.COMPLETED:
+            raise ValueError(f"队员任务状态为 {bt.status}，请重新启动队员")
         if message_type == "plan_approval_response":
             if not member.plan_mode_required:
                 raise ValueError("队员没有待审批的计划")
             if bt and not bt.terminated:
                 raise ValueError("队员仍在生成计划")
-            member.plan_mode_required = not payload["approve"]
+            member.plan_mode_required = not bool(payload.get("approve", False))
         if bt is None:
             agent = self._make_agent(team, member)
             conv = self._conversation(member)
             if not member.plan_mode_required and message_type == "plan_approval_response":
                 host = self.agent_tool.host()
-                agent.permission_engine.set_mode(host.permission_engine.mode if host.permission_engine else "default")
+                agent.permission_engine.set_mode(host.permission_engine.mode if host and host.permission_engine else "default")
             member.status = "planning" if member.plan_mode_required else "running"
             member.task_id = await self.tasks.launch(agent, conv, self._task_name(team, member), "处理团队邮箱中的新指令。")
         else:
-            if bt.status is not Status.COMPLETED:
-                raise ValueError(f"队员任务状态为 {bt.status}，请重新启动队员")
             if message_type == "plan_approval_response":
                 host = self.agent_tool.host()
-                bt.sub_agent.permission_engine.set_mode("plan" if member.plan_mode_required else host.permission_engine.mode if host.permission_engine else "default")
+                target_mode = "plan" if member.plan_mode_required else (
+                    host.permission_engine.mode if host and host.permission_engine else "default"
+                )
+                bt.sub_agent.permission_engine.set_mode(target_mode)
             member.status = "planning" if member.plan_mode_required else "running"
             await self.tasks.send_message(self._task_name(team, member), "处理团队邮箱中的新指令。")
         team.save()
@@ -274,17 +335,25 @@ class TeamRuntime:
         if self.closing:
             return
         self.closing = True
-        for team in self.manager.list():
-            for member in team.members.values():
-                if member.name != "lead":
-                    if member.status == "stopped":
-                        continue
-                    # Exit retains transcripts and permits recovery on next launch.
-                    await self.stop_member(team, member)
-                    member.status = "idle"
-                    if member.backend_type != "in-process":
-                        member.pane_id = ""
-                        (team.directory / "progress" / f"{member.agent_id}.json").unlink(missing_ok=True)
-            team.save()
-        if self.watchers:
-            await asyncio.gather(*self.watchers, return_exceptions=True)
+        try:
+            for team in self.manager.list():
+                for member in team.members.values():
+                    if member.name != "lead":
+                        if member.status == "stopped":
+                            continue
+                        # Exit retains transcripts and permits recovery on next launch.
+                        try:
+                            await self.stop_member(team, member)
+                        except Exception:
+                            pass
+                        member.status = "idle"
+                        if member.backend_type != "in-process":
+                            member.pane_id = ""
+                            (team.directory / "progress" / f"{member.agent_id}.json").unlink(missing_ok=True)
+                try:
+                    team.save()
+                except Exception:
+                    pass
+        finally:
+            if self.watchers:
+                await asyncio.gather(*self.watchers, return_exceptions=True)

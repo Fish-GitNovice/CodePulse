@@ -89,9 +89,14 @@ def validate_git(name: str, args: dict[str, Any]) -> None:
         # `C:/Users/x/repo`、UNC 与裸绝对路径都会把沙箱之外的仓库复制进项目
         # 再被读出，是真实的越沙箱读取通道。clone/remote-add 只收网络 URL
         # （https/ssh/git 协议或 git@host:path 的 scp 形式）。
-        if (re.match(r'^[A-Za-z]:[\\/]', url)
+        if (re.match(r'^[A-Za-z]:', url)
                 or url.startswith('/')
                 or url.startswith('\\')
                 or re.match(r'^(?:file|ftp|ftps|ws|wss|data|local|disk|ext):', url, re.I)):
             raise ValueError('远端地址必须是网络 URL（https://、ssh:// 或 git@host:path 形式）；'
                              '本地路径克隆会读取项目之外的文件，被拒绝')
+        is_network_url = bool(re.match(r'^(?:https?|ssh|git)://\S+', url, re.I))
+        is_scp_url = bool(re.match(r'^[^\s@:/\\]+@[^\s@:/\\]+:[^\s]+$', url))
+        if not (is_network_url or is_scp_url):
+            raise ValueError('远端地址必须是网络 URL（https://、ssh://、git:// 或 git@host:path 形式）；'
+                             '相对路径或本地路径被拒绝')

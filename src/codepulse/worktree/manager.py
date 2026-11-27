@@ -127,6 +127,8 @@ class Manager:
         """
         validate_slug(name)
         flat = flat_slug(name)
+        if not base_ref or base_ref.startswith("-"):
+            raise ValueError(f"无效的基线分支或提交引用：{base_ref!r}")
         wt_path = self.worktree_dir / flat
         branch = f"{BRANCH_PREFIX}{flat}"
         async with self.lock:
@@ -139,7 +141,7 @@ class Manager:
                 return worktree
             try:
                 # -B 而不是 -b：上次残留的孤儿分支不会让创建失败。
-                await run_git(self.repo_root, "worktree", "add", "-B", branch, str(wt_path), base_ref)
+                await run_git(self.repo_root, "worktree", "add", "-B", branch, "--", str(wt_path), base_ref)
             except RuntimeError:
                 shutil.rmtree(wt_path, ignore_errors=True)
                 raise
@@ -239,36 +241,37 @@ class Manager:
         只认 `agent-a<7hex>` 这种 SubAgent 临时命名：用户手动创建的 Worktree 永远
         不会被自动清理。
         """
-        removed: list[str] = []
-        if not self.worktree_dir.is_dir():
+        async with self.lock:
+            removed: list[str] = []
+            if not self.worktree_dir.is_dir():
+                return removed
+            current = Path(self._session.worktree_path) if self._session is not None else None
+            for child in sorted(self.worktree_dir.iterdir()):
+                if not child.is_dir() or not is_ephemeral(child.name):
+                    continue
+                if current is not None and child == current:
+                    continue
+                try:
+                    modified = datetime.fromtimestamp(child.stat().st_mtime)
+                except OSError:
+                    continue
+                if modified > cutoff:
+                    continue
+                worktree = self.active.get(unflat_slug(child.name))
+                if worktree is None or not worktree.head_commit or worktree.manual:
+                    continue
+                if await has_worktree_changes(str(child), worktree.head_commit):
+                    continue
+                if await has_unpushed_commits(str(child)):
+                    continue
+                try:
+                    await self._remove_path(child, f"{BRANCH_PREFIX}{child.name}")
+                except RuntimeError as exc:
+                    warn(f"sweep {child.name}: {exc}")
+                    continue
+                self.active.pop(unflat_slug(child.name), None)
+                removed.append(child.name)
             return removed
-        current = Path(self._session.worktree_path) if self._session is not None else None
-        for child in sorted(self.worktree_dir.iterdir()):
-            if not child.is_dir() or not is_ephemeral(child.name):
-                continue
-            if current is not None and child == current:
-                continue
-            try:
-                modified = datetime.fromtimestamp(child.stat().st_mtime)
-            except OSError:
-                continue
-            if modified > cutoff:
-                continue
-            worktree = self.active.get(unflat_slug(child.name))
-            if worktree is None or not worktree.head_commit or worktree.manual:
-                continue
-            if await has_worktree_changes(str(child), worktree.head_commit):
-                continue
-            if await has_unpushed_commits(str(child)):
-                continue
-            try:
-                await self._remove_path(child, f"{BRANCH_PREFIX}{child.name}")
-            except RuntimeError as exc:
-                warn(f"sweep {child.name}: {exc}")
-                continue
-            self.active.pop(unflat_slug(child.name), None)
-            removed.append(child.name)
-        return removed
 
     # ── 内部 ──────────────────────────────────────────────────
 

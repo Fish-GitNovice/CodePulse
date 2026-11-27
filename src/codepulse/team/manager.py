@@ -39,6 +39,7 @@ class Member:
     agent_type: str = ""
     model: str = "inherit"
     provider_name: str = ""
+    provider_model: str = ""
     permission_mode: str = "default"
     status: str = "idle"
     task_id: str = ""
@@ -80,7 +81,8 @@ class Team:
                 "members": [asdict(m) for m in self.members.values()]}
 
     def save(self) -> None:
-        atomic_json(self.directory / "config.json", self.snapshot())
+        with file_lock(self.directory / "config.lock"):
+            atomic_json(self.directory / "config.json", self.snapshot())
 
 
 class TeamManager:
