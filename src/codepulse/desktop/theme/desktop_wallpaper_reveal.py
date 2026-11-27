@@ -491,7 +491,7 @@ class WallpaperReveal(QWidget):
         # during the fade. Composite once, then blend the complete image once.
         with QPainter(surface) as painter:
             painter.setOpacity(self._alpha)
-            if self._entrance < 1.0 and self._strokes:
+            if self._entrance < 1.0 and self._strokes and not self._image.isNull():
                 target = background_rect(self._image.size(), surface.size(), *framing)
                 transform = QTransform()
                 transform.translate(target.x(), target.y())

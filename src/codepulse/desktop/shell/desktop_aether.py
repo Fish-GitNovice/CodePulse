@@ -1215,7 +1215,7 @@ def build_navigation(n):
     w.projects_heading.toggled.connect(w._toggle_spaces_section)
     spaces_row.layout().addWidget(w.projects_heading, 1)
     w.project_buttons = {}
-    n.add_project = side_tool("plus", "添加空间", w.change_project)
+    n.add_project = side_tool("plus", "添加空间", w.open_create_project_dialog)
     n.add_project.setProperty("hoverReveal", True)
     n.add_project.hide()
     spaces_row.layout().addWidget(n.add_project)
@@ -1381,7 +1381,7 @@ def refresh_navigation(n):
         "QPushButton#aetherNewChat:hover { border-color:@border_strong; }"
         "QLabel#brand { font-size:15px; font-weight:700; color:@ink; }"
         "QLabel#navigationEmpty { color:@muted; font-size:13px; padding:24px 6px; }"
-        "QPushButton#sideTool { border:0; border-radius:6px; padding:0; background:transparent; }"
+        "QPushButton#sideTool { border:0; border-radius:11px; padding:0; background:transparent; }"
         "QPushButton#sideTool:hover { background:@sidebar_hover; }"
         "QPushButton#sideTool:focus { background:@sidebar_hover; }"
         "QPushButton#sideTool:checked { background:@sidebar_selected; color:@ink_soft; }"

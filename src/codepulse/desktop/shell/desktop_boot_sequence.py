@@ -543,12 +543,14 @@ class BootSequence(QWidget):
         return base * (self.height() / 900.0)
 
     def _font(self, kind: str, size: float, weight: int = 400, spacing: float = 0.0) -> QFont:
+        from codepulse.desktop.theme.desktop_typography import LATIN_FONT_FAMILY, load_bundled_fonts
+        load_bundled_fonts()
         if kind == "mono":
-            families = ["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Courier New"]
+            families = [LATIN_FONT_FAMILY, "Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Courier New"]
         elif kind == "zh":
-            families = ["Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC"]
+            families = [LATIN_FONT_FAMILY, "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC"]
         else:
-            families = ["Bahnschrift", "DIN Alternate", "Segoe UI", "Arial Narrow", "Arial"]
+            families = [LATIN_FONT_FAMILY, "Bahnschrift", "DIN Alternate", "Segoe UI", "Arial Narrow", "Arial"]
         font = QFont()
         font.setFamilies(families)
         font.setPixelSize(max(1, int(round(size))))

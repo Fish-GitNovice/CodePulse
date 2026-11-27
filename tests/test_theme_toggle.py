@@ -795,3 +795,33 @@ def test_topbar_busy_line_leaves_no_frozen_ghost_in_reveal_snapshot(window, app,
     app.processEvents()
     assert not theme.is_restyle_active()
     assert window.navigation_sidebar.property('_codepulseStandaloneStyle') is True
+
+
+def test_theme_toggle_and_sidebar_add_button_use_circular_surfaces(window, app):
+    window._apply_settings(replace(window.preferences, theme='dark'), changed_fields={'theme'})
+    settle(window)
+
+    toggle = window.theme_toggle
+    toggle.setDown(True)
+    app.processEvents()
+    toggle_img = toggle.grab().toImage()
+    dpr = toggle_img.devicePixelRatio()
+    assert toggle_img.pixelColor(1, 1).alpha() == 0, '主题按钮按下反馈四角必须是透明正圆'
+    assert toggle_img.pixelColor(round(toggle.width() / 2 * dpr), round(4 * dpr)).alpha() > 0
+    toggle.setDown(False)
+    app.processEvents()
+
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QStyle, QStyleOptionButton
+
+    add_space = window.navigation_sidebar.findChild(QPushButton, 'sideTool')
+    assert add_space is not None and add_space.width() == add_space.height() == 22
+    option = QStyleOptionButton()
+    add_space.initStyleOption(option)
+    option.state = QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_MouseOver
+    side_img = QImage(add_space.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    side_img.fill(Qt.GlobalColor.transparent)
+    with QPainter(side_img) as painter:
+        add_space.style().drawControl(QStyle.ControlElement.CE_PushButton, option, painter, add_space)
+    assert side_img.pixelColor(1, 1).alpha() == 0, '侧栏 + 按钮四角必须是透明正圆'
+    assert side_img.pixelColor(add_space.width() // 2, 3).alpha() > 0

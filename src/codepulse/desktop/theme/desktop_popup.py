@@ -125,15 +125,16 @@ def popup_font(size: int, weight: int = 400, *, scaled=True) -> QFont:
 
 def refresh_popup_fonts(root):
     """Restore outline rendering after Qt's font stylesheet has been polished."""
-    from codepulse.desktop.theme.desktop_ui import MONO_STACK
+    from codepulse.desktop.theme.desktop_ui import MONO_STACK, UI_STACK
 
+    mono_only = set(MONO_STACK) - set(UI_STACK)
     root.ensurePolished()
     for widget in (root, *root.findChildren(QWidget)):
         current = widget.font()
         font = popup_font(current.pixelSize() if current.pixelSize() > 0 else 14,
                           int(current.weight()), scaled=False)
         font.setItalic(current.italic())
-        if current.fixedPitch() or any(name in MONO_STACK for name in current.families()):
+        if current.fixedPitch() or any(name in mono_only for name in current.families()):
             continue
         if current != font:
             remember_font(font, font.pixelSize() / ui_scale())

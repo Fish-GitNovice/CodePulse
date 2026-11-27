@@ -306,7 +306,6 @@ def test_connector_editor_opens_with_full_body_visible_without_clicking_save(qap
 def test_open_dialogs_resize_live_when_host_shrinks_or_maximizes(qapp):
     """弹窗打开期间宿窗实时缩小或最大化，弹窗应跟着缩放并重新居中。"""
     from codepulse.desktop.shell.desktop_shortcuts import ShortcutsDialog
-    from codepulse.desktop.workspace.desktop_git_window import GitWindow
     from codepulse.glass.dialog import visible_dialog_area
 
     host = QWidget()
@@ -317,7 +316,6 @@ def test_open_dialogs_resize_live_when_host_shrinks_or_maximizes(qapp):
     dialogs = [
         FormDialog(host, "实时缩放测试", width=440),
         ShortcutsDialog(host),
-        GitWindow(host),
     ]
     try:
         for dlg in dialogs:

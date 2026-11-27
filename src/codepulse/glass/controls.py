@@ -1715,7 +1715,6 @@ class SkillRow(QPushButton):
             self.click()
             event.accept()
             return
-    def keyPressEvent(self, event):
         panel = _owner_panel(self)
         if panel is not None:
             panel.keyPressEvent(event)
@@ -2170,7 +2169,6 @@ class ConnectorRow(QPushButton):
                 self._on_toggle(self)
             event.accept()
             return
-    def keyPressEvent(self, event):
         panel = _owner_panel(self)
         if panel is not None:
             panel.keyPressEvent(event)
@@ -2415,18 +2413,66 @@ class ConnectorPanel(GlassPopup):
 
 
 class MenuRow(QPushButton):
-    """菜单行：勾选态在右侧自绘对勾。
+    """菜单行：勾选态在右侧自绘对勾；支持可选副标题双行布局。
 
     `QPushButton` 只有一个左图标，勾不能走 `setIcon`（会顶掉左边那个类型图标），
-    所以背景和文字交给 QSS 画，勾在这一层补。
+    所以背景和文字交给 QSS 画，勾与双行副标题在这一层补。
     """
+
+    def __init__(self, text="", parent=None, *, subtitle=""):
+        self._title = str(text)
+        self._subtitle = str(subtitle or "")
+        super().__init__("" if self._subtitle else self._title, parent)
+
+    def text(self):
+        return self._title if self._subtitle else super().text()
+
+    def setText(self, text):
+        self._title = str(text)
+        super().setText("" if self._subtitle else self._title)
+        self.update()
+
+    def set_subtitle(self, subtitle):
+        self._subtitle = str(subtitle or "")
+        super().setText("" if self._subtitle else self._title)
+        self.update()
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if not self.isChecked():
-            return
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            if self._subtitle:
+                enabled = self.isEnabled()
+                title_color = theme.token_color(
+                    "danger_ink" if enabled and self.property("danger") else ("ink" if enabled else "faint")
+                )
+                sub_color = theme.token_color("muted" if enabled else "faint")
+                painter.setFont(self.font())
+                painter.setPen(title_color)
+                left = 12.0
+                width = max(0.0, self.width() - 24.0)
+                title_elided = QFontMetricsF(self.font()).elidedText(
+                    self._title, Qt.TextElideMode.ElideRight, max(1.0, width)
+                )
+                typography.draw_text_centred(
+                    painter,
+                    QRectF(left, float(ui_px(4)), width, float(ui_px(19))),
+                    title_elided,
+                )
+                sub_font = control_font(11)
+                painter.setFont(sub_font)
+                painter.setPen(sub_color)
+                sub_elided = QFontMetricsF(sub_font).elidedText(
+                    self._subtitle, Qt.TextElideMode.ElideRight, max(1.0, width)
+                )
+                typography.draw_text_centred(
+                    painter,
+                    QRectF(left, float(ui_px(22)), width, float(ui_px(16))),
+                    sub_elided,
+                )
+            if not self.isChecked():
+                return
             pen = QPen(theme.token_color('ink_soft'), 1.7)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -2497,12 +2543,12 @@ class GlassSessionPopup(GlassAddPopup):
             return
         self._add_row(layout, entry['title'], entry.get('callback'), icon=entry.get('icon'),
                       enabled=entry.get('enabled', True), checked=entry.get('checked'),
-                      danger=entry.get('danger', False))
+                      danger=entry.get('danger', False), subtitle=entry.get('subtitle', ''))
 
     def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None,
-                 danger=False):
-        row = MenuRow(title, self)
-        set_ui_height(row, self.ROW_HEIGHT)
+                 danger=False, subtitle=""):
+        row = MenuRow(title, self, subtitle=subtitle)
+        set_ui_height(row, 42 if subtitle else self.ROW_HEIGHT)
         row.setFont(control_font(14))
         row.setCursor(Qt.CursorShape.PointingHandCursor)
         # 删除/移除这类不可逆动作统一红字：菜单里最容易被误点的一项，颜色是
@@ -2510,6 +2556,7 @@ class GlassSessionPopup(GlassAddPopup):
         # 追加在 `MENU_ROW_STYLE` 之后——同优先级下后写的规则生效。
         style = MENU_ROW_STYLE
         if danger:
+            row.setProperty("danger", True)
             style += ("QPushButton { color: @danger_ink; }\n"
                       "QPushButton:hover, QPushButton:focus { background: @danger_soft; }\n"
                       "QPushButton:disabled { color: @faint; }\n")
@@ -2696,7 +2743,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                 painter.drawRoundedRect(area, area.height()/2, area.height()/2)
             # 带图标的选择器（权限档位）只在「完全访问权限」档走强调色，与弹层规则一致；
             # 其余档位普通黑，避免用户误以为橙=选中态。
-            # 回复期间禁用切换仅锁定操作，当前权限档位的强调色仍需保留。
+            # 计划模式禁用切换仅锁定操作，当前权限档位的强调色仍需保留。
             accent = self.currentData() == "bypassPermissions"
             hide_arrow = bool(self.property("hideArrow"))
             label_font = ui_font(14, 500)

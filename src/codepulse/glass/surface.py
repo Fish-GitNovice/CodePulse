@@ -104,7 +104,7 @@ QLabel#navigationEmpty { color: @muted; font-size:13px; padding: 24px 6px; }
 QLabel#modeBadge {
     color: @accent; background: @accent_soft; border: 1px solid transparent;
     border-radius: 4px; padding: 4px 8px; font-size:12px; font-weight: 700;
-    font-family: 'Cascadia Mono', 'Consolas'; letter-spacing: .5px;
+    font-family: 'Google Sans Code', 'Cascadia Mono', 'Consolas'; letter-spacing: .5px;
 }
 QPushButton { background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 6px 10px; color: @ink; }
 QPushButton:hover { background: @hover; }
@@ -348,33 +348,33 @@ class OutlineLabel(QLabel):
         text = self.text()
         if not text:
             return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        font = self.font()
-        path = self._text_path(font, text)
-        stroke = self._stroke_width(font)
-        # 描边向外扩，居中时要把它算进墨迹宽度，否则加粗后整体会偏左。
-        ink = path.boundingRect().adjusted(-stroke / 2, 0, stroke / 2, 0)
-        # 横向按字形实际宽度对齐（含左 bearing），纵向按**字形外接矩形**居中。
-        # 不能用 ascent/descent 行盒：CJK 字身比行盒矮一截（下伸部是空的），
-        # 按行盒居中会让大字标题整体偏下，上留白明显多于下留白。
-        align = self.alignment()
-        if align & Qt.AlignmentFlag.AlignRight:
-            x = self.width() - ink.width() - ink.left()
-        elif align & Qt.AlignmentFlag.AlignHCenter:
-            x = (self.width() - ink.width()) / 2 - ink.left()
-        else:
-            x = -ink.left()
-        glyphs = path.boundingRect()
-        baseline = (self.height() - glyphs.height()) / 2 - glyphs.top()
-        painter.translate(x, baseline)
-        color = self.palette().color(self.foregroundRole())
-        painter.fillPath(path, color)
-        if stroke:
-            pen = QPen(color)
-            pen.setWidthF(stroke)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.strokePath(path, pen)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            font = self.font()
+            path = self._text_path(font, text)
+            stroke = self._stroke_width(font)
+            # 描边向外扩，居中时要把它算进墨迹宽度，否则加粗后整体会偏左。
+            ink = path.boundingRect().adjusted(-stroke / 2, 0, stroke / 2, 0)
+            # 横向按字形实际宽度对齐（含左 bearing），纵向按**字形外接矩形**居中。
+            # 不能用 ascent/descent 行盒：CJK 字身比行盒矮一截（下伸部是空的），
+            # 按行盒居中会让大字标题整体偏下，上留白明显多于下留白。
+            align = self.alignment()
+            if align & Qt.AlignmentFlag.AlignRight:
+                x = self.width() - ink.width() - ink.left()
+            elif align & Qt.AlignmentFlag.AlignHCenter:
+                x = (self.width() - ink.width()) / 2 - ink.left()
+            else:
+                x = -ink.left()
+            glyphs = path.boundingRect()
+            baseline = (self.height() - glyphs.height()) / 2 - glyphs.top()
+            painter.translate(x, baseline)
+            color = self.palette().color(self.foregroundRole())
+            painter.fillPath(path, color)
+            if stroke:
+                pen = QPen(color)
+                pen.setWidthF(stroke)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.strokePath(path, pen)
 
 
 def paint_lens(painter, rect, radius, *, strength=1.0, hover=False):

@@ -126,7 +126,7 @@ class ThemeToggleButton(QPushButton):
             if self.isDown():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color('hover'))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
+                painter.drawEllipse(QRectF(self.rect()))
             pen = QPen(theme.token_color('ink_soft' if self.underMouse() or self.hasFocus() else 'muted'), 1.6)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)

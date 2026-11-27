@@ -142,6 +142,29 @@ def test_existing_history_can_open_during_stream(window, agents):
     pump(window, lambda: "持续执行开始" in window.transcript.toPlainText())
 
 
+def test_running_session_without_saved_page_still_restores_live_without_finished_footer(window, agents):
+    """A running turn whose cached page was dropped (e.g. after compaction/history replace)
+    must still restore live streaming and never render a stale finished timestamp footer."""
+    session_id, controller, _ = begin(window, agents, "不冻结运行态")
+    # Simulate history replacement (like compaction) before switching away.
+    controller.conversation.replace_messages(list(controller.conversation.history))
+    window.sidebar_navigation.new_chat()
+    run = window.session_runs.find(window.project, session_id)
+    assert run is not None and run.running
+    # Even if run.page were cleared (e.g. parked during gate), reopening must reattach live.
+    run.page = None
+    window._open_session_by_id(session_id)
+    assert window.session_controller is controller
+    assert window.busy is True
+    assert window.send_controls.currentWidget() is window.stop_button
+    tail = window.transcript.current
+    assert tail is not None and tail.role == "assistant"
+    assert tail._generating is True and tail.footer.isHidden()
+    agents.releases["不冻结运行态"].set()
+    pump(window, lambda: not window.busy)
+    assert "不冻结运行态完成" in window.transcript.toPlainText()
+
+
 def test_closing_from_another_page_cancels_all_turns(window, agents):
     _, controller, _ = begin(window, agents, "关闭甲")
     window.sidebar_navigation.new_chat()

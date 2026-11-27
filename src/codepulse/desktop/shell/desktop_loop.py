@@ -343,13 +343,15 @@ class TurnRunner:
                             registry.enable(name)
                         else:
                             registry.disable(name)
+                current_mode = getattr(self, "permission_mode", None) or opts.permission_mode
                 permission = PermissionEngine(
                     self.project,
-                    mode="plan" if opts.plan_mode else opts.permission_mode,
+                    mode="plan" if opts.plan_mode else current_mode,
                     sandbox=registry.sandbox,
                 )
                 if controller is not None:
                     permission.bind_session_grants(controller.permission_grants)
+                self.live_permission = permission
                 mcp = DesktopMCP(self.project, registry,
                                  lambda request: self._permission_through(messages, request)
                                  if hasattr(self, '_permission_through') else self._ask_permission(request),
@@ -421,6 +423,7 @@ class TurnRunner:
                 # Sub-Agent 工具在调用时才读这些引用，所以它们要指向本轮真实的
                 # provider / 注册表 / 权限引擎，而不是某一份启动期快照。
                 self.live_provider = provider
+                self.live_summary_provider = summary_provider
                 self.live_registry = registry
                 self.live_permission = permission
                 permission_prompt = lambda request: self._permission_through(messages, request)
@@ -507,15 +510,18 @@ class TurnRunner:
                         _LOG.debug("释放项目连接池租约失败", exc_info=True)
                 if backend is not None:
                     try:
-                        await backend.release_resources(None if pooled_provider else provider,
-                                                        None if pooled_mcp else mcp)
+                        await backend.release_resources(
+                            None if pooled_provider else provider,
+                            None if pooled_mcp else mcp,
+                            None if pooled_summary else summary_provider,
+                        )
                     except Exception:
                         _LOG.debug("释放项目后台资源失败", exc_info=True)
                 else:
                     await _close_quietly(mcp, "mcp")
                     await _close_quietly(provider, "provider")
-                if not pooled_summary:
-                    await _close_quietly(summary_provider, "summary_provider")
+                    if not pooled_summary:
+                        await _close_quietly(summary_provider, "summary_provider")
                 if not pooled_review:
                     await _close_quietly(reply_review_provider, "reply_review_provider")
                 await _save_turn_session(self, controller, provider_cfg, messages)

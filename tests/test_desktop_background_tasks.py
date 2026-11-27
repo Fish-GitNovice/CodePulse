@@ -73,10 +73,21 @@ def test_panel_lists_tasks_and_caps_height(window, hub):
     assert pump(window, lambda: len(capsule._rows) == 2)
 
     capsule.toggle()
+    QApplication.processEvents()
     assert capsule.expanded and capsule.panel.isVisible()
     assert capsule.panel_title.text() == "2 个后台任务运行中"
-    # 96px ≈ 3 行，超出滚动而不是把输入卡顶飞。
-    assert capsule.scroll.maximumHeight() == 96
+    from PySide6.QtCore import QPoint
+    from codepulse.desktop.shell.desktop_background_tasks import PANEL_MAX_HEIGHT
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+    from codepulse.desktop.theme.desktop_typography import ui_px
+    # 约 4 行上限，超出滚动；当前 2 条任务必须完整落在卡面内，不能被截成一半。
+    assert capsule.scroll.maximumHeight() == ui_px(PANEL_MAX_HEIGHT)
+    card_bottom = capsule.popup.height() - POPUP_MARGIN
+    for row in capsule._rows.values():
+        row_top = row.mapTo(capsule.popup, QPoint(0, 0)).y()
+        row_bottom = row_top + row.height()
+        assert row_top >= POPUP_MARGIN and row_bottom <= card_bottom
+        assert capsule.scroll.viewport().height() >= row.height()
 
     capsule.collapse()
     assert not capsule.expanded and not capsule.panel.isVisible()

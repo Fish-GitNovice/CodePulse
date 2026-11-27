@@ -318,10 +318,17 @@ class GlassDialog(QDialog):
             apply_acrylic(self)
         clip_native_glass(self, self.corner_radius, native_border=self.native_border)
 
-    def closeEvent(self, event):
+    def _detach_host_filter(self):
         if self._host_watched is not None:
             self._host_watched.removeEventFilter(self)
             self._host_watched = None
+
+    def done(self, result):
+        self._detach_host_filter()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._detach_host_filter()
         super().closeEvent(event)
 
     def resizeEvent(self, event):

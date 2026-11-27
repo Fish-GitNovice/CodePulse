@@ -14,12 +14,13 @@ from PySide6.QtWidgets import QComboBox, QPushButton, QStyle, QStyleOptionButton
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, visual_centre_shift  # noqa: F401  (re-export)
-from codepulse.font_catalog import UI_FONT_STACK, NAVIGATION_FONT_STACK
+from codepulse.font_catalog import LATIN_FONT_FAMILY, UI_FONT_STACK, NAVIGATION_FONT_STACK
 
 UI_STACK = UI_FONT_STACK
 DISPLAY_STACK = UI_STACK
 # 技术信息：时间、计数、快捷键、分类编号、设置页 eyebrow。
 MONO_STACK = (
+    LATIN_FONT_FAMILY,
     "Cascadia Mono",
     "Consolas",
     "SF Mono",

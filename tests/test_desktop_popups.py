@@ -62,7 +62,7 @@ def test_popup_reading_font_survives_polish_and_theme_refresh(qapp, popup_owner,
         theme.refresh_widgets(popup)
         qapp.processEvents()
         for widget in [popup, *popup.findChildren(QLabel), *popup.rows]:
-            assert widget.font().families()[0] == typography.FONT_FAMILY
+            assert widget.font().families()[:2] == [typography.LATIN_FONT_FAMILY, typography.FONT_FAMILY]
             assert widget.font().styleStrategy() == typography.TEXT_STRATEGY
         for row in popup.rows:
             if kind in {'session', 'text'}:

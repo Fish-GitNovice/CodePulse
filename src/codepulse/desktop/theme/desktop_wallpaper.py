@@ -123,6 +123,9 @@ class WallpaperCanvas(QWidget):
 
     def set_zoom(self, zoom, anchor=None):
         old = self.photo_rect()
+        if old.width() <= 0 or old.height() <= 0 or self.picture.isNull():
+            self.set_transform(zoom, self.focus_x, self.focus_y)
+            return
         point = anchor or self.viewport_rect().center()
         point = point-self.viewport_rect().topLeft()
         u, v = (point.x()-old.x())/old.width(), (point.y()-old.y())/old.height()

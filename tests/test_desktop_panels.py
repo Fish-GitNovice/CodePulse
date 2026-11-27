@@ -12,7 +12,7 @@ from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell import desktop_loop
 from codepulse.desktop.shell import desktop_panels
 from codepulse.conversation import Conversation
-from codepulse.desktop.theme.desktop_typography import FONT_FAMILY
+from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, LATIN_FONT_FAMILY
 from codepulse.preferences import Preferences
 
 
@@ -204,7 +204,7 @@ def test_context_popup_uses_crisp_regular_fonts(window):
     # 字体族的字重策略决定，不在这里钉死。
     from PySide6.QtGui import QFont
     assert popup.usage.font().weight() < QFont.Weight.Bold
-    assert popup.usage.font().family() == FONT_FAMILY
+    assert popup.usage.font().families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
     assert popup.usage.font().pixelSize() == 12
 
 

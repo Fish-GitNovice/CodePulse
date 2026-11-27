@@ -356,17 +356,17 @@ class MascotView(QWidget):
         colors = _palette()
         pose = self._pose
         side = self._side
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setOpacity(pose["alpha"])
-        painter.translate(self._canvas / 2 + pose["dx"], self._canvas / 2 + pose["dy"])
-        painter.rotate(pose["rot"])
-        painter.scale(pose["sx"], pose["sy"])
-        painter.translate(-side / 2, -side / 2)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setOpacity(pose["alpha"])
+            painter.translate(self._canvas / 2 + pose["dx"], self._canvas / 2 + pose["dy"])
+            painter.rotate(pose["rot"])
+            painter.scale(pose["sx"], pose["sy"])
+            painter.translate(-side / 2, -side / 2)
 
-        painter.drawImage(QRectF(0, 0, side, side), self._glyph)
-        self._paint_face(painter, colors, side)
-        self._paint_bubbles(painter, colors, side)
+            painter.drawImage(QRectF(0, 0, side, side), self._glyph)
+            self._paint_face(painter, colors, side)
+            self._paint_bubbles(painter, colors, side)
 
     def _paint_face(self, painter: QPainter, colors: dict[str, QColor], side: float) -> None:
         radius = side * EYE_RADIUS
