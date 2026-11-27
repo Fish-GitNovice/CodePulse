@@ -86,61 +86,104 @@ class CodeHighlighter(QSyntaxHighlighter):
 
 
 class LineNumbers(QWidget):
-    # 行号栏与代码之间留的缝，绘制时由 `width() - GUTTER_INSET` 决定。
-    GUTTER_INSET = 14
+    # 行号栏与代码之间留的缝，绘制时由 `gutter_text_right - GUTTER_INSET` 决定。
+    GUTTER_INSET = 10
 
     def __init__(self, editor):
         super().__init__(editor)
         self.editor = editor
 
+    @staticmethod
+    def _draw_number(painter, block, number, top, right, metrics):
+        layout = block.layout()
+        line = layout.lineAt(0) if layout is not None else None
+        baseline = top + (line.y() + line.ascent() if line is not None and line.isValid() else metrics.ascent())
+        label = str(number)
+        painter.drawText(QPointF(right - metrics.horizontalAdvance(label), baseline), label)
+
     def paintEvent(self, event):
         editor = self.editor
+        diff_bands = getattr(editor, '_diff_bands', False)
         code_font = editor.font()
-        font_key = code_font.key()
+        font_key = (code_font.key(), diff_bands)
         cached = getattr(self, '_font_metrics_cache', None)
         if cached is None or cached[0] != font_key:
             gutter_font = QFont(code_font)
+            gutter_font.setWeight(QFont.Weight.Normal)
             pixel_size = gutter_font.pixelSize()
-            if pixel_size > 11:
-                gutter_font.setPixelSize(max(10, round(pixel_size * 0.875)))
-            elif gutter_font.pointSizeF() > 9:
-                gutter_font.setPointSizeF(max(8.0, gutter_font.pointSizeF() * 0.875))
-            code_metrics = QFontMetricsF(code_font)
+            if not diff_bands:
+                if pixel_size >= 12:
+                    gutter_font.setPixelSize(max(10, round(pixel_size * 0.88)))
+                elif pixel_size >= 10:
+                    gutter_font.setPixelSize(max(10, round(pixel_size * 0.9)))
+                elif gutter_font.pointSizeF() > 9:
+                    gutter_font.setPointSizeF(max(8.5, gutter_font.pointSizeF() * 0.9))
             gutter_metrics = QFontMetricsF(gutter_font)
-            cached = self._font_metrics_cache = (font_key, gutter_font, code_metrics, gutter_metrics)
-        _, gutter_font, code_metrics, gutter_metrics = cached
+            cached = self._font_metrics_cache = (font_key, gutter_font, gutter_metrics)
+        _, gutter_font, gutter_metrics = cached
+        pad_after_stripe = getattr(editor, 'DIFF_CODE_LEFT_PAD', 0) if diff_bands else 0
+        inset = 6 if diff_bands else self.GUTTER_INSET
+        stripe_x = float(max(0, self.width() - pad_after_stripe))
+        pal = editor._band_palette() if diff_bands and hasattr(editor, '_band_palette') else None
+        dpr = self.devicePixelRatioF() or 1.0
+        muted_color = theme.token_color('muted')
+        inline_ranges = getattr(editor, '_inline_ranges', None) if diff_bands else None
+        line_kinds = getattr(editor, '_line_kinds', ()) if diff_bands else ()
+        line_numbers = editor.line_numbers
         with QPainter(self) as painter:
-            band_lookup = getattr(editor, 'diff_row_band', None) if getattr(editor, '_diff_bands', False) else None
+            band_lookup = getattr(editor, 'diff_row_band', None) if diff_bands else None
             painter.setFont(gutter_font)
+            painter.setPen(muted_color)
             block = editor.firstVisibleBlock()
+            run_fill = None
+            run_bar = None
+            run_top = 0.0
+            run_bottom = 0.0
+            clip_top = event.rect().top()
+            clip_bottom = event.rect().bottom()
+            eps = 1.0 / dpr
             while block.isValid():
                 if block.isVisible():
-                    area = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
-                    if area.top() > event.rect().bottom():
+                    band = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
+                    if band.top() > clip_bottom:
                         break
-                    if area.bottom() >= event.rect().top():
-                        if band_lookup is not None:
-                            fill, bar = band_lookup(block.text())
-                            if fill is not None:
-                                painter.fillRect(QRectF(0.0, area.top(), float(self.width()), area.height()), fill)
-                            if bar is not None:
-                                painter.fillRect(QRectF(0.0, area.top(), 2.0, area.height()), bar)
+                    if band.bottom() >= clip_top:
                         index = block.blockNumber()
-                        number = editor.line_numbers[index] if index < len(editor.line_numbers) else None
+                        if band_lookup is not None and pad_after_stripe > 0:
+                            fill, bar = band_lookup(block.text(), index)
+                            if (
+                                inline_ranges
+                                and index in inline_ranges
+                                and inline_ranges[index]
+                                and inline_ranges[index][0][0] == 0
+                            ):
+                                emph_pal = pal or {}
+                                kind = line_kinds[index] if index < len(line_kinds) else ''
+                                if kind == '+' and 'added_emph' in emph_pal:
+                                    fill = emph_pal['added_emph']
+                                elif kind == '-' and 'removed_emph' in emph_pal:
+                                    fill = emph_pal['removed_emph']
+                            y0 = round(band.top() * dpr) / dpr
+                            y1 = round(band.bottom() * dpr) / dpr
+                            if y1 > y0:
+                                if fill is run_fill and bar is run_bar and abs(y0 - run_bottom) <= eps:
+                                    run_bottom = y1
+                                else:
+                                    if run_bottom > run_top:
+                                        if run_fill is not None:
+                                            painter.fillRect(QRectF(stripe_x, run_top, pad_after_stripe, run_bottom - run_top), run_fill)
+                                        if run_bar is not None:
+                                            painter.fillRect(QRectF(stripe_x, run_top, 2.0, run_bottom - run_top), run_bar)
+                                    run_fill, run_bar, run_top, run_bottom = fill, bar, y0, y1
+                        number = line_numbers[index] if index < len(line_numbers) else None
                         if number is not None:
-                            painter.setPen(theme.token_color('muted'))
-                            layout = block.layout()
-                            if layout is not None and layout.lineCount() > 0:
-                                line0 = layout.lineAt(0)
-                                baseline_y = area.top() + line0.y() + line0.ascent()
-                            else:
-                                baseline_y = area.top() + code_metrics.ascent()
-                            optical_mid = baseline_y - 0.38 * code_metrics.capHeight()
-                            gutter_baseline = optical_mid + 0.5 * gutter_metrics.capHeight()
-                            label = str(number)
-                            text_x = self.width() - self.GUTTER_INSET - gutter_metrics.horizontalAdvance(label)
-                            painter.drawText(QPointF(text_x, gutter_baseline), label)
+                            self._draw_number(painter, block, number, band.top(), stripe_x - inset, gutter_metrics)
                 block = block.next()
+            if run_bottom > run_top:
+                if run_fill is not None:
+                    painter.fillRect(QRectF(stripe_x, run_top, pad_after_stripe, run_bottom - run_top), run_fill)
+                if run_bar is not None:
+                    painter.fillRect(QRectF(stripe_x, run_top, 2.0, run_bottom - run_top), run_bar)
 
 
 class NumberedCode(QPlainTextEdit):

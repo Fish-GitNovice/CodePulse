@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 
 from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QIcon, QTextCursor
+from PySide6.QtGui import QFontMetrics, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -38,8 +38,11 @@ from codepulse.glass.surface import label
 # 详情页最多显示的字符数：注册表本身硬截 2 MB，但把 2 MB 全塞进
 # QPlainTextEdit 会让滚动和重排变卡，所以展示层再收一道。
 DISPLAY_LIMIT = 400_000
-# 面板列表高度 = 3 行的视觉高度（32 × 3），与参考实现的 96px 对齐。
-PANEL_MAX_HEIGHT = 96
+# 面板列表单行设计高度与最大滚动高度（约 4 行完整可见，超出平滑滚动）。
+ROW_HEIGHT = 36
+ROW_SPACING = 4
+LIST_PAD_Y = 2
+PANEL_MAX_HEIGHT = ROW_HEIGHT * 4 + ROW_SPACING * 3 + LIST_PAD_Y * 2
 
 
 def status_text(view) -> str:
@@ -223,8 +226,61 @@ class CancelTaskDialog(GlassDialog):
         self.keep_button.setFocus(Qt.FocusReason.PopupFocusReason)
 
 
+class _TaskStatusDot(QWidget):
+    """任务状态小圆点：运行中亮青绿、已完成柔和绿、失败红、取消灰。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._status = running
+        self.setFixedSize(8, 8)
+
+    def set_status(self, status: str) -> None:
+        if self._status != status:
+            self._status = status
+            self.update()
+
+    def paintEvent(self, event):
+        token = {
+            running: "running",
+            completed: "positive",
+            failed: "danger_ink",
+            killed: "faint",
+        }.get(self._status, "faint")
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color(token))
+            painter.drawEllipse(1, 1, 6, 6)
+
+
+class _TaskListScroll(RevealScrollArea):
+    """按实际任务行数上报自然高度，避免 QScrollArea 默认 sizeHint 把行截成一半。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._content_height = 0
+
+    def set_content_height(self, height: int) -> None:
+        clamped = max(0, min(int(height), self.maximumHeight()))
+        if self._content_height != clamped:
+            self._content_height = clamped
+            self.setMinimumHeight(clamped)
+            self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        if self._content_height > 0:
+            return QSize(hint.width(), self._content_height)
+        return hint
+
+    def minimumSizeHint(self) -> QSize:
+        if self._content_height > 0:
+            return QSize(0, self._content_height)
+        return super().minimumSizeHint()
+
+
 class BackgroundTaskRow(QWidget):
-    """面板里的一行：标题 + 状态 + 悬停才出现的取消按钮。"""
+    """面板里的一行：状态点 + 标题 + 耗时状态 + 悬停才出现的取消按钮。"""
 
     def __init__(self, view, capsule):
         super().__init__(capsule.panel_list)
@@ -232,32 +288,36 @@ class BackgroundTaskRow(QWidget):
         self.capsule = capsule
         self.board = capsule.board
         self._running = bool(view.running)
+        self._title_raw = ""
+        self._status_raw = ""
         self.setObjectName("backgroundTaskRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(f"后台任务：{short_title(view)}")
-        set_ui_height(self, 32)
+        set_ui_height(self, ROW_HEIGHT)
         theme.style_widget(self,
             "QWidget#backgroundTaskRow { background:transparent; border-radius:8px; }"
             "QWidget#backgroundTaskRow:hover { background:@hover; }")
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 0, 4, 0)
+        layout.setContentsMargins(10, 0, 8, 0)
         layout.setSpacing(8)
+        self.status_dot = _TaskStatusDot(self)
+        layout.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.name = label(short_title(view), "backgroundTaskName")
         self.name.setFont(control_font(13))
         self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         theme.style_widget(self.name, "color:@ink; font-size:13px; background:transparent;")
-        layout.addWidget(self.name, 1)
+        layout.addWidget(self.name, 1, Qt.AlignmentFlag.AlignVCenter)
         self.status = label("", "backgroundTaskStatus")
         self.status.setFont(control_font(12))
-        theme.style_widget(self.status, "color:@faint; font-size:12px; background:transparent;")
-        layout.addWidget(self.status, 0)
-        self.cancel_button = flat_button("", self._confirm_cancel, "backgroundTaskCancel", size=24)
+        theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
+        layout.addWidget(self.status, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.cancel_button = flat_button("", self._confirm_cancel, "backgroundTaskCancel", size=24, radius=12)
         self.cancel_button.setToolTip("取消任务")
         self.cancel_button.setAccessibleName("取消后台任务")
         self.cancel_button.hide()
-        layout.addWidget(self.cancel_button, 0)
+        layout.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.update_view(view)
 
     def _refresh_icon(self) -> None:
@@ -267,6 +327,22 @@ class BackgroundTaskRow(QWidget):
 
     def sync_theme(self) -> None:
         self._refresh_icon()
+        self.status_dot.update()
+
+    def _sync_elided_title(self) -> None:
+        width = self.width() or max(ui_px(320), self.capsule.popup.width() - POPUP_MARGIN * 2 - 24)
+        elide_key = (self._title_raw, self._status_raw, width)
+        if getattr(self, "_elide_key", None) != elide_key:
+            self._elide_key = elide_key
+            available = max(48, width - self.status.sizeHint().width() - 64)
+            metrics = QFontMetrics(self.name.font())
+            self.name.setText(metrics.elidedText(self._title_raw, Qt.TextElideMode.ElideRight, available))
+            self.setAccessibleName(f"后台任务：{self._title_raw}，{self._status_raw}")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._title_raw:
+            self._sync_elided_title()
 
     def update_view(self, view) -> None:
         icon_key = (theme.is_dark(), self.devicePixelRatioF())
@@ -274,19 +350,13 @@ class BackgroundTaskRow(QWidget):
             self._icon_key = icon_key
             self._refresh_icon()
         self._running = bool(view.running)
+        self.status_dot.set_status(view.status)
         status = status_text(view)
         if self.status.text() != status:
             self.status.setText(status)
-        title = short_title(view)
-        # 行还没被布局过时 width() 是 0，用面板宽度兜底，免得首帧把标题截成一个字。
-        width = self.width() or self.capsule.width() or 320
-        elide_key = (title, status, width)
-        if getattr(self, "_elide_key", None) != elide_key:
-            self._elide_key = elide_key
-            available = max(40, width - self.status.sizeHint().width() - 56)
-            metrics = QFontMetrics(self.name.font())
-            self.name.setText(metrics.elidedText(title, Qt.TextElideMode.ElideRight, available))
-            self.setAccessibleName(f"后台任务：{title}，{status}")
+        self._title_raw = short_title(view)
+        self._status_raw = status
+        self._sync_elided_title()
         self.cancel_button.setVisible(self._running and self.board.cancel_supported and self.underMouse())
 
     def enterEvent(self, event):
@@ -326,6 +396,14 @@ class _TaskPopup(WhitePopup):
         self.capsule = capsule
         self.trigger = capsule.pill
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+
+    def refresh_typography(self) -> bool:
+        changed = super().refresh_typography()
+        if changed:
+            self.capsule._sync_scroll_height()
+            if self.isVisible():
+                self.capsule._place_popup()
+        return changed
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -368,46 +446,48 @@ class BackgroundTaskCapsule(QWidget):
         outer.addLayout(top)
         self.popup = _TaskPopup(self)
         popup_layout = QVBoxLayout(self.popup)
-        popup_layout.setContentsMargins(8, 8, 8, 8)
+        # WhitePopup 的卡面内缩 POPUP_MARGIN（外圈是透明阴影环）；内容必须完全落在卡面内。
+        popup_layout.setContentsMargins(POPUP_MARGIN, POPUP_MARGIN, POPUP_MARGIN, POPUP_MARGIN)
+        popup_layout.setSpacing(0)
         self.panel = QFrame(self.popup)
         self.panel.setObjectName("backgroundTaskPanel")
         theme.style_widget(self.panel,
             "QFrame#backgroundTaskPanel { background:transparent; border:none; }")
         panel = QVBoxLayout(self.panel)
-        panel.setContentsMargins(14, 10, 10, 10)
+        panel.setContentsMargins(12, 10, 10, 10)
         panel.setSpacing(8)
         header = QHBoxLayout()
-        header.setSpacing(8)
+        header.setContentsMargins(2, 0, 0, 0)
+        header.setSpacing(6)
         self.header_icon = QLabel()
         header.addWidget(self.header_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         self.panel_title = label("", "backgroundTaskPanelTitle")
         self.panel_title.setFont(control_font(13))
-        theme.style_widget(self.panel_title, "color:@ink_soft; font-size:13px; background:transparent;")
-        header.addWidget(self.panel_title, 1)
-        self.close_button = flat_button("", self.collapse, "backgroundTaskCollapse", size=24)
+        theme.style_widget(self.panel_title, "color:@ink_soft; font-size:13px; font-weight:500; background:transparent;")
+        header.addWidget(self.panel_title, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.close_button = flat_button("", self.collapse, "backgroundTaskCollapse", size=24, radius=12)
         self.close_button.setToolTip("收起")
         self.close_button.setAccessibleName("收起后台任务")
-        header.addWidget(self.close_button, 0)
+        header.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignVCenter)
         panel.addLayout(header)
         self.divider = QFrame()
         self.divider.setObjectName("backgroundTaskDivider")
         self.divider.setFixedHeight(1)
-        theme.style_widget(self.divider, "background:@hairline; border:none;")
+        theme.style_widget(self.divider, "background:@divider; border:none;")
         panel.addWidget(self.divider)
-        self.scroll = RevealScrollArea()
+        self.scroll = _TaskListScroll()
         self.scroll.setObjectName("backgroundTaskScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setMaximumHeight(PANEL_MAX_HEIGHT)
+        self.scroll.setMaximumHeight(ui_px(PANEL_MAX_HEIGHT))
         theme.style_widget(self.scroll, "QScrollArea#backgroundTaskScroll { background:transparent; border:none; }")
         self.panel_list = QWidget()
         self.panel_list.setObjectName("backgroundTaskList")
         theme.style_widget(self.panel_list, "QWidget#backgroundTaskList { background:transparent; }")
         self.list_layout = QVBoxLayout(self.panel_list)
-        self.list_layout.setContentsMargins(0, 0, 0, 0)
-        self.list_layout.setSpacing(2)
-        self.list_layout.addStretch(1)
+        self.list_layout.setContentsMargins(0, LIST_PAD_Y, 0, LIST_PAD_Y)
+        self.list_layout.setSpacing(ROW_SPACING)
         self.scroll.setWidget(self.panel_list)
         panel.addWidget(self.scroll)
         self.panel.hide()
@@ -482,9 +562,28 @@ class BackgroundTaskCapsule(QWidget):
                 self.list_layout.insertWidget(index, row)
             else:
                 row.update_view(view)
+        self._sync_scroll_height()
         # 行数变化只调整浮层高度和锚点，不改变输入区几何。
         if self.expanded and len(self._rows) != before:
             self._relayout()
+
+    def _sync_scroll_height(self) -> None:
+        """把滚动区高度精确落到当前任务行的自然高度（封顶 PANEL_MAX_HEIGHT）。"""
+        max_h = ui_px(PANEL_MAX_HEIGHT)
+        if self.scroll.maximumHeight() != max_h:
+            self.scroll.setMaximumHeight(max_h)
+        count = len(self._rows)
+        if count <= 0:
+            self.scroll.set_content_height(0)
+            return
+        row_h = max(
+            (max(row.minimumHeight(), row.sizeHint().height()) for row in self._rows.values()),
+            default=ui_px(ROW_HEIGHT),
+        )
+        margins = self.list_layout.contentsMargins()
+        spacing = self.list_layout.spacing()
+        natural = margins.top() + margins.bottom() + count * row_h + max(0, count - 1) * spacing
+        self.scroll.set_content_height(min(natural, max_h))
 
     def _clear_rows(self) -> None:
         for row in self._rows.values():
@@ -560,12 +659,21 @@ class BackgroundTaskCapsule(QWidget):
             relayout()
 
     def _place_popup(self):
-        self.popup.setFixedWidth(min(ui_px(420), self.screen().availableGeometry().width() - 16))
+        self._sync_scroll_height()
+        bounds = self.screen().availableGeometry()
+        card_width = ui_px(380)
+        self.popup.setFixedWidth(min(card_width + POPUP_MARGIN * 2, bounds.width() - 16))
+        if self.popup.layout() is not None:
+            self.popup.layout().invalidate()
+            self.popup.layout().activate()
         self.popup.adjustSize()
+        # 外围有 POPUP_MARGIN 透明阴影环：锚点横向外扩 POPUP_MARGIN 让可见卡面右缘
+        # 与胶囊右缘对齐；纵向减掉 POPUP_MARGIN 让卡面上沿与胶囊底边保持 TIP_GAP。
         anchor = QRect(self.pill.mapToGlobal(QPoint(0, 0)), self.pill.size())
-        # gap 按卡面到锚点的缝给：减掉弹窗自带的 POPUP_MARGIN 透明投影环。
-        self.popup.move(anchored_position(self.popup.size(), anchor, 'below', gap=TIP_GAP-POPUP_MARGIN,
-                                        bounds=self.screen().availableGeometry(), align='end'))
+        aligned_anchor = anchor.adjusted(-POPUP_MARGIN, 0, POPUP_MARGIN, 0)
+        self.popup.move(anchored_position(self.popup.size(), aligned_anchor, 'below',
+                                          gap=TIP_GAP - POPUP_MARGIN,
+                                          bounds=bounds, align='end'))
 
     def hideEvent(self, event):
         if hasattr(self, 'popup'):

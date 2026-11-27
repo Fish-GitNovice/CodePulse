@@ -5,6 +5,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.chat.desktop_chat import TurnSummaryCard
 from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR, turn_diff_rows
 from codepulse.desktop.workspace.desktop_workspace import DiffHighlighter
+from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
 
 
 @pytest.fixture(scope='module')
@@ -36,6 +37,60 @@ def test_diff_code_and_summary_counts_have_green_and_red_ink(app, chosen):
     finally:
         editor.close()
         card.close()
+        theme.set_theme(original)
+
+
+@pytest.mark.parametrize('chosen', [theme.LIGHT, theme.DARK])
+def test_diff_angle_brackets_render_without_lcd_color_fringes(app, chosen):
+    from PySide6.QtGui import QFontInfo
+    from codepulse.font_catalog import DIFF_FONT_STACK
+
+    original = theme.current()
+    theme.set_theme(chosen)
+    editor = WorkspaceCode()
+    try:
+        editor.set_diff_bands(True)
+        editor.ensurePolished()
+        assert editor.document().defaultFont().families() == list(DIFF_FONT_STACK)
+        assert QFontInfo(editor.font()).family() == 'Google Sans Code'
+        editor.highlighter.setDocument(None)
+        highlighter = DiffHighlighter(editor.document())
+        highlighter.band_mode = True
+        rows = ['<?xml version="1.0" encoding="UTF-8"?>', 'result = left < middle > right']
+        editor.set_patch('@@ -0,0 +1,2 @@\n' + '\n'.join('+' + row for row in rows))
+        editor.resize(500, 140)
+        editor.show()
+        app.processEvents()
+        image = editor.viewport().grab().toImage()
+        scale = image.devicePixelRatio()
+
+        for index, text in enumerate(rows, start=1):
+            block = editor.document().findBlockByNumber(index)
+            area = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
+            line = block.layout().lineAt(0)
+            background = editor.diff_row_band(text, index)[0].getRgb()[:3]
+            for glyph in '<>':
+                start = text.index(glyph)
+                ranges = block.layout().formats()
+                style = next(item.format for item in ranges if item.start <= start < item.start + item.length)
+                ink = style.foreground().color().getRgb()[:3]
+                left = round(line.cursorToX(start)[0] * scale)
+                right = round(line.cursorToX(start + 1)[0] * scale)
+                top = round((area.top() + line.y()) * scale)
+                bottom = round((area.top() + line.y() + line.height()) * scale)
+                coverage = []
+                for y in range(top, bottom):
+                    for x in range(left, right):
+                        pixel = image.pixelColor(x, y).getRgb()[:3]
+                        if pixel != background:
+                            coverage.append([(p - b) / (i - b) for p, b, i in zip(pixel, background, ink)])
+                assert any(min(channels) > .8 for channels in coverage)
+                assert all(max(channels) - min(channels) < .08 for channels in coverage)
+                # A grayscale edge can still be visibly stepped if its mask
+                # contains only the six ink levels produced by vertical hinting.
+                assert len({round(sum(channels) / 3, 2) for channels in coverage}) > 6
+    finally:
+        editor.close()
         theme.set_theme(original)
 
 

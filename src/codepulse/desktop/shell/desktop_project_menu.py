@@ -147,7 +147,21 @@ class ProjectActions:
             self.w.clear_project_selection()
             if self.w.project == project:
                 return
-        # 先切走再删：活着的会话把 conversation.jsonl 常开着，Windows 删不掉。
+        # 先切走再删：活着的会话、静态预览服务、配置监听器和终端句柄都会锁住 Windows 目录。
+        from codepulse.tool.static_preview import previews
+        previews.close_project(project)
+        monitor = getattr(self.w, "_model_config_watch", None)
+        if monitor is not None and hasattr(monitor, "unwatch_project"):
+            monitor.unwatch_project(project)
+        ws = getattr(self.w, "file_workspace", None)
+        terminal = getattr(ws, "terminal", None) if ws is not None else None
+        if terminal is not None:
+            try:
+                term_root = Path(getattr(terminal, "root", "")).resolve()
+                if term_root.is_relative_to(Path(project).resolve()):
+                    terminal.shutdown()
+            except (OSError, ValueError):
+                pass
         deleted, failed = self.w.conversation_view.delete_project_sessions(project)
         self.registry.remove(project)
         self.navigation.expanded.discard(project)

@@ -327,3 +327,31 @@ def test_running_chat_disables_its_project_removal(window):
     assert not action(menu, "移除项目").isEnabled()
     assert action(menu, "打开文件夹").isEnabled()
     window.busy = False
+
+
+def test_remove_releases_watcher_and_preview_handles_for_rmtree(window, tmp_path):
+    """移除项目后不得继续锁住项目目录句柄，Windows 上立即 rmtree 必须成功。"""
+    import shutil
+    from codepulse.config import project_config_path
+    from codepulse.tool.static_preview import previews
+
+    # 真实环境里 user_config_path 在用户目录，项目空间是独立子目录。
+    root = tmp_path / "space-to-delete"
+    root.mkdir()
+    window._set_project(root, opened=True, silent=True)
+    cfg = project_config_path(root)
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text('providers: []\n', encoding='utf-8')
+    (root / 'index.html').write_text('<!doctype html><p>hi</p>', encoding='utf-8')
+    window._model_config_watch.reset()
+    assert str(root.resolve()) not in window._model_config_watch.watcher.directories()
+
+    previews.start(root / 'index.html')
+    window._confirm = lambda *args, **kwargs: True
+    action(open_menu(window, root), "移除项目").trigger()
+
+    watched = window._model_config_watch.watcher.files() + window._model_config_watch.watcher.directories()
+    assert not any(str(root.resolve()).lower() in item.lower() for item in watched)
+    assert not any(Path(r).resolve().is_relative_to(root.resolve()) for r in previews._servers)
+    shutil.rmtree(root)
+    assert not root.exists()

@@ -75,23 +75,45 @@ class ModelConfigWatch(QObject):
         return path, version
 
     def _sync_paths(self):
+        user_cfg = _resolved(user_config_path(self.host.user_config_path))
         candidates = {_resolved(self.host._model_config_path()),
                       _resolved(project_config_path(self.host.project)),
-                      _resolved(user_config_path(self.host.user_config_path))}
+                      user_cfg}
         paths = set()
         for path in candidates:
             if path.is_file():
                 paths.add(str(path))
-            parent = path.parent
-            while not parent.is_dir() and parent != parent.parent:
-                parent = parent.parent
-            if parent.is_dir():
-                paths.add(str(parent))
+            # Never pin a project workspace root directory in QFileSystemWatcher:
+            # on Windows, watching a directory holds an open OS handle (WinError 32)
+            # that blocks deleting/recreating the space. Only watch the user-level
+            # config directory; project config creation is already covered by self.poll.
+            if path == user_cfg:
+                parent = path.parent
+                while not parent.is_dir() and parent != parent.parent:
+                    parent = parent.parent
+                if parent.is_dir():
+                    paths.add(str(parent))
         watched = set(self.watcher.files()) | set(self.watcher.directories())
-        if removed := watched-paths:
+        if removed := watched - paths:
             self.watcher.removePaths(sorted(removed))
-        if added := paths-watched:
+        if added := paths - watched:
             self.watcher.addPaths(sorted(added))
+
+    def unwatch_project(self, project):
+        """Immediately release any watcher handles under a removed or cleared project."""
+        if self._closed:
+            return
+        root = _resolved(project)
+        watched = self.watcher.files() + self.watcher.directories()
+        stale = []
+        for item in watched:
+            try:
+                if Path(item).resolve().is_relative_to(root):
+                    stale.append(item)
+            except (OSError, ValueError):
+                continue
+        if stale:
+            self.watcher.removePaths(stale)
 
     def reset(self):
         """A project switch or settings save already published the new config."""

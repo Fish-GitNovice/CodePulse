@@ -97,24 +97,122 @@ def test_tab_capsule_shows_close_on_hover_with_circular_hover_fill(window, palet
         assert not button.isVisible()
 
         # 短标题页签（如「变更」）紧凑自适应宽度，不再固定撑到 144px 拖出大片空白；
-        # 新建标签页「+」按钮为圆形（32×32 + 16px 圆角）。
+        # 悬停出现 × 时也仍保留首字（「变」）可见并渐隐尾端，不会整段消失只剩两个图标。
         workspace.tabs.setTabText(current, '变更')
         QApplication.processEvents()
-        assert workspace.tabs.tabRect(current).width() < workspace.tabs.tabRect(0).width()
-        plus = workspace.open_button
-        assert plus.width() == plus.height() == 32
-        assert plus.property('circleTool') is True
-        plus.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
-        QApplication.sendEvent(plus, QHoverEvent(QEvent.Type.HoverEnter, QPointF(16, 16), QPointF(16, 16)))
-        plus.setDown(True)
+        changes_rect = workspace.tabs.tabRect(current)
+        assert changes_rect.width() < workspace.tabs.tabRect(0).width()
+        changes_center = QPointF(changes_rect.center())
+        QApplication.sendEvent(workspace.tabs, QHoverEvent(QEvent.Type.HoverMove, changes_center, changes_center))
         QApplication.processEvents()
-        plus_img = plus.grab().toImage()
-        assert plus_img.pixelColor(1, 1).alpha() == 0, '加号按钮四角必须是透明的整圆，不能是方圆角'
-        assert plus_img.pixelColor(round(plus.width() / 2 * plus_img.devicePixelRatio()),
-                                   round(4 * plus_img.devicePixelRatio())).alpha() > 0
-        plus.setDown(False)
-        plus.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
-        QApplication.sendEvent(plus, QEvent(QEvent.Type.HoverLeave))
+        hover_img, hover_ratio = _image(workspace)
+        pill_bg = hover_img.pixelColor(QPoint(round((changes_rect.left() + 4) * hover_ratio),
+                                              round((changes_rect.top() + 3) * hover_ratio)))
+        # Sample the title region (x = left + 27 .. left + 39) between the icon and the close button.
+        ink_pixels = sum(
+            1
+            for x in range(round((changes_rect.left() + 27) * hover_ratio),
+                           round((changes_rect.left() + 39) * hover_ratio))
+            for y in range(round((changes_rect.top() + 7) * hover_ratio),
+                           round((changes_rect.bottom() - 7) * hover_ratio))
+            if abs(_luma(hover_img.pixelColor(QPoint(x, y))) - _luma(pill_bg)) > 25
+        )
+        assert ink_pixels >= 12, '悬停短标题页签时至少应保留首字可见'
+        QApplication.sendEvent(workspace.tabs, QHoverEvent(QEvent.Type.HoverLeave, QPointF(), QPointF()))
+        QApplication.processEvents()
+        for btn in (workspace.open_button, workspace.expand_button, workspace.close_panel):
+            assert btn.property('circleTool') is True
+            cx, cy = btn.width() / 2.0, btn.height() / 2.0
+            btn.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+            QApplication.sendEvent(btn, QHoverEvent(QEvent.Type.HoverEnter, QPointF(cx, cy), QPointF(cx, cy)))
+            btn.setDown(True)
+            QApplication.processEvents()
+            btn_img = btn.grab().toImage()
+            assert btn_img.pixelColor(1, 1).alpha() == 0, f'{btn.objectName()} 四角必须是透明的整圆，不能是方圆角'
+            assert btn_img.pixelColor(round(cx * btn_img.devicePixelRatio()),
+                                      round(4 * btn_img.devicePixelRatio())).alpha() > 0
+            btn.setDown(False)
+            btn.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+            QApplication.sendEvent(btn, QEvent(QEvent.Type.HoverLeave))
+        workspace.show_turn_changes([('demo.py', 1, 0, '--- /dev/null\n+++ b/demo.py\n@@ -0,0 +1 @@\n+x = 1\n')], title='变更')
+        QApplication.processEvents()
+        for flt in (workspace.change_filter_button, workspace.change_refresh_button):
+            assert flt.property('circleTool') is True
+            assert flt.isVisible() and flt.isEnabled()
+            cx, cy = flt.width() / 2.0, flt.height() / 2.0
+            flt.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+            QApplication.sendEvent(flt, QHoverEvent(QEvent.Type.HoverEnter, QPointF(cx, cy), QPointF(cx, cy)))
+            flt.setDown(True)
+            QApplication.processEvents()
+            flt_img = flt.grab().toImage()
+            assert flt_img.pixelColor(1, 1).alpha() == 0, '26px 工具按钮四角也必须是透明的整圆'
+            assert flt_img.pixelColor(round(cx * flt_img.devicePixelRatio()),
+                                      round(4 * flt_img.devicePixelRatio())).alpha() > 0
+            flt.setDown(False)
+            flt.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+            QApplication.sendEvent(flt, QEvent(QEvent.Type.HoverLeave))
     finally:
         theme.set_theme(previous)
         QApplication.processEvents()
+
+
+def test_tab_strip_scrolls_without_squishing_tabs_or_overlapping_close(window):
+    """窄栏或页签过多时保持各页签完整可读宽度并横向滚动，显示 ⋮ 列表且 × 永不压住图标。"""
+    from PySide6.QtGui import QWheelEvent
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.tabs.setTabText(0, '文件')
+    for title in ('shot_migrate_test.py', '新标签页', 'monkey-eating-banana.png'):
+        workspace.new_tab()
+        workspace.tabs.setTabText(workspace.tabs.currentIndex(), title)
+    QApplication.processEvents()
+
+    # 宽栏：所有页签不溢出、不显示 ⋮、每张页签保持自然宽度。
+    workspace.setFixedWidth(700)
+    QApplication.processEvents()
+    assert not workspace.tabs_overflow_button.isVisible()
+    assert workspace.tab_strip._scroll_x == 0
+    natural_widths = [workspace.tabs.tabRect(i).width() for i in range(workspace.tabs.count())]
+    assert all(w >= 64 for w in natural_widths)
+
+    # 收窄至溢出：页签宽度保持不变（不压缩、不截断「文件」/「新标签页」、× 不压图标），
+    # 激活页签始终留在视口内，左侧滚动并显出 ⋮ 入口。
+    workspace.setFixedWidth(380)
+    QApplication.processEvents()
+    assert [workspace.tabs.tabRect(i).width() for i in range(workspace.tabs.count())] == natural_widths
+    assert workspace.tabs_overflow_button.isVisible()
+    assert workspace.tab_strip._scroll_x > 0
+    active_rect = workspace.tabs.tabRect(workspace.tabs.currentIndex())
+    visible_right = workspace.tab_strip._scroll_x + workspace.tab_strip.width()
+    assert active_rect.right() + 1 <= visible_right + 1
+
+    # 滚轮横向滚动可把左侧页签滚回视野，且悬停短页签「文件」时 × 位于图标右侧无重叠。
+    before_scroll = workspace.tab_strip._scroll_x
+    wheel = QWheelEvent(
+        QPointF(workspace.tab_strip.rect().center()),
+        QPointF(workspace.tab_strip.mapToGlobal(workspace.tab_strip.rect().center())),
+        QPoint(0, 0), QPoint(0, 240),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    QApplication.sendEvent(workspace.tab_strip, wheel)
+    QApplication.processEvents()
+    assert workspace.tab_strip._scroll_x < before_scroll
+
+    workspace._select_tab_from_menu(0)
+    QApplication.processEvents()
+    assert workspace.tabs.currentIndex() == 0
+    assert workspace.tab_strip._scroll_x == 0
+    tab0_rect = workspace.tabs.tabRect(0)
+    close0 = workspace.tabs.tabButton(0, QTabBar.ButtonPosition.RightSide)
+    assert close0 is not None
+    assert close0.x() >= tab0_rect.left() + 24, '关闭按钮绝不能与左侧图标重叠'
+
+    # 拉宽恢复：滚回原点并隐藏 ⋮。
+    workspace.setFixedWidth(700)
+    QApplication.processEvents()
+    assert workspace.tab_strip._scroll_x == 0
+    assert not workspace.tabs_overflow_button.isVisible()
+    workspace.setMinimumWidth(0)
+    workspace.setMaximumWidth(16777215)

@@ -443,3 +443,74 @@ def test_navigation_resize_engages_live_resize_for_transcript_and_workspace(wind
     assert window.transcript._live_resize is False
     assert workspace.document_preview._live_resize is False
 
+
+def test_live_drag_keeps_unchanged_height_rows_and_footers_inside_viewport(window):
+    """拖动帧里即使行高没变，内容区、用户气泡与页脚也不能停在旧宽度被视口右缘裁掉。"""
+    splitter, workspace = open_workspace(window)
+    edge = workspace.divider
+    transcript = window.transcript
+    window._set_chat_mode(True)
+    settle(window)
+    splitter.moveSplitter(800, 1)
+    settle(window)
+
+    window._start_message('user', '你好，帮我看一下这个面板')
+    window._start_message('assistant', '收到！这条回复只有一行，高度在拖动中不会变化。')
+    window._start_message('user', '所以对深圳来说，最直接影响市民出行的密集管控是这一周左右，我们来回拖一下右侧面板看看')
+    window._start_message('assistant', '普通正文测试，用来验证来回拖动右侧面板时不会在视口右缘出现裁切。' * 4)
+    settle(window)
+
+    initial = splitter.sizes()[0]
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    for delta in (-100, -220, -340, -180, -40):
+        splitter.request_resize(initial + delta)
+        splitter.flush_resize()
+        vp_w = transcript.viewport().width()
+        assert transcript.content.width() <= vp_w
+        for message in transcript._visible_messages():
+            assert message.width() <= vp_w
+            assert message.column.geometry().right() < vp_w
+            if message.role == 'user':
+                assert message.column.geometry().right() == message.width() - 1
+                if not message.footer_slot.isHidden():
+                    assert message.footer.geometry().right() < message.footer_slot.width()
+                    if message.edit_button is not None:
+                        assert message.edit_button.geometry().right() < message.footer.width()
+            else:
+                assert message.body.width() <= message.column.width()
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    settle(window)
+
+
+def test_live_drag_unfreezes_rows_that_scroll_into_view_while_widening(window):
+    """拖动变宽导致行高缩短、上方离屏行露进视口时，必须当帧解冻到当前宽度。"""
+    splitter, workspace = open_workspace(window)
+    edge = workspace.divider
+    transcript = window.transcript
+    window._set_chat_mode(True)
+    settle(window)
+    with transcript.restore_batch():
+        for index in range(18):
+            window._start_message('user', f'第 {index} 条短消息')
+            window._start_message('assistant', f'第 {index} 条回复：' + ('随宽度换行的长文本。' * 22))
+    settle(window)
+
+    initial = splitter.sizes()[0]
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    # 先挤窄把上方行冻住，再拉宽让行高变矮、把原本离屏的上方行带进视口。
+    splitter.request_resize(initial - 220)
+    splitter.flush_resize()
+    splitter.request_resize(initial + 260)
+    splitter.flush_resize()
+    vp_w = transcript.viewport().width()
+    expected = max(150, vp_w)
+    for message in transcript._visible_messages():
+        assert not getattr(message, '_live_frozen', False)
+        assert message._available_width == expected
+        assert message.column.geometry().right() < vp_w
+        if message.role == 'user':
+            assert message.column.geometry().right() == message.width() - 1
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    settle(window)
+
+

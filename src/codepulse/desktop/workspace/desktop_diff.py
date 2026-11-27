@@ -9,13 +9,30 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QLabel
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import draw_text_centred
+from codepulse.desktop.theme.desktop_typography import draw_sidebar_text
 
 ADDED_COLOR = "#00ae54"
 REMOVED_COLOR = "#df2626"
 MAX_RENDER_LINES = 4000
 _STATS_TOKEN_RE = re.compile(r"([+−-]\d+)")
 _TRAILING_STATS_RE = re.compile(r"([+−-]\d+(?:\s+[+−-]\d+)*)\s*$")
+
+
+def format_diff_stats(added: int, removed: int, *, file_count: int = 0) -> str:
+    """Format file count and non-zero diff line counts without noisy +0 / -0."""
+    added = max(0, int(added or 0))
+    removed = max(0, int(removed or 0))
+    file_count = max(0, int(file_count or 0))
+    counts: list[str] = []
+    if added > 0:
+        counts.append(f"+{added}")
+    if removed > 0:
+        counts.append(f"-{removed}")
+    if file_count > 0 and counts:
+        return f"{file_count} 个文件  {' '.join(counts)}"
+    if file_count > 0:
+        return f"{file_count} 个文件"
+    return " ".join(counts)
 
 
 class DiffStatsLabel(QLabel):
@@ -62,10 +79,15 @@ class DiffStatsLabel(QLabel):
             for part in _STATS_TOKEN_RE.split(text):
                 if not part:
                     continue
-                color = ADDED_COLOR if part.startswith("+") else REMOVED_COLOR if part.startswith(("−", "-")) else None
-                painter.setPen(theme.color(color) if color else self.palette().windowText().color())
+                if part.startswith("+"):
+                    color = theme.color(ADDED_COLOR)
+                elif part.startswith(("−", "-")):
+                    color = theme.color(REMOVED_COLOR)
+                else:
+                    color = theme.token_color("muted")
+                painter.setPen(color)
                 width = metrics.horizontalAdvance(part)
-                draw_text_centred(painter, QRectF(x, area.y(), width, area.height()), part)
+                draw_sidebar_text(painter, QRectF(x, area.y(), width + 1.0, area.height()), part)
                 x += width
 
 

@@ -251,8 +251,8 @@ def test_review_sidebar_keeps_details_when_resized(window, qapp):
     assert '+value = 42' in original
     window.resize(1000, 900)
     qapp.processEvents()
-    # 窄窗把列表折到上面，但已经选中的 diff 不能被重排弄丢。
-    assert workspace.change_splitter.orientation() == Qt.Orientation.Vertical
+    # 窄面板下也保持左右对照布局，且已经选中的 diff 不能被重排弄丢。
+    assert workspace.change_splitter.orientation() == Qt.Orientation.Horizontal
     assert workspace.diff.toPlainText() == original
 
 
@@ -295,7 +295,7 @@ def test_compact_change_row_click_shows_diff(window, qapp):
     workspace.show_changes()
     workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: workspace.change_rows, timeout=GIT_WAIT_SECONDS)
-    assert workspace.change_detail.currentWidget() is workspace.change_prompt
+    assert workspace.change_detail.currentWidget() is workspace.change_detail_body
     QTest.mouseClick(workspace.change_list.viewport(), Qt.MouseButton.LeftButton)
     workspace.change_list.setCurrentRow(0)
     qapp.processEvents()

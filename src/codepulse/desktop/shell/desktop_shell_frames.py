@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QRegion
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QRegion
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from codepulse.desktop.chat.desktop_chat import editors_with_selection, open_text_context_popup
@@ -244,17 +244,36 @@ class MainPanelFrame(QWidget):
             snap_inside_frame,
             window_edge_path,
         )
-        key = (self.width(), self.height(), radius, scale)
+        diff_bounds = self._diff_viewport_bounds()
+        key = (self.width(), self.height(), radius, scale, diff_bounds.getRect() if diff_bounds else None)
         cached = self._frame_path_cache
         if cached is not None and cached[0] == key:
-            return cached[1], cached[2]
+            return cached[1]
         bounds = self.rect()
         corners = inset_outside_corners(bounds, radius, ratio=scale)
         frame = snap_inside_frame(QRectF(bounds), scale)
         r = min(float(radius), frame.width() / 2, frame.height() / 2)
         edge_ring = window_edge_path(frame, r, WINDOW_BORDER_THICKNESS, scale) if r > 0 else None
-        self._frame_path_cache = (key, corners, edge_ring)
-        return corners, edge_ring
+        diff_edge = None
+        if diff_bounds and edge_ring is not None:
+            diff_path = QPainterPath()
+            diff_path.addRect(diff_bounds)
+            diff_edge = edge_ring.intersected(diff_path)
+            edge_ring = edge_ring.subtracted(diff_edge)
+            # Keep the diff fill under the translucent stroke, including at fractional DPI.
+            corners = corners.subtracted(diff_edge)
+        paths = (corners, edge_ring, diff_edge)
+        self._frame_path_cache = (key, paths)
+        return paths
+
+    def _diff_viewport_bounds(self):
+        panel = self.parentWidget()
+        workspace = getattr(self.window(), 'file_workspace', None)
+        diff = getattr(workspace, 'diff', None)
+        if diff is None or not diff.isVisibleTo(panel):
+            return None
+        viewport = diff.viewport()
+        return QRectF(viewport.rect()).translated(viewport.mapTo(panel, QPoint()))
 
     def paintEvent(self, event):
         panel = self.parentWidget()
@@ -280,7 +299,7 @@ class MainPanelFrame(QWidget):
             has_wallpaper = not window._background_pixmap.isNull()
         except (AttributeError, RuntimeError):
             has_wallpaper = False
-        corners, edge_ring = self._frame_paths(radius, scale)
+        corners, edge_ring, diff_edge = self._frame_paths(radius, scale)
         with QPainter(self) as painter:
             painter.setClipRect(dirty)
             if has_wallpaper:
@@ -304,12 +323,6 @@ class MainPanelFrame(QWidget):
                     veil.setAlpha(246 if theme.is_dark() else 242)
                     painter.fillPath(corners, veil)
                 painter.restore()
-                if edge_ring is not None:
-                    painter.save()
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.fillPath(edge_ring, border)
-                    painter.restore()
             else:
                 top_left_fill = theme.token_color("sidebar" if sidebar_visible else "canvas_shell")
                 other_fill = theme.token_color("canvas_shell")
@@ -325,12 +338,12 @@ class MainPanelFrame(QWidget):
                     painter.setClipRect(QRectF(0, 0, mid_x, mid_y), Qt.ClipOperation.IntersectClip)
                     painter.fillPath(corners, top_left_fill)
                 painter.restore()
-                if edge_ring is not None:
-                    painter.save()
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.fillPath(edge_ring, border)
-                    painter.restore()
+            if edge_ring is not None:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.fillPath(edge_ring, border)
+            if diff_edge is not None:
+                shade = QColor(255, 255, 255, 24) if theme.is_dark() else QColor(0, 0, 0, 24)
+                painter.fillPath(diff_edge, shade)
 
 
 class _QueueWake(QObject):

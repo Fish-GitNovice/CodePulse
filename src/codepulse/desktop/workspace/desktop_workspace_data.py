@@ -209,3 +209,224 @@ def session_changes(project, session_id, cancelled, cache=None):
     if cache is not None and not cancelled.is_set():
         cache.update(index_stamp=stamp, backups=backups, files=updated)
     return rows, omitted
+
+
+def _parse_git_diff_sections(raw_patch: str) -> tuple[list[tuple[str, int, int, str]], int]:
+    """Split `git diff` output into normalized `(path, added, removed, patch)` rows."""
+    import re
+    from codepulse.git_runtime import is_internal_path
+
+    if not raw_patch.strip():
+        return [], 0
+    rows: list[tuple[str, int, int, str]] = []
+    omitted = 0
+    sections = re.split(r'(?=^diff --git )', raw_patch, flags=re.MULTILINE)
+    for section in sections:
+        text = section.strip('\n')
+        if not text:
+            continue
+        lines = text.splitlines()
+        if not lines or not lines[0].startswith('diff --git '):
+            continue
+        b_match = re.match(r'^diff --git a/.+? b/(.+)$', lines[0])
+        rel_path = b_match.group(1) if b_match else ''
+        for line in lines[1:8]:
+            if line.startswith('+++ b/'):
+                rel_path = line[6:]
+                break
+            if line.startswith('rename to '):
+                rel_path = line[10:]
+                break
+        if not rel_path or is_internal_path(rel_path):
+            continue
+        if any(line.startswith(('GIT binary patch', 'Binary files ')) for line in lines[1:10]):
+            omitted += 1
+            continue
+        hunk_start = next((idx for idx, line in enumerate(lines) if line.startswith('@@ ')), None)
+        if hunk_start is None:
+            continue
+        body_lines = lines[hunk_start:]
+        added = sum(1 for line in body_lines if line.startswith('+') and not line.startswith('+++ '))
+        removed = sum(1 for line in body_lines if line.startswith('-') and not line.startswith('--- '))
+        header = [f'--- a/{rel_path}', f'+++ b/{rel_path}']
+        patch = '\n'.join(header + body_lines[:3998])
+        rows.append((rel_path, added, removed, patch))
+    return rows, omitted
+
+
+def find_git_root(project) -> Path | None:
+    """Locate the enclosing Git repository root if *project* resides inside one."""
+    if not project:
+        return None
+    try:
+        current = Path(project).resolve()
+    except OSError:
+        return None
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        if (candidate / '.git').exists():
+            return candidate
+    return None
+
+
+def git_uncommitted_changes(project, cancelled):
+    """Collect staged, unstaged, and untracked Git workspace changes against HEAD."""
+    import asyncio
+    from codepulse.git_runtime import GitError, GitRepository, _decode
+    from codepulse.permission.sandbox import PathSandbox
+
+    root = Path(project).resolve()
+    enclosing_repo = find_git_root(root)
+    sandbox_root = enclosing_repo if (enclosing_repo is not None and root.is_relative_to(enclosing_repo)) else root
+
+    async def collect():
+        service = GitRepository(root, PathSandbox(sandbox_root))
+        try:
+            repo = await service.root('.')
+        except GitError:
+            return [], 0
+        if cancelled.is_set():
+            return [], 0
+        state = await service.status(repo)
+        if cancelled.is_set():
+            return [], 0
+        sub_prefix = ''
+        path_scope: tuple[str, ...] = ()
+        if root != repo and root.is_relative_to(repo):
+            rel = root.relative_to(repo).as_posix()
+            sub_prefix = f'{rel}/'
+            path_scope = ('--', rel)
+        has_head = bool(state.get('head'))
+        diff_args = (
+            ['diff', 'HEAD', '--no-ext-diff', '--no-textconv', '--no-color', *path_scope]
+            if has_head else
+            ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', *path_scope]
+        )
+        res = await service.call(repo, *diff_args, limit=2 * 1024 * 1024)
+        rows, omitted = _parse_git_diff_sections(_decode(res.stdout))
+        if res.stdout_truncated:
+            omitted += 1
+        omitted += int(state.get('omitted_files') or 0)
+        if sub_prefix:
+            trimmed = []
+            for row_name, added, removed, patch in rows:
+                local_name = row_name[len(sub_prefix):] if row_name.startswith(sub_prefix) else row_name
+                trimmed.append((local_name, added, removed, patch))
+            rows = trimmed
+        seen = {row[0] for row in rows}
+        for entry in state.get('files', []):
+            if cancelled.is_set():
+                return [], 0
+            raw_name = str(entry.get('path') or '')
+            if sub_prefix:
+                if not raw_name.startswith(sub_prefix):
+                    continue
+                name = raw_name[len(sub_prefix):]
+            else:
+                name = raw_name
+            if not name or name in seen:
+                continue
+            is_untracked = entry.get('index') == '?'
+            is_unborn_unstaged = not has_head and entry.get('worktree') != '.'
+            if not (is_untracked or is_unborn_unstaged):
+                continue
+            target = (repo / raw_name).resolve()
+            if not target.is_relative_to(repo) or not target.is_file():
+                continue
+            try:
+                if target.stat().st_size > TEXT_LIMIT:
+                    omitted += 1
+                    continue
+                content = target.read_text(encoding='utf-8')
+                if '\0' in content or content.count('\n') > 30_000:
+                    omitted += 1
+                    continue
+            except (OSError, UnicodeError):
+                omitted += 1
+                continue
+            if content == '':
+                patch_text = f'--- a/{name}\n+++ b/{name}'
+                added = 0
+            else:
+                diff = list(difflib.unified_diff([], content.splitlines(),
+                                                 fromfile='a/' + name, tofile='b/' + name, lineterm=''))
+                added = sum(1 for line in diff[2:] if line.startswith('+'))
+                patch_text = '\n'.join(diff[:4000])
+            rows.append((name, added, 0, patch_text))
+            seen.add(name)
+        rows.sort(key=lambda item: item[0].casefold())
+        return rows, omitted
+
+    return asyncio.run(collect())
+
+
+def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'session') -> str:
+    """Restore a single modified/added/deleted file back to its baseline."""
+    import asyncio
+    import json
+    import re
+    import shutil
+    from codepulse.git_runtime import GitError, GitRepository
+    from codepulse.permission.sandbox import PathSandbox
+    from codepulse.sessions import get_session_file_path
+
+    root = Path(project).resolve()
+    norm = str(rel_path).replace('\\', '/').lstrip('/')
+    target = (root / norm).resolve()
+    if not target.is_relative_to(root) or target.is_relative_to(root / '.codepulse'):
+        raise ValueError('无法撤销受保护路径的更改')
+
+    if scope == 'git':
+        enclosing_repo = find_git_root(root)
+        sandbox_root = enclosing_repo if (enclosing_repo is not None and root.is_relative_to(enclosing_repo)) else root
+
+        async def restore_git():
+            service = GitRepository(root, PathSandbox(sandbox_root))
+            repo = await service.root('.')
+            repo_rel = target.relative_to(repo).as_posix() if target.is_relative_to(repo) else norm
+            state = await service.status(repo)
+            entry = next((item for item in state.get('files', []) if item.get('path') == repo_rel), None)
+            if entry is not None and entry.get('index') == '?':
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+                return f'已移除未跟踪文件 {norm}'
+            if state.get('head'):
+                res = await service.call(
+                    repo, 'restore', '--source=HEAD', '--staged', '--worktree', '--', repo_rel, read_only=False,
+                )
+            else:
+                res = await service.call(repo, 'rm', '--cached', '-f', '--', repo_rel, read_only=False)
+                if target.is_file():
+                    target.unlink()
+            if res.exit_code != 0:
+                detail = (res.stderr or res.stdout or b'').decode('utf-8', 'replace').strip()
+                raise GitError('git_error', detail or f'撤销 {norm} 失败')
+            return f'已撤销 {norm} 的 Git 更改'
+
+        return asyncio.run(restore_git())
+
+    if not session_id:
+        raise ValueError('当前会话没有可恢复的检查点')
+    directory = get_session_file_path(project, session_id).parent / 'file-history'
+    checkpoint = directory / 'checkpoints.json'
+    if not checkpoint.exists():
+        raise ValueError('当前会话没有可恢复的检查点')
+    data = json.loads(checkpoint.read_text(encoding='utf-8'))
+    snapshots = data.get('snapshots', [])
+    backups = snapshots[0].get('backups', {}) if snapshots else data.get('tracked', {})
+    if not isinstance(backups, dict) or norm not in backups:
+        raise ValueError(f'{norm} 没有可恢复的会话检查点')
+    backup = backups[norm]
+    if backup is None:
+        if target.is_file() or target.is_symlink():
+            target.unlink()
+        return f'已删除会话中新建的 {norm}'
+    if not isinstance(backup, str) or not re.fullmatch(r'[0-9a-f]{64}\.bak', backup):
+        raise ValueError('检查点备份文件无效')
+    source = directory / backup
+    if not source.is_file():
+        raise ValueError('检查点备份文件已丢失')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+    return f'已将 {norm} 恢复到会话初始状态'

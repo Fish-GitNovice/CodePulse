@@ -10,7 +10,7 @@ import time
 
 import pyte
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPalette, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPalette, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
     QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, ui_px, workspace_mono_font
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, ui_px, workspace_mono_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
 
 
@@ -35,14 +35,157 @@ def shell_command():
 
 
 class TerminalScreen(pyte.HistoryScreen):
-    """Keep the primary screen when a full-screen application uses DEC 1049."""
+    """Keep the primary screen on DEC 1049 and reflow soft-wrapped lines on resize."""
+
     def __init__(self, columns, lines, write):
         self._write = write
         self._primary = None
+        self._in_draw = False
+        self._wrapping_row = None
         super().__init__(columns, lines, history=2000)
 
     def write_process_input(self, data):
         self._write(data)
+
+    def draw(self, data):
+        self._in_draw = True
+        try:
+            super().draw(data)
+        finally:
+            self._in_draw = False
+            self._wrapping_row = None
+
+    def carriage_return(self):
+        if getattr(self, '_in_draw', False) and self.cursor.x == self.columns:
+            self._wrapping_row = self.buffer[self.cursor.y]
+        super().carriage_return()
+
+    def linefeed(self):
+        wrapping_row = getattr(self, '_wrapping_row', None)
+        self._wrapping_row = None
+        if wrapping_row is not None:
+            wrapping_row.soft_wrapped = True
+        elif self.cursor.y in self.buffer:
+            self.buffer[self.cursor.y].soft_wrapped = False
+        super().linefeed()
+
+    def erase_in_line(self, how=0, *args, **kwargs):
+        if how in (0, 2) and self.cursor.y in self.buffer:
+            self.buffer[self.cursor.y].soft_wrapped = False
+        super().erase_in_line(how, *args, **kwargs)
+
+    def erase_in_display(self, how=0, *args, **kwargs):
+        if how == 0:
+            for y in range(self.cursor.y, self.lines):
+                if y in self.buffer:
+                    self.buffer[y].soft_wrapped = False
+        elif how == 1:
+            for y in range(0, self.cursor.y):
+                if y in self.buffer:
+                    self.buffer[y].soft_wrapped = False
+        super().erase_in_display(how, *args, **kwargs)
+
+    def _row_has_content(self, row):
+        default_char = self.default_char
+        return any(cell != default_char for cell in row.values())
+
+    def resize(self, lines=None, columns=None):
+        lines = lines or self.lines
+        columns = columns or self.columns
+        if lines == self.lines and columns == self.columns:
+            return
+        if self._primary is not None:
+            super().resize(lines=lines, columns=columns)
+            return
+        while self.history.position < self.history.size:
+            self.next_page()
+        old_lines, old_columns = self.lines, self.columns
+        default_char = self.default_char
+        last_used = max(
+            self.cursor.y,
+            max((y for y in range(old_lines) if y in self.buffer and self._row_has_content(self.buffer[y])), default=-1),
+        )
+        all_rows = list(self.history.top) + [self.buffer[y] for y in range(last_used + 1)]
+        cursor_global_row = len(self.history.top) + self.cursor.y
+
+        logical_lines = []
+        current_cells = []
+        has_cursor = False
+        cursor_offset = 0
+        for idx, row in enumerate(all_rows):
+            wrapped = bool(getattr(row, 'soft_wrapped', False))
+            if wrapped:
+                limit = old_columns
+            else:
+                last_non_default = max(
+                    (x for x in range(old_columns) if x in row and row[x] != default_char),
+                    default=-1,
+                ) + 1
+                limit = max(last_non_default, min(self.cursor.x, old_columns)) if idx == cursor_global_row else last_non_default
+            if idx == cursor_global_row:
+                has_cursor = True
+                cursor_offset = len(current_cells) + min(self.cursor.x, old_columns if wrapped else limit)
+            current_cells.extend(row[x] for x in range(limit))
+            if not wrapped or idx == len(all_rows) - 1:
+                logical_lines.append((current_cells, has_cursor, cursor_offset))
+                current_cells = []
+                has_cursor = False
+                cursor_offset = 0
+
+        reflowed = []
+        new_cursor_global_row = 0
+        new_cursor_x = 0
+        for cells, line_has_cursor, line_cursor_offset in logical_lines:
+            row = self.buffer.default_factory()
+            col = 0
+            i = 0
+            n = len(cells)
+            if n == 0:
+                if line_has_cursor:
+                    new_cursor_global_row = len(reflowed)
+                    new_cursor_x = 0
+                reflowed.append(row)
+                continue
+            while i < n:
+                cell = cells[i]
+                is_wide = i + 1 < n and cells[i + 1].data == ''
+                width = 2 if is_wide else 1
+                if col + width > columns and col > 0:
+                    row.soft_wrapped = True
+                    reflowed.append(row)
+                    row = self.buffer.default_factory()
+                    col = 0
+                if line_has_cursor and i == line_cursor_offset:
+                    new_cursor_global_row = len(reflowed)
+                    new_cursor_x = col
+                row[col] = cell
+                if is_wide:
+                    row[col + 1] = cells[i + 1]
+                col += width
+                i += width
+            if line_has_cursor and line_cursor_offset >= n:
+                new_cursor_global_row = len(reflowed)
+                new_cursor_x = col
+            row.soft_wrapped = False
+            reflowed.append(row)
+
+        total = len(reflowed)
+        start = max(0, total - lines)
+        if new_cursor_global_row < start:
+            start = new_cursor_global_row
+        self.history.top.clear()
+        self.history.top.extend(reflowed[:start])
+        self.history.bottom.clear()
+        self.history = self.history._replace(position=self.history.size)
+        self.buffer.clear()
+        for y, row in enumerate(reflowed[start:start + lines]):
+            self.buffer[y] = row
+        self.lines = lines
+        self.columns = columns
+        self.cursor.y = max(0, min(lines - 1, new_cursor_global_row - start))
+        self.cursor.x = max(0, min(columns, new_cursor_x))
+        self.set_margins()
+        self.dirty.update(range(lines))
 
     def set_mode(self, *modes, **kwargs):
         if kwargs.get('private') and any(mode in (47, 1047, 1049) for mode in modes) and self._primary is None:
@@ -291,7 +434,7 @@ class _TerminalActionButton(QPushButton):
                 theme.paint_surface(
                     painter,
                     QRectF(self.rect()),
-                    6.0,
+                    self.width() / 2.0,
                     fill=theme.token_color('selected' if self.isDown() else 'hover'),
                 )
             paint_icon(
@@ -377,7 +520,8 @@ class WorkspaceTerminal(QWidget):
         self.screen = TerminalScreen(80, 24, self.write)
         self.stream = pyte.Stream(self.screen)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        # 左右分别对齐工作台顶栏首个页签底色左缘（6px）与最右收起按钮圆形底色右缘（8px）。
+        layout.setContentsMargins(6, 6, 8, 8)
         layout.setSpacing(0)
         self._surface = _TerminalSurfaceFrame(self)
         surface_layout = QVBoxLayout(self._surface)
@@ -486,7 +630,7 @@ class WorkspaceTerminal(QWidget):
             self._resize_pty()
 
     def _finished(self, worker, error):
-        if worker is self.worker:
+        if worker is not self.worker:
             return
         self._flush()
         self.process = None
@@ -535,9 +679,12 @@ class WorkspaceTerminal(QWidget):
                     path = path[1] + ':' + path[2:]
                 elif os.name == 'nt' and re.match(r'^/[a-zA-Z]:/', path):
                     path = path[1:]
-                if path:
-                    self.cwd = Path(path)
-                    self._sync_cwd_label()
+                if path and '\x00' not in path:
+                    try:
+                        self.cwd = Path(path)
+                        self._sync_cwd_label()
+                    except (OSError, ValueError):
+                        pass
                 self._metadata = self._metadata[matches[-1].end():]
             self.stream.feed(data)
         self._render()
@@ -642,7 +789,7 @@ class WorkspaceTerminal(QWidget):
                 # QTextCursor counts UTF-16 units; terminal columns count display cells.
                 row = self.screen.buffer[self.screen.cursor.y]
                 prefix = ''.join(row[x].data for x in range(self.screen.cursor.x))
-                offset = len(prefix.encode('utf-16-le')) // 2
+                offset = len(prefix.encode('utf-16-le', 'surrogatepass')) // 2
                 selection.cursor.setPosition(min(block.position() + offset, block.position() + block.length() - 1))
                 selection.cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor)
                 selection.format.setBackground(theme.token_color('ink_soft'))
@@ -658,7 +805,8 @@ class WorkspaceTerminal(QWidget):
 
     def _resize_pty(self):
         metrics = self.output.fontMetrics()
-        columns = max(20, self.output.viewport().width() // max(1, metrics.horizontalAdvance('M')))
+        advance = max(1.0, QFontMetricsF(self.output.font()).horizontalAdvance('M'))
+        columns = max(20, int(self.output.viewport().width() // advance))
         lines = max(4, self.output.viewport().height() // max(1, metrics.height()))
         size = (lines, columns)
         changed = size != (self.screen.lines, self.screen.columns)

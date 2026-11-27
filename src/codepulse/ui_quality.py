@@ -200,7 +200,8 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             'expect(text / attribute+value / 只读 expression)；其中 eval 仅用于进入待测状态或推进帧以截实战图，不得篡改判定结果或绕过正常交互来伪造断言通过。'
             '画布占屏 ≥40%（含窄屏铺满宽度的横屏画布）自动附带 kind=visual 指标断言（"visual": true/false 开关）。'
             '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(kind=ui, tool_id=该 run ID) 并读取截图。'
-            '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。')
+            '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。'
+            '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。')
 
 
 class UIQuality:

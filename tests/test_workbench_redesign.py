@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -40,6 +40,8 @@ def test_full_project_tree_opens_files_and_tracks_disk_changes(window):
 
 
 def test_browser_local_pages_execute_javascript_and_navigate_history(window):
+    from codepulse.tool.static_preview import previews
+
     first = window.project / 'first.html'
     first.write_text('<title>First</title><script>window.answer=6*7</script><a href="second.html">Next</a>', encoding='utf-8')
     second = window.project / 'second.html'
@@ -50,23 +52,27 @@ def test_browser_local_pages_execute_javascript_and_navigate_history(window):
     browser = workspace.browser_page
     assert browser.view is None
     assert browser.pages.currentWidget() is browser.empty
-    browser.open_path(first)
-    wait_until(lambda: browser.view.title() == 'First' and not browser._loading, timeout=12)
-    result = []
-    browser.view.page().runJavaScript('window.answer', lambda value: result.append(value))
-    wait_until(lambda: result)
-    assert result == [42]
-    browser.view.page().runJavaScript('document.querySelector("a").click()')
-    wait_until(lambda: browser.view.title() == 'Second' and not browser._loading)
-    assert browser.back_button.isEnabled()
-    browser.back_button.click()
-    wait_until(lambda: browser.view.title() == 'First' and not browser._loading)
-    assert browser.forward_button.isEnabled()
-    browser.forward_button.click()
-    wait_until(lambda: browser.view.title() == 'Second' and not browser._loading)
-    browser.reload_button.click()
-    wait_until(lambda: not browser._loading)
-    assert browser.url.text().endswith('second.html')
+    info = previews.start(first)
+    try:
+        browser.open_path(info['url'])
+        wait_until(lambda: browser.view.title() == 'First' and not browser._loading, timeout=12)
+        result = []
+        browser.view.page().runJavaScript('window.answer', lambda value: result.append(value))
+        wait_until(lambda: result)
+        assert result == [42]
+        browser.view.page().runJavaScript('document.querySelector("a").click()')
+        wait_until(lambda: browser.view.title() == 'Second' and not browser._loading)
+        assert browser.back_button.isEnabled()
+        browser.back_button.click()
+        wait_until(lambda: browser.view.title() == 'First' and not browser._loading)
+        assert browser.forward_button.isEnabled()
+        browser.forward_button.click()
+        wait_until(lambda: browser.view.title() == 'Second' and not browser._loading)
+        browser.reload_button.click()
+        wait_until(lambda: not browser._loading)
+        assert browser.url.text().endswith('second.html')
+    finally:
+        previews.close()
 
 
 def test_browser_resolves_relative_files_hosts_and_search(tmp_path):
@@ -96,7 +102,7 @@ def test_changes_have_independent_sidebar_and_explicit_selection(window):
     # 变更页只有一个来源：本会话的改动。
     assert workspace.change_source.currentIndex() == 0
     assert workspace.change_list.isVisible()
-    assert workspace.change_detail.currentWidget() is workspace.change_prompt
+    assert workspace.change_detail.currentWidget() is workspace.change_detail_body
     row = next(i for i, change in enumerate(workspace.change_rows) if change[0] == path.name)
     workspace.change_list.setCurrentRow(row)
     assert workspace.change_detail.currentWidget() is workspace.change_detail_body
@@ -137,6 +143,19 @@ def test_terminal_first_prompt_starts_at_the_top_with_matching_insets(window):
     assert text.splitlines()[0] == 'admin@host MINGW64 ~'
     margins = terminal.layout().contentsMargins()
     assert margins.top() == margins.left()
+    workspace = window.file_workspace
+    header_margins = workspace.header.layout().contentsMargins()
+    assert margins.left() == header_margins.left()
+    assert margins.right() == header_margins.right()
+    workspace.set_open(True)
+    workspace.open_terminal()
+    QApplication.processEvents()
+    surface_left = terminal._surface.mapTo(workspace, QPoint(0, 0)).x()
+    surface_right = terminal._surface.mapTo(workspace, QPoint(terminal._surface.width(), 0)).x()
+    tab_left = workspace.tab_strip.mapTo(workspace, QPoint(0, 0)).x()
+    close_right = workspace.close_panel.mapTo(workspace, QPoint(workspace.close_panel.width(), 0)).x()
+    assert surface_left == tab_left
+    assert surface_right == close_right
 
     # 输出内部和末尾的空行属于命令结果，不能一起裁掉。
     terminal.screen.erase_in_display(2)
@@ -283,6 +302,38 @@ def test_terminal_resizes_only_when_its_cell_dimensions_change(window):
         assert process.setwinsize.call_count == 2
     finally:
         terminal.process = None
+
+
+def test_terminal_reflows_soft_wrapped_prompt_when_widened(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_terminal()
+    terminal = workspace.terminal_page
+    terminal.shutdown()
+
+    terminal.screen.resize(lines=12, columns=33)
+    prompt = 'admin@DESKTOP-15GAUPB MINGW64 ~/.codepulse/users/0db0f91525639196/chats'
+    terminal.stream.feed(prompt + '\r\n$ ')
+    terminal._render()
+    narrow_lines = terminal.output.toPlainText().splitlines()
+    assert len(narrow_lines) == 4
+    assert narrow_lines[-1].strip() == '$'
+
+    terminal.screen.resize(lines=12, columns=90)
+    terminal._render()
+    wide_lines = terminal.output.toPlainText().splitlines()
+    assert len(wide_lines) == 2
+    assert wide_lines[0] == prompt
+    assert wide_lines[1].strip() == '$'
+    assert terminal.screen.cursor.y == 1
+    assert terminal.screen.cursor.x == 2
+
+    terminal.screen.resize(lines=12, columns=33)
+    terminal._render()
+    rewrapped_lines = terminal.output.toPlainText().splitlines()
+    assert rewrapped_lines == narrow_lines
+    assert terminal.screen.cursor.y == 3
+    assert terminal.screen.cursor.x == 2
 
 
 def test_closing_terminal_before_start_cancels_the_pending_shell(window, monkeypatch):

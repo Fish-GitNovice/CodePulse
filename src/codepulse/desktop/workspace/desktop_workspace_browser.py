@@ -393,12 +393,13 @@ def prewarm_web_engine():
     except ImportError:
         return
     view = QWebEngineView()
-    profile = QWebEngineProfile(view)
+    profile = QWebEngineProfile()
     page = QWebEnginePage(profile, view)
     apply_page_security(page)
     view.setPage(page)
     view.page().setBackgroundColor(theme.token_color('canvas'))
     view.load(QUrl('about:blank'))
+    view._owned_profile = profile
     _prewarmed = view
 
 
@@ -413,6 +414,11 @@ def discard_prewarmed_view():
     global _prewarmed
     if _prewarmed is not None:
         view, _prewarmed = _prewarmed, None
+        profile = getattr(view, '_owned_profile', None)
+        if hasattr(view, '_owned_profile'):
+            del view._owned_profile
+        if profile is not None:
+            view.destroyed.connect(lambda *_a, p=profile: p.deleteLater())
         view.deleteLater()
 
 
@@ -832,7 +838,7 @@ class ChromiumFreeze(QObject):
         elif kind == QEvent.Type.Hide:
             # 面板被收起/切走：别把视图留在隐藏态，下一次显示会是一块空白。
             # 在 eventFilter 里拆过滤器不安全，推到事件循环下一轮。
-            QTimer.singleShot(0, self.end)
+            QTimer.singleShot(0, self, self.end)
         return False
 
     def follow(self):
@@ -1399,7 +1405,7 @@ class HtmlPreview(QWidget):
             self._message('浏览器组件未安装，无法渲染此页面；可切到「代码」查看源码。')
             return None
         view = QWebEngineView(self)
-        self.profile = QWebEngineProfile(view)
+        self.profile = QWebEngineProfile(self)
         configure_preview_profile(self.profile)
         install_preview_perf_guard(self.profile)
         page = QWebEnginePage(self.profile, view)
@@ -1801,8 +1807,11 @@ class WorkspaceBrowser(QWidget):
         view = take_prewarmed_view()
         if view is not None:
             # 启动期预热过的视图：收养过来直接用，Chromium 已经活着。
-            self.profile = view.page().profile()
+            self.profile = getattr(view, '_owned_profile', None) or view.page().profile()
+            if hasattr(view, '_owned_profile'):
+                del view._owned_profile
             view.setParent(self)
+            self.profile.setParent(self)
         else:
             try:
                 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -2035,10 +2044,19 @@ class WorkspaceBrowser(QWidget):
         else:
             download.cancel()
 
+    def _open_external(self):
+        try:
+            target = browser_url(self.url.text(), self.root)
+        except ValueError as exc:
+            self.owner.host._set_status(str(exc))
+            return
+        if not target.isEmpty():
+            QDesktopServices.openUrl(target)
+
     def show_menu(self):
         # 与项目菜单、终端菜单同一种圆角卡片（原生 QMenu 是直角方窗）。
         menu = rounded_menu(self)
-        menu.addAction('在系统浏览器打开', lambda: QDesktopServices.openUrl(browser_url(self.url.text(), self.root)))
+        menu.addAction('在系统浏览器打开', self._open_external)
         menu.addAction('复制地址', lambda: QApplication.clipboard().setText(self.url.text()))
         menu.addSeparator()
         menu.addAction('打开本地文件…', self.choose_file)

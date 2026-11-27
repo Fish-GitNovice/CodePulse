@@ -81,7 +81,7 @@ def open_settings(window):
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mode):
     from dataclasses import replace
-    from codepulse.desktop.theme.desktop_typography import FONT_FAMILY
+    from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, LATIN_FONT_FAMILY
     window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
     page = open_settings(window)
     nav = page.findChild(QListWidget, 'settingsCategories')
@@ -107,7 +107,7 @@ def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mo
                     widget.objectName(), font.weight(), font.styleName())
             else:
                 assert font.weight() in (400, 500), (widget.objectName(), font.weight())
-            assert font.families()[0] == FONT_FAMILY
+            assert font.families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
         image = page.grab().toImage()
         assert image.pixelColor(image.width()-round(24*image.devicePixelRatio()), 5) == theme.token_color('canvas')
         if index == category_row('models'):

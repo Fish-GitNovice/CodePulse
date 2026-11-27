@@ -180,6 +180,7 @@ def test_cached_page_updates_font_and_theme_on_reactivation(window):
                            changed_fields={"theme", "chat_font_size"})
     open_chat(window, "alpha")
     assert window.transcript is page
+    assert wait_for(lambda: page._appearance_slice_queue is None)
     assert all(row.font_size == 18 for row in page.messages)
     assert theme.current() == theme.DARK
     assert page.rows.contentsMargins().top() == 16
@@ -1117,3 +1118,41 @@ def test_the_acceptance_record_lands_in_the_process_area_after_reload(window):
     layout = activity._process_layout
     assert layout.indexOf(row) < layout.indexOf(activity._notices_label)
     assert layout.itemAt(layout.count() - 1).widget() is activity._notices_label
+
+
+def test_sidebar_staged_switch_and_new_chat_isolate_composer_draft_and_attachments(window):
+    """切到其他会话或新建任务时，共用输入框的草稿与图片/文件附件必须按会话隔离，不得串台。"""
+    from PySide6.QtGui import QColor, QImage
+
+    open_chat(window, "alpha")
+    window.input.setPlainText("alpha 专属草稿")
+    window._attached_files["alpha.txt"] = "alpha-file"
+    image = QImage(32, 32, QImage.Format.Format_RGB32)
+    image.fill(QColor("#339966"))
+    window._paste_image(image)
+    assert len(window._attached_images) == 1
+    assert window.attachment_strip.isVisible()
+
+    # 通过真实侧栏点击路径（interactive=True → staged restore）切到首次打开的 beta
+    window._queue_selected_session(session_item(window, "beta"))
+    assert wait_for(lambda: window.session_id == "beta")
+    assert window.input.toPlainText() == ""
+    assert not window._attached_files
+    assert not window._attached_images
+    assert not window.attachment_strip.isVisible()
+
+    # 在 beta 写独立草稿，再切回 alpha 确认各自保留
+    window.input.setPlainText("beta 专属草稿")
+    window._queue_selected_session(session_item(window, "alpha"))
+    assert wait_for(lambda: window.session_id == "alpha")
+    assert window.input.toPlainText() == "alpha 专属草稿"
+    assert window._attached_files == {"alpha.txt": "alpha-file"}
+    assert len(window._attached_images) == 1
+    assert window.attachment_strip.isVisible()
+
+    # 新建任务同样必须清空上一会话的附件与草稿
+    window.new_chat()
+    assert window.input.toPlainText() == ""
+    assert not window._attached_files
+    assert not window._attached_images
+    assert not window.attachment_strip.isVisible()

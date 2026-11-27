@@ -3,8 +3,8 @@ import difflib
 import math
 from pathlib import PurePosixPath
 
-from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QColor, QPainter, QTextCursor, QTextFormat, QTextOption
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QTextCursor, QTextFormat, QTextOption
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QSizePolicy, QTextEdit, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -119,9 +119,11 @@ def edit_rows(name, arguments):
 class DiffLineNumbers(LineNumbers):
     def paintEvent(self, event):
         editor = self.editor
+        font = editor.font()
+        metrics = QFontMetricsF(font)
         with QPainter(self) as painter:
             painter.fillRect(event.rect(), theme.token_color('shell_bg'))
-            painter.setFont(editor.font())
+            painter.setFont(font)
             block = editor.firstVisibleBlock()
             while block.isValid():
                 area = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
@@ -130,17 +132,15 @@ class DiffLineNumbers(LineNumbers):
                 index = block.blockNumber()
                 if block.isVisible() and area.bottom() >= event.rect().top() and index < len(editor.line_numbers):
                     kind = editor.kinds[index] if index < len(editor.kinds) else 'context'
-                    rect = QRect(0, round(area.top()), self.width(), round(area.height()))
+                    rect = QRectF(0, area.top(), self.width(), area.height())
                     if kind != 'context':
                         painter.fillRect(rect, diff_background(kind))
-                        painter.fillRect(QRect(0, rect.top(), 3, rect.height()),
+                        painter.fillRect(QRectF(0, rect.top(), 3, rect.height()),
                                          theme.token_color('positive' if kind == 'added' else 'danger'))
                     painter.setPen(theme.token_color('positive' if kind == 'added' else 'danger' if kind == 'removed' else 'muted'))
                     number = editor.line_numbers[index]
                     if number is not None:
-                        number_rect = QRect(0, rect.top(), self.width()-12, editor.fontMetrics().height())
-                        painter.drawText(number_rect,
-                                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(number))
+                        self._draw_number(painter, block, number, area.top(), self.width() - 12, metrics)
                 block = block.next()
 
 
@@ -158,6 +158,7 @@ class EditCode(NumberedCode):
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(0)
         install_reveal_scrollbars(self, width=12, handle_width=7)
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
 
@@ -253,12 +254,28 @@ class EditCode(NumberedCode):
         self.gutter_width = max(42, metrics.horizontalAdvance('9') * digits + 22)
         self.setViewportMargins(self.gutter_width, 0, 0, 0)
         self.setTabStopDistance(metrics.horizontalAdvance(' ') * 4)
-        height = self.document().documentMargin() * 2 + 2
+        margin = self.document().documentMargin()
+        height = margin * 2
         block = self.document().firstBlock()
-        while block.isValid() and height < 280:
+        while block.isValid() and height <= 280:
             height += self.blockBoundingRect(block).height()
             block = block.next()
-        self.setFixedHeight(min(280, math.ceil(height)))
+        if height > 280:
+            # Walk backward from the last block using actual block heights (handling
+            # taller CJK/wrapped lines) + 1px so QPlainTextEdit's strict `< viewport`
+            # scroll-bar check leaves <= 1px below the final diff band.
+            tail = margin * 2
+            walker = self.document().lastBlock()
+            while walker.isValid():
+                bh = self.blockBoundingRect(walker).height()
+                if tail > margin * 2 and tail + bh > 279:
+                    break
+                tail += bh
+                walker = walker.previous()
+            target = min(280, math.ceil(tail) + 1) if tail > margin * 2 else 280
+        else:
+            target = min(280, max(1, math.ceil(height)))
+        self.setFixedHeight(target)
         self.place_gutter()
 
     def resizeEvent(self, event):
@@ -279,13 +296,13 @@ class FileEditPreview(QFrame):
         self.rows, self.kinds, added, removed, self.after = edit_rows(name, arguments)
         path = str(arguments.get('path') or arguments.get('file_path') or '文件')
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(1, 1, 1, 8)
+        layout.setContentsMargins(6, 3, 4, 4)
         layout.setSpacing(0)
         header = QFrame(self)
         header.setObjectName('editPreviewHeader')
         header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         line = QHBoxLayout(header)
-        line.setContentsMargins(14, 5, 10, 5)
+        line.setContentsMargins(8, 2, 4, 3)
         line.setSpacing(8)
         filename = PreviewFilename(path)
         filename.setFont(text_font(PREVIEW_FONT_SIZE))
@@ -298,6 +315,7 @@ class FileEditPreview(QFrame):
         line.addWidget(self.stats)
         line.addStretch()
         self.copy_button = MessageAction('copy', self, ink='muted')
+        self.copy_button.setFixedSize(22, 22)
         self.copy_button.setAccessibleName('复制修改后的内容')
         self.copy_button.setToolTip('复制')
         self.copy_button.clicked.connect(self.copy_source)
@@ -326,4 +344,6 @@ class FileEditPreview(QFrame):
         self.code.refresh_colors(force=True)
         from codepulse.desktop.chat.desktop_tool_style import apply_tool_detail_style
         apply_tool_detail_style(self)
+        if self.layout() is not None:
+            self.layout().setContentsMargins(6, 3, 4, 4)
 

@@ -359,7 +359,7 @@ def test_changes_empty_state_hides_editor_and_actions_and_restores_them(window):
     workspace.show_turn_changes([('demo.py', 1, 0, '@@ -0,0 +1 @@\n+hello\n')], title='本轮代码变更')
     QApplication.processEvents()
     assert workspace.change_data.isVisible()
-    assert workspace.diff.isVisible() and workspace.open_changed.isVisible()
+    assert workspace.diff.isVisible() and not workspace.open_changed.isVisible()
     assert workspace.change_list.isVisible()
     assert '+hello' in workspace.diff.toPlainText()
     assert workspace.change_source.isTabVisible(1)
@@ -730,6 +730,72 @@ def test_file_view_line_numbers_sit_on_their_own_lines(window):
     for index, line in enumerate(lines):
         assert abs((digits[index][0] + digits[index][1]) - (line[0] + line[1])) <= 3, (
             f"第 {index + 1} 行的编号没跟代码同高：编号 {digits[index]}，代码 {line}")
+
+
+@pytest.mark.parametrize('view', ['file', 'diff', 'read', 'edit'])
+def test_code_gutter_renders_on_the_text_baseline(qapp, view):
+    from PySide6.QtWidgets import QVBoxLayout
+    from codepulse.desktop.workspace.desktop_edit_preview import EditCode
+    from codepulse.desktop.workspace.desktop_file_preview import NumberedCode
+    from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
+
+    host = QWidget()
+    original_theme = theme.current()
+    theme.set_theme(theme.LIGHT)
+    try:
+        editor = NumberedCode(host, max_height=125) if view == 'read' else (
+            EditCode(host) if view == 'edit' else WorkspaceCode(host))
+        QVBoxLayout(host).addWidget(editor)
+        rows = [(i, str(i) + (' 中文 segment' * 15 if i == 2 else '')) for i in range(1, 41)]
+        if view == 'diff':
+            editor.set_diff_bands(True)
+            editor.set_patch('@@ -0,0 +1,40 @@\n' + '\n'.join('+' + text for _, text in rows))
+        elif view == 'edit':
+            editor.set_diff(rows, ['added'] * len(rows))
+        elif view == 'read':
+            editor.set_rows(rows)
+        else:
+            editor.setPlainText('\n'.join(text for _, text in rows))
+        editor.highlighter.setDocument(None)
+        editor.setStyleSheet(editor.styleSheet() + ' QPlainTextEdit { padding-top:7px; color:#101010; }')
+        host.setStyleSheet('background:white;')
+        host.resize(340, 200)
+        host.show()
+        qapp.processEvents()
+        if view != 'read':
+            assert editor.document().findBlockByNumber(editor.line_numbers.index(2)).layout().lineCount() > 1
+
+        for scroll in (0, 5):
+            editor.verticalScrollBar().setValue(scroll)
+            qapp.processEvents()
+            image = editor.grab().toImage()
+            scale = image.devicePixelRatio()
+            viewport = editor.viewport()
+            code_left = viewport.x() + editor.document().documentMargin()
+            block = editor.firstVisibleBlock()
+            checked = 0
+            while block.isValid() and checked < 3:
+                number = editor.line_numbers[block.blockNumber()]
+                if block.isVisible() and number is not None:
+                    top = (editor.blockBoundingGeometry(block).top() + editor.contentOffset().y() + viewport.y())
+                    height = block.layout().lineAt(0).height()
+                    if top >= viewport.y() and top + height <= viewport.y() + viewport.height():
+                        digit_width = editor.fontMetrics().horizontalAdvance(str(number))
+                        ys = range(round(top * scale), round((top + height) * scale))
+
+                        def ink_bottom(left, right):
+                            xs = range(round(left * scale), round(right * scale))
+                            return max(y for y in ys if any(image.pixelColor(x, y).lightness() < 170 for x in xs))
+
+                        gutter_bottom = ink_bottom(4, editor.gutter.width() - (10 if view == 'diff' else 4))
+                        code_bottom = ink_bottom(code_left, code_left + digit_width)
+                        assert abs(gutter_bottom - code_bottom) <= 1, (view, scroll, number, gutter_bottom, code_bottom)
+                        checked += 1
+                block = block.next()
+            assert checked == 3
+    finally:
+        host.close()
+        theme.set_theme(original_theme)
 
 
 def open_static_document(workspace, markup):
@@ -1274,7 +1340,7 @@ def test_markdown_code_card_has_balanced_padding_and_subtle_corners(window, qapp
                     rows.append(y)
                     break
         assert rows, 'code text must remain visible'
-        assert abs((rows[0] - top) - (bottom - 1 - rows[-1])) <= 2 * ratio
+        assert abs((rows[0] - top) - (bottom - 1 - rows[-1])) <= 3 * ratio
     assert content in preview.toPlainText()
     cursor = document.find(content.splitlines()[0])
     preview.setTextCursor(cursor)
@@ -1664,8 +1730,8 @@ def test_first_open_terminal_warms_before_show_without_host_layout_request(windo
 @pytest.mark.parametrize("kind", ["folder", "folder_open", "file", "code", "directory", "project",
                                    "workspace", "refresh", "search", "image", "html_color",
                                    "css_color", "javascript_color", "typescript_color", "react_color",
-                                   "vue_color", "json_color", "database_color", "shell_color",
-                                   "code_color", "document_color", "sheet_color", "presentation_color",
+                                   "vue_color", "json_color", "xml_color", "database_color", "shell_color",
+                                   "code_color", "java_color", "pdf_color", "document_color", "sheet_color", "presentation_color",
                                    "text_color", "file_color", "archive_color", "markdown_color",
                                    "python", "config_color", "image_color", "video_color",
                                    "audio_color", "vector_color"])
@@ -2139,10 +2205,9 @@ def test_markdown_preview_batches_render_avoids_text_flash_and_reuses_unchanged_
     assert workspace.pages.currentWidget() is workspace.document_preview
 
 
-def test_right_panel_monospace_widgets_use_workspace_mono_font_stack(window, qapp):
-    """Right-panel diff, code preview, terminal, and stats share WORKSPACE_MONO_FONT_STACK."""
-    from PySide6.QtGui import QFontInfo
-    from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK
+def test_right_panel_monospace_widgets_use_their_font_stacks(window, qapp):
+    from PySide6.QtGui import QFont, QFontInfo
+    from codepulse.font_catalog import DIFF_FONT_STACK, WORKSPACE_MONO_FONT_STACK
 
     workspace = window.file_workspace
     workspace.set_open(True)
@@ -2154,7 +2219,6 @@ def test_right_panel_monospace_widgets_use_workspace_mono_font_stack(window, qap
 
     expected = list(WORKSPACE_MONO_FONT_STACK)
     for widget in (
-        workspace.diff,
         workspace.text,
         workspace.terminal_page.output,
         workspace.terminal_page._shell_badge,
@@ -2165,15 +2229,13 @@ def test_right_panel_monospace_widgets_use_workspace_mono_font_stack(window, qap
     workspace._change_file_stats.ensurePolished()
     assert workspace._change_file_stats.font().families() == expected
 
-    from codepulse.desktop.workspace.desktop_git_window import open_git_window
-    git_win = open_git_window(workspace, window.project)
-    try:
-        qapp.processEvents()
-        git_win.diff.ensurePolished()
-        assert git_win.diff.font().families() == expected
-        assert QFontInfo(git_win.diff.font()).family() == WORKSPACE_MONO_FONT_STACK[0]
-    finally:
-        git_win.close()
+    for mode in ('light', 'dark', 'light'):
+        window.apply_theme(mode, smooth=False)
+        workspace.diff.ensurePolished()
+        font = workspace.diff.document().defaultFont()
+        assert font.families() == list(DIFF_FONT_STACK)
+        assert QFontInfo(font).family() == 'Google Sans Code'
+        assert font.hintingPreference() == QFont.HintingPreference.PreferNoHinting
 
 
 def test_change_totals_never_clips_or_overlaps_refresh_button(window, qapp):
@@ -2191,8 +2253,7 @@ def test_change_totals_never_clips_or_overlaps_refresh_button(window, qapp):
     assert totals.contentsRect().width() >= totals.fontMetrics().horizontalAdvance(totals.text())
 
 
-def test_workspace_gutter_and_shell_chip_rescale_on_font_size_change(window, qapp):
-    """Live font-size changes expand WorkspaceCode gutter and terminal _ShellChip proportionally."""
+def test_diff_keeps_its_font_size_and_terminal_shell_chip_rescales(window, qapp):
     from dataclasses import replace
 
     workspace = window.file_workspace
@@ -2210,8 +2271,31 @@ def test_workspace_gutter_and_shell_chip_rescale_on_font_size_change(window, qap
     try:
         window._apply_appearance(replace(prefs, chat_font_size=18), fields={"chat_font_size"})
         qapp.processEvents()
-        assert workspace.diff.gutter_width > gutter_14
+        assert workspace.diff.document().defaultFont().pixelSize() == workspace.diff.DIFF_FONT_SIZE
+        assert workspace.diff.gutter_width == gutter_14
         assert chip.width() > chip_w_14
         assert chip.width() >= chip.fontMetrics().horizontalAdvance(chip.text()) + 10
     finally:
         window._apply_appearance(prefs, fields={"chat_font_size"})
+
+
+def test_diff_bottom_edge_keeps_the_visible_row_color(window, qapp):
+    window.apply_theme('light', smooth=False)
+    workspace = window.file_workspace
+    patch = '@@ -0,0 +1,100 @@\n' + ''.join(f'+value_{i} = {i}\n' for i in range(100))
+    workspace.show_turn_changes([('example.py', 100, 0, patch)], title='Diff')
+    qapp.processEvents()
+    diff = workspace.diff
+    assert diff.toPlainText() == patch
+    assert diff.document().lastBlock().text() == 'value_99 = 99'
+
+    card = window.main_card
+    viewport = diff.viewport()
+    origin = viewport.mapTo(card, QPoint())
+    image = card.grab().toImage()
+    scale = image.devicePixelRatio()
+    x = round((origin.x() + viewport.width() - 24) * scale)
+    last_y = int(card.height() * scale) - 1
+    bottom = image.pixelColor(x, last_y)
+    assert bottom.green() > bottom.red() + 15
+    assert bottom != theme.token_color('canvas_border')

@@ -96,18 +96,19 @@ def test_office_deliverables_keep_their_own_glyph(qapp):
     from codepulse.desktop.workspace.desktop_file_icons import FILE_ICONS, file_icon_kind
 
     assert artifact_icon(Path('软件工程作业.docx')) == 'document_color'
-    assert artifact_icon(Path('说明.pdf')) == 'document_color'
+    assert artifact_icon(Path('说明.pdf')) == 'pdf_color'
     assert artifact_icon(Path('成绩单.xlsx')) == 'sheet_color'
     assert artifact_icon(Path('导出.csv')) == 'sheet_color'
     # 判定只有一份：卡片与文件树拿到的是同一个种类。
-    for name in ('作业.docx', '成绩.xlsx', 'notes.md', 'main.py', 'data.json', '.env', 'a.bin'):
+    for name in ('作业.docx', '说明.pdf', '成绩.xlsx', 'notes.md', 'main.py', 'App.java', 'pom.xml', 'data.json', '.env', 'a.bin'):
         assert artifact_icon(Path(name)) == file_icon_kind(Path(name))
     assert FILE_ICONS['document_color'] != FILE_ICONS['file_color']
+    assert FILE_ICONS['pdf_color'] != FILE_ICONS['document_color']
     assert FILE_ICONS['sheet_color'] != FILE_ICONS['document_color']
     # 新图标必须真的画得出来：SVG 写错时 pixmap 会整块透明。
     from PySide6.QtCore import QSize
     from codepulse.desktop.workspace.desktop_workspace import icon
-    for kind in ('document_color', 'sheet_color'):
+    for kind in ('document_color', 'pdf_color', 'sheet_color'):
         image = icon(kind, '#2b579a', 1.5).pixmap(QSize(30, 30), 1.5).toImage()
         assert not image.isNull()
         assert any(image.pixelColor(x, y).alpha() > 32
@@ -121,17 +122,20 @@ def test_comprehensive_file_icon_coverage_and_rendering(qapp):
     from codepulse.desktop.workspace.desktop_workspace import icon
 
     expected = {
+        'manual.pdf': 'pdf_color',
         'slides.pptx': 'presentation_color',
         'notes.txt': 'text_color',
         'voice.mp3': 'audio_color',
         'logo.svg': 'vector_color',
         'bundle.zip': 'archive_color',
+        'App.java': 'java_color',
         'app.js': 'javascript_color',
         'types.ts': 'typescript_color',
         'App.tsx': 'react_color',
         'Page.vue': 'vue_color',
         'styles.css': 'css_color',
         'data.json': 'json_color',
+        'pom.xml': 'xml_color',
         'schema.sql': 'database_color',
         'deploy.sh': 'shell_color',
         'Dockerfile': 'config_color',
@@ -414,8 +418,8 @@ def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
-def test_artifact_chip_hugs_content_instead_of_column(window, qapp, mode, request):
-    """空闲透明、悬停浅灰、选中稍深，所有状态都不把灰底拉满整列。"""
+def test_artifact_chip_spans_column_width_on_hover_and_selection(window, qapp, mode, request):
+    """空闲透明、悬停浅灰、选中稍深，底色宽度与整列（动作卡）保持一致。"""
     from PySide6.QtGui import QImage, QPainter
     from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
     from codepulse.desktop.theme import desktop_theme as theme
@@ -449,7 +453,10 @@ def test_artifact_chip_hugs_content_instead_of_column(window, qapp, mode, reques
         assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 5) == theme.token_color(token)
         right = max(x for x in range(image.width()) for y in (8, 16, 24)
                     if image.pixelColor(x, y) != background)
-        assert 0 < right < image.width() * .8
+        if state == QStyle.StateFlag.State_None:
+            assert 0 < right < image.width() * .8
+        else:
+            assert right >= option.rect.right() - 4
     workspace.show_artifacts([])
 
 
