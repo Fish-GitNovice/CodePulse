@@ -44,7 +44,8 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
     """Scrollable code with a native gutter; no fixed snippet height."""
 
     DIFF_CODE_LEFT_PAD = 8
-    DIFF_FONT_SIZE = 12
+    CODE_FONT_SIZE = 13
+    DIFF_FONT_SIZE = 13
     DIFF_ROW_PAD_TOP = 2
     DIFF_ROW_PAD_BOTTOM = 2
     DIFF_BOTTOM_RADIUS = 12
@@ -61,7 +62,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self.document().setDocumentLayout(_DiffDocumentLayout(self.document(), self))
         self.highlighter.setDocument(self.document())
         self.highlighter.visible_blocks = (0, 0)
-        self.setFont(workspace_mono_font(12))
+        self.setFont(workspace_mono_font(self.CODE_FONT_SIZE))
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -77,12 +78,11 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         if isinstance(layout, _DiffDocumentLayout):
             layout._extra_pad = (self.DIFF_ROW_PAD_TOP + self.DIFF_ROW_PAD_BOTTOM) if self._diff_bands else 0.0
         self.setProperty(ABSOLUTE_TEXT, self._diff_bands)
-        font = workspace_mono_font(self.DIFF_FONT_SIZE, scaled=not self._diff_bands)
+        size = self.DIFF_FONT_SIZE if self._diff_bands else self.CODE_FONT_SIZE
+        font = workspace_mono_font(size, scaled=not self._diff_bands)
         if self._diff_bands:
             font.setFamilies(list(DIFF_FONT_STACK))
-            # At fractional DPI, vertical hinting quantizes the grayscale mask
-            # on Windows and leaves visible steps along <, > and /.
-            font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+            font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
             self.setStyleSheet(
                 f'QPlainTextEdit {{ font-family:{DIFF_FONT_STACK_CSS}; '
                 f'font-size:{self.DIFF_FONT_SIZE}px; font-weight:400; }}'

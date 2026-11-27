@@ -1,5 +1,6 @@
 """Persistent PTY shell with a native, ANSI-aware terminal surface."""
 from copy import deepcopy
+import ctypes
 from pathlib import Path
 import os
 import re
@@ -20,6 +21,73 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, ui_px, workspace_mono_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
+
+
+_CONSOLE_LOCK = threading.Lock()
+_ALLOC_CONSOLE_MODE_NEW_WINDOW = 1
+_ALLOC_CONSOLE_MODE_NO_WINDOW = 2
+_SW_HIDE = 0
+
+
+def _process_has_console(kernel32) -> bool:
+    """Return True if the current process already has a windowed or windowless console."""
+    if kernel32.GetConsoleWindow():
+        return True
+    pids = (ctypes.c_uint32 * 1)()
+    return bool(kernel32.GetConsoleProcessList(pids, 1))
+
+
+def ensure_hidden_console() -> bool:
+    """Ensure a Windows GUI (pythonw.exe) process has a hidden/windowless console.
+
+    `pywinpty` calls Win32 `AllocConsole()` + `ShowWindow(hwnd, SW_HIDE)` on the
+    first `PtyProcess.spawn()` when the host process has no console attached. That
+    briefly flashes a visible `ConsoleWindowClass` window and steals focus on the
+    first terminal open after launch.
+
+    Pre-attaching a windowless console via `AllocConsoleWithOptions` (Win11 24H2+)
+    prevents any console window from ever being created, while older Windows builds
+    fall back to allocating and hiding once before the main window is shown.
+    """
+    if os.name != 'nt':
+        return False
+    with _CONSOLE_LOCK:
+        try:
+            kernel32 = ctypes.windll.kernel32
+            if _process_has_console(kernel32):
+                return False
+            alloc_with_options = getattr(kernel32, 'AllocConsoleWithOptions', None)
+            if alloc_with_options is not None:
+                from ctypes import wintypes
+
+                class _AllocConsoleOptions(ctypes.Structure):
+                    _fields_ = [
+                        ('mode', ctypes.c_int),
+                        ('useShowWindow', wintypes.BOOL),
+                        ('showWindow', wintypes.WORD),
+                    ]
+
+                alloc_with_options.argtypes = [
+                    ctypes.POINTER(_AllocConsoleOptions),
+                    ctypes.POINTER(ctypes.c_int),
+                ]
+                alloc_with_options.restype = ctypes.c_long
+                for mode, use_sw, sw in (
+                    (_ALLOC_CONSOLE_MODE_NO_WINDOW, False, 0),
+                    (_ALLOC_CONSOLE_MODE_NEW_WINDOW, True, _SW_HIDE),
+                ):
+                    opts = _AllocConsoleOptions(mode=mode, useShowWindow=use_sw, showWindow=sw)
+                    result = ctypes.c_int(0)
+                    if alloc_with_options(ctypes.byref(opts), ctypes.byref(result)) >= 0:
+                        return True
+            if kernel32.AllocConsole():
+                hwnd = kernel32.GetConsoleWindow()
+                if hwnd:
+                    ctypes.windll.user32.ShowWindow(hwnd, _SW_HIDE)
+                return True
+        except (AttributeError, OSError):
+            return False
+    return False
 
 
 def shell_command():
@@ -231,6 +299,7 @@ class PtyWorker(QObject):
                 env['PROMPT_COMMAND'] = ('printf "\\033]7;file://localhost/%s\\007" "$(cygpath -m "$PWD")"'
                                          if os.name == 'nt' else 'printf "\\033]7;file://localhost%s\\007" "$PWD"')
             if os.name == 'nt':
+                ensure_hidden_console()
                 from winpty import PtyProcess
                 process = PtyProcess.spawn(self.command, cwd=str(self.root), env=env, dimensions=self.size)
             else:

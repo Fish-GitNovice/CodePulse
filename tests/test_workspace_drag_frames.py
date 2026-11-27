@@ -296,7 +296,7 @@ def test_headers_and_toolbar_controls_share_vertical_centers_at_every_font_size(
         workspace.open_file(path)
         settle(window)
         assert typography.ui_px(14) == size
-        for control in (workspace.viewer_name, workspace.attach_button, workspace.save_button, workspace.more_button):
+        for control in (workspace.viewer_name, workspace.viewer_refresh_button, workspace.attach_button, workspace.save_button, workspace.more_button):
             if control.isVisible():
                 assert abs(center_y(control) - center_y(workspace.viewer_bar)) <= 1
         assert workspace.viewer_name.height() >= workspace.viewer_name.fontMetrics().height()

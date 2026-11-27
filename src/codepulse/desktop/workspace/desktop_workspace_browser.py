@@ -1441,6 +1441,32 @@ class HtmlPreview(QWidget):
         _notify_live_media_changed(self)
         return True
 
+    def reload(self):
+        """强制重新加载当前 HTML 预览（绕过缓存，同目录 CSS/JS 改动立即生效）。"""
+        if self.path is None:
+            return False
+        self._unloaded = False
+        view = self._ensure_view()
+        if view is None:
+            return False
+        self._requested = self.page_url(self.path, root=getattr(self, 'root', None))
+        apply_page_security(view.page(), javascript=javascript_allowed_for(self._requested))
+        self.hint.hide()
+        self._sync_view_geometry()
+        view.show()
+        _set_page_lifecycle(view, active=True)
+        self._sync_backdrop()
+        if view.url() == self._requested:
+            try:
+                from PySide6.QtWebEngineCore import QWebEnginePage
+                view.page().triggerAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
+            except Exception:
+                view.reload()
+        else:
+            view.setUrl(self._requested)
+        _notify_live_media_changed(self)
+        return True
+
     @staticmethod
     def page_url(path, root=None):
         """页面地址：本机静态服务优先，`file://` 只是退化路线。

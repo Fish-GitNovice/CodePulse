@@ -116,3 +116,39 @@ def test_turn_checkpoints_capture_each_turn_start_and_rewind_correctly(tmp_path)
     assert target.read_text(encoding='utf-8') == 'second'
     history.rewind(0)
     assert target.read_text(encoding='utf-8') == 'first'
+
+
+def test_light_diff_uses_soft_comment_ink_for_plain_cjk_but_preserves_green_strings(app):
+    original = theme.current()
+    theme.set_theme(theme.LIGHT)
+    editor = WorkspaceCode()
+    try:
+        editor.set_diff_bands(True)
+        editor.highlighter.setDocument(None)
+        highlighter = DiffHighlighter(editor.document())
+        highlighter.band_mode = True
+        rows = [
+            '<h1>植物大战僵尸</h1>',
+            '<canvas aria-label="植物大战僵尸游戏画面"></canvas>',
+            'rows = []',
+        ]
+        editor.set_patch('@@ -0,0 +1,3 @@\n' + '\n'.join('+' + r for r in rows))
+        highlighter.rehighlight()
+
+        def color_at(block_idx, needle):
+            block = editor.document().findBlockByNumber(block_idx)
+            pos = block.text().index(needle)
+            ranges = block.layout().formats()
+            match = next(
+                r for r in reversed(ranges)
+                if r.start <= pos < r.start + r.length
+            )
+            brush = match.format.foreground()
+            return brush.color().name()
+
+        assert color_at(1, '植物大战僵尸') == theme.token('code_comment')
+        assert color_at(2, '植物大战僵尸游戏画面') == theme.token('code_string')
+        assert color_at(3, 'rows') == '#1f2328'
+    finally:
+        editor.close()
+        theme.set_theme(original)

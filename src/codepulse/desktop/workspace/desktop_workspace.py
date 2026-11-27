@@ -1594,7 +1594,7 @@ class DiffHighlighter(QSyntaxHighlighter):
     band_mode = False
 
     def highlightBlock(self, text):
-        from codepulse.desktop.workspace.desktop_file_preview import code_token_formats, tokenize_code_line
+        from codepulse.desktop.workspace.desktop_file_preview import code_token_formats, format_cjk_runs, tokenize_code_line
 
         kinds = self.document().property('_line_kinds') if self.band_mode else None
         number = self.currentBlock().blockNumber()
@@ -1642,6 +1642,10 @@ class DiffHighlighter(QSyntaxHighlighter):
             formats = self._formats
 
         body = text[code_offset:]
+        if not theme.is_dark():
+            # Soften plain CJK text in light theme (e.g. HTML text nodes) to match
+            # comment ink (#626d80), while letting strings/comments below overwrite it.
+            format_cjk_runs(body, self.setFormat, formats['comment'], offset=code_offset)
         prev_state = self.previousBlockState()
         in_triple = prev_state if prev_state in (1, 2) else 0
         next_state = in_triple
@@ -2440,18 +2444,12 @@ class FileWorkspace(QWidget):
         self.attach_button.setEnabled(False)
         self.attach_button.setProperty('workspaceIcon', 'chat_add')
         self.attach_button.setProperty('circleTool', True)
-        # viewer_bar 高度随字号档缩（36 设计 px，上下 margin 各 4），按钮 28 设计
-        # px 在 1.0 档恰好占满内容区、零余量——字号 12 时条只剩 31px，写死的
-        # 28px 放不下，布局整体溢出、按钮顶格下摆，中心偏离条中心 2.5px。
-        # 尺寸随档缩放（`set_ui_size`，实时切档由 _fit_control 重应用）后内容区
-        # 永远容得下。
         set_ui_size(self.attach_button, 28)
         self.attach_button.setAccessibleName('加入对话')
-        # 与 header 里那组 32px 按钮同一口径（`row.setAlignment(…, AlignVCenter)`）：
-        # viewer_bar 高度随字号缩（36 设计 px），按钮固定 28px，字号 12 时内容区
-        # 只剩 23px 放不下——没有对齐标记时布局把按钮顶格摆在内容区顶部，中心
-        # 偏离条中心 2.5px。上下 margin 对称（4/4），格内垂直居中在任何字号都归零。
-        toolbar.addWidget(self.attach_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        secondary.addWidget(self.attach_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.viewer_refresh_button = self._tool('refresh', '刷新', self.refresh_preview, toolbar, scaled=True)
+        self.viewer_refresh_button.setObjectName('workspaceRefresh')
+        self.viewer_refresh_button.setEnabled(False)
         self.find_button = self._tool('search', '查找 · Ctrl+F', lambda: self.code_find.open(), secondary, scaled=True)
         self.copy_artifact = self._tool("copy", "复制", self.copy_content, secondary, scaled=True)
         self.metadata = QLabel()
@@ -2491,7 +2489,7 @@ class FileWorkspace(QWidget):
         self.text = WorkspaceCode()
         self.text.setObjectName("workspaceText")
         self.text.setReadOnly(True)
-        self.text.setFont(workspace_mono_font(12))
+        self.text.setFont(workspace_mono_font(WorkspaceCode.CODE_FONT_SIZE))
         self.pages.addWidget(self.text)
         self.image_scroll = RevealScrollArea()
         self.image_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -2751,7 +2749,7 @@ class FileWorkspace(QWidget):
         self.body.splitterMoved.connect(self._remember_explorer_width)
         self._image_controls(False)
         self.pages.setCurrentWidget(self.home)
-        for control in (self.attach_button, self.view_modes, self.find_button, self.copy_artifact):
+        for control in (self.attach_button, self.viewer_refresh_button, self.view_modes, self.find_button, self.copy_artifact):
             control.hide()
         self.tabs.currentChanged.connect(self._tab_changed)
         self.tabs.tabCloseRequested.connect(self.close_tab)
@@ -2783,7 +2781,7 @@ class FileWorkspace(QWidget):
         theme.apply_stylesheet(self, f"""
             QWidget#fileWorkspace {{ background:transparent; color:{ink}; border:0; font-family:{ui_sans_css}; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-family:{ui_sans_css}; font-size:12.5px; font-weight:500; border:0; }}
-            #fileWorkspace QPlainTextEdit {{ font-family:{code_mono_css}; font-size:12px; }}
+            #fileWorkspace QPlainTextEdit {{ font-family:{code_mono_css}; font-size:13px; font-weight:400; }}
             #fileWorkspace QTextBrowser {{ background:transparent; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:0; font-size:16px; }}
             #fileWorkspace QPlainTextEdit#workspaceDocumentText {{ font-family:{typography.font_css()}; font-size:16px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab {{ border:0; padding:4px 10px 6px 10px; min-width:24px; color:{muted}; background:transparent; }}
@@ -2984,6 +2982,8 @@ class FileWorkspace(QWidget):
         if self._terminal_warmed or self._closed or not self.isHidden():
             return
         self._terminal_warmed = True
+        from codepulse.desktop.workspace.desktop_workspace_terminal import ensure_hidden_console
+        ensure_hidden_console()
         page = self.terminal_page
         current = self.pages.currentWidget()
         self.pages.setCurrentWidget(page)
@@ -3049,7 +3049,7 @@ class FileWorkspace(QWidget):
         self.toggle_button.setIcon(icon("workspace", theme.token("ink"), self.host.devicePixelRatioF(), size=18))
         self.toggle_button.setIconSize(QSize(18, 18))
 
-    def sync_theme(self):
+    def sync_theme(self, *, yield_ms=None, update_widgets=True):
         if (self.dark == theme.is_dark()
                 and getattr(self, '_animation_palette', None) == theme.animation_enabled()):
             return
@@ -3058,6 +3058,11 @@ class FileWorkspace(QWidget):
         # 留着过期的 self.dark 当"待办"标记，showEvent 里再补贴。
         if not self.isVisible():
             return
+        # 面板本身是 `_codepulseDeferredTheme` 边界，主窗口的 `refresh_widgets`
+        # 会跳过这棵子树；可见状态下切主题时必须先重贴内部用 `style_widget`
+        # 登记的模板（顶栏 `+`/放大按钮 hover、后台任务详情页等），否则这些
+        # 控件会停在旧主题颜色上。
+        theme.refresh_widgets(self, yield_ms=yield_ms, update_widgets=update_widgets)
         self.apply_palette()
 
     def toggle_explorer(self):
@@ -3289,10 +3294,11 @@ class FileWorkspace(QWidget):
             self.viewer_name.setText("文件预览")
             self.breadcrumb.hide()
             self.attach_button.setEnabled(False)
+            self.viewer_refresh_button.setEnabled(False)
             self.empty.setText("从左侧目录选择图片或文件\n\n在这里预览，聊天可继续进行")
             self.metadata.clear()
             self.pages.setCurrentWidget(self.home)
-            for control in (self.attach_button, self.view_modes, self.find_button, self.copy_artifact):
+            for control in (self.attach_button, self.viewer_refresh_button, self.view_modes, self.find_button, self.copy_artifact):
                 control.hide()
             # 三个工具页跟着换项目：概览/入口重算，终端回到新项目根目录。
             self.workspace_page.sync_project(root)
@@ -3350,11 +3356,17 @@ class FileWorkspace(QWidget):
                 and file_stamp(self.active_path) != self._preview_stamp):
             self._load_preview(self.active_path)
 
+    def refresh_preview(self):
+        """手动刷新当前文件预览（HTML 预览绕过缓存重载，其余文件重读磁盘）。"""
+        if self._tab_kind(self.tabs.currentIndex()) != self.TAB_FILE or self.active_path is None:
+            return
+        self._load_preview(self.active_path, force_reload=True)
+
     def refresh(self):
         if self.search.text().strip():
             self._search()
         if self._tab_kind(self.tabs.currentIndex()) == self.TAB_FILE and self.active_path is not None:
-            self._load_preview(self.active_path)
+            self._load_preview(self.active_path, force_reload=True)
         self._scope_cache.pop('session', None)
         self._scope_cache.pop('git', None)
         self._changes_cache.clear()
@@ -3411,7 +3423,13 @@ class FileWorkspace(QWidget):
                 item.setToolTip(str(path))
                 self.results.addItem(item)
         elif kind == "preview":
+            force_reload = getattr(self, "_force_reload_preview", False)
+            preferred_mode = getattr(self, "_reload_view_mode", None)
+            self._force_reload_preview = False
+            self._reload_view_mode = None
             self.attach_button.setEnabled(not error)
+            self.viewer_refresh_button.setEnabled(self.active_path is not None)
+            self.viewer_refresh_button.setVisible(self.active_path is not None)
             self.metadata.hide()
             self.attach_button.setVisible(not error)
             self.view_modes.show()
@@ -3486,9 +3504,15 @@ class FileWorkspace(QWidget):
                 self.view_modes.setTabEnabled(0, rendered)
                 self.view_modes.setTabEnabled(1, True)
                 if suffix in {".md", ".markdown"}:
+                    if force_reload:
+                        self._document_render_signature = None
                     self._render_document()
-                self.view_modes.setCurrentIndex(0 if rendered else 1)
-                self._change_view_mode(self.view_modes.currentIndex())
+                target_mode = (preferred_mode
+                               if (force_reload and preferred_mode in (0, 1)
+                                   and self.view_modes.isTabEnabled(preferred_mode))
+                               else (0 if rendered else 1))
+                self.view_modes.setCurrentIndex(target_mode)
+                self._change_view_mode(self.view_modes.currentIndex(), force_reload=force_reload)
                 if result.get('extracted_document'):
                     self.metadata.setText(f'{result["size"]:,} 字节 · 文档文字提取（不含完整排版）'
                                           + (' · 内容已截取' if result['truncated'] else ''))
@@ -3543,7 +3567,7 @@ class FileWorkspace(QWidget):
         if index.isValid() and not self.file_model.isDir(index):
             self.open_file(self.file_model.filePath(index))
 
-    def _change_view_mode(self, index):
+    def _change_view_mode(self, index, *, force_reload=False):
         if not hasattr(self, "pages") or self._showing_changes:
             return
         if self._preview_kind == "image":
@@ -3556,7 +3580,10 @@ class FileWorkspace(QWidget):
                 # canvas / 模块脚本页面在那里只剩一张空页（见 `HtmlPreview`）。
                 if index == 0:
                     page = self._html_page()
-                    page.load(self.active_path)
+                    if force_reload and page.path == Path(self.active_path):
+                        page.reload()
+                    else:
+                        page.load(self.active_path)
                     self.pages.setCurrentWidget(page)
                 else:
                     self.pages.setCurrentWidget(self.text)
@@ -4024,10 +4051,12 @@ class FileWorkspace(QWidget):
             self._html_preview_page.stop(freeze=True)
         self._sync_viewer_bar(kind)
         self.attach_button.setEnabled(False)
+        self.viewer_refresh_button.setEnabled(False)
         self.view_modes.setTabEnabled(0, False)
         self.view_modes.setTabEnabled(1, False)
         if kind == self.TAB_CHANGES:
             self.attach_button.hide()
+            self.viewer_refresh_button.hide()
             self.view_modes.hide()
             self._elided_title_key = None
             self._viewer_file_icon.hide()
@@ -4059,6 +4088,7 @@ class FileWorkspace(QWidget):
                     self.TAB_BACKGROUND: self._background_pages.get(self._tab_payload(index))}[kind]
             self._place_change_list()
             self.attach_button.hide()
+            self.viewer_refresh_button.hide()
             self.view_modes.hide()
             self.copy_artifact.hide()
             self.find_button.hide()
@@ -4117,8 +4147,11 @@ class FileWorkspace(QWidget):
             if current_kind != self.TAB_FILE or not is_html_file(current_payload):
                 self._html_preview_page.unload()
 
-    def _load_preview(self, path):
+    def _load_preview(self, path, *, force_reload=False):
         self._showing_changes = False
+        self._force_reload_preview = bool(force_reload)
+        self._reload_view_mode = (self.view_modes.currentIndex()
+                                  if force_reload and self.active_path == path else None)
         if self._html_preview_page is not None and not is_html_file(path):
             # 换到别的文件：网页预览页要停下，页面里的动画循环不该在后台继续跑。
             self._html_preview_page.stop(freeze=True)
@@ -4145,9 +4178,11 @@ class FileWorkspace(QWidget):
         self.breadcrumb.setToolTip(str(path))
         self.breadcrumb.hide()
         self.attach_button.setEnabled(False)
+        self.viewer_refresh_button.setEnabled(True)
+        self.viewer_refresh_button.show()
         if (is_html_file(path) and self._html_preview_page is not None
                 and self._html_preview_page.view is not None
-                and (self._html_preview_page.path is None or self._html_preview_page._unloaded)):
+                and (force_reload or self._html_preview_page.path is None or self._html_preview_page._unloaded)):
             self.pages.setCurrentWidget(self._html_preview_page)
         else:
             self.empty.setText("正在读取…")

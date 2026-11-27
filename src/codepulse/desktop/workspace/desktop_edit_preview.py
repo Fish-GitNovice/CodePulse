@@ -340,7 +340,7 @@ class FileEditPreview(QFrame):
         theme.style_widget(self.findChild(QFrame, 'editPreviewHeader'),
                            'QFrame#editPreviewHeader { background:@sheet_alt; border:0; border-bottom:1px solid @border; border-top-left-radius:13px; border-top-right-radius:13px; }')
         theme.style_widget(self.code, 'QPlainTextEdit { background:transparent; border:0; color:@code_ink; '
-                           f'font-family:{typography.font_css(mono=True)}; font-size:{PREVIEW_FONT_SIZE}px; }}')
+                           f'font-family:{typography.font_css(mono=True)}; font-size:{PREVIEW_FONT_SIZE}px; font-weight:400; }}')
         self.code.refresh_colors(force=True)
         from codepulse.desktop.chat.desktop_tool_style import apply_tool_detail_style
         apply_tool_detail_style(self)

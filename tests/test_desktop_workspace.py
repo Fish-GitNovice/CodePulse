@@ -1142,7 +1142,7 @@ def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, q
     workspace.open_file(path)
     wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
     document = workspace.document_preview.document()
-    assert workspace.text.font().pixelSize() == typography.ui_px(12)
+    assert workspace.text.font().pixelSize() == typography.ui_px(workspace.text.CODE_FONT_SIZE)
     assert workspace.text.font().styleStrategy() == typography.TEXT_STRATEGY
     for appearance in ('light', 'dark'):
         window.apply_theme(appearance)
@@ -2235,7 +2235,13 @@ def test_right_panel_monospace_widgets_use_their_font_stacks(window, qapp):
         font = workspace.diff.document().defaultFont()
         assert font.families() == list(DIFF_FONT_STACK)
         assert QFontInfo(font).family() == 'Google Sans Code'
-        assert font.hintingPreference() == QFont.HintingPreference.PreferNoHinting
+        assert font.hintingPreference() == QFont.HintingPreference.PreferFullHinting
+        workspace.text.ensurePolished()
+        text_font = workspace.text.document().defaultFont()
+        assert text_font.weight() == QFont.Weight.Normal
+        assert QFontInfo(text_font).styleName() == 'Regular'
+        assert text_font.hintingPreference() == QFont.HintingPreference.PreferFullHinting
+        assert text_font.pixelSize() == workspace.text.CODE_FONT_SIZE
 
 
 def test_change_totals_never_clips_or_overlaps_refresh_button(window, qapp):
@@ -2279,8 +2285,7 @@ def test_diff_keeps_its_font_size_and_terminal_shell_chip_rescales(window, qapp)
         window._apply_appearance(prefs, fields={"chat_font_size"})
 
 
-def test_diff_bottom_edge_keeps_the_visible_row_color(window, qapp):
-    window.apply_theme('light', smooth=False)
+def test_diff_bottom_edge_keeps_uniform_card_border(window, qapp):
     workspace = window.file_workspace
     patch = '@@ -0,0 +1,100 @@\n' + ''.join(f'+value_{i} = {i}\n' for i in range(100))
     workspace.show_turn_changes([('example.py', 100, 0, patch)], title='Diff')
@@ -2292,10 +2297,105 @@ def test_diff_bottom_edge_keeps_the_visible_row_color(window, qapp):
     card = window.main_card
     viewport = diff.viewport()
     origin = viewport.mapTo(card, QPoint())
-    image = card.grab().toImage()
-    scale = image.devicePixelRatio()
-    x = round((origin.x() + viewport.width() - 24) * scale)
-    last_y = int(card.height() * scale) - 1
-    bottom = image.pixelColor(x, last_y)
-    assert bottom.green() > bottom.red() + 15
-    assert bottom != theme.token_color('canvas_border')
+    for mode in ('dark', 'light'):
+        window.apply_theme(mode, smooth=False)
+        qapp.processEvents()
+        image = card.grab().toImage()
+        scale = image.devicePixelRatio()
+        x_gutter = round((origin.x() - 4) * scale)
+        x_viewport = round((origin.x() + viewport.width() - 24) * scale)
+        last_y = int(card.height() * scale) - 1
+        border = theme.token_color('canvas_border')
+        assert image.pixelColor(x_gutter, last_y) == border
+        assert image.pixelColor(x_viewport, last_y) == border
+        inside = image.pixelColor(x_viewport, last_y - 2)
+        assert inside.green() > inside.red() + 10
+
+
+def test_ensure_hidden_console_uses_windowless_mode_and_falls_back_cleanly(monkeypatch):
+    """GUI 进程（pythonw.exe）无控制台时优先走无窗控制台，旧系统回退到 AllocConsole+SW_HIDE。"""
+    import types
+    import codepulse.desktop.workspace.desktop_workspace_terminal as term_mod
+
+    monkeypatch.setattr(term_mod.os, 'name', 'nt')
+
+    # 1. 已有控制台：直接返回 False，不调用任何分配 API。
+    calls = []
+    fake_k32 = types.SimpleNamespace(
+        GetConsoleWindow=lambda: 0x1234,
+        GetConsoleProcessList=lambda *_a: 1,
+        AllocConsole=lambda: calls.append('AllocConsole') or 1,
+    )
+    monkeypatch.setattr(term_mod.ctypes, 'windll', types.SimpleNamespace(kernel32=fake_k32), raising=False)
+    assert term_mod.ensure_hidden_console() is False
+    assert calls == []
+
+    # 2. 无控制台 + 支持 AllocConsoleWithOptions：优先以 NO_WINDOW(2) 分配，不调 AllocConsole。
+    opt_modes = []
+    class FakeAllocOpts:
+        def __call__(self, opts_ptr, res_ptr):
+            opt_modes.append((opts_ptr._obj.mode, bool(opts_ptr._obj.useShowWindow), opts_ptr._obj.showWindow))
+            return 0  # S_OK
+
+    fake_k32_opts = types.SimpleNamespace(
+        GetConsoleWindow=lambda: 0,
+        GetConsoleProcessList=lambda *_a: 0,
+        AllocConsoleWithOptions=FakeAllocOpts(),
+        AllocConsole=lambda: calls.append('AllocConsole') or 1,
+    )
+    monkeypatch.setattr(term_mod.ctypes, 'windll', types.SimpleNamespace(kernel32=fake_k32_opts), raising=False)
+    assert term_mod.ensure_hidden_console() is True
+    assert opt_modes == [(term_mod._ALLOC_CONSOLE_MODE_NO_WINDOW, False, 0)]
+    assert calls == []
+
+    # 3. 无控制台 + 旧 Windows 无 AllocConsoleWithOptions：回退到 AllocConsole + ShowWindow(SW_HIDE)。
+    shown = []
+    hwnd_state = [0]
+    def fake_alloc():
+        hwnd_state[0] = 0x5678
+        return 1
+    fake_k32_old = types.SimpleNamespace(
+        GetConsoleWindow=lambda: hwnd_state[0],
+        GetConsoleProcessList=lambda *_a: 0,
+        AllocConsole=fake_alloc,
+    )
+    fake_u32 = types.SimpleNamespace(ShowWindow=lambda hwnd, cmd: shown.append((hwnd, cmd)))
+    monkeypatch.setattr(
+        term_mod.ctypes, 'windll',
+        types.SimpleNamespace(kernel32=fake_k32_old, user32=fake_u32),
+        raising=False,
+    )
+    assert term_mod.ensure_hidden_console() is True
+    assert shown == [(0x5678, term_mod._SW_HIDE)]
+
+
+def test_pty_worker_ensures_hidden_console_before_spawning(monkeypatch, tmp_path):
+    """PtyWorker 在 Windows 拉起 PtyProcess 之前必须先确保隐形控制台，避免首次弹黑窗。"""
+    import sys
+    import types
+    import codepulse.desktop.workspace.desktop_workspace_terminal as term_mod
+
+    order = []
+    monkeypatch.setattr(term_mod.os, 'name', 'nt')
+    monkeypatch.setattr(term_mod, 'ensure_hidden_console', lambda: order.append('ensure_hidden_console') or True)
+
+    class FakeProc:
+        pid = 999
+        def read(self, _n):
+            raise EOFError()
+        def isalive(self):
+            return False
+        def close(self, force=False):
+            pass
+
+    class FakePtyProcess:
+        @staticmethod
+        def spawn(*_a, **_kw):
+            order.append('PtyProcess.spawn')
+            return FakeProc()
+
+    monkeypatch.setitem(sys.modules, 'winpty', types.SimpleNamespace(PtyProcess=FakePtyProcess))
+    worker = term_mod.PtyWorker(['cmd.exe'], tmp_path, (24, 80), None)
+    worker.run()
+    assert order == ['ensure_hidden_console', 'PtyProcess.spawn']
+

@@ -13,6 +13,18 @@ from codepulse.desktop.theme.desktop_typography import text_font
 
 MAX_HIGHLIGHT_CHARS = 4000
 _NEXT_NONSPACE = re.compile(r'\S')
+_CJK_TEXT_RE = re.compile(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef·]+')
+
+
+def format_cjk_runs(text, apply_format, fmt, offset=0):
+    """Apply a softer ink to plain CJK runs before syntax tokens overwrite strings/comments."""
+    previous, utf16_position = 0, offset
+    for match in _CJK_TEXT_RE.finditer(text[:MAX_HIGHLIGHT_CHARS]):
+        utf16_position += len(text[previous:match.start()].encode('utf-16-le')) // 2
+        length = len(match.group().encode('utf-16-le')) // 2
+        apply_format(utf16_position, length, fmt)
+        utf16_position += length
+        previous = match.end()
 
 
 def snapshot_lines(output, arguments):
@@ -82,6 +94,8 @@ class CodeHighlighter(QSyntaxHighlighter):
         mode = theme.current()
         if getattr(self, '_format_theme', None) != mode:
             self._format_theme, self._formats = code_token_formats()
+        if not theme.is_dark():
+            format_cjk_runs(text, self.setFormat, self._formats['comment'])
         tokenize_code_line(text, self.setFormat, self._formats)
 
 
@@ -112,12 +126,12 @@ class LineNumbers(QWidget):
             gutter_font.setWeight(QFont.Weight.Normal)
             pixel_size = gutter_font.pixelSize()
             if not diff_bands:
-                if pixel_size >= 12:
-                    gutter_font.setPixelSize(max(10, round(pixel_size * 0.88)))
-                elif pixel_size >= 10:
-                    gutter_font.setPixelSize(max(10, round(pixel_size * 0.9)))
+                if pixel_size >= 13:
+                    gutter_font.setPixelSize(pixel_size - 1)
+                elif pixel_size >= 11:
+                    gutter_font.setPixelSize(pixel_size)
                 elif gutter_font.pointSizeF() > 9:
-                    gutter_font.setPointSizeF(max(8.5, gutter_font.pointSizeF() * 0.9))
+                    gutter_font.setPointSizeF(max(9.0, gutter_font.pointSizeF() * 0.92))
             gutter_metrics = QFontMetricsF(gutter_font)
             cached = self._font_metrics_cache = (font_key, gutter_font, gutter_metrics)
         _, gutter_font, gutter_metrics = cached

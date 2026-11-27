@@ -81,7 +81,7 @@ def test_code_selection_is_added_to_current_draft_with_real_path_and_lines(windo
     cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
     cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
     workspace.text.setTextCursor(cursor)
-    QTest.mouseClick(workspace.attach_button, Qt.MouseButton.LeftButton)
+    workspace.attach_button.click()
     key, content = next(iter(window._attached_files.items()))
     assert str(path) in key and 'L2–L2' in key
     assert 'second = 2' in content and 'first = 1' not in content
@@ -100,22 +100,62 @@ def test_whole_file_attach_reports_success_and_duplicates(window):
     workspace = window.file_workspace
     workspace.open_file(path)
     wait_until(lambda: workspace._preview_kind == 'text' and workspace.attach_button.isEnabled())
-    # 普通源码的另存为价值低，只留在 ⋯ 菜单；一级栏只留 + 和 ⋯。
+    # 普通源码的另存为与加入对话留在 ⋯ 菜单；一级栏显示刷新与 ⋯。
     assert workspace.save_button.isHidden()
+    assert not workspace.attach_button.isVisible()
+    assert workspace.viewer_refresh_button.isVisible()
+    assert workspace.viewer_refresh_button.isEnabled()
+    assert workspace.viewer_refresh_button.property('workspaceIcon') == 'refresh'
     menu = workspace.build_file_menu()
-    assert '另存为…' in {row.text() for row in menu.rows}
+    menu_titles = {row.text() for row in menu.rows}
+    assert {'另存为…', '加入对话'} <= menu_titles
     menu.deleteLater()
 
-    QTest.mouseClick(workspace.attach_button, Qt.MouseButton.LeftButton)
+    workspace.attach_button.click()
     assert list(window._attached_files) == [str(path.resolve())]
     assert window.status.text() == '已加入当前对话，输入需求后发送'
     assert window.status_toast.isVisible()
     assert window.status_toast._text == '已加入当前对话，输入需求后发送'
 
-    QTest.mouseClick(workspace.attach_button, Qt.MouseButton.LeftButton)
+    workspace.attach_button.click()
     assert list(window._attached_files) == [str(path.resolve())]
     assert window.status.text() == '该文件已在当前对话中'
     assert window.status_toast._text == '该文件已在当前对话中'
+
+    # 点击一级栏刷新按钮：立即重读最新文件内容。
+    path.write_text('{\n  "mcpServers": {"updated": true}\n}\n', encoding='utf-8')
+    QTest.mouseClick(workspace.viewer_refresh_button, Qt.MouseButton.LeftButton)
+    wait_until(lambda: '"updated": true' in workspace.text.toPlainText())
+
+
+def test_html_viewer_refresh_button_reloads_preview_without_dropping_view_mode(window, monkeypatch):
+    """HTML 文件预览栏的刷新按钮触发重载并保持当前预览/代码视图模式。"""
+    path = window.project / 'index.html'
+    path.write_text('<!doctype html><h1>v1</h1>', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text' and workspace._html_preview_page is not None)
+    assert workspace.viewer_refresh_button.isVisible()
+    assert workspace.viewer_refresh_button.isEnabled()
+    assert not workspace.attach_button.isVisible()
+
+    page = workspace._html_preview_page
+    reloads = []
+    monkeypatch.setattr(page, 'reload', lambda: (reloads.append(page.path), True)[1])
+    path.write_text('<!doctype html><h1>v2</h1>', encoding='utf-8')
+    QTest.mouseClick(workspace.viewer_refresh_button, Qt.MouseButton.LeftButton)
+    wait_until(lambda: len(reloads) == 1 and 'v2' in workspace.text.toPlainText())
+    assert reloads == [path.resolve()]
+    assert workspace.view_modes.currentIndex() == 0
+
+    # 切到代码视图后再点刷新，仍留在代码视图，不会弹回预览页。
+    workspace.view_modes.setCurrentIndex(1)
+    assert workspace.pages.currentWidget() is workspace.text
+    path.write_text('<!doctype html><h1>v3</h1>', encoding='utf-8')
+    QTest.mouseClick(workspace.viewer_refresh_button, Qt.MouseButton.LeftButton)
+    wait_until(lambda: 'v3' in workspace.text.toPlainText())
+    assert workspace.view_modes.currentIndex() == 1
+    assert workspace.pages.currentWidget() is workspace.text
 
 
 def test_change_view_attaches_session_diff_without_sending(window):
