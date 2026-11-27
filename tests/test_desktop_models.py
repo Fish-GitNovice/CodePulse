@@ -341,3 +341,22 @@ def test_card_lists_every_model_of_the_connection(qapp, tmp_path):
     assert any("2 个模型" in text for text in texts)
     count = next(label for label in row.findChildren(QLabel) if "个模型" in label.text())
     assert "qwen3.6-flash" in count.toolTip() and "qwen3.7-flash" in count.toolTip()
+
+
+def test_refresh_active_combo_preserves_exact_model_when_provider_names_repeat(qapp, tmp_path):
+    entries = [
+        provider("dashscope", "deepseek-v4-pro-0813", connection_id="dashscope"),
+        provider("dashscope", "deepseek-v4.1-flash-1017", connection_id="dashscope"),
+        provider("dashscope", "qwen3.7-flash", connection_id="dashscope"),
+    ]
+    page = build_page(tmp_path, entries)
+    page.active_combo.setCurrentIndex(1)
+    assert page.providers()[page.active_index()].model == "deepseek-v4.1-flash-1017"
+    page._refresh_active_combo()
+    assert page.active_index() == 1
+    assert page.providers()[page.active_index()].model == "deepseek-v4.1-flash-1017"
+    # 编辑同连接并重新保存后仍保持当前选中的模型，不弹回第一条 dashscope。
+    page._editor = SimpleNamespace(existing=list(entries))
+    assert page._save_editor([0, 1, 2], entries) is True
+    assert page.active_index() == 1
+    assert page.providers()[page.active_index()].model == "deepseek-v4.1-flash-1017"

@@ -31,14 +31,14 @@ def _calculate(cells, targets):
             executable = executable.with_name('python.exe')
         result = subprocess.run([str(executable), '-m', 'codepulse.formula_worker'],
                                 input=json.dumps({'cells': cells, 'targets': targets}, ensure_ascii=True),
-                                capture_output=True, text=True, encoding='utf-8', timeout=20,
+                                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
                                 env=filtered_environment(), **options)
         if result.returncode:
             return {'status': 'unverified', 'reason': '公式核算引擎无法完成，未验证计算结果'}
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
         return {'status': 'unverified', 'reason': '公式核算超过 20 秒，已终止；原文件未修改'}
-    except (ValueError, OSError):
+    except (ValueError, OSError, UnicodeError):
         return {'status': 'unverified', 'reason': '公式核算引擎不可用，未验证计算结果'}
 
 
@@ -73,7 +73,10 @@ def _spreadsheet(path, report):
                         return
                     if cell.data_type == 'e':
                         errors.append(f'{sheet.title}!{coordinate}：{value}')
-                    cells[key] = value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+                    if cell.data_type == 'f' and not isinstance(value, str):
+                        cells[key] = None
+                    else:
+                        cells[key] = value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
             if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 128:
                 report['calculation'] = {'status': 'unverified', 'reason': '数据范围超过预算'}
                 report['warnings'].append('仅检查了部分单元格，未核算整个表格')

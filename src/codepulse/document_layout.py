@@ -89,17 +89,24 @@ def _source_xml(path):
 def _stop(process):
     if process.poll() is not None:
         return
-    if os.name == 'nt':
-        subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
-    else:
-        import signal
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+        else:
+            import signal
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.wait(timeout=10)
+    except (OSError, subprocess.SubprocessError):
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            process.kill()
+            process.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
             pass
-    process.wait(timeout=10)
 
 
 def _profile_dir(root):

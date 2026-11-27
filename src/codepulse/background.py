@@ -185,7 +185,8 @@ def _terminate(process: subprocess.Popen) -> bool:
     try:
         if os.name == "nt":
             done = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                  capture_output=True, timeout=10)
+                                  capture_output=True, timeout=10,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
             return done.returncode == 0 or process.poll() is not None
         os.killpg(os.getpgid(process.pid), signal.SIGTERM)
         deadline = time.monotonic() + 1.5

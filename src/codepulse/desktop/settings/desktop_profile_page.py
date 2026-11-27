@@ -237,7 +237,7 @@ class ProfileEditor(FormDialog):
         self.requests.failed.connect(self._failed)
         self.requests.completed.connect(self._complete)
         self._set_enabled(False)
-        QTimer.singleShot(0, self.reload)
+        QTimer.singleShot(0, self, self.reload)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -261,7 +261,7 @@ class ProfileEditor(FormDialog):
         self.status.setVisible(bool(message))
         theme.style_widget(self.status, "color:@danger_ink; font-size:12px; background:transparent;"
                            if error else "color:@muted; font-size:12px; background:transparent;")
-        QTimer.singleShot(0, self.adjustSize)
+        QTimer.singleShot(0, self, self.adjustSize)
 
     def choose_avatar(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择头像", "", "图片 (*.png *.jpg *.jpeg *.webp)")

@@ -483,3 +483,27 @@ def test_added_connector_is_trusted_immediately(window):
                                         user_config=window.user_config_path,
                                         include_disabled=True) if item.name == "echo")
     assert is_trusted(trust, str(window.project.resolve()), "echo", server_fingerprint(config))
+
+
+def test_add_connector_writes_to_global_user_config(window):
+    """连接器面板新增的 MCP 默认写入用户级全局配置，切换任何项目空间都能生效。"""
+    from codepulse.glass.form import FormDialog, FormField
+
+    original_exec = FormDialog.exec
+    opened = {}
+
+    def capture_exec(self):
+        opened["dialog"] = self
+        self.findChild(FormField, "connectorNameField").editor.setText("figma")
+        self.findChild(FormField, "connectorEndpoint").editor.setText("npx -y figma-developer-mcp")
+        self.findChild(QPushButton, "formPrimary").click()
+        return 0
+
+    FormDialog.exec = capture_exec
+    try:
+        window._add_connector()
+    finally:
+        FormDialog.exec = original_exec
+
+    assert "figma" in read_servers(window.user_config_path)
+    assert "figma" not in read_servers(window.project / ".codepulse.yaml")

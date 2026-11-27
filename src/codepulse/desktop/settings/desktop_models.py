@@ -510,11 +510,16 @@ class ModelsPage:
 
     # ── 交互 ──────────────────────────────────────────────
 
-    def _refresh_active_combo(self, selected_name=None) -> None:
+    def _refresh_active_combo(self, selected_name=None, *, selected_model=None) -> None:
         """重建下拉项。阻断信号：重建过程中索引会来回跳，不该触发重渲染。"""
         combo = self.active_combo
         previous = combo.currentIndex()
-        selected_name = selected_name or combo.currentData()
+        if isinstance(selected_name, tuple):
+            selected_name, selected_model = selected_name
+        elif selected_name is None:
+            selected_name = combo.currentData()
+            if selected_model is None:
+                selected_model = combo.currentData(Qt.ItemDataRole.ToolTipRole)
         combo.blockSignals(True)
         try:
             combo.clear()
@@ -522,7 +527,16 @@ class ModelsPage:
                 combo.addItem(model_display_name(provider), provider.name)
                 combo.setItemData(combo.count() - 1, provider.model, Qt.ItemDataRole.ToolTipRole)
             if combo.count():
-                found = combo.findData(selected_name) if selected_name else -1
+                found = -1
+                if selected_name and selected_model:
+                    found = next(
+                        (i for i in range(combo.count())
+                         if combo.itemData(i) == selected_name
+                         and combo.itemData(i, Qt.ItemDataRole.ToolTipRole) == selected_model),
+                        -1,
+                    )
+                if found < 0 and selected_name:
+                    found = combo.findData(selected_name)
                 combo.setCurrentIndex(found if found >= 0 else min(max(previous, 0), combo.count() - 1))
         finally:
             combo.blockSignals(False)
@@ -801,7 +815,10 @@ class ModelsPage:
             return False
         previous = list(self._draft)
         generation = self._generation
-        original_selection = selected_name = self.active_combo.currentData()
+        original_selection = selected = (
+            self.active_combo.currentData(),
+            self.active_combo.currentData(Qt.ItemDataRole.ToolTipRole),
+        )
         start = min(indices) if indices else len(self._draft)
         self._draft = [cfg for i, cfg in enumerate(self._draft) if i not in indices]
         self._draft[start:start] = entries
@@ -809,10 +826,12 @@ class ModelsPage:
             self._draft = previous
             self._editor._status.setText("至少要保留一个模型。")
             return False
-        if indices and selected_name in {previous[i].name for i in indices}:
-            if selected_name not in {cfg.name for cfg in entries}:
-                selected_name = entries[0].name if entries else None
-        self._refresh_active_combo(entries[0].name if entries and not indices else selected_name)
+        if indices and selected in {(previous[i].name, previous[i].model) for i in indices}:
+            if selected not in {(cfg.name, cfg.model) for cfg in entries}:
+                selected = (entries[0].name, entries[0].model) if entries else None
+        self._refresh_active_combo(
+            (entries[0].name, entries[0].model) if entries and not indices else selected
+        )
         if self._notify() is False:
             if self._generation != generation:
                 return False  # Another writer changed the file; callback loaded its new list.
@@ -823,7 +842,8 @@ class ModelsPage:
         # Keep editing the same connection after every save, including additions
         # and removals that change its span in the model list.
         indices[:] = range(start, start + len(entries))
-        self._editor.existing = self._draft
+        if self._editor is not None:
+            self._editor.existing = self._draft
         self._render_list()
         return True
 
@@ -841,14 +861,17 @@ class ModelsPage:
             return
         previous = list(self._draft)
         generation = self._generation
-        selected_name = self.active_combo.currentData()
+        selected = (
+            self.active_combo.currentData(),
+            self.active_combo.currentData(Qt.ItemDataRole.ToolTipRole),
+        )
         self._draft = [cfg for i, cfg in enumerate(self._draft) if i not in indices]
         self._refresh_active_combo()
         if self._notify() is False:
             if self._generation != generation:
                 return
             self._draft = previous
-            self._refresh_active_combo(selected_name)
+            self._refresh_active_combo(selected)
 
     def _status_hint(self, message: str) -> None:
         ui = _ui()

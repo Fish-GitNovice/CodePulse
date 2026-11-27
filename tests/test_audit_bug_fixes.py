@@ -698,3 +698,136 @@ def test_tui_light_theme_teams_guard_and_provider_close(monkeypatch, tmp_path):
 
     asyncio.run(check())
 
+
+def test_automation_home_follows_codepulse_home_and_store_rejects_bad_spec(monkeypatch, tmp_path):
+    from codepulse.automation.paths import automation_home
+    from codepulse.automation.store import Store
+
+    monkeypatch.delenv("CODEPULSE_AUTOMATION_HOME", raising=False)
+    monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "cp_home"))
+    assert automation_home() == (tmp_path / "cp_home" / "automation").resolve()
+
+    store = Store(tmp_path / "auto_db")
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
+            ("bad-1", str(tmp_path), "[]", "active", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+    with pytest.raises(ValueError, match="任务配置格式不正确"):
+        store.get("bad-1")
+
+
+def test_legacy_session_meta_and_mailbox_tolerate_corrupt_fields(tmp_path):
+    from codepulse.sessions import _listed_legacy_meta
+    from codepulse.team.mailbox import FileMailbox, MailMessage
+
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(
+        json.dumps({"id": None, "title": None, "updated_at": "NaN", "model": None, "messages": []}),
+        encoding="utf-8",
+    )
+    stat = legacy.stat()
+    meta = _listed_legacy_meta(legacy, (stat.st_mtime_ns, stat.st_size, 0))
+    assert meta.session_id == "legacy"
+    assert meta.title == "未命名会话"
+    assert meta.updated_at == 0.0
+    assert meta.model == ""
+
+    box = FileMailbox(tmp_path, "alice")
+    box.path.parent.mkdir(parents=True, exist_ok=True)
+    box.path.write_text("{corrupt-json", encoding="utf-8")
+    assert box.read() == []
+    msg = MailMessage.from_dict({"from": "lead"})
+    assert msg.sender == "lead" and msg.text == ""
+
+
+def test_glob_redos_guards_and_worktree_slug_and_mcp_null_content(tmp_path):
+    import subprocess
+    import time as _time
+    from codepulse.config import MCPServerConfig
+    from codepulse.mcp.client import MCPClient
+    from codepulse.permission.matcher import match_path
+    from codepulse.tool.search import matches as search_matches
+    from codepulse.worktree.manager import Manager as WorktreeManager
+    from codepulse.worktree.slug import validate_slug
+
+    t0 = _time.monotonic()
+    evil_perm_pattern = "**/" * 12 + "needle.py"
+    assert not match_path(evil_perm_pattern, "/".join(["seg"] * 30) + "/other.py")
+    assert not search_matches("/".join(["seg"] * 30) + "/other.py", "**/" * 12 + "needle.py")
+    assert (_time.monotonic() - t0) < 0.5
+
+    for bad in ("a..b", "topic.lock", "team/sub.lock"):
+        with pytest.raises(ValueError):
+            validate_slug(bad)
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    mgr = WorktreeManager(tmp_path)
+    with pytest.raises(ValueError, match="无效的基线"):
+        asyncio.run(mgr.create("safe-name", base_ref="--orphan"))
+
+    class NullContentTransport:
+        async def request(self, _payload):
+            return {"content": None, "isError": False}
+
+        async def close(self):
+            pass
+
+    client = MCPClient(MCPServerConfig("fake", "stdio", command="echo"))
+    client.transport = NullContentTransport()
+    res = asyncio.run(client.call_tool("ping", {}))
+    assert not res.is_error
+
+
+def test_skill_and_connector_rows_handle_both_navigation_and_activation_keys(qapp):
+    activated: list[str] = []
+    toggled: list[bool] = []
+    skills = SkillPanel(None, [
+        {"name": "alpha", "detail": "first", "callback": lambda *_: (activated.append("alpha"), True)[1]},
+    ], 500)
+    skills.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    skills.show()
+    QApplication.processEvents()
+    skills.rows[0].setFocus()
+    QTest.keyClick(skills.rows[0], Qt.Key.Key_Return)
+    assert activated == ["alpha"]
+    skills.close()
+
+    connectors = ConnectorPanel(None, [
+        {"name": "one", "detail": "stdio", "status": "已信任", "enabled": True, "tone": "muted",
+         "origin": "project", "on_toggle": lambda v: toggled.append(v), "on_edit": None},
+    ], 420)
+    connectors.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    connectors.show()
+    QApplication.processEvents()
+    connectors.rows[0].setFocus()
+    QTest.keyClick(connectors.rows[0], Qt.Key.Key_Space)
+    assert toggled == [connectors.rows[0]]
+    connectors.close()
+
+
+def test_prewarm_web_engine_keeps_profile_alive_across_gc(qapp):
+    import gc
+    from codepulse.desktop.workspace import desktop_workspace_browser as browser
+
+    browser.discard_prewarmed_view()
+    qapp.processEvents()
+    browser.prewarm_web_engine()
+    if browser._prewarmed is None:
+        pytest.skip("QtWebEngine is not available")
+    gc.collect()
+    view = browser.take_prewarmed_view()
+    assert view is not None
+    profile = getattr(view, "_owned_profile", None) or view.page().profile()
+    assert profile is not None
+    host = QWidget()
+    view.setParent(host)
+    profile.setParent(host)
+    assert view.page().profile() is profile
+    host.close()
+    host.deleteLater()
+    qapp.processEvents()
+
+
+
+

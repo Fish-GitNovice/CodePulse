@@ -101,9 +101,16 @@ def _pdf(path, text, cancelled):
             content = page.extract_text() or ''
             resources = page.get('/Resources', {})
             resources = resources.get_object() if hasattr(resources, 'get_object') else resources
-            objects = resources.get('/XObject', {})
+            objects = resources.get('/XObject', {}) if isinstance(resources, dict) else {}
             objects = objects.get_object() if hasattr(objects, 'get_object') else objects
-            has_image = any(obj.get_object().get('/Subtype') == '/Image' for obj in objects.values())
+            if isinstance(objects, dict):
+                has_image = any(
+                    isinstance(target := (obj.get_object() if hasattr(obj, 'get_object') else obj), dict)
+                    and target.get('/Subtype') == '/Image'
+                    for obj in objects.values()
+                )
+            else:
+                has_image = False
             if not content.strip() or (len(content.strip()) < 80 and has_image):
                 if ocr_pages >= MAX_OCR_PAGES or monotonic() >= deadline:
                     text.add(f'[OCR 已达识别预算，从第 {index} 页起尚未读取；可用 read_document_image 按页查看。]')

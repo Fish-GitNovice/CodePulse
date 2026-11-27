@@ -242,7 +242,7 @@ class McpServerRow(SettingRow):
 
 
 class McpAddForm(QFrame):
-    """「添加工具服务」的行内表单；写入项目级配置并立即记住信任。"""
+    """「添加工具服务」的行内表单；默认写入用户级全局配置，所有项目空间生效。"""
 
     def __init__(self, section: "McpToolsSection", parent=None):
         super().__init__(parent)
@@ -327,24 +327,15 @@ class McpAddForm(QFrame):
         try:
             definition = _definition_from_form(self.kind.currentData(),
                                                self.endpoint.text(), self.kv.toPlainText())
-            upsert_mcp_server(self.section.app_window.project, name, definition)
+            upsert_mcp_server(self.section.app_window.project, name, definition,
+                              user_config=self.section.user_config, layer="user")
         except ValueError as exc:
             return self._fail(str(exc))
-        config = next((item for item in load_mcp_servers(self.section.app_window.project,
-                                                         user_config=self.section.user_config,
-                                                         include_disabled=True)
-                       if item.name == name), None)
-        if config is not None:
-            # 与 /mcp add 同一语义：命令是用户亲手填的，直接记住信任，
-            # 免得下一条消息再为同一个服务弹一次确认框。
-            remember_trust(self.section.app_window.mcp_trust_path,
-                           str(Path(self.section.app_window.project).resolve()),
-                           name, server_fingerprint(config))
         self.clear()
         self.section._probe_results.pop(name, None)
         clear_mcp_summary(self.section.app_window, name)
         self.section.refresh()
-        self.section.notify("保存成功 · 下一条消息生效")
+        self.section.notify("已添加到全局配置 · 所有项目下一条消息生效")
 
     def clear(self):
         self.name.clear()

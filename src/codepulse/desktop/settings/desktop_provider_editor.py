@@ -1358,6 +1358,21 @@ class ProviderEditor:
         grid.setColumnStretch(1, 1)
         detail_layout.addLayout(grid)
 
+        cap_row = QHBoxLayout()
+        cap_row.setContentsMargins(0, 0, 0, 0)
+        cap_row.setSpacing(12)
+        cap_row.addWidget(field_label("模型能力"))
+        for cap_key, cap_title in (("vision", "图片输入"), ("thinking", "思考模式")):
+            box = QCheckBox(cap_title)
+            box.setObjectName("providerModelCapability")
+            box.setProperty("capability", cap_key)
+            box.setChecked(bool(capacity.get(cap_key, False)))
+            box.toggled.connect(
+                lambda checked, name=model, slot=cap_key: self._remember_model_capability(name, slot, checked))
+            cap_row.addWidget(box)
+        cap_row.addStretch()
+        detail_layout.addLayout(cap_row)
+
         foot = QHBoxLayout()
         foot.setContentsMargins(0, 0, 0, 0)
         foot.setSpacing(10)
@@ -1384,13 +1399,17 @@ class ProviderEditor:
         original = next((item for item in self.entries if item.model == model), None)
         if original is not None:
             window, output = original.context_window, original.max_output_tokens
+            caps = original.capabilities
         else:
             preset = resolve_model(self._preset_key, model)
             window = preset.context_window if preset else None
             output = preset.max_output_tokens if preset else None
+            caps = resolve_capabilities(self._current_protocol(), provider=self._preset_key, model=model)
         return {
             "context_window": "" if window is None else str(window),
             "max_output_tokens": "" if output is None else str(output),
+            "vision": "vision" in caps,
+            "thinking": "thinking" in caps,
         }
 
     def _model_capacity(self, model) -> dict:
@@ -1406,14 +1425,19 @@ class ProviderEditor:
         self._update_save()
         self._queue_save(500)
 
+    def _remember_model_capability(self, model, key, checked):
+        self._model_capacity(model)[key] = bool(checked)
+        self._update_save()
+        self._queue_save(500)
+
     def _pick_capacity(self, model, key, value):
         """档位按钮：直接写进输入框，用户还能接着手改。"""
         field = self._capacity_fields.get((model, key))
         if field is not None:
             field.setText(str(value))
 
-    def _capacity_changes(self, model) -> dict:
-        """只交出用户真正改过的容量字段（没改就一个都不写）。"""
+    def _capacity_changes(self, model, base_caps=None) -> dict:
+        """只交出用户真正改过的容量与单模型能力字段（没改就一个都不写）。"""
         values = self._model_meta.get(model)
         if not values:
             return {}
@@ -1423,6 +1447,20 @@ class ProviderEditor:
             changes["context_window"] = self._token_limit(values.get("context_window"), "上下文窗口")
         if values.get("max_output_tokens") != baseline["max_output_tokens"]:
             changes["max_output_tokens"] = self._token_limit(values.get("max_output_tokens"), "输出上限")
+        toggled = {
+            cap: bool(values[cap])
+            for cap in ("vision", "thinking")
+            if cap in values and bool(values[cap]) != bool(baseline[cap])
+        }
+        if toggled:
+            merged = set(base_caps if base_caps is not None else ())
+            for cap, enabled in toggled.items():
+                if enabled:
+                    merged.add(cap)
+                else:
+                    merged.discard(cap)
+            changes["capabilities"] = frozenset(merged)
+            changes["capabilities_explicit"] = True
         return changes
 
     def _toggle_model_detail(self, checked, detail, button, model):
@@ -1692,9 +1730,10 @@ class ProviderEditor:
                 base = config.for_model(model).capabilities
                 changes.update(capabilities=self._capability_overrides_for(base),
                                capabilities_explicit=True)
-            # 模型行展开区里改过的窗口/上限：只有真改过才出现，没改就沿用
+            # 模型行展开区里改过的窗口/上限与单模型能力：只有真改过才出现，没改就沿用
             # 每个模型各自的值。
-            changes.update(self._capacity_changes(model))
+            base_caps = changes.get("capabilities", cfg.capabilities)
+            changes.update(self._capacity_changes(model, base_caps=base_caps))
             if advanced is not None:
                 changes.update(advanced)
             updated = replace(cfg, **changes)

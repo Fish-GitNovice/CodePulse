@@ -238,7 +238,7 @@ def test_user_layer_removal_targets_user_config(window):
     assert "shared" not in project_servers(window.project)
 
 
-def test_add_form_writes_project_layer_and_remembers_trust(window):
+def test_add_form_writes_user_global_layer(window):
     page = open_tools(window)
     form = page.findChild(QWidget, "mcpAddForm")
     assert form is not None and not form.isVisible()
@@ -250,10 +250,11 @@ def test_add_form_writes_project_layer_and_remembers_trust(window):
     page.findChild(QLineEdit, "mcpAddEndpoint").setText("npx -y weather-mcp")
     QTest.mouseClick(page.findChild(QPushButton, "mcpAddSave"), Qt.MouseButton.LeftButton)
     settle()
-    servers = project_servers(window.project)
-    assert servers["weather2"] == {"type": "stdio", "command": "npx", "args": ["-y", "weather-mcp"]}
-    # 与 /mcp add 同语义：亲手填的命令直接记住信任
-    assert "已信任" in page.findChild(StatusBadge, "mcpBadge_weather2").text()
+    user_servers = yaml.safe_load(window.user_config_path.read_text(encoding="utf-8"))["mcp_servers"]
+    assert user_servers["weather2"] == {"type": "stdio", "command": "npx", "args": ["-y", "weather-mcp"]}
+    assert "weather2" not in project_servers(window.project)
+    # 用户级全局服务跨所有项目空间生效，无需项目级信任弹窗
+    assert "全局可用" in page.findChild(StatusBadge, "mcpBadge_weather2").text()
 
     # 重复名在写入前被拦下
     QTest.mouseClick(page.findChild(QPushButton, "mcpAddToggle"), Qt.MouseButton.LeftButton)
@@ -263,7 +264,8 @@ def test_add_form_writes_project_layer_and_remembers_trust(window):
     settle()
     error = page.findChild(QLabel, "mcpAddError")
     assert error.isVisible() and "已在配置中" in error.text()
-    assert set(project_servers(window.project)) == {"echo", "web", "weather2"}
+    assert set(project_servers(window.project)) == {"echo", "web"}
+    assert set(yaml.safe_load(window.user_config_path.read_text(encoding="utf-8"))["mcp_servers"]) == {"shared", "weather2"}
 
 
 def test_search_reaches_server_names_without_breaking_builtin_counts(window):
@@ -311,13 +313,16 @@ def test_empty_mcp_card_can_add_a_service_and_returns_after_removing_the_last_on
     section.add_form.endpoint.setText("example-server")
     section.add_form.save.click()
     settle()
-    assert "first" in project_servers(window.project)
+    user_servers = yaml.safe_load(window.user_config_path.read_text(encoding="utf-8"))["mcp_servers"]
+    assert "first" in user_servers
     assert mcp_row(page, "first").isVisible()
     assert not any(label.text() == "尚未添加服务" for label in page.findChildren(QLabel))
     remove = page.findChild(QPushButton, "mcpRemove_first")
     remove.click()
     remove.click()
     settle()
+    user_servers = yaml.safe_load(window.user_config_path.read_text(encoding="utf-8"))["mcp_servers"]
+    assert not user_servers
     assert not project_servers(window.project)
     assert len(section._frames) == 1
     assert page.findChild(QPushButton, "mcpAddToggle").isVisible()
