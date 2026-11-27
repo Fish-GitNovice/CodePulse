@@ -970,6 +970,134 @@ def test_image_chip_appears_with_grow_animation(window):
     QTest.qWait(460)
 
 
+def test_remove_attached_image_allowed_while_busy(window):
+    """运行中（busy）允许粘贴/添加附件草稿，也必须允许点击移除。"""
+    from PySide6.QtGui import QColor, QImage
+
+    window.busy = True
+    try:
+        image = QImage(32, 32, QImage.Format.Format_RGB32)
+        image.fill(QColor("#228855"))
+        window._paste_image(image)
+        assert len(window._attached_images) == 1
+        key = next(iter(window._attached_images))
+        window._remove_file(key)
+        assert not window._attached_images
+        assert not window.attachment_strip.isVisible()
+
+        # 仅在 _input_locked 时拦截移除（与 _paste_image / _add_files 一致）
+        window._paste_image(image)
+        key = next(iter(window._attached_images))
+        window._input_locked = True
+        window._remove_file(key)
+        assert key in window._attached_images
+    finally:
+        window._input_locked = False
+        window.busy = False
+        window._attached_images.clear()
+        window._refresh_attachments()
+
+
+def test_paste_image_while_busy_encodes_off_gui_thread_without_blocking(window, monkeypatch):
+    """会话进行中粘贴图片不得在 GUI 线程同步编码 PNG，且支持异步落账与失败回滚。"""
+    import threading
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QImage
+
+    from codepulse.desktop.chat import desktop_attachments as attachments
+    from codepulse.llm import ImageBlock
+
+    started, release = threading.Event(), threading.Event()
+    real_encode = attachments.encode_image
+
+    def slow_encode(img, name="截图.png"):
+        started.set()
+        release.wait(3)
+        return real_encode(img, name)
+
+    monkeypatch.setattr(attachments, "encode_image", slow_encode)
+    window.conversation.add_user("你好")
+    window.conversation.add_assistant("正在回答…")
+    window._render_conversation()
+    window._set_chat_mode(True)
+    window.busy = True
+
+    ticks = []
+    timer = QTimer(window)
+    timer.setInterval(10)
+    timer.timeout.connect(lambda: ticks.append(1))
+    timer.start()
+    try:
+        image = QImage(320, 180, QImage.Format.Format_RGB32)
+        image.fill(QColor("#336699"))
+        window._paste_image(image)
+
+        assert len(window._attached_images) == 1
+        assert window.attachment_strip.isVisible()
+        assert window.send_button.isEnabled()
+        assert started.wait(2), "后台编码线程应立即启动"
+
+        QTest.qWait(80)
+        assert len(ticks) >= 3, "后台 PNG 编码期间 GUI 定时器应持续运转，不得卡顿"
+
+        # 编码尚未结束时也可直接触发预览（走内存 QImage）与缓存缩略图刷新。
+        pix = attachments.image_pixmap(next(iter(window._attached_images.values())))
+        assert (pix.width(), pix.height()) == (320, 180)
+
+        release.set()
+        deadline = time.monotonic() + 3.0
+        while (any(isinstance(v, attachments.DeferredImageBlock) for v in window._attached_images.values())
+               and time.monotonic() < deadline):
+            QTest.qWait(10)
+        resolved = next(iter(window._attached_images.values()))
+        assert type(resolved) is ImageBlock
+        assert resolved.data
+
+        # 粘贴第二张图时，附件刷新走缩略图缓存，不重解第一张图的整张 PNG，
+        # 且第二张图的生长动画不触发整舞台 _layout_stage 重排。
+        decode_calls = []
+        real_pixmap = attachments.image_pixmap
+        monkeypatch.setattr(attachments, "image_pixmap",
+                            lambda block: (decode_calls.append(block), real_pixmap(block))[1])
+        layout_calls = []
+        orig_layout = window._layout_stage
+        monkeypatch.setattr(window, "_layout_stage", lambda: (layout_calls.append(1), orig_layout())[1])
+
+        other = QImage(320, 180, QImage.Format.Format_RGB32)
+        other.fill(QColor("#994466"))
+        window._paste_image(other)
+        assert not decode_calls, "已有图片缩略图应命中缓存，不得重新解码 PNG"
+        layout_calls.clear()
+        QTest.qWait(260)
+        assert not layout_calls, "第二张图生长期间输入卡高度不变，不得触发整舞台重排"
+    finally:
+        release.set()
+        timer.stop()
+
+
+def test_paste_image_async_encode_failure_rolls_back_attachment(window, monkeypatch):
+    """后台 PNG 编码失败（例如转换后超过 5 MB）时应自动撤销附件并提示错误。"""
+    from PySide6.QtGui import QImage
+
+    from codepulse.desktop.chat import desktop_attachments as attachments
+
+    def fail_encode(img, name="截图.png"):
+        raise ValueError("图片转换后超过 5 MB，请缩小图片后再添加")
+
+    monkeypatch.setattr(attachments, "encode_image", fail_encode)
+    image = QImage(64, 64, QImage.Format.Format_RGB32)
+    image.fill(QColor("#225588"))
+    window._paste_image(image)
+    assert len(window._attached_images) == 1
+
+    deadline = time.monotonic() + 3.0
+    while window._attached_images and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window._attached_images
+    assert window.attachment_strip.isHidden()
+    assert "5 MB" in window.status.text()
+
+
 def test_cancel_edit_restores_draft_images_and_resend_keeps_old_context(window, monkeypatch):
     from PySide6.QtGui import QImage
     from codepulse.desktop.chat.desktop_attachments import encode_image
@@ -1954,7 +2082,7 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
     row.deleteLater()
 
 
-def test_inline_code_uses_accent_emphasis_without_a_box_in_both_themes(window):
+def test_inline_code_paints_subtle_pills_with_accent_emphasis_in_both_themes(window):
     from dataclasses import replace
     from codepulse.desktop.theme import desktop_theme as theme
     from codepulse.desktop.chat.desktop_chat import ChatMessage
@@ -1989,10 +2117,13 @@ def test_inline_code_uses_accent_emphasis_without_a_box_in_both_themes(window):
         image = row.body.viewport().grab().toImage()
         scale = image.devicePixelRatio()
         background = image.pixelColor(1, 1)
-        for rect in row.body.inline_code_rects():
-            sample = image.pixelColor(round((rect.left()+1)*scale),
-                                      round((rect.top()+1)*scale))
-            assert sample == background, "Inline code must not paint a background or border"
+        for begin, end in row.body._inline_codes:
+            for rect in row.body._inline_code_span_rects(
+                begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+            ):
+                sample = image.pixelColor(round((rect.left()+2)*scale),
+                                          round((rect.top()+2)*scale))
+                assert sample != background, "Inline code must paint a subtle pill background"
     row.close()
     row.deleteLater()
 
@@ -2033,9 +2164,9 @@ def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
     assert any("代码后的普通中文" in text for text, _ in fragments)
     for text, fmt in fragments:
         if fmt.fontFixedPitch():
-            assert fmt.fontFamilies()[0] == "Consolas"
+            assert fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, "Consolas"]
         else:
-            assert fmt.fontFamilies() == [message.font_family, *FONT_STACK]
+            assert fmt.fontFamilies() == typography.font_families(message.font_family)
             # 粗体与正文共用同一套 raster 设置（emphasis_font 只钉原生生字面与字重，
             # hinting / 字距跟正文一致，见 test_emphasis_keeps_body_family_spacing_and_raster_settings）。
             assert fmt.fontHintingPreference() == QFont.HintingPreference.PreferFullHinting
@@ -2464,18 +2595,17 @@ def test_messages_are_right_and_left_with_regular_sans_font(window):
     assert found["回复第二段"] & Qt.AlignmentFlag.AlignLeft
     style = window.transcript.current.body.textCursor().charFormat()
     # 字族断言打在这一个常量上：换字体（如现在换成苹方）时不必再改测试。
-    assert style.font().family() == typography.FONT_FAMILY
+    assert style.font().families()[:2] == [typography.LATIN_FONT_FAMILY, typography.FONT_FAMILY]
     assert style.font().weight() == typography.font_weight()
     assert style.font().pixelSize() == window.preferences.chat_font_size
     assert style.font().hintingPreference() == QFont.HintingPreference.PreferFullHinting
     assert style.foreground().color().name() == "#202124"
     assert style.foreground().color().alpha() == 255
     assert window.input.font().pixelSize() == window.preferences.chat_font_size
-    # QFontInfo 报告的是"实际解析到的字体"：测试进程不会加载 ~/.codepulse/fonts/，
-    # 所以只在系统真的装了这套字时才有确定答案，否则这层断言让位于环境。
-    if sys.platform == "win32" and typography.FONT_FAMILY in QFontDatabase.families():
+    # QFontInfo 报告的是"实际解析到的字体"：英文主字族固定解析到随包 Google Sans Code。
+    if sys.platform == "win32" and typography.LATIN_FONT_FAMILY in QFontDatabase.families():
         resolved = QFontInfo(style.font())
-        assert resolved.family() == typography.FONT_FAMILY
+        assert resolved.family() == typography.LATIN_FONT_FAMILY
     assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == typography.chat_line_height(window.preferences.chat_font_size)
     assert window.navigation_sidebar.geometry().top() == window.window_bar.height()
 
@@ -2484,16 +2614,15 @@ def test_the_default_reading_face_is_shared_by_ui_and_chat():
     """UI controls and chat preferences share the clear default reading face."""
     from codepulse import preferences
 
-    assert typography.FONT_FAMILY == typography.FONT_STACK[0]
+    assert typography.LATIN_FONT_FAMILY == typography.FONT_STACK[0]
+    assert typography.FONT_FAMILY == typography.FONT_STACK[1]
     assert preferences.CHAT_FONT_CHOICES[0] == typography.FONT_FAMILY
-    # 默认字面不再钉死具体字体名（随字体目录调整），只要求它排在回退链首位、
-    # 且是设置里能选到的那一项。
+    # 默认中文字面排在英文主字族之后，且是设置里能选到的第一项。
     assert typography.FONT_FAMILY in preferences.CHAT_FONT_CHOICES
     assert typography.font_weight() == 500   # 随包圆体正文使用原生 Medium。
-    # 选中的字面总是被插到回退链**最前面**（见 `font_catalog.font_families`），
-    # 所以它不必同时出现在 `FONT_STACK` 里——随包分发的圆体就不在。
+    # 英文主字族始终排在首位，选中的中文字面紧随其后。
     for name in preferences.CHAT_FONT_CHOICES:
-        assert typography.font_families(name)[0] == name, f"{name} 没有排到回退链首位"
+        assert typography.font_families(name)[:2] == [typography.LATIN_FONT_FAMILY, name], f"{name} 没有紧随英文主字族"
         assert typography.FONT_STACK[-1] in typography.font_families(name), "回退链尾部丢了"
 
 
@@ -3140,14 +3269,17 @@ def test_permission_selector_controls_worker_decisions(window, monkeypatch, inde
         confirmation = window.permission_menu.confirmation_dialog
         confirmation.acknowledgement.setChecked(True)
         confirmation.allow_button.click()
+    else:
+        window.permission_menu._dismiss_popup()
     QApplication.processEvents()
     assert window.permission_menu.currentData() == mode
     assert window.permission_mode == mode
     window.input.setPlainText("权限模式检查")
     window.send()
-    assert not window.permission_menu.isEnabled()
+    assert window.permission_menu.isEnabled()
     window.permission_menu.showPopup()
-    assert window.permission_menu.popup is None
+    assert window.permission_menu.popup is not None
+    window.permission_menu.popup.close()
     deadline = time.monotonic()+5
     while window.busy and time.monotonic() < deadline:
         time.sleep(.01)

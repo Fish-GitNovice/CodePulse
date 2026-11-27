@@ -367,6 +367,17 @@ class DesktopConversationView:
                         thought.toggle.setChecked(i in thoughts)
             w._layout_stage()
             self._restore_cached_scroll(state)
+        else:
+            # 首次打开该会话（含侧栏分阶段恢复 cached=prepared）：必须清空上一会话
+            # 遗留在共用输入框里的草稿文本与图片/文件附件，避免串台。
+            with QSignalBlocker(w.input):
+                w.input.clear()
+            w._attached_files.clear()
+            w._attached_images.clear()
+            w._popped_image_keys.clear()
+            w.total_input_tokens = w.total_output_tokens = 0
+            w.cache_read_tokens = w.cache_write_tokens = 0
+            w._refresh_attachments()
         ring = getattr(w, "context_ring", None)
         if ring is not None:
             used = state.context_used if valid and state.context_signature == self._context_signature(w.conversation) else None
@@ -386,15 +397,20 @@ class DesktopConversationView:
             key = session_key(w.project, w.session_id)
         if conversation is None or key is None or key[1] is None:
             return False
-        if (self._view_history_version is not None
+        run = runs.current() if runs is not None else None
+        if run is None and (
+                self._view_history_version is not None
                 and id(conversation.history) != self._view_history_version[0]):
             # Compact/replace may update the model without replaying the page.
             return False
         try:
             version = archive_version(*key)
         except (OSError, ValueError):
-            return False
-        if (not (version[0] or version[2])
+            if run is None:
+                return False
+            version = (None, None, None)
+        if run is None and (
+                not (version[0] or version[2])
                 or (self._view_archive_version is not None and version != self._view_archive_version
                     and history_version(conversation) == self._view_history_version)):
             return False
@@ -412,7 +428,6 @@ class DesktopConversationView:
             theme.current(), (size + checkpoint_size) * 3 + len(w.transcript.messages) * 16_384,
             w.input.toPlainText(), dict(w._attached_files), dict(w._attached_images),
             (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens))
-        run = runs.current() if runs is not None else None
         if run is not None:
             run.page = page
         else:
@@ -990,10 +1005,16 @@ class DesktopConversationView:
         w._steering_cut.clear()
         w._turn_outcome = ''
         w._stopped = w._input_locked = False
-        # 新会话不继承上一场对话的排队与乐观引导行。
+        # 新会话不继承上一场对话的排队、乐观引导行以及输入框草稿/附件。
         w._pending_prompt_queue.clear()
         w._drop_pending_guidance()
         w.input.clear()
+        w._attached_files.clear()
+        w._attached_images.clear()
+        w._popped_image_keys.clear()
+        w.total_input_tokens = w.total_output_tokens = 0
+        w.cache_read_tokens = w.cache_write_tokens = 0
+        w._refresh_attachments()
         w.sessions_box.clearSelection()
         w._set_status("")
         if not silent:
@@ -1498,7 +1519,7 @@ class DesktopConversationView:
             return True
         runs = getattr(w, "session_runs", None)
         run = runs.find(project, session_id) if runs is not None else None
-        if run is not None and run.page is not None:
+        if run is not None and (run.page is not None or run.running):
             committed = runs.restore(run, title)
             if committed and on_opened is not None:
                 on_opened()
@@ -1682,7 +1703,7 @@ class DesktopConversationView:
             except (OSError, ValueError) as error:
                 w._set_status(f"无法保存当前会话：{error}")
                 return False
-        if w.session_id and w.session_id != session_id:
+        if w.session_id and (w.session_id != session_id or w.project != project):
             # 从一个还没开始对话的「新任务」跳到别的会话：那条空档案不必留。
             w._discard_blank_session()
         state = self.session_states.get(session_key(project, session_id))
@@ -1717,6 +1738,9 @@ class DesktopConversationView:
         # （用户报的"每次切换对话整个界面闪一下"就是这么来的）。
         switched = project != w.project
         if switched:
+            # 切项目前先保存当前会话的草稿与视图状态；`_set_project` 会替换
+            # `w.project` 并清空输入框，等到 `_activate_page` 时旧会话草稿就丢了。
+            self.remember_current_state()
             w._set_project(project, opened=True, silent=True, reveal_in_sidebar=False, for_session=True)
             if w.busy or w.project != project:
                 w._set_status(f"无法打开会话：项目 {project} 切换失败")

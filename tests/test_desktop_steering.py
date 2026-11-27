@@ -356,6 +356,8 @@ def test_pending_rows_keep_height_when_rebuilt_and_many_messages_scroll(window):
     window._pending_prompt_queue.append(PendingMessage('first'))
     window._sync_pending_messages()
     QApplication.processEvents()
+    assert window._pending_guidance_rows[0][0].height() == ui_px(44)
+    assert window.pending_messages.height() == ui_px(44)
     for i in range(7):
         window._pending_prompt_queue.append(PendingMessage(str(i)))
     window._sync_pending_messages()
@@ -551,3 +553,43 @@ def test_attachments_only_queued_message_also_switches_to_send(window):
     assert window.send_controls.currentWidget() is window.send_button
     assert window.send_button.isEnabled()
     window.busy = False
+
+
+def test_pending_row_hides_attachment_names_when_text_is_present(qapp):
+    """有正文时不把附件名拼在正文后面，附件详情留在 tooltip 里；纯附件时才兜底展示。"""
+    from PySide6.QtGui import QColor, QImage
+    from codepulse.desktop.chat.desktop_attachments import encode_image
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage, PendingMessageRow
+
+    image = QImage(12, 12, QImage.Format.Format_RGB32)
+    image.fill(QColor('blue'))
+    shot = encode_image(image, '截图-1.png')
+
+    with_text = PendingMessage('你可以模仿原版的', {'dir/spec.md': 'x'}, {'img:1': shot})
+    row = PendingMessageRow(with_text, lambda _: None, lambda _: None, lambda _: None, None)
+    row.resize(520, 44)
+    QApplication.processEvents()
+    assert row.preview.text() == '你可以模仿原版的'
+    assert '截图-1.png' not in row.preview.text()
+    assert 'spec.md' in row.preview.toolTip() and '截图-1.png' in row.preview.toolTip()
+
+    image_only = PendingMessage('', {}, {'img:1': shot})
+    img_row = PendingMessageRow(image_only, lambda _: None, lambda _: None, lambda _: None, None)
+    img_row.resize(520, 44)
+    QApplication.processEvents()
+    assert img_row.preview.text() == '1 张图片'
+    assert img_row.preview.toolTip() == '附件：截图-1.png'
+
+    file_only = PendingMessage('   ', {'dir/notes.md': 'content'}, {})
+    file_row = PendingMessageRow(file_only, lambda _: None, lambda _: None, lambda _: None, None)
+    file_row.resize(520, 44)
+    QApplication.processEvents()
+    assert file_row.preview.text() == 'notes.md'
+    assert file_row.preview.toolTip() == ''
+
+    mixed_only = PendingMessage('', {'dir/notes.md': 'content'}, {'img:1': shot})
+    mixed_row = PendingMessageRow(mixed_only, lambda _: None, lambda _: None, lambda _: None, None)
+    mixed_row.resize(520, 44)
+    QApplication.processEvents()
+    assert mixed_row.preview.text() == 'notes.md、1 张图片'
+    assert mixed_row.preview.toolTip() == '附件：notes.md、截图-1.png'

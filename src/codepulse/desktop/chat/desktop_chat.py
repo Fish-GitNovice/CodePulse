@@ -156,6 +156,94 @@ def open_workspace_link(widget, url):
     QDesktopServices.openUrl(url if isinstance(url, QUrl) else QUrl(str(url)))
 
 
+def _pill_fill_path(box: QRectF, radius: float, *, open_left: bool, open_right: bool) -> QPainterPath:
+    """Build a rounded pill fill path with square corners on open wrap edges."""
+    l, t, r_, b = box.left(), box.top(), box.right(), box.bottom()
+    rad = max(0.0, min(radius, box.width() / 2.0, box.height() / 2.0))
+    d = rad * 2.0
+    path = QPainterPath()
+    if not open_left and rad > 0:
+        path.moveTo(l, t + rad)
+        path.arcTo(l, t, d, d, 180.0, -90.0)
+    else:
+        path.moveTo(l, t)
+    if not open_right and rad > 0:
+        path.lineTo(r_ - rad, t)
+        path.arcTo(r_ - d, t, d, d, 90.0, -90.0)
+        path.lineTo(r_, b - rad)
+        path.arcTo(r_ - d, b - d, d, d, 0.0, -90.0)
+    else:
+        path.lineTo(r_, t)
+        path.lineTo(r_, b)
+    if not open_left and rad > 0:
+        path.lineTo(l + rad, b)
+        path.arcTo(l, b - d, d, d, 270.0, -90.0)
+    else:
+        path.lineTo(l, b)
+    path.closeSubpath()
+    return path
+
+
+def _pill_stroke_path(box: QRectF, radius: float, *, open_left: bool, open_right: bool) -> QPainterPath:
+    """Build a continuous border path leaving line-wrap split edges unclosed."""
+    l, t, r_, b = box.left(), box.top(), box.right(), box.bottom()
+    rad = max(0.0, min(radius, box.width() / 2.0, box.height() / 2.0))
+    d = rad * 2.0
+    path = QPainterPath()
+    if open_left and open_right:
+        path.moveTo(l, t)
+        path.lineTo(r_, t)
+        path.moveTo(l, b)
+        path.lineTo(r_, b)
+    elif open_right:
+        path.moveTo(r_, t)
+        if rad > 0:
+            path.lineTo(l + rad, t)
+            path.arcTo(l, t, d, d, 90.0, 90.0)
+            path.lineTo(l, b - rad)
+            path.arcTo(l, b - d, d, d, 180.0, 90.0)
+        else:
+            path.lineTo(l, t)
+            path.lineTo(l, b)
+        path.lineTo(r_, b)
+    else:
+        path.moveTo(l, t)
+        if rad > 0:
+            path.lineTo(r_ - rad, t)
+            path.arcTo(r_ - d, t, d, d, 90.0, -90.0)
+            path.lineTo(r_, b - rad)
+            path.arcTo(r_ - d, b - d, d, d, 0.0, -90.0)
+        else:
+            path.lineTo(r_, t)
+            path.lineTo(r_, b)
+        path.lineTo(l, b)
+    return path
+
+
+def _paint_inline_pill_slice(painter: QPainter, rect: QRectF, radius: float, *,
+                             fill, border, open_left: bool = False,
+                             open_right: bool = False) -> None:
+    """Paint one inline code pill segment, keeping wrapped split edges open."""
+    if not open_left and not open_right:
+        theme.paint_surface(painter, rect, radius, fill=fill, border=border)
+        return
+    frame = QRectF(rect)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    fill_box = theme.inside_stroke_rect(painter, frame, 0.0)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(theme.paint_color(fill))
+    painter.drawPath(_pill_fill_path(fill_box, radius, open_left=open_left, open_right=open_right))
+    if border is not None:
+        line_box = theme.inside_stroke_rect(painter, frame, 1.0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(border if isinstance(border, QPen) else theme.outline_pen(theme.paint_color(border)))
+        painter.drawPath(_pill_stroke_path(
+            line_box, max(0.0, radius - 0.5), open_left=open_left, open_right=open_right
+        ))
+    painter.restore()
+
+
 class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     """聊天正文编辑器；代码块的圆角卡片画在文字**下面**。"""
 
@@ -428,13 +516,13 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         table_cache = getattr(doc, '_codepulse_table_paint_geometry', None)
         may_have_tables = (table_cache is None or table_cache.frames is None
                            or bool(table_cache.frames))
-        if may_have_tables or self._code_cards:
+        if may_have_tables or self._code_cards or self._inline_codes:
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             if may_have_tables:
                 paint_tables(self, painter, event.rect())
-                if self._inline_codes:
-                    self._paint_table_inline_pills(painter, event.rect())
+            if self._inline_codes:
+                self._paint_inline_code_pills(painter, event.rect())
             # Each code range has its own full-column surface under the text.
             if self._code_cards:
                 clip = QRectF(event.rect())
@@ -519,7 +607,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             if painter is not None:
                 painter.end()
 
-    def _inline_code_span_rects(self, begin, end, pad_x=4., pad_y=2., *, uniform_height=False):
+    def _inline_code_span_rects(self, begin, end, pad_x=4., pad_y=2., *, uniform_height=False, clamp_tight=False):
         document = self.document()
         cursor = QTextCursor(document)
         cursor.setPosition(begin)
@@ -527,6 +615,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         fmt = cursor.charFormat()
         metrics = QFontMetricsF(fmt.font().resolve(document.defaultFont()))
         block = document.findBlock(begin)
+        block_text = block.text()
         layout = block.layout()
         origin = document.documentLayout().blockBoundingRect(block).topLeft()
         cap = metrics.capHeight() or metrics.ascent() * .72
@@ -535,8 +624,10 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         rects = []
         for index in range(layout.lineCount()):
             line = layout.lineAt(index)
-            first = max(begin-block.position(), line.textStart())
-            last = min(end-block.position(), line.textStart()+line.textLength())
+            line_start = line.textStart()
+            line_end = line_start + line.textLength()
+            first = max(begin-block.position(), line_start)
+            last = min(end-block.position(), line_end)
             if last <= first:
                 continue
             # cursorToX 返回的是"笔位"：末位已含字体右侧边距，直接拿它做
@@ -550,6 +641,20 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             anchor_x = origin.x()+min(x0, x1)
             left = anchor_x+ink.left()-pad_x
             width = max(1., ink.width()+pad_x*2)
+            if clamp_tight:
+                # Tight non-space neighbors (e.g. `(tight)` or `调用`x`接口`) leave no
+                # word space for external horizontal padding; keep pill edges from
+                # slicing adjacent glyphs while still giving spacious neighbors full pad_x.
+                right = left + width
+                if first > line_start and first - 1 < len(block_text):
+                    prev_ch = block_text[first - 1]
+                    if not (prev_ch.isspace() or prev_ch in "。，、；：？！）》」』】—…"):
+                        left = max(left, anchor_x - 0.6)
+                if last < line_end and last < len(block_text):
+                    next_ch = block_text[last]
+                    if not (next_ch.isspace() or next_ch in "（《「『【"):
+                        right = min(right, origin.x() + max(x0, x1) + 0.6)
+                width = max(1., right - left)
             # 垂直：以墨迹自己的中线为锚，芯片上下各留 pad_y。
             # 不能用行盒居中——行盒比拉丁字形高出一大截，会把芯片顶到
             # 中文字缝里去。所以先算墨迹在文档坐标里的上下沿，再对称外扩。
@@ -564,45 +669,68 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             rects.append(QRectF(left, top, width, height))
         return rects
 
-    def _paint_table_inline_pills(self, painter, dirty_rect):
-        """Draw subtle pill chips behind inline code spans inside tables."""
+    def _paint_inline_code_pills(self, painter, dirty_rect):
+        """Draw subtle pill chips behind inline code spans."""
         document = self.document()
+        doc_layout = document.documentLayout()
         offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
         clip = QRectF(dirty_rect)
+        clip_top = clip.top() - 8.0
+        clip_bottom = clip.bottom() + 8.0
         accent_color = theme.token_color('inline_code_accent')
+        dark = theme.is_dark()
+        animated = theme.animation_enabled()
+        accent_fill = QColor(theme.token_color('accent_soft'))
+        accent_fill.setAlpha(190 if not dark else 155)
+        accent_stroke = QColor(theme.token_color('accent'))
+        accent_stroke.setAlpha(48)
+        if animated:
+            neutral_fill = QColor(theme.token_color('table_header'))
+            neutral_stroke = QColor(theme.token_color('border'))
+            neutral_stroke.setAlpha(120)
+        elif dark:
+            neutral_fill = QColor(theme.token_color('artifact_pill_bg'))
+            neutral_fill.setAlpha(205)
+            neutral_stroke = QColor(theme.token_color('artifact_border'))
+            neutral_stroke.setAlpha(210)
+        else:
+            neutral_fill = QColor(theme.token_color('artifact_pill_bg'))
+            neutral_stroke = QColor(theme.token_color('artifact_border'))
+            neutral_stroke.setAlpha(195)
         for begin, end in self._inline_codes:
+            block = document.findBlock(begin)
+            if not block.isValid():
+                continue
+            bounds = doc_layout.blockBoundingRect(block).translated(offset)
+            if bounds.bottom() < clip_top or bounds.top() > clip_bottom:
+                continue
             cursor = QTextCursor(document)
             cursor.setPosition(begin)
-            if cursor.currentTable() is None:
-                continue
+            in_table = cursor.currentTable() is not None
             cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
             is_accent = cursor.charFormat().foreground().color() == accent_color
-            if is_accent:
-                fill = QColor(theme.token_color('accent_soft'))
-                fill.setAlpha(190 if not theme.is_dark() else 155)
-                stroke = QColor(theme.token_color('accent'))
-                stroke.setAlpha(48)
-            elif theme.animation_enabled():
-                fill = QColor(theme.token_color('table_header'))
-                stroke = QColor(theme.token_color('border'))
-                stroke.setAlpha(120)
-            elif theme.is_dark():
-                fill = QColor(theme.token_color('sheet'))
-                fill.setAlpha(215)
-                stroke = QColor(theme.token_color('border'))
-                stroke.setAlpha(180)
-            else:
-                fill = QColor(theme.token_color('artifact_pill_bg'))
-                stroke = QColor(theme.token_color('border'))
-                stroke.setAlpha(190)
-            for rect in self._inline_code_span_rects(begin, end, pad_x=5.5, pad_y=2.5, uniform_height=True):
+            fill, stroke = ((accent_fill, accent_stroke) if is_accent
+                            else (neutral_fill, neutral_stroke))
+            pad_x, pad_y = (5.5, 2.5) if in_table else (5.0, 2.3)
+            rects = self._inline_code_span_rects(
+                begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=not in_table
+            )
+            last_idx = len(rects) - 1
+            for idx, rect in enumerate(rects):
                 pill = rect.translated(offset)
                 if not pill.intersects(clip):
                     continue
-                theme.paint_surface(painter, pill, 5.0, fill=fill, border=stroke)
+                _paint_inline_pill_slice(
+                    painter, pill, 5.0, fill=fill, border=stroke,
+                    open_left=idx > 0, open_right=idx < last_idx,
+                )
+
+    def _paint_table_inline_pills(self, painter, dirty_rect):
+        """Compatibility alias for `_paint_inline_code_pills`."""
+        self._paint_inline_code_pills(painter, dirty_rect)
 
     def inline_code_rects(self):
-        """Diagnostic glyph bounds for wrapped inline code, without painted boxes."""
+        """Glyph-anchored bounds for wrapped inline code spans."""
         result = []
         for begin, end in self._inline_codes:
             result.extend(self._inline_code_span_rects(begin, end))
@@ -904,24 +1032,24 @@ class RowTitle(ContentHitButton):
         super().resizeEvent(event)
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        verb_width, left, room, shown, tail = self._text_layout()
-        painter.setFont(self.verb_font)
-        hover = self._content_hover
-        ink = theme.token_color('activity_hover' if hover else 'activity_ink')
-        painter.setPen(ink)
-        typography.draw_text_centred(painter, QRect(0, 0, verb_width + 2, self.height()),
-                                     self._shown_verb())
-        if shown:
-            painter.setFont(self.argument_font)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            verb_width, left, room, shown, tail = self._text_layout()
+            painter.setFont(self.verb_font)
+            hover = self._content_hover
+            ink = theme.token_color('activity_hover' if hover else 'activity_ink')
             painter.setPen(ink)
-            typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
-        if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
-            ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + 10, self.width()-6), self.height()/2), size=3.2,
-                            color=ink,
-                            direction="down" if self.opened else "right")
+            typography.draw_text_centred(painter, QRect(0, 0, verb_width + 2, self.height()),
+                                         self._shown_verb())
+            if shown:
+                painter.setFont(self.argument_font)
+                painter.setPen(ink)
+                typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
+            if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
+                ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + 10, self.width()-6), self.height()/2), size=3.2,
+                                color=ink,
+                                direction="down" if self.opened else "right")
 
 
 def card_label(text, *, color="@muted", size=13, weight=400):
@@ -1090,18 +1218,18 @@ class SourceMark(QWidget):
         self.setFixedSize(16, max(16, math.ceil(QFontMetricsF(chat_font(ReasoningMarkdown.font_size)).height())))
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(theme.color(typography.MUTED), 1.4)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        center = QPointF(self.width() / 2, self.height() / 2)
-        painter.drawEllipse(center, 6.5, 6.5)
-        painter.drawEllipse(center, 2.8, 6.5)
-        painter.drawLine(QPointF(center.x() - 6.5, center.y()),
-                         QPointF(center.x() + 6.5, center.y()))
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(theme.color(typography.MUTED), 1.4)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            center = QPointF(self.width() / 2, self.height() / 2)
+            painter.drawEllipse(center, 6.5, 6.5)
+            painter.drawEllipse(center, 2.8, 6.5)
+            painter.drawLine(QPointF(center.x() - 6.5, center.y()),
+                             QPointF(center.x() + 6.5, center.y()))
 
 
 def source_mark(parent=None):
@@ -1994,7 +2122,7 @@ class ActivityThought(QFrame):
             theme.style_widget(self.browser,
                 "QTextBrowser { background:transparent; border:0; border-left:3px solid @border;"
                 " padding:4px 8px 6px 12px; color:@muted;"
-                f" font-family:{typography.font_css(font.families()[0])};"
+                f" font-family:{typography.font_css(font.families())};"
                 f" font-size:{font.pixelSize()}px; font-weight:400; font-style:normal; }}")
             self.markdown.set_ink(theme.color(typography.MUTED))
             self._fit()
@@ -2541,7 +2669,7 @@ class ActivityPanel(QWidget):
         font = self._reasoning_font()
         top = int(browser.property('processTopGap') or 0)
         theme.style_widget(browser,
-            f'font-family:{typography.font_css(font.families()[0])}; '
+            f'font-family:{typography.font_css(font.families())}; '
             f'font-size:{font.pixelSize()}px; font-weight:400; '
             f'color:@ink; background:transparent; border:0; padding:{top}px 0 14px 0;')
 
@@ -3069,6 +3197,11 @@ class ImageThumbnail(QPushButton):
             painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
 
 
+# 用户消息气泡内边距：正文行高（1.65x）与 `_fit_body` 的留余在字形上下各已有约 7px
+# 视觉空隙，上下给 5px 可保持 ~12px 视觉留白（14px 字号下单行约 37px），紧凑且不显扁。
+USER_BUBBLE_MARGINS = (16, 5, 16, 5)
+
+
 class UserBubble(QWidget):
     """Content-sized bubble using the active base or animation theme."""
 
@@ -3345,7 +3478,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.user_bubble = UserBubble() if role == "user" else None
         if self.user_bubble is not None:
             bubble_layout = QVBoxLayout(self.user_bubble)
-            bubble_layout.setContentsMargins(16, 8, 16, 8)
+            bubble_layout.setContentsMargins(*USER_BUBBLE_MARGINS)
             bubble_layout.addWidget(self.body)
             # 普通气泡按内容收缩；列宽可能由日期页脚撑开，气泡仍贴右边缘。
             self.column_layout.addWidget(self.user_bubble, 0, Qt.AlignmentFlag.AlignRight)
@@ -3407,7 +3540,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.row_layout.setAlignment(Qt.AlignmentFlag.AlignTop | (
             Qt.AlignmentFlag.AlignRight if self.role == "user" else Qt.AlignmentFlag.AlignLeft))
         if self.user_bubble:
-            self.user_bubble.layout().setContentsMargins(16, 8, 16, 8)
+            self.user_bubble.layout().setContentsMargins(*USER_BUBBLE_MARGINS)
             self.user_bubble.update()
         if self.activity:
             self.activity.apply_layout()
@@ -3950,7 +4083,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         # measuring natural/button/footer widths only matters for user bubbles.
         if self.role == "user":
             footer_visible = not self.footer_slot.isHidden()
-            footer_min_w = self.footer.minimumSizeHint().width() if footer_visible else 0
+            footer_min_w = (max(self.footer.minimumSizeHint().width(), self.footer.sizeHint().width())
+                            if footer_visible else 0)
             limit = min(available, max(user_limit, footer_min_w))
             width = (limit if self._generating else
                      max(40, natural_text_width(self.body) + padding))
@@ -5046,19 +5180,23 @@ class ChatTranscript(QScrollArea):
                     row_changed = reflow_all or adopt_width or message._available_width != available
                     if row_changed:
                         any_row_changed = True
-                        before_h = message.body.height() if (transient and not force) else None
                         message.set_width(available)
-                        if transient and not force and message.body.height() == before_h:
-                            continue
                     elif transient and not force:
                         continue
                     # Rich documents can grow during the inner width/layout pass.
                     # Invalidate cached QWidgetItem hints from the column outward,
                     # even on the second pass where the width is already correct.
+                    # 拖动帧里即便正文高度没变，也不能跳过下面的布局激活：
+                    # `set_width` 改完固定宽后只投递异步 LayoutRequest，跳过就会让
+                    # `row_layout` 缓存旧的宽 minimumSize，进而把 `content` 撑宽、
+                    # 让气泡/页脚在当帧同步 `repaint()` 时被视口右缘裁切。
                     if message.user_bubble is not None:
                         message.user_bubble.layout().activate()
                     message.column_layout.invalidate()
                     message.column_layout.activate()
+                    if not message.footer_slot.isHidden():
+                        message.footer_slot.layout().activate()
+                        message.footer.layout().activate()
                     message.column.updateGeometry()
                     message.row_layout.invalidate()
                     message.row_layout.activate()
@@ -5073,7 +5211,9 @@ class ChatTranscript(QScrollArea):
                 # 于是跳过全量重排，离屏行永远停在旧宽度。
                 self._laid_out_width = available
             force = False
-            if any_row_changed or not transient or not self._laid_out_width:
+            height_only = (changed is not None and len(changed) == 0
+                           and not reflow_all and self._laid_out_width == available)
+            if not height_only and (any_row_changed or not transient or not self._laid_out_width):
                 self.rows.invalidate()
                 self.rows.activate()
             minimum = self.rows.minimumSize()
@@ -5082,6 +5222,13 @@ class ChatTranscript(QScrollArea):
             if self.content.size() != target_size:
                 self.content.resize(target_size)
                 self.rows.activate()
+            # `self.rows.activate()` 刚给每一行落了新宽度，只会给子行投递异步
+            # LayoutRequest；拖动帧随后会同步 `repaint()`，必须当场激活右对齐
+            # 用户行的 `row_layout`，气泡才不会停在旧的偏右坐标被视口裁掉。
+            if any_row_changed or not transient:
+                for message in (targets if transient else self._visible_messages()):
+                    if message.role == "user" and message.row_layout.isEnabled():
+                        message.row_layout.activate()
             if pass_index == 0 and passes > 1 and max(150, self.viewport().width()) == available:
                 break
 
@@ -5210,12 +5357,24 @@ class ChatTranscript(QScrollArea):
             yield
         finally:
             try:
+                transient = self._live_resize and not explicit_anchor
                 self._relayout_rows(force=explicit_anchor, changed=changed,
-                                    transient=self._live_resize and not explicit_anchor)
+                                    transient=transient)
                 if following:
                     self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                 else:
                     self._restore_reading_anchor(anchor)
+                # 拖动变宽时行高缩短、滚动条回退，可能把上方原本冻结的离屏行露进视口；
+                # 补一次过渡重排把新露出的行解冻到当前宽度，避免当帧画出旧宽或错位气泡。
+                if transient:
+                    available = max(150, self.viewport().width())
+                    if any(getattr(m, '_live_frozen', False) or m._available_width != available
+                           for m in self._visible_messages()):
+                        self._relayout_rows(changed=(), transient=True)
+                        if following:
+                            self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                        else:
+                            self._restore_reading_anchor(anchor)
                 self.follow_bottom = following
             finally:
                 if resizable:
@@ -5779,6 +5938,15 @@ class ChatTranscript(QScrollArea):
                 self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
             else:
                 self._restore_reading_anchor(anchor)
+            if transient:
+                available = max(150, self.viewport().width())
+                if any(getattr(m, '_live_frozen', False) or m._available_width != available
+                       for m in self._visible_messages()):
+                    self._relayout_rows(changed=(), transient=True)
+                    if following:
+                        self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                    else:
+                        self._restore_reading_anchor(anchor)
             self.follow_bottom = following
         finally:
             self._restore_depth -= 1

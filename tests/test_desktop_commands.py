@@ -45,6 +45,9 @@ def window(qapp, monkeypatch, tmp_path):
     providers = [SimpleNamespace(name="local", model="test-model"),
                  SimpleNamespace(name="other", model="other-model")]
     monkeypatch.setattr(desktop_glass, "load", lambda _path: SimpleNamespace(providers=providers))
+    # 用户级技能目录指向空目录：测试机装了额外技能时会把提示词目录预算吃满，
+    # 字母序靠后的内置技能被 render 截断，断言随机器漂移。
+    monkeypatch.setattr("codepulse.skills.catalog.Path.home", lambda: tmp_path / "home")
     client = desktop_glass.SilverDesktopApp(tmp_path)
     client.show()
     qapp.processEvents()
@@ -243,6 +246,9 @@ def git_window(qapp, monkeypatch, tmp_path):
 
     providers = [SimpleNamespace(name="local", model="test-model")]
     monkeypatch.setattr(desktop_glass, "load", lambda _path: SimpleNamespace(providers=providers))
+    # 用户级技能目录指向空目录：测试机装了额外技能时会把提示词目录预算吃满，
+    # 字母序靠后的内置技能被 render 截断，断言随机器漂移。
+    monkeypatch.setattr("codepulse.skills.catalog.Path.home", lambda: tmp_path / "home")
     client = desktop_glass.SilverDesktopApp(tmp_path)
     client.show()
     qapp.processEvents()
@@ -818,7 +824,7 @@ def test_assistant_markdown_is_rendered(window):
             weights.append(char.font().weight())
             fragment += 1
         block = block.next()
-    assert any("Consolas" in name or name == "monospace" for name in families)
+    assert any("Google Sans Code" in name or "Consolas" in name or name == "monospace" for name in families)
     assert max(weights) >= 700
 
 
@@ -865,7 +871,7 @@ def test_markdown_streams_across_deltas(window):
             fragment += 1
         block = block.next()
     assert max(weights) >= 700
-    assert any("Consolas" in name or name == "monospace" for name in families)
+    assert any("Google Sans Code" in name or "Consolas" in name or name == "monospace" for name in families)
 
 
 def test_notice_does_not_replace_the_markdown_reply(window):

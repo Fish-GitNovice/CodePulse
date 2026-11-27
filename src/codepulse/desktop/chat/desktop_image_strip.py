@@ -156,38 +156,38 @@ class ImageThumb(QPushButton):
     _show_all_request = None  # 由宿主折叠条注入回调
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        frame = QPainterPath()
-        frame.addRoundedRect(QRectF(self.rect()), self.RADIUS, self.RADIUS)
-        painter.setClipPath(frame)
-        painter.fillRect(self.rect(), theme.token_color('shell_bg'))
-        side = ui_px(self.THUMB) - 2
-        pixmap = self.source.pixmap()
-        if pixmap is not None:
-            dpr = self.devicePixelRatioF()
-            target_px = max(1, round(side * dpr))
-            scaled = pixmap.scaled(target_px, target_px, Qt.AspectRatioMode.KeepAspectRatio,
-                                   Qt.TransformationMode.SmoothTransformation)
-            scaled.setDevicePixelRatio(dpr)
-            width = scaled.width() / dpr
-            height = scaled.height() / dpr
-            painter.drawPixmap(QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height),
-                               scaled, QRectF(scaled.rect()))
-        else:
-            painter.setPen(QPen(theme.token_color('muted'), 1.1))
-            painter.setFont(text_font(typography.BODY_SIZE))
-            typography.draw_text_centred(painter, self.rect(), '文件不存在', Qt.AlignmentFlag.AlignCenter)
-        if self.more_count:
-            painter.fillRect(self.rect(), QColor(0, 0, 0, 145))
-            painter.setClipping(False)
-            painter.setPen(QPen(QColor(255, 255, 255)))
-            # 只画「查看全部」四个字：数字（+N）去掉，文字独占整块居中。
-            label_font = text_font(12)
-            label_font.setWeight(QFont.Weight.Medium)
-            painter.setFont(label_font)
-            typography.draw_text_centred(painter, self.rect(), '查看全部', Qt.AlignmentFlag.AlignCenter)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            frame = QPainterPath()
+            frame.addRoundedRect(QRectF(self.rect()), self.RADIUS, self.RADIUS)
+            painter.setClipPath(frame)
+            painter.fillRect(self.rect(), theme.token_color('shell_bg'))
+            side = ui_px(self.THUMB) - 2
+            pixmap = self.source.pixmap()
+            if pixmap is not None:
+                dpr = self.devicePixelRatioF()
+                target_px = max(1, round(side * dpr))
+                scaled = pixmap.scaled(target_px, target_px, Qt.AspectRatioMode.KeepAspectRatio,
+                                       Qt.TransformationMode.SmoothTransformation)
+                scaled.setDevicePixelRatio(dpr)
+                width = scaled.width() / dpr
+                height = scaled.height() / dpr
+                painter.drawPixmap(QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height),
+                                   scaled, QRectF(scaled.rect()))
+            else:
+                painter.setPen(QPen(theme.token_color('muted'), 1.1))
+                painter.setFont(text_font(typography.BODY_SIZE))
+                typography.draw_text_centred(painter, self.rect(), '文件不存在', Qt.AlignmentFlag.AlignCenter)
+            if self.more_count:
+                painter.fillRect(self.rect(), QColor(0, 0, 0, 145))
+                painter.setClipping(False)
+                painter.setPen(QPen(QColor(255, 255, 255)))
+                # 只画「查看全部」四个字：数字（+N）去掉，文字独占整块居中。
+                label_font = text_font(12)
+                label_font.setWeight(QFont.Weight.Medium)
+                painter.setFont(label_font)
+                typography.draw_text_centred(painter, self.rect(), '查看全部', Qt.AlignmentFlag.AlignCenter)
 
 
 class ImagePreviewStrip(QWidget):

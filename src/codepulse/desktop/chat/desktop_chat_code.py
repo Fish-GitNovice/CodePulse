@@ -877,7 +877,7 @@ class CodeCardMixin:
             cursor.setPosition(begin)
             cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
             style = QTextCharFormat()
-            style.setFontFamilies(["Consolas", *FONT_STACK] if code else [self.font_family, *FONT_STACK])
+            style.setFontFamilies(typography.font_families(self.font_family, mono=code))
             style.setFontFixedPitch(code)
             # 导入器可能给芯片留了相对字号（FontSizeAdjustment / 点字号），
             # 它们会盖掉这里写的像素字号——标题那边已经踩过同一个坑。

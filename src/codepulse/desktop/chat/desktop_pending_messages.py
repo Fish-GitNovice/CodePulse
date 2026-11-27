@@ -34,17 +34,17 @@ class _QueueBadge(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(ui_px(18), ui_px(18))
+        self.setFixedSize(ui_px(20), ui_px(20))
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            theme.paint_surface(painter, self.rect(), ui_px(4), fill='sheet_alt', border='line_strong')
+            theme.paint_surface(painter, self.rect(), ui_px(5), fill='sheet_alt', border='line_strong')
             ratio = painter.device().devicePixelRatioF() or 1.0
-            x = round((self.width() - ui_px(5.5)) * ratio) / ratio
+            x = round((self.width() - ui_px(6.0)) * ratio) / ratio
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            painter.fillRect(QRectF(x, ui_px(2.5), 1.0 / ratio, max(0.0, self.height() - ui_px(5.0))),
+            painter.fillRect(QRectF(x, ui_px(3.0), 1.0 / ratio, max(0.0, self.height() - ui_px(6.0))),
                              theme.token_color('line_strong'))
             painter.restore()
 
@@ -57,7 +57,7 @@ class _PendingActionButton(QPushButton):
         self._kind = kind
         self._hovered = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(ui_px(22), ui_px(22))
+        self.setFixedSize(ui_px(28), ui_px(28))
         self.setToolTip(tooltip)
         self.setAccessibleName(accessible_name)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -92,50 +92,50 @@ class _PendingActionButton(QPushButton):
             if hovered:
                 theme.paint_surface(painter, self.rect(), self.width() / 2.0, fill='hover', border=None)
             color = theme.token_color('ink' if hovered else 'muted')
-            pen = QPen(color, 1.35)
+            pen = QPen(color, 1.45)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
             cx = self.width() / 2.0
             cy = self.height() / 2.0
             if self._kind == 'send':
-                arm = ui_px(4.2)
-                head = ui_px(3.0)
+                arm = ui_px(4.8)
+                head = ui_px(3.3)
                 painter.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
                 painter.drawLine(QPointF(cx + arm - head, cy - head), QPointF(cx + arm, cy))
                 painter.drawLine(QPointF(cx + arm - head, cy + head), QPointF(cx + arm, cy))
             elif self._kind == 'edit':
-                # Diagonal pencil matching standard 12px toolbar icon geometry.
+                # Diagonal pencil matching standard toolbar icon geometry.
                 path = QPainterPath()
-                s = ui_px(4.6)
+                s = ui_px(5.2)
                 path.moveTo(cx - s + ui_px(0.5), cy + s - ui_px(0.5))
-                path.lineTo(cx - s + ui_px(3.0), cy + s - ui_px(1.2))
-                path.lineTo(cx + s - ui_px(0.6), cy - s + ui_px(2.4))
-                path.lineTo(cx + s - ui_px(2.4), cy - s + ui_px(0.6))
-                path.lineTo(cx - s + ui_px(1.2), cy + s - ui_px(3.0))
+                path.lineTo(cx - s + ui_px(3.4), cy + s - ui_px(1.3))
+                path.lineTo(cx + s - ui_px(0.6), cy - s + ui_px(2.7))
+                path.lineTo(cx + s - ui_px(2.7), cy - s + ui_px(0.6))
+                path.lineTo(cx - s + ui_px(1.3), cy + s - ui_px(3.4))
                 path.closeSubpath()
                 painter.drawPath(path)
                 painter.drawLine(
-                    QPointF(cx + s - ui_px(3.5), cy - s + ui_px(1.7)),
-                    QPointF(cx + s - ui_px(1.7), cy - s + ui_px(3.5)),
+                    QPointF(cx + s - ui_px(3.9), cy - s + ui_px(1.9)),
+                    QPointF(cx + s - ui_px(1.9), cy - s + ui_px(3.9)),
                 )
             else:
                 # Minimal trash bin icon.
-                w = ui_px(4.2)
-                top = cy - ui_px(3.4)
-                bot = cy + ui_px(4.8)
-                painter.drawLine(QPointF(cx - w - ui_px(1.0), top), QPointF(cx + w + ui_px(1.0), top))
-                painter.drawLine(QPointF(cx - ui_px(1.6), top), QPointF(cx - ui_px(1.6), top - ui_px(1.6)))
-                painter.drawLine(QPointF(cx - ui_px(1.6), top - ui_px(1.6)), QPointF(cx + ui_px(1.6), top - ui_px(1.6)))
-                painter.drawLine(QPointF(cx + ui_px(1.6), top - ui_px(1.6)), QPointF(cx + ui_px(1.6), top))
+                w = ui_px(4.6)
+                top = cy - ui_px(3.8)
+                bot = cy + ui_px(5.4)
+                painter.drawLine(QPointF(cx - w - ui_px(1.1), top), QPointF(cx + w + ui_px(1.1), top))
+                painter.drawLine(QPointF(cx - ui_px(1.8), top), QPointF(cx - ui_px(1.8), top - ui_px(1.8)))
+                painter.drawLine(QPointF(cx - ui_px(1.8), top - ui_px(1.8)), QPointF(cx + ui_px(1.8), top - ui_px(1.8)))
+                painter.drawLine(QPointF(cx + ui_px(1.8), top - ui_px(1.8)), QPointF(cx + ui_px(1.8), top))
                 body = QPainterPath()
                 body.moveTo(cx - w, top)
-                body.lineTo(cx - w + ui_px(0.8), bot)
-                body.lineTo(cx + w - ui_px(0.8), bot)
+                body.lineTo(cx - w + ui_px(0.9), bot)
+                body.lineTo(cx + w - ui_px(0.9), bot)
                 body.lineTo(cx + w, top)
                 painter.drawPath(body)
-                painter.drawLine(QPointF(cx - ui_px(1.4), top + ui_px(2.2)), QPointF(cx - ui_px(1.2), bot - ui_px(1.6)))
-                painter.drawLine(QPointF(cx + ui_px(1.4), top + ui_px(2.2)), QPointF(cx + ui_px(1.2), bot - ui_px(1.6)))
+                painter.drawLine(QPointF(cx - ui_px(1.6), top + ui_px(2.4)), QPointF(cx - ui_px(1.4), bot - ui_px(1.8)))
+                painter.drawLine(QPointF(cx + ui_px(1.6), top + ui_px(2.4)), QPointF(cx + ui_px(1.4), bot - ui_px(1.8)))
 
 
 class PendingMessageRow(QFrame):
@@ -144,22 +144,22 @@ class PendingMessageRow(QFrame):
         self.message = message
         self.setObjectName('pendingMessageRow')
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(ui_px(32))
+        self.setFixedHeight(ui_px(44))
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(ui_px(8), ui_px(4), ui_px(7), ui_px(4))
-        layout.setSpacing(ui_px(8))
+        layout.setContentsMargins(ui_px(14), ui_px(8), ui_px(10), ui_px(8))
+        layout.setSpacing(ui_px(10))
         marker = _QueueBadge(self)
         layout.addWidget(marker)
         self.preview = QLabel()
         self.preview.setTextFormat(Qt.TextFormat.PlainText)
-        self.preview.setFont(control_font(12.5))
+        self.preview.setFont(control_font(13.5))
         self.preview.setMinimumWidth(0)
         self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         theme.style_widget(self.preview, 'background:transparent; border:none; color:@ink;')
         layout.addWidget(self.preview, 1)
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(ui_px(2))
+        actions.setSpacing(ui_px(4))
         self.guide_button = _PendingActionButton(
             'send', '立即发送', '引导', lambda: guide(message), self,
         )
@@ -176,11 +176,17 @@ class PendingMessageRow(QFrame):
 
     def refresh(self):
         message = self.message
-        attachments = [Path(path).name for path in message.files]
-        attachments.extend(image.name for image in message.images.values())
-        self._text = ' '.join(message.text.splitlines())
-        if attachments:
-            self._text += ('  ·  ' if self._text else '') + '、'.join(attachments)
+        file_names = [Path(path).name for path in message.files]
+        image_names = [image.name or '图片' for image in message.images.values()]
+        self._attachments = [*file_names, *image_names]
+        body = ' '.join(message.text.splitlines()).strip()
+        if body:
+            self._text = body
+        else:
+            fallback = [*file_names]
+            if image_names:
+                fallback.append(f'{len(image_names)} 张图片')
+            self._text = '、'.join(fallback)
         self.guide_button.setEnabled(True)
         self._elide()
         self.updateGeometry()
@@ -189,7 +195,17 @@ class PendingMessageRow(QFrame):
         elided = self.preview.fontMetrics().elidedText(
             self._text, Qt.TextElideMode.ElideRight, max(0, self.preview.width()))
         self.preview.setText(elided)
-        self.preview.setToolTip(self.message.text if elided != self._text else "")
+        truncated = elided != self._text
+        attachment_summary = '、'.join(self._attachments)
+        parts = []
+        if self.message.text.strip():
+            if truncated:
+                parts.append(self.message.text)
+            if attachment_summary:
+                parts.append(f'附件：{attachment_summary}')
+        elif attachment_summary and (truncated or elided != attachment_summary):
+            parts.append(f'附件：{attachment_summary}')
+        self.preview.setToolTip('\n'.join(parts))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -197,5 +213,5 @@ class PendingMessageRow(QFrame):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
-            if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(9)):
-                theme.paint_surface(painter, self.rect(), ui_px(9), fill='sheet', border='border')
+            if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(14)):
+                theme.paint_surface(painter, self.rect(), ui_px(14), fill='sheet', border='border')

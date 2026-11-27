@@ -31,7 +31,10 @@ class PermissionNeeded(UiEvent):
             if not self.future.done():
                 self.future.set_result("deny")
         if not self.loop.is_closed():
-            self.loop.call_soon_threadsafe(deny)
+            try:
+                self.loop.call_soon_threadsafe(deny)
+            except RuntimeError:
+                pass
 
 
 @dataclass(frozen=True)

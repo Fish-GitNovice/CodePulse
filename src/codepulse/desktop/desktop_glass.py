@@ -21,7 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
@@ -32,7 +32,23 @@ from codepulse import __version__
 from codepulse.desktop.shell import desktop_panels
 from codepulse import model_scope
 from codepulse.agent import MAX_ITERATIONS
-from codepulse.desktop.chat.desktop_attachments import IMAGE_SUFFIXES, MAX_IMAGES, ImageAttachmentThumb, encode_image, image_pixmap, preview_image, read_image
+from codepulse.desktop.chat.desktop_attachments import (
+    IMAGE_SUFFIXES,
+    MAX_IMAGES,
+    DeferredImageBlock,
+    ImageAttachmentThumb,
+    ImageEncodeRelay,
+    encode_image,
+    encode_image_async,
+    image_pixmap,
+    image_thumb_pixmap,
+    prepare_clipboard_image,
+    preview_image,
+    read_image,
+    read_image_async,
+    resolve_image_block,
+    transfer_thumb_cache,
+)
 from codepulse.desktop.chat.desktop_document_attachments import DocumentAttachments
 from codepulse.document_text import DOCUMENT_SUFFIXES
 from codepulse import history as prompt_history
@@ -68,8 +84,8 @@ from codepulse.desktop.shell.desktop_window_shape import (
 )
 from codepulse.desktop.theme.desktop_tooltip import configure_tooltips
 from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
-from codepulse.desktop.chat.desktop_permissions import (PERMISSION_CHOICES, PermissionSelector, desktop_permission_mode,
-                                  legacy_permission_notice)
+from codepulse.desktop.chat.desktop_permissions import (PERMISSION_CHOICES, PERMISSION_SHORT_TITLES, PermissionSelector,
+                                  desktop_permission_mode, legacy_permission_notice)
 from codepulse.desktop.shell.desktop_navigation import SidebarNavigation
 from codepulse.desktop.shell.desktop_reference import ReferenceChrome
 from codepulse.desktop.workspace.desktop_workspace import FileWorkspace, WorkspaceSplitter
@@ -332,6 +348,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._initial_project = self.project
         self._attached_files = {}
         self._attached_images = {}
+        self._image_encode_relay = ImageEncodeRelay(self)
+        self._image_encode_relay.completed.connect(self._on_image_encoded, Qt.ConnectionType.QueuedConnection)
         self._document_imports = DocumentAttachments(self)
         self._turn_attachment_context = ""
         self._appearance_controller = AppearanceCoordinator.existing(self._settings)
@@ -444,7 +462,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._restore_preferences()
         # 项目自带的权限配置若含放行规则/额外目录，必须让用户看到确认入口；
         # 引擎本身已经默认停用这些规则（只保留 deny）。
-        QTimer.singleShot(0, lambda: self.permission_menu.review_pending(automatic=True))
+        QTimer.singleShot(0, self, lambda: self.permission_menu.review_pending(automatic=True))
         self._drain_timer = QTimer(self)
         self._drain_timer.timeout.connect(self._drain)
         if not self.messages.empty():
@@ -675,7 +693,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         theme.style_widget(self.pending_messages, 'QScrollArea, QScrollArea > QWidget > QWidget {background:transparent; border:none;}')
         self.pending_messages_layout = QVBoxLayout(self.pending_messages_content)
         self.pending_messages_layout.setContentsMargins(0, 0, 0, 0)
-        self.pending_messages_layout.setSpacing(ui_px(4))
+        self.pending_messages_layout.setSpacing(ui_px(6))
         self.compose_layout.insertWidget(0, self.pending_messages)
         self.pending_messages.hide()
         # 后台任务固定在聊天面板右上角（标题栏下方），列表以浮层展开。
@@ -1650,7 +1668,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             row = QHBoxLayout(chip)
             row.setContentsMargins(3, 3, 3, 3)
             row.setSpacing(0)
-            thumbnail = ImageAttachmentThumb(image_pixmap(image))
+            thumbnail = ImageAttachmentThumb(image_thumb_pixmap(image, self.devicePixelRatioF()))
             if key not in self._popped_image_keys:
                 # 新贴的图从 35% 平滑长到全尺寸；已在场的老图重建芯片时不重播。
                 self._popped_image_keys.add(key)
@@ -1670,7 +1688,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._input_changed()
 
     def _remove_file(self, path):
-        if not self.busy:
+        # 与 _add_files / _paste_image 同口径：运行中（busy）允许编辑草稿附件，
+        # 仅在 _input_locked（如压缩/门控锁输入）时拦截。
+        if not self._input_locked:
             was_pending = path in self._document_imports.pending_paths()
             self._document_imports.cancel(path)
             self._attached_files.pop(path, None)
@@ -1685,10 +1705,53 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """贴图生长动画的每帧回调：芯片长一截，输入卡跟着重排一截。
 
         不逐帧重排的话 attachment_strip 停在贴图瞬间的高度，长出来的部分
-        会被父级裁掉（芯片永远停在半截高度）。
+        会被父级裁掉（芯片永远停在半截高度）。已有图片在场时（第 2–4 张）
+        附件条高度不变，跳过整舞台重排；仅输入卡增高时走轻量的高度更新路径，
+        避免逐帧触发工具栏 compact 重测、侧栏 fit_projects 与对话区整树重绘。
         """
-        self.compose_layout.invalidate()
+        self._invalidate_compose_chain()
+        new_height = self.compose_layout.sizeHint().height()
+        if new_height == self.compose_group.height():
+            layout = self.composer.layout()
+            if layout is not None:
+                layout.activate()
+            self.compose_layout.activate()
+            return
+        if self.showing_chat and self.compose_group.width() > 0:
+            self._apply_compose_height_only(new_height)
+            return
         self._layout_stage()
+
+    def _apply_compose_height_only(self, height: int):
+        """仅更新输入卡与对话区高度：宽度和侧栏不变时的轻量重排路径。"""
+        self._compose_relayout.stop()
+        rect = self.compose_group.geometry()
+        x, width = rect.x(), rect.width()
+        bottom_margin = 24
+        y = max(0, self.stage.height() - height - bottom_margin)
+        if rect.getRect() != (x, y, width, height):
+            self.compose_group.setGeometry(x, y, width, height)
+            self.compose_layout.activate()
+        transcript_width = max(1, self.stage.width())
+        geometry = (0, 0, transcript_width, max(1, y))
+        if self.transcript.geometry().getRect() != geometry:
+            self.transcript.setGeometry(*geometry)
+            self.stage.update()
+        navigator = getattr(self, "message_navigator", None)
+        if navigator is not None and navigator.isVisible():
+            rail_right = (self.stage.width() - ChatTranscript.HANDLE_RIGHT_GAP
+                          - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
+            navigator.place(self.transcript.height(), rail_right)
+            navigator.raise_()
+        capsule = getattr(self, 'background_capsule', None)
+        if capsule is not None:
+            capsule.place()
+        approvals = getattr(self, '_approvals', None)
+        if approvals is not None:
+            approvals.relayout()
+        question = getattr(self, '_clarification_card', None)
+        if question is not None:
+            question.relayout()
 
     def _dismiss_add_menu(self):
         if self._add_menu is not None:
@@ -2119,24 +2182,24 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
         from codepulse.config import mcp_server_names
 
-        storage = Path(self.project) / ".codepulse.yaml"
+        user_cfg = getattr(self, "user_config_path", None)
+        storage = user_config_path(user_cfg)
 
         def submit(name, definition):
-            if name in mcp_server_names(self.project,
-                                        user_config=getattr(self, "user_config_path", None)):
+            if name in mcp_server_names(self.project, user_config=user_cfg):
                 return f"{name} 已在配置中；请先在面板里编辑它，或先移除再添加。"
             try:
                 upsert_mcp_server(self.project, name, definition,
-                                  user_config=getattr(self, "user_config_path", None))
+                                  user_config=user_cfg, layer="user")
             except (ValueError, OSError) as exc:
                 return f"保存失败：{exc}"
-            self._remember_connector_trust(name)
+            self._remember_connector_trust(name, layer="user")
             clear_mcp_summary(self, name)
-            self._set_status(f"已添加连接器 {name}，下一条消息生效", timeout_ms=6000)
+            self._set_status(f"已添加全局连接器 {name}，所有项目空间下一条消息生效", timeout_ms=6000)
             return None
 
         self._dismiss_connector_panel()
-        ConnectorEditorDialog.open(self, name="", config=None, origin="project",
+        ConnectorEditorDialog.open(self, name="", config=None, origin="user",
                                    storage=storage, on_submit=submit)
 
     def _edit_connector(self, row):
@@ -2496,7 +2559,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 if path.suffix.lower() in IMAGE_SUFFIXES:
                     if len(self._attached_images) >= MAX_IMAGES:
                         raise ValueError("最多添加 4 张图片")
-                    self._attached_images[key] = read_image(path)
+                    self._attached_images[key] = read_image_async(
+                        path,
+                        dpr=self.devicePixelRatioF(),
+                        on_done=self._make_image_done_callback(key),
+                    )
                     outcome["added"].append(key)
                     continue
                 if path.suffix.lower() in DOCUMENT_SUFFIXES:
@@ -2537,6 +2604,60 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                          timeout_ms=3200 if errors else 0)
         return outcome
 
+    def _make_image_done_callback(self, key: str):
+        relay = self._image_encode_relay
+
+        def _done(pending, resolved, error):
+            try:
+                relay.completed.emit(key, pending, resolved, error)
+            except RuntimeError:
+                pass
+
+        return _done
+
+    def _on_image_encoded(self, key: str, pending, resolved, error):
+        if getattr(self, "_closing", False):
+            return
+        if error is not None:
+            if self._attached_images.get(key) is pending:
+                self._attached_images.pop(key, None)
+                self._popped_image_keys.discard(key)
+                self._refresh_attachments()
+                self._set_status(str(error), timeout_ms=3200)
+            return
+        if resolved is not None:
+            transfer_thumb_cache(pending, resolved)
+            if self._attached_images.get(key) is pending:
+                self._attached_images[key] = resolved
+
+    def _resolve_images_dict(self, images_dict: dict) -> dict | None:
+        """Resolve any background-encoded images into plain ImageBlocks before sending."""
+        resolved = {}
+        failed_keys = []
+        last_error = None
+        for key, image in list(images_dict.items()):
+            if isinstance(image, DeferredImageBlock):
+                try:
+                    plain = resolve_image_block(image)
+                    transfer_thumb_cache(image, plain)
+                    resolved[key] = plain
+                    if images_dict.get(key) is image:
+                        images_dict[key] = plain
+                except (ValueError, TypeError, OSError) as exc:
+                    failed_keys.append(key)
+                    last_error = exc
+            else:
+                resolved[key] = image
+        if failed_keys:
+            for key in failed_keys:
+                images_dict.pop(key, None)
+                self._popped_image_keys.discard(key)
+            if images_dict is self._attached_images:
+                self._refresh_attachments()
+            self._set_status(str(last_error), timeout_ms=3200)
+            return None
+        return resolved
+
     def _paste_image(self, image):
         if self._input_locked:
             return
@@ -2545,9 +2666,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 raise ValueError("最多添加 4 张图片")
             if isinstance(image, QPixmap):
                 image = image.toImage()
-            block = encode_image(image, f"截图-{len(self._attached_images)+1}.png")
-            key = "clipboard:" + hashlib.sha256(block.data.encode("ascii")).hexdigest()
-            self._attached_images.setdefault(key, block)
+            if not isinstance(image, QImage):
+                raise ValueError("暂不支持损坏或无法识别的图片")
+            snapshot, key = prepare_clipboard_image(image)
+            if key not in self._attached_images:
+                name = f"截图-{len(self._attached_images)+1}.png"
+                self._attached_images[key] = encode_image_async(
+                    snapshot,
+                    name,
+                    dpr=self.devicePixelRatioF(),
+                    on_done=self._make_image_done_callback(key),
+                )
             self._refresh_attachments()
             self._set_status("截图已添加，点击缩略图可预览")
         except (ValueError, TypeError) as exc:
@@ -2746,13 +2875,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         except ConfigChangedError as exc:
             latest = self._model_config_path()
             try:
-                selected = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)].name
+                selected_cfg = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)]
                 loaded = self._load_model_config_file(latest)
                 self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
                                if getattr(self, "_model_source_override", None) else loaded)
                 self.providers = self.config.providers
-                self.provider_index = next((i for i, cfg in enumerate(self.providers)
-                                            if cfg.name == selected), 0)
+                self.provider_index = next(
+                    (i for i, cfg in enumerate(self.providers)
+                     if cfg.name == selected_cfg.name and cfg.model == selected_cfg.model),
+                    next((i for i, cfg in enumerate(self.providers) if cfg.name == selected_cfg.name), 0),
+                )
                 self._rebuild_provider_menu()
                 with QSignalBlocker(self.provider_menu):
                     self.provider_menu.setCurrentIndex(self.provider_index)
@@ -3598,13 +3730,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._settings_dialog.activateWindow()
                 return
             self._pending_settings_category = category
-            QTimer.singleShot(0, self._open_settings_now)
+            QTimer.singleShot(0, self, self._open_settings_now)
             return
         if getattr(self, "_settings_dialog", None) is not None:
             self._settings_dialog.close()
             return
         # Opening from a fresh event-loop turn avoids a nested loop on the stack.
-        QTimer.singleShot(0, self._open_settings_now)
+        QTimer.singleShot(0, self, self._open_settings_now)
 
     def _show_settings_category(self, category):
         """把已开的设置页切到某个分类；页面还没建好就是一次空操作。"""
@@ -3616,7 +3748,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return bool(show(category)) if callable(show) else False
 
     def _open_settings_now(self):
-        if getattr(self, "_settings_dialog", None) is not None:
+        if getattr(self, "_closing", False) or getattr(self, "_settings_dialog", None) is not None:
             return
         plugin_id = getattr(self, "_pending_plugin_config", None)
         self._pending_plugin_config = None
@@ -3743,9 +3875,36 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return True
 
     def _permission_changed(self, index):
-        if not self.busy:
-            self.permission_mode = self.permission_menu.itemData(index)
-            self._persist_preferences(permission_mode=self.permission_mode)
+        mode = self.permission_menu.itemData(index)
+        if not mode:
+            return
+        self.permission_mode = mode
+        self._persist_preferences(permission_mode=self.permission_mode)
+        if self.busy:
+            self._sync_running_permission_mode(mode)
+            title = PERMISSION_SHORT_TITLES.get(mode, mode)
+            self._set_status(f"已切换到{title}，后续工具调用立即生效", timeout_ms=3200)
+
+    def _sync_running_permission_mode(self, mode):
+        if self.plan_mode:
+            return
+        run = self.session_runs.current()
+        if run is not None and run.running:
+            runner = run.runner
+            if getattr(runner, "plan_mode", False):
+                return
+            runner.permission_mode = mode
+            live = getattr(runner, "live_permission", None)
+            if live is not None:
+                loop = getattr(runner, "loop", None)
+                if loop is not None and loop.is_running() and not loop.is_closed():
+                    loop.call_soon_threadsafe(live.set_mode, mode)
+                else:
+                    live.set_mode(mode)
+            return
+        live = getattr(self, "live_permission", None)
+        if live is not None and getattr(live, "mode", None) != "plan":
+            live.set_mode(mode)
 
     # ── 斜杠命令 ──────────────────────────────────────────────
     def _dispatch_command(self, text: str):
@@ -4068,6 +4227,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         from codepulse.llm import new_provider
         cfg = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)]
 
+        def _subagent_provider(model):
+            switched = cfg.for_subagent_model(model) if model else None
+            return new_provider(self._effective_provider_config(switched)) if switched is not None else None
+
         return SubAgentHost(
             provider=provider,
             registry=registry,
@@ -4079,7 +4242,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             file_history=self.file_history,
             max_iterations=self.max_iterations,
             system_prompt=self._skill_system_prompt(),
-            provider_factory=lambda model: new_provider(self._effective_provider_config(cfg.for_model(model))) if model else None,
+            provider_factory=_subagent_provider,
+            summary_provider=getattr(self, "live_summary_provider", None),
         )
 
     def _provider_for_model(self, model):
@@ -4089,7 +4253,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         from codepulse.llm import new_provider
 
         index = min(max(self.provider_index, 0), len(self.providers) - 1)
-        return new_provider(self._effective_provider_config(self.providers[index].for_model(model)))
+        switched = self.providers[index].for_subagent_model(model)
+        return new_provider(self._effective_provider_config(switched)) if switched is not None else None
 
     def _start_task_notifications(self):
         loop = self.worker_loop()
@@ -4342,7 +4507,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         elif name == "teams":
             # 延后一拍再开模态窗：`_command_extension` 是在 `_drain` 的循环里被调的，
             # 直接在这里 exec() 会把队列的后续处理一起卡在嵌套事件循环里。
-            QTimer.singleShot(0, self._show_teams)
+            QTimer.singleShot(0, self, self._show_teams)
         else:
             self._command_output(f"/{name} 在桌面端尚未接入。", True)
 
@@ -4463,7 +4628,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._last_error = ""
         self._stopped = False
         self._set_status("正在压缩上下文…")
-        self.permission_menu.setEnabled(False)
         # 空输入该是禁用的发送钮 + 停止钮；压缩期间用户仍可打字排队。
         self._input_changed()
         self.session_runs.start("_run_compact", (provider_cfg,))
@@ -4791,7 +4955,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if len(self._pending_prompt_queue) >= PROMPT_QUEUE_LIMIT:
             self._set_status(f'待处理消息已达 {PROMPT_QUEUE_LIMIT} 条上限。')
             return
-        message = PendingMessage(prompt, dict(self._attached_files), dict(self._attached_images))
+        resolved_images = self._resolve_images_dict(self._attached_images)
+        if resolved_images is None:
+            return
+        message = PendingMessage(prompt, dict(self._attached_files), resolved_images)
         self._pending_prompt_queue.append(message)
         self.input.clear()
         self._attached_files.clear()
@@ -4872,7 +5039,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             kwargs['attachment_context'] = json.dumps([
                 {'path': path, 'content': content} for path, content in message.files.items()], ensure_ascii=False)
         if message.images:
-            kwargs['images'] = list(message.images.values())
+            resolved_images = self._resolve_images_dict(message.images)
+            if resolved_images is None:
+                return
+            kwargs['images'] = list(resolved_images.values())
         result = self.session_runs.steer(message.text or '请查看我添加的图片或文件。', **kwargs)
         if result and getattr(result, 'steered', False):
             message.kind = 'pending'
@@ -5303,7 +5473,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         )
         resuming_head = ((previous_assistant.turn_head or previous_assistant)
                          if previous_assistant is not None else None)
-        self.session_controller.submit_user(prompt, images=list(self._attached_images.values()) if include_attachments else [],
+        if include_attachments and self._attached_images:
+            resolved_images = self._resolve_images_dict(self._attached_images)
+            if resolved_images is None:
+                return
+            submitted_images = list(resolved_images.values())
+        else:
+            submitted_images = []
+        self.session_controller.submit_user(prompt, images=submitted_images,
                                             attachment_context=self._turn_attachment_context, defer_checkpoint=True)
         # Only an accepted user message starts the conversation. Draft edits
         # and a prompt still waiting at a hook gate keep the project row.
@@ -5347,7 +5524,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if resuming_head is not None and resuming_head.activity is not None:
             resuming_head.activity.resume_from_input(self._turn_started)
         self.transcript.start_activity(self._turn_started, continuation=resuming_head is not None)
-        self.permission_menu.setEnabled(False)
         # 开轮时输入框已清空 → 停止钮；若还有草稿（队列续发留下的），留给下一句。
         self._input_changed()
         self._set_status("")
@@ -5707,6 +5883,40 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if selected:
             self._set_project(Path(selected).resolve(), opened=True)
 
+    def open_create_project_dialog(self, *, prepare_new_session: bool = False):
+        """Open the centered Create Project modal to pick a folder and optional display name."""
+        from shiboken6 import isValid
+        from codepulse.desktop.shell.desktop_create_project_dialog import CreateProjectDialog
+
+        existing = getattr(self, "_create_project_dialog", None)
+        if existing is not None and isValid(existing) and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return existing
+        dialog = CreateProjectDialog(self, initial_dir=self.selected_project or Path.home())
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._create_project_dialog = dialog
+
+        def _on_created(target: Path, custom_name: str):
+            resolved = Path(target).resolve()
+            if custom_name:
+                self.project_registry.rename(resolved, custom_name)
+            if prepare_new_session:
+                self._set_project(resolved, opened=True, silent=True, reveal_in_sidebar=False)
+                if self.project == resolved:
+                    self._prepare_new_workspace_session()
+            else:
+                self._set_project(resolved, opened=True)
+
+        def _on_destroyed():
+            if getattr(self, "_create_project_dialog", None) is dialog:
+                self._create_project_dialog = None
+
+        dialog.projectCreated.connect(_on_created)
+        dialog.destroyed.connect(_on_destroyed)
+        dialog.show()
+        return dialog
+
     # ── 新会话的空间选择器 ────────────────────────────────────────
     def _sync_workspace_picker(self):
         """把当前空间名同步到输入框上方的胶囊。"""
@@ -5756,14 +5966,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._prepare_new_workspace_session()
 
     def _add_workspace(self):
-        selected = QFileDialog.getExistingDirectory(
-            self, "选择空间目录", str(self.selected_project or Path.home()))
-        if not selected:
-            return
-        target = Path(selected).resolve()
-        self._set_project(target, opened=True, silent=True, reveal_in_sidebar=False)
-        if self.project == target:
-            self._prepare_new_workspace_session()
+        self.open_create_project_dialog(prepare_new_session=True)
 
     def _refresh_projects(self):
         # 侧栏空间树由 SidebarNavigation 全权重建（一行一空间 + 展开的会话子列表）；
@@ -5826,6 +6029,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         if save:
             self.session_controller.save()
+        if hasattr(self, "conversation_view"):
+            self.conversation_view.remember_current_state()
         self.project_registry.remember(self.project, ProjectView(
             self.conversation, self.session_id,
             self.chat_title.toolTip() or self.chat_title.text(), self.input.toPlainText(),
@@ -5837,7 +6042,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._project_restore_done = False
         view = self.project_registry.views.get(self.project)
         run = self.session_runs.find(self.project, view.session_id) if view is not None else None
-        if run is not None and run.page is not None:
+        if run is not None and (run.page is not None or run.running):
             self.session_runs.restore(run, view.title)
             self._finish_project_restore()
             return
@@ -5856,8 +6061,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._set_status("")
             self._finish_project_restore()
             return
+        self.input.clear()
         self._attached_files.clear()
         self._attached_images.clear()
+        self._popped_image_keys.clear()
         self.total_input_tokens = self.total_output_tokens = 0
         self.cache_read_tokens = self.cache_write_tokens = 0
         self._refresh_attachments()
@@ -5941,6 +6148,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._pending_prompt_queue.clear()
         self._drop_pending_guidance()
         self.input.clear()
+        self._attached_files.clear()
+        self._attached_images.clear()
+        self._popped_image_keys.clear()
+        self._refresh_attachments()
         self.sessions_box.clearSelection()
         menu = getattr(self, "permission_menu", None)
         if menu is not None:
@@ -6012,7 +6223,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 排队消息与乐观引导行属于旧项目/旧会话，换空间时一并作废。
             self._pending_prompt_queue.clear()
             self._drop_pending_guidance()
-            self.live_provider = self.live_registry = self.live_permission = None
+            self.live_provider = self.live_summary_provider = self.live_registry = self.live_permission = None
             # Reload config + preferences before new_chat(), because new_chat()
             # rebuilds the skill executor from self.providers[self.provider_index].
             # 沿用当前配置时这里显式传 self.config（此刻它还是旧项目的），

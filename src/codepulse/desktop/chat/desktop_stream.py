@@ -96,7 +96,8 @@ class StreamAdapter:
                     except (ValueError, TypeError, KeyError):
                         pass  # A malformed historical receipt is not a plan.
         if event.approval_status:
-            title = {'awaiting_approval': '等待你的授权 · ', 'approved': '已授权 · ', 'denied': '已拒绝 · '}[event.approval_status] + event.name
+            prefix = {'awaiting_approval': '等待你的授权 · ', 'approved': '已授权 · ', 'denied': '已拒绝 · '}.get(event.approval_status, '')
+            title = prefix + event.name
             events.append({'t': 'tool.update', 'id': key, 'title': title,
                            'status': 'pending' if event.approval_status == 'awaiting_approval' else
                                      'failed' if event.approval_status == 'denied' else 'in_progress'})
@@ -119,8 +120,9 @@ class StreamAdapter:
             events += self.close(kind)
         self.stopped = True
         if error:
-            events.append({'t': 'error', 'message': error['message']})
-        return events+[{'t': 'turn.end', 'reason': {'end': 'end_turn', 'cancel': 'interrupted', 'error': 'error'}[reason]}]
+            msg = error.get('message', '') if isinstance(error, dict) else str(error)
+            events.append({'t': 'error', 'message': msg})
+        return events+[{'t': 'turn.end', 'reason': {'end': 'end_turn', 'cancel': 'interrupted', 'error': 'error'}.get(reason, 'error')}]
 
 
 def native_tool_kind(name):
@@ -477,16 +479,22 @@ class StreamRenderer(QObject):
 
     def notification(self, notification):
         """Called on the GUI thread after transport/scope filtering."""
-        method, p = notification['method'], notification.get('params', {})
+        method = notification.get('method', '')
+        raw_params = notification.get('params')
+        p = raw_params if isinstance(raw_params, dict) else {}
         decoded = ''
         if method in {'process/outputDelta', 'command/exec/outputDelta'}:
-            key = p.get('processHandle', p.get('processId')), p['stream']
+            key = p.get('processHandle', p.get('processId')), p.get('stream', 'stdout')
             decoder = self.decoders.setdefault(key, UTF8Stream())
-            decoded = decoder.feed(base64.b64decode(p['deltaBase64'], validate=True))
-        terminal = method == 'turn/completed' or (method == 'error' and not p['willRetry'])
+            try:
+                raw_chunk = base64.b64decode(p.get('deltaBase64') or '', validate=True)
+            except ValueError:
+                raw_chunk = b''
+            decoded = decoder.feed(raw_chunk)
+        terminal = method == 'turn/completed' or (method == 'error' and not p.get('willRetry'))
         if method == 'process/exited' or terminal:
             for key, decoder in list(self.decoders.items()):
-                if terminal or key[0] == p['processHandle']:
+                if terminal or key[0] == p.get('processHandle'):
                     tail = decoder.finish()
                     if tail:
                         self.apply({'t': 'tool.update', 'id': key[0], 'output': tail})
@@ -494,7 +502,7 @@ class StreamRenderer(QObject):
         self.animated = True
         events = adapt(notification, self.state, decoded_output=decoded)
         self.feed(events)
-        if method == 'turn/completed' or (method == 'error' and not p['willRetry']):
+        if terminal:
             self.finishing = True
             self.adapter.stopped = True
         if any(e['t'] == 'turn.end' and e['reason'] != 'end_turn' for e in events):
@@ -728,7 +736,7 @@ class StreamRenderer(QObject):
         name = native.name if native else block.title
         arguments = native.arguments if native else {}
         phase = {'pending': ToolPhase.REQUESTED, 'in_progress': ToolPhase.START,
-                 'completed': ToolPhase.END, 'failed': ToolPhase.END}[block.status]
+                 'completed': ToolPhase.END, 'failed': ToolPhase.END}.get(block.status, ToolPhase.START)
         content = block.buf+'\n'.join(path+'\n'+diff for path, diff in block.diff)
         result = (native.result if native and native.result is not None else
                   Result(content, block.status == 'failed')) if block.done else None
@@ -778,11 +786,12 @@ class StreamRenderer(QObject):
                 activity._render_tool_event(ToolEvent(key, block.name or '', args, ToolPhase.START))
         else:
             try:
-                result = json.loads(block.buf)
-            except ValueError:
-                result = {'content': block.buf, 'is_error': True}
+                parsed = json.loads(block.buf)
+            except (ValueError, TypeError):
+                parsed = None
+            result = parsed if isinstance(parsed, dict) and 'content' in parsed else {'content': block.buf, 'is_error': True}
             record = activity.records.get(key)
             args = record.arguments if record else {}
             activity._render_tool_event(ToolEvent(key, block.name or '', args, ToolPhase.END,
-                                                Result(result['content'], result['is_error'], result.get('code', 'ok')),
-                                                result.get('execution_status', '')))
+                                                Result(str(result.get('content', '')), bool(result.get('is_error', False)), str(result.get('code', 'ok'))),
+                                                str(result.get('execution_status', ''))))

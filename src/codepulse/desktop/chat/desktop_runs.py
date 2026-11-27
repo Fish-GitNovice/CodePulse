@@ -498,6 +498,20 @@ class DesktopRuns:
         w.session_controller = run.controller
         for name, value in run.fields.items():
             setattr(w, name, value)
+        if page is None:
+            # 切走时未保留原页（如 Hook 门期间或压缩重写后）：在当前新页重建最新历史，
+            # 并保持末尾助手行处于运行态，绝不以“已完成页脚”冻结一个仍在跑的回合。
+            w._render_conversation()
+            if run.running:
+                tail = w.transcript.current
+                if tail is None or tail.role != "assistant":
+                    tail = w.transcript.start_message("assistant")
+                else:
+                    tail.suppress_footer = False
+                    tail.set_generating(True)
+                    tail._refresh_footer()
+                started = getattr(w, "_turn_started", None) or time.monotonic()
+                w.transcript.start_activity(started)
         w._sync_pending_messages()
         state = run.state
         if state is not None:
@@ -511,13 +525,21 @@ class DesktopRuns:
             w._attached_files, w._attached_images = dict(state.files), dict(state.images)
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = state.usage
+        else:
+            with QSignalBlocker(w.input):
+                w.input.clear()
+            w._attached_files.clear()
+            w._attached_images.clear()
+            w._popped_image_keys.clear()
+            w.total_input_tokens = w.total_output_tokens = 0
+            w.cache_read_tokens = w.cache_write_tokens = 0
         w._cancel_requested = run.runner._cancel_requested
         w.busy = True  # Finished, if buffered, must finalize the retained page.
         w._sync_pending_messages()
         w.transcript.set_busy(True)
         # 恢复的草稿可能非空：按钮要按「有内容 = 发送」重算，不能硬切成停止。
         w._input_changed()
-        w.permission_menu.setEnabled(False)
+        w.permission_menu.setEnabled(not w.plan_mode)
         w._set_chat_title(title or run.title)
         w._set_chat_mode(bool(w.conversation.history))
         w._refresh_attachments()
@@ -531,6 +553,13 @@ class DesktopRuns:
         run.waiting = False
         w._keep_animating()
         w._drain()
+        # 后台已结束的短尾队列（如最后一段文本 + Finished）若刚好卡在 8ms 预算边上，
+        # 补排至 Finished 落账，避免切回已完成的会话时短暂显示「停止」态。
+        if not run.running and self.replay and len(self.replay) <= 16:
+            for _ in range(4):
+                if not self.replay:
+                    break
+                w._drain()
         return True
 
     def finished(self):

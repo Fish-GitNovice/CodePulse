@@ -512,3 +512,65 @@ def test_single_line_fence_is_a_chip_instead_of_a_card(window, qapp):
     assert _chip_texts(row) == ['manager.tools_of("server_name")']
     assert len(row.body.inline_code_rects()) == 1
     assert_body_fits(row)
+
+
+def test_prose_inline_code_pills_paint_and_respect_tight_neighbors(window, qapp):
+    """行内代码芯片在正文与紧邻标点之间不裁切相邻字符，同时正确绘制底框。"""
+    source = "可用了。`figma` 服务，紧邻：调用`context7`接口与(`tight`)。"
+    row = window._start_message("assistant", source)
+    settle(qapp)
+    document = row.body.document()
+    assert len(row.body._inline_codes) == 3
+    for begin, end in row.body._inline_codes:
+        block = document.findBlock(begin)
+        layout = block.layout()
+        rects = row.body._inline_code_span_rects(
+            begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+        )
+        assert len(rects) == 1
+        origin_x = document.documentLayout().blockBoundingRect(block).left()
+        x0 = layout.lineAt(0).cursorToX(begin - block.position())[0] + origin_x
+        x1 = layout.lineAt(0).cursorToX(end - block.position())[0] + origin_x
+        text = block.text()[begin - block.position():end - block.position()]
+        if text in {"context7", "tight"}:
+            assert rects[0].left() >= x0 - 1.0
+            assert rects[0].right() <= x1 + 1.0
+    capture = row.body.viewport().grab().toImage()
+    scale = capture.devicePixelRatio()
+    background = capture.pixelColor(1, 1)
+    first_pill = row.body._inline_code_span_rects(
+        *row.body._inline_codes[0], pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+    )[0]
+    assert capture.pixelColor(round((first_pill.left() + 2) * scale),
+                              round((first_pill.top() + 2) * scale)) != background
+    assert_body_fits(row)
+
+
+def test_wrapped_inline_code_pills_leave_split_edges_open(window, qapp):
+    """跨行折断的单个行内代码胶囊只在起止外侧收口，折断处保持敞开衔接。"""
+    source = (
+        "把分享链接发我 ("
+        "`https://www.figma.com/design/example-long-token-segment/preview`"
+        " 或 `file/...`)。"
+    )
+    row = window._start_message("assistant", source)
+    row.set_width(360)
+    settle(qapp)
+    begin, end = row.body._inline_codes[0]
+    rects = row.body._inline_code_span_rects(
+        begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+    )
+    assert len(rects) >= 2
+    capture = row.body.viewport().grab().toImage()
+    scale = capture.devicePixelRatio()
+    # First slice's right cut edge keeps interior fill color rather than closing a border line.
+    first_slice, second_slice = rects[0], rects[-1]
+    mid_y_1 = round(first_slice.center().y() * scale)
+    mid_y_2 = round(second_slice.center().y() * scale)
+    interior_1 = capture.pixelColor(round((first_slice.right() - 2.5) * scale), mid_y_1)
+    right_cut_1 = capture.pixelColor(round((first_slice.right() - 0.6) * scale), mid_y_1)
+    assert right_cut_1 == interior_1
+    interior_2 = capture.pixelColor(round((second_slice.left() + 2.5) * scale), mid_y_2)
+    left_cut_2 = capture.pixelColor(round((second_slice.left() + 0.6) * scale), mid_y_2)
+    assert left_cut_2 == interior_2
+    assert_body_fits(row)
