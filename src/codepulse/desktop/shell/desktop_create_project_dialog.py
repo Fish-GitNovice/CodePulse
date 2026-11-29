@@ -183,60 +183,70 @@ class _FolderDropCard(QWidget):
 
         dark = theme.is_dark()
         rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
-        radius = 12.0
+        radius = 14.0
+        selected = self._folder is not None
 
         if self._drag_active:
-            bg = QColor(77, 107, 254, 24) if dark else QColor(37, 99, 235, 16)
+            bg = QColor(77, 107, 254, 26) if dark else QColor(37, 99, 235, 16)
             border_color = theme.token_color('accent')
+            dashed = True
         elif self._invalid:
             bg = QColor(237, 135, 144, 18) if dark else QColor(196, 71, 80, 12)
             border_color = theme.token_color('danger')
+            dashed = True
+        elif selected:
+            if self._hovered:
+                bg = QColor(255, 255, 255, 14) if dark else QColor('#f0f0f2')
+                border_color = QColor(255, 255, 255, 72) if dark else QColor('#c4c4ca')
+            else:
+                bg = QColor(255, 255, 255, 9) if dark else QColor('#f5f5f7')
+                border_color = QColor(255, 255, 255, 44) if dark else QColor('#d4d4d8')
+            dashed = False
         elif self._hovered:
             bg = QColor(255, 255, 255, 12) if dark else QColor('#f2f2f2')
-            border_color = QColor(255, 255, 255, 56) if dark else QColor('#cccccc')
+            border_color = QColor(255, 255, 255, 64) if dark else QColor('#c8c8c8')
+            dashed = True
         else:
-            bg = QColor(255, 255, 255, 6) if dark else QColor('#f7f7f7')
-            border_color = QColor(255, 255, 255, 34) if dark else QColor('#dfdfdf')
+            bg = QColor(255, 255, 255, 5) if dark else QColor('#f8f8f9')
+            border_color = QColor(255, 255, 255, 34) if dark else QColor('#dcdce0')
+            dashed = True
 
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setBrush(bg)
             pen = QPen(border_color, 1.15)
-            pen.setStyle(Qt.PenStyle.CustomDashLine)
-            pen.setDashPattern([3.5, 3.5])
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            if dashed:
+                pen.setStyle(Qt.PenStyle.CustomDashLine)
+                pen.setDashPattern([4.0, 3.5])
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.drawRoundedRect(rect, radius, radius)
 
             cx = rect.center().x()
-            badge_d = float(ui_px(42))
+            badge_d = float(ui_px(44))
             title_h = float(ui_px(22))
             gap_title = float(ui_px(12))
-            if self._folder is not None:
-                sub_h = float(ui_px(20))
-                gap_sub = float(ui_px(4))
-                content_h = badge_d + gap_title + title_h + gap_sub + sub_h
-                badge_top = rect.center().y() - content_h / 2.0
-            else:
-                sub_h = 0.0
-                gap_sub = 0.0
-                content_h = badge_d + gap_title + title_h
-                badge_top = rect.center().y() - content_h / 2.0
+            sub_h = float(ui_px(18))
+            gap_sub = float(ui_px(4))
+            content_h = badge_d + gap_title + title_h + gap_sub + sub_h
+            badge_top = rect.center().y() - content_h / 2.0
             badge_rect = QRectF(cx - badge_d / 2.0, badge_top, badge_d, badge_d)
-            painter.setPen(Qt.PenStyle.NoPen)
-            if self._folder is not None:
-                badge_bg = QColor(77, 107, 254, 38) if dark else QColor('#e9effd')
-                icon_color = theme.token('accent_strong' if dark else 'accent')
+            if selected:
+                badge_bg = QColor(255, 255, 255, 22) if dark else QColor('#e4e4e7')
+                badge_border = QColor(255, 255, 255, 42) if dark else QColor('#d4d4d8')
+                icon_color = theme.token('ink')
                 svg = _FOLDER_CHECK_SVG
             else:
-                badge_bg = QColor(255, 255, 255, 20) if dark else QColor('#ececec')
+                badge_bg = QColor(255, 255, 255, 16) if dark else QColor('#eceef1')
+                badge_border = QColor(255, 255, 255, 28) if dark else QColor('#dcdce0')
                 icon_color = theme.token('ink_soft')
                 svg = _FOLDER_PLUS_SVG
             painter.setBrush(badge_bg)
-            painter.drawEllipse(badge_rect)
+            painter.setPen(QPen(badge_border, 1.0))
+            painter.drawRoundedRect(badge_rect, 12.0, 12.0)
 
             ratio = painter.device().devicePixelRatioF() or 1.0
-            ico_size = ui_px(19)
+            ico_size = ui_px(20)
             pix = svg_pixmap(svg, icon_color, ratio, ico_size, ico_size)
             pw, ph = pix.width() / ratio, pix.height() / ratio
             painter.drawPixmap(
@@ -250,8 +260,8 @@ class _FolderDropCard(QWidget):
             title_top = badge_rect.bottom() + gap_title
             title_rect = QRectF(rect.left() + pad_x, title_top, text_w, title_h)
 
-            primary = (self._folder.name or str(self._folder)) if self._folder is not None else '选择文件夹'
-            painter.setFont(navigation_font(13.5, 600))
+            primary = (self._folder.name or str(self._folder)) if selected else '选择文件夹'
+            painter.setFont(navigation_font(14, 600))
             painter.setPen(theme.token_color('ink'))
             primary_text = painter.fontMetrics().elidedText(
                 primary, Qt.TextElideMode.ElideMiddle, int(text_w)
@@ -261,17 +271,17 @@ class _FolderDropCard(QWidget):
                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
             )
 
-            if self._folder is not None:
-                sub_rect = QRectF(rect.left() + pad_x, title_rect.bottom() + gap_sub, text_w, sub_h)
-                painter.setFont(navigation_font(12, 400))
-                painter.setPen(theme.token_color('muted'))
-                sub_text = painter.fontMetrics().elidedText(
-                    str(self._folder), Qt.TextElideMode.ElideMiddle, int(text_w)
-                )
-                draw_sidebar_text(
-                    painter, sub_rect, sub_text,
-                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
-                )
+            sub_rect = QRectF(rect.left() + pad_x, title_rect.bottom() + gap_sub, text_w, sub_h)
+            painter.setFont(navigation_font(12, 400))
+            painter.setPen(theme.token_color('muted'))
+            sub_raw = str(self._folder) if selected else '点击浏览，或将文件夹拖放到此处'
+            sub_text = painter.fontMetrics().elidedText(
+                sub_raw, Qt.TextElideMode.ElideMiddle, int(text_w)
+            )
+            draw_sidebar_text(
+                painter, sub_rect, sub_text,
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
+            )
 
 
 class CreateProjectDialog(GlassDialog):
@@ -308,10 +318,18 @@ class CreateProjectDialog(GlassDialog):
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 18)
         head.setSpacing(8)
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(3)
         self.title_label = QLabel('创建空间', self)
         self.title_label.setObjectName('createProjectTitle')
-        self.title_label.setFont(navigation_font(15.5, 600))
-        head.addWidget(self.title_label, 1)
+        self.title_label.setFont(navigation_font(16, 600))
+        title_col.addWidget(self.title_label)
+        self.subtitle_label = QLabel('关联本地文件夹，或直接输入名称新建工作空间', self)
+        self.subtitle_label.setObjectName('createProjectSubtitle')
+        self.subtitle_label.setFont(navigation_font(12, 400))
+        title_col.addWidget(self.subtitle_label)
+        head.addLayout(title_col, 1)
         self.close_button = QPushButton(self)
         self.close_button.setObjectName('createProjectClose')
         self.close_button.setFixedSize(28, 28)
@@ -320,7 +338,7 @@ class CreateProjectDialog(GlassDialog):
         self.close_button.setToolTip('关闭 · Esc')
         self.close_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.close_button.clicked.connect(self.reject)
-        head.addWidget(self.close_button)
+        head.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(head)
 
         self.name_label = QLabel('空间名称', self)
@@ -368,17 +386,17 @@ class CreateProjectDialog(GlassDialog):
 
         self.cancel_button = QPushButton('取消', self)
         self.cancel_button.setObjectName('createProjectCancelBtn')
-        self.cancel_button.setFont(navigation_font(13, 400))
+        self.cancel_button.setFont(navigation_font(13, 500))
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        set_ui_height(self.cancel_button, 34)
+        set_ui_height(self.cancel_button, 36)
         self.cancel_button.clicked.connect(self.reject)
         footer.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.create_button = QPushButton('创建空间', self)
         self.create_button.setObjectName('createProjectSubmitBtn')
-        self.create_button.setFont(navigation_font(13, 400))
+        self.create_button.setFont(navigation_font(13, 600))
         self.create_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        set_ui_height(self.create_button, 34)
+        set_ui_height(self.create_button, 36)
         self.create_button.clicked.connect(self._submit)
         footer.addWidget(self.create_button, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(footer)
@@ -480,41 +498,43 @@ class CreateProjectDialog(GlassDialog):
         hover = theme.token('hover')
         text_selection = theme.token('text_selection')
         danger_ink = theme.token('danger_ink')
-        field_bg = '#1b1b1e' if dark else '#f7f7f7'
-        field_border = '#35353a' if dark else '#dfdfdf'
-        field_focus = '#5c5c64' if dark else '#18181b'
+        field_bg = '#1b1b1e' if dark else '#f7f7f8'
+        field_border = '#35353a' if dark else '#dcdce0'
+        field_focus = '#52525b' if dark else '#a1a1aa'
         submit_bg = '#f4f4f5' if dark else '#18181b'
         submit_hover = '#ffffff' if dark else '#27272a'
         submit_pressed = '#e4e4e7' if dark else '#09090b'
         submit_fg = '#141416' if dark else '#ffffff'
-        theme.apply_stylesheet(self, f'QDialog#createProjectDialog {{ background:{sheet}; border:1px solid {border}; border-radius:16px; }}')
-        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:15px; font-weight:500; }}')
-        field_label_css = f'QLabel {{ background:transparent; color:{ink_soft}; font-size:13px; font-weight:500; }}'
+        muted = theme.token('muted')
+        theme.apply_stylesheet(self, f'QDialog#createProjectDialog {{ background:{sheet}; border:1px solid {border}; border-radius:18px; }}')
+        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:16px; font-weight:600; }}')
+        theme.apply_stylesheet(self.subtitle_label, f'QLabel {{ background:transparent; color:{muted}; font-size:12px; font-weight:400; }}')
+        field_label_css = f'QLabel {{ background:transparent; color:{ink_soft}; font-size:12.5px; font-weight:500; }}'
         theme.apply_stylesheet(self.name_label, field_label_css)
         theme.apply_stylesheet(self.folder_label, field_label_css)
         theme.apply_stylesheet(self.error_label, f'QLabel {{ background:transparent; color:{danger_ink}; font-size:12px; padding-top:8px; }}')
         theme.apply_stylesheet(self.close_button, f'''
-            QPushButton {{ background:transparent; border:0; border-radius:14px; padding:0; }}
+            QPushButton {{ background:transparent; border:0; border-radius:8px; padding:0; }}
             QPushButton:hover {{ background:{hover}; }}
         ''')
         theme.apply_stylesheet(self.name_input, f'''
             QLineEdit {{
                 background:{field_bg}; color:{ink}; border:1px solid {field_border};
-                border-radius:10px; padding:0 12px; font-size:13px;
+                border-radius:10px; padding:0 14px; font-size:13.5px;
                 selection-background-color:{text_selection};
             }}
             QLineEdit:focus {{ border:1px solid {field_focus}; }}
         ''')
         theme.apply_stylesheet(self.cancel_button, f'''
             QPushButton {{
-                background:transparent; color:{ink_soft}; border:0; border-radius:8px; padding:0 14px;
+                background:transparent; color:{ink_soft}; border:1px solid {border}; border-radius:10px; padding:0 16px; font-weight:500;
             }}
             QPushButton:hover {{ background:{hover}; color:{ink}; }}
         ''')
         theme.apply_stylesheet(self.create_button, f'''
             QPushButton {{
-                background:{submit_bg}; color:{submit_fg}; border:0; border-radius:8px;
-                padding:0 18px; font-weight:400;
+                background:{submit_bg}; color:{submit_fg}; border:0; border-radius:10px;
+                padding:0 20px; font-weight:600;
             }}
             QPushButton:hover {{ background:{submit_hover}; }}
             QPushButton:pressed {{ background:{submit_pressed}; }}

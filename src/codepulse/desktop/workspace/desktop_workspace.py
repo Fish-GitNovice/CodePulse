@@ -155,8 +155,8 @@ ICONS = {
                '<path d="M18.4 13.6a6.6 6.6 0 0 1-11.4 2.8l-1.6-1.5"/><path d="M5.4 18.3v-3.4h3.4"/>',
     "changes": '<path d="M6 4v11a4 4 0 0 0 4 4h8M6 9h6a4 4 0 0 1 4 4v6"/><circle cx="6" cy="4" r="2"/><circle cx="18" cy="19" r="2"/>',
     "search": '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
-    "browser": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/>'
-               '<path d="M12 3c2.6 2.7 2.6 15.3 0 18M12 3c-2.6 2.7-2.6 15.3 0 18"/>',
+    "browser": '<g stroke-width="1.5"><circle cx="12" cy="12" r="9.5"/>'
+               '<ellipse cx="12" cy="12" rx="4.2" ry="9.5"/><path d="M2.5 12h19"/></g>',
     "history": '<path d="M3.6 12a8.4 8.4 0 1 0 2.5-6"/><path d="M3.5 4.6V10H9"/>'
                '<path d="M12 7.8v4.6l3.2 1.9"/>',
     "clock": '<circle cx="12" cy="12" r="8.4"/><path d="M12 7.8v4.6l3.2 1.9"/>',
@@ -281,6 +281,17 @@ class WorkspaceEdge(QWidget):
         self._awaiting_rejoin = False
         # 会话列第一次被拖到下限时，指针的横坐标：收起距离从这里开始量。
         self._collapse_origin = None
+        self._hovered = False
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
@@ -298,6 +309,7 @@ class WorkspaceEdge(QWidget):
         # The splitter handle disappears when the conversation is hidden.
         # Keep the grab on this edge, which stays visible during the snap.
         self.grabMouse()
+        self.update()
         event.accept()
 
     def mouseMoveEvent(self, event):
@@ -402,9 +414,11 @@ class WorkspaceEdge(QWidget):
         self._collapse_origin = None
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
+        self.update()
 
     def event(self, event):
         if event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.Hide):
+            self._hovered = False
             self._end_drag()
         return super().event(event)
 
@@ -414,8 +428,20 @@ class WorkspaceEdge(QWidget):
             # 弧线自己收边。这条 1px 竖线要是照旧画到顶，就会从圆角缺口里直挺挺
             # 戳出来，跟弧线拼成"一条直线 + 一段弧"——用户看到的就是"多了条线"。
             top = WORKSPACE_CORNER_RADIUS if theme.animation_enabled() else 0
-            painter.fillRect(QRectF(0, top, 1 / self.devicePixelRatioF(),
-                                    max(0.0, self.height() - top)),
+            span = max(0.0, self.height() - top)
+            dragging = self._drag_x is not None
+            if self._hovered or dragging:
+                dark = theme.is_dark()
+                if dark:
+                    glow = QColor(255, 255, 255, 42 if dragging else 26)
+                    core = QColor(255, 255, 255, 210 if dragging else 155)
+                else:
+                    glow = QColor(0, 0, 0, 26 if dragging else 18)
+                    core = QColor(0, 0, 0, 140 if dragging else 96)
+                painter.fillRect(QRectF(0, top, 4.0, span), glow)
+                painter.fillRect(QRectF(0, top, 2.0, span), core)
+                return
+            painter.fillRect(QRectF(0, top, 1 / self.devicePixelRatioF(), span),
                              theme.token_color("sidebar_border"))
 
 
