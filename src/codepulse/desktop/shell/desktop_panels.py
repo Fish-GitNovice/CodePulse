@@ -104,130 +104,323 @@ def row_label(text: str, *, muted: bool = False, wrap: bool = False, size: int =
     return label
 
 
-class ContextPopup(QWidget):
-    """One-line context tooltip, painted in the window's native backing store."""
+def _format_compact_tokens(n: int) -> str:
+    n = max(0, int(n))
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
 
-    RADIUS = 7
-    TAIL = 4
+
+class _SegmentedBar(QWidget):
+    """圆角彩色分段进度条，用于上下文构成与缓存命中可视化。"""
+
+    def __init__(self, parent=None, height: int = 6):
+        super().__init__(parent)
+        self._segments: list[tuple[float, QColor]] = []
+        self.setFixedHeight(height)
+
+    def set_segments(self, segments: list[tuple[float, QColor]]) -> None:
+        self._segments = [(max(0.0, float(r)), c) for r, c in segments if r > 0]
+        self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(self.rect())
+            radius = rect.height() / 2.0
+            clip = QPainterPath()
+            clip.addRoundedRect(rect, radius, radius)
+            painter.setClipPath(clip)
+            track = QColor(255, 255, 255, 18) if theme.is_dark() else QColor(0, 0, 0, 14)
+            painter.fillRect(rect, track)
+            x = rect.left()
+            gap = 1.5
+            for idx, (ratio, colour) in enumerate(self._segments):
+                seg_w = rect.width() * min(1.0, ratio)
+                if seg_w < 2.0:
+                    seg_w = 2.0
+                if x >= rect.right():
+                    break
+                draw_w = min(seg_w, rect.right() - x)
+                if idx > 0 and x + gap < rect.right():
+                    x += gap
+                    draw_w = max(1.0, min(seg_w, rect.right() - x))
+                painter.fillRect(QRectF(x, rect.top(), draw_w, rect.height()), colour)
+                x += draw_w
+
+
+def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tuple[str, int, str, bool]], list[tuple[str, int, str]]]:
+    """按 CodePulse 真实 Message 结构与缓存统计拆分上下文窗口构成。"""
+    conversation = getattr(window, "conversation", None)
+    history = getattr(conversation, "history", None) or []
+    text_u = 0
+    thinking_u = 0
+    tool_u = 0
+    attach_u = 0
+    if history:
+        try:
+            import json
+            from codepulse.conversation import text_units
+            for msg in history:
+                text_u += text_units(getattr(msg, "content", "") or "")
+                attach_u += text_units(getattr(msg, "attachment_context", "") or "")
+                attach_u += len(getattr(msg, "images", None) or ()) * 1_500
+                for tu in getattr(msg, "tool_uses", None) or ():
+                    tool_u += text_units(json.dumps(getattr(tu, "input", {}), ensure_ascii=False))
+                for tr in getattr(msg, "tool_results", None) or ():
+                    tool_u += text_units(getattr(tr, "content", "") or "") + (1_500 if getattr(tr, "image", None) else 0)
+                for tb in getattr(msg, "thinking_blocks", None) or ():
+                    thinking_u += text_units(getattr(tb, "thinking", "") or "") + text_units(getattr(tb, "signature", "") or "")
+        except Exception:
+            text_u = used
+
+    anchor_overhead = max(0, int(getattr(conversation, "_anchor_overhead_tokens", 0) or 0))
+    parts_sum = text_u + thinking_u + tool_u + attach_u + anchor_overhead
+
+    if used <= 0:
+        text_t = thinking_t = tool_t = attach_t = overhead_t = 0
+    elif parts_sum <= 0:
+        text_t = thinking_t = tool_t = attach_t = 0
+        overhead_t = used
+    elif parts_sum > used:
+        scale = used / parts_sum
+        text_t = round(text_u * scale)
+        thinking_t = round(thinking_u * scale)
+        tool_t = round(tool_u * scale)
+        attach_t = round(attach_u * scale)
+        overhead_t = max(0, used - text_t - thinking_t - tool_t - attach_t)
+    else:
+        text_t = text_u
+        thinking_t = thinking_u
+        tool_t = tool_u
+        attach_t = attach_u
+        overhead_t = max(0, used - (text_u + thinking_u + tool_u + attach_u))
+
+    remaining = max(0, window_tokens - used)
+    rows: list[tuple[str, int, str, bool]] = [
+        ("对话消息", text_t, "#5B8DEF", False),
+        ("思考过程", thinking_t, "#9B7EDE", False),
+        ("工具调用与结果", tool_t, "#E69B5C", False),
+        ("附件与图片", attach_t, "#56B89A", False),
+        ("系统提示与工具定义", overhead_t, "#7E8A9A", False),
+        ("剩余空间", remaining, "", True),
+    ]
+
+    cache_read = max(0, int(getattr(window, "cache_read_tokens", 0) or 0))
+    incoming = max(0, int(getattr(window, "total_input_tokens", 0) or 0))
+    cache_rows: list[tuple[str, int, str]] = []
+    if cache_read > 0 or incoming > 0:
+        cache_rows = [
+            ("缓存复用上下文", cache_read, "#5B8DEF"),
+            ("非缓存输入", incoming, "#E69B5C"),
+        ]
+    return rows, cache_rows
+
+
+class ContextPopup(QWidget):
+    """上下文窗口分解浮层卡片（对标现代上下文明细视图）。"""
+
+    RADIUS = 14
+    TAIL = 0
+    CARD_WIDTH = 296
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setVisible(False)
         self._tip_x = 0
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(7, 4, 7, 8)
-        self.usage = _card_label(12, TOOLTIP_FG)
-        self.usage.setFont(text_font(12))
+        self.setFixedWidth(self.CARD_WIDTH)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        self._title = QLabel("上下文窗口", self)
+        root.addWidget(self._title)
+
+        summary = QHBoxLayout()
+        summary.setContentsMargins(0, 0, 0, 0)
+        summary.setSpacing(8)
+        self.usage = QLabel("", self)
         self.usage.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.usage)
+        self._fraction = QLabel("", self)
+        self._fraction.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        summary.addWidget(self.usage, 1)
+        summary.addWidget(self._fraction)
+        root.addLayout(summary)
+
+        self._main_bar = _SegmentedBar(self, height=6)
+        root.addWidget(self._main_bar)
+
+        self._rows_box = QVBoxLayout()
+        self._rows_box.setContentsMargins(0, 2, 0, 0)
+        self._rows_box.setSpacing(7)
+        root.addLayout(self._rows_box)
+
+        self._cache_divider = QFrame(self)
+        self._cache_divider.setFixedHeight(1)
+        root.addWidget(self._cache_divider)
+
+        self._cache_bar = _SegmentedBar(self, height=6)
+        root.addWidget(self._cache_bar)
+
+        self._cache_rows_box = QVBoxLayout()
+        self._cache_rows_box.setContentsMargins(0, 2, 0, 0)
+        self._cache_rows_box.setSpacing(6)
+        root.addLayout(self._cache_rows_box)
+
+        self._row_widgets: list[QWidget] = []
+        self._cache_widgets: list[QWidget] = []
         self._sync_ink()
 
-    def set_values(self, used: int, window_tokens: int, threshold: int, hit: int, show_usage: bool = True) -> None:
-        """一行上下文用量气泡。
+    def _clear_box(self, box: QVBoxLayout, store: list[QWidget]) -> None:
+        while store:
+            w = store.pop()
+            box.removeWidget(w)
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
 
-        `show_usage` 是设置里的「显示用量」开关（`Preferences.show_usage`）。此前这个
-        参数收下就扔了——勾掉开关气泡一个字都不变，等于设置项失效。开启时补上具体
-        token 数与缓存命中率，关闭时只留百分比。
-        `threshold` 是自动压缩的触发点，越过它就在同一行末尾标出来。
+    def _make_metric_row(self, name: str, tokens: int, pct: float, colour: str,
+                         *, is_remaining: bool = False, dot_round: bool = False,
+                         show_tokens: bool = True) -> QWidget:
+        row = QWidget(self)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
-        `used == 0` 的分支只是兜底：空会话下 `ContextRing.show_popup` 根本不会弹
-        气泡（见那里的说明），生产路径不会再拿 0 用量进这里。真有人直接调
-        `set_values(0, …)` 时仍不能渲染 `0.0% · 0 / 200.0K` —— 百分比与分数说的
-        是同一件事，"上下文已使用 0"本身也自相矛盾，只报窗口容量。
-        """
+        swatch = QFrame(row)
+        swatch.setFixedSize(9, 9)
+        radius = 4 if dot_round else 2
+        if is_remaining:
+            bg = "#34343A" if theme.is_dark() else "#E4E4E7"
+            swatch.setStyleSheet(f"background:{bg}; border:none; border-radius:{radius}px;")
+        else:
+            swatch.setStyleSheet(f"background:{colour}; border:none; border-radius:{radius}px;")
+        layout.addWidget(swatch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        ink = theme.token("ink")
+        muted = theme.token("muted")
+        font_css = typography.font_css()
+
+        lbl = QLabel(name, row)
+        lbl.setStyleSheet(f"background:transparent; border:none; color:{ink}; font-size:12.5px; font-weight:400; font-family:{font_css};")
+        layout.addWidget(lbl, 1)
+
+        if show_tokens:
+            tok = QLabel(_format_compact_tokens(tokens), row)
+            tok.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            tok.setStyleSheet(f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:400; font-family:{font_css};")
+            layout.addWidget(tok)
+
+        pct_lbl = QLabel(f"{pct:.1f}%", row)
+        pct_lbl.setFixedWidth(44)
+        pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        pct_lbl.setStyleSheet(f"background:transparent; border:none; color:{ink}; font-size:12px; font-weight:500; font-family:{font_css};")
+        layout.addWidget(pct_lbl)
+        return row
+
+    def set_values(self, used: int, window_tokens: int, threshold: int, hit: int,
+                   show_usage: bool = True, *, breakdown=None, cache_stats=None) -> None:
         used = max(0, int(used))
-        window_tokens = int(window_tokens)
-        total_text = f"{window_tokens/1000:.1f}K" if window_tokens >= 1000 else str(window_tokens)
+        window_tokens = max(1, int(window_tokens))
+        percent = used / window_tokens * 100
+        self._sync_ink()
+
         if used <= 0:
-            self.usage.setText(f"上下文尚未使用 · 窗口 {total_text}" if show_usage
-                               else "上下文尚未使用")
-            self.adjustSize()
-            return
-        percent = used / window_tokens * 100 if window_tokens > 0 else 0
-        if not show_usage:
-            self.usage.setText(f"{percent:.1f}% 上下文已使用")
-            self.adjustSize()
-            return
-        used_text = f"{used/1000:.1f}K" if used >= 1000 else str(used)
-        parts = [f"{percent:.1f}% · {used_text} / {total_text} 上下文已使用"]
-        if hit:
-            parts.append(f"缓存命中 {hit}%")
-        if threshold and used >= threshold:
-            parts.append("已达压缩阈值")
-        self.usage.setText(" · ".join(parts))
+            self.usage.setText("上下文尚未使用")
+            self._fraction.setText(_format_compact_tokens(window_tokens) if show_usage else "")
+        else:
+            suffix = " · 已达压缩阈值" if (threshold and used >= threshold) else ""
+            self.usage.setText(f"已使用 {percent:.1f}%{suffix}")
+            self._fraction.setText(
+                f"{_format_compact_tokens(used)} / {_format_compact_tokens(window_tokens)}" if show_usage else ""
+            )
+
+        if breakdown is None:
+            breakdown = [
+                ("上下文消息", used, "#2563eb", False),
+                ("剩余空间", max(0, window_tokens - used), "", True),
+            ] if used > 0 else [("剩余空间", window_tokens, "", True)]
+
+        self._clear_box(self._rows_box, self._row_widgets)
+        segments: list[tuple[float, QColor]] = []
+        for name, tokens, colour, is_rem in breakdown:
+            pct = tokens / window_tokens * 100
+            if not is_rem and tokens > 0:
+                segments.append((tokens / window_tokens, QColor(colour)))
+            w = self._make_metric_row(name, tokens, pct, colour, is_remaining=is_rem, show_tokens=show_usage)
+            self._rows_box.addWidget(w)
+            self._row_widgets.append(w)
+        self._main_bar.set_segments(segments)
+
+        self._clear_box(self._cache_rows_box, self._cache_widgets)
+        has_cache = bool(cache_stats) and show_usage
+        self._cache_divider.setVisible(has_cache)
+        self._cache_bar.setVisible(has_cache)
+        if has_cache:
+            total_cache_io = sum(t for _, t, _ in cache_stats) or 1
+            c_segs: list[tuple[float, QColor]] = []
+            for name, tokens, colour in cache_stats:
+                pct = tokens / total_cache_io * 100
+                if tokens > 0:
+                    c_segs.append((tokens / total_cache_io, QColor(colour)))
+                w = self._make_metric_row(name, tokens, pct, colour, dot_round=True, show_tokens=True)
+                self._cache_rows_box.addWidget(w)
+                self._cache_widgets.append(w)
+            self._cache_bar.set_segments(c_segs)
+
         self.adjustSize()
 
     def show_at(self, anchor: QPoint) -> None:
-        """Anchor the triangle to the ring's top center; clamp to the window.
-
-        `anchor` 是圆环**可见外沿**的上沿中点（不是控件矩形上沿——折叠态圆环在
-        控件里内缩 4.5px，按控件矩形定位会让三角尖端悬空 9px，指不到圈上）。
-        尖端压进圆环 1px，避免 150% 缩放下取整后剩一条缝。
-        """
         self.adjustSize()
         self._sync_ink()
         window = self.parentWidget()
-        x = anchor.x() - self.width()//2
-        y = anchor.y() - self.height() + 1
+        x = anchor.x() - self.width() // 2
+        y = anchor.y() - self.height() - 10
         if window is not None:
             x = max(8, min(x, window.width() - self.width() - 8))
             y = max(8, y)
         self.move(x, y)
-        self._tip_x = max(11, min(self.width()-11, anchor.x()-x))
+        self._tip_x = max(11, min(self.width() - 11, anchor.x() - x))
         self.update()
         self.raise_()
         self.show()
 
-    def _bubble_path(self) -> QPainterPath:
-        """气泡轮廓：圆角矩形 + 底部小三角，合成**一条**路径。
-
-        合成一条是为了描边不断开——分开画的话三角根部和圆角底边之间会留缝，
-        在玻璃档下（半透明 + 发丝边）缝里透出的壁纸比别处亮，正好被看见。
-        """
-        body_bottom = self.height() - self.TAIL
-        shape = QPainterPath()
-        shape.addRoundedRect(QRectF(0, 0, self.width(), body_bottom),
-                             self.RADIUS, self.RADIUS)
-        triangle = QPainterPath()
-        triangle.moveTo(self._tip_x - self.TAIL, body_bottom - 1)
-        triangle.lineTo(self._tip_x, self.height())
-        triangle.lineTo(self._tip_x + self.TAIL, body_bottom - 1)
-        triangle.closeSubpath()
-        return shape.united(triangle)
-
     def _sync_ink(self) -> None:
-        """文字色跟着材质走：玻璃档用墨色，静态档沿用原生提示气泡同款前景色。"""
-        glass = theme.animation_enabled()
-        colour = theme.token_color("ink") if glass else QColor(TOOLTIP_FG)
-        style = ("background: transparent; border: none;"
-                 f" color: {colour.name()}; font-size: 12px; font-weight: 500;"
-                 f" font-family: {typography.font_css()};")
-        if self.usage.styleSheet() != style:
-            self.usage.setStyleSheet(style)
+        ink = theme.token("ink")
+        muted = theme.token("muted")
+        border = theme.token("border")
+        font_css = typography.font_css()
+        self._title.setStyleSheet(
+            f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:500; font-family:{font_css};"
+        )
+        self.usage.setStyleSheet(
+            f"background:transparent; border:none; color:{ink}; font-size:13px; font-weight:600; font-family:{font_css};"
+        )
+        self._fraction.setStyleSheet(
+            f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:400; font-family:{font_css};"
+        )
+        self._cache_divider.setStyleSheet(f"background:{border}; border:none;")
 
     def paintEvent(self, event):
-        # 换档只改一次样式表（相等就跳过），所以放在画之前对齐也不会每帧重排；
-        # 放在 painter 之外是怕重排把这一帧的绘制状态打断。
-        self._sync_ink()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            bubble = self._bubble_path()
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            path = QPainterPath()
+            path.addRoundedRect(rect, self.RADIUS, self.RADIUS)
             if theme.animation_enabled():
-                # 动态壁纸档：跟输入栏、候选卡、菜单同一层玻璃——采样身后的壁纸、
-                # 铺一层淡染、压一道发丝边。原先这里写死 `#3f3f3f`，透明主题下
-                # 就是一块不透光的灰板，跟整窗材质对不上。
-                theme.paint_animation_backdrop(
-                    self, painter, QRectF(0, 0, self.width(), self.height() - self.TAIL),
-                    self.RADIUS, path=bubble)
+                theme.paint_animation_backdrop(self, painter, rect, self.RADIUS, path=path)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.animation_surface_color())
-                painter.drawPath(bubble)
+                painter.drawPath(path)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(theme.outline_pen(theme.token_color("border_strong")))
-                painter.drawPath(bubble)
+                painter.drawPath(path)
                 return
-            painter.fillPath(bubble, theme.color(TOOLTIP_BG))
+            painter.setBrush(theme.token_color("sheet"))
+            painter.setPen(theme.outline_pen(theme.token_color("border")))
+            painter.drawPath(path)
 
 
 def _card_label(size: int, colour: str) -> QLabel:
@@ -324,8 +517,28 @@ class ContextRing(QWidget):
         self.setAccessibleDescription(self.accessibleDescription() +
             f"（{tokens_text(self.used)} / {tokens_text(self.window_tokens)}）"
         )
+        self._sync_capsule_width()
         if repaint:
             self.update()
+
+    def _percent_text(self) -> str:
+        if self.used <= 0 or not self.window_tokens:
+            return ""
+        return f"{self.used / self.window_tokens * 100:.1f}%"
+
+    def _sync_capsule_width(self) -> None:
+        text = self._percent_text()
+        if not text:
+            if self.width() != self.DIAMETER or self.height() != self.DIAMETER:
+                self.setFixedSize(self.DIAMETER, self.DIAMETER)
+            return
+        from codepulse.desktop.theme.desktop_typography import control_font
+        font = control_font(12.5)
+        metrics = QFontMetricsF(font, self)
+        h = 26
+        w = int(round(10 + 13 + 7 + metrics.horizontalAdvance(text) + 10))
+        if self.width() != w or self.height() != h:
+            self.setFixedSize(w, h)
 
     def _sync_conversation(self) -> None:
         """会话对象被换掉时，先把读数重新称一遍再画。
@@ -359,8 +572,14 @@ class ContextRing(QWidget):
         return theme.token_color("accent")
 
     def _ring_geometry(self) -> tuple[QRectF, float]:
-        """圆环的绘制矩形与线宽；折叠态随模型名的字身一起下沉。"""
+        """圆环的绘制矩形与线宽；有百分比文字时靠左居中绘制。"""
         compact = bool(self.property("composerCompact"))
+        text = self._percent_text()
+        if text:
+            stroke = 2.2
+            d = 13.0
+            y = (self.height() - d) / 2.0
+            return QRectF(10.0, y, d, d), stroke
         stroke = 1.5 if compact else self.STROKE
         inset = 4.5 if compact else stroke / 2 + .5
         rect = QRectF(inset, inset, self.width() - 2 * inset, self.height() - 2 * inset)
@@ -377,52 +596,72 @@ class ContextRing(QWidget):
     def _paint_ring(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            text = self._percent_text()
+            dark = theme.is_dark()
+            hovered = self.underMouse()
+            if text and hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                pill_bg = QColor(255, 255, 255, 20) if dark else QColor(0, 0, 0, 14)
+                painter.setBrush(pill_bg)
+                painter.drawRoundedRect(QRectF(self.rect()), self.height() / 2.0, self.height() / 2.0)
             rect, stroke = self._ring_geometry()
-            pen = QPen(theme.token_color("border"), stroke)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            track_color = QColor(255, 255, 255, 42 if not hovered else 56) if dark else QColor(0, 0, 0, 34 if not hovered else 46)
+            pen = QPen(track_color, stroke)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap if text else Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.drawArc(rect, 90 * 16, -360 * 16)
             ratio = self.ratio()
+            fg_color = theme.token_color("ink" if hovered else "muted")
             if ratio > 0:
-                pen.setColor(self._colour())
+                arc_color = fg_color if (text and self.used < self.threshold * 0.8) else self._colour()
+                pen.setColor(arc_color)
                 painter.setPen(pen)
                 painter.drawArc(rect, 90 * 16, -int(360 * 16 * ratio))
+            if text:
+                from codepulse.desktop.theme.desktop_typography import control_font
+                font = control_font(12.5)
+                font.setWeight(font.Weight.Medium)
+                painter.setFont(font)
+                painter.setPen(fg_color)
+                text_rect = QRectF(rect.right() + 7.0, 0.0, self.width() - rect.right() - 10.0, float(self.height()))
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
 
     # ── 悬停卡片 ──────────────────────────────────────────────
     def show_popup(self):
-        """悬停圆环弹一行用量气泡；**空会话不弹**。
-
-        还没发过任何消息时，这枚气泡只有一句"上下文尚未使用 · 窗口 200.0K"：
-        新任务页面上既没有上下文可言，也没人会为了看一个常量去悬停——它只会在
-        鼠标划过输入栏时凭空冒出来打断视线（用户截图否掉的就是这一下）。所以
-        用量为 0 时连气泡都不弹，圆环照旧留在原位（隐掉会让模型名横向跳动）。
-        """
+        """悬停圆环弹上下文窗口分解卡片；空会话不弹。"""
+        from codepulse.desktop.theme.desktop_tooltip import hide_active_tooltip
+        hide_active_tooltip()
         self.refresh()
         if self.used <= 0:
             self.hide_popup()
             return
-        self.popup.set_values(self.used, self.window_tokens, self.threshold, self.hit,
-                              getattr(self.app_window, "show_usage", True))
-        # 锚点取**可见圆环**的上沿：折叠态圆环内缩 4.5px、线宽 1.5px，按控件
-        # 矩形定位气泡会离圈 9px，三角看起来悬在半空。
-        rect, stroke = self._ring_geometry()
+        breakdown, cache_stats = _context_breakdown(self.app_window, self.used, self.window_tokens)
+        self.popup.set_values(
+            self.used, self.window_tokens, self.threshold, self.hit,
+            getattr(self.app_window, "show_usage", True),
+            breakdown=breakdown,
+            cache_stats=cache_stats,
+        )
         self.popup.show_at(self.mapTo(
             self.app_window,
-            QPoint(self.width() // 2, int(round(rect.top() - stroke / 2))),
+            QPoint(self.width() // 2, 0),
         ))
 
     def hide_popup(self):
+        rect = self.popup.geometry()
         self.popup.hide()
+        parent = self.popup.parentWidget()
+        if parent is not None:
+            parent.update(rect)
 
     def enterEvent(self, event):
-        # 悬停圆环弹**一行气泡**（"0.6% · 713 / 128.0K 上下文已使用"），不弹大卡——
-        # 大卡（侧栏服务卡：账号·模型 / 输入输出 / 链接）已被用户要求去掉。
-        # 空会话（还没发过消息）连这一行都不弹，见 `show_popup`。
         self.show_popup()
+        self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self.hide_popup()
+        self.update()
         super().leaveEvent(event)
 
     def hideEvent(self, event):
@@ -435,7 +674,8 @@ class ContextRing(QWidget):
 
     def event(self, event):
         if event.type() == QEvent.Type.ToolTip:
-            QToolTip.hideText()
+            from codepulse.desktop.theme.desktop_tooltip import hide_active_tooltip
+            hide_active_tooltip()
             return True
         return super().event(event)
 

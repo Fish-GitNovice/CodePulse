@@ -399,6 +399,9 @@ class _TooltipStyle(QObject):
         if kind not in _TIP_WATCH_EVENTS or not isinstance(watched, QWidget):
             return False
         if kind == QEvent.Type.ToolTip:
+            if not watched.toolTip() and not hasattr(watched, "tabToolTip") and not hasattr(watched, "itemAt"):
+                self.hide_active()
+                return False
             self._anchor = watched
             self._anchor_pos = QPoint(event.pos()) if hasattr(event, "pos") else None
             # 同一控件内不同子项（例如两枚都叫「新标签页」的页签）文案相同时，
@@ -505,6 +508,44 @@ class _TooltipStyle(QObject):
             return
         if tip.pos() != position:
             tip.move(position)
+
+    def hide_active(self) -> None:
+        """立刻关闭活跃的原生提示窗口，绕过 QToolTip.hideText() 的 300ms 延迟。"""
+        self._anchor = None
+        self._anchor_pos = None
+        tip = self._active_tip
+        self._active_tip = None
+        if tip is not None:
+            try:
+                tip.hide()
+            except RuntimeError:
+                pass
+        app = QApplication.instance()
+        if app is not None:
+            for widget in app.topLevelWidgets():
+                try:
+                    if widget.windowType() == Qt.WindowType.ToolTip and widget.isVisible():
+                        widget.hide()
+                except RuntimeError:
+                    pass
+        QToolTip.hideText()
+
+
+def hide_active_tooltip(app=None) -> None:
+    """立即隐藏当前任何可见的 Qt ToolTip 气泡（用于弹出自定义浮层前清场）。"""
+    application = app if app is not None else QApplication.instance()
+    guard = getattr(application, "_codepulse_tooltips", None) if application is not None else None
+    if guard is not None:
+        guard.hide_active()
+        return
+    if application is not None:
+        for widget in application.topLevelWidgets():
+            try:
+                if widget.windowType() == Qt.WindowType.ToolTip and widget.isVisible():
+                    widget.hide()
+            except RuntimeError:
+                pass
+    QToolTip.hideText()
 
 
 def configure_tooltips():
