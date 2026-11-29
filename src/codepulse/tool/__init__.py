@@ -193,12 +193,15 @@ class Registry:
         schema = tool.parameters
         validators, SchemaError, SchemaRegistry = _validation()
         try:
-            encoded = json.dumps(schema, sort_keys=True)
             cached = self._validators.get(name)
-            if cached is None or cached[0] != encoded:
-                validator_type = validators.validator_for(schema)
-                validator_type.check_schema(schema)
-                cached = (encoded, validator_type(schema, registry=SchemaRegistry()))
+            if cached is None or cached[2] is not schema:
+                encoded = json.dumps(schema, sort_keys=True)
+                if cached is None or cached[0] != encoded:
+                    validator_type = validators.validator_for(schema)
+                    validator_type.check_schema(schema)
+                    cached = (encoded, validator_type(schema, registry=SchemaRegistry()), schema)
+                else:
+                    cached = (cached[0], cached[1], schema)
                 self._validators[name] = cached
             error = next(cached[1].iter_errors(args), None)
             if error is not None:

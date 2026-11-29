@@ -724,7 +724,9 @@ class DesktopConversationView:
                                 suppress_footer=True,
                             )
                             if record is not None:
+                                from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
                                 _row.set_images(record.images)
+                                _row.set_files(extract_attached_file_paths(record.attachment_context))
                         else:
                             _row.history_index = _index
                             _row.suppress_footer = True
@@ -2241,7 +2243,9 @@ class DesktopConversationView:
                                           clarification_reply=clarification_reply)
                 if len(message.content) > ASSISTANT_PREVIEW_CHARS:
                     row.set_body_preview(message.content)
+                from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
                 row.set_images(message.images)
+                row.set_files(extract_attached_file_paths(message.attachment_context))
             elif message.role == "assistant":
                 from codepulse.agent import CANCELLED_NOTICE, ERROR_NOTICE
                 cancelled_notices = {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}

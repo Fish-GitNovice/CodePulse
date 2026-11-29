@@ -693,13 +693,13 @@ class MessageNavigator(QWidget):
             for index in range(len(self._entries)):
                 middle = index * self._spacing + self._spacing / 2
                 if index == self._active:
-                    painter.setBrush(theme.token_color("ink" if theme.is_dark() else "ink_soft"))
+                    painter.setBrush(theme.token_color("ink"))
                     width = NAV_DASH_ACTIVE_W
                 elif self._rail_hovered and index == self._hovered:
                     painter.setBrush(theme.token_color("muted"))
                     width = NAV_DASH_HOVER_W
                 else:
-                    painter.setBrush(theme.token_color("border_strong" if theme.is_dark() else "line_strong"))
+                    painter.setBrush(theme.token_color("border_strong"))
                     width = NAV_DASH_W
                 # Keep the right edge fixed as a hovered dash grows leftward.
                 left = self.width() - NAV_DASH_RIGHT_INSET - width

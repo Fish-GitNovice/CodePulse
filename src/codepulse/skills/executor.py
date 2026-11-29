@@ -103,15 +103,16 @@ class Executor:
 
     async def _run_fork(self, ui: "UI", skill: Skill, rendered: str) -> None:
         ui.lock_input()
+        fork_provider: Provider | None = None
         try:
             if self._make_checkpoint is not None:
                 await self._make_checkpoint(f"/skill {skill.meta.name}")
+            fork_provider = self._provider_for(skill)
             conversation = Conversation()
             context_mode = skill.meta.fork_context
             if context_mode in {"recent", "full"}:
                 if context_mode == "full":
-                    provider = self._provider_for(skill)
-                    summary = await ContextManager(provider, new_session_runtime(ui.cwd())).request_summary(
+                    summary = await ContextManager(fork_provider, new_session_runtime(ui.cwd())).request_summary(
                         ui.recent_messages(10_000)
                     )
                     conversation.add_user(f"<context-summary>\n{summary}\n</context-summary>")
@@ -125,7 +126,7 @@ class Executor:
             try:
                 final_text = await launch_fork(
                     ForkLaunchOpts(
-                        provider=self._provider_for(skill),
+                        provider=fork_provider,
                         registry=self.registry,
                         conversation=conversation,
                         allowed_tools=skill.meta.allowed_tools or None,
@@ -160,6 +161,16 @@ class Executor:
         except Exception as exc:
             await ui.append_assistant_message(f"[skill {skill.meta.name} failed: {exc}]")
         finally:
+            if fork_provider is not None:
+                client = getattr(fork_provider, "_client", None)
+                close = getattr(fork_provider, "close", None) or getattr(client, "close", None)
+                if callable(close):
+                    try:
+                        res = close()
+                        if hasattr(res, "__await__"):
+                            await res
+                    except Exception:
+                        pass
             ui.unlock_input()
 
     def _provider_for(self, skill: Skill) -> Provider:

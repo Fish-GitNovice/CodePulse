@@ -281,3 +281,54 @@ def test_oversized_document_is_rejected_before_reading(window, tmp_path):
     assert '32 MB' in window.status.text()
     with pytest.raises(ValueError, match='32 MB'):
         read_document(path)
+
+
+def test_sent_and_restored_user_messages_render_attached_file_cards(window, tmp_path, monkeypatch):
+    from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    doc_path = word(tmp_path / '实训报告.docx')
+    pdf_path = pdf(tmp_path / '接口规范.pdf')
+
+    # Parser handles prefixed context, raw JSON, and extra surrounding sections.
+    raw = json.dumps([{'path': str(doc_path), 'content': 'a'}, {'path': str(pdf_path), 'content': 'b'}],
+                     ensure_ascii=False)
+    assert extract_attached_file_paths(raw) == [str(doc_path), str(pdf_path)]
+    assert extract_attached_file_paths(f'前置说明\n\n用户添加的文件：\n{raw}\n\n补充说明') == [
+        str(doc_path), str(pdf_path)
+    ]
+    assert extract_attached_file_paths('') == []
+    assert extract_attached_file_paths('not json at all') == []
+
+    # Live send renders file cards right above the user bubble without remove buttons.
+    window.input.setPlainText('帮我完成一下，图片要本地截图，身份信息不用填写')
+    drop(window, [doc_path, pdf_path])
+    wait_until(lambda: not window._document_imports.pending_paths())
+    monkeypatch.setattr(window, '_launch_turn', lambda: None)
+    window.send()
+
+    user_rows = [row for row in window.transcript.messages if row.role == 'user']
+    assert len(user_rows) == 1
+    sent_row = user_rows[0]
+    expected_paths = {str(doc_path.resolve()), str(pdf_path.resolve())}
+    assert sent_row.file_strip is not None
+    assert {str(card._path) for card in sent_row.file_cards} == expected_paths
+    assert all(card.remove_button is None for card in sent_row.file_cards)
+
+    # Theme switch refreshes sent file card labels cleanly.
+    theme.set_theme('light')
+    sent_row.apply_appearance(window.preferences)
+    assert theme.token('ink') in sent_row.file_cards[0].name_label.styleSheet()
+    theme.set_theme('dark')
+    sent_row.apply_appearance(window.preferences)
+    assert theme.token('ink') in sent_row.file_cards[0].name_label.styleSheet()
+
+    # Restoring the persisted session also renders the attached file cards.
+    save_session(str(window.project), window.session_id, window.conversation)
+    _, restored = load_session(str(window.project), window.session_id)
+    window.conversation = restored
+    window._render_conversation()
+    restored_rows = [row for row in window.transcript.messages if row.role == 'user']
+    assert len(restored_rows) == 1
+    assert restored_rows[0].file_strip is not None
+    assert {str(card._path) for card in restored_rows[0].file_cards} == expected_paths

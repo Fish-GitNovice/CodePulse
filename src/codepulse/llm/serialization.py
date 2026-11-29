@@ -12,8 +12,14 @@ import json
 import hashlib
 from collections import Counter
 from dataclasses import replace
+from functools import lru_cache
 
 from . import ImageBlock, Message, ToolResultBlock
+
+
+@lru_cache(maxsize=256)
+def _fingerprint_url(url: str) -> bytes:
+    return hashlib.sha256(url.encode('utf-8')).digest()
 
 
 def _data_url(image: ImageBlock) -> str:
@@ -33,10 +39,7 @@ def image_payload_counts(messages: list[Message], payload: object) -> dict[str, 
     if not attached and not tools:
         return counts
 
-    def fingerprint(url: str) -> bytes:
-        return hashlib.sha256(url.encode('utf-8')).digest()
-
-    expected = Counter(fingerprint(_data_url(image)) for image in [*attached, *tools])
+    expected = Counter(_fingerprint_url(_data_url(image)) for image in [*attached, *tools])
     actual: Counter[bytes] = Counter()
 
     def visit(value: object) -> None:
@@ -55,7 +58,7 @@ def image_payload_counts(messages: list[Message], payload: object) -> dict[str, 
                 if source.get('type') == 'base64':
                     url = f"data:{source.get('media_type', '')};base64,{source.get('data', '')}"
             if isinstance(url, str) and url:
-                actual[fingerprint(url)] += 1
+                actual[_fingerprint_url(url)] += 1
             visit(value.get('content'))
             visit(value.get('output'))
 

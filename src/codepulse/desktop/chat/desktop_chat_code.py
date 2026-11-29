@@ -1003,23 +1003,91 @@ class CodeCardMixin:
         caches[key] = (document, revision, runs)
         return runs
 
-    def _fence_blocks(self, *, include_open=False):
-        """从 markdown 源里取出 ``` 围栏的 (语言, 内容行)，按出现顺序返回。
+    def _scan_fence_state(self):
+        """增量扫描 `_md_text` 的围栏代码块，返回 `(closed_blocks, open_block)`。
 
-        流式期间每帧都会调用（_style_markdown 与 _refresh_code_overlays 各一
-        次），而 sealed 源一旦封存就不再改动、_md_text 只追加——长度不变内容
-        就不变，所以按长度做备忘，避免每帧对全文重新 splitlines。
+        流式期间每帧都会连续问 `include_open=True` 和 `include_open=False`（见
+        `_framed_code_blocks`），早前单槽缓存互相踢出导致每帧重扫全文两遍。
+        同时 `_md_text` 在流式期只向尾部追加：把最后一个换行符之前的完整行状态
+        记下来，下次只扫新增的完整行，把 O(n²) 的全文 `splitlines + fullmatch`
+        降成 O(增量)。
         """
-        key = (include_open, len(self._md_text),
-               tuple(len(source) for source in self._sealed_md_sources))
-        cache = getattr(self, "_fence_blocks_cache", None)
-        if cache is not None and cache[0] == key:
-            return cache[1]
-        blocks = []
-        for source in [*self._sealed_md_sources, self._md_text]:
-            blocks.extend(fence_blocks(source, include_open=include_open))
-        self._fence_blocks_cache = (key, blocks)
-        return blocks
+        from codepulse.stream_markdown import FENCE, _fence_closer
+
+        sealed_sources = self._sealed_md_sources
+        sealed_key = tuple(len(source) for source in sealed_sources)
+        sealed_cache = getattr(self, "_sealed_fence_cache", None)
+        if sealed_cache is None or sealed_cache[0] != sealed_key:
+            sealed_blocks = []
+            for source in sealed_sources:
+                sealed_blocks.extend(fence_blocks(source, include_open=False))
+            sealed_cache = self._sealed_fence_cache = (sealed_key, sealed_blocks)
+        sealed_blocks = sealed_cache[1]
+
+        text = self._md_text
+        if not text:
+            return sealed_blocks, None
+        memo = getattr(self, "_live_fence_memo", None)
+        if memo is not None and memo[0] == text:
+            return sealed_blocks + memo[1], memo[2]
+
+        scan = getattr(self, "_live_fence_scan", None)
+        if scan is not None and text.startswith(scan[0]):
+            prev_cut = len(scan[0])
+            closed = list(scan[1])
+            body = None if scan[2] is None else list(scan[2])
+            marker, language = scan[3], scan[4]
+        else:
+            prev_cut = 0
+            closed, body, marker, language = [], None, None, ''
+
+        last_nl = text.rfind("\n")
+        new_cut = last_nl + 1 if last_nl >= 0 else 0
+        if new_cut > prev_cut:
+            for line in text[prev_cut:new_cut].splitlines():
+                match = FENCE.fullmatch(line)
+                if body is None:
+                    if match:
+                        body, marker = [], match.group(1)
+                        language = match.group(2).strip()
+                elif _fence_closer(marker[0], len(marker)).fullmatch(line):
+                    closed.append((language, body))
+                    body, marker, language = None, None, ''
+                else:
+                    body.append(line)
+            self._live_fence_scan = (
+                text[:new_cut],
+                tuple(closed),
+                None if body is None else tuple(body),
+                marker,
+                language,
+            )
+
+        # 未以换行结束的最后一行单独试探，不污染已冻结的 `new_cut` 状态。
+        tail_closed = closed
+        open_block = None
+        if new_cut < len(text):
+            tail_line = text[new_cut:]
+            match = FENCE.fullmatch(tail_line)
+            if body is None:
+                if match:
+                    open_block = (match.group(2).strip(), [])
+            elif _fence_closer(marker[0], len(marker)).fullmatch(tail_line):
+                tail_closed = [*closed, (language, body)]
+            else:
+                open_block = (language, [*body, tail_line])
+        elif body is not None:
+            open_block = (language, body)
+
+        self._live_fence_memo = (text, tail_closed, open_block)
+        return sealed_blocks + tail_closed, open_block
+
+    def _fence_blocks(self, *, include_open=False):
+        """从 markdown 源里取出 ``` 围栏的 (语言, 内容行)，按出现顺序返回。"""
+        closed, open_block = self._scan_fence_state()
+        if include_open and open_block is not None:
+            return [*closed, open_block]
+        return closed
 
     def _fence_contents(self, *, include_open=False):
         """从 markdown 源里取出 ``` 围栏的内容行，按出现顺序返回。
@@ -1424,19 +1492,24 @@ class CodeCardMixin:
                     # 新露出的按钮要压在卡片之上；已显示的每帧抬升没有意义。
                     button.raise_()
         if self._md_pending:
-            self._pending_code.adjustSize()
+            pending_label = self._ensure_pending_code()
+            if getattr(pending_label, "_sized_scale", None) != typography.ui_scale():
+                pending_label.adjustSize()
+                pending_label._sized_scale = typography.ui_scale()
             if pending_card is not None:
-                pending_x = round(pending_card.right())-self._pending_code.width()-12
+                pending_x = round(pending_card.right())-pending_label.width()-12
                 pending_y = round(pending_card.top())+7
             else:
                 anchor = QTextCursor(document)
                 anchor.setPosition(pending_position)
-                pending_x = max(10, viewport.width()-self._pending_code.width()-16)
+                pending_x = max(10, viewport.width()-pending_label.width()-16)
                 pending_y = max(0, self.body.cursorRect(anchor).y()-CODE_HEADER_HEIGHT)
-            self._pending_code.move(pending_x, pending_y)
-            self._pending_code.show()
-            self._pending_code.raise_()
-        else:
+            if (pending_label.x(), pending_label.y()) != (pending_x, pending_y):
+                pending_label.move(pending_x, pending_y)
+            if not pending_label.isVisible():
+                pending_label.show()
+                pending_label.raise_()
+        elif self._pending_code is not None:
             self._pending_code.hide()
         self.body._code_cards = cards
         self._apply_code_reveal()

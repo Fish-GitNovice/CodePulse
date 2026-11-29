@@ -89,13 +89,15 @@ class Catalog:
         """重扫三层目录；信任上下文存在时未确认的项目级 Skill 仍停在 pending。
 
         install_skill 与宿主共用同一个 catalog 对象，安装后靠这里刷新清单。
+        先在本地完成信任过滤再原子替换，避免并发读者在窗口期看到未受信任的项目 Skill。
         """
-        self.replace_all(scan_skills(work_dir, user_dir=user_dir))
+        scanned = scan_skills(work_dir, user_dir=user_dir)
         self.work_dir = Path(work_dir)
         if user_dir is not None:
             self.user_dir = user_dir
-        self.pending = []
         if self.trust_path is None:
+            self.replace_all(scanned)
+            self.pending = []
             return
         from . import trust as skill_trust
 
@@ -103,7 +105,7 @@ class Catalog:
         kept: list[Skill] = []
         pending: list[Skill] = []
         trust = skill_trust.load_trust(self.trust_path)
-        for skill in list(self.list()):
+        for skill in scanned:
             if skill.source is SkillSource.PROJECT and not skill_trust.is_trusted(
                 trust, root, skill.meta.name, skill_trust.skill_fingerprint(skill)
             ):

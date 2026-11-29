@@ -73,7 +73,18 @@ async def _probe_async(cfg: ProviderConfig, timeout: float) -> None:
             if isinstance(event, StreamEnd):
                 return
 
-    await asyncio.wait_for(consume(), timeout=timeout)
+    try:
+        await asyncio.wait_for(consume(), timeout=timeout)
+    finally:
+        client = getattr(provider, "_client", None)
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                result = close()
+                if hasattr(result, "__await__"):
+                    await result
+            except Exception:
+                pass
 
 
 def probe_provider(

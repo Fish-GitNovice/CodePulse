@@ -9,6 +9,7 @@ from ..automation.errors import AutomationError
 from ..automation.specs import TOOL_SCHEMAS, validate
 from typing import Any
 
+from ..permission.sandbox import SandboxViolation
 from .base import BaseTool, Result, truncate
 
 
@@ -28,7 +29,7 @@ class AutomationTool(BaseTool):
                     agent, _ = caller
                     from ..execution import policy_for
                     args['_execution'] = policy_for(agent)
-        except PermissionError as exc:
+        except SandboxViolation as exc:
             return Result(str(exc), True, 'path_outside_project')
         except (ValueError, TypeError) as exc:
             return Result(str(exc), True, 'invalid_arguments')

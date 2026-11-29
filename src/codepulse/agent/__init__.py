@@ -94,12 +94,12 @@ _DIRECTIVE_SPOOF = re.compile(
 )
 # 限流/网络中断的自动重试：只在"尚未向 TUI 吐出任何事件"时进行，
 # 否则半截文本已经显示给用户，重放会造成内容重复。
-# 次数是**整轮对话**共用的，不是每次请求各 5 次——否则「第 5/5 次」后面
-# 还能再出现「第 1/5 次」（一轮里跑了好几个工具轮），提示就成了假话。
-# 5 次对齐成熟客户端的流式重试预算（Codex 的 stream_max_retries 默认 5）：
-# 流式请求比普通 HTTP 更容易在建连后被上游掐断，多给两次能覆盖短时抖动。
-# 退避 2/4/8/16/30 秒，整轮最多等 60 秒；期间用户随时可以「停止等待」。
+# 单次请求允许连续重试 5 次（2/4/8/16/30 秒，最多等 60 秒）；只要某一步成功
+# 拿到完整响应，下一轮迭代的连续失败计数就会清零，避免长任务跑了几十轮后
+# 因早先偶发抖动耗尽预算而被「1 次抖动直接判死」。同时保留整轮累计上限
+# （STREAM_TURN_MAX_RETRIES），防止链路持续震荡时无限重试。
 STREAM_MAX_RETRIES = 5
+STREAM_TURN_MAX_RETRIES = 25
 STREAM_RETRY_MAX_DELAY = 30.0
 # 输出被单轮上限截断后的重试次数：每次把上限翻倍（8192 → 16384 → 32768 封顶）。
 # 只给两次——第三次还在截断说明体量确实超过单轮能力，继续加预算只是在同一个
@@ -120,8 +120,9 @@ ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
 # 一个收尾窗口——毫秒级的读操作能自己跑完，补充在下一个安全步骤照常读到；超过
 # 窗口还没结束就中止它。用户插入的补充通常是对当前做法的修正，让它等一个跑了
 # 一分多钟的视频生成，等于让用户干等一分多钟。
-STEERING_INTERRUPT_GRACE = 1.5
-STEERING_POLL_SECONDS = 0.05
+STEERING_INTERRUPT_GRACE = 0.4
+STEERING_STREAM_GRACE = 0.25
+STEERING_POLL_SECONDS = 0.1
 STEERING_INTERRUPTED_NOTICE = ("已按用户最新补充中止此步骤：执行被中断，可能留下不完整的结果。"
                                "先读懂这条补充、核实当前状态，再决定继续、重做还是改做。")
 TURN_LIMIT_NOTICE = "本轮已达到时间预算，已停止自动执行；已有结果和修改已保留，未完成部分尚未核实。"
@@ -185,13 +186,16 @@ def _retry_too_long(exc: Exception, delay: float) -> Exception:
     return RateLimitError(message, retry_after=getattr(exc, "retry_after", None))
 
 
-def _retries_exhausted(exc: Exception, retries: int) -> Exception:
+def _retries_exhausted(exc: Exception, retries: int, *, turn_total: bool = False) -> Exception:
     """重试预算用尽时的终态错误。
 
     provider 只描述故障本身，这里补上「已经重试过、不会再重试」——否则弹出给
     用户的最后一条错误会和事实相反（曾经会留下"将自动重试"却不再重试）。
     """
-    message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
+    if turn_total:
+        message = f"{exc}（本轮累计已自动重试 {retries} 次仍频繁中断，不再重试，请稍后再试）"
+    else:
+        message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
     if isinstance(exc, RateLimitError):
         return RateLimitError(message, retry_after=exc.retry_after)
     if isinstance(exc, UpstreamError):
@@ -405,15 +409,7 @@ class Agent:
         self.origin = origin
         self.notification_fn = notification_fn
         self.tool_filter = tool_filter
-        for name, read_only in registry.external_permission_tools().items():
-            self.permission_engine.register_external_tool(name, read_only)
-        for name in registry.names():
-            if name not in BUILTIN_TOOL_NAMES and not name.startswith("mcp__"):
-                self.permission_engine.register_skill_tool(name, registry.is_read_only(name))
-        # 元工具只要注册进了 registry，权限引擎就应当认识它们。
-        for name in META_TOOL_NAMES:
-            if registry.get(name) is not None:
-                self.permission_engine.register_agent_tool(name, registry.is_read_only(name))
+        self._sync_permission_tools()
         self.permission_prompt = permission_prompt
         self.on_loop_complete = on_loop_complete
         self.pending_clarification: Clarification | None = None
@@ -557,12 +553,12 @@ class Agent:
                 if message.steering_id and self.execution_journal is not None:
                     self.execution_journal.reject_steering(message.steering_id)
                 del history[index]
-                conv.replace_messages(history)
+                await asyncio.to_thread(conv.replace_messages, history)
                 events.append(Event(notice='补充要求被策略拦截：' + text + '\n' + decision.blocked_result(),
                                     notice_kind='steering', steering_id=message.steering_id))
                 continue
             history[index] = replace(message, turn_status='')
-            conv.replace_messages(history)
+            await asyncio.to_thread(conv.replace_messages, history)
             if injected and message.steering_id:
                 self._injected_steering.add(message.steering_id)
             events.append(Event(user_message=text, user_history_index=index, steering_id=message.steering_id))
@@ -570,7 +566,7 @@ class Agent:
             self._task_updates = self._task_updates[-8:]
             self._repair_guard.authorize(text)
         if events and self.execution_journal is not None and self.execution_id:
-            self.execution_journal.checkpoint(self.execution_id, conv.messages())
+            await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
         if any(event.user_message for event in events):
             reminders = [
                 '用户在执行过程中补充了消息。先读懂这条消息再动手：它通常是对当前做法的补充或修正。'
@@ -784,7 +780,17 @@ class Agent:
                     response.end = event
                     break
             if response.end is None:
-                raise LLMError("模型响应异常结束，工具未执行")
+                raise UpstreamError("模型响应异常结束，工具未执行")
+            if remapped_ids and response.end.response_items:
+                response.end = replace(
+                    response.end,
+                    response_items=[
+                        {**item, 'call_id': remapped_ids[item['call_id']]}
+                        if item.get('type') == 'function_call' and item.get('call_id') in remapped_ids
+                        else item
+                        for item in response.end.response_items
+                    ],
+                )
             if review_tail and response.calls:
                 chunk = response.text[response.visible_chars:]
                 response.visible_chars = len(response.text)
@@ -883,26 +889,36 @@ class Agent:
         停流 = 取消 pump 任务 → 关掉 provider 的响应流（连接随之释放），因此不再
         有 `StreamEnd`、`response.end` 保持 None，调用方必须按「没有收尾信息」处理。
         """
-        events: asyncio.Queue[Any] = asyncio.Queue()
+        events: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
         done = object()
         stopped = object()
 
         async def pump() -> None:
+            cancelled = False
             try:
                 async with aclosing(self._stream_once(conv, response, request)) as stream:
                     async for item in stream:
-                        events.put_nowait(item)
-                        await events.join()
+                        await events.put(item)
             except asyncio.CancelledError:
+                cancelled = True
                 # 生成方被取消（停止按钮、provider 内部取消、整轮收尾）必须原样
                 # 传成 CancelledError：换成普通结束会让上层把它记成「响应异常结束」，
                 # 取消就变成了失败。
-                events.put_nowait(stopped)
+                try:
+                    events.put_nowait(stopped)
+                except asyncio.QueueFull:
+                    pass
                 raise
             except Exception as exc:  # 按产出顺序交给消费者抛，重试/压缩逻辑不搬家
-                events.put_nowait(exc)
+                await events.put(exc)
             finally:
-                events.put_nowait(done)
+                if cancelled:
+                    try:
+                        events.put_nowait(done)
+                    except asyncio.QueueFull:
+                        pass
+                else:
+                    await events.put(done)
 
         task = asyncio.create_task(pump())
         deadline = 0.0
@@ -915,25 +931,25 @@ class Agent:
                 if not cuttable or not self.steering.pending:
                     deadline = 0.0
                 elif not deadline:
-                    deadline = time.monotonic() + STEERING_INTERRUPT_GRACE
+                    deadline = time.monotonic() + STEERING_STREAM_GRACE
                 elif time.monotonic() >= deadline:
                     self._steering_cut_stream = True
                     return
                 try:
-                    async with asyncio.timeout(STEERING_POLL_SECONDS):
-                        item = await events.get()
-                except TimeoutError:
-                    continue
-                try:
-                    if item is stopped:
-                        raise asyncio.CancelledError()
-                    if item is done:
-                        return
-                    if isinstance(item, BaseException):
-                        raise item
-                    yield item
-                finally:
-                    events.task_done()
+                    item = events.get_nowait()
+                except asyncio.QueueEmpty:
+                    try:
+                        async with asyncio.timeout(STEERING_POLL_SECONDS):
+                            item = await events.get()
+                    except TimeoutError:
+                        continue
+                if item is stopped:
+                    raise asyncio.CancelledError()
+                if item is done:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
         finally:
             if not task.done():
                 task.cancel()
@@ -1489,7 +1505,7 @@ class Agent:
         result = Result(notice, True, code)
         return [ToolResultBlock(call.tool_id, result.to_content(), True) for call in calls]
 
-    def _repair_cancelled_history(self, conv: Conversation, response: _Response | None, saved: bool, pending_calls: list[ToolCallComplete], completed: list[ToolResultBlock] | None = None, *, notice: str = CANCELLED_NOTICE, code: str = "cancelled", status: str = "cancelled") -> None:
+    def _repair_cancelled_history(self, conv: Conversation, response: _Response | None, saved: bool, pending_calls: list[ToolCallComplete], completed: list[ToolResultBlock] | None = None, *, notice: str = CANCELLED_NOTICE, code: str = "cancelled", status: str = "cancelled", defer_replace: bool = False) -> list[Message] | None:
         """取消时补齐 assistant/tool-result 配对，避免下一轮请求失效。"""
         if response is not None and not saved:
             if response.calls:
@@ -1511,7 +1527,10 @@ class Agent:
         if conv.history and conv.history[-1].role == "assistant" and conv.history[-1].turn_status != status:
             history = conv.messages()
             history[-1] = replace(history[-1], turn_status=status)
+            if defer_replace:
+                return history
             conv.replace_messages(history)
+        return None
 
     async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncGenerator[Event, None]:
         budget = TurnBudget(self.turn_limits)
@@ -1894,9 +1913,8 @@ class Agent:
         after = conv.estimate_tokens(request.messages)
         yield Event(compact=CompactEvent("emergency", "after", before, after))
         # 紧急压缩按原文重建了消息，引导包装要重新投影（历史仍是原文）。
+        # active_block 已随 System.environment 放在缓存断点之后，无需插到 messages[0]。
         request.messages = self._project_steering_input(request.messages)
-        if active_block:
-            request.messages = [Message('user', active_block)] + request.messages
         request.messages = deduplicate_results(sanitize_request_messages(request.messages))
         full_input = estimate_request(request, conv)
         if full_input + output_budget + safety >= self.context_manager.context_window:
@@ -1978,7 +1996,7 @@ class Agent:
         if journal_started and journal is not None:
             await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages())
 
-    def _record_turn_error(
+    async def _record_turn_error(
         self,
         conv: Conversation,
         exc: Exception,
@@ -2021,7 +2039,7 @@ class Agent:
         elif conv.history[-1].turn_status != 'failed' or conv.history[-1].turn_error != str(exc):
             history = conv.messages()
             history[-1] = replace(history[-1], turn_status='failed', turn_error=str(exc))
-            conv.replace_messages(history)
+            await asyncio.to_thread(conv.replace_messages, history)
         return emitted
 
     async def _finalize_turn_epilogue(
@@ -2051,7 +2069,7 @@ class Agent:
                             and conv.history[index].completion_report != self.completion_report):
                         history = conv.messages()
                         history[index] = replace(history[index], completion_report=self.completion_report)
-                        conv.replace_messages(history)
+                        await asyncio.to_thread(conv.replace_messages, history)
                     break
             journal = self.execution_journal
             if journal_started and journal is not None:
@@ -2068,7 +2086,19 @@ class Agent:
                           iterations=self._trace_iteration, retries=retried,
                           completion_status=self.completion_report.get('status', ''))
 
+    def _sync_permission_tools(self) -> None:
+        """同步当前 registry 中的外部/Skill/元工具到权限引擎（含运行期动态注册的 Skill 工具）。"""
+        for name, read_only in self.registry.external_permission_tools().items():
+            self.permission_engine.register_external_tool(name, read_only)
+        for name in self.registry.names():
+            if name not in BUILTIN_TOOL_NAMES and not name.startswith("mcp__"):
+                self.permission_engine.register_skill_tool(name, self.registry.is_read_only(name))
+        for name in META_TOOL_NAMES:
+            if self.registry.get(name) is not None:
+                self.permission_engine.register_agent_tool(name, self.registry.is_read_only(name))
+
     async def _run(self, conv: Conversation, mode: PlanMode, budget: TurnBudget) -> AsyncGenerator[Event, None]:
+        self._sync_permission_tools()
         self._reset_turn_state(conv)
         self._turn_tool_ids = {call.tool_use_id for message in conv.history for call in message.tool_uses if call.tool_use_id}
         if self.permission_engine.mode == "plan":
@@ -2087,20 +2117,23 @@ class Agent:
         self._spec_repair_used = False
         self._continuation_recoveries = 0
         self._continuation_note = ''
-        self._spec_baseline = (snapshot_workspace_files(self.cwd)
+        self._spec_baseline = (await asyncio.to_thread(snapshot_workspace_files, self.cwd)
                                if any(c.kind == 'forbid_ext' for c in self._spec_constraints())
                                else None)
         self._trace = self._init_turn_trace()
         outcome = 'failed'
         turn_started = time.perf_counter()
-        # 整轮共用的重试预算：中途某次请求重试成功也不回满，这样「第 N/5 次」
-        # 对用户始终是同一次对话里的计数。
-        retried = 0
+        # 整轮累计重试计数，与单步连续重试上限配合使用。
+        total_retries = 0
         auto_compaction_failed = False
+        skip_emergency_compaction = False
+        auto_compaction_transient = False
         active_response: _Response | None = None
         response_saved = False
         pending_calls: list[ToolCallComplete] = []
         completed_results: list[ToolResultBlock] = []
+        cached_image_key: tuple[int, int, Path] | None = None
+        cached_attached_images: list[dict[str, str]] = []
         # 环境上下文整轮采集一次；先按实际可用工具判断是否需要 Git 探针。
         environment = None
         from ..verification import CompletionTracker
@@ -2207,9 +2240,15 @@ class Agent:
                     sandbox = getattr(self.registry, 'sandbox', None)
                     if sandbox is not None and not sandbox.contains(attach_dir):
                         attach_dir = Path(self.cwd) / '.codepulse' / 'sessions' / runtime.session_id / 'attachments'
-                    attached_images = await asyncio.to_thread(
-                        materialize_user_images, conv.messages(), runtime, directory=attach_dir,
-                    )
+                    image_key = (len(conv.history), id(conv.history[-1]) if conv.history else 0, attach_dir)
+                    if image_key == cached_image_key:
+                        attached_images = list(cached_attached_images)
+                    else:
+                        attached_images = await asyncio.to_thread(
+                            materialize_user_images, conv.messages(), runtime, directory=attach_dir,
+                        )
+                        cached_image_key = image_key
+                        cached_attached_images = list(attached_images)
                 if not final_round:
                     completion.ui.set_visual_tools(
                         available_names,
@@ -2233,6 +2272,10 @@ class Agent:
                     exposed=exposed, tool_directory=tool_directory, environment=environment,
                     attached_images=attached_images,
                 )
+                if active_block:
+                    # 放在 System.environment（前缀缓存断点之后），避免任务切换时
+                    # 改动 messages[0] 导致整段历史前缀缓存从 0 失效。
+                    env_text = f"{env_text}\n\n{active_block}" if env_text else active_block
                 if self.context_manager is not None:
                     manager = self.context_manager
                     messages, spilled = await manager.aprepare_messages(conv)
@@ -2241,7 +2284,7 @@ class Agent:
                     # 引导投影只进请求不进历史：随后的压缩判定与估算仍用未投影
                     # 的 messages，压缩成功重建历史后会在 Request 组装处再投影。
                     projected_messages = sanitize_request_messages(self._project_steering_input(messages))
-                    budget_request = Request(messages=deduplicate_results([Message('user', active_block)] + projected_messages if active_block else projected_messages), tools=[] if final_round else tool_defs,
+                    budget_request = Request(messages=deduplicate_results(projected_messages), tools=[] if final_round else tool_defs,
                                              system=System(stable=stable_system, environment=env_text), reminder=reminder,
                                              output_contract=turn_contract)
                     non_tool_overhead = request_overhead(Request(
@@ -2284,12 +2327,16 @@ class Agent:
                                 yield Event(compact=CompactEvent("auto", "after", before, after))
                             else:
                                 auto_compaction_failed = True
+                                skip_emergency_compaction = True
+                                auto_compaction_transient = False
                                 after = before
                                 yield Event(compact=CompactEvent(
                                     "auto", "failed", before,
                                     error=manager.last_error or "未产生更小的上下文，已保留原对话"))
                         except ContextCompactionError as exc:
                             auto_compaction_failed = True
+                            skip_emergency_compaction = True
+                            auto_compaction_transient = not manager.runtime.auto_compact.tripped()
                             after = before
                             suffix = "；连续失败三次，已暂停自动压缩，可用 /compact 手动重试" if manager.runtime.auto_compact.tripped() else "；保留原上下文继续请求"
                             yield Event(compact=CompactEvent("auto", "failed", before, error=str(exc) + suffix))
@@ -2310,9 +2357,7 @@ class Agent:
                 else:
                     projected_messages = sanitize_request_messages(self._project_steering_input(messages))
                     request = Request(
-                        messages=deduplicate_results([Message('user', active_block)]
-                                                     + projected_messages
-                                                     if active_block else projected_messages),
+                        messages=deduplicate_results(projected_messages),
                         tools=tool_defs,
                         system=System(stable=stable_system, environment=env_text),
                         reminder=reminder,
@@ -2351,6 +2396,7 @@ class Agent:
                             context_used=sum(request.usage_by_category.values()),
                             context_size=self.context_manager.context_window)
                 truncated = 0
+                consecutive_retries = 0
                 emergency_compacted = False
                 pending_tools: dict[str, tuple[str, dict[str, Any]]] = {}
                 while True:
@@ -2374,7 +2420,7 @@ class Agent:
                         active_response = _Response()
                         pending_tools.clear()
                         async for ev in self._prepare_emergency_compaction(
-                                conv, request, tool_defs, active_block, output_budget, safety, exc, auto_compaction_failed):
+                                conv, request, tool_defs, active_block, output_budget, safety, exc, skip_emergency_compaction):
                             yield ev
                         full_input = estimate_request(request, conv)
                     except ResponseIncompleteError as exc:
@@ -2409,14 +2455,17 @@ class Agent:
                         output_budget = grown
                         request.max_output_tokens = grown
                     except (RateLimitError, NetworkError) as exc:
-                        retried += 1
                         if emitted:
                             raise
-                        if retried > STREAM_MAX_RETRIES:
+                        consecutive_retries += 1
+                        total_retries += 1
+                        if consecutive_retries > STREAM_MAX_RETRIES:
                             # 到这里才是真的放弃了：错误文案要跟着改，
                             # 不能还留着 provider 那边「将自动重试」的口气。
                             raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
-                        default_delay = min(2.0 ** retried, STREAM_RETRY_MAX_DELAY)
+                        if total_retries > STREAM_TURN_MAX_RETRIES:
+                            raise _retries_exhausted(exc, STREAM_TURN_MAX_RETRIES, turn_total=True) from exc
+                        default_delay = min(2.0 ** consecutive_retries, STREAM_RETRY_MAX_DELAY)
                         delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
                         # 上游让我们等的时间超过自己愿意等的时间：不再傻等，
                         # 也不提前去撞（提前重试只会再吃一个 429）。
@@ -2425,10 +2474,15 @@ class Agent:
                         # _stream_once 已向 response 累积部分状态（如 thinking），
                         # 重试必须从干净的 _Response 开始，避免内容重复。
                         active_response = _Response()
-                        retry = RetryStatus(_retry_reason(exc), retried, STREAM_MAX_RETRIES, time.monotonic() + delay)
-                        yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {retried}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
+                        retry = RetryStatus(_retry_reason(exc), consecutive_retries, STREAM_MAX_RETRIES, time.monotonic() + delay)
+                        yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
                         await asyncio.sleep(delay)
                         yield Event(retry=replace(retry, retry_at=None))
+                if auto_compaction_transient and self.context_manager is not None and not self.context_manager.runtime.auto_compact.tripped():
+                    # 本轮模型请求正常完成，说明早先一次自动压缩超时/限流只是瞬时故障；
+                    # 后续若真的撞上上下文超限仍允许触发紧急压缩（主动自动压缩本轮仍不重复打扰）。
+                    skip_emergency_compaction = False
+                    auto_compaction_transient = False
                 if self._steering_cut_stream:
                     # 生成中途被补充叫停：已经流给用户的正文不能收回去，把它定格成
                     # 这一段的回复；没执行的工具卡逐个收尾成「未执行」，历史里不留
@@ -2576,14 +2630,14 @@ class Agent:
                             logging.getLogger(__name__).debug("loop complete callback failed", exc_info=True)
                     if waited is not None:
                         # 具体问了什么由界面按正文还原（同一个判定），这里只把状态交出去。
+                        outcome = 'needs_input'
                         self.pending_clarification = waited
-                        await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='needs_input')
-                        yield Event(done=True, outcome='needs_input', stop_reason='needs_input')
+                        await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome=outcome)
+                        yield Event(done=True, outcome=outcome, stop_reason='needs_input')
                         return
                     # Stop 只在自然停止前触发：取消与出错路径不触发。
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration)
                     outcome = 'answered'
-                    self.completion_report = completion.assessment()
                     from ..verification import completion_notice
                     delivery = completion_notice(self.completion_report)
                     if delivery:
@@ -2655,9 +2709,13 @@ class Agent:
             if active_response is not None and not response_saved and turn_contract is None:
                 yield Event(text=active_response.text[active_response.visible_chars:])
             notice = TURN_LIMIT_NOTICE if deadline else CANCELLED_NOTICE
-            self._repair_cancelled_history(conv, active_response, response_saved, pending_calls, completed_results,
-                                           notice=notice, code='turn_deadline' if deadline else 'cancelled',
-                                           status='blocked' if deadline else 'cancelled')
+            replaced = self._repair_cancelled_history(
+                conv, active_response, response_saved, pending_calls, completed_results,
+                notice=notice, code='turn_deadline' if deadline else 'cancelled',
+                status='blocked' if deadline else 'cancelled', defer_replace=True,
+            )
+            if replaced is not None:
+                await asyncio.to_thread(conv.replace_messages, replaced)
             yield Event(text=notice, done=True, outcome=outcome,
                         stop_reason='turn_deadline' if deadline else 'cancelled',
                         notice_kind='execution_limit' if deadline else '')
@@ -2667,7 +2725,7 @@ class Agent:
             self._repair_cancelled_history(conv, active_response, response_saved, pending_calls, completed_results)
             raise
         except Exception as exc:
-            for ev in self._record_turn_error(
+            for ev in await self._record_turn_error(
                     conv, exc, active_response, response_saved, pending_calls, completed_results, turn_contract):
                 yield ev
             await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=f"{type(exc).__name__}: {exc}")
@@ -2675,7 +2733,7 @@ class Agent:
         finally:
             await self._finalize_turn_epilogue(
                 conv, completion, outcome, termination_reason,
-                turn_started, retried, journal_started, lease,
+                turn_started, total_retries, journal_started, lease,
             )
 
     @staticmethod

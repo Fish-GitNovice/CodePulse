@@ -222,11 +222,19 @@ class OpenAIProvider:
                         cache_read_available = getattr(details, "cached_tokens", None) is not None
                         cache_write = getattr(details, "cache_write_tokens", 0) or 0
                         if event.response.output:
-                            output_items = [
+                            raw_items = [
                                 item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else dict(item)
                                 for item in event.response.output
                                 if hasattr(item, "model_dump") or isinstance(item, dict)
                             ]
+                            # store=False 时服务端不持久化 reasoning item，重放无 encrypted_content
+                            # 的 reasoning（仅带 rs_* id）会触发 Responses API 400。
+                            if not kwargs.get("store", False):
+                                raw_items = [
+                                    item for item in raw_items
+                                    if not (item.get("type") == "reasoning" and not item.get("encrypted_content"))
+                                ]
+                            output_items = raw_items
                         # The response is complete even if a relay keeps the SSE connection open.
                         break
                     elif etype in {"response.failed", "response.incomplete", "error"}:
@@ -241,7 +249,7 @@ class OpenAIProvider:
                             raise ResponseIncompleteError(f"OpenAI 响应未成功完成：{etype}；{text}")
                         raise LLMError(f"OpenAI 请求失败：{etype}；{text}")
             if not completed:
-                raise LLMError("OpenAI 响应异常断流，未收到 response.completed")
+                raise UpstreamError("OpenAI 响应异常断流，未收到 response.completed")
             stop_reason = "tool_calls" if has_calls else "end_turn"
             # 思考块收尾：Responses 的推理摘要没有签名（也不参与回传），但上层
             # 靠 ThinkingComplete 才把这一轮的思考整块入库/折叠展示——只发

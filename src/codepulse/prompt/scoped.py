@@ -13,6 +13,21 @@ class ScopedInstructions:
         self.root = Path(root).resolve()
         self.entries = OrderedDict()
         self.exposed: dict[str, str] = {}
+        self._load_cache: dict[str, tuple[tuple[tuple[int, int] | None, ...], tuple[str, str, str]]] = {}
+
+    def _chain_fingerprint(self, directory: Path) -> tuple[tuple[int, int] | None, ...]:
+        """对目录链上所有候选规范文件做轻量 stat 指纹，新增或修改立即失效。"""
+        stamps: list[tuple[int, int] | None] = []
+        cur = directory
+        while cur != self.root and cur.is_relative_to(self.root):
+            for name in ('CODEPULSE.md', 'AGENTS.md'):
+                try:
+                    st = (cur / name).stat()
+                    stamps.append((st.st_mtime_ns, st.st_size))
+                except OSError:
+                    stamps.append(None)
+            cur = cur.parent
+        return tuple(stamps)
 
     def load(self, raw_path: str):
         from ..memory.instructions import load_instructions
@@ -20,13 +35,22 @@ class ScopedInstructions:
         path = (path if path.is_absolute() else self.root / path).resolve()
         if not path.is_relative_to(self.root):
             return None
+        scope_dir = path.parent
+        scope = str(scope_dir)
+        fingerprint = self._chain_fingerprint(scope_dir)
+        cached = self._load_cache.get(scope)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
         text = load_instructions(self.root, target_path=path, scoped_only=True,
                                  budget_bytes=SCOPED_INSTRUCTION_BYTES, strict=True)
-        scope = str(path.parent)
         if text:
             overhead = len(data_json({'directory': scope, 'instructions': ''}).encode('utf-8')) + 4
             text = bounded_data_text(text, SCOPED_INSTRUCTION_BYTES - overhead, '目录规范')
-        return scope, text, sha256(text.encode('utf-8')).hexdigest()
+        entry = (scope, text, sha256(text.encode('utf-8')).hexdigest())
+        # 仅在无目录规范或不含 @include 风险时缓存（含外部引用时保持实时展开）。
+        if not text or '@' not in text:
+            self._load_cache[scope] = (fingerprint, entry)
+        return entry
 
     def observe(self, entry) -> bool:
         if entry is None:

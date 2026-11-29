@@ -419,7 +419,7 @@ def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_artifact_chip_spans_column_width_on_hover_and_selection(window, qapp, mode, request):
-    """空闲透明、悬停浅灰、选中稍深，底色宽度与整列（动作卡）保持一致。"""
+    """常驻浅底色与细描边，悬停/选中加深，底色宽度与整列（动作卡）保持一致。"""
     from PySide6.QtGui import QImage, QPainter
     from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
     from codepulse.desktop.theme import desktop_theme as theme
@@ -439,9 +439,12 @@ def test_artifact_chip_spans_column_width_on_hover_and_selection(window, qapp, m
     option = QStyleOptionViewItem()
     option.initFrom(lst)
     option.rect = lst.visualItemRect(lst.item(0))
-    for state, token in ((QStyle.StateFlag.State_None, 'canvas'),
-                         (QStyle.StateFlag.State_MouseOver, 'hover'),
-                         (QStyle.StateFlag.State_Selected, 'selected')):
+    rest_fill = 'field'
+    for state, fill_token, border_token in (
+        (QStyle.StateFlag.State_None, rest_fill, 'artifact_border'),
+        (QStyle.StateFlag.State_MouseOver, 'hover', 'artifact_border_hover'),
+        (QStyle.StateFlag.State_Selected, 'selected', 'artifact_border_hover'),
+    ):
         option.state = QStyle.StateFlag.State_Enabled | state
         image = QImage(lst.viewport().size(), QImage.Format.Format_ARGB32_Premultiplied)
         image.fill(theme.token_color('canvas'))
@@ -450,13 +453,46 @@ def test_artifact_chip_spans_column_width_on_hover_and_selection(window, qapp, m
         painter.end()
         background = theme.token_color('canvas')
         # Above the icon and below the rounded top edge, inside the chip.
-        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 5) == theme.token_color(token)
+        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 5) == theme.token_color(fill_token)
+        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 1) == theme.token_color(border_token)
         right = max(x for x in range(image.width()) for y in (8, 16, 24)
                     if image.pixelColor(x, y) != background)
-        if state == QStyle.StateFlag.State_None:
-            assert 0 < right < image.width() * .8
-        else:
-            assert right >= option.rect.right() - 4
+        assert right >= option.rect.right() - 4
+    workspace.show_artifacts([])
+
+
+def test_workbench_artifact_click_does_not_leave_selected_tint_after_closing_file(window):
+    """点击产物打开再关闭文件返回首页后，产物条目不能残留在加深选中态。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QAbstractItemView
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    path = window.project / 'deliverable.html'
+    path.write_text('<h1>ok</h1>', encoding='utf-8')
+    workspace.show_artifacts([path])
+    for _ in range(6):
+        QApplication.processEvents()
+
+    lst = workspace.home.artifact_list
+    assert lst.selectionMode() == QAbstractItemView.SelectionMode.NoSelection
+    rect = lst.visualItemRect(lst.item(0))
+    QTest.mouseClick(lst.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+    for _ in range(6):
+        QApplication.processEvents()
+    # 打开了文件标签，再关闭回到工作台首页。
+    assert workspace.tabs.count() >= 2
+    workspace.close_tab(workspace.tabs.currentIndex())
+    QTest.mouseMove(workspace.home, QPoint(2, 2))
+    for _ in range(6):
+        QApplication.processEvents()
+
+    assert not lst.selectedItems()
+    assert lst.currentRow() == -1
+    img = lst.viewport().grab().toImage()
+    dpr = img.devicePixelRatio()
+    assert img.pixelColor(round((rect.x() + 30) * dpr), round((rect.y() + 5) * dpr)) == theme.token_color('field')
     workspace.show_artifacts([])
 
 
@@ -532,16 +568,15 @@ def test_artifact_cards_fill_width_until_a_third_file_arrives(qapp, tmp_path):
             panel.add_path(tmp_path / f'file-{index}.md')
             qapp.processEvents()
             cards = panel.cards
-            if len(cards) <= 2:
-                assert all(card.width() == panel.width() for card in cards)
-                assert all(card.x() == 0 for card in cards)
-                if len(cards) == 2:
-                    assert cards[1].y() > cards[0].geometry().bottom()
+            if len(cards) == 1:
+                assert cards[0].width() == panel.width()
+                assert cards[0].x() == 0
             else:
                 assert cards[0].y() == cards[1].y()
                 assert cards[1].x() > cards[0].geometry().right()
                 assert abs(cards[0].width() - cards[1].width()) <= 1
-                assert cards[2].y() > cards[0].geometry().bottom()
+                if len(cards) >= 3:
+                    assert cards[2].y() > cards[0].geometry().bottom()
 
         panel.resize(330, 400)
         qapp.processEvents()
@@ -650,8 +685,7 @@ def test_artifact_and_summary_cards_use_compact_bordered_white_idle_and_grey_hov
         assert s_idle.pixelColor(240, 0) == theme.token_color('artifact_border')
         assert s_idle.pixelColor(240, 22) == theme.token_color('artifact_bg')
 
-        assert card.view_button.isVisible() and card.view_button.text() == '查看'
-        assert card.view_button.height() == card.more_button.height()
+        assert not hasattr(card, 'view_button')
         assert not card.more_button.icon().isNull()
 
         diffs = []
@@ -671,7 +705,7 @@ def test_artifact_view_button_opens_preview_and_copy_path_action_works(window, q
     row = window.transcript.start_message('assistant', '已生成。')
     row.stream.tool(output(path), immediate=True)
     card = row.artifacts.cards[0]
-    card.view_button.click()
+    card.click()
     wait_until(lambda: window.file_workspace._preview_kind == 'text')
     assert window.file_workspace.active_path == path
 

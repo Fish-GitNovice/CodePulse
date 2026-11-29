@@ -102,23 +102,6 @@ class ArtifactCard(QPushButton):
         self._keyboard_focus = False
         self._controls_key = None
 
-        self.view_button = QPushButton('查看', self)
-        self.view_button.setObjectName('artifactView')
-        self.view_button.setToolTip('查看')
-        self.view_button.setAccessibleName(f'查看 {path.name}')
-        self.view_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.view_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        theme.style_widget(
-            self.view_button,
-            'QPushButton { background:@artifact_pill_bg; color:@ink;'
-            ' border:1px solid @artifact_border; border-radius:8px; padding:0 10px; }'
-            'QPushButton:hover, QPushButton:focus { background:@artifact_pill_hover;'
-            ' border-color:@artifact_border_hover; }'
-            'QPushButton:pressed { background:@artifact_pressed; }'
-        )
-        self.view_button.clicked.connect(lambda: open_artifact(self, self.path))
-        self.view_button.installEventFilter(self)
-
         self.more_button = QPushButton('', self)
         self.more_button.setObjectName('artifactMore')
         self.more_button.setToolTip('更多')
@@ -140,8 +123,8 @@ class ArtifactCard(QPushButton):
         self._sync_controls()
 
     def _is_hovered(self):
-        return (self.underMouse() or self.view_button.underMouse() or self.more_button.underMouse()
-                or self._keyboard_focus or self.view_button.hasFocus()
+        return (self.underMouse() or self.more_button.underMouse()
+                or self._keyboard_focus
                 or self.more_button.hasFocus() or popup_open(self._menu))
 
     def _sync_more_visibility(self):
@@ -152,28 +135,15 @@ class ArtifactCard(QPushButton):
         from codepulse.desktop.theme.desktop_typography import ui_px
         from codepulse.desktop.workspace.desktop_workspace import icon
         pill_h = min(ui_px(28), max(22, self.height() - ui_px(16)))
-        pill_w = ui_px(68)
-        self.view_button.setFixedSize(pill_w, pill_h)
-        self.view_button.setFont(control_font(13))
         self.more_button.setFixedSize(pill_h, pill_h)
-        glyph = ui_px(13)
+        more_px = ui_px(15)
         dpr = self.devicePixelRatioF()
-        key = (theme.current(), theme.animation_enabled(), glyph, dpr)
+        key = (theme.current(), theme.animation_enabled(), more_px, dpr)
         if key != self._controls_key:
             self._controls_key = key
-            self.view_button.setIcon(icon('file', theme.token('ink_soft'), dpr, glyph))
-            self.view_button.setIconSize(QSize(glyph, glyph))
-            more_px = ui_px(15)
             self.more_button.setIcon(icon('more', theme.token('muted'), dpr, more_px))
             self.more_button.setIconSize(QSize(more_px, more_px))
-        pill_left = self.width() - ui_px(12) - pill_w
-        show_pill = pill_left >= ui_px(120)
-        self.view_button.setVisible(show_pill)
-        if show_pill:
-            self.view_button.move(pill_left, (self.height() - pill_h) // 2)
-            more_x = max(ui_px(10), pill_left - ui_px(6) - pill_h)
-        else:
-            more_x = max(ui_px(10), self.width() - ui_px(12) - pill_h)
+        more_x = max(ui_px(10), self.width() - ui_px(12) - pill_h)
         self.more_button.move(more_x, (self.height() - pill_h) // 2)
 
     def changeEvent(self, event):
@@ -202,7 +172,7 @@ class ArtifactCard(QPushButton):
         QTimer.singleShot(0, self, self._sync_more_visibility)
 
     def eventFilter(self, watched, event):
-        if watched in (self.view_button, self.more_button) and event.type() in (
+        if watched is self.more_button and event.type() in (
                 QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.FocusIn, QEvent.Type.FocusOut):
             QTimer.singleShot(0, self, self._sync_more_visibility)
         elif watched is self._menu and event.type() == QEvent.Type.Hide:
@@ -275,9 +245,8 @@ class ArtifactCard(QPushButton):
             icon_size = ui_px(20)
             paint_icon(painter, artifact_icon(self.path), theme.token('muted'),
                        QRect(ui_px(14), (self.height() - icon_size) // 2, icon_size, icon_size))
-            show_pill = not self.view_button.isHidden()
-            more_space = self.more_button.width() + ui_px(12) if not self.more_button.isHidden() else ui_px(10)
-            reserved_right = (self.view_button.width() + ui_px(12) + more_space) if show_pill else more_space + ui_px(8)
+            more_space = self.more_button.width() + ui_px(16) if not self.more_button.isHidden() else ui_px(14)
+            reserved_right = more_space
             text_left = ui_px(42)
             avail_width = max(0, self.width() - text_left - reserved_right)
             name_font = control_font(14)
@@ -359,9 +328,9 @@ class ArtifactPanel(QWidget):
         self.changed.emit()
 
     def reflow(self, *, force=False):
-        # One or two deliverables use the full reading lane. Only larger
-        # collections split into columns when the available width allows it.
-        columns = 2 if len(self.paths) > 2 and self.width() >= 440 else 1
+        # Single deliverable uses the full reading lane; 2+ deliverables split
+        # into two half-width columns per row when the available width allows it.
+        columns = 2 if len(self.paths) > 1 and self.width() >= 440 else 1
         if columns == self.columns and not force:
             return
         self.columns = columns

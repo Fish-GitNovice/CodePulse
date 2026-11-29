@@ -696,15 +696,11 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             neutral_fill = QColor(theme.token_color('table_header'))
             neutral_stroke = QColor(theme.token_color('border'))
             neutral_stroke.setAlpha(120)
-        elif dark:
+        else:
             neutral_fill = QColor(theme.token_color('artifact_pill_bg'))
             neutral_fill.setAlpha(205)
             neutral_stroke = QColor(theme.token_color('artifact_border'))
             neutral_stroke.setAlpha(210)
-        else:
-            neutral_fill = QColor(theme.token_color('artifact_pill_bg'))
-            neutral_stroke = QColor(theme.token_color('artifact_border'))
-            neutral_stroke.setAlpha(195)
         for begin, end in self._inline_codes:
             block = document.findBlock(begin)
             if not block.isValid():
@@ -1540,21 +1536,52 @@ class ToolRecord(QFrame):
         header.addWidget(self.kind, 0)
         header.addStretch()
         # Retain the diagnostic buffer for internal consumers, outside the UI.
-        self.content = ChatPlainTextEdit(self)
-        self.content.setReadOnly(True)
-        # Cursor-based streaming must not retain an undo history for tool output.
-        self.content.setUndoRedoEnabled(False)
-        self.content.setFont(chat_font(14, mono=True))
-        theme.style_widget(self.content,
-            "background:transparent; border:none; color:@ink_soft;"
-            f" font-family:{typography.font_css(mono=True)};"
-            f" font-weight:{typography.font_weight(mono=True)}; font-size:14px;")
-        self.content.viewport().setAutoFillBackground(False)
-        self.content.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.content.hide()
+        # 该缓冲区在界面中始终隐藏（展示走可读卡片），改为首次访问 `.content` 时
+        # 懒创建 ChatPlainTextEdit，避免每条工具记录白建编辑器、QTextDocument 与双滚动条。
+        self._content = None
+        self._content_text = ""
+        self._content_fixed_height = 62
         layout.addWidget(self.details)
         self.details.hide()
         self.update_event(event)
+
+    @property
+    def content(self):
+        editor = self._content
+        if editor is None:
+            editor = ChatPlainTextEdit(self)
+            editor.setReadOnly(True)
+            # Cursor-based streaming must not retain an undo history for tool output.
+            editor.setUndoRedoEnabled(False)
+            editor.setFont(chat_font(14, mono=True))
+            theme.style_widget(editor,
+                "background:transparent; border:none; color:@ink_soft;"
+                f" font-family:{typography.font_css(mono=True)};"
+                f" font-weight:{typography.font_weight(mono=True)}; font-size:14px;")
+            editor.viewport().setAutoFillBackground(False)
+            editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            editor.hide()
+            if self._content_text:
+                editor.setPlainText(self._content_text)
+            editor.setFixedHeight(self._content_fixed_height)
+            self._content = editor
+        return editor
+
+    @content.setter
+    def content(self, value):
+        self._content = value
+
+    def plain_text(self) -> str:
+        if self._content is not None:
+            return self._content.toPlainText()
+        return self._content_text
+
+    def _replace_content_text(self, old: str, new: str) -> None:
+        if self._content is not None:
+            self._content.setPlainText(self._content.toPlainText().replace(old, new))
+        self._content_text = self._content_text.replace(old, new)
+        if getattr(self, "_last_content", None) is not None:
+            self._last_content = self._last_content.replace(old, new)
 
     def _sync_glyph_alignment(self):
         toggle = getattr(self, 'toggle', None)
@@ -1735,8 +1762,12 @@ class ToolRecord(QFrame):
             # Restored tool details are collapsed. Avoid parsing and laying out
             # a huge result until the reader opens this particular record.
             self._deferred_content = output
-            self.content.setPlainText("内容较长，展开后加载")
-            self.content.setFixedHeight(62)
+            self._content_text = "内容较长，展开后加载"
+            self._content_fixed_height = 62
+            self._last_content = None
+            if self._content is not None:
+                self._content.setPlainText(self._content_text)
+                self._content.setFixedHeight(62)
         else:
             self._deferred_content = None
             self._set_content(self._format_arguments(), output)
@@ -1829,21 +1860,27 @@ class ToolRecord(QFrame):
         if len(content) > 30_000:
             content = content[:30_000]+"\n\n[输出较长，界面显示前 30000 字符]"
         previous = getattr(self, "_last_content", None)
+        height = min(180, max(62, (content.count("\n")+1)*21+6))
+        self._content_text = content
+        self._content_fixed_height = height
+        editor = self._content if isinstance(self, ToolRecord) else self.content
         if content != previous:
-            if previous is not None and len(content) <= 30_000 and content.startswith(previous):
-                selection = self.content.textCursor()
-                anchor, position = selection.anchor(), selection.position()
-                cursor = QTextCursor(self.content.document())
-                cursor.movePosition(QTextCursor.MoveOperation.End)
-                cursor.insertText(content[len(previous):])
-                if anchor != position:
-                    selection.setPosition(anchor)
-                    selection.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
-                    self.content.setTextCursor(selection)
-            else:
-                self.content.setPlainText(content)
+            if editor is not None:
+                if previous is not None and len(content) <= 30_000 and content.startswith(previous):
+                    selection = editor.textCursor()
+                    anchor, position = selection.anchor(), selection.position()
+                    cursor = QTextCursor(editor.document())
+                    cursor.movePosition(QTextCursor.MoveOperation.End)
+                    cursor.insertText(content[len(previous):])
+                    if anchor != position:
+                        selection.setPosition(anchor)
+                        selection.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+                        editor.setTextCursor(selection)
+                else:
+                    editor.setPlainText(content)
             self._last_content = content
-        self.content.setFixedHeight(min(180, max(62, (content.count("\n")+1)*21+6)))
+        if editor is not None:
+            editor.setFixedHeight(height)
         # Internal text consumers keep the result; the UI uses readable cards.
         self._card_output = self.output if self.output else output
         self._sync_card()
@@ -1913,7 +1950,8 @@ class ToolRecord(QFrame):
         theme.style_widget(self.details, 'QFrame#streamToolDetail { border:0; '
                            + ('background:transparent;' if has_card else
                               'background:@glass_bg; border-radius:10px;') + ' }')
-        self.content.hide()
+        if self._content is not None:
+            self._content.hide()
 
 
 class ProcessSummary(ui.KeyboardFocusMixin, QPushButton):
@@ -1923,12 +1961,15 @@ class ProcessSummary(ui.KeyboardFocusMixin, QPushButton):
         super().__init__(parent)
         self.expanded = False
         self.has_details = False
+        self.always_show_chevron = False
         self.setFont(ui.ui_font(14, 400))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self.has_details and (self.underMouse() or self.paints_keyboard_focus()):
+        if self.has_details and (
+                self.expanded or self.always_show_chevron
+                or self.underMouse() or self.paints_keyboard_focus()):
             fm = QFontMetricsF(self.font())
             text = self.text()
             if text:
@@ -2483,7 +2524,7 @@ class ActivityPanel(QWidget):
     def apply_layout(self):
         self._style_summary_toggle()
         self.header.update()
-        self.layout().setSpacing(4 if theme.is_dark() else 7)
+        self.layout().setSpacing(4)
         theme.style_widget(self.phase_label, "color:@muted; font-size:14px; background:transparent;")
         for record in self._records.values():
             record._render_title()
@@ -2530,6 +2571,7 @@ class ActivityPanel(QWidget):
         visible = (not self._paused_for_input) and self._finished and (details or timed or self._outcome != "已完成")
         self.summary_toggle.expanded = self._history_expanded
         self.summary_toggle.has_details = details
+        self.summary_toggle.always_show_chevron = self._outcome != "已完成"
         self.summary_toggle.setEnabled(details)
         self.summary_toggle.setCursor(Qt.CursorShape.PointingHandCursor if details else Qt.CursorShape.ArrowCursor)
         self.summary_toggle.setText(text)
@@ -2995,6 +3037,48 @@ class ActivityPanel(QWidget):
         # 「上一条是文本回复」时会提前返回，把授权等待整段吞掉。
         self.phase_label.start("等待你的授权")
 
+    def _completed_edited_files(self):
+        """已成功落盘的编辑文件摘要 [(path, added, removed)]，按文件去重汇总。"""
+        totals = {}
+        order = []
+        if self._deferred_stream is not None:
+            for event in self._deferred_stream.native_tools.values():
+                if (event.name not in EDIT_TOOLS or event.phase != ToolPhase.END
+                        or event.result is None or event.result.is_error):
+                    continue
+                path = event.arguments.get("path") or event.arguments.get("file_path")
+                if not path:
+                    continue
+                key = str(path)
+                added, removed = edit_stats(event.name, event.arguments)
+                if key not in totals:
+                    totals[key] = [0, 0]
+                    order.append(key)
+                totals[key][0] += added
+                totals[key][1] += removed
+            return [(key, totals[key][0], totals[key][1]) for key in order]
+        for record in self._records.values():
+            if record.name in EDIT_TOOLS and record.state == "end" and not record.failed:
+                path = record.arguments.get("path") or record.arguments.get("file_path")
+                if not path:
+                    continue
+                key = str(path)
+                if key not in totals:
+                    totals[key] = [0, 0]
+                    order.append(key)
+                totals[key][0] += record.added
+                totals[key][1] += record.removed
+        return [(key, totals[key][0], totals[key][1]) for key in order]
+
+    def _should_keep_open_on_finish(self, *, error="", stopped=False):
+        """失败或中途停止且没有最终正文时，保持已完成的过程轨迹可见（对齐主流 Agent）。"""
+        if not (error or stopped) or not self.has_own_details():
+            return False
+        owner = getattr(self, '_stream_owner', None)
+        if owner is not None and owner._has_answer_body():
+            return False
+        return True
+
     def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False):
         was_finished = self._finished
         self._finished = True
@@ -3015,11 +3099,14 @@ class ActivityPanel(QWidget):
             if record.state in {"requested", "start", "waiting"}:
                 record.state = "stopped" if stopped else "failed"
                 record._card_dirty = True
-                record.content.setPlainText(record.content.toPlainText().replace("等待执行结果…", "已停止，未收到执行结果" if stopped else "本轮结束，未收到执行结果"))
+                record._replace_content_text("等待执行结果…", "已停止，未收到执行结果" if stopped else "本轮结束，未收到执行结果")
                 record._render_title()
         if not was_finished:
-            self._history_expanded = False
-            self._sync_activities_expansion(False)
+            keep_open = self._should_keep_open_on_finish(error=error, stopped=stopped)
+            self._history_expanded = keep_open
+            if keep_open and self._deferred_stream is not None:
+                self.ensure_history_details()
+            self._sync_activities_expansion(keep_open)
         self.setVisible(self.has_own_details() and self._history_expanded)
         self._refresh_summary()
         if self._notices_label is not None:
@@ -3034,6 +3121,12 @@ class ActivityPanel(QWidget):
             # 对应 WorkBuddy 的 isFinished 翻转：回合结束自动收起缩略图，
             # 只留「已查看 N 张图像」标题行；用户手动展开过则尊重用户。
             self._image_strip.set_streaming(False)
+        if (error or stopped) and owner is not None:
+            if owner.summary_card is None:
+                edited = self._completed_edited_files()
+                if edited:
+                    owner.add_change_summary(edited)
+            owner._sync_failure_progress()
         self.changed.emit()
 
     def resume_from_input(self, started=None):
@@ -3150,7 +3243,7 @@ class ActivityPanel(QWidget):
 
     def toPlainText(self):
         self.ensure_history_details()
-        return "\n".join([self.elapsed_label.text() if self.started is not None else "", self._reasoning, self.sealed_text(), self.phase_label.text(), *self.notices.values()]+[record.name+"\n"+record.content.toPlainText() for record in self.records.values()])
+        return "\n".join([self.elapsed_label.text() if self.started is not None else "", self._reasoning, self.sealed_text(), self.phase_label.text(), *self.notices.values()]+[record.name+"\n"+record.plain_text() for record in self.records.values()])
 
 
 class MessageAction(QPushButton):
@@ -3276,7 +3369,8 @@ class UserBubble(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color('user_bg'))
-            radius = min(22, self.height() / 2)
+            max_radius = 16 if self.property('hasFileStrip') else 22
+            radius = min(max_radius, self.height() / 2)
             if theme.animation_enabled():
                 theme.paint_animation_surface(self, painter, self.rect(), radius)
             else:
@@ -3303,7 +3397,7 @@ class MessageSurface(QWidget):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             if self.stays_light:
-                fill, border = QColor("#ffffff"), QColor("#d9dde0")
+                fill, border = QColor("#ffffff"), QColor("#dfdfdf")
             else:
                 if theme.paint_animation_surface(self, painter, self.rect(), 10):
                     return
@@ -3443,6 +3537,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._inline_scan = None
         self._inline_code_prefix_scan = None
         self._framed_prefix_cache = None
+        self._sealed_fence_cache = None
+        self._live_fence_memo = None
+        self._live_fence_scan = None
         # 代码卡片几何（按排版键失效）。
         self._card_cache = None
         self._md_pending = False
@@ -3484,6 +3581,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.image_strip = None
         self.image_thumbnails = []
         self._image_columns = 0
+        self.file_strip = None
+        self.file_cards = []
+        self._file_row_signature = None
         row = QHBoxLayout(self)
         self.row_layout = row
         row.setContentsMargins(0, 0, 0, 0)
@@ -3493,13 +3593,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         margins = (0, 0, 0, 0) if role == "user" else (8, 10, 8, 8)
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(6)
-        self.heading = QLabel("你" if role == "user" else "CodePulse", self.column)
-        self.heading.setTextFormat(Qt.TextFormat.PlainText)
-        self.heading.setFont(ui.ui_font(12, 500))
-        theme.style_widget(self.heading, "color:@muted; font-size:12px; padding:2px 0;")
-        self.heading.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.column_layout.addWidget(self.heading)
-        self.heading.hide()
+        self._heading = None
         self.body = ChatTextBrowser()
         self.body.suppress_context_menu = role == "user"
         self.body.setFrameShape(QFrame.Shape.NoFrame)
@@ -3525,10 +3619,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.body.document().documentLayout().documentSizeChanged.connect(self._fit_body)
         self._code_buttons = []
         self._hovered_code = -1
-        self._pending_code = QLabel('输入中', self.body.viewport())
-        theme.style_widget(self._pending_code, 'background:transparent; color:@muted; font-size:13px;')
-        self._pending_code.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._pending_code.hide()
+        # 「输入中」浮标只在流式生成未闭合代码块时显示，历史行与用户行按需再建。
+        self._pending_code = None
         self.body.viewport().setMouseTracking(True)
         self.body.viewport().installEventFilter(self)
         # Rich-text edits emit synchronous size/resized and activity signals.
@@ -3597,6 +3689,33 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._apply_layout()
         self.stream = StreamRenderer(self)
+
+    @property
+    def heading(self):
+        """按需构造隐藏的行标题标签：常态永远隐藏，避免每条历史行白建 QLabel 与跑一次 QSS。"""
+        label = self._heading
+        if label is None:
+            label = QLabel("你" if self.role == "user" else "CodePulse", self.column)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setProperty("_typographyBaseSize", 12.0)
+            label.setFont(ui.ui_font(12, 500))
+            theme.style_widget(label, "QLabel { color:@muted; font-size:12px; padding:2px 0; }")
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            label.hide()
+            self.column_layout.insertWidget(0, label)
+            label.ensurePolished()
+            self._heading = label
+        return label
+
+    def _ensure_pending_code(self):
+        label = self._pending_code
+        if label is None:
+            label = QLabel('输入中', self.body.viewport())
+            theme.style_widget(label, 'background:transparent; color:@muted; font-size:13px;')
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            label.hide()
+            self._pending_code = label
+        return label
 
     def _apply_layout(self):
         margins = (0, 0, 0, 0)
@@ -3671,7 +3790,45 @@ class ChatMessage(CodeCardMixin, QWidget):
             layout.addWidget(thumbnail, 0, len(self.image_thumbnails)-1)
         self.column_layout.insertWidget(0, self.image_strip)
         if self.user_bubble is not None:
-            self.user_bubble.setVisible(not self.body.document().isEmpty())
+            self.user_bubble.setVisible(not self.body.document().isEmpty() or self.file_strip is not None)
+        if self._available_width:
+            self.set_width(self._available_width)
+        self.changed.emit()
+
+    def set_files(self, paths):
+        paths = [str(p).strip() for p in (paths or ()) if str(p).strip()]
+        if not paths:
+            return
+        from codepulse.desktop.chat.desktop_attachments import SentFileChip
+        if self.file_strip is not None:
+            host_layout = self.user_bubble.layout() if self.user_bubble is not None else self.column_layout
+            host_layout.removeWidget(self.file_strip)
+            self.file_strip.deleteLater()
+            self.file_strip = None
+            self.file_cards = []
+            self._file_row_signature = None
+        host = self.user_bubble if self.user_bubble is not None else self.column
+        self.file_strip = QWidget(host)
+        self.file_strip.setStyleSheet("background:transparent; border:none;")
+        layout = QVBoxLayout(self.file_strip)
+        has_text = not self.body.document().isEmpty()
+        layout.setContentsMargins(0, 7, 0, 4 if has_text else 7)
+        layout.setSpacing(6)
+        for raw_path in paths:
+            chip = SentFileChip(Path(raw_path), parent=self.file_strip)
+            self.file_cards.append(chip)
+        if self.user_bubble is not None:
+            bubble_layout = self.user_bubble.layout()
+            bubble_layout.setSpacing(6)
+            bubble_layout.insertWidget(0, self.file_strip)
+            self.user_bubble.setProperty("hasFileStrip", True)
+            self.user_bubble.setVisible(True)
+            self.body.setVisible(has_text)
+            self.user_bubble.update()
+        else:
+            insert_at = 1 if self.image_strip is not None else 0
+            self.column_layout.insertWidget(insert_at, self.file_strip)
+        self._reflow_files(max(1, (self._available_width or 420) - 32))
         if self._available_width:
             self.set_width(self._available_width)
         self.changed.emit()
@@ -3839,6 +3996,8 @@ class ChatMessage(CodeCardMixin, QWidget):
             self._sync_body_stylesheet()
             self._recolor_text()
             self.body.viewport().update()
+            for card in self.file_cards:
+                card.refresh_theme()
         self._show_elapsed = preferences.show_elapsed
         if self.activity is not None:
             self.activity.set_show_elapsed(self._show_elapsed)
@@ -4038,7 +4197,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         """既没正文、也没过程记录的空壳——只可能是切段临时起的那一段。"""
         if self._md_text.strip() or self.body.toPlainText().strip():
             return False
-        if self.pending_message is not None or getattr(self, 'image_strip', None) is not None:
+        if (self.pending_message is not None
+                or getattr(self, 'image_strip', None) is not None
+                or getattr(self, 'file_strip', None) is not None):
             return False
         if self.activity is None:
             return True
@@ -4115,6 +4276,40 @@ class ChatMessage(CodeCardMixin, QWidget):
         if state.title:
             self.setAccessibleName(state.title)
 
+    def _has_answer_body(self):
+        return bool(
+            self._md_text.strip()
+            or self.body.toPlainText().strip()
+            or (self._full_body_text and self._full_body_text.strip())
+        )
+
+    def _sync_failure_progress(self):
+        if not hasattr(self, 'failure_card'):
+            return
+        head = self.turn_head or self
+        segments = [head, *head.turn_segments]
+        completed_ops = 0
+        edited_paths = set()
+        has_context = False
+        for seg in segments:
+            if seg._has_answer_body():
+                has_context = True
+            act = seg.activity
+            if act is None:
+                continue
+            completed_ops += len(act._history_tool_names())
+            for path, _added, _removed in act._completed_edited_files():
+                edited_paths.add(path)
+            if act.has_own_details():
+                has_context = True
+        parts = []
+        if completed_ops:
+            parts.append(f'已完成 {completed_ops} 次操作')
+        if edited_paths:
+            parts.append(f'修改了 {len(edited_paths)} 个文件')
+        prefix = '，'.join(parts)
+        self.failure_card.set_progress(prefix, has_progress=bool(parts or has_context))
+
     def show_failure(self, error):
         if not hasattr(self, 'failure_card'):
             self.failure_card = TurnFailureCard(self.column)
@@ -4122,6 +4317,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             self.failure_card.changed.connect(self._refresh_content_width)
             self.failure_card.retryRequested.connect(lambda: self.retryRequested.emit(self))
         self.failure_card.set_error(error)
+        self._sync_failure_progress()
         transcript = getattr(self, 'artifact_transcript', None)
         if transcript is not None:
             self.failure_card.retry_button.setEnabled(not transcript.busy and transcript.messages[-1] is self)
@@ -4166,14 +4362,23 @@ class ChatMessage(CodeCardMixin, QWidget):
             # 页脚常驻日期后可能比短消息本身更宽。页脚只决定列的可用宽度，
             # 不能把用户气泡一起撑大，否则短句两侧会留下不对称的空白。
             content_width = width
+            if self.file_strip is not None and self.file_cards:
+                # 文件标签嵌在用户气泡顶部，按气泡可用宽度流式换行并自然撑开气泡。
+                bubble_max = max(user_limit, min(available, 420))
+                _, strip_inner_w = self._plan_file_rows(max(1, bubble_max - padding))
+                content_width = max(content_width, strip_inner_w + padding)
+                width = max(width, content_width)
             if self.image_strip is not None:
                 count = len(self.image_thumbnails)
                 width = max(width, count * 64 + max(0, count - 1) * 6
                             + column_margins.left() + column_margins.right())
             if not self.footer_slot.isHidden():
                 width = max(width, self.footer.sizeHint().width())
-            width = min(limit, width)
-            bubble_width = (min(content_width, width, user_limit)
+            effective_limit = (max(limit, min(available, 420))
+                               if (self.file_strip is not None and self.file_cards) else limit)
+            width = min(effective_limit, width)
+            bubble_limit = effective_limit if (self.file_strip is not None and self.file_cards) else user_limit
+            bubble_width = (min(content_width, width, bubble_limit)
                             if self.user_bubble is not None else width)
         else:
             width = available
@@ -4210,6 +4415,10 @@ class ChatMessage(CodeCardMixin, QWidget):
                     self.user_bubble.setFixedWidth(target_bubble)
             if self.image_strip is not None:
                 self._reflow_images(max(1, width - column_margins.left() - column_margins.right()))
+            if self.file_strip is not None and self.file_cards:
+                strip_w = (max(1, bubble_width - padding) if self.user_bubble is not None
+                           else max(1, width - column_margins.left() - column_margins.right()))
+                self._reflow_files(strip_w)
             self._fit_body()
         finally:
             if col_enabled:
@@ -4228,6 +4437,54 @@ class ChatMessage(CodeCardMixin, QWidget):
         for index, thumbnail in enumerate(self.image_thumbnails):
             layout.addWidget(thumbnail, index//columns, index%columns)
         self._image_columns = columns
+        layout.invalidate()
+
+    def _plan_file_rows(self, width):
+        gap = 6
+        rows = []
+        current = []
+        cur_w = 0
+        widest = 0
+        for card in self.file_cards:
+            cw = card.sizeHint().width()
+            if current and cur_w + gap + cw > width:
+                rows.append(current)
+                widest = max(widest, cur_w)
+                current = [card]
+                cur_w = cw
+            else:
+                cur_w = cw if not current else cur_w + gap + cw
+                current.append(card)
+        if current:
+            rows.append(current)
+            widest = max(widest, cur_w)
+        return rows, widest
+
+    def _reflow_files(self, width):
+        rows, _ = self._plan_file_rows(width)
+        signature = tuple(len(r) for r in rows)
+        if signature == self._file_row_signature:
+            return
+        layout = self.file_strip.layout()
+        # 先把所有 chip 从旧行布局摘下来，再释放空行容器，避免 deleteLater 误伤 chip。
+        for card in self.file_cards:
+            card.setParent(self.file_strip)
+        while layout.count():
+            item = layout.takeAt(0)
+            sub = item.layout()
+            if sub is not None:
+                while sub.count():
+                    sub.takeAt(0)
+                sub.deleteLater()
+        for row_cards in rows:
+            row_layout = QHBoxLayout()
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            for card in row_cards:
+                row_layout.addWidget(card, 0, Qt.AlignmentFlag.AlignVCenter)
+            row_layout.addStretch(1)
+            layout.addLayout(row_layout)
+        self._file_row_signature = signature
         layout.invalidate()
 
     def _activity_width(self):
@@ -4253,7 +4510,10 @@ class ChatMessage(CodeCardMixin, QWidget):
             for record in activity.records.values():
                 width = max(width, record.toggle.sizeHint().width()+record.stats.sizeHint().width()+6)
                 if not record.details.isHidden():
-                    width = max(width, natural_text_width(record.content)+24)
+                    if record._content is not None:
+                        width = max(width, natural_text_width(record._content)+24)
+                    elif record._card is not None:
+                        width = max(width, record._card.sizeHint().width()+24)
         return width
 
     def _refresh_content_width(self, *_):
@@ -4265,8 +4525,13 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self._defer_depth:
             self._body_fit_dirty = True
             return
-        if self.user_bubble is not None and self.image_strip is not None:
-            self.user_bubble.setVisible(not self.body.document().isEmpty())
+        if self.user_bubble is not None and (self.image_strip is not None or self.file_strip is not None):
+            has_text = not self.body.document().isEmpty()
+            has_files = self.file_strip is not None and bool(self.file_cards)
+            self.user_bubble.setVisible(has_text or has_files)
+            if has_files:
+                self.body.setVisible(has_text)
+                self.file_strip.layout().setContentsMargins(0, 7, 0, 4 if has_text else 7)
         height = max(20, math.ceil(self.body.document().size().height())+4)
         if height != self.body.height():
             self.body.setFixedHeight(height)
@@ -4386,13 +4651,17 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._inline_scan = None
         self._inline_code_prefix_scan = None
         self._framed_prefix_cache = None
+        self._sealed_fence_cache = None
+        self._live_fence_memo = None
+        self._live_fence_scan = None
         self._code_bottom_inset = False
         self._sealed_md_sources.clear()
         self._md_start = None
         self._md_end = None
         self._markdown_stream = None
         self._md_pending = False
-        self._pending_code.hide()
+        if self._pending_code is not None:
+            self._pending_code.hide()
         if not keep_stream and hasattr(self, 'stream'):
             self.stream.reset()
         for button in self._code_buttons:
@@ -4488,7 +4757,11 @@ class ChatMessage(CodeCardMixin, QWidget):
         return self.activity
 
     def _artifact_slot(self):
-        """产物卡片排在回复正文之后、页脚之前：成果是这条回复的落点。"""
+        """产物卡片排在回复正文之后、失败卡片与页脚之前：成果是这条回复的落点。"""
+        if hasattr(self, 'failure_card'):
+            index = self.column_layout.indexOf(self.failure_card)
+            if index >= 0:
+                return index
         return self.column_layout.indexOf(self.footer_slot)
 
     def _artifact_panel(self):
@@ -4986,36 +5259,37 @@ class ChatTranscript(QScrollArea):
         dialogs = {}
 
         def notification(message):
-            p = message.get('params', {})
-            if p.get('threadId', thread_id) != thread_id:
-                return
-            method = message['method']
-            if method == 'turn/started':
-                self.set_busy(True)
-                if self.current is None or self.current.role != 'assistant' or self.current.stream.state.phase in {'done', 'error', 'cancelled'}:
-                    self.start_message('assistant')
-                self.current._codex_turn_id = p['turn']['id']
-                self.start_activity(time.monotonic())
-            if self.current is None:
-                self.start_message('assistant')
-            active = getattr(self.current, '_codex_turn_id', None)
-            incoming = p.get('turnId') or (p.get('turn', {}).get('id') if method == 'turn/completed' else None)
-            if active and incoming and incoming != active:
-                return
-            if method == 'serverRequest/resolved':
-                dialog = dialogs.pop(p['requestId'], None)
-                if dialog:
-                    dialog.close()
             try:
+                p = message.get('params', {}) if isinstance(message, dict) else {}
+                if not isinstance(p, dict) or p.get('threadId', thread_id) != thread_id:
+                    return
+                method = message['method']
+                if method == 'turn/started':
+                    self.set_busy(True)
+                    if self.current is None or self.current.role != 'assistant' or self.current.stream.state.phase in {'done', 'error', 'cancelled'}:
+                        self.start_message('assistant')
+                    self.current._codex_turn_id = p['turn']['id']
+                    self.start_activity(time.monotonic())
+                if self.current is None:
+                    self.start_message('assistant')
+                active = getattr(self.current, '_codex_turn_id', None)
+                incoming = p.get('turnId') or (p.get('turn', {}).get('id') if method == 'turn/completed' else None)
+                if active and incoming and incoming != active:
+                    return
+                if method == 'serverRequest/resolved':
+                    dialog = dialogs.pop(p['requestId'], None)
+                    if dialog:
+                        dialog.close()
                 self.current.stream.notification(message)
-            except (ValueError, KeyError, TypeError) as exc:
-                self.current.stream.transport_error(f'Codex 通知无效：{exc}')
-            if method == 'turn/completed' or (method == 'error' and not p['willRetry']):
-                self.set_busy(False)
-                activity = self.current.activity
-                if activity:
-                    error = self.current.stream.state.error
-                    activity.finish(error['message'] if error else '', self.current.stream.state.phase == 'cancelled')
+                if method == 'turn/completed' or (method == 'error' and not p.get('willRetry')):
+                    self.set_busy(False)
+                    activity = self.current.activity
+                    if activity:
+                        error = self.current.stream.state.error
+                        activity.finish(error['message'] if error else '', self.current.stream.state.phase == 'cancelled')
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                if self.current is not None:
+                    self.current.stream.transport_error(f'Codex 通知无效：{exc}')
 
         def failure(message):
             for dialog in list(dialogs.values()):
@@ -5496,11 +5770,21 @@ class ChatTranscript(QScrollArea):
         bar = self.verticalScrollBar()
         old_value, old_maximum = bar.value(), bar.maximum()
         # 一批几十条消息会各触发一轮 Polish/StyleChange，排版控制器逐事件缩放
-        # 几乎全是白跑（见 TypographyController.hold）。挂起它，收尾时对整页补一次。
+        # 几乎全是白跑（见 TypographyController.hold）。同步批量构树期间也暂摘
+        # 应用级 tooltip 与主窗过滤器，避免几十万次 C++→Python 事件空转；收尾
+        # 全部挂回并对整页补一遍排版。
         scaling = scaling_controller()
-        if outermost and scaling is not None:
-            scaling.hold()
+        tooltip_mod = None
+        host_window = None
         if outermost:
+            if scaling is not None:
+                scaling.hold()
+            from codepulse.desktop.theme import desktop_tooltip as tooltip_mod
+            tooltip_mod.suspend_tooltip_filter()
+            candidate_win = self.window()
+            if candidate_win is not None and callable(getattr(candidate_win, "suspend_app_filter", None)):
+                host_window = candidate_win
+                host_window.suspend_app_filter()
             self._scroll_timer.stop()
             # A page switch may already have suspended the parent stage.
             # Do not turn that inherited state into an explicit disable on
@@ -5537,6 +5821,10 @@ class ChatTranscript(QScrollArea):
             finally:
                 self._restore_depth -= 1
                 if outermost:
+                    if host_window is not None:
+                        host_window.resume_app_filter()
+                    if tooltip_mod is not None:
+                        tooltip_mod.resume_tooltip_filter()
                     try:
                         self._update_edge_fade()
                     finally:
@@ -5572,7 +5860,14 @@ class ChatTranscript(QScrollArea):
         while root is None and owner is not None:
             root = getattr(owner, 'project', None)
             owner = owner.parentWidget()
-        message.artifact_root = Path(root or Path.cwd()).resolve()
+        raw_root = str(root or Path.cwd())
+        cached_root = getattr(self, '_resolved_artifact_root_cache', None)
+        if cached_root is not None and cached_root[0] == raw_root:
+            message.artifact_root = cached_root[1]
+        else:
+            resolved_root = Path(raw_root).resolve()
+            self._resolved_artifact_root_cache = (raw_root, resolved_root)
+            message.artifact_root = resolved_root
         if self.busy and role == "assistant" and not message._historical and not message.literal:
             message.set_generating(True)
         # 恢复批次里的行不必逐条重算宽度：批次收尾会对整页算一次。
@@ -5605,7 +5900,7 @@ class ChatTranscript(QScrollArea):
             self.turnPreviewChanged.emit()
         return message
 
-    def start_pending_message(self, text, *, created_at=None, images=None, pending=None):
+    def start_pending_message(self, text, *, created_at=None, images=None, files=None, pending=None):
         """把刚提交、模型还没读到的补充追加到对话末尾。
 
         它已经是对话的一部分（按提交时间排在最后），所以走普通用户气泡；但
@@ -5618,6 +5913,8 @@ class ChatTranscript(QScrollArea):
         row.pending_message = pending
         if images:
             row.set_images(images)
+        if files:
+            row.set_files(files)
         row.refresh_edit_action(self.busy)
         if self._restore_depth == 0:
             self.turnPreviewChanged.emit()
@@ -5975,7 +6272,13 @@ class ChatTranscript(QScrollArea):
         self._check_earlier_history()
 
     def toPlainText(self):
-        return "\n".join(message.heading.text()+"\n"+(message.activity.toPlainText()+"\n" if message.activity else "")+message.body.toPlainText() for message in self.messages)
+        return "\n".join(
+            (("你" if message.role == "user" else "CodePulse") if message._heading is None else message._heading.text())
+            + "\n"
+            + (message.activity.toPlainText() + "\n" if message.activity else "")
+            + message.body.toPlainText()
+            for message in self.messages
+        )
 
     def scroll_to_message(self, message) -> None:
         """Jump to one row without falling back to the live bottom.

@@ -6,21 +6,24 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from ..skills import Catalog
 from .base import Result, schema
 
-# skills.install 顶层拉 httpx（连着 public_http 的整套传输栈）——TUI 的启动链
-# 在模块导入期就会走到这里，而 install_skill 多数会话一次都不会执行。导入压到
-# 使用点，与 desktop_glass 对同一重依赖的处理一致（2026-11-19 性能审计 P-2）。
+# skills.install 顶层拉 httpx（连着 public_http 的整套传输栈）——TUI 与桌面端的启动链
+# 都会构造 InstallSkillTool，而 install_skill 多数会话一次都不会执行。导入压到
+# 真正执行安装时，目录计算直接走纯路径（测试若已导入并 monkeypatch 了
+# skills.install.default_skills_dir 则仍走它）。
 
 
 def _default_skills_dir() -> Path:
-    from ..skills.install import default_skills_dir
-
-    return default_skills_dir()
+    mod = sys.modules.get("codepulse.skills.install")
+    if mod is not None:
+        return cast(Path, mod.default_skills_dir())
+    return Path.home() / ".codepulse" / "skills"
 
 
 def _install_from_url(*args: Any, **kwargs: Any) -> Any:

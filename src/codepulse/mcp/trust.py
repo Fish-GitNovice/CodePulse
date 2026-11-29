@@ -16,13 +16,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 import yaml
 
 from ..config import MCPServerConfig
+from ..mutations import file_lock
 from .. import userdirs
 
 DEFAULT_TRUST_PATH = userdirs.path("mcp_trust.yaml")
@@ -102,18 +105,39 @@ def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, f
     return trust.get(project_root, {}).get(name) == fingerprint
 
 
-def remember_trust(path: Path | None, project_root: str, name: str, fingerprint: str) -> None:
-    """记录一条信任；原子性要求不高，直接覆写即可（最坏情况重问一次）。"""
-    trust_path = path or DEFAULT_TRUST_PATH
-    trust = load_trust(trust_path)
-    trust.setdefault(project_root, {})[name] = fingerprint
+def _write_trust_atomic(trust_path: Path, trust: dict[str, dict[str, str]]) -> None:
     trust_path.parent.mkdir(parents=True, exist_ok=True)
-    trust_path.write_text(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), encoding="utf-8")
+    text = yaml.safe_dump(trust, allow_unicode=True, sort_keys=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mcp_trust_", suffix=".tmp", dir=trust_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, trust_path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def remember_trust(path: Path | None, project_root: str, name: str, fingerprint: str) -> None:
+    """记录一条信任：加文件锁并原子替换写入，避免并发丢数据或半截文件。"""
+    trust_path = path or DEFAULT_TRUST_PATH
+    trust_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(trust_path):
+        trust = load_trust(trust_path)
+        trust.setdefault(project_root, {})[name] = fingerprint
+        _write_trust_atomic(trust_path, trust)
 
 
 def forget_project(path: Path | None, project_root: str) -> None:
     """项目被删除/迁移时可以调用；未提供调用方时保留（记录体积可忽略）。"""
     trust_path = path or DEFAULT_TRUST_PATH
-    trust = load_trust(trust_path)
-    if trust.pop(project_root, None) is not None:
-        trust_path.write_text(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), encoding="utf-8")
+    trust_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(trust_path):
+        trust = load_trust(trust_path)
+        if trust.pop(project_root, None) is not None:
+            _write_trust_atomic(trust_path, trust)

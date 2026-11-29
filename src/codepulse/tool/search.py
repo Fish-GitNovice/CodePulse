@@ -6,6 +6,7 @@ import codecs
 import fnmatch
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from collections import deque
@@ -101,6 +102,67 @@ def display_path(file: Path, base: Path | None) -> str:
     return str(file)
 
 
+def _root_prefix_pair(root: Path) -> tuple[str, str]:
+    root_str = str(root)
+    if "/" in root_str and os.sep != "/":
+        root_str = root_str.replace("/", os.sep)
+    root_str = root_str.rstrip(os.sep) if len(root_str) > 3 else root_str
+    root_norm = os.path.normcase(root_str)
+    prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+    return root_str, prefix
+
+
+def _clean_relative_str(root_str: str, root_prefix: str, candidate_str: str, *, require_file: bool) -> str | None:
+    """Pure-string fast path for `_clean_relative`: returns relative OS path if clean, else None.
+
+    Avoids constructing ~10 pathlib.Path objects per file while keeping the exact
+    same security invariants: strict prefix under `root`, no `.`/`..`/drive segments,
+    no Windows reparse points on any intermediate directory or target, and optional
+    regular-file check in the same `os.lstat` syscall.
+    """
+    cand_clean = candidate_str.replace("/", os.sep) if ("/" in candidate_str and os.sep != "/") else candidate_str
+    cand_norm = os.path.normcase(cand_clean)
+    if not cand_norm.startswith(root_prefix):
+        return None
+    rel_os = cand_clean[len(root_prefix):]
+    if not rel_os or rel_os.startswith(os.sep) or ":" in rel_os:
+        return None
+    parts = rel_os.split(os.sep)
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    now = monotonic()
+    dir_path = root_str
+    dir_key = root_prefix[:-1] if root_prefix.endswith(os.sep) else root_prefix
+    for part in parts[:-1]:
+        dir_path = dir_path + os.sep + part
+        dir_key = dir_key + os.sep + os.path.normcase(part)
+        clean = _DIR_CLEAN.get(dir_key)
+        if clean is None or now - clean[1] > DIR_CLEAN_TTL:
+            try:
+                dir_st = os.lstat(dir_path)
+                attrs = getattr(dir_st, "st_file_attributes", None)
+                verdict = (not (attrs & _REPARSE_ATTRIBUTE)) if attrs is not None else (not stat.S_ISLNK(dir_st.st_mode))
+            except OSError:
+                verdict = False
+            if len(_DIR_CLEAN) > 4096:
+                _DIR_CLEAN.clear()
+            clean = (verdict, now)
+            _DIR_CLEAN[dir_key] = clean
+        if not clean[0]:
+            return None
+    try:
+        # 末段若是链接（symlink/junction），也交给慢路 resolve 判边界。
+        st = os.lstat(cand_clean)
+        attrs = getattr(st, "st_file_attributes", None)
+        if (attrs & _REPARSE_ATTRIBUTE) if attrs is not None else stat.S_ISLNK(st.st_mode):
+            return None
+        if require_file and not stat.S_ISREG(st.st_mode):
+            return None
+        return rel_os
+    except OSError:
+        return None
+
+
 def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
     """可检索文件的统一入口：沙箱内 + 不在凭据文件名单上。
 
@@ -108,24 +170,38 @@ def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path
     它翻出 `.env`；所以凭据文件必须在枚举端整文件排除（与 read 的 deny
     同一套名单，见 permission.rule.secret_file_name）。
     """
-    for candidate in _iter_paths(root, budget=budget):
-        if secret_file_name(str(candidate)) is not None:
+    try:
+        resolved_root_str: str | None = str(root.resolve(strict=False))
+    except (OSError, RuntimeError):
+        resolved_root_str = None
+    for candidate, rel_os in _iter_paths_checked(root, budget=budget):
+        cand_str = str(candidate)
+        if secret_file_name(cand_str) is not None:
             continue
-        try:
-            resolved = candidate.resolve(strict=False)
-        except (OSError, RuntimeError):
-            continue
-        if secret_file_name(str(resolved)) is None:
+        if rel_os is not None and resolved_root_str is not None:
+            resolved_str = os.path.join(resolved_root_str, rel_os)
+        else:
+            try:
+                resolved_str = str(candidate.resolve(strict=False))
+            except (OSError, RuntimeError):
+                continue
+        if secret_file_name(resolved_str) is None:
             yield candidate
 
 
 def _iter_paths(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
+    for candidate, _rel in _iter_paths_checked(root, budget=budget):
+        yield candidate
+
+
+def _iter_paths_checked(root: Path, *, budget: ScanBudget | None = None) -> Iterator[tuple[Path, str | None]]:
     if root.is_file():
-        yield root
+        yield root, None
         return
     if not root.is_dir():
         raise FileNotFoundError(f"搜索路径不存在：{root}")
     sandbox = PathSandbox(root)
+    root_str, root_prefix = _root_prefix_pair(root)
     # 带 budget 的调用（Glob/Grep 每次都传）同样走缓存：清单命中就省掉一次
     # git ls-files 子进程（每次工具调用 0.1–0.5s）。budget 只是时间上限——
     # loader 提前收工时 reasons 非空，FileListCache 据此不缓存部分清单
@@ -134,22 +210,27 @@ def _iter_paths(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Pat
             root, lambda r: _iter_files_uncached(r, budget=budget),
             ignored=IGNORED_DIRS, limit=MAX_SCAN_FILES, budget=budget):
         if not from_cache:
-            yield candidate
+            yield candidate, _clean_relative_str(root_str, root_prefix, str(candidate), require_file=False)
             continue
         # A cached name is never authority to access a path: links, deletions
         # and file contents can change even while the listing remains valid.
-        # 快路（_clean_relative）与慢路（sandbox.contains 的全路径 resolve）
-        # 同语义，只是把"多数文件没有链接成分"变成便宜的开场检查。
-        if _clean_relative(root, candidate):
-            if candidate.is_file():
-                yield candidate
+        # 快路（_clean_relative_str）与慢路（sandbox.contains 的全路径 resolve）
+        # 同语义，一次 lstat 同时确认无重解析点且是普通文件。
+        rel_os = _clean_relative_str(root_str, root_prefix, str(candidate), require_file=True)
+        if rel_os is not None:
+            yield candidate, rel_os
         elif sandbox.contains(candidate) and candidate.is_file():
-            yield candidate
+            yield candidate, None
 
 
 # FILE_ATTRIBUTE_REPARSE_POINT：symlink 与 junction 都带它。Path.is_symlink 只
 # 认前者，Windows 的 junction 会漏——沙箱边界判定必须两者都挡。
 _REPARSE_ATTRIBUTE = 0x400
+
+
+def _clean_relative_impl(root: Path, candidate: Path, *, require_file: bool) -> bool:
+    root_str, root_prefix = _root_prefix_pair(root)
+    return _clean_relative_str(root_str, root_prefix, str(candidate), require_file=require_file) is not None
 
 
 def _clean_relative(root: Path, candidate: Path) -> bool:
@@ -162,37 +243,12 @@ def _clean_relative(root: Path, candidate: Path) -> bool:
     contains 判定——快路必须与慢路同语义，只是把"多数文件没有链接"变成
     便宜的开场检查。
     """
-    try:
-        relative = candidate.relative_to(root)
-    except ValueError:
-        return False
-    parts = relative.parts
-    if not parts or any(part in {"..", "."} for part in parts) or Path(*parts).is_absolute():
-        return False
-    now = monotonic()
-    directory = root
-    for part in parts[:-1]:
-        directory = directory / part
-        key = os.path.normcase(str(directory))
-        clean = _DIR_CLEAN.get(key)
-        if clean is None or now - clean[1] > DIR_CLEAN_TTL:
-            try:
-                verdict = not (os.lstat(directory).st_file_attributes & _REPARSE_ATTRIBUTE)
-            except (OSError, AttributeError):
-                verdict = False
-            if len(_DIR_CLEAN) > 4096:
-                _DIR_CLEAN.clear()
-            clean = (verdict, now)
-            _DIR_CLEAN[key] = clean
-        if not clean[0]:
-            return False
-    try:
-        # 末段若是链接（symlink/junction），也交给慢路 resolve 判边界。
-        if os.lstat(candidate).st_file_attributes & _REPARSE_ATTRIBUTE:
-            return False
-        return True
-    except (OSError, AttributeError):
-        return False
+    return _clean_relative_impl(root, candidate, require_file=False)
+
+
+def _clean_relative_file(root: Path, candidate: Path) -> bool:
+    """与 `_clean_relative` 同语义，顺便复用同一笔 `lstat` 确认它是普通文件。"""
+    return _clean_relative_impl(root, candidate, require_file=True)
 
 
 # 目录"无链接成分"的缓存：(normcase 路径) -> (是否干净, 时刻)。TTL 与清单缓存
@@ -362,22 +418,56 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
         skipped = 0
         decode_errors = 0
         bad_encoding_files: list[str] = []
+        root_is_dir = root.is_dir()
+        glob_pattern = args.get("glob")
+        match_all = glob_pattern in (None, "", "**/*")
+        same_base = base is not None and root_is_dir and base == root
         if files is None:
-            candidates = iter_files(root)
+            candidates_str: Iterator[tuple[str, str | None]] = ((str(p), None) for p in iter_files(root))
         else:
-            sandbox = PathSandbox(root if root.is_dir() else root.parent)
-            candidates = (Path(path) for path in files
-                          if sandbox.contains(path) and Path(path).is_file()
-                          and secret_file_name(path) is None
-                          and (root.is_dir() or Path(path) == root))
-        for count, file in enumerate(candidates, 1):
-            relative = file.relative_to(root).as_posix() if root.is_dir() else file.name
-            if matches(relative, args.get("glob", "**/*")):
-                def read() -> bytes:
-                    with file.open("rb") as handle:
-                        return handle.read(MAX_CONTENT + 1)
+            sandbox = PathSandbox(root if root_is_dir else root.parent)
+            resolved_root_str = str(sandbox.root)
+            root_str, root_prefix = _root_prefix_pair(root)
+
+            def _iter_passed_files() -> Iterator[tuple[str, str | None]]:
+                for raw_path in files:
+                    if secret_file_name(raw_path) is not None:
+                        continue
+                    if not root_is_dir:
+                        candidate = Path(raw_path)
+                        if candidate != root:
+                            continue
+                        if sandbox.contains(candidate) and candidate.is_file():
+                            if secret_file_name(str(candidate.resolve(strict=False))) is None:
+                                yield raw_path, candidate.name
+                        continue
+                    rel_os = _clean_relative_str(root_str, root_prefix, raw_path, require_file=True)
+                    if rel_os is not None:
+                        if secret_file_name(os.path.join(resolved_root_str, rel_os)) is None:
+                            yield raw_path, (rel_os.replace("\\", "/") if "\\" in rel_os else rel_os)
+                        continue
+                    candidate = Path(raw_path)
+                    if sandbox.contains(candidate) and candidate.is_file():
+                        try:
+                            resolved = candidate.resolve(strict=False)
+                        except (OSError, RuntimeError):
+                            continue
+                        if secret_file_name(str(resolved)) is None:
+                            yield raw_path, None
+
+            candidates_str = _iter_passed_files()
+        for count, (file_str, rel_posix) in enumerate(candidates_str, 1):
+            if match_all:
+                matched_glob = True
+            else:
+                if rel_posix is None:
+                    file_path = Path(file_str)
+                    rel_posix = file_path.relative_to(root).as_posix() if root_is_dir else file_path.name
+                matched_glob = matches(rel_posix, str(glob_pattern))
+            if matched_glob:
                 try:
-                    data = read()
+                    with open(file_str, "rb") as handle:
+                        data = handle.read(MAX_CONTENT + 1)
                     if b"\x00" not in data:
                         content_clipped = len(data) > MAX_CONTENT
                         clipped = clipped or content_clipped
@@ -390,8 +480,10 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                         if "\ufffd" in text:
                             decode_errors += 1
                             if len(bad_encoding_files) < 5:
-                                bad_encoding_files.append(display_path(file, base))
+                                shown = rel_posix if (same_base and rel_posix is not None) else display_path(Path(file_str), base)
+                                bad_encoding_files.append(shown)
                             continue
+                        shown_path: str | None = rel_posix if (same_base and rel_posix is not None) else None
                         for line_number, line in enumerate(text.splitlines(), 1):
                             if len(line) > 2000:
                                 clipped = True
@@ -399,7 +491,9 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                                 if len(results) == MAX_RESULTS:
                                     clipped = True
                                     break
-                                results.append(f"{display_path(file, base)}:{line_number}:{line[:2000]}")
+                                if shown_path is None:
+                                    shown_path = display_path(Path(file_str), base)
+                                results.append(f"{shown_path}:{line_number}:{line[:2000]}")
                         if len(results) == MAX_RESULTS:
                             clipped = True
                             break

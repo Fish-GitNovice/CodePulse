@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from codepulse.agent import Agent, STREAM_MAX_RETRIES
+from codepulse.agent import Agent, STREAM_MAX_RETRIES, STREAM_TURN_MAX_RETRIES
 from codepulse.conversation import Conversation
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete, ToolCallStart
 from codepulse.llm.errors import NetworkError, RateLimitError, UpstreamError
@@ -90,24 +90,122 @@ TOOL_ROUND = [TextDelta("准备读取"),
               StreamEnd(stop_reason="tool_calls")]
 
 
-def test_retry_budget_is_shared_by_the_whole_turn(tmp_path):
-    """一轮里的第二个请求不能把计数清零、从 1/5 重来。"""
-    upstream = UpstreamError("上游返回 503：服务暂时不可用。")
-    scripts = [[upstream] for _ in range(STREAM_MAX_RETRIES)] + [TOOL_ROUND, [upstream]]
+def test_scattered_transient_errors_across_iterations_recover_independently(tmp_path):
+    """长任务分散在多轮里的偶发抖动互不连累：单步恢复后连续计数清零。"""
+    blip = NetworkError("OpenAI 连接失败：Connection error.")
+    scripts = []
+    for index in range(STREAM_MAX_RETRIES + 2):
+        target = tmp_path / f"f{index}.txt"
+        target.write_text(f"ok-{index}", encoding="utf-8")
+        scripts.append([blip])
+        scripts.append([
+            TextDelta("准备读取"),
+            ToolCallStart(f"t{index}", "read"),
+            ToolCallComplete(f"t{index}", "read", {"path": target.name}),
+            StreamEnd(stop_reason="tool_calls"),
+        ])
+    scripts.append([TextDelta("全部完成。"), StreamEnd()])
     events, provider = run(tmp_path, scripts)
 
-    delays = [min(2 ** n, 30) for n in range(1, STREAM_MAX_RETRIES + 1)]
+    assert error_of(events) is None
+    assert provider.calls == (STREAM_MAX_RETRIES + 2) * 2 + 1
     assert notices(events) == [
-        f"上游服务暂时不可用，{delay} 秒后自动重试（第 {index}/{STREAM_MAX_RETRIES} 次）…"
-        for index, delay in enumerate(delays, start=1)
+        f"网络连接失败，2 秒后自动重试（第 1/{STREAM_MAX_RETRIES} 次）…"
+        for _ in range(STREAM_MAX_RETRIES + 2)
     ]
-    # 5 次失败 + 1 次成功的工具轮 + 第 2 轮的 1 次失败 = 7 次请求。
-    # 第 7 次失败时预算已用光，直接收场，不再冒出「第 6/5 次」或重置回「第 1/5 次」。
-    assert provider.calls == STREAM_MAX_RETRIES + 2
+
+
+def test_turn_total_retry_cap_bounds_flapping_connections(tmp_path, monkeypatch):
+    """连续成功但链路持续频繁震荡时，仍受整轮累计重试上限约束。"""
+    monkeypatch.setattr("codepulse.agent.STREAM_TURN_MAX_RETRIES", 7)
+    upstream = UpstreamError("上游返回 503：服务暂时不可用。")
+    # 第 1 轮消耗 5 次后成功，第 2 轮消耗 2 次后成功（累计 7 次），第 3 轮第 1 次失败即触顶收场
+    scripts = (
+        [[upstream] for _ in range(STREAM_MAX_RETRIES)]
+        + [TOOL_ROUND]
+        + [[upstream], [upstream], TOOL_ROUND]
+        + [[upstream]]
+    )
+    events, provider = run(tmp_path, scripts)
+
+    assert provider.calls == 5 + 1 + 2 + 1 + 1
     err = error_of(events)
     assert err is not None
     assert "不再重试" in str(err)
-    assert f"已自动重试 {STREAM_MAX_RETRIES} 次" in str(err)
+    assert "本轮累计已自动重试 7 次" in str(err)
+
+
+def test_empty_premature_stream_cut_recovers_via_retry(tmp_path):
+    """未吐出任何事件前的异常断流归入 UpstreamError，允许自动重试恢复。"""
+    import json
+    import httpx
+    import openai
+    from codepulse.config import ProviderConfig
+    from codepulse.llm.openai_compat_provider import OpenAICompatProvider
+    import codepulse.llm.openai_compat_provider as compat_mod
+
+    attempts = 0
+
+    def handler(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # 空 SSE 流（无 finish_reason）
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+        payload = {"id": "1", "choices": [{"index": 0, "delta": {"content": "恢复成功"}, "finish_reason": "stop"}]}
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode("utf-8"),
+        )
+
+    transport = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    orig = compat_mod.AsyncOpenAI
+    monkeypatch_client = lambda **kwargs: openai.AsyncOpenAI(http_client=transport, **kwargs)
+    compat_mod.AsyncOpenAI = monkeypatch_client
+    try:
+        provider = OpenAICompatProvider(ProviderConfig("test", "openai-compat", "k", "m", base_url="https://example.test/v1"))
+        conv = Conversation()
+        conv.add_user("hi")
+
+        async def collect():
+            agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path))
+            return [event async for event in agent.run(conv)]
+
+        events = asyncio.run(collect())
+        assert attempts == 2
+        assert error_of(events) is None
+        assert conv.history[-1].content == "恢复成功"
+    finally:
+        compat_mod.AsyncOpenAI = orig
+
+
+def test_provider_ending_without_stream_end_before_output_is_retried(tmp_path):
+    """第三方或自定义 Provider 未发 StreamEnd 且未吐出任何事件时自动重试。"""
+    class SilentDropProvider:
+        name = model = "custom"
+        context_window = 100_000
+        calls = 0
+
+        async def stream(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                return
+            yield TextDelta("第二次成功。")
+            yield StreamEnd()
+
+    conv = Conversation()
+    conv.add_user("hi")
+    provider = SilentDropProvider()
+
+    async def collect():
+        agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path))
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert provider.calls == 2
+    assert error_of(events) is None
+    assert conv.history[-1].content == "第二次成功。"
 
 
 def test_reason_line_separates_upstream_from_local_network(tmp_path):

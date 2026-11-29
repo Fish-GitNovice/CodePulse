@@ -262,6 +262,7 @@ class AnthropicProvider:
         signature_acc: list[str] = []      # 签名累积（只攒不 yield）
         tool_id: str | None = None
         tool_name: str | None = None
+        has_tool_calls = False
         json_accum: list[str] = []         # 工具参数 JSON 分片累积
         initial_input: dict[str, Any] = {}
         stopped = False
@@ -320,6 +321,7 @@ class AnthropicProvider:
                         elif tool_id is not None:
                             # 工具参数收尾：JSON 解析失败给空 dict，绝不崩
                             raw = "".join(json_accum) or json.dumps(initial_input)
+                            has_tool_calls = True
                             yield complete_tool_call(tool_id, tool_name or "", raw)
                             tool_id, tool_name = None, None
                     elif etype == "message_delta":
@@ -330,11 +332,13 @@ class AnthropicProvider:
                     elif etype == "message_stop":
                         stopped = True
             if not stopped:
-                raise LLMError("Anthropic 响应异常断流，未收到 message_stop")
+                raise UpstreamError("Anthropic 响应异常断流，未收到 message_stop")
             if stop_reason == "model_context_window_exceeded":
                 raise PromptTooLongError("Anthropic 请求超过上下文窗口")
             if stop_reason == "max_tokens":
                 raise ResponseIncompleteError(f"Anthropic 响应不完整：{stop_reason}")
+            if has_tool_calls and stop_reason == "end_turn":
+                stop_reason = "tool_use"
             # 流自然结束：交出带计量的收尾事件
             yield StreamEnd(
                 stop_reason=stop_reason,

@@ -5,7 +5,7 @@ import time
 
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_theme as theme
@@ -65,42 +65,191 @@ def failure_text(error):
     return '请求失败，请稍后重试。'
 
 
+def _sanitize_diagnostic_text(text: str, *, limit: int = 420) -> str:
+    """Redact credentials and trim verbose payloads for collapsible error diagnostics."""
+    cleaned = re.sub(r'(?i)(bearer\s+)[a-z0-9._\-]{8,}', r'\1***', text)
+    cleaned = re.sub(r'\bsk-[a-zA-Z0-9_\-]{10,}\b', 'sk-***', cleaned)
+    cleaned = re.sub(r'\s*\n\s*', '\n', cleaned).strip()
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit - 1].rstrip() + '…'
+    return cleaned
+
+
+def failure_diagnostics(error, summary: str = '') -> str:
+    """Format optional technical diagnostics for the collapsible error drawer."""
+    if not isinstance(error, dict):
+        return ''
+    code = str(error.get('code') or '').strip()
+    status = str(error.get('status_code') or error.get('status') or '').strip()
+    message = str(error.get('message') or '').strip()
+    generic_codes = {'', 'request_error', 'stream_error', 'error'}
+    has_distinct_message = bool(message and message != summary)
+    has_code = code.lower() not in generic_codes
+    if not has_distinct_message and not has_code and not status:
+        return ''
+    lines = []
+    if has_code or status:
+        meta = []
+        if has_code:
+            meta.append(code)
+        if status:
+            meta.append(f'HTTP {status}')
+        lines.append('错误类型：' + ' · '.join(meta))
+    if has_distinct_message:
+        lines.append('原始信息：' + _sanitize_diagnostic_text(message))
+    return '\n'.join(lines)
+
+
 class TurnFailureCard(QFrame):
-    """Plain selectable error text, separate from the model's answer."""
+    """Structured failure card with progress context, diagnostics drawer, and continuation."""
     changed = Signal()
     retryRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('turnFailure')
+        self._retryable = False
+        self._has_progress = False
+        self._progress_prefix = ''
         rows = QVBoxLayout(self)
-        rows.setContentsMargins(0, 0, 0, 0)
-        rows.setSpacing(0)
+        rows.setContentsMargins(14, 11, 14, 11)
+        rows.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        self.status_dot = QLabel(self)
+        self.status_dot.setObjectName('turnFailureDot')
+        self.status_dot.setFixedSize(8, 8)
+        self.status_dot.setProperty('severity', 'error')
+        header.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.details = QLabel(self)
+        self.details.setObjectName('turnFailureTitle')
         self.details.setTextFormat(Qt.TextFormat.PlainText)
         self.details.setWordWrap(True)
         self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        rows.addWidget(self.details)
-        self.retry_button = QPushButton('继续尝试', self)
+        header.addWidget(self.details, 1)
+        rows.addLayout(header)
+
+        self.progress_label = QLabel(self)
+        self.progress_label.setObjectName('turnFailureProgress')
+        self.progress_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.progress_label.hide()
+        rows.addWidget(self.progress_label)
+
+        self.actions_bar = QWidget(self)
+        self.actions_bar.setObjectName('turnFailureActions')
+        actions = QHBoxLayout(self.actions_bar)
+        actions.setContentsMargins(0, 2, 0, 0)
+        actions.setSpacing(10)
+
+        self.retry_button = QPushButton('继续尝试', self.actions_bar)
+        self.retry_button.setObjectName('turnFailureRetry')
         self.retry_button.clicked.connect(self.retryRequested)
         self.retry_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.retry_button.setFixedHeight(28)
         self.retry_button.hide()
-        rows.addWidget(self.retry_button, 0, Qt.AlignmentFlag.AlignLeft)
-        theme.style_widget(self,
-            'QFrame#turnFailure { background:transparent; border:0; }'
-            'QLabel { color:@ink; background:transparent; border:0; }'
-            'QPushButton { color:@activity_ink; background:transparent; border:0; padding:4px 0; }'
-            'QPushButton:hover { color:@ink; }'
-            'QPushButton:disabled { color:@faint; }')
+        actions.addWidget(self.retry_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.diagnostic_toggle = QPushButton('查看错误详情 ›', self.actions_bar)
+        self.diagnostic_toggle.setObjectName('turnFailureDiagToggle')
+        self.diagnostic_toggle.setCheckable(True)
+        self.diagnostic_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.diagnostic_toggle.toggled.connect(self._toggle_diagnostics)
+        self.diagnostic_toggle.hide()
+        actions.addWidget(self.diagnostic_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        actions.addStretch()
+        self.actions_bar.hide()
+        rows.addWidget(self.actions_bar)
+
+        self.diagnostic_view = QLabel(self)
+        self.diagnostic_view.setObjectName('turnFailureDiagView')
+        self.diagnostic_view.setTextFormat(Qt.TextFormat.PlainText)
+        self.diagnostic_view.setWordWrap(True)
+        self.diagnostic_view.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.diagnostic_view.hide()
+        rows.addWidget(self.diagnostic_view)
+
+        theme.style_widget(
+            self,
+            'QFrame#turnFailure { background:@artifact_bg; border:1px solid @artifact_border; border-radius:10px; }'
+            'QWidget#turnFailureActions { background:transparent; border:0; }'
+            'QLabel#turnFailureDot { background:@danger; border-radius:4px; border:0; }'
+            'QLabel#turnFailureDot[severity="warning"] { background:@warning; }'
+            'QLabel#turnFailureTitle { color:@ink; background:transparent; border:0; font-size:14px; font-weight:500; }'
+            'QLabel#turnFailureProgress { color:@muted; background:transparent; border:0; font-size:13px; padding-left:16px; }'
+            'QPushButton#turnFailureRetry { border:1px solid @artifact_border; border-radius:8px;'
+            ' padding:0 12px 1px 12px; font-size:13px; color:@ink; background:@artifact_pill_bg; }'
+            'QPushButton#turnFailureRetry:hover { background:@artifact_pill_hover; border-color:@artifact_border_hover; }'
+            'QPushButton#turnFailureRetry:disabled { color:@faint; background:transparent; }'
+            'QPushButton#turnFailureDiagToggle { color:@muted; background:transparent; border:0; padding:2px 0; font-size:12px; }'
+            'QPushButton#turnFailureDiagToggle:hover { color:@ink; }'
+            'QLabel#turnFailureDiagView { color:@muted; background:transparent; border:0;'
+            ' border-top:1px solid @artifact_border; padding-top:8px; margin-top:2px; font-size:12px; }',
+        )
+
+    def _toggle_diagnostics(self, checked):
+        self.diagnostic_toggle.setText('收起错误详情 ⌄' if checked else '查看错误详情 ›')
+        self.diagnostic_view.setVisible(checked and bool(self.diagnostic_view.text()))
+        self.changed.emit()
+
+    def _refresh_progress_ui(self):
+        if self._progress_prefix:
+            suffix = '已完成进度已保留，可从中断处继续。' if self._retryable else '已完成进度已保留。'
+            sep = '；' if not self._progress_prefix.endswith(('。', '；')) else ''
+            self.progress_label.setText(f'{self._progress_prefix}{sep}{suffix}')
+            self.progress_label.show()
+        elif self._has_progress:
+            self.progress_label.setText(
+                '当前执行记录已保留，可从中断处继续。' if self._retryable else '当前执行记录已保留。'
+            )
+            self.progress_label.show()
+        else:
+            self.progress_label.clear()
+            self.progress_label.hide()
+        self.retry_button.setText('从中断处继续' if self._has_progress else '继续尝试')
+        self.actions_bar.setVisible(self._retryable or bool(self.diagnostic_view.text()))
+
+    def set_progress(self, summary: str = '', *, has_progress: bool | None = None):
+        prefix = (summary or '').strip()
+        flag = bool(prefix) if has_progress is None else bool(has_progress)
+        if prefix == self._progress_prefix and flag == self._has_progress:
+            return
+        self._progress_prefix = prefix
+        self._has_progress = flag
+        self._refresh_progress_ui()
+        self.changed.emit()
 
     def set_error(self, error):
-        self.details.setText(failure_text(error))
-        retryable = self.details.text().startswith(('网络连接失败', '模型服务暂时不可用',
+        summary = failure_text(error)
+        retryable = summary.startswith(('网络连接失败', '模型服务暂时不可用',
             '请求超时', '请求过于频繁', '回复未完整生成'))
-        exhausted = re.search(r'已自动重试\s+(\d+)\s*次', str(error.get('message') or ''))
-        if exhausted and retryable:
-            self.details.setText(f'{self.details.text().split("，", 1)[0]}，已自动重试 {exhausted[1]} 次。')
+        raw_message = str(error.get('message') or '')
+        cum_exhausted = re.search(r'本轮累计已自动重试\s+(\d+)\s*次', raw_message)
+        exhausted = re.search(r'已自动重试\s+(\d+)\s*次', raw_message)
+        if cum_exhausted and retryable:
+            summary = f'{summary.split("，", 1)[0]}，本轮累计已自动重试 {cum_exhausted[1]} 次。'
+        elif exhausted and retryable:
+            summary = f'{summary.split("，", 1)[0]}，已自动重试 {exhausted[1]} 次。'
+        self._retryable = retryable
+        self.details.setText(summary)
+        self.status_dot.setProperty('severity', 'warning' if retryable else 'error')
+        self.status_dot.style().unpolish(self.status_dot)
+        self.status_dot.style().polish(self.status_dot)
         self.retry_button.setVisible(retryable)
+        diag = failure_diagnostics(error, summary)
+        self.diagnostic_view.setText(diag)
+        has_diag = bool(diag)
+        self.diagnostic_toggle.setVisible(has_diag)
+        if not has_diag:
+            self.diagnostic_toggle.setChecked(False)
+            self.diagnostic_view.hide()
+        else:
+            self.diagnostic_view.setVisible(self.diagnostic_toggle.isChecked())
+        self._refresh_progress_ui()
         self.setAccessibleName(self.details.text())
         self.show()
         self.changed.emit()

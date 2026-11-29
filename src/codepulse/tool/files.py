@@ -61,10 +61,10 @@ class ReadFile(BaseTool):
 
     def __init__(self, cwd: Path | str, sandbox: PathSandbox | None = None) -> None:
         super().__init__(cwd, sandbox)
-        # 会话级读取记录：路径 -> (文件戳, 起始行, 结束行, 是否完整, 时间)。
+        # 会话级读取记录：(会话对象ID, 路径) -> (文件戳, 起始行, 结束行, 是否完整, 时间)。
         # 模型忘了自己读过、或探索阶段来回翻同一个文件时，直接提示而不是
-        # 把同一份内容再灌一遍上下文。
-        self._reads: dict[str, dict[str, Any]] = {}
+        # 把同一份内容再灌一遍上下文；按 Conversation ID 隔离，防止主/子 Agent 串扰。
+        self._reads: dict[tuple[int, str], dict[str, Any]] = {}
         self._reads_lock = threading.Lock()
 
     def clear_read_cache(self) -> None:
@@ -93,7 +93,10 @@ class ReadFile(BaseTool):
                 return self._read_document(path, offset, limit)
             stat = path.stat()
             stamp = (stat.st_mtime_ns, stat.st_size)
-            key = str(path)
+            # 按当前 Conversation 隔离缓存键：主 Agent 与子 Agent 共享同一个 Registry，
+            # 绝不能让子 Agent 读过的文件把主 Agent（或新会话）误判为"上下文中已有"。
+            conv_scope = id(caller[1]) if caller is not None else 0
+            key = (conv_scope, str(path))
             with self._reads_lock:
                 cached = self._reads.get(key)
             if (not archived and not force and cached is not None and cached["stamp"] == stamp

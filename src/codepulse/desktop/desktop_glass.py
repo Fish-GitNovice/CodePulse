@@ -36,10 +36,12 @@ from codepulse.desktop.chat.desktop_attachments import (
     IMAGE_SUFFIXES,
     MAX_IMAGES,
     DeferredImageBlock,
+    FileAttachmentCard,
     ImageAttachmentThumb,
     ImageEncodeRelay,
     encode_image,
     encode_image_async,
+    extract_attached_file_paths,
     image_pixmap,
     image_thumb_pixmap,
     prepare_clipboard_image,
@@ -434,6 +436,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._edit_attachments = None
         self.acrylic_enabled = False
         self.setWindowTitle("CodePulse")
+        from codepulse.desktop.shell.desktop_launch import apply_app_icon
+        apply_app_icon(QApplication.instance(), self)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowMinMaxButtonsHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumSize(940, 640)
@@ -473,6 +477,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._light_timer = QTimer(self)
         self._light_timer.timeout.connect(self._refresh_light)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
+        self._app_filter_holds = 0
+        self._app_filter_installed = True
         QApplication.instance().installEventFilter(self)
         if start_on_home:
             # A launch is not a request to resume a saved conversation. Keep its
@@ -871,6 +877,24 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 浮层是独立顶层窗口，不会跟着宿主走：挪窗口/拉大小之后要重挂。
             self._reposition_open_popups()
         return handled
+
+    def suspend_app_filter(self) -> None:
+        """同步批量构造历史行期间暂摘窗口的应用级事件过滤器，避免空转跨越。"""
+        self._app_filter_holds = getattr(self, "_app_filter_holds", 0) + 1
+        if self._app_filter_holds == 1 and getattr(self, "_app_filter_installed", False):
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._app_filter_installed = False
+
+    def resume_app_filter(self) -> None:
+        """与 `suspend_app_filter` 配对：最外层恢复后重新挂回过滤器。"""
+        self._app_filter_holds = max(0, getattr(self, "_app_filter_holds", 0) - 1)
+        if self._app_filter_holds == 0 and not getattr(self, "_app_filter_installed", False):
+            app = QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self)
+                self._app_filter_installed = True
 
     def eventFilter(self, watched, event):
         kind = event.type()
@@ -1611,7 +1635,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 输入被锁（正在执行 Skill）时发送本来就按不动，别把停止钮挤掉。
         staged = self._composer_has_content() and not self._input_locked
         controls.setCurrentWidget(send if (not self.busy or staged) else self.stop_button)
-        tip = "补充发送 · Enter" if self.busy else "发送 · Enter"
+        preparing = bool(self._document_imports.pending_paths())
+        state = "preparing" if preparing else ("queue" if self.busy else "ready")
+        if send.property("sendState") != state:
+            send.setProperty("sendState", state)
+            send.update()
+        tip = "正在解析附件…" if preparing else ("补充发送 · Enter" if self.busy else "发送 · Enter")
         if send.toolTip() != tip:
             send.setToolTip(tip)
 
@@ -1635,24 +1664,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         pending_documents = self._document_imports.pending_paths()
         for path in [*self._attached_files, *pending_documents]:
             file_path = Path(path)
-            chip = LiquidPanel(radius=12, strength=.45)
-            chip.setObjectName("fileAttachmentChip")
-            chip.setProperty("lightIsland", False)
-            chip.setFixedHeight(24)
-            row = QHBoxLayout(chip)
-            row.setContentsMargins(8, 0, 3, 0)
-            row.setSpacing(2)
-            name = chip.fontMetrics().elidedText(file_path.name, Qt.TextElideMode.ElideMiddle, 130)
-            name_label = label("▤  " + name + (" · 读取中…" if path in pending_documents else ""), "fileAttachmentName")
-            name_label.setToolTip(str(file_path))
-            row.addWidget(name_label)
-            remove = button("×", lambda _checked=False, key=path: self._remove_file(key), "attachmentRemove", 18)
-            remove.setFixedHeight(18)
-            # 移除附件：叉号本身是红色，和芯片上的文件名分开。
-            theme.style_widget(remove, "QPushButton { background: transparent; border: none; padding: 0;"
-                                       " font-size: 14px; color: @danger_ink; }")
-            remove.setToolTip("移除")
-            row.addWidget(remove)
+            chip = FileAttachmentCard(file_path, pending=(path in pending_documents), parent=self.attachment_strip)
+            chip.remove_requested.connect(lambda _=None, key=path: self._remove_file(key))
             self.attachment_layout.insertWidget(self.attachment_layout.count()-1, chip)
             self.file_chip_buttons.append(chip)
         for key, image in self._attached_images.items():
@@ -3332,8 +3345,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if isinstance(item, (LiquidButton, LiquidPanel)):
                 item.setProperty("lightIsland", False)
             elif isinstance(item, QLabel):
-                size = " font-size: 12px;" if item.objectName() == "fileAttachmentName" else ""
-                theme.style_widget(item, "QLabel { color: @ink; border: none;" + size + " }")
+                if item.objectName() == "fileAttachmentName":
+                    theme.style_widget(
+                        item,
+                        'QLabel { color: @ink; background: transparent; border: none; padding: 0; margin: 0;'
+                        ' font-family: "Google Sans", "Segoe UI", "Microsoft YaHei UI"; font-size: 12px; font-weight: 500; }',
+                    )
+                else:
+                    theme.style_widget(item, "QLabel { color: @ink; border: none; }")
+            elif isinstance(item, FileAttachmentCard):
+                item.update()
             elif isinstance(item, QPushButton):
                 # 图片芯片的缩略图按钮（自绘图片 + 悬停叉号，底色只当透明图片的衬底）。
                 theme.style_widget(item, "border:none; border-radius:9px; background:@field;")
@@ -4752,11 +4773,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         project = self.project
         sink = self.messages.bind()
         def worker():
+            future = None
             try:
                 loop = self.worker_loop()
                 future = asyncio.run_coroutine_threadsafe(probe_mcp_server(config, project), loop)
                 ok, _badge_summary, message = future.result(timeout=MCP_PROBE_TIMEOUT)
             except Exception as exc:  # 超时 / 连接炸了都要给出结论，不能哑火
+                if future is not None and not future.done():
+                    future.cancel()
                 ok, message = False, f"{config.name} 验证失败：{type(exc).__name__}: {exc}"
             suffix = "发送下一条消息时会自动加载。" if ok else "配置已保留，修正后重试。"
             sink.put(events.CommandOutput(f"{message}；{suffix}", not ok))
@@ -5014,6 +5038,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 message.text or '请查看我添加的图片或文件。',
                 created_at=message.created_at,
                 images=list(message.images.values()),
+                files=list(message.files.keys()),
                 pending=message)
             message.row.offer_withdraw(
                 lambda _checked=False, message=message: self._withdraw_pending_message(message))
@@ -5494,6 +5519,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                                   suppress_footer=answering_input,
                                   clarification_reply=answering_input)
         row.set_images(sent.images)
+        row.set_files(extract_attached_file_paths(sent.attachment_context))
         if include_attachments:
             self._attached_files.clear()
             self._attached_images.clear()
@@ -5585,9 +5611,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 延后一拍开窗时窗口本体可能已被销毁（测试收尾常见）：安静放弃。
             return
         self.teams_dialog = dialog
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dialog.finished.connect(lambda _code=0: setattr(self, "teams_dialog", None))
         dialog.setWindowTitle("CodePulse · 团队")
-        dialog.setModal(True)
         dialog.set_responsive_size(680, 470, scale_ui_px=False, min_floor_w=340, min_floor_h=280)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(24, 22, 24, 20)
@@ -5655,6 +5681,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         listing.currentRowChanged.connect(lambda _row: show_detail())
         timer = QTimer(dialog)
         timer.timeout.connect(refresh)
+        dialog.finished.connect(timer.stop)
+        dialog.destroyed.connect(timer.stop)
         timer.start(int(TEAM_POLL_SECONDS * 1000))
         refresh()
         dialog.show()
@@ -6388,11 +6416,15 @@ def configure_desktop_gc(min_thresholds=(2000, 15, 30)):
 
 def main(*, account_store=None, startup_splash=None):
     """跑起桌面窗口。账号门禁与单实例守卫在 ``desktop_launch.main()`` 里。"""
+    from codepulse.desktop.shell.desktop_launch import apply_app_icon, configure_windows_app_id
+
+    configure_windows_app_id()
     configure_desktop_gc()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")
     app.setStyle("Fusion")
+    apply_app_icon(app)
     # 会话作用域要在启动画面之前定下来：splash 之后的窗口构造会立刻建会话控制器。
     from codepulse import sessions as session_store
     session_store.set_client(session_store.CLIENT_DESKTOP)
@@ -6430,8 +6462,11 @@ def main(*, account_store=None, startup_splash=None):
         theme.set_theme(startup_theme, app=app)
 
     from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
+    from codepulse.desktop.shell.desktop_splash import SplashScreen
 
     splash = startup_splash if startup_splash is not None else create_boot_splash(app_settings)
+    if startup_splash is None and type(splash) is SplashScreen:
+        splash.enable_isolated_renderer()
     splash.show()
     splash.bump(0.15)
     app.processEvents()

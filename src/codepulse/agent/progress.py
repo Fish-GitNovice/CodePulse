@@ -170,18 +170,26 @@ class ToolProgress:
             if isinstance(unwrapped, dict) and unwrapped.get('code') in STEERING_CODES:
                 # 被补充打断 / 让路：既不记成功也不算失败，交给模型重新规划。
                 continue
-            local_preview = (call.tool_name == 'start_preview' or
-                             (call.tool_name in {'open_preview', 'browser'} and re.search(
-                                 r'https?://(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)',
-                                 str(call.arguments.get('url', '')), re.I)) or
-                             (call.tool_name == 'run' and re.search(
-                                 r'\bhttp\.server\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start)\b'
-                                 r'|\b(?:curl|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*https?://(?:localhost|127\.0\.0\.1)',
-                                 str(call.arguments.get('command', '')), re.I)))
+            preview_probe = (
+                call.tool_name in {'start_preview', 'open_preview', 'browser'}
+                or (call.tool_name == 'run' and bool(re.search(
+                    r'\b(?:curl|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*https?://(?:localhost|127\.0\.0\.1)',
+                    str(call.arguments.get('command', '')), re.I)))
+            )
+            local_preview = (
+                call.tool_name == 'start_preview'
+                or (call.tool_name in {'open_preview', 'browser'} and bool(re.search(
+                    r'https?://(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)',
+                    str(call.arguments.get('url', '')), re.I)))
+                or (call.tool_name == 'run' and bool(re.search(
+                    r'\bhttp\.server\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start)\b',
+                    str(call.arguments.get('command', '')), re.I)))
+                or (call.tool_name == 'run' and preview_probe)
+            )
             if local_preview:
                 if result.is_error:
                     self.preview_failures += 1
-                elif call.tool_name in {'start_preview', 'open_preview', 'browser'}:
+                elif preview_probe:
                     self.preview_failures = 0
             payload = json.dumps([call.tool_name, call.arguments, result.content,
                                   result.is_error, vars(result.image) if result.image else None],

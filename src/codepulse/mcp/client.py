@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -137,10 +138,24 @@ class _StdioTransport(_Transport):
                 try:
                     value = json.loads(line.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
-                    print(f"[mcp] warning: ignored non-JSON stdout from {self.config.name}", file=sys.stderr)
+                    logging.getLogger(__name__).debug("[mcp] ignored non-JSON stdout from %s", self.config.name)
                     continue
-                if isinstance(value, dict) and value.get("id") == payload.get("id"):
+                if isinstance(value, dict) and value.get("id") == payload.get("id") and "method" not in value:
                     return value
+                if isinstance(value, dict) and "method" in value and value.get("id") is not None:
+                    # 服务端主动发起的请求（如 elicitation/sampling）：客户端不支持时
+                    # 必须按 JSON-RPC 2.0 立即回 -32601，否则服务端会死等直至 30s 超时。
+                    reply = {
+                        "jsonrpc": "2.0",
+                        "id": value["id"],
+                        "error": {"code": -32601, "message": f"Client does not support method: {value.get('method')}"},
+                    }
+                    try:
+                        self.process.stdin.write(_json_line(reply))
+                        await self.process.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    continue
 
     @staticmethod
     async def _terminate_process_tree(process: Any) -> None:

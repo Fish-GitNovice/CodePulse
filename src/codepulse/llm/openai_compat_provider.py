@@ -218,27 +218,27 @@ class OpenAICompatProvider:
                                 call_index = max(calls, default=0)
                         else:
                             call_index = raw_index
-                        state = calls.setdefault(call_index, {"id": "", "name": "", "args": "", "started": False})
+                        state = calls.setdefault(call_index, {"id": "", "name": "", "args": [], "started": False})
                         if delta.id:
                             state["id"] = delta.id
                         if delta.function:
                             if delta.function.name:
                                 state["name"] += delta.function.name
                             if delta.function.arguments:
-                                state["args"] += delta.function.arguments
-                            if state["id"] and state["name"] and not state["started"] and (delta.function.arguments or state["args"]):
+                                state["args"].append(delta.function.arguments)
+                            if state["id"] and state["name"] and not state["started"] and state["args"]:
                                 state["started"] = True
                                 yield ToolCallStart(state["id"], state["name"])
-                                yield ToolCallDelta(state["args"], state["id"])
+                                yield ToolCallDelta("".join(state["args"]), state["id"])
                             elif state["started"] and delta.function.arguments:
                                 yield ToolCallDelta(delta.function.arguments, state["id"])
             if stop_reason is None:
-                raise LLMError("Chat Completions 异常断流，未收到 finish_reason")
+                raise UpstreamError("Chat Completions 异常断流，未收到 finish_reason")
             if stop_reason == "length":
                 raise ResponseIncompleteError(f"Chat Completions 响应不完整：{stop_reason}")
             if stop_reason == "content_filter":
                 raise LLMError("Chat Completions 输出被内容安全策略拦截（content_filter）")
-            if calls and stop_reason == "function_call":
+            if calls and stop_reason in {"function_call", "stop"}:
                 stop_reason = "tool_calls"
             if thinking_parts:
                 yield ThinkingComplete(thinking="".join(thinking_parts))
@@ -247,11 +247,12 @@ class OpenAICompatProvider:
                 # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验
                 # 拒掉整轮。用响应命名空间与流内序号生成 ID，跨响应不冲突。
                 call_id = call["id"] or f"call_{call_namespace}_{index}"
+                full_args = "".join(call["args"])
                 if not call['started']:
                     yield ToolCallStart(call_id, call['name'])
-                    if call['args']:
-                        yield ToolCallDelta(call['args'], call_id)
-                yield complete_tool_call(call_id, call["name"], call["args"])
+                    if full_args:
+                        yield ToolCallDelta(full_args, call_id)
+                yield complete_tool_call(call_id, call["name"], full_args)
             yield StreamEnd(
                 stop_reason=stop_reason,
                 input_tokens=usage_in,

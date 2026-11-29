@@ -258,7 +258,7 @@ class _ClarificationSurface(QFrame):
         with QPainter(self) as painter:
             radius = ui_px(12)
             if not theme.paint_animation_surface(self, painter, self.rect(), radius):
-                theme.paint_surface(painter, self.rect(), radius, fill='sheet', border='line_strong')
+                theme.paint_surface(painter, self.rect(), radius, fill='wash', border='line_strong')
 
 
 class _HoverButton(QPushButton):

@@ -402,7 +402,7 @@ def test_failure_messages_are_concise_without_exposing_provider_payload(code, me
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
-def test_failure_is_plain_visible_text_without_card_or_explanations(rows, app, mode):
+def test_failure_card_renders_structured_surface_and_diagnostics(rows, app, mode):
     from PySide6.QtWidgets import QAbstractButton
     from PySide6.QtGui import QPalette
     from codepulse.desktop.theme import desktop_theme as theme
@@ -421,15 +421,22 @@ def test_failure_is_plain_visible_text_without_card_or_explanations(rows, app, m
         assert notice.details.textFormat() == Qt.TextFormat.PlainText
         assert notice.details.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
         assert notice.details.palette().color(QPalette.ColorRole.WindowText) == theme.token_color('ink')
-        assert notice.findChildren(QAbstractButton) == [notice.retry_button]
+        assert notice.findChildren(QAbstractButton) == [notice.retry_button, notice.diagnostic_toggle]
         assert notice.retry_button.isVisible()
-        assert notice.layout().contentsMargins().isNull()
-        assert 'background:transparent; border:0;' in notice.styleSheet()
-        assert '已保留' not in notice.accessibleName()
+        assert notice.retry_button.text() == '从中断处继续'
+        assert notice.diagnostic_toggle.isVisible()
+        assert notice.diagnostic_view.isHidden()
+        notice.diagnostic_toggle.click()
+        assert notice.diagnostic_view.isVisible()
+        assert 'network' in notice.diagnostic_view.text()
+        assert '连接失败 <server> & timeout' in notice.diagnostic_view.text()
+        assert not notice.layout().contentsMargins().isNull()
+        assert 'border-radius:10px' in notice.styleSheet()
         assert row.copy_text() == '已生成的正文。'
         row.show_failure({'code': 'quota', 'message': 'insufficient_quota'})
         assert row.failure_card is notice
         assert notice.details.text() == '模型额度不足，请充值或切换模型。'
+        assert notice.retry_button.isHidden()
     finally:
         theme.set_theme(previous)
 

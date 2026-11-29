@@ -369,6 +369,21 @@ class ReasoningMarkdown:
             block_cursor.setBlockFormat(layout)
             if block.textList() is not None:
                 block_cursor.mergeBlockCharFormat(style)
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid():
+                    fmt = frag.charFormat()
+                    href = (fmt.anchorHref() or "").strip().lower()
+                    if href.startswith(("javascript:", "vbscript:", "data:")):
+                        clean_fmt = QTextCharFormat(fmt)
+                        clean_fmt.setAnchor(False)
+                        clean_fmt.setAnchorHref("")
+                        link_cursor = QTextCursor(document)
+                        link_cursor.setPosition(frag.position())
+                        link_cursor.setPosition(frag.position() + frag.length(), QTextCursor.MoveMode.KeepAnchor)
+                        link_cursor.setCharFormat(clean_fmt)
+                it += 1
             block = block.next()
         cursor.select(QTextCursor.SelectionType.Document)
         fragment = cursor.selection()
@@ -576,6 +591,7 @@ class StreamRenderer(QObject):
         full_text = row._full_body_text
         outcome, elapsed = activity._outcome, activity.elapsed
         paused = getattr(activity, '_paused_for_input', False)
+        saved_error = self.state.error
         try:
             # Keep archived metadata available during replay: synchronous row
             # signals query has_details()/footer/records before all children
@@ -586,7 +602,11 @@ class StreamRenderer(QObject):
             self.presented = None
             row.reset_body(keep_stream=True)
             self.flush()
-            activity.finish(error='请求失败' if outcome == '请求失败' else '',
+            error_message = (
+                (saved_error.get('message') if isinstance(saved_error, dict) else '')
+                or '请求失败'
+            ) if outcome == '请求失败' else ''
+            activity.finish(error=error_message,
                             stopped=outcome == '已停止', needs_input=paused or outcome == '等待你回答',
                             elapsed_seconds=elapsed)
             if full_text is not None:

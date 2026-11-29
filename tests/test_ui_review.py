@@ -489,3 +489,37 @@ def test_vision_capable_main_model_calling_review_ui_gets_read_image_guidance(tm
     assert result.code == 'review_ui_unnecessary'
     assert 'read_image' in result.content
     assert '未声明图像输入能力' not in result.content
+
+
+def test_review_ui_retries_transient_network_error_before_failing(tmp_path, monkeypatch):
+    from codepulse.llm import StreamEnd, TextDelta
+    from codepulse.llm.errors import NetworkError
+
+    shot = tmp_path / 'screen.png'
+    Image.new('RGB', (160, 100), 'navy').save(shot)
+    config_file = tmp_path / 'config.yaml'
+    config_file.write_text(
+        'providers:\n- name: eyes\n  protocol: openai-compat\n  model: vision-m\n  api_key: k\n  capabilities: [vision]\n',
+        encoding='utf-8',
+    )
+
+    calls = 0
+
+    class FlakyReviewer:
+        async def stream(self, request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise NetworkError('OpenAI 连接失败：Connection error.')
+            yield TextDelta(json.dumps({'status': 'reviewed', 'summary': '界面正常', 'issues': []}, ensure_ascii=False))
+            yield StreamEnd(stop_reason='stop')
+
+    async def no_wait(_delay):
+        pass
+
+    monkeypatch.setattr(asyncio, 'sleep', no_wait)
+    monkeypatch.setattr('codepulse.tool.ui_review.new_provider', lambda _cfg: FlakyReviewer())
+    result = asyncio.run(ReviewUI(tmp_path, config_path=config_file).execute({'path': str(shot), 'goal': '检查首屏'}))
+    assert not result.is_error, result.content
+    assert calls == 2
+    assert json.loads(result.content)['status'] == 'reviewed'

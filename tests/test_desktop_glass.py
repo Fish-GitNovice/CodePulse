@@ -106,8 +106,12 @@ def test_quota_failure_keeps_output_and_process_after_reopening(window, qapp, tm
     assert row.activity._outcome == '请求失败'
     assert '额度不足' in row.failure_card.details.text()
     assert row.failure_card.details.isVisible()
-    row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
+    assert row.failure_card.progress_label.isVisible()
+    assert '已完成 1 次操作' in row.failure_card.progress_label.text()
+    assert row.activity.summary_toggle.always_show_chevron
+    if partial:
+        row.activity.summary_toggle.click()
+        row.activity.activities_toggle.click()
     assert row.activity.isVisible() and row.activity.process_content.isVisible()
     assert '已检查项目' in row.activity.sealed_text()
     assert row.activity.records['read-config'].state == 'end'
@@ -131,10 +135,13 @@ def test_quota_failure_keeps_output_and_process_after_reopening(window, qapp, tm
         assert restored.failure_card.isVisible()
         assert '额度不足' in restored.failure_card.details.text()
         assert restored.failure_card.details.isVisible()
+        assert restored.failure_card.progress_label.isVisible()
+        assert '已完成 1 次操作' in restored.failure_card.progress_label.text()
         assert 'Free quota' not in restored.copy_text()
-        restored.activity.summary_toggle.click()
-        restored.activity.activities_toggle.click()
-        qapp.processEvents()
+        if partial:
+            restored.activity.summary_toggle.click()
+            restored.activity.activities_toggle.click()
+            qapp.processEvents()
         assert restored.activity.isVisible() and restored.activity.process_content.isVisible()
         assert '已检查项目' in restored.activity.sealed_text()
         assert restored.activity.records['read-config'].state == 'end'

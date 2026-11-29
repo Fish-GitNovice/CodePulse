@@ -8,9 +8,11 @@ from typing import Any
 import hashlib
 import json
 from pathlib import Path
+import time
 
 from ..config import ConfigError, _config_project_root, load, resolve_config_path
 from ..llm import Message, Request, StreamEnd, System, TextDelta, new_provider
+from ..llm.errors import LLMError, NetworkError, RateLimitError
 from ..llm.output import OutputContract, OutputFormatError
 from ..reasoning import background_config
 from ..permission.sandbox import PathSandbox
@@ -98,7 +100,8 @@ class ReviewUI(BaseTool):
         review_cfg = replace(background_config(cfg, max_output_tokens=min(cfg.max_output_tokens or 4096, 4096)),
                              timeout=min(cfg.timeout or 60, 60), max_retries=0)
         provider = new_provider(review_cfg)
-        parts, finished, size = [], False, 0
+        parts: list[str] = []
+        finished, size = False, 0
         try:
             goal = args['goal']
             if reference is not None:
@@ -123,15 +126,33 @@ class ReviewUI(BaseTool):
                     '无法查看图片时 status 必须为 unable；确实没有明显问题时 issues 为空数组。')),
                 messages=[Message('user', goal, images=pictures)],
                 managed_retries=True)
-            async with asyncio.timeout(65):
-                async for event in provider.stream(request):
-                    if isinstance(event, TextDelta):
-                        parts.append(event.text)
-                        size += len(event.text)
-                        if size > 16000:
-                            return Result('视觉审查输出超过上限，未采纳为验收证据。', True, 'review_output_limit')
-                    elif isinstance(event, StreamEnd):
-                        finished = event.stop_reason in {'stop', 'end_turn', 'completed'}
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(65):
+                    for attempt in range(2):
+                        parts.clear()
+                        finished, size = False, 0
+                        try:
+                            async for event in provider.stream(request):
+                                if isinstance(event, TextDelta):
+                                    parts.append(event.text)
+                                    size += len(event.text)
+                                    if size > 16000:
+                                        return Result('视觉审查输出超过上限，未采纳为验收证据。', True, 'review_output_limit')
+                                elif isinstance(event, StreamEnd):
+                                    finished = event.stop_reason in {'stop', 'end_turn', 'completed'}
+                            break
+                        except (RateLimitError, NetworkError) as exc:
+                            if parts or attempt:
+                                return Result(f'视觉审查模型请求失败：{exc}', True, 'vision_review_request_failed')
+                            delay = min(10.0, max(0.5, float(getattr(exc, 'retry_after', None) or 1.0)))
+                            if 65 - (time.monotonic() - started) < delay + 5.0:
+                                return Result(f'视觉审查模型请求失败：{exc}', True, 'vision_review_request_failed')
+                            await asyncio.sleep(delay)
+            except TimeoutError:
+                return Result('视觉审查模型请求超时，未能完成看图。', True, 'vision_review_timeout')
+            except LLMError as exc:
+                return Result(f'视觉审查模型请求失败：{exc}', True, 'vision_review_request_failed')
         finally:
             client = getattr(provider, '_client', None)
             if client is not None:
