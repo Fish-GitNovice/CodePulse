@@ -2073,7 +2073,8 @@ class SkillPanel(GlassPopup):
 CONNECTOR_CARD_WIDTH = 305
 CONNECTOR_CARD_MIN_WIDTH = 260
 # 设计上限，真正的高度由 `fit_to_height` 按屏幕剩余高度定（见 SKILL_LIST_MAX_HEIGHT）。
-CONNECTOR_LIST_MAX_HEIGHT = 280
+# 最多展示 5 行连接器（5 * 38 + 4 * 2 = 198），超出后在列表内滚动，避免连接器过多时弹窗拉得过长。
+CONNECTOR_LIST_MAX_HEIGHT = 198
 CONNECTOR_ROW_GAP = 2
 CONNECTOR_ROW_HEIGHT = 38
 CONNECTOR_BADGE_SIZE = 18
@@ -2123,7 +2124,12 @@ class ConnectorRow(QPushButton):
         self.setFixedHeight(ui_px(CONNECTOR_ROW_HEIGHT))
 
     def _tip_text(self):
-        return " · ".join(part for part in (self.detail, self.status) if part)
+        if self.status:
+            return self.status
+        detail = self.detail.strip()
+        if len(detail) > 48:
+            return detail[:45].rstrip() + "..."
+        return detail
 
     def _accessible_text(self):
         status = self.status or self.state_text()

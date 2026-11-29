@@ -42,22 +42,22 @@ MARGIN_X = 20
 MARGIN_TOP = 16
 MARGIN_BOTTOM = 14
 
-TITLE_SIZE = 15
+TITLE_SIZE = 16
 BODY_SIZE = 13
-LABEL_SIZE = 11
+LABEL_SIZE = 12
 CODE_SIZE = 12
-ACTION_SIZE = 12.5
+ACTION_SIZE = 13
 
-TITLE_TO_BODY = 7
-BODY_TO_LABEL = 13
-LABEL_TO_PATH = 5
+TITLE_TO_BODY = 8
+BODY_TO_LABEL = 14
+LABEL_TO_PATH = 4
 PATH_TO_CODE = 8
-CODE_TO_ACTIONS = 14
+CODE_TO_ACTIONS = 16
 
-PATH_HEIGHT = 15
-CLOSE_SIZE = 22
-ACTION_HEIGHT = 30
-ACTION_PADDING = 13
+PATH_HEIGHT = 18
+CLOSE_SIZE = 24
+ACTION_HEIGHT = 32
+ACTION_PADDING = 14
 
 CODE_PADDING = 10
 CODE_RADIUS = 8
@@ -139,7 +139,7 @@ class PermissionConfigDialog(GlassDialog):
         title = QLabel("确认项目权限配置")
         # 字重必须落在字族真实拥有的那档上：Noto Sans SC 只有 Regular/Medium/Bold，
         # 600 会被匹配回 Regular（截图里标题和正文一样轻）。700 才是原生 Bold 面。
-        theme.style_widget(title, _font_qss(TITLE_SIZE, weight=700, tracking=0.2))
+        theme.style_widget(title, _font_qss(TITLE_SIZE, weight=700))
         header.addWidget(title)
         header.addStretch(1)
         self.close_button = QPushButton("×", self)
@@ -161,20 +161,20 @@ class PermissionConfigDialog(GlassDialog):
         # 行距按**字号**写：Qt 的 line-height 百分比量的是行盒，先折算一次。
         description.setText(
             f'<div style="line-height:{self._body_leading()}%">{html.escape(POLICY_NOTE)}</div>')
-        theme.style_widget(description, _font_qss(BODY_SIZE, color="ink_soft", tracking=0.1))
+        theme.style_widget(description, _font_qss(BODY_SIZE, color="ink_soft"))
         layout.addSpacing(ui_px(TITLE_TO_BODY))
         layout.addWidget(description)
 
         # 路径是"这条配置在哪"，属于元信息：给它一行小标签，别让一串反斜杠
         # 直接顶在正文下面，读成第三段说明。
         label = QLabel("权限文件")
-        theme.style_widget(label, _font_qss(LABEL_SIZE, weight=500, color="muted", tracking=0.4))
+        theme.style_widget(label, _font_qss(LABEL_SIZE, weight=500, color="muted"))
         layout.addSpacing(ui_px(BODY_TO_LABEL))
         layout.addWidget(label)
 
         self.path_label = _PathLabel(policy.path)
         theme.style_widget(self.path_label,
-            _font_qss(LABEL_SIZE, weight=500, color="ink_soft", tracking=0.2, mono=True))
+            _font_qss(LABEL_SIZE, weight=500, color="ink_soft"))
         layout.addSpacing(ui_px(LABEL_TO_PATH))
         layout.addWidget(self.path_label)
 
@@ -193,7 +193,7 @@ class PermissionConfigDialog(GlassDialog):
             "QTextEdit { background:@field; color:@ink; border:1px solid @border;"
             f" border-radius:{CODE_RADIUS}px; padding:{CODE_PADDING}px;"
             f" font-family:{font_css(MONO_STACK)}; font-size:{CODE_SIZE}px;"
-            " font-weight:500; letter-spacing:0.2px; }")
+            " font-weight:500; }")
         layout.addSpacing(ui_px(PATH_TO_CODE))
         layout.addWidget(self.details)
 
@@ -207,8 +207,10 @@ class PermissionConfigDialog(GlassDialog):
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(ui_px(8))
+        approved = policy.scope in rules.trust.approvals()
         self.revoke_button = self._action("撤销此配置授权", "danger", self._revoke)
-        self.revoke_button.setEnabled(policy.scope in rules.trust.approvals())
+        self.revoke_button.setEnabled(approved)
+        self.revoke_button.setVisible(approved)
         actions.addWidget(self.revoke_button)
         actions.addStretch(1)
         self.cancel_button = self._action("取消", "ghost", self.reject)
@@ -225,7 +227,7 @@ class PermissionConfigDialog(GlassDialog):
     @staticmethod
     def _body_leading() -> int:
         # 造一枚同规格的字体只用来量行盒：正文渲染出来的字族/字号与它一致。
-        return _leading_percent(ui_font(BODY_SIZE, 400, tracking=0.1), BODY_LEADING)
+        return _leading_percent(ui_font(BODY_SIZE, 400), BODY_LEADING)
 
     def _action(self, text, kind, callback) -> LiquidButton:
         """底部动作：`primary` 墨色实心 / `ghost` 裸文字 / `danger` 淡红底红字。
@@ -236,7 +238,7 @@ class PermissionConfigDialog(GlassDialog):
         button = LiquidButton(text, self)
         button.setObjectName(
             {"primary": "formPrimary", "danger": "formDanger"}.get(kind, "formGhost"))
-        theme.style_widget(button, f"QPushButton {{ {_font_qss(ACTION_SIZE, weight=500, tracking=0.2)} }}")
+        theme.style_widget(button, f"QPushButton {{ {_font_qss(ACTION_SIZE, weight=500)} }}")
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         # QDialog 里 QPushButton 默认 autoDefault：回车会落到布局里**第一枚**按钮，
         # 也就是「撤销此配置授权」。这里一律关掉，回车不再替用户做决定。
@@ -248,7 +250,7 @@ class PermissionConfigDialog(GlassDialog):
 
     @staticmethod
     def _action_width(text) -> int:
-        metrics = QFontMetricsF(ui_font(ACTION_SIZE, 500, tracking=0.2))
+        metrics = QFontMetricsF(ui_font(ACTION_SIZE, 500))
         return round(metrics.horizontalAdvance(text)) + 2 * ui_px(ACTION_PADDING)
 
     @staticmethod

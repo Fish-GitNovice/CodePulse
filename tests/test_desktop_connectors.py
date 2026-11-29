@@ -300,7 +300,7 @@ def test_panel_heading_and_search_follow_state(qapp):
     assert panel.rows[1].state_text() == "已启用"
     assert "\n" not in panel.rows[1].toolTip()
     assert "点右侧开关" not in panel.rows[1].toolTip()
-    assert panel.rows[1].toolTip() == "stdio · beta · 已启用 · 下一条消息生效"
+    assert panel.rows[1].toolTip() == "已启用 · 下一条消息生效"
     panel.close()
 
 
