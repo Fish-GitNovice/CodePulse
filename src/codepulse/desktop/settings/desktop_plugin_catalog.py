@@ -83,7 +83,7 @@ class PluginCard(QFrame):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(12)):
-                theme.paint_surface(painter, self.rect(), ui_px(12), fill='sheet', border='border')
+                theme.paint_surface(painter, self.rect(), ui_px(12), fill='wash', border='border')
 
 
 class PluginCatalog(QWidget):

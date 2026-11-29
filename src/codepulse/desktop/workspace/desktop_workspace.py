@@ -812,16 +812,19 @@ class _PaneHeaderBar(QWidget):
     """Uniform workbench pane header with a refined 1-physical-pixel hairline."""
 
     def __init__(self, parent=None, *, height=42, token='sidebar_border',
-                 dark_alpha=175, light_alpha=190):
+                 dark_alpha=175, light_alpha=190, bg_token=None):
         super().__init__(parent)
         self._hairline_token = token
         self._dark_alpha = dark_alpha
         self._light_alpha = light_alpha
+        self._bg_token = bg_token
         if height is not None:
             self.setFixedHeight(height)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
+            if self._bg_token and not theme.animation_enabled():
+                painter.fillRect(event.rect(), theme.token_color(self._bg_token))
             ratio = painter.device().devicePixelRatioF() or 1.0
             color = QColor(theme.token_color(self._hairline_token))
             color.setAlpha(self._dark_alpha if theme.is_dark() else self._light_alpha)
@@ -1213,7 +1216,7 @@ class _TabEdgeFadeOverlay(QWidget):
         if w <= 2 or h <= 2:
             return
         fade_w = min(typography.ui_px(24), max(12, w // 5))
-        bg = QColor(theme.token_color('canvas'))
+        bg = QColor(theme.token_color('topbar'))
         animated = theme.animation_enabled()
         sep = QColor(theme.token_color('border_strong' if theme.is_dark() else 'border'))
         sep.setAlpha(175 if theme.is_dark() else 205)
@@ -1522,7 +1525,7 @@ class WorkbenchTabs(QTabBar):
                     if not theme.paint_animation_surface(self, painter, rect, radius,
                                                           hover=hovered, pressed=selected):
                         painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(QColor('#2d2d2e' if theme.is_dark() else '#f2f2f2')
+                        painter.setBrush(QColor('#2d2d2e' if theme.is_dark() else theme.token('selected'))
                                          if selected else theme.token_color('hover'))
                         painter.drawRoundedRect(rect, radius, radius)
                 close = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
@@ -2152,7 +2155,8 @@ class FileWorkspace(QWidget):
         self.hide()
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(1800)
-        self.poll_timer.timeout.connect(self.sync_context)
+        self._last_git_changes_at = 0.0
+        self.poll_timer.timeout.connect(lambda: self.sync_context(from_poll=True))
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
         self.search_timer.setInterval(180)
@@ -2214,10 +2218,29 @@ class FileWorkspace(QWidget):
                 paint_effects_header(self, painter, height=header_height,
                                      sample_ground=False)
                 return
+            header_height = self.header.height() if self.header.isVisible() else 0
+            header_bg = theme.token_color("topbar")
+            body_bg = theme.token_color("canvas")
             if window_corner_radius(self) == 0:
-                painter.fillRect(event.rect(), theme.token_color("canvas"))
+                if header_bg == body_bg or header_height <= 0:
+                    painter.fillRect(event.rect(), body_bg)
+                else:
+                    header_rect = event.rect().intersected(QRect(0, 0, self.width(), header_height))
+                    if not header_rect.isEmpty():
+                        painter.fillRect(header_rect, header_bg)
+                    body_rect = event.rect().intersected(
+                        QRect(0, header_height, self.width(), max(0, self.height() - header_height))
+                    )
+                    if not body_rect.isEmpty():
+                        painter.fillRect(body_rect, body_bg)
             else:
-                painter.fillPath(window_surface_path(self), theme.token_color("canvas"))
+                surface = window_surface_path(self)
+                painter.fillPath(surface, body_bg)
+                if header_bg != body_bg and header_height > 0:
+                    painter.save()
+                    painter.setClipPath(surface)
+                    painter.fillRect(QRectF(0, 0, self.width(), header_height), header_bg)
+                    painter.restore()
 
     def _sync_surface_opacity(self):
         # Rectangular/maximized panes paint every pixel themselves; avoid Qt
@@ -2257,7 +2280,7 @@ class FileWorkspace(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
-        self.header = _PaneHeaderBar(height=None, token='hairline', dark_alpha=150, light_alpha=95)
+        self.header = _PaneHeaderBar(height=None, token='hairline', dark_alpha=150, light_alpha=95, bg_token='topbar')
         self.header.setObjectName("workspaceHeader")
         set_ui_height(self.header, WORKSPACE_HEADER_HEIGHT)
         row = QHBoxLayout(self.header)
@@ -2865,9 +2888,13 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workspaceChangedFiles::item,
             #fileWorkspace #workspaceChangedFiles::item:hover:!selected,
             #fileWorkspace #workspaceChangedFiles::item:selected {{ background:transparent; border:0; padding:0; margin:0; }}
+            #fileWorkspace #workbenchArtifacts {{ border:0; background:transparent; }}
+            #fileWorkspace #workbenchArtifacts::item,
+            #fileWorkspace #workbenchArtifacts::item:hover:!selected,
+            #fileWorkspace #workbenchArtifacts::item:selected {{ background:transparent; border:0; padding:0; margin:0; }}
             #fileWorkspace QAbstractScrollArea::corner {{ background:transparent; border:0; }}
             #fileWorkspace QTabBar#workbenchTabs::tab {{ padding:0 12px; border-radius:14px; color:{ink}; }}
-            #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{selection if self._animation_palette else '#29292e' if self.dark else '#f2f2f2'}; font-weight:700; }}
+            #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{selection if self._animation_palette else '#29292e' if self.dark else selection}; font-weight:700; }}
             #fileWorkspace #workspaceBrowserTitle {{ font-size:13px; font-weight:400; color:{muted}; }}
             #fileWorkspace #workspaceBrowserHint {{ font-size:12.5px; color:{muted}; }}
             #fileWorkspace #workspaceBrowserProgress {{ border:0; background:transparent; }}
@@ -3263,7 +3290,7 @@ class FileWorkspace(QWidget):
             host.workspace_splitter.reflow()
             host._layout_stage()
 
-    def sync_context(self):
+    def sync_context(self, from_poll: bool = False):
         if self._closed or self.isHidden() or getattr(self, '_live_resizing', False):
             return
         root = Path(self.host.project).resolve()
@@ -3351,7 +3378,11 @@ class FileWorkspace(QWidget):
         if kind == self.TAB_HOME:
             self._refresh_artifacts()
         if kind == self.TAB_CHANGES:
-            self._load_changes()
+            if not (from_poll and self._change_scope == 'git'
+                    and time.monotonic() - getattr(self, '_last_git_changes_at', 0.0) < 6.0):
+                if self._change_scope == 'git':
+                    self._last_git_changes_at = time.monotonic()
+                self._load_changes()
         elif (kind == self.TAB_FILE and self.active_path is not None
                 and file_stamp(self.active_path) != self._preview_stamp):
             self._load_preview(self.active_path)
@@ -3369,7 +3400,7 @@ class FileWorkspace(QWidget):
             self._load_preview(self.active_path, force_reload=True)
         self._scope_cache.pop('session', None)
         self._scope_cache.pop('git', None)
-        self._changes_cache.clear()
+        self._changes_cache = {}
         self._commit_menu_state = None
         self.sync_context()
         self._refresh_commit_menu_state()
@@ -3680,16 +3711,21 @@ class FileWorkspace(QWidget):
     # ── 空面板上的四个动作 ───────────────────────────────────────
     #
     # 首页选择在当前标签内打开；浏览器和终端各自持有独立页面。
+    def _replace_tab(self, index, kind, payload, title, tooltip=""):
+        """就地替换指定标签页的类型与展示元数据（用于复用空的新标签页）。"""
+        self._tab_kinds[index] = (kind, payload)
+        self.tabs.setTabText(index, title)
+        self.tabs.setTabToolTip(index, tooltip or title)
+        self.tabs.setTabIcon(index, self._tab_icon(kind, payload))
+        close = self.tabs.tabButton(index, QTabBar.ButtonPosition.RightSide)
+        if close is not None:
+            close.setToolTip('关闭')
+            close.setAccessibleName('关闭标签页 ' + title)
+
     def _open_action_tab(self, kind, payload, title, tooltip):
         index = self.tabs.currentIndex()
         if self._tab_kind(index) == self.TAB_HOME:
-            self._tab_kinds[index] = (kind, payload)
-            self.tabs.setTabText(index, title)
-            self.tabs.setTabToolTip(index, tooltip)
-            self.tabs.setTabIcon(index, self._tab_icon(kind, payload))
-            close = self.tabs.tabButton(index, QTabBar.ButtonPosition.RightSide)
-            close.setToolTip('关闭')
-            close.setAccessibleName('关闭标签页 ' + title)
+            self._replace_tab(index, kind, payload, title, tooltip)
         else:
             index = self._add_tab(kind, payload, title, tooltip)
         if self.tabs.currentIndex() != index:
@@ -3756,15 +3792,24 @@ class FileWorkspace(QWidget):
         self.browser_page.open_preview(request)
 
     def open_in_browser(self):
-        """将首页变成独立浏览器，或新增一个独立浏览器标签。"""
+        """将首页变成独立浏览器，或新增一个独立浏览器标签（上限 4 个以限制 Chromium profile 内存）。"""
         if hasattr(self, "toggle_button") and not self.requested_open:
             self.set_open(True)
         browser = next((page for page in self._browser_pages
                         if self._find_tab(self.TAB_BROWSER, page) < 0), None)
         if browser is None:
-            browser = WorkspaceBrowser(self)
-            self._browser_pages.append(browser)
-            self.pages.addWidget(browser)
+            if len(self._browser_pages) >= 4:
+                browser = self.browser_page if self.browser_page in self._browser_pages else self._browser_pages[-1]
+                tab_index = self._find_tab(self.TAB_BROWSER, browser)
+                if tab_index >= 0:
+                    self.tabs.setCurrentIndex(tab_index)
+                    self.host._set_status("浏览器标签已达上限（4 个），已复用现有标签页。", timeout_ms=2400)
+                    browser.setFocus_url()
+                    return tab_index
+            else:
+                browser = WorkspaceBrowser(self)
+                self._browser_pages.append(browser)
+                self.pages.addWidget(browser)
         index = self._open_action_tab(self.TAB_BROWSER, browser, '新标签页', '浏览器')
         browser.setFocus_url()
         return index
@@ -3824,8 +3869,9 @@ class FileWorkspace(QWidget):
 
     def open_file(self, path):
         path = Path(path).resolve()
+        was_open = self.requested_open
         self.set_open(True)
-        self._display_file(path)
+        self._display_file(path, replace_home=not was_open)
 
     def present_tool_output(self, event):
         """Open declared deliverables, never infer them from prompt words.
@@ -3959,7 +4005,7 @@ class FileWorkspace(QWidget):
     def _refresh_tab_close_icon(self, button, hovered=None):
         if hovered is None:
             hovered = button.underMouse()
-        color = theme.token('ink') if hovered else ('#a3a6bc' if self.dark else '#818995')
+        color = theme.token('ink') if hovered else ('#a3a6bc' if self.dark else theme.token('muted'))
         button.setIcon(icon('close', color, self.devicePixelRatioF(), size=12))
         button.setIconSize(QSize(12, 12))
         # 悬停只换 × 本身的颜色（灰 → 正文色），不铺底色；属性留着给测试和
@@ -4024,16 +4070,24 @@ class FileWorkspace(QWidget):
         if self.home.artifact_paths and self.home.isVisible():
             self.home.set_artifacts(self.home.artifact_paths)
 
-    def _display_file(self, path):
+    def _display_file(self, path, *, replace_home=False):
         index = self._find_tab(self.TAB_FILE, path)
+        replaced = False
         if index < 0:
             if path not in self.paths:
                 self.paths.append(path)
-            index = self._add_tab(self.TAB_FILE, path, path.name, str(path))
-        if self.tabs.currentIndex() == index:
-            self._load_preview(path)
-        else:
+            if replace_home and self.tabs.count() == 1 and self._tab_kind(0) == self.TAB_HOME:
+                index = 0
+                self._replace_tab(index, self.TAB_FILE, path, path.name, str(path))
+                replaced = True
+            else:
+                index = self._add_tab(self.TAB_FILE, path, path.name, str(path))
+        if self.tabs.currentIndex() != index:
             self.tabs.setCurrentIndex(index)
+        elif replaced:
+            self._tab_changed(index)
+        else:
+            self._load_preview(path)
 
     def _tab_changed(self, index):
         kind = self._tab_kind(index)
@@ -4286,7 +4340,7 @@ class FileWorkspace(QWidget):
         self._commit_menu_state = None
         self._scope_cache.pop('git', None)
         self._scope_cache.pop('session', None)
-        self._changes_cache.clear()
+        self._changes_cache = {}
         self._sync_scope_bar()
         self._refresh_commit_menu_state()
         if refresh_changes and self._showing_changes and self._change_scope in ('git', 'session'):
@@ -4374,6 +4428,8 @@ class FileWorkspace(QWidget):
             if scope == 'git' else
             (lambda cancel, r=root, sid=session_id, cache=self._changes_cache: session_changes(r, sid, cancel, cache))
         )
+        if self._change_scope == 'git':
+            self._last_git_changes_at = time.monotonic()
         self._submit("changes", fn)
         self._change_ticket_scopes[self._tickets["changes"]] = scope
 

@@ -24,8 +24,8 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
 from codepulse.desktop.chat.desktop_attachments import image_pixmap
 
-# 卡片圆角：与全项目弹窗统一为 14px 柔和圆角。
-CARD_RADIUS = 14
+# 原图完整展示，不切圆角（避免小图或贴边内容被圆角裁掉）。
+CARD_RADIUS = 0
 # 卡片到窗口边缘的最小留白；窗口很大时按短边比例再放宽，免得图贴边显得局促。
 MIN_MARGIN = 36
 MARGIN_RATIO = 0.055
@@ -88,8 +88,13 @@ class ImageLightbox(QWidget):
         key = (round(card.width()), round(card.height()), round(ratio * 100))
         if self._scaled is not None and self._scaled_key == key:
             return self._scaled
-        target = (max(1, round(card.width() * ratio)), max(1, round(card.height() * ratio)))
-        scaled = self._source.scaled(target[0], target[1], Qt.AspectRatioMode.IgnoreAspectRatio,
+        target_w = max(1, round(card.width() * ratio))
+        target_h = max(1, round(card.height() * ratio))
+        # 小于等于原图物理尺寸时直接展示原图，不做二次拉伸模糊。
+        if target_w >= self._source.width() and target_h >= self._source.height():
+            self._scaled, self._scaled_key = self._source, key
+            return self._source
+        scaled = self._source.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio,
                                      Qt.TransformationMode.SmoothTransformation)
         scaled.setDevicePixelRatio(ratio)
         self._scaled, self._scaled_key = scaled, key

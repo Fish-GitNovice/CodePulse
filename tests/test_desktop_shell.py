@@ -370,7 +370,8 @@ def test_header_actions_and_tab_pills_have_balanced_vertical_space(window, mode,
     # half pixel, which leaves a visible extra row below the selected background.
     image = workspace.header.grab().toImage()
     scale = image.devicePixelRatio()
-    selected = '#2d2d2e' if mode == 'dark' else '#f2f2f2'
+    from codepulse.desktop.theme import desktop_theme as theme
+    selected = theme.token('selected')
     start = workspace.tabs.mapTo(workspace.header, tab.topLeft())
     rows = [y for y in range(image.height())
             if any(image.pixelColor(x, y).name() == selected

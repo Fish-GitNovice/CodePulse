@@ -960,7 +960,7 @@ def test_popup_gaussian_shadow_has_smooth_decay_and_subtle_border(qapp, popup_ow
 
     theme.set_theme(theme.LIGHT)
     edge = popup_card_border()
-    assert edge.alpha() <= 18
+    assert 16 <= edge.alpha() <= 28
     assert WhitePopup.corner_radius == 14
 
     popup_owner.resize(480, 260)
@@ -979,8 +979,8 @@ def test_popup_gaussian_shadow_has_smooth_decay_and_subtle_border(qapp, popup_ow
         for d in range(1, 14)
     ]
     # 从贴近下边线处温和变亮到接近纯白，且相邻像素不能出现大段卡死灰条
-    assert samples[0] >= 236
-    assert samples[-1] >= 253
+    assert samples[0] >= 225
+    assert samples[-1] >= 252
     assert all(b >= a for a, b in zip(samples, samples[1:])), samples
 
     toast = StatusToast(popup_owner)

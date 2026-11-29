@@ -140,8 +140,8 @@ class ReasoningScrollBar(QScrollBar):
     def paintEvent(self, event):
         if self.maximum() <= self.minimum():
             return
-        rest = QColor('#858b95' if theme.is_dark() else '#cecece')
-        hover = QColor('#626975' if theme.is_dark() else '#969696')
+        rest = QColor('#858b95' if theme.is_dark() else '#cccccc')
+        hover = QColor('#626975' if theme.is_dark() else '#999999')
         slider = QStyle.SubControl.SC_ScrollBarSlider
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)

@@ -101,6 +101,13 @@ def turn_animating(window):
                 or _has_running_sidebar_spinner(window))
 
 
+_MOON_SVG = (
+    '<path d="M20.985 12.486a9 9 0 1 1-9.473-9.472'
+    'c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268'
+    'c.344-.215.825-.004.803.401"/>'
+)
+
+
 class ThemeToggleButton(QPushButton):
     def __init__(self, window):
         super().__init__(window)
@@ -127,24 +134,32 @@ class ThemeToggleButton(QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color('hover'))
                 painter.drawEllipse(QRectF(self.rect()))
-            pen = QPen(theme.token_color('ink_soft' if self.underMouse() or self.hasFocus() else 'muted'), 1.6)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            center = QPointF(self.width() / 2, self.height() / 2)
+            token = 'ink_soft' if self.underMouse() or self.hasFocus() else 'muted'
             if theme.is_dark():
+                pen = QPen(theme.token_color(token), 1.6)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                center = QPointF(self.width() / 2, self.height() / 2)
                 painter.drawEllipse(center, 3.5, 3.5)
                 for index in range(8):
                     angle = index * math.pi / 4
                     painter.drawLine(center + QPointF(math.cos(angle) * 6, math.sin(angle) * 6),
                                      center + QPointF(math.cos(angle) * 8, math.sin(angle) * 8))
             else:
-                moon = QPainterPath()
-                moon.addEllipse(QRectF(center.x() - 7, center.y() - 7, 14, 14))
-                cut = QPainterPath()
-                cut.addEllipse(QRectF(center.x() - 2, center.y() - 9, 13, 13))
-                painter.drawPath(moon.subtracted(cut))
+                # 以前用 `QPainterPath.subtracted` 做两个圆的布尔差，Qt 内部会折线化，
+                # 14px 尺度下尖角发钝、弧线发毛。改为走与其他顶栏图标同口径的矢量
+                # 缓存光栅（18px、1.6 线宽、按物理像素对齐），线条匀称锐利。
+                from codepulse.desktop.workspace.desktop_workspace import svg_pixmap
+
+                ratio = painter.device().devicePixelRatioF() or 1.0
+                pixmap = svg_pixmap(_MOON_SVG, theme.token(token), dpr=ratio, width=18, height=18)
+                width, height = pixmap.width() / ratio, pixmap.height() / ratio
+                origin = QPointF(round(((self.width() - width) / 2) * ratio) / ratio,
+                                 round(((self.height() - height) / 2) * ratio) / ratio)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                painter.drawPixmap(origin, pixmap)
 
 
 class ThemeReveal(QWidget):

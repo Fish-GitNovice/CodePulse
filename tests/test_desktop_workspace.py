@@ -1543,6 +1543,48 @@ def test_plus_adds_a_tab_and_file_tabs_keep_their_own_icon(window, qapp):
     assert workspace.pages.currentWidget() is workspace.home
 
 
+def test_opening_file_while_panel_closed_uses_first_tab(window, qapp):
+    """右侧面板未打开时点击文件，应直接作为第一个标签打开，不残留空「新标签页」。"""
+    first = window.project / "first.md"
+    first.write_text("# first\n", encoding="utf-8")
+    second = window.project / "second.md"
+    second.write_text("# second\n", encoding="utf-8")
+    third = window.project / "third.md"
+    third.write_text("# third\n", encoding="utf-8")
+    workspace = window.file_workspace
+    assert not workspace.requested_open
+    assert workspace.isHidden()
+
+    workspace.open_file(first)
+    wait_until(lambda: workspace._preview_kind == "text" and workspace.active_path == first)
+    assert workspace.tabs.count() == 1
+    assert workspace.tabs.currentIndex() == 0
+    assert workspace._tab_kind(0) == workspace.TAB_FILE
+    assert workspace.tabs.tabText(0) == first.name
+    assert workspace.viewer_bar.isVisible()
+
+    # 关掉唯一的标签会收起右侧栏；再次从收起态打开文件，同样直接是第一个标签。
+    workspace.close_tab(0)
+    assert not workspace.requested_open
+    assert workspace.tabs.count() == 0
+
+    workspace.open_file(second)
+    wait_until(lambda: workspace._preview_kind == "text" and workspace.active_path == second)
+    assert workspace.tabs.count() == 1
+    assert workspace.tabs.currentIndex() == 0
+    assert workspace._tab_kind(0) == workspace.TAB_FILE
+    assert workspace.tabs.tabText(0) == second.name
+
+    # 收起面板但仍保留已有文件标签时，再点另一个文件不能覆盖原有标签。
+    workspace.set_open(False)
+    workspace.open_file(third)
+    wait_until(lambda: workspace._preview_kind == "text" and workspace.active_path == third)
+    assert workspace.tabs.count() == 2
+    assert workspace.tabs.currentIndex() == 1
+    assert workspace.tabs.tabText(0) == second.name
+    assert workspace.tabs.tabText(1) == third.name
+
+
 def test_workspace_action_opens_a_dedicated_tab(window, qapp):
     workspace = window.file_workspace
     workspace.set_open(True)

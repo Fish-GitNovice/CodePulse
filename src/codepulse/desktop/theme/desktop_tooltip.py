@@ -233,7 +233,7 @@ def ensure_tip_style(tip: QWidget) -> bool:
     sheet = TOOLTIP_STYLE
     if theme.animation_enabled():
         sheet = sheet.replace(TOOLTIP_BG, theme.token('glass_bg')).replace(TOOLTIP_FG, theme.token('ink'))
-        edge = 'rgba(255, 255, 255, 0.09)' if theme.is_dark() else 'rgba(0, 0, 0, 0.06)'
+        edge = 'rgba(255, 255, 255, 0.09)' if theme.is_dark() else 'rgba(0, 0, 0, 0.08)'
         sheet = sheet.replace('border: none;', f'border: 1px solid {edge};')
     sheet = scaled_stylesheet(sheet)
     if tip.styleSheet() == sheet:
@@ -519,5 +519,33 @@ def configure_tooltips():
     QToolTip.setPalette(palette)
     QToolTip.setFont(control_font(TOOLTIP_FONT_SIZE))
     guard = _TooltipStyle(app)
+    guard._suspend_depth = 0
+    guard._installed = True
     app.installEventFilter(guard)
     app._codepulse_tooltips = guard
+
+
+def suspend_tooltip_filter(app=None) -> None:
+    """在同步批量构树期间暂摘应用级提示过滤器，避免数十万次 C++→Python 事件空转。"""
+    application = app if app is not None else QApplication.instance()
+    guard = getattr(application, "_codepulse_tooltips", None) if application is not None else None
+    if guard is None:
+        return
+    depth = getattr(guard, "_suspend_depth", 0) + 1
+    guard._suspend_depth = depth
+    if depth == 1 and getattr(guard, "_installed", True):
+        application.removeEventFilter(guard)
+        guard._installed = False
+
+
+def resume_tooltip_filter(app=None) -> None:
+    """与 `suspend_tooltip_filter` 配对：最外层结束时重新挂回过滤器。"""
+    application = app if app is not None else QApplication.instance()
+    guard = getattr(application, "_codepulse_tooltips", None) if application is not None else None
+    if guard is None:
+        return
+    depth = max(0, getattr(guard, "_suspend_depth", 0) - 1)
+    guard._suspend_depth = depth
+    if depth == 0 and not getattr(guard, "_installed", True):
+        application.installEventFilter(guard)
+        guard._installed = True

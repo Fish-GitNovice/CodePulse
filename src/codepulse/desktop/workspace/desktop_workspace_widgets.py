@@ -7,7 +7,7 @@ import re
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextDocumentLayout,
+    QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextDocumentLayout,
     QPlainTextEdit, QPushButton, QSizePolicy, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout,
     QWidget,
 )
@@ -688,7 +688,7 @@ class WorkspaceResults(_NoFocusRing, RevealScrollAreaMixin, QListWidget):
 
 
 class ArtifactChipDelegate(QStyledItemDelegate):
-    """产物的悬停/选中底与工作台动作卡同宽，空闲时保持透明。"""
+    """产物条目常驻浅底色与细描边，悬停/选中时加深，宽度与工作台动作卡一致。"""
 
     def sizeHint(self, option, index):
         return QSize(0, 32)
@@ -705,11 +705,12 @@ class ArtifactChipDelegate(QStyledItemDelegate):
         available = max(24, row.width() - 48)
         text = metrics.elidedText(index.data() or '', Qt.TextElideMode.ElideMiddle, available)
         chip = row
-        painter.setPen(Qt.PenStyle.NoPen)
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            painter.setBrush(theme.token_color(
-                'selected' if option.state & QStyle.StateFlag.State_Selected else 'hover'))
-            painter.drawRoundedRect(chip, 8, 8)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        rest_fill = 'field'
+        fill_token = 'selected' if selected else ('hover' if hovered else rest_fill)
+        border_token = 'artifact_border_hover' if (selected or hovered) else 'artifact_border'
+        theme.paint_surface(painter, QRectF(chip), 8, fill=fill_token, border=border_token)
         decoration = index.data(Qt.ItemDataRole.DecorationRole)
         path = index.data(Qt.ItemDataRole.UserRole)
         if path is not None:
@@ -778,7 +779,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         painter.setClipRect(row, Qt.ClipOperation.IntersectClip)
         if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
             role = 'selected' if option.state & QStyle.StateFlag.State_Selected else 'hover'
-            theme.paint_surface(painter, row.adjusted(4, 1, -4, -1), 4, fill=theme.token_color(role))
+            theme.paint_surface(painter, row.adjusted(4, 1, -4, -1), 4, fill=theme.token_color(role), border=None)
 
         raw_path = str(index.data() or '').replace('\\', '/')
         directory, _, name = raw_path.rpartition('/')
@@ -803,7 +804,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         title = self._name_metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, int(available))
         name_width = min(available, ceil(self._name_metrics.horizontalAdvance(title)) + 1)
         painter.setFont(self._name_font)
-        painter.setPen(theme.token_color('ink') if dark else QColor('#3f3f46'))
+        painter.setPen(theme.token_color('ink'))
         draw_sidebar_text(painter, QRectF(left, row.y(), name_width, row.height()), title, _ALIGN_LEFT_SINGLE)
 
         dir_left = left + name_width + 7
@@ -814,7 +815,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
             baseline_shift = ((self._name_metrics.ascent() - self._name_metrics.descent())
                               - (self._dir_metrics.ascent() - self._dir_metrics.descent())) / 2
             painter.setFont(self._dir_font)
-            painter.setPen(theme.token_color('muted') if dark else QColor('#71717a'))
+            painter.setPen(theme.token_color('muted'))
             draw_sidebar_text(painter, QRectF(dir_left, row.y() + baseline_shift, dir_width, row.height()),
                               label, _ALIGN_LEFT_SINGLE)
         painter.restore()
@@ -888,24 +889,28 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
             if active:
                 pill = QRectF(self.rect()).adjusted(6, 3, -6, -3)
                 pill_fill = theme.token_color('selected' if self.isDown() else 'hover')
-                theme.paint_surface(painter, pill, 8, fill=pill_fill)
+                theme.paint_surface(painter, pill, 8, fill=pill_fill, border=None)
             tile = QRectF(self.PAD, (self.height() - self.TILE) / 2, self.TILE, self.TILE)
             if theme.animation_enabled():
                 tile_fill = QColor(theme.token_color('table_header' if active else 'wash'))
                 tile_fill.setAlpha(210 if active else 155)
-            elif theme.is_dark():
-                tile_fill = QColor(theme.token_color('composer_hover' if active else 'hover'))
-                tile_fill.setAlpha(220 if active else 170)
+                tile_border = QColor(theme.token_color('border'))
+                glyph_color = theme.token('ink' if active else 'ink_soft')
             else:
-                tile_fill = QColor(theme.token_color('sheet' if active else 'field'))
-            tile_border = QColor(theme.token_color('border'))
-            tile_border.setAlpha(175 if active else 115)
+                # 黑白两档共用完全对称的层级逻辑：图标徽章始终比所在行更远离画布一档，悬停时同向推进不反转。
+                tile_fill = QColor(theme.token_color('composer_hover' if active else 'hover'))
+                if active and not theme.is_dark():
+                    tile_fill = tile_fill.darker(104)
+                tile_fill.setAlpha(220 if active else 170)
+                tile_border = QColor(theme.token_color('line'))
+                glyph_color = theme.token('ink' if active else 'ink_soft')
+            tile_border.setAlpha(185 if active else 135)
             theme.paint_surface(painter, tile, 7, fill=tile_fill, border=tile_border)
             glyph_inset = (self.TILE - self.GLYPH) / 2
             icon_rect = QRectF(
                 tile.x() + glyph_inset, tile.y() + glyph_inset, self.GLYPH, self.GLYPH
             )
-            paint_icon(painter, self.kind, theme.token('ink' if active else 'ink_soft'), icon_rect)
+            paint_icon(painter, self.kind, glyph_color, icon_rect)
             painter.setFont(workbench_ui_font(13))
             painter.setPen(theme.token_color('ink'))
             left = self.PAD + self.TILE + self.GAP
@@ -925,18 +930,17 @@ class WorkbenchBlock(QFrame):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if theme.animation_enabled():
                 card_fill = theme.token_color('table_bg')
-            elif theme.is_dark():
-                card_fill = theme.token_color('field')
             else:
-                card_fill = theme.token_color('sheet')
-            theme.paint_surface(painter, QRectF(self.rect()), 12, fill=card_fill, border='border')
+                card_fill = theme.token_color('field')
+            border_token = 'border' if theme.animation_enabled() else 'line'
+            theme.paint_surface(painter, QRectF(self.rect()), 12, fill=card_fill, border=border_token)
             actions = [child for child in self.findChildren(WorkbenchAction) if child.isVisible()]
             if len(actions) < 2:
                 return
             ratio = painter.device().devicePixelRatioF() or 1.0
             line_h = 1.0 / ratio
-            divider = QColor(theme.token_color('border'))
-            divider.setAlpha(110 if theme.is_dark() else 155)
+            divider = QColor(theme.token_color(border_token))
+            divider.setAlpha(110)
             left = WorkbenchAction.PAD + WorkbenchAction.TILE + WorkbenchAction.GAP
             right = max(left, self.width() - 16)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -992,6 +996,9 @@ class WorkbenchHome(QFrame):
         self.artifact_list = WorkspaceResults()
         self.artifact_list.setObjectName('workbenchArtifacts')
         self.artifact_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.artifact_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.artifact_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.artifact_list.setCursor(Qt.CursorShape.PointingHandCursor)
         self.artifact_list.setItemDelegate(ArtifactChipDelegate(self.artifact_list))
         self.artifact_list.setIconSize(QSize(20, 20))
         self.artifact_list.setSpacing(5)
@@ -1004,8 +1011,25 @@ class WorkbenchHome(QFrame):
         self.artifact_paths = []
         outer.addStretch(1)
 
+    def _reset_artifact_state(self):
+        self.artifact_list.clearSelection()
+        self.artifact_list.setCurrentRow(-1)
+        viewport = self.artifact_list.viewport()
+        QApplication.sendEvent(viewport, QEvent(QEvent.Type.HoverLeave))
+        QApplication.sendEvent(viewport, QEvent(QEvent.Type.Leave))
+        viewport.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._reset_artifact_state()
+
+    def hideEvent(self, event):
+        self._reset_artifact_state()
+        super().hideEvent(event)
+
     def _open_artifact(self, item):
         from codepulse.desktop.workspace.desktop_artifacts import open_artifact
+        self._reset_artifact_state()
         open_artifact(self, item.data(Qt.ItemDataRole.UserRole))
 
     def _toggle_artifacts(self, expanded):
@@ -1216,7 +1240,7 @@ class _ScopeSegmentButton(QPushButton):
             if not self._standalone:
                 if checked:
                     fill = QColor('#303034' if dark else '#ffffff')
-                    border = QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 18)
+                    border = QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 22)
                     theme.paint_surface(painter, rect, 6.0, fill=fill, border=border)
                 elif pressed or hovered:
                     alpha = (22 if pressed else 14) if dark else (18 if pressed else 10)
@@ -1224,11 +1248,11 @@ class _ScopeSegmentButton(QPushButton):
                     painter.setBrush(QColor(255, 255, 255, alpha) if dark else QColor(0, 0, 0, alpha))
                     painter.drawRoundedRect(rect, 6.0, 6.0)
             if self._standalone or checked or hovered or pressed:
-                ink = QColor('#f3f4f6' if dark else '#111827')
+                ink = theme.token_color('ink')
             elif not enabled:
                 ink = QColor(255, 255, 255, 72) if dark else QColor(0, 0, 0, 72)
             else:
-                ink = QColor('#9ca3af' if dark else '#6b7280')
+                ink = theme.token_color('muted')
             font = QFont(self.font())
             apply_font_weight(font, 600 if (checked or self._standalone) else 500)
             painter.setFont(font)
@@ -1345,8 +1369,8 @@ class ChangeScopeSegmentBar(QFrame):
         if not self._segmented:
             return
         dark = theme.is_dark()
-        fill = QColor(255, 255, 255, 14) if dark else QColor('#f1f2f4')
-        border = QColor(255, 255, 255, 20) if dark else QColor('#e4e6e9')
+        fill = QColor(255, 255, 255, 14) if dark else QColor('#f2f2f2')
+        border = QColor(255, 255, 255, 20) if dark else QColor('#e4e4e4')
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             theme.paint_surface(painter, QRectF(self.rect()), 8.0, fill=fill, border=border)

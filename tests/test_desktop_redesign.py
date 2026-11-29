@@ -95,8 +95,13 @@ def test_composer_toolbar_matches_the_bare_reference_look(window):
     settle(window)
     assert window.send_button.isEnabled()
     image = window.send_button.grab().toImage()
-    sample = image.pixelColor(window.send_button.width() // 2, 6)
-    assert sample.blue() > sample.red(), f"发送键底色应是淡蓝，实际 {sample.name()}"
+    dpr = image.devicePixelRatio()
+    sample = image.pixelColor(round(window.send_button.width() / 2 * dpr), round(6 * dpr))
+    from codepulse.glass.controls import send_fill
+    expected = send_fill()
+    assert abs(sample.red() - expected.red()) <= 12 and abs(sample.blue() - expected.blue()) <= 12, (
+        f"发送键底色应匹配就绪主色 {expected.name()}，实际 {sample.name()}"
+    )
 
 
 def test_status_toast_is_a_white_card_at_the_top_of_the_chat_pane(window):

@@ -446,7 +446,7 @@ def test_window_frame_token_is_the_subtlest_that_still_shows():
 
 
 @pytest.mark.parametrize("mode,bg,fill,ring", [
-    ("light", "#fafafa", "#ffffff", "#e0e0e0"),
+    ("light", "#fafafa", "#ffffff", "#dfdfdf"),
     ("dark", "#1f1f1f", "#19191b", "#464648"),
 ])
 def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mode, bg, fill, ring):

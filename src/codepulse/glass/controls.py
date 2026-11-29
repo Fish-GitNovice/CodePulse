@@ -30,26 +30,28 @@ from codepulse.desktop.theme.desktop_ui import (
 )
 from .surface import label, paint_lens, paint_panel_surface, permission_icon
 
-# 有可发送内容时加深蓝底；空输入等未就绪状态仍使用下方的浅色禁用样式。
-# 浅色档维持原来那枚天蓝；深色档跟着新的中性色板走，用 @accent 的靛蓝，
-# 免得整窗只剩这一处是"另一种蓝"。
-SEND_FILL = QColor("#4f86e8")
-SEND_FILL_HOVER = QColor("#3b73d4")
-# 空输入时发送钮仍是一枚**看得见的**圆底：箭头用卡片色挖空，读起来是「还没
-# 东西可发」。以前禁用态直接取 `field`，和 composer 卡片几乎同色，按钮在
-# 空态下等于消失。
-SEND_IDLE_DARK = QColor("#4b5e82")
-SEND_IDLE_LIGHT = QColor("#cdd2d9")
+# 发送按钮色阶：黑白两档采用高对比单色圆形主钮（浅色墨黑 / 深色亮白），
+# 空输入态走柔和中性圆底，运行中补充/排队发送用强调蓝区分，停止态走克制柔红描边圆钮。
+SEND_FILL = QColor("#1a1a1a")
+SEND_FILL_HOVER = QColor("#333333")
+SEND_FILL_PRESSED = QColor("#0a0a0a")
+SEND_FILL_DARK = QColor("#f2f2f3")
+SEND_FILL_DARK_HOVER = QColor("#ffffff")
+SEND_FILL_DARK_PRESSED = QColor("#d6d6da")
+SEND_QUEUE_LIGHT = QColor("#2563eb")
+SEND_QUEUE_LIGHT_HOVER = QColor("#1d4ed8")
+SEND_QUEUE_LIGHT_PRESSED = QColor("#1e40af")
+SEND_QUEUE_DARK = QColor("#4d6bfe")
+SEND_QUEUE_DARK_HOVER = QColor("#6580ff")
+SEND_QUEUE_DARK_PRESSED = QColor("#3b58e8")
+# 空输入时发送钮仍是一枚柔和精致的纯中性圆底，搭配细锐的浅灰箭头。
+SEND_IDLE_DARK = QColor("#2d2d30")
+SEND_IDLE_LIGHT = QColor("#ebebeb")
 
-# composer 卡片那一圈细线。深色档**不能**直接取 `@border`：它比卡面 `@sheet`
-# 还暗——线确实画了，但和卡面同色，屏幕上等于没线
-# （用户 2026-11-03 截图：输入框没有边缘）。这跟深色 `@divider` 当初从
-# `@border` 里独立出来是同一个毛病，取值也照它的口径：比卡面亮一档（卡面
-# #202022 上取 #333337，灰阶差 19），刚好读成"这儿有一条边"，再亮就变成一道
-# 实线框。2026-11-20 卡面整体压深 12 个灰阶，本值跟着平移。
-# 浅色档沿用原来的 #e2e2e2——中性灰，不用带蓝调的 `@border`（白底上会泛冷色）。
+# composer 卡片那一圈细线。深色档取比卡面亮一档的中性灰 #333337；
+# 浅色档取轻盈清晰的中性灰 #dfdfdf，勾出浮层边界而不显厚重。
 COMPOSER_OUTLINE_DARK = QColor("#333337")
-COMPOSER_OUTLINE_LIGHT = QColor("#e2e2e2")
+COMPOSER_OUTLINE_LIGHT = QColor("#dfdfdf")
 
 
 def composer_outline() -> QColor:
@@ -57,10 +59,21 @@ def composer_outline() -> QColor:
     return COMPOSER_OUTLINE_DARK if theme.is_dark() else COMPOSER_OUTLINE_LIGHT
 
 
-def send_fill(hover: bool = False) -> QColor:
-    """发送圆底的填充色：深色档取语义 accent，浅色档沿用天蓝。"""
-    if theme.is_dark():
-        return theme.token_color("accent_strong" if hover else "accent")
+def send_fill(hover: bool = False, *, pressed: bool = False, queue: bool = False) -> QColor:
+    """发送圆底的填充色：正常就绪走高对比中性色，运行中补充发送走强调蓝。"""
+    dark = theme.is_dark()
+    if queue:
+        if pressed:
+            return SEND_QUEUE_DARK_PRESSED if dark else SEND_QUEUE_LIGHT_PRESSED
+        if hover:
+            return SEND_QUEUE_DARK_HOVER if dark else SEND_QUEUE_LIGHT_HOVER
+        return SEND_QUEUE_DARK if dark else SEND_QUEUE_LIGHT
+    if dark:
+        if pressed:
+            return SEND_FILL_DARK_PRESSED
+        return SEND_FILL_DARK_HOVER if hover else SEND_FILL_DARK
+    if pressed:
+        return SEND_FILL_PRESSED
     return SEND_FILL_HOVER if hover else SEND_FILL
 
 # composer 工具条上的裸选择器统一用同一套内边距。文字/图标作为一组在胶囊里
@@ -85,9 +98,9 @@ class LiquidPanel(QFrame):
                 if theme.paint_animation_surface(self, painter, self.rect(), self.radius):
                     return
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("field") if theme.is_dark() else QColor("#f2f2f2"))
-                painter.drawRoundedRect(QRectF(self.rect()), self.radius, self.radius)
+                theme.paint_surface(painter, self.rect(), self.radius,
+                                    fill=theme.token_color("field"),
+                                    border=None)
                 return
             if paint_panel_surface(self, painter, name):
                 return
@@ -172,7 +185,8 @@ def _paint_glow_layers(painter, card, radius, dark):
     """输入卡外围的一圈贴边柔光，与弹层共用同一高斯衰减（不露阶梯色带）。"""
     theme.paint_gaussian_shadow_layers(
         painter, card, float(radius), 6.5,
-        16.0 if dark else 10.0, dy=0.0, sigma=2.2, steps=24,
+        16.0 if dark else 15.0, dy=0.0 if dark else 0.8,
+        sigma=2.2 if dark else 2.4, steps=24,
     )
 
 
@@ -412,31 +426,73 @@ class LiquidButton(QPushButton):
                                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
                 return
             if name in {"send", "stop"}:
-                # 圆钮铺满 34px 的按钮盒：空态那枚浅底也要有存在感，否则工具条
-                # 右端只剩一根悬空的箭头。
-                area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
+                # 内缩 1.5px 留出完整抗锯齿余量，彻底避免圆缘在控件四边被裁平。
+                dark = theme.is_dark()
+                enabled = self.isEnabled()
+                hovered = enabled and self.underMouse()
+                pressed = enabled and self.isDown()
+                inset = 2.0 if pressed else 1.5
+                side = min(self.width(), self.height()) - inset * 2.0
+                cx, cy = self.width() / 2.0, self.height() / 2.0
+                disc = QRectF(cx - side / 2.0, cy - side / 2.0, side, side)
+                send_state = str(self.property("sendState") or "")
+                rim: QColor | None = None
+                if name == "stop":
+                    if dark:
+                        fill = QColor("#4a252a" if pressed else "#3a2024" if hovered else "#2d1a1d")
+                        rim = QColor(248, 113, 113, 175 if hovered or pressed else 115)
+                        glyph_color = QColor("#fca5a5" if hovered else "#f87171")
+                    else:
+                        fill = QColor("#fecdd3" if pressed else "#ffe4e6" if hovered else "#fff1f2")
+                        rim = QColor(225, 29, 72, 165 if hovered or pressed else 95)
+                        glyph_color = QColor("#be123c" if pressed else "#e11d48")
+                elif not enabled:
+                    fill = SEND_IDLE_DARK if dark else SEND_IDLE_LIGHT
+                    rim = QColor("#38383d") if dark else QColor("#e0e0e0")
+                    glyph_color = QColor("#8a8a90" if send_state == "preparing" else "#6e6e74") if dark else QColor(
+                        "#888888" if send_state == "preparing" else "#a2a2a2"
+                    )
+                else:
+                    is_queue = send_state == "queue"
+                    fill = send_fill(hovered, pressed=pressed, queue=is_queue)
+                    if is_queue:
+                        glyph_color = QColor("#ffffff")
+                    else:
+                        glyph_color = QColor("#141416") if dark else QColor("#ffffff")
                 painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(fill)
+                painter.drawEllipse(disc)
+                if rim is not None:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(rim, 1.0))
+                    painter.drawEllipse(disc.adjusted(0.5, 0.5, -0.5, -0.5))
                 if name == "stop":
-                    painter.setBrush(theme.token_color("danger"))
-                elif not self.isEnabled():
-                    painter.setBrush(SEND_IDLE_DARK if theme.is_dark() else SEND_IDLE_LIGHT)
-                else:
-                    painter.setBrush(send_fill(self.underMouse() or self.isDown()))
-                painter.drawRoundedRect(area, area.height()/2, area.height()/2)
-                ink = (theme.token_color("accent_ink") if self.isEnabled()
-                       else theme.token_color("sheet"))
-                pen = QPen(ink, 1.8)
-                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                painter.setPen(pen)
-                x, y = self.width()/2, self.height()/2
-                if name == "stop":
+                    sq = 8.6 if pressed else 9.2
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(theme.token_color("accent_ink"))
-                    painter.drawRoundedRect(QRectF(x-4.5, y-4.5, 9, 9), 1, 1)
+                    painter.setBrush(glyph_color)
+                    painter.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 2.2, 2.2)
+                elif not enabled and send_state == "preparing":
+                    # 附件导入/解析中的三点等待标识
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(glyph_color)
+                    for dx in (-4.4, 0.0, 4.4):
+                        painter.drawEllipse(QPointF(cx + dx, cy), 1.35, 1.35)
                 else:
-                    painter.drawLine(QPointF(x, y+6), QPointF(x, y-6))
-                    painter.drawLine(QPointF(x-4.5, y-1.5), QPointF(x, y-6))
-                    painter.drawLine(QPointF(x+4.5, y-1.5), QPointF(x, y-6))
+                    # 单条连续 QPainterPath 绘制向上箭头，线帽与折角全圆滑，高分屏无接头毛刺。
+                    pen = QPen(glyph_color, 1.7, Qt.PenStyle.SolidLine,
+                               Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                    painter.setPen(pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    arrow_y = cy - (0.3 if hovered and not pressed else 0.0)
+                    shaft = QPainterPath()
+                    shaft.moveTo(cx, arrow_y + 5.2)
+                    shaft.lineTo(cx, arrow_y - 5.0)
+                    painter.drawPath(shaft)
+                    head = QPainterPath()
+                    head.moveTo(cx - 4.1, arrow_y - 1.1)
+                    head.lineTo(cx, arrow_y - 5.2)
+                    head.lineTo(cx + 4.1, arrow_y - 1.1)
+                    painter.drawPath(head)
                 return
             elif name == "addAttachment":
                 # 参考图里「＋」是裸图标：静止时没有灰色圆底，只保留点击/悬停反馈。

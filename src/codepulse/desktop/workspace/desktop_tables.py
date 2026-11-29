@@ -413,20 +413,19 @@ def paint_tables(browser, painter, clip=None):
         path.addRoundedRect(rect, radius, radius)
         painter.save()
         painter.setClipPath(path)
-        painter.fillPath(path, theme.token_color('table_bg' if theme.animation_enabled() else 'canvas'))
+        body_token = 'table_bg' if theme.animation_enabled() else 'canvas'
+        painter.fillPath(path, theme.token_color(body_token))
         header_bottom = rows[0] + offset.y() if rows else rect.bottom()
         if theme.animation_enabled():
             header_fill = theme.token_color('table_header')
-        elif theme.is_dark():
-            header_fill = QColor(theme.token_color('sheet_alt'))
-            header_fill.setAlpha(140)
         else:
-            header_fill = theme.token_color('sheet_alt')
+            header_fill = QColor(theme.token_color('sheet_alt'))
+            header_fill.setAlpha(140 if theme.is_dark() else 190)
         painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), header_bottom - rect.top()), header_fill)
         ratio = painter.device().devicePixelRatioF() or 1.0
         hairline = 1.0 / ratio
         header_rule = QColor(theme.token_color('border'))
-        header_rule.setAlpha(200 if theme.animation_enabled() else 210)
+        header_rule.setAlpha(200 if theme.animation_enabled() else 220)
         row_rule = QColor(theme.token_color('border'))
         row_rule.setAlpha(155 if theme.animation_enabled() else 120)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)

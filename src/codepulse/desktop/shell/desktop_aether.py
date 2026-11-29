@@ -205,7 +205,7 @@ class NavigationButton(QPushButton):
                 if theme.is_dark():
                     ring = "#54545b" if hover else "#464648"
                 else:
-                    ring = "#d4d4d5" if hover else "#e0e0e0"
+                    ring = "#cccccc" if hover else "#dfdfdf"
                 paint_crisp_card(p, area.toRect() if self.compact else self.rect(), radius, fill=color, border=QColor(ring))
             else:
                 theme.paint_surface(p, area, radius, fill=color, border=None)
@@ -640,8 +640,7 @@ class WorkspaceRow(QPushButton):
             area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
             if self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
-                # 浅色档的悬停底跟随语义色板，避免写死比输入框更重的灰。
-                painter.setBrush(theme.token_color("hover") if theme.is_dark() else theme.token_color("field"))
+                painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(area, 15, 15)
             left = 11
             if self.add:

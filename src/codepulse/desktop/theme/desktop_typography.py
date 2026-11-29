@@ -149,23 +149,48 @@ _CENTRE_SHIFT: dict[str, float] = {}
 def visual_centre_shift(font: QFont) -> float:
     """``AlignVCenter`` 居中后，文字还要上移多少才算视觉居中。
 
-    Qt 的垂直居中居的是 **ascent+descent 组成的行盒**，而 CJK 字形的墨迹
-    比行盒下沿高得多（下伸部那一截字身是空的）：行盒中心比字身中心低约
-    字号的 6%。直接 ``AlignVCenter`` 画出来，行内文字整体偏下——上面留白
-    比下面多，行越高越明显（侧栏会话行、胶囊按钮、卡片标题都是这样）。
+    Qt 的垂直居中居的是整行的合成行盒（主字族 + CJK 回退字族的 max ascent +
+    max descent）。主字族为拉丁字体（如 ``Google Sans Code``）而实际渲染回退到
+    中文字族（如 ``Resource Han Rounded CN``）时，``QFontMetricsF(font)`` 只反映
+    主字族度量、与 ``QPainter.drawText(..., AlignVCenter, ...)`` 真实落笔基线偏差
+    可达 1~1.5 逻辑像素，按纯度量公式甚至会算出负值把中文进一步往下推。
 
-    这里用 cap height 近似字身中心（CJK 字身高度≈cap height，实测误差
-    0.1px），算出该上移多少。**只跟字体走、不跟文本内容走**：否则带下伸
-    部的行（g/p/y）和纯汉字的行会各自偏移，同一个列表里就高低不齐了。
+    这里按字体实绘一枚固定探针（``"中H"``，4× 超采样，每字体仅测一次并缓存），
+    量出真实可见墨迹中线相对盒心的偏移量。**只跟字体走、不跟文本内容走**：
+    同一个列表里的中英文行保持同一条基线，不会高低跳动。
     """
     key = font.key()
     shift = _CENTRE_SHIFT.get(key)
     if shift is None:
-        metrics = QFontMetricsF(font)
-        cap = metrics.capHeight()
-        if cap <= 0:  # 少数字体没有 cap height，按字号的常规比例兜底。
-            cap = metrics.ascent() * .72
-        shift = (metrics.ascent() - metrics.descent() - cap) / 2
+        if QGuiApplication.instance() is not None:
+            scale = 4.0
+            px = font.pixelSize()
+            if px <= 0:
+                pt = font.pointSizeF()
+                px = round(pt * 96.0 / 72.0) if pt > 0 else BODY_SIZE
+            px = max(8, px)
+            box_w = max(48, px * 4)
+            box_h = max(32, px * 3)
+            image = QImage(round(box_w * scale), round(box_h * scale),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(scale)
+            image.fill(Qt.GlobalColor.transparent)
+            with QPainter(image) as probe:
+                probe.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+                probe.setFont(font)
+                probe.setPen(QColor(255, 255, 255))
+                probe.drawText(QRectF(0, 0, box_w, box_h), Qt.AlignmentFlag.AlignCenter, "中H")
+            rows = [y for y in range(image.height())
+                    if any(image.pixelColor(x, y).alpha() > 48 for x in range(image.width()))]
+            if rows:
+                ink_mid = (rows[0] + rows[-1] + 1) / 2.0
+                shift = (ink_mid - image.height() / 2.0) / scale
+        if shift is None:
+            metrics = QFontMetricsF(font)
+            cap = metrics.capHeight()
+            if cap <= 0:  # 少数字体没有 cap height，按字号的常规比例兜底。
+                cap = metrics.ascent() * .72
+            shift = (metrics.ascent() - metrics.descent() - cap) / 2
         _CENTRE_SHIFT[key] = shift
     return shift
 
@@ -309,7 +334,7 @@ def glyph_centred_baseline(font: QFont, glyph: str, dpr: float,
     return best
 
 LIGHT_INK = "#202124"
-LIGHT_MUTED = "#747577"
+LIGHT_MUTED = "#707070"
 LIGHT_ERROR = "#b4233b"
 DARK_INK = "#e7e9ea"
 DARK_MUTED = "#9b9c9f"
@@ -383,6 +408,7 @@ def load_bundled_fonts() -> list[str]:
                 families.extend(QFontDatabase.applicationFontFamilies(font_id))
         _BUNDLED_FONTS_LOADED = list(dict.fromkeys(families))
         _native_weight_style.cache_clear()
+        _CENTRE_SHIFT.clear()
     return list(_BUNDLED_FONTS_LOADED)
 
 

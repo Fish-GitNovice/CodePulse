@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from functools import lru_cache
 from time import perf_counter
 from weakref import WeakSet
 from contextlib import contextmanager
@@ -29,7 +30,7 @@ DEFAULT_THEME = LIGHT
 SIDEBAR_ROW_HEIGHT = 32
 # Navigation, lists and text selections share neutral surfaces. Checked
 # indicators have their own neutral fill so white ticks remain legible.
-_LIGHT_SELECTION = '#ebebeb'
+_LIGHT_SELECTION = '#efefef'
 # 深色档的列表选中面：中性灰（不带蓝）。参考稿的侧栏选中行就是 #2d2d2e，
 # 压在 #1f1f1f 的侧栏上仍然读得出来；带蓝的旧值会在整片中性灰里跳出来。
 _DARK_SELECTION = '#2d2d2e'
@@ -44,147 +45,123 @@ _DARK_SIDEBAR_SELECTION = '#313132'
 # 曾经过不去：高亮块与卡面同色、`selection-color` 又和正文同色，用户在深色档上看到的就是
 # "拖了没反应"（2026-11-16 反馈）。文字选区必须比卡面明显亮/深一档，且仍保持
 # 中性（不带蓝，与整片中性灰的设计语言一致）。
-_LIGHT_TEXT_SELECTION = '#d8d8dc'
+_LIGHT_TEXT_SELECTION = '#dcdcdc'
 _DARK_TEXT_SELECTION = '#535355'
 
 # Semantic colors are independently tuned for white and black surfaces.
 # User bubbles use a subdued surface; their text keeps the theme's normal ink.
 # Interactive states use surface fills rather than extra focus outlines.
-DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
-           'page_veil': '#f6f7f9',
+DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
+           'page_veil': '#fafafa',
            'window_bar': '#fafafa',
-           # 菜单项（文件/编辑/视图/帮助）的高亮底：中性灰、不带蓝。旧值
-           # #d6dbe2/#c7ced8 是整包去蓝调时漏下的一处，压在浅灰菜单条上
-           # 泛出一层蓝；改与卡片悬停同档的灰（2026-11-21 用户反馈），按下再深一档。
-           'window_menu_hover': '#e7e7e7',
-           'window_menu_pressed': '#dcdcdc',
+           # 菜单项（文件/编辑/视图/帮助）的高亮底：纯中性浅灰 #efefef（对齐图一）。
+           'window_menu_hover': '#efefef',
+           'window_menu_pressed': '#eaeaea',
+           # 圆角主卡内的顶栏与右侧标签栏统一为纯白 #ffffff，与内部正文画布一体融合，外围外壳仍保持 #fafafa。
            'topbar': '#ffffff',
            'canvas_shell': '#fafafa',
-           'canvas_border': '#ebebee',
-           # 侧栏与外框底色取 #fafafa（用户色样），比纯白画布深一档，层次只靠这层面色分——右缘不描边。
+           'canvas_border': '#e5e5e5',
+           # 外围外壳、顶栏与左侧栏全线统一为 #fafafa（用户色样），与纯白 #ffffff 主画布干净分层。
            'sidebar': '#fafafa',
            'sidebar_veil': '#fafafa',
-           'sidebar_hover': '#e9e9e9',
-           'account_card': '#e9e9e9',
+           'sidebar_hover': '#f1f1f1',
+           'account_card': '#f1f1f1',
            'account_avatar': '#0fbfa6',
            'account_avatar_ink': '#ffffff',
-           'sidebar_selected': '#e3e3e3',
-           # 侧栏会话行的"当前这条"底色：中性浅灰（不带蓝），压在 #fafafa 侧栏上轻盈分明。
-           'session_selected': '#efefef',
-           'session_selected_border': '#dadadc',
-           'session_title': '#45484f',
-           'session_meta': '#a3a6ad',
-           'sidebar_border': '#dde3e7',
+           'sidebar_selected': '#ececec',
+           # 侧栏会话行的"当前这条"底色：与色样一致的纯中性浅灰 #ececec，压在 #fafafa 外围上层次分明。
+           'session_selected': '#ececec',
+           'session_selected_border': '#dfdfdf',
+           'session_title': '#363636',
+           'session_meta': '#8e8e8e',
+           'sidebar_border': '#e3e3e3',
            'canvas': '#ffffff',
            'canvas_veil': '#ffffff',
            'sheet': '#ffffff',
-           'sheet_alt': '#f9fafb',
-           'field': '#f5f7f9',
-           'artifact_bg': '#ffffff',
-           'artifact_border': '#e4e4e7',
-           'artifact_border_hover': '#d4d4d8',
-           'artifact_pill_bg': '#f4f4f6',
-           'artifact_pill_hover': '#e7e8ec',
-           'shell_bg': '#f1f2f2',
-           'shell_border': '#d9d9d9',
-           'shell_ink': '#5f6263',
-           'shell_scrollbar': '#d7d8d8',
-           # 侧栏与滚动区域共享的浅色中性灰把手（2026-11-21 用户色样 #cccccc），
-           # 与 @faint(#9ca3af) 脱钩，避免浅灰侧栏上的滚轮条泛蓝过深。
+           'sheet_alt': '#f7f7f7',
+           # 镜像深色主题的卡片层级：画布(#ffffff) -> 卡片(#f7f7f7) -> 悬停(#efefef) -> 选中(#ececec) -> 悬停图标/次级胶囊(#e6e6e6)。
+           'field': '#f7f7f7',
+           'artifact_bg': '#f7f7f7',
+           'artifact_border': '#e6e6e6',
+           'artifact_border_hover': '#d3d3d3',
+           'artifact_pill_bg': '#ebebeb',
+           'artifact_pill_hover': '#e2e2e2',
+           'shell_bg': '#f7f7f7',
+           'shell_border': '#e6e6e6',
+           'shell_ink': '#555555',
+           'shell_scrollbar': '#cccccc',
+           # 侧栏与滚动区域共享的纯中性浅灰把手。
            'scrollbar': '#cccccc',
-           'scrollbar_hover': '#969696',
-           'artifact_hover': '#f4f4f6',
-           'artifact_pressed': '#ebebee',
-           'hover': '#f0f0f0',
-           # 输入卡上的悬停底（flat 选择器：权限 / 模型 / 能力档位）。
-           # 单开一条而不是复用 `hover`：`hover` 是给弹层行、列表行用的，压的是
-           # `sheet_alt`/`canvas`；输入卡的面是纯白 `sheet`，用 #f0f0f0 只差 15 个
-           # 灰阶，胶囊圆角又小，看着像没画（2026-11-20 反馈）。这里取与侧栏悬停
-           # 同档的 #ececee，差 19，读得出边界又不抢强调色。
-           'composer_hover': '#ececee',
-           'window_hover': '#e1e1e1',
+           'scrollbar_hover': '#999999',
+           'artifact_hover': '#efefef',
+           'artifact_pressed': '#eaeaea',
+           'hover': '#efefef',
+           # 输入栏胶囊（权限 / 模型 / 能力档位）与非会话区选中底色统一为图一的轻盈浅灰 #efefef。
+           'composer_hover': '#efefef',
+           'window_hover': '#efefef',
            'selected': _LIGHT_SELECTION,
-           # 文字选区底：白卡上要比 #ebebeb 再深一档才读得出边界。
+           # 文字选区底：纯中性灰。
            'text_selection': _LIGHT_TEXT_SELECTION,
-           # 选中态（开关轨道、勾选框底）用近墨黑而不是中性灰 #666666：
-           # 2026-11-03 用户截图给的参考开关是 #0f1115，灰轨道在白底上像个
-           # 未完成的占位块，墨黑才读作"已经打开"。白圆点/白勾压在它上面
-           # 对比度也更高（checked_ink 仍是 #ffffff）。
-           'checked': '#0f1115',
+           # 选中态（开关轨道、勾选框底）用近墨黑，白圆点/白勾对比利落。
+           'checked': '#1a1a1a',
            'checked_ink': '#ffffff',
-           # iOS 式开关（2026-11-17 用户给的参考图）：打开是鲜绿轨 + 白钮，
-           # 关闭是浅灰轨 + 白钮。与 `live`（状态点用的绿）分开取：状态点是
-           # 3px 的圆点，需要更饱和才看得见；这条轨道是大色块，同样的值铺满
-           # 34×20 会发荧光。
+           # iOS 式开关：打开是鲜绿轨 + 白钮，关闭是纯中性浅灰轨 + 白钮。
            'switch_on': '#22c55e',
-           'switch_off': '#cfd4da',
+           'switch_off': '#d2d2d2',
            'switch_knob': '#ffffff',
-           'border': '#e3e8ed',
-           'border_strong': '#cdd6df',
-           # 窗口最外那一圈 1px 描边（`WindowBorder`）。单开一条而不是复用
-           # `border_strong`：`border_strong` 是"卡片外轮廓"的语义，压在窗口
-           # 边缘、外侧又是壁纸时不成立——浅色档窗口面是 #f6f7f9/#ffffff，
-           # 半深的灰蓝才收得住光边壁纸；深色档更要反过来取浅色（见下）。
-           'window_frame': '#bfc8d2',
-           # 弹层内部的分组线：菜单分隔线、弹窗里的 group rule。
-           # 浅色档与 border 同值（浅色外观是逐轮对截图调出来的，不动）；
-           # 深色档不能继续跟 border——border 是"卡片外轮廓"，比卡片底色还深一档，
-           # 压在深色卡面上等于没画（用户 2026-11-02 截图：菜单没分层）。
-           'divider': '#e3e8ed',
-           'hairline': '#dde3e7',
-           # 中性灰边框：设置页的卡片/输入框用它。带蓝调的 border 在整片白底上
-           # 会泛出一层冷色，排一列卡片时尤其明显（参考稿是纯中性灰）。
-           'line': '#e4e4e7',
-           'line_strong': '#d6d6da',
-           # 状态点用的鲜绿：positive 是"文字用的深绿"，压在白底上偏暗。
+           'border': '#e6e6e6',
+           'border_strong': '#d6d6d6',
+           # 窗口最外那一圈 1px 描边（`WindowBorder`）：纯中性灰，收住浅色窗缘。
+           'window_frame': '#c8c8c8',
+           # 弹层内部的分组线：菜单分隔线、弹窗里的 group rule，轻盈清晰。
+           'divider': '#e8e8e8',
+           'hairline': '#e8e8e8',
+           # 纯中性灰边框：设置页与表单卡片无蓝紫偏。
+           'line': '#e6e6e6',
+           'line_strong': '#d6d6d6',
+           # 状态点用的鲜绿。
            'live': '#22c55e',
-           # 「运行中」的行尾标记：参考图是青绿（不是纯绿），压在浅灰侧栏上
-           # 比 live 更容易和「已完成」的绿点区分。
-           'running': '#10c39c',
-           # 卡片里的「删除」：danger 是给确认弹窗用的深砖红，压在白卡片上发闷，
-           # 参考稿是一眼能认出的鲜红。
-           'danger_ink': '#ef4444',
-           # 内联面板的浅灰底：比 hover 更淡（#f5f5f7），白底页面上像一层薄雾，
-           # 不会把面板压成"另一块灰色控件"。
-           'wash': '#f5f5f7',
-           'ink': '#111827',
-           'ink_soft': '#4b5563',
+           # 「运行中」的行尾标记。
+           'running': '#10b994',
+           # 卡片里的「删除」鲜红。
+           'danger_ink': '#e5484d',
+           # 画布内卡片（工作台、插件、定时任务、设置卡等）的纯中性浅灰底：镜像深色主题的抬起卡面。
+           'wash': '#f7f7f7',
+           'ink': '#1a1a1a',
+           'ink_soft': '#484848',
            'muted': LIGHT_MUTED,
            'activity_ink': LIGHT_MUTED,
-           'activity_hover': '#111827',
-           'faint': '#9ca3af',
+           'activity_hover': '#1a1a1a',
+           'faint': '#969696',
            'accent': '#2563eb',
            'accent_strong': '#1d4ed8',
-           'accent_soft': '#e9effd',
+           'accent_soft': '#e8f0fe',
            'accent_ink': '#ffffff',
-           # 正文里的链接（网址 / 本地路径）：与 accent 同族，但比按钮的
-           # #2563eb 沉一档。回答里连着给出十条链接时，饱和蓝会把正文墨色
-           # 压成背景；这条蓝要能读成"可以点"，又不抢墨色。
-           'link': '#2f6fd0',
-           'positive': '#27845e',
-           'positive_soft': '#eaf5ef',
-           'warning': '#966d22',
-           'warning_soft': '#faf3e5',
-           'danger': '#c44750',
-           # 实心危险块（标题栏关闭钮悬停）用的深一档红：`danger` 还要当正文
-           # 颜色用，压在白/深底上都偏浅，单独给它一档实心色。
-           'danger_solid': '#c44750',
-           'danger_soft': '#fceff0',
-           'focus': '#737373',
-           'code_bg': '#ffffff',
-           'code_border': '#e3e8ed',
-           'code_ink': '#111827',
-           'inline_code': '#3f444b',
-           'inline_code_accent': '#3b66a0',
+           # 正文里的链接（网址 / 本地路径）。
+           'link': '#2b67cc',
+           'positive': '#228059',
+           'positive_soft': '#e8f5ee',
+           'warning': '#b45309',
+           'warning_soft': '#fdf3e2',
+           'danger': '#c83f4c',
+           # 实心危险块（标题栏关闭钮悬停）。
+           'danger_solid': '#c83f4c',
+           'danger_soft': '#fdeeef',
+           'focus': '#707070',
+           'code_bg': '#f7f7f7',
+           'code_border': '#e6e6e6',
+           'code_ink': '#1a1a1a',
+           'inline_code': '#383838',
+           'inline_code_accent': '#2f62ab',
            'shadow': '#000000',
            'white': '#ffffff',
-           'code_comment': '#626d80',
-           'code_key': '#d6336c',
-           'code_string': '#2e7d32',
-           'code_number': '#2e7d32',
-           'code_keyword': '#7951b0',
-           'code_method': '#225fa2',
-           'code_type': '#176779'},
+           'code_comment': '#6b7280',
+           'code_key': '#cc2f65',
+           'code_string': '#26732d',
+           'code_number': '#26732d',
+           'code_keyword': '#7448bf',
+           'code_method': '#205ca8',
+           'code_type': '#176678'},
  # 主界面背景按参考色样统一为中性深灰 RGB(20, 20, 20)。
  'dark': {'user_bg': '#2c2c2e', 'page': '#141414',
           'page_veil': '#141414',
@@ -885,6 +862,7 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
 _TEXT_DARK = {
     LIGHT_INK: DARK_INK,
     LIGHT_MUTED: DARK_MUTED,
+    "#747577": DARK_MUTED,
     LIGHT_ERROR: DARK_ERROR,
     "#e0602c": "#ff9256",
     "#17364f": "#e8eef5",
@@ -1208,13 +1186,21 @@ def _substitute_tokens(text: str, palette: dict[str, str]) -> str:
     先换 token、再做深色映射：token 的值本身是已设计好的深/浅字面量，不能再
     让历史映射规则"猜"一遍。浅色档因此也支持 token，而普通字面量仍原样返回。
     """
+    if "@" not in text:
+        return text
     return _TOKEN_NAME.sub(lambda match: palette.get(match.group(1), match.group(0)), text)
 
 
-def css(text: str) -> str:
-    """样式表字符串的主题化：语义 token、`rgba()` 与 `#rrggbb` 都过一遍。"""
-    if not _dark:
-        return _substitute_tokens(text, tokens())
+@lru_cache(maxsize=1024)
+def _substitute_light_tokens_cached(text: str) -> str:
+    return _substitute_tokens(text, DESIGN_TOKENS[LIGHT])
+
+
+@lru_cache(maxsize=1024)
+def _css_cached(dark: bool, animation_theme: bool, text: str) -> str:
+    palette = (ANIMATION_TOKENS if animation_theme else DESIGN_TOKENS)[DARK if dark else LIGHT]
+    if not dark:
+        return _substitute_tokens(text, palette)
 
     def rgba(match: re.Match) -> str:
         r, g, b = (int(match.group(i)) for i in (1, 2, 3))
@@ -1222,10 +1208,12 @@ def css(text: str) -> str:
         nr, ng, nb, na = _map(r, g, b, a)
         return f"rgb({nr},{ng},{nb})" if na >= 255 else f"rgba({nr},{ng},{nb},{na})"
 
+    palette_values = frozenset(palette.values()) if animation_theme else ()
+
     def hexcode(match: re.Match) -> str:
         raw = match.group(1)
         lower = "#" + raw.lower()
-        if _animation_theme and lower in tokens().values():
+        if animation_theme and lower in palette_values:
             return lower
         if lower in _TEXT_DARK:
             return _TEXT_DARK[lower]
@@ -1238,7 +1226,14 @@ def css(text: str) -> str:
 
     # Map legacy literals first. Semantic values (especially the blue animation
     # palette) are already designed colours and must never be mapped again.
-    return _substitute_tokens(_HEX.sub(hexcode, _RGBA.sub(rgba, text)), tokens())
+    return _substitute_tokens(_HEX.sub(hexcode, _RGBA.sub(rgba, text)), palette)
+
+
+def css(text: str) -> str:
+    """样式表字符串的主题化：语义 token、`rgba()` 与 `#rrggbb` 都过一遍。"""
+    if not text:
+        return text
+    return _css_cached(_dark, _animation_theme, text)
 
 
 # 样式表「模板」存在控件的动态属性上：主题切换时只要遍历一遍控件树，
@@ -1271,7 +1266,7 @@ def style_widget(widget, text: str, *, light: bool = False) -> None:
     widget.setProperty(STYLE_TEMPLATE_PROPERTY, text)
     widget.setProperty("_codepulseLightSurface", light)
     combined = (widget.property('_codepulseScopeStyle') or '') + text
-    rendered = _substitute_tokens(combined, DESIGN_TOKENS[LIGHT]) if light else css(combined)
+    rendered = _substitute_light_tokens_cached(combined) if light else css(combined)
     rendered = _scaled_for(widget, rendered)
     if widget.styleSheet() != rendered:
         widget.setStyleSheet(rendered)
@@ -1415,7 +1410,7 @@ def _refresh_widgets_inner(root, *, yield_ms, update_widgets, QApplication, QWid
                 template = widget.property(STYLE_TEMPLATE_PROPERTY)
                 if template:
                     combined = (widget.property('_codepulseScopeStyle') or '') + template
-                    rendered = (_substitute_tokens(combined, DESIGN_TOKENS[LIGHT])
+                    rendered = (_substitute_light_tokens_cached(combined)
                                 if widget.property("_codepulseLightSurface") else css(combined))
                     rendered = _scaled_for(widget, rendered)
                     if widget.styleSheet() != rendered:
@@ -1447,7 +1442,7 @@ def _refresh_widgets_inner(root, *, yield_ms, update_widgets, QApplication, QWid
         scoped = widget.property('_codepulseScopeStyle') or ''
         if template or scoped:
             combined = scoped + (template or '')
-            rendered = (_substitute_tokens(combined, DESIGN_TOKENS[LIGHT])
+            rendered = (_substitute_light_tokens_cached(combined)
                         if widget.property("_codepulseLightSurface") else css(combined))
             rendered = _scaled_for(widget, rendered)
             if widget.styleSheet() != rendered:

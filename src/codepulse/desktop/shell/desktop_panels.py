@@ -659,9 +659,9 @@ def _check_style() -> str:
 # 同一个 `light_field_sheet()`——免得各写一份、各自漂移。
 # 玻璃档（默认）留给主窗口里那些压在壁纸上的控件。
 LIGHT_FIELD_FILL = "#ffffff"
-LIGHT_FIELD_HOVER_BG = "#f7fafd"
+LIGHT_FIELD_HOVER_BG = "#f7f7f7"
 LIGHT_FIELD_INK = "#202124"
-LIGHT_FIELD_BORDER = "#d3dae2"
+LIGHT_FIELD_BORDER = "#dcdcdc"
 LIGHT_FIELD_BORDER_HOVER = "@border_strong"
 LIGHT_FIELD_BORDER_FOCUS = "@border"
 # 箭头复用滚动条那对三角（同一套视觉语言）。样式表里一写 `::drop-down`，

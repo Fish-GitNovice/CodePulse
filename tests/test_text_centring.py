@@ -23,25 +23,36 @@ def qapp():
 
 
 def test_visual_centre_shift_lands_the_ink_box_on_the_centre(qapp):
-    """修正量必须把字形外接矩形的中心挪到矩形中线上（误差 < 1px）。"""
+    """修正量必须把真实渲染出来的字形墨迹中心挪到容器中线上（误差 ≤ 1px）。"""
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor
     from codepulse.desktop.theme import desktop_typography as typography
     from codepulse.desktop.theme.desktop_ui import ui_font
 
     for size in (12, 13, 14, 15, 20, 34):
         for weight in (400, 500, 700):
             font = ui_font(size, weight)
-            metrics = QFontMetricsF(font)
-            glyphs = metrics.tightBoundingRect(TITLE)
-            height = 60.0
-            # AlignVCenter 把行盒放在矩形中心，基线因此落在这里。
-            baseline = height / 2 + (metrics.ascent() - metrics.descent()) / 2
-            ink_centre = baseline + (glyphs.top() + glyphs.bottom()) / 2
-            corrected = ink_centre - typography.visual_centre_shift(font)
-            assert corrected == pytest.approx(height / 2, abs=1.0), (size, weight)
+            dpr = 2.0
+            height = max(48.0, size * 2.5)
+            width = max(180.0, size * (len(TITLE) + 2))
+            image = QImage(round(width * dpr), round(height * dpr),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(dpr)
+            image.fill(Qt.GlobalColor.transparent)
+            with QPainter(image) as painter:
+                painter.setPen(QColor(255, 255, 255))
+                typography.draw_text_centred(
+                    painter, QRectF(0, 0, width, height), TITLE,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, font=font)
+            rows = [y for y in range(image.height())
+                    if any(image.pixelColor(x, y).alpha() > 48 for x in range(image.width()))]
+            assert rows, (size, weight)
+            ink_centre = (rows[0] + rows[-1] + 1) / 2.0 / dpr
+            assert ink_centre == pytest.approx(height / 2.0, abs=1.0), (size, weight)
 
 
 def test_shift_only_depends_on_the_font_never_on_the_text(qapp):
-    """同一字体下，纯汉字和带下伸部的拉丁文本位移必须一致。
+    """同一字体下，纯汉字和带下伸部的拉丁文本位移必须一致且具备稳定缓存。
 
     跟着文本内容算（用 tightBoundingRect）会让「g/p/y」比「你好」多上移一
     两像素，同一个列表里的行就高低不齐了。
@@ -50,12 +61,10 @@ def test_shift_only_depends_on_the_font_never_on_the_text(qapp):
     from codepulse.desktop.theme.desktop_ui import ui_font
 
     font = ui_font(14, 500)
-    assert typography.visual_centre_shift(font) == typography.visual_centre_shift(font)
-    metrics = QFontMetricsF(font)
-    if metrics.capHeight() <= 0:
-        pytest.skip("字体没有 cap height，走的是兜底分支")
-    assert typography.visual_centre_shift(font) == pytest.approx(
-        (metrics.ascent() - metrics.descent() - metrics.capHeight()) / 2)
+    first = typography.visual_centre_shift(font)
+    second = typography.visual_centre_shift(font)
+    assert first == second
+    assert first > 0.0
 
 
 def test_compact_conversation_row_centres_the_title_block(qapp, monkeypatch):

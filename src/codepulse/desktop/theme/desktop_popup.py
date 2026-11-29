@@ -36,7 +36,7 @@ def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=None
     """
     from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
     dpr = paint_device_ratio(painter)
-    resolved_peak = float((42.0 if theme.is_dark() else 18.0) if peak is None else peak)
+    resolved_peak = float((42.0 if theme.is_dark() else 26.0) if peak is None else peak)
     pad = int(ring)
     card = QRectF(pad, pad, surface.width(), surface.height())
     image = cached_overlay_pixmap(
@@ -507,12 +507,12 @@ class WhitePopup(QWidget):
         return popup_card_border()
 
 def popup_card_border() -> QColor:
-    """弹层统一描边色：全项目浮层卡面的极轻轮廓。
+    """弹层统一描边色：全项目浮层卡面的清晰轮廓。
 
-    浅色档取近乎 `#efefef` 的极细灰线（alpha 16），与参考稿一致，只勾出卡片
-    边界而不在白底上生出一条深灰黑框；深色档用微弱白边托起暗面边缘。
+    浅色档用克制的中性细边（alpha 34 ≈ #dddddd）配合高斯阴影托起白卡边界；
+    深色档用微弱白边托起暗面边缘。
     """
-    return QColor(255, 255, 255, 22) if theme.is_dark() else QColor(0, 0, 0, 16)
+    return QColor(255, 255, 255, 22) if theme.is_dark() else QColor(0, 0, 0, 22)
 
 
 def style_combo_popup(combo):

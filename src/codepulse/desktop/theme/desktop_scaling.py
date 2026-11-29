@@ -5,6 +5,7 @@ documents keep their absolute user-selected size, so they are never scaled twice
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
@@ -88,8 +89,15 @@ def _collect_active_widgets() -> list[QWidget]:
     return widgets
 
 
-def scaled_stylesheet(text):
+@lru_cache(maxsize=1024)
+def _scaled_stylesheet_cached(scale: float, text: str) -> str:
+    if not text or "font-size" not in text.lower():
+        return text
     return _FONT_SIZE.sub(lambda match: f"{match[1]}{typography.ui_px(float(match[2]))}{match[3]}", text)
+
+
+def scaled_stylesheet(text):
+    return _scaled_stylesheet_cached(typography.ui_scale(), text)
 
 
 def controller(app=None):
@@ -124,6 +132,8 @@ def render_for(widget, text: str) -> str:
 class TypographyController(QObject):
     def __init__(self, app):
         super().__init__(app)
+        self._app = app
+        self._filter_installed = True
         self.busy = False
         # 批量构造的嵌套计数：一段恢复流程里可能套着别的恢复流程，
         # 只有最外层结束时才做收尾刷新。
@@ -236,11 +246,14 @@ class TypographyController(QObject):
         FontChange，而一条消息里的样式表又会把事件级联给整棵子树。实测 30 条消息
         触发了 3150 次 ``_style``（真正要改样式：0 次）和 7680 次 ``_font``
         （真正要改字体：30 次）——这些调用每次都要复制一遍样式表字符串、读一遍
-        QFont，纯属白跑。挂起期间两件事都不做，收尾时按控件表走一遍同样的判定，
-        结果一致，事件量降两个数量级。
+        QFont，纯属白跑。挂起期间两件事都不做，且暂时摘掉应用级过滤器避免 C++→Python
+        的数十万次空转跨越，收尾时按控件表走一遍同样的判定，结果一致。
         """
         self._holds += 1
         self.busy = True
+        if self._holds == 1 and self._filter_installed and isValid(self._app):
+            self._app.removeEventFilter(self)
+            self._filter_installed = False
 
     def release(self, root=None, *, fonts=True, slicer=None) -> None:
         """结束挂起；最外层释放时对 ``root`` 子树补一遍样式与字号。
@@ -251,9 +264,14 @@ class TypographyController(QObject):
         self._holds = max(0, self._holds - 1)
         if self._holds:
             return
-        self.busy = False
-        if root is not None:
-            self.refresh_subtree(root, fonts=fonts, slicer=slicer)
+        try:
+            self.busy = False
+            if root is not None:
+                self.refresh_subtree(root, fonts=fonts, slicer=slicer)
+        finally:
+            if not self._filter_installed and isValid(self._app):
+                self._app.installEventFilter(self)
+                self._filter_installed = True
 
     def refresh_subtree(self, root, *, fonts=True, slicer=None) -> None:
         """把 ``root`` 及其后代按当前档位重新落一遍样式、字号与控制高度。

@@ -101,7 +101,7 @@ def _font(stack, size, weight, *, tracking=0.0, italic=False) -> QFont:
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(tracking))
     remember_font(font, size)
     _FONT_CACHE[key] = font
-    return font
+    return QFont(font)
 
 
 class KeyboardFocusMixin:
@@ -527,7 +527,7 @@ def _toast_shadow_layers(painter, card, radius, color):
     """Toast 投影与 `desktop_popup.paint_popup_shadow` 共用同一高斯衰减。"""
     theme.paint_gaussian_shadow_layers(
         painter, card, float(radius), 16.0,
-        42.0 if theme.is_dark() else 18.0, color=color,
+        42.0 if theme.is_dark() else 26.0, color=color,
     )
 
 
@@ -648,8 +648,8 @@ class StatusToast(QWidget):
                 self.rect().size(), paint_device_ratio(painter),
                 lambda p: _toast_shadow_layers(p, card, radius, shadow))
             painter.drawImage(QPointF(0, 0), image)
-            toast_border = theme.token("border") if theme.is_dark() else QColor(0, 0, 0, 16)
-            draw_paper(painter, card, radius=radius, fill=theme.token("canvas"),
+            toast_border = theme.token("border") if theme.is_dark() else QColor(0, 0, 0, 22)
+            draw_paper(painter, card, radius=radius, fill=theme.token("sheet"),
                        border=toast_border)
 
             center = QPointF(card.left() + 17, card.center().y())
