@@ -298,3 +298,23 @@ def test_startup_icon_generator_is_runnable():
     spec.loader.exec_module(module)
     assert hasattr(module, "render_base")
     assert hasattr(module, "OUT")
+
+
+def test_app_and_main_window_receive_codepulse_icon(app):
+    """任务栏与 Alt+Tab 缩略图栏必须加载 codepulse.ico，不得回退为系统空白窗图标。"""
+    from codepulse.desktop.desktop_glass import SilverDesktopApp
+    from codepulse.desktop.shell.desktop_launch import apply_app_icon, load_app_icon
+
+    icon = load_app_icon()
+    assert not icon.isNull(), "codepulse.ico 应加载为有效 QIcon"
+    sizes = {(s.width(), s.height()) for s in icon.availableSizes()}
+    assert (16, 16) in sizes and (32, 32) in sizes, f"应包含任务栏小尺寸帧，实际 {sizes}"
+
+    apply_app_icon(app)
+    assert not app.windowIcon().isNull()
+
+    window = SilverDesktopApp(Path(__file__).resolve().parents[1])
+    try:
+        assert not window.windowIcon().isNull(), "主窗口应显式设置窗口图标"
+    finally:
+        window.close()
