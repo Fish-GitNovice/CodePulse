@@ -709,15 +709,24 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         compose = QVBoxLayout(self.composer)
         compose.setContentsMargins(18, 14, 16, 11)
         compose.setSpacing(8)
-        self.edit_notice = QWidget()
+        self.edit_notice = QFrame()
+        self.edit_notice.setObjectName("editNotice")
         edit_row = QHBoxLayout(self.edit_notice)
-        edit_row.setContentsMargins(0, 0, 0, 0)
-        edit_row.addWidget(label("编辑消息", "muted"))
+        edit_row.setContentsMargins(2, 0, 0, 6)
+        edit_row.setSpacing(6)
+        self._edit_dot = QFrame(self.edit_notice)
+        self._edit_dot.setObjectName("editNoticeDot")
+        self._edit_dot.setFixedSize(6, 6)
+        edit_row.addWidget(self._edit_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        edit_row.addWidget(label("编辑消息", "muted"), 0, Qt.AlignmentFlag.AlignVCenter)
         edit_row.addStretch()
-        self.cancel_edit_button = button("取消", lambda: self._cancel_message_edit())
-        self.cancel_edit_button.setFixedHeight(26)
-        self.cancel_edit_button.setProperty("composerRounded", True)
-        edit_row.addWidget(self.cancel_edit_button)
+        self.cancel_edit_button = QPushButton("取消", self.edit_notice)
+        self.cancel_edit_button.setObjectName("cancelEdit")
+        self.cancel_edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_edit_button.setFixedHeight(22)
+        self.cancel_edit_button.setToolTip("取消编辑 · Esc")
+        self.cancel_edit_button.clicked.connect(lambda: self._cancel_message_edit())
+        edit_row.addWidget(self.cancel_edit_button, 0, Qt.AlignmentFlag.AlignVCenter)
         compose.addWidget(self.edit_notice)
         self.edit_notice.hide()
         compose.addWidget(self.attachment_strip)
@@ -3318,8 +3327,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if widget is not None:
                 theme.style_widget(widget, sheet)
 
+        style(getattr(self, "edit_notice", None),
+              "QFrame#editNotice { background: transparent; border: none;"
+              " border-bottom: 1px solid @border; }")
+        style(getattr(self, "_edit_dot", None),
+              "QFrame#editNoticeDot { background: @warning; border: none; border-radius: 3px; }")
         edit_muted = self.edit_notice.findChild(QLabel) if getattr(self, "edit_notice", None) else None
-        style(edit_muted, "QLabel { color: @muted; font-size:14px; border: none; }")
+        style(edit_muted, "QLabel { color: @muted; font-size: 12px; font-weight: 500; border: none; }")
+        style(getattr(self, "cancel_edit_button", None),
+              "QPushButton#cancelEdit { background: transparent; border: none;"
+              " border-radius: 6px; color: @muted; font-size: 12px; padding: 0 8px; }"
+              " QPushButton#cancelEdit:hover { background: @hover; color: @ink; }")
         self._apply_input_surface_style()
         style(self.plan_badge,
               "QLabel { color: @warning; background: @warning_soft;"
@@ -4905,6 +4923,58 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         for delay in (0, 40):
             QTimer.singleShot(delay, editor, lambda: editor.verticalScrollBar().setValue(0))
 
+    def _changes_since_message(self, history_index: int) -> tuple[int | None, list[tuple[str, int, int]]]:
+        """查找某条用户消息对应的检查点及其之后产生的文件改动 `(rel_path, added, removed)`。"""
+        history = getattr(self, "file_history", None)
+        snapshots = list(getattr(history, "snapshots", [])) if history is not None else []
+        if not snapshots:
+            return None, []
+        snap_idx = None
+        fallback_idx = None
+        for idx, snap in enumerate(snapshots):
+            try:
+                count = len(snap.messages)
+            except Exception:
+                continue
+            if count == history_index:
+                snap_idx = idx
+                break
+            if count == history_index + 1 and fallback_idx is None:
+                fallback_idx = idx
+        if snap_idx is None:
+            snap_idx = fallback_idx
+        if snap_idx is None:
+            return None, []
+        backups = getattr(snapshots[snap_idx], "backups", None) or {}
+        if not backups:
+            return snap_idx, []
+        import difflib
+        changed: list[tuple[str, int, int]] = []
+        for rel_path, backup_name in backups.items():
+            before = self._backup_text(history, backup_name)
+            target = self.project / rel_path
+            after = ""
+            if target.is_file():
+                try:
+                    after = target.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    after = ""
+            if before == after:
+                continue
+            added = removed = 0
+            b_lines = before.splitlines()
+            a_lines = after.splitlines()
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b_lines, a_lines).get_opcodes():
+                if tag == "insert":
+                    added += j2 - j1
+                elif tag == "delete":
+                    removed += i2 - i1
+                elif tag == "replace":
+                    removed += i2 - i1
+                    added += j2 - j1
+            changed.append((rel_path, added, removed))
+        return snap_idx, changed
+
     def _edit_message(self, message):
         pending = getattr(message, 'pending_message', None)
         if pending is not None:
@@ -4912,17 +4982,66 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._edit_pending_message(pending)
             return
         index = message.history_index
-        if self.busy or message.role != "user" or index is None or not 0 <= index < len(self.conversation.history):
+        if message.role != "user" or index is None or not 0 <= index < len(self.conversation.history):
             return
+        if self.busy:
+            self.stop()
+        target_msg = self.conversation.history[index]
+        target_content = target_msg.content
+        target_images = list(target_msg.images)
+
+        snap_idx, changed_files = self._changes_since_message(index)
+        if snap_idx is not None and changed_files:
+            from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
+            dialog = UndoConfirmDialog(self, changed_files)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            if dialog.restore_files():
+                try:
+                    changes, messages = self.file_history.rewind(snap_idx, restore_files=True)
+                except (OSError, ValueError) as exc:
+                    self._set_status(f"还原文件失败：{exc}")
+                    return
+                self._editing_message = None
+                self.edit_notice.hide()
+                self.conversation.replace_messages(messages)
+                self._render_conversation()
+                self._set_chat_mode(bool(messages))
+                ring = getattr(self, "context_ring", None)
+                if ring is not None:
+                    ring.refresh()
+                workspace = getattr(self, "file_workspace", None)
+                if workspace is not None and hasattr(workspace, "refresh_changes"):
+                    try:
+                        workspace.refresh_changes()
+                    except Exception:
+                        pass
+                if self.session_id is not None:
+                    try:
+                        self.session_controller.save()
+                    except (OSError, ValueError):
+                        pass
+                self.input.setPlainText(target_content)
+                self._attached_files = {}
+                self._attached_images = {f"history:{i}": image for i, image in enumerate(target_images)}
+                self._refresh_attachments()
+                self._layout_stage()
+                self.input.setFocus()
+                self.input.moveCursor(self.input.textCursor().MoveOperation.End)
+                self._edit_view_from_top()
+                if changes:
+                    self._set_status(f"已撤回并还原 {len(changes)} 个文件")
+                return
+
         if self._editing_message is None:
             self._edit_draft = self.input.toPlainText()
             self._edit_attachments = (dict(self._attached_files), dict(self._attached_images))
         self._editing_message = message
         # Historical rows may show a short preview. Edit the original message,
         # rather than the text currently laid out in its widget.
-        self.input.setPlainText(self.conversation.history[index].content)
+        self.input.setPlainText(target_content)
         self._attached_files = {}
-        self._attached_images = {f"history:{i}": image for i, image in enumerate(self.conversation.history[index].images)}
+        self._attached_images = {f"history:{i}": image for i, image in enumerate(target_images)}
         self._refresh_attachments()
         self.edit_notice.show()
         self._layout_stage()
