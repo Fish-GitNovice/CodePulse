@@ -10,6 +10,8 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 from PySide6.QtGui import QImageReader
 from shiboken6 import isValid
 from codepulse.document_text import DOCUMENT_SUFFIXES, read_document
+from codepulse.tool.search import IGNORED_DIRS
+from codepulse.tool.search_cache import FileListCache
 
 TEXT_LIMIT = 2_000_000
 SEARCH_LIMIT = 500
@@ -19,7 +21,8 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"}
 VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".m4v"}
 # 真能内嵌播放的那几种（和图标判据分开：.mov/.m4v 只是长得像视频）。
 INLINE_VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv"}
-SEARCH_SKIP = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache"}
+SEARCH_SKIP = IGNORED_DIRS
+_WORKSPACE_FILE_CACHE = FileListCache(ttl=2.0)
 
 
 class JobSignals(QObject):
@@ -97,21 +100,22 @@ def read_preview(path, cancelled):
             "truncated": len(raw) > TEXT_LIMIT}
 
 
-def search_files(root, query, cancelled):
-    """Search relative paths without following symlinks or walking dependency caches."""
-    root = Path(root)
-    found, pending, visited = [], [root], 0
-    while pending and len(found) < SEARCH_LIMIT and visited < 50_000:
+def _walk_workspace_files(root: Path, cancelled, state: dict[str, bool]):
+    pending, visited = [root], 0
+    while pending and visited < 50_000:
         if cancelled.is_set():
-            return [], False
+            state["aborted"] = True
+            return
         directory = pending.pop()
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     if cancelled.is_set():
-                        return [], False
+                        state["aborted"] = True
+                        return
                     visited += 1
                     if visited >= 50_000:
+                        state["truncated"] = True
                         break
                     if entry.is_symlink():
                         continue
@@ -119,13 +123,39 @@ def search_files(root, query, cancelled):
                     if entry.is_dir(follow_symlinks=False):
                         if entry.name not in SEARCH_SKIP:
                             pending.append(path)
-                    elif entry.is_file(follow_symlinks=False) and query in path.relative_to(root).as_posix().casefold():
-                        found.append(path)
-                        if len(found) >= SEARCH_LIMIT:
-                            break
+                    elif entry.is_file(follow_symlinks=False):
+                        yield path
         except OSError:
             continue
-    return sorted(found, key=lambda p: p.as_posix().casefold()), bool(pending) or len(found) >= SEARCH_LIMIT or visited >= 50_000
+    if pending:
+        state["truncated"] = True
+
+
+def search_files(root, query, cancelled):
+    """Search relative paths using bounded FileListCache without following symlinks."""
+    root = Path(root).resolve()
+    state = {"aborted": False, "truncated": False}
+    found = []
+    # 只在完整扫描未截断时写入缓存（FileListCache 依靠 _Stamp 保证 mtime 一致性）；
+    # 若本次中途取消则不返回残留结果。
+    for path, _from_cache in _WORKSPACE_FILE_CACHE.stream(
+        root,
+        lambda r: _walk_workspace_files(r, cancelled, state),
+        ignored=SEARCH_SKIP,
+        limit=50_000,
+    ):
+        if cancelled.is_set() or state["aborted"]:
+            return [], False
+        try:
+            rel = path.relative_to(root).as_posix().casefold()
+        except ValueError:
+            continue
+        if query in rel:
+            found.append(path)
+            if len(found) >= SEARCH_LIMIT:
+                state["truncated"] = True
+                break
+    return sorted(found, key=lambda p: p.as_posix().casefold()), state["truncated"]
 
 
 def session_changes(project, session_id, cancelled, cache=None):

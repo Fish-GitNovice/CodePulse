@@ -262,6 +262,8 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, indent=1))
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(Path(temp_name), path)
     finally:
         Path(temp_name).unlink(missing_ok=True)
@@ -1349,6 +1351,15 @@ def _live_meta(cwd: str, session_id: str, messages) -> SessionMeta:
         preview=preview))
 
 
+def _stat_fingerprint(path: str | Path) -> tuple[int, int, int] | None:
+    """Path-string fast path matching `_file_fingerprint` without extra Path construction."""
+    try:
+        stat_result = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return stat_result.st_mtime_ns, stat_result.st_ctime_ns, stat_result.st_size
+
+
 def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[SessionMeta]:
     """列出**本客户端**在当前项目下的会话，updated_at 从新到旧；坏文件静默跳过。
 
@@ -1360,34 +1371,60 @@ def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[Sess
     ``sessions/desktop/``，两端的记录因此互不出现。
     """
     directory = sessions_dir(cwd)
-    if not directory.exists():
+    try:
+        scanner = os.scandir(directory)
+    except (FileNotFoundError, NotADirectoryError, OSError):
         return []
+    session_dirs: list[tuple[str, str]] = []
+    legacy_files: dict[str, tuple[str, tuple[int, int, int] | None]] = {}
+    with scanner:
+        for entry in scanner:
+            name = entry.name
+            try:
+                if entry.is_dir():
+                    session_dirs.append((name, entry.path))
+                elif name.endswith(".json") and entry.is_file():
+                    stem = name[:-5]
+                    try:
+                        st = entry.stat()
+                        fp: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                    except OSError:
+                        fp = None
+                    legacy_files[stem] = (entry.path, fp)
+            except OSError:
+                continue
     metas: list[SessionMeta] = []
-    for path in directory.glob("*/conversation.jsonl"):
+    for session_id, dir_path in session_dirs:
+        archive_str = os.path.join(dir_path, "conversation.jsonl")
         try:
-            session_id = path.parent.name
+            archive_fp = _stat_fingerprint(archive_str)
+            if archive_fp is None:
+                continue
             messages = live.get(session_id) if live else None
+            meta_str = os.path.join(dir_path, "metadata.json")
+            meta_fp: tuple[int, int, int] | None = None
             if messages is not None:
                 meta = _live_meta(cwd, session_id, messages)
             else:
-                fingerprint = (
-                    _file_fingerprint(path),
-                    _file_fingerprint(path.with_name("metadata.json")),
-                    _file_fingerprint(directory / f"{session_id}.json"),
+                meta_fp = _stat_fingerprint(meta_str)
+                legacy_entry = legacy_files.get(session_id)
+                legacy_fp = legacy_entry[1] if legacy_entry is not None else None
+                fingerprint = (archive_fp, meta_fp, legacy_fp)
+                meta = _remember_meta(
+                    cwd, session_id, replace(_listed_jsonl_meta(Path(archive_str), session_id, fingerprint))
                 )
-                meta = _remember_meta(cwd, session_id, replace(_listed_jsonl_meta(path, session_id, fingerprint)))
-            if meta.message_count or meta.explicitly_created or _read_title_override(path.with_name("metadata.json")):
+            if meta.message_count or meta.explicitly_created or (
+                (messages is not None or meta_fp is not None) and _read_title_override(Path(meta_str))
+            ):
                 metas.append(meta)
         except (OSError, ValueError):
             continue
     jsonl_ids = {m.session_id for m in metas}
-    for path in directory.glob("*.json"):
-        if path.stem in jsonl_ids:
+    for stem, (legacy_path_str, fingerprint) in legacy_files.items():
+        if stem in jsonl_ids or fingerprint is None:
             continue
         try:
-            fingerprint = _file_fingerprint(path)
-            if fingerprint is not None:
-                metas.append(replace(_listed_legacy_meta(path, fingerprint)))
+            metas.append(replace(_listed_legacy_meta(Path(legacy_path_str), fingerprint)))
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
             continue
     metas.sort(key=lambda m: m.updated_at, reverse=True)

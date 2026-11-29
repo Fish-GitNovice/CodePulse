@@ -1,6 +1,7 @@
 """Coalesced background extraction; never modifies the live conversation."""
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
 import logging
@@ -57,7 +58,7 @@ class MemoryExtractor:
     async def _extract_once(self, context: str) -> list[str]:
         if self.provider is None:
             return []
-        notes = self.manager.load_all()
+        notes = await asyncio.to_thread(self.manager.load_all)
         manifest = [{"level": n.scope, "filename": n.path.name, "type": n.type, "title": n.name, "description": n.description} for n in notes]
         payload = "现有记忆清单：\n" + json.dumps(manifest, ensure_ascii=False) + "\n近期对话数据：\n" + context
         request = Request(messages=[Message("user", payload)], tools=[], system=System(stable=MEMORY_UPDATE_SYSTEM_PROMPT))
@@ -140,4 +141,4 @@ class MemoryExtractor:
             if previous_position > position:
                 continue
             ordered.append(action)
-        return self.manager.apply(ordered)
+        return await asyncio.to_thread(self.manager.apply, ordered)

@@ -56,6 +56,7 @@ class ExecutionJournal:
         from .checkpoint_store import MessageStore
         self.messages = MessageStore(self.path.parent / 'execution-history')
         self._prefixes = {}
+        self._last_prefix = ([], [])
         with self.connect() as db:
             db.executescript('''
                 PRAGMA journal_mode=WAL;
@@ -105,7 +106,7 @@ class ExecutionJournal:
 
     def _messages(self, run_id, messages):
         from .sessions import _message_to_dict
-        previous, tails = self._prefixes.get(run_id, ([], []))
+        previous, tails = self._prefixes.get(run_id, self._last_prefix)
         common = 0
         # Conversation messages are immutable after append; recheck the final
         # shared entry in case a caller amended the most recent message.
@@ -116,7 +117,9 @@ class ExecutionJournal:
         for message in messages[common:]:
             parent = self.messages._put({'parent': parent, 'message': self.messages._put(_message_to_dict(message))})
             tails.append(parent)
-        self._prefixes[run_id] = (list(messages), tails)
+        snapshot = (list(messages), tails)
+        self._prefixes[run_id] = snapshot
+        self._last_prefix = snapshot
         return encoded({'tail': parent})
 
     def checkpoint(self, run_id, messages, *, status='running', report=None):

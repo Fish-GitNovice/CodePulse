@@ -181,7 +181,7 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | Non
         return None
 
 
-def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[list[Message], int]:
+def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_mutations: bool = True) -> tuple[list[Message], int]:
     """Read-only projection: clone only messages/blocks whose content changes.
 
     Unchanged protocol items, signatures and images are shared, never mutated.
@@ -227,7 +227,8 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
                     continue
                 else:
                     replacement = _spill(block.content, block.tool_use_id, runtime)
-                if replacement is None:
+                if replacement is None or len(replacement) >= size:
+                    ledger.seen_ids.add(block.tool_use_id)
                     continue
                 blocks[block_index] = replace(block, content=replacement)
                 ledger.replacements[block.tool_use_id] = replacement
@@ -236,8 +237,9 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
                 spilled += 1
             if any(old is not new for old, new in zip(message.tool_results, blocks)):
                 result[message_index] = replace(message, tool_results=blocks)
-        result = _elide_write_payloads(result)
-        result = _elide_edit_payloads(result)
+        if elide_mutations:
+            result = _elide_write_payloads(result)
+            result = _elide_edit_payloads(result)
         result = _elide_stale_tool_images(result)
     return result, spilled
 

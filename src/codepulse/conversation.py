@@ -24,6 +24,7 @@ from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlo
 
 # CJK 统一表意文字、扩展 A、日文假名、韩文谚文、CJK 标点与全角符号。
 _CJK_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]")
+_CJK_RUN_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
 
 
 def text_units(text: str) -> int:
@@ -36,7 +37,9 @@ def text_units(text: str) -> int:
     """
     if not text:
         return 0
-    cjk = len(_CJK_RE.findall(text))
+    if text.isascii():
+        return len(text) * 2 // 7
+    cjk = len(text) - len(_CJK_RUN_RE.sub("", text))
     return cjk + (len(text) - cjk) * 2 // 7
 
 
@@ -104,6 +107,8 @@ class Conversation:
     _units: int = field(default=0, repr=False, compare=False)
     _units_count: int = field(default=0, repr=False, compare=False)
     _units_list: int = field(default=0, repr=False, compare=False)
+    _unit_by_id: dict[int, tuple[Message, int]] = field(default_factory=dict, repr=False, compare=False)
+    _extra_unit_by_id: dict[int, tuple[Message, int]] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_messages(cls, messages: list[Message], on_append=None, on_replace=None) -> "Conversation":
@@ -130,8 +135,10 @@ class Conversation:
         # Persist before publishing the message to the in-memory history.
         self._notify(self.on_append, message)
         if self._units_list == id(self.history) and self._units_count == len(self.history):
-            self._units += _message_units(message)
+            msg_units = _message_units(message)
+            self._units += msg_units
             self._units_count += 1
+            self._unit_by_id[id(message)] = (message, msg_units)
         self.history.append(message)
 
     def units(self) -> int:
@@ -143,10 +150,40 @@ class Conversation:
         """
         history = self.history
         if self._units_list != id(history) or self._units_count != len(history):
-            self._units = sum(_message_units(m) for m in history)
+            by_id: dict[int, tuple[Message, int]] = {}
+            total = 0
+            for m in history:
+                u = _message_units(m)
+                total += u
+                by_id[id(m)] = (m, u)
+            self._units = total
+            self._unit_by_id = by_id
             self._units_list = id(history)
             self._units_count = len(history)
         return self._units
+
+    def _sum_units(self, messages: list[Message]) -> int:
+        """按消息对象身份复用增量缓存，避免投影列表（大部分消息与历史共享）每轮全量重算。"""
+        self.units()
+        by_id = self._unit_by_id
+        extra = self._extra_unit_by_id
+        total = 0
+        for m in messages:
+            key = id(m)
+            entry = by_id.get(key)
+            if entry is not None and entry[0] is m:
+                total += entry[1]
+                continue
+            cached = extra.get(key)
+            if cached is not None and cached[0] is m:
+                total += cached[1]
+                continue
+            u = _message_units(m)
+            if len(extra) >= 512:
+                extra.clear()
+            extra[key] = (m, u)
+            total += u
+        return total
 
     def add_assistant(
         self,
@@ -206,13 +243,13 @@ class Conversation:
         """
         self._anchor_input_tokens = input_tokens + output_tokens + (0 if input_includes_cache else cache_read + cache_creation)
         self._anchor_units = (self.units() if messages is None
-                              else sum(_message_units(m) for m in messages))
+                              else self._sum_units(messages))
         self._anchor_overhead_tokens = request_overhead_tokens
 
     def estimate_tokens(self, messages: list[Message] | None = None, *, overhead_tokens: int | None = None) -> int:
         """按真实 usage 锚点和估算单位变化推算当前请求的上下文量。"""
         units = (self.units() if messages is None
-                 else sum(_message_units(m) for m in messages))
+                 else self._sum_units(messages))
         if self._anchor_input_tokens is None:
             estimate = units
             previous_overhead = 0
@@ -238,7 +275,14 @@ class Conversation:
         # 而这"下一次"通常就是压缩刚结束时上下文环在 GUI 线程上刷新那一次——压缩
         # 恰好只在上下文快满时发生，正是最不该额外卡一下的时刻。就地称一遍：
         # 调用方（压缩、删掉最后一轮）本来就不是绘制路径，代价也从那条路径上消失了。
-        self._units = sum(_message_units(m) for m in self.history)
+        by_id: dict[int, tuple[Message, int]] = {}
+        total = 0
+        for m in self.history:
+            u = _message_units(m)
+            total += u
+            by_id[id(m)] = (m, u)
+        self._units = total
+        self._unit_by_id = by_id
         self._units_list = id(self.history)
         self._units_count = len(self.history)
         self._anchor_input_tokens = None

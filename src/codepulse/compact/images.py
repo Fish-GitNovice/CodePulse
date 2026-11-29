@@ -133,8 +133,9 @@ def archive_images(messages: list[Message], runtime: SessionRuntime, history_pat
         images.extend((result.image, 'tool_result', result.tool_use_id)
                       for result in message.tool_results if result.image is not None)
         for image, source, call_id in images:
-            written = _write_image_file(directory, image, require_magic=False)
-            assert written is not None
+            written = _write_image_file(directory, image, require_magic=True)
+            if written is None:
+                continue
             identity, path = written
             key = identity, image.name, source
             if key in known:

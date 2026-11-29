@@ -37,6 +37,7 @@ class SessionController:
         self._synced_with_archive = False
         self.persistence_error = None
         self._file_history_lock = threading.Lock()
+        self._journals = {}
         self._conversation = Conversation()
         self.bind(self.project, self._conversation)
 
@@ -262,7 +263,12 @@ class SessionController:
                                         context_runtime=self.runtime, file_history=self.file_history, **options)
         agent.turn_id = self.turn_id
         from ..execution import ExecutionJournal
-        agent.execution_journal = ExecutionJournal(getattr(agent, 'cwd', registry.cwd))
+        journal_root = str(Path(getattr(agent, 'cwd', registry.cwd)).resolve())
+        journal = self._journals.get(journal_root)
+        if journal is None:
+            journal = ExecutionJournal(journal_root)
+            self._journals[journal_root] = journal
+        agent.execution_journal = journal
         return agent
 
     def close(self):

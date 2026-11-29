@@ -12,7 +12,7 @@ from typing import Any
 
 from ..conversation import Conversation
 from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallStart, ToolCallComplete, stream_request
-from ..llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError
+from ..llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
 from .const import (
     RECENT_MESSAGE_MINIMUM,
     RECENT_TOKEN_MINIMUM,
@@ -54,14 +54,23 @@ def keep_start(messages: list[Message]) -> int:
         start -= 1
         units += message_units(messages[start])
     # Tool results may span several messages; include the owning assistant.
+    owner_of: dict[str, int] = {}
+    for idx, m in enumerate(messages[:start]):
+        for u in m.tool_uses:
+            if u.tool_use_id and u.tool_use_id not in owner_of:
+                owner_of[u.tool_use_id] = idx
+    result_ids = {r.tool_use_id for m in messages[start:] for r in m.tool_results}
+    owned = {u.tool_use_id for m in messages[start:] for u in m.tool_uses}
     while start > 0:
-        result_ids = {r.tool_use_id for m in messages[start:] for r in m.tool_results}
-        owned = {u.tool_use_id for m in messages[start:] for u in m.tool_uses}
         missing = result_ids - owned
-        owners = [i for i, m in enumerate(messages[:start]) if any(u.tool_use_id in missing for u in m.tool_uses)]
+        owners = [owner_of[tid] for tid in missing if tid in owner_of]
         if not owners:
             break
-        start = min(owners)
+        new_start = min(owners)
+        for m in messages[new_start:start]:
+            result_ids.update(r.tool_use_id for r in m.tool_results)
+            owned.update(u.tool_use_id for u in m.tool_uses)
+        start = new_start
     return start
 
 
@@ -153,14 +162,26 @@ class ContextManager:
             budget = min(budget + reserve, max(SUMMARY_MIN_OUTPUT, window // 2))
         return min(budget, max(1, window // 2))
 
+    def _should_elide_mutations(self, conv: Conversation) -> bool:
+        """低上下文压力时保留历史 write/edit 原文以维持 Prompt Cache 前缀命中；
+        达到自动压缩阈值一半后开启并粘滞保持，避免反复翻转打碎缓存。"""
+        with self.runtime.replacements.lock:
+            if self.runtime.replacements.mutations_elided:
+                return True
+            if conv.estimate_tokens() >= self.auto_threshold // 2:
+                self.runtime.replacements.mutations_elided = True
+                return True
+            return False
+
     def prepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
-        return offload_and_snip(conv.messages(), self.runtime)
+        return offload_and_snip(conv.messages(), self.runtime, elide_mutations=self._should_elide_mutations(conv))
 
     async def aprepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
         # Spilling large tool results must not block cancellation or other
         # conversations sharing the worker loop.
         messages = conv.messages()
-        return await asyncio.to_thread(offload_and_snip, messages, self.runtime)
+        elide = self._should_elide_mutations(conv)
+        return await asyncio.to_thread(offload_and_snip, messages, self.runtime, elide_mutations=elide)
 
     def should_auto_compact(self, conv: Conversation, messages: list[Message]) -> bool:
         return bool(messages) and not self.runtime.auto_compact.tripped() and conv.estimate_tokens(messages) >= self.auto_threshold
@@ -272,8 +293,13 @@ class ContextManager:
                 # Rendered transcript fragments are data, not protocol messages.
                 middle = len(text) // 2
                 left, right = [text[:middle]], [text[middle:]]
-            a = await summarize(left, depth + 1)
-            b = await summarize(right, depth + 1)
+            if error is None:
+                # 正常超预算拆分：两半均预期成功，并发摘要缩短压缩耗时。
+                a, b = await asyncio.gather(summarize(left, depth + 1), summarize(right, depth + 1))
+            else:
+                # 异常（超限/截断）降级二分：左半段先试探，失败立即短路避免浪费右半段请求。
+                a = await summarize(left, depth + 1)
+                b = await summarize(right, depth + 1)
             combined = '## 历史前半段摘要\n' + a + '\n\n## 历史后半段摘要\n' + b
             if text_units(combined) <= self.summary_output_budget:
                 return combined
@@ -295,9 +321,11 @@ class ContextManager:
         async with self.runtime.compact_lock:
             if reason == "auto" and self.runtime.auto_compact.tripped():
                 return False
-            source = deepcopy(conv.messages() if messages is None else messages)
+            raw_history = await asyncio.to_thread(deepcopy, conv.messages())
+            source = raw_history if messages is None else await asyncio.to_thread(deepcopy, messages)
             if not source:
                 return False
+            raw_source = raw_history if len(raw_history) == len(source) else source
             start = keep_start(source)
             if start == 0:
                 # The complete active turn is required evidence. A summary
@@ -312,7 +340,7 @@ class ContextManager:
             active = next((i for i in range(len(source) - 1, -1, -1)
                            if source[i].role == 'user' and not source[i].tool_results
                            and not _is_summary_message(source[i])), None)
-            anchors = [source[active]] if active is not None and active < start else []
+            anchors = [raw_source[active]] if active is not None and active < start else []
             prefix = [m for i, m in enumerate(source[:start]) if not anchors or i != active]
             if not prefix:
                 if reason == "auto":
@@ -323,10 +351,14 @@ class ContextManager:
                 # The recent tail is already retained verbatim. Summarizing it
                 # again increases latency and can duplicate it in every summary.
                 summary = await self.request_summary(prefix)
-                attachment = build_recovery_attachment(self.runtime.recovery, tool_defs)
-                kept = anchors + source[start:]
-                after_chars = len(summary) + len(attachment) + sum(message_chars(m) for m in kept)
-                before_chars = sum(message_chars(m) for m in conv.messages())
+                def _measure_compacted() -> tuple[str, list[Message], int, int]:
+                    att = build_recovery_attachment(self.runtime.recovery, tool_defs)
+                    k = anchors + raw_source[start:]
+                    after_c = len(summary) + len(att) + sum(message_chars(m) for m in k)
+                    before_c = sum(message_chars(m) for m in raw_history)
+                    return att, k, after_c, before_c
+
+                attachment, kept, after_chars, before_chars = await asyncio.to_thread(_measure_compacted)
                 # Reject a summary that does not shrink the retained prefix.
                 # Emergency retries are checked against the final input budget
                 # by Agent; the original user anchor remains whole on every path.
@@ -342,7 +374,6 @@ class ContextManager:
                     return False
                 # Keep an exact local archive before replacing the raw history.
                 # Failure to preserve it must leave the conversation unchanged.
-                raw_history = conv.messages()
                 def archive() -> tuple[str, str]:
                     archive_data = json.dumps([asdict(m) for m in raw_history], ensure_ascii=False, indent=2)
                     directory = self.runtime.session_dir / "compactions"
@@ -357,18 +388,24 @@ class ContextManager:
                     f'<context-summary>\n{summary}\n</context-summary>\n\n{attachment}'
                     f'\n\n压缩前的完整历史归档：{archive_path}'),
                     created_at=time.time())
-                after_chars = message_chars(replacement) + sum(message_chars(m) for m in kept)
+                after_chars = await asyncio.to_thread(
+                    lambda: message_chars(replacement) + sum(message_chars(m) for m in kept)
+                )
                 if reason != 'emergency' and after_chars >= before_chars:
                     if reason == 'auto':
                         self.runtime.auto_compact.failed()
                     self.last_error = '包含图片恢复索引的摘要不小于原上下文，已保留原始会话'
                     return False
+                await asyncio.to_thread(conv.replace_messages, [replacement] + kept)
             except Exception as exc:
-                if reason == "auto":
+                # 限流/网络/超时等瞬态上游故障不应计入自动压缩熔断计数，
+                # 否则中转站连续 3 次 429 会永久关闭整场会话的自动压缩。
+                if reason == "auto" and not isinstance(exc, (RateLimitError, NetworkError, UpstreamError, TimeoutError)):
                     self.runtime.auto_compact.failed()
                 self.last_error = str(exc)
                 raise ContextCompactionError(f"上下文压缩失败：{exc}") from exc
-            conv.replace_messages([replacement] + kept)
+            with self.runtime.replacements.lock:
+                self.runtime.replacements.mutations_elided = False
             self.runtime.auto_compact.succeeded()
             self.last_error = ""
             return True

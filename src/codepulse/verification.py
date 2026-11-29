@@ -187,6 +187,8 @@ class CompletionTracker:
         self.checks = []
         self.unverified_artifacts = {}
         self.position = 0
+        self._version = 0
+        self._assessment_cache = None
 
     def observe(self, call, result, *, read_only):
         if result.code == 'user_steering_pending':
@@ -252,7 +254,22 @@ class CompletionTracker:
                 self.unverified_artifacts[key[1]] = {'path': key[1], **verification}
             self.checks.append({**verification, 'position': self.position})
 
+    def _state_key(self):
+        ui = self.ui
+        return (
+            self._version, self.position, len(self.checks), len(self.unverified_artifacts),
+            ui.active, ui.game, ui.graphics, ui.recreate, ui.changed,
+            ui.position, ui.revision, ui.tested_revision,
+            len(ui.screenshots), len(ui.viewed), len(ui.visual_issues),
+            len(ui.visual_failures), ui.recovery_attempts, ui.metrics_ready,
+            ui.visual_tools, len(ui.reference_images), len(ui.discovered_references),
+        )
+
     def assessment(self):
+        key = self._state_key()
+        cached = self._assessment_cache
+        if cached is not None and cached[0] == key:
+            return dict(cached[1])
         operations = list(self.operations.values())
         failures = [op for op in operations if op['failed']]
         explicit = bool(self.checks) and self.checks[-1].get('status') == 'passed'
@@ -317,13 +334,15 @@ class CompletionTracker:
               and check.get('kind') in {'file', 'file_contains', 'json_value', 'presentation'})]))
         delivery = ({'artifacts': artifacts, 'verified_operations': verified}
                     if operations or self.checks or self.unverified_artifacts else {})
-        return {'status': status, 'checks': self.checks[-20:], 'failed_operations': failures,
-                'delivery': delivery,
-                'ui_quality': ui,
-                'unverified_operations': unchecked,
-                'unverified_artifacts': list(self.unverified_artifacts.values()),
-                'scope': 'explicit_checks' if explicit else 'observed_tool_results',
-                'not_checked': ['未声明的业务要求和内容正确性不会因模型结束回复而自动通过', *ui['missing']]}
+        result = {'status': status, 'checks': self.checks[-20:], 'failed_operations': failures,
+                  'delivery': delivery,
+                  'ui_quality': ui,
+                  'unverified_operations': unchecked,
+                  'unverified_artifacts': list(self.unverified_artifacts.values()),
+                  'scope': 'explicit_checks' if explicit else 'observed_tool_results',
+                  'not_checked': ['未声明的业务要求和内容正确性不会因模型结束回复而自动通过', *ui['missing']]}
+        self._assessment_cache = (key, result)
+        return dict(result)
 
     def _condition_key(self, check: dict) -> str:
         evidence = check.get('evidence', {})
@@ -356,6 +375,8 @@ class CompletionTracker:
             self.ui.tested_revision = -1
             self.ui.viewed.clear()
             self.ui.screenshots.clear()
+        self._version += 1
+        self._assessment_cache = None
 
     def reminder(self):
         """Bounded factual context for the next tool continuation, never a new goal."""

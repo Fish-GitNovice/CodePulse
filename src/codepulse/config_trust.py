@@ -149,8 +149,20 @@ def forget_project(path: str | Path | None, project_root: str | Path) -> None:
     target = Path(path) if path is not None else default_path()
     trust = load_trust(target)
     if trust.pop(str(Path(project_root).resolve()), None) is not None:
-        target.write_text(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True),
-                          encoding="utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                             prefix="config-trust-", suffix=".tmp",
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True))
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(target)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 def sanitize(data: Any, *, approved=()) -> tuple[Any, list[str]]:

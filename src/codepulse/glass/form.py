@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+
 from PySide6.QtCore import QByteArray, QEvent, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
@@ -41,8 +43,12 @@ BUTTON_HEIGHT = 32
 ACTION_RADIUS = 9
 
 
+_GLYPH_CACHE: OrderedDict[tuple[str, str, int, float, float], QPixmap] = OrderedDict()
+_GLYPH_CACHE_LIMIT = 256
+
+
 def glyph_pixmap(body: str, color: str, size: int, dpr: float = 0.0, *, stroke: float = 1.6) -> QPixmap:
-    """把一段 24×24 视图盒的 SVG 主体渲染成 `size` 见方的位图。
+    """把一段 24×24 视图盒的 SVG 主体渲染成 `size` 见方的位图（带 LRU 缓存）。
 
     `color` 是**已解析**的颜色字符串（`theme.token("ink_soft")`），因为 SVG 里的
     `currentColor` 得由根节点的 `color` 属性喂进去——直接塞 `@ink` 这种样式表 token
@@ -50,6 +56,11 @@ def glyph_pixmap(body: str, color: str, size: int, dpr: float = 0.0, *, stroke: 
     """
     dpr = dpr or (QApplication.instance().devicePixelRatio()
                   if QApplication.instance() is not None else 1.0)
+    key = (body, color, size, round(float(dpr), 2), stroke)
+    cached = _GLYPH_CACHE.get(key)
+    if cached is not None:
+        _GLYPH_CACHE.move_to_end(key)
+        return cached
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" color="{color}"'
            f' fill="none" stroke="{color}" stroke-width="{stroke}" stroke-linecap="round"'
            f' stroke-linejoin="round">{body}</svg>')
@@ -60,6 +71,9 @@ def glyph_pixmap(body: str, color: str, size: int, dpr: float = 0.0, *, stroke: 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         QSvgRenderer(QByteArray(svg.encode())).render(
             painter, QRectF(0, 0, pixmap.width() / dpr, pixmap.height() / dpr))
+    _GLYPH_CACHE[key] = pixmap
+    while len(_GLYPH_CACHE) > _GLYPH_CACHE_LIMIT:
+        _GLYPH_CACHE.popitem(last=False)
     return pixmap
 
 

@@ -320,8 +320,12 @@ def test_late_result_does_not_open_a_closed_group_or_its_details(row, ending):
     tool(row, 'one', failed=bool(ending.get('error')))
     activity = row.activity
     activity.finish(elapsed_seconds=5, **ending)
-    activity.summary_toggle.click()
-    activity.summary_toggle.click()
+    if activity._history_expanded:
+        activity.set_activities_expanded(False)
+        activity.summary_toggle.click()
+    else:
+        activity.summary_toggle.click()
+        activity.summary_toggle.click()
     row.stream.feed([
         {'t': 'tool.start', 'id': 'late', 'title': 'read', 'kind': 'read', 'status': 'in_progress'},
         {'t': 'tool.update', 'id': 'late', 'output': 'output late', 'status': 'completed'},

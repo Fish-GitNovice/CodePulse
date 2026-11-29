@@ -59,19 +59,27 @@ def usage_categories(request: Request, conversation: Conversation, *, skill_mess
     """
     context = request_context(request)
     environment = request_context(replace(request, reminder=''))
+    stable_bytes = len(request.system.stable.encode('utf-8'))
+    context_bytes = len(context.encode('utf-8'))
+    env_bytes = len(environment.encode('utf-8'))
+    tools_bytes = len(json.dumps(request.tools, ensure_ascii=False).encode('utf-8')) if request.tools else 0
+    tool_count_overhead = 16 * len(request.tools)
     components = {
-        'system': len(request.system.stable.encode('utf-8')) / 3,
-        'environment': len(environment.encode('utf-8')) / 3,
-        'tools': (len(json.dumps(request.tools, ensure_ascii=False).encode('utf-8')) / 3
-                  + 16 * len(request.tools)) if request.tools else 0,
-        'reminder': (len(context.encode('utf-8')) - len(environment.encode('utf-8'))) / 3,
+        'system': stable_bytes / 3,
+        'environment': env_bytes / 3,
+        'tools': (tools_bytes / 3 + tool_count_overhead) if request.tools else 0,
+        'reminder': (context_bytes - env_bytes) / 3,
     }
-    total = max(0, estimate_request(request, conversation) if estimated_total is None else estimated_total)
-    overhead = min(total, request_overhead(request))
+    raw_overhead = math.ceil((stable_bytes + context_bytes + tools_bytes) / 3) + tool_count_overhead
+    total = max(0, int(conversation.estimate_tokens(request.messages, overhead_tokens=raw_overhead))
+                if estimated_total is None else estimated_total)
+    overhead = min(total, raw_overhead)
     result = _allocate(overhead, components)
     history_total = max(0, total - overhead)
     skill_units = message_units(request.messages[0]) if skill_message and request.messages else 0
-    all_units = sum(message_units(message) for message in request.messages)
+    sum_units = getattr(conversation, '_sum_units', None)
+    all_units = (sum_units(request.messages) if callable(sum_units)
+                 else sum(message_units(message) for message in request.messages))
     result.update(_allocate(history_total, {'history': max(0, all_units - skill_units), 'skill_block': skill_units}))
     # Provider anchors can be positive even when a custom request has no messages.
     result['history'] += max(0, total - sum(result.values()))

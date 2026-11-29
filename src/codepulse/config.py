@@ -437,28 +437,30 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
     definition = dict(definition)
     if definition.get("enabled", True):
         definition.pop("enabled", None)
-    data: dict[str, Any] = {}
-    if path.exists():
-        try:
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except yaml.YAMLError as exc:
-            raise ValueError(f"现有 {path.name} 无法解析，请先手动修复：{exc}") from exc
-        if loaded is not None:
-            if not isinstance(loaded, dict):
-                raise ValueError(f"现有 {path.name} 顶层必须是键值映射")
-            data = loaded
-    servers = data.setdefault("mcp_servers", {})
-    if not isinstance(servers, dict):
-        raise ValueError("现有 mcp_servers 段必须是键值映射")
-    servers[name] = definition
-    # 2026-11-17 审计 P0-1：根级 .codepulse.yaml 可能被 git 跟踪，/mcp add 的
-    # 明文 env/headers 一写进去 `git add .` 就推到远端。写前先把它加进本地排除，
-    # 再做与 save_providers 同款的明文凭据守卫（被跟踪的文件直接拒绝明文）。
     from . import git_exclude
-    git_exclude.ensure_ignored(path, pattern=path.name)
-    _guard_secret_write(path, data)
+    from .mutations import file_lock
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    with file_lock(path):
+        data: dict[str, Any] = {}
+        if path.exists():
+            try:
+                loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except yaml.YAMLError as exc:
+                raise ValueError(f"现有 {path.name} 无法解析，请先手动修复：{exc}") from exc
+            if loaded is not None:
+                if not isinstance(loaded, dict):
+                    raise ValueError(f"现有 {path.name} 顶层必须是键值映射")
+                data = loaded
+        servers = data.setdefault("mcp_servers", {})
+        if not isinstance(servers, dict):
+            raise ValueError("现有 mcp_servers 段必须是键值映射")
+        servers[name] = definition
+        # 2026-11-17 审计 P0-1：根级 .codepulse.yaml 可能被 git 跟踪，/mcp add 的
+        # 明文 env/headers 一写进去 `git add .` 就推到远端。写前先把它加进本地排除，
+        # 再做与 save_providers 同款的明文凭据守卫（被跟踪的文件直接拒绝明文）。
+        git_exclude.ensure_ignored(path, pattern=path.name)
+        _guard_secret_write(path, data)
+        _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
 def remove_mcp_server(root: str | Path, name: str, *, user_config: str | Path | None = None,
@@ -478,16 +480,20 @@ def remove_mcp_server(root: str | Path, name: str, *, user_config: str | Path | 
         raise ValueError("layer 必须是 project 或 user")
     if not path.exists():
         return False
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        return False
-    if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
-        return False
-    if name not in data["mcp_servers"]:
-        return False
-    del data["mcp_servers"][name]
-    _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    from .mutations import file_lock
+    with file_lock(path):
+        if not path.exists():
+            return False
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
+            return False
+        if name not in data["mcp_servers"]:
+            return False
+        del data["mcp_servers"][name]
+        _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return True
 
 
@@ -511,24 +517,28 @@ def set_mcp_server_enabled(root: str | Path, name: str, enabled: bool, *,
         raise ValueError("layer 必须是 project 或 user")
     if not path.exists():
         return False
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        return False
-    if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
-        return False
-    definition = data["mcp_servers"].get(name)
-    if not isinstance(definition, dict):
-        return False
-    if enabled:
-        if "enabled" not in definition:
-            return True   # 本来就是启用状态，不必重写文件
-        definition.pop("enabled")
-    else:
-        if definition.get("enabled") is False:
-            return True
-        definition["enabled"] = False
-    _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    from .mutations import file_lock
+    with file_lock(path):
+        if not path.exists():
+            return False
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
+            return False
+        definition = data["mcp_servers"].get(name)
+        if not isinstance(definition, dict):
+            return False
+        if enabled:
+            if "enabled" not in definition:
+                return True   # 本来就是启用状态，不必重写文件
+            definition.pop("enabled")
+        else:
+            if definition.get("enabled") is False:
+                return True
+            definition["enabled"] = False
+        _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return True
 
 
@@ -683,7 +693,34 @@ def save_providers(
     现有文件解析不了时直接报错而不是覆盖：宁可让用户先修好，也不能把一份
     写坏的文件换成另一份写坏的文件。
     """
+    from .mutations import file_lock
+
     path = Path(config_path) if config_path is not None else effective_config_path(root, user_config=user_config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(path):
+        return _save_providers_locked(
+            path,
+            providers,
+            user_config=user_config,
+            expected_version=expected_version,
+            image_provider=image_provider,
+            image_defaults=image_defaults,
+            trust_path=trust_path,
+            trusted_sections=trusted_sections,
+        )
+
+
+def _save_providers_locked(
+    path: Path,
+    providers: list[ProviderConfig],
+    *,
+    user_config: str | Path | None = None,
+    expected_version: str | None | object = _UNSET_VERSION,
+    image_provider: str | None | object = _UNSET_VERSION,
+    image_defaults: dict[str, Any] | None = None,
+    trust_path: str | Path | None = None,
+    trusted_sections: tuple[str, ...] = ("providers",),
+) -> Path:
     if expected_version is not _UNSET_VERSION and config_version(path) != expected_version:
         raise ConfigChangedError("模型配置已被其他窗口或程序修改，请重新打开设置后再保存。")
     data: dict[str, Any] = {}

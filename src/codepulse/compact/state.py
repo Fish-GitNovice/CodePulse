@@ -18,6 +18,7 @@ class ReplacementState:
     seen_ids: set[str] = field(default_factory=set)
     replacements: dict[str, str] = field(default_factory=dict)
     archive_reads: Counter[str] = field(default_factory=Counter)
+    mutations_elided: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
 

@@ -153,7 +153,10 @@ class GitRepository:
         return result
 
     async def status(self, root: Path) -> dict[str, Any]:
-        raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', limit=1024*1024)
+        try:
+            raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', limit=4*1024*1024)
+        except GitError:
+            raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=normal', limit=4*1024*1024)
         records = iter(raw.split('\0'))
         payload: dict[str, Any] = {'root': str(root), 'branch': '', 'head': '', 'upstream': '',
                                    'ahead': 0, 'behind': 0, 'files': [], 'staged_count': 0,
@@ -189,7 +192,7 @@ class GitRepository:
                 name = parts[-1]
                 if record[0] == '2':
                     original = next(records)
-                if is_internal_path(name):
+                if is_internal_path(name) and index == '.':
                     continue
                 payload['staged_count'] += index != '.'
                 payload['unstaged_count'] += worktree != '.'
@@ -329,6 +332,7 @@ class GitRepository:
         command: list[str]
         stdin = None
         if name == 'git_stage':
+            self._exclude_internal_paths(root)
             command = ['add', '--', *paths]
         elif name == 'git_unstage':
             command = (['restore', '--staged', '--', *paths] if state['head'] else
@@ -338,7 +342,7 @@ class GitRepository:
                 raise GitError('git_nothing_staged', '暂存区为空；请先查看差异并暂存要提交的明确文件。')
             if state['conflict_count']:
                 raise GitError('git_conflict', '仍有未解决冲突，未创建提交。')
-            command, stdin = ['commit', '--file=-', '--cleanup=strip'], args['message'].encode('utf-8')
+            command, stdin = ['commit', '--file=-', '--cleanup=verbatim'], args['message'].encode('utf-8')
         elif name in {'git_branch', 'git_switch'}:
             await self.branch_name(root, args['name'])
             if name == 'git_switch':
@@ -400,7 +404,7 @@ class GitRepository:
             raise GitError('git_conflict', '仍有未解决冲突，无法追加提交。')
         result = await self.call(
             root,
-            'commit', '--amend', '--file=-', '--cleanup=strip',
+            'commit', '--amend', '--file=-', '--cleanup=verbatim',
             read_only=False,
             stdin=message.encode('utf-8'),
             timeout=60,

@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import __version__
-from .config import ConfigError, load_effective, load_mcp_servers
-from .hook import load_with_pending as load_hooks_with_pending, warn_pending as warn_pending_hooks
-from .subagent import load_catalog
-from .task import Manager as TaskManager
-from .tui.app import CodePulseApp
-from .tool import new_default_registry
-from .team import TeamManager
-from .worktree import Manager as WorktreeManager
+
+if TYPE_CHECKING:
+    from .worktree import Manager as WorktreeManager
 
 
 def _load_worktrees(root: str) -> WorktreeManager | None:
@@ -22,6 +18,8 @@ def _load_worktrees(root: str) -> WorktreeManager | None:
     降级而不是报错：CodePulse 在非 git 目录里也该能用，只是 `isolation: worktree`
     的角色会明确告诉调用方这项能力不可用。
     """
+    from .worktree import Manager as WorktreeManager
+
     try:
         return WorktreeManager(root)
     except (ValueError, OSError) as exc:
@@ -95,6 +93,14 @@ def main() -> None:
     if argv:
         print(f"[codepulse v{__version__}] 不支持的参数：{' '.join(argv)}\n{_usage()}", file=sys.stderr)
         sys.exit(2)
+    from .config import ConfigError, load_effective, load_mcp_servers
+    from .hook import load_with_pending as load_hooks_with_pending, warn_pending as warn_pending_hooks
+    from .subagent import load_catalog
+    from .task import Manager as TaskManager
+    from .team import TeamManager
+    from .tool import new_default_registry
+    from .tui.app import CodePulseApp
+
     try:
         # 项目级 .codepulse/config.yaml → 用户级 ~/.codepulse/config.yaml 全局默认，
         # 与桌面端同一套解析口径。

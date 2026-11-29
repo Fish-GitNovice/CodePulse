@@ -56,6 +56,39 @@ from codepulse.tool import new_default_registry, with_cwd
 _LOG = logging.getLogger(__name__)
 
 
+class _LazyReviewProvider:
+    """按需初始化尾部审校 provider，避免未触发审校的轮次白付客户端与根证书加载开销。"""
+
+    def __init__(self, review_config, pool, leases) -> None:
+        self._config = review_config
+        self._pool = pool
+        self._leases = leases
+        self._provider = None
+        self._pooled = False
+        self._max_output_tokens = int(getattr(review_config, "max_output_tokens", 1024) or 1024)
+        self.name = getattr(review_config, "name", "")
+        self.model = getattr(review_config, "model", "")
+
+    async def _ensure(self):
+        if self._provider is None:
+            transport_cfg = desktop_transport_config(self._config)
+            raw = await asyncio.to_thread(new_provider, transport_cfg)
+            self._pooled = await pool_provider_client(raw, transport_cfg, self._pool, self._leases)
+            self._provider = DesktopProvider(raw, self._config)
+        return self._provider
+
+    async def stream(self, request):
+        provider = await self._ensure()
+        async for event in provider.stream(request):
+            yield event
+
+    async def close(self) -> None:
+        if self._provider is not None and not self._pooled:
+            await _close_quietly(self._provider, "reply_review_provider")
+
+    aclose = close
+
+
 @runtime_checkable
 class TurnHost(Protocol):
     """Typed contract required from hosts executing turns via ``TurnRunner``."""
@@ -357,7 +390,8 @@ class TurnRunner:
                                  if hasattr(self, '_permission_through') else self._ask_permission(request),
                                  lambda text: messages.put(events.ModelEvent(Event(notice=text))),
                                  trust_path=opts.mcp_trust_path,
-                                 session_grants=controller.mcp_session_grants if controller is not None else None)
+                                 session_grants=controller.mcp_session_grants if controller is not None else None,
+                                 user_config=opts.user_config_path)
                 if mcp.manager.servers:
                     messages.put(events.Stage("正在连接工具服务"))
                 connect_started = time.perf_counter()
@@ -405,10 +439,7 @@ class TurnRunner:
                 if isinstance(provider_cfg, ProviderConfig):
                     from codepulse.reasoning import background_config
                     review_config = background_config(provider_cfg, max_output_tokens=1024)
-                    review_transport_cfg = desktop_transport_config(review_config)
-                    review_raw = await asyncio.to_thread(new_provider, review_transport_cfg)
-                    pooled_review = await pool_provider_client(review_raw, review_transport_cfg, pool, leases)
-                    reply_review_provider = DesktopProvider(review_raw, review_config)
+                    reply_review_provider = _LazyReviewProvider(review_config, pool, leases)
                 # Model roles keep separate request options and borrow the same
                 # project-owned connection when their transport settings match.
                 summary_raw = await asyncio.to_thread(summary_provider_for, transport_cfg)

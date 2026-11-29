@@ -1867,11 +1867,10 @@ class CodePulseApp(SessionHost, App):
         ended_binding = HookBinding(self.hook_engine, self.context_runtime)
         # 恢复历史会话同样从空的激活 Skill 集合开始。
         self.active_skills.clear()
-        self.conversation = conversation
-        self.session_id = meta.session_id
         self.session_title = meta.title
         self.session_controller.bind(self.cwd, conversation, meta.session_id,
-                                     active_skills=self.active_skills, hook_engine=self.hook_engine)
+                                     active_skills=self.active_skills, hook_engine=self.hook_engine,
+                                     synced=True)
         self.context_runtime.reset_for_new_session()
         reader = self.registry.get("read")
         if hasattr(reader, "clear_read_cache"):
@@ -2118,7 +2117,16 @@ class CodePulseApp(SessionHost, App):
         if self.memory_extractor is None:
             return
         # A snapshot, never the mutable live conversation, crosses the async boundary.
-        summary = json.dumps([{"role": m.role, "content": m.content} for m in conversation.messages()[-40:] if m.content], ensure_ascii=False)[-60_000:]
+        # Drop oldest whole records instead of slicing raw JSON text, so json.loads
+        # in MemoryExtractor never receives truncated/invalid JSON on long histories.
+        records = [{"role": m.role, "content": m.content} for m in conversation.messages()[-40:] if m.content]
+        summary = json.dumps(records, ensure_ascii=False)
+        while len(summary) > 60_000 and len(records) > 1:
+            records.pop(0)
+            summary = json.dumps(records, ensure_ascii=False)
+        if len(summary) > 60_000 and records:
+            records[0] = {**records[0], "content": records[0]["content"][-58_000:]}
+            summary = json.dumps(records, ensure_ascii=False)
         extractor = self.memory_extractor
         async def extract() -> None:
             saved = await extractor.extract(summary)
@@ -2287,10 +2295,17 @@ class CodePulseApp(SessionHost, App):
         if choice is None:
             return
         index, mode = choice
+        task = asyncio.create_task(self._apply_rewind(index, mode))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _apply_rewind(self, index: int, mode: str) -> None:
         try:
-            changed, messages = self.file_history.rewind(index, restore_files=mode != "conversation")
+            changed, messages = await asyncio.to_thread(
+                self.file_history.rewind, index, restore_files=mode != "conversation"
+            )
             if mode != "code":
-                self.conversation.replace_messages(messages)
+                await asyncio.to_thread(self.conversation.replace_messages, messages)
                 # 回滚后的上下文回到检查点，自动压缩的连续失败计数一并清零：
                 # 否则 tripped 状态会让回滚后的会话永久失去 auto-compact。
                 # 注意 auto_compact 挂在 SessionRuntime 上，不在 Agent 的

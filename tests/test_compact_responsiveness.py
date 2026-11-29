@@ -217,3 +217,50 @@ def test_failed_auto_summary_does_not_start_another_summary_after_model_rejects_
     # must remain intact and must never be replaced by a partial summary.
     assert conversation.history[:len(raw)] == raw
     assert not any(message.content.startswith("<context-summary>") for message in conversation.history)
+
+
+def test_transient_auto_compaction_failure_does_not_permanently_block_later_emergency_compaction(tmp_path):
+    (tmp_path / "note.txt").write_text("ok", encoding="utf-8")
+    provider = ScriptProvider([
+        [RuntimeError("summary blip")],
+        [ToolCallComplete("c1", "read", {"path": "note.txt"}), StreamEnd(stop_reason="tool_calls")],
+        [PromptTooLongError("too long")],
+        SUMMARY,
+        [TextDelta("紧急压缩后继续完成。"), StreamEnd()],
+    ])
+    conversation = long_conversation()
+    conversation.update_usage(70_000)
+    runtime = new_session_runtime(tmp_path)
+
+    async def run():
+        return [event async for event in Agent(provider, new_default_registry(tmp_path),
+                                              context_runtime=runtime).run(conversation)]
+
+    events = asyncio.run(run())
+    assert not any(event.err for event in events)
+    assert events[-1].done and conversation.history[-1].content == "紧急压缩后继续完成。"
+    assert [event.compact.phase for event in events if event.compact] == ["before", "failed", "before", "after"]
+
+
+def test_replace_messages_oserror_during_auto_compaction_preserves_conversation_and_continues(tmp_path, monkeypatch):
+    provider = ScriptProvider([SUMMARY, [TextDelta("保留原对话继续完成。"), StreamEnd()]])
+    conversation = long_conversation()
+    raw = deepcopy(conversation.history)
+    conversation.update_usage(70_000)
+
+    def disk_full(_messages):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(conversation, "replace_messages", disk_full)
+    runtime = new_session_runtime(tmp_path)
+
+    async def run():
+        return [event async for event in Agent(provider, new_default_registry(tmp_path),
+                                              context_runtime=runtime).run(conversation)]
+
+    events = asyncio.run(run())
+    assert not any(event.err for event in events)
+    assert [event.compact.phase for event in events if event.compact] == ["before", "failed"]
+    assert runtime.auto_compact.consecutive_failures == 1
+    assert conversation.history[:len(raw)] == raw
+    assert conversation.history[-1].content == "保留原对话继续完成。"
