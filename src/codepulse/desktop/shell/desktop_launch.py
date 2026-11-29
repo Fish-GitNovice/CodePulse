@@ -19,9 +19,50 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
+
+
+APP_USER_MODEL_ID = "CodePulse.Desktop"
+
+
+def configure_windows_app_id() -> None:
+    """为 Windows 任务栏/Alt+Tab 声明独立 AppUserModelID，避免被归入 pythonw 默认图标。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def load_app_icon() -> QIcon:
+    """加载多尺寸应用图标（16–256px），供任务栏、Alt+Tab 与窗口标题栏使用。"""
+    from codepulse.desktop import ASSETS
+
+    ico = ASSETS / "codepulse.ico"
+    if ico.exists():
+        icon = QIcon(str(ico))
+        if not icon.isNull():
+            return icon
+    return QIcon()
+
+
+def apply_app_icon(app: QApplication | None, window=None) -> QIcon:
+    """把 CodePulse 应用图标统一挂到 QApplication 与具体顶层窗口。"""
+    icon = load_app_icon()
+    if icon.isNull():
+        return icon
+    if app is not None:
+        app.setWindowIcon(icon)
+    if window is not None:
+        window.setWindowIcon(icon)
+    return icon
 
 
 def startup_account(accounts):
@@ -47,10 +88,12 @@ def main() -> None:
     from codepulse.desktop.theme import desktop_typography as typography
     from codepulse.desktop.theme import desktop_theme as theme
 
+    configure_windows_app_id()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")
     app.setStyle("Fusion")
+    apply_app_icon(app)
 
     from codepulse.desktop.shell.desktop_instance import SingleInstance, activate_existing_window, notify_already_running
 

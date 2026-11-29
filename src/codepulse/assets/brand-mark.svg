@@ -1,34 +1,97 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" fill="none">
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" fill="none">
   <!--
-    CodePulse 品牌徽标：字母 C 环 + 心电脉冲
-    复刻自用户提供的品牌图：
-      · C 环开口朝右侧偏上，顺时针扫过约 3/4 圈
-      · 青(#29c2f5) → 蓝(#2f6df6) → 靛(#3d3ff0) → 紫(#5b2bf0) 渐变
-      · 脉冲波形横穿环内并向右探出
-    纯矢量，任意尺寸无损。
+    CodePulse 品牌徽标 —— 「切光棱方（Machined Split Cube）」
+    等轴测精雕立方体 + 右侧镂空建筑切缝；左上柔光扫过顶面与左侧，
+    自然过渡至深邃钛灰暗面，外轮廓无缝 CNC 微倒角、任意尺寸锐利立体。
   -->
   <defs>
-    <linearGradient id="cpRing" x1="34" y1="26" x2="168" y2="176"
-                    gradientUnits="userSpaceOnUse">
-      <stop offset="0"    stop-color="#29c2f5"/>
-      <stop offset="0.42" stop-color="#2f6df6"/>
-      <stop offset="0.72" stop-color="#3d3ff0"/>
-      <stop offset="1"    stop-color="#5b2bf0"/>
+    <!-- 顶面：左上珠光白过渡至右侧拉丝冷钛灰 -->
+    <linearGradient id="cpTopBase" x1="42" y1="68" x2="160" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0"    stop-color="#ffffff"/>
+      <stop offset="0.34" stop-color="#ececf2"/>
+      <stop offset="0.72" stop-color="#9e9eaa"/>
+      <stop offset="1"    stop-color="#5d5d68"/>
     </linearGradient>
-    <linearGradient id="cpBeat" x1="58" y1="74" x2="156" y2="126"
-                    gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2f6df6"/>
-      <stop offset="1" stop-color="#5b2bf0"/>
+    <radialGradient id="cpTopGlow" cx="76" cy="68" r="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0"   stop-color="#ffffff" stop-opacity="0.55"/>
+      <stop offset="0.6" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="1"   stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 左侧面：左上拉丝铂金平滑落入中轴深炭影 -->
+    <linearGradient id="cpLeftBase" x1="38" y1="66" x2="104" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0"    stop-color="#d8d8e2"/>
+      <stop offset="0.34" stop-color="#9898a5"/>
+      <stop offset="0.72" stop-color="#42424d"/>
+      <stop offset="1"    stop-color="#1d1d24"/>
+    </linearGradient>
+
+    <!-- 右下切面：从切缝暗槽过渡至右侧冷钛微光 -->
+    <linearGradient id="cpRightBase" x1="100" y1="122" x2="163" y2="134" gradientUnits="userSpaceOnUse">
+      <stop offset="0"    stop-color="#17171d"/>
+      <stop offset="0.44" stop-color="#373742"/>
+      <stop offset="0.82" stop-color="#656573"/>
+      <stop offset="1"    stop-color="#848494"/>
+    </linearGradient>
+
+    <!-- 棱线精加工倒角高光 -->
+    <linearGradient id="cpRidgeTopLeft" x1="39" y1="64.5" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0"   stop-color="#ffffff" stop-opacity="0.92"/>
+      <stop offset="0.7" stop-color="#ffffff" stop-opacity="0.48"/>
+      <stop offset="1"   stop-color="#ffffff" stop-opacity="0.16"/>
+    </linearGradient>
+    <linearGradient id="cpSlitLip" x1="100" y1="118.5" x2="162" y2="82.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0"    stop-color="#3e3e48" stop-opacity="0.25"/>
+      <stop offset="0.55" stop-color="#a8a8b8" stop-opacity="0.62"/>
+      <stop offset="1"    stop-color="#e2e2ec" stop-opacity="0.85"/>
     </linearGradient>
   </defs>
 
-  <!-- C 环 -->
-  <path d="M143 46 A 63 63 0 1 0 152 141"
-        stroke="url(#cpRing)" stroke-width="29"
-        stroke-linecap="round" fill="none"/>
+  <!-- 1. 顶面（外角无缝 CNC 微圆角，与左侧面在左上弧中点平滑接续） -->
+  <path d="M 94.37 31.25
+           Q 100.00 28.00 105.63 31.25
+           L 160.19 62.75
+           Q 162.35 64.00 160.19 65.25
+           L 100.00 100.00
+           L 38.65 64.58
+           Q 38.80 63.34 41.55 61.75
+           Z"
+        fill="url(#cpTopBase)"/>
+  <path d="M 94.37 31.25
+           Q 100.00 28.00 105.63 31.25
+           L 160.19 62.75
+           Q 162.35 64.00 160.19 65.25
+           L 100.00 100.00
+           L 38.65 64.58
+           Q 38.80 63.34 41.55 61.75
+           Z"
+        fill="url(#cpTopGlow)"/>
 
-  <!-- 心电脉冲 -->
-  <path d="M58 100 H86 L99 74 L112 126 L124 90 L134 108 H156"
-        stroke="url(#cpBeat)" stroke-width="11.5"
-        stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <!-- 2. 左侧面（左上与底端均与邻面无缝圆弧接续） -->
+  <path d="M 37.65 68.50
+           Q 37.65 65.60 38.65 64.58
+           L 100.00 100.00
+           L 100.00 170.85
+           Q 98.10 170.85 95.60 169.40
+           L 43.28 139.25
+           Q 37.65 136.00 37.65 129.50
+           Z"
+        fill="url(#cpLeftBase)"/>
+
+  <!-- 3. 右下切面（与顶面之间留出 18.5px 标志性建筑切缝） -->
+  <path d="M 100.00 118.50
+           L 159.32 84.25
+           Q 162.35 82.50 162.35 86.00
+           L 162.35 129.50
+           Q 162.35 136.00 156.72 139.25
+           L 104.40 169.40
+           Q 101.90 170.85 100.00 170.85
+           Z"
+        fill="url(#cpRightBase)"/>
+
+  <!-- 4. 精微棱线高光（顶/左交棱 + 右侧切缝下沿微光） -->
+  <path d="M 38.9 64.7 L 100.0 100.0"
+        stroke="url(#cpRidgeTopLeft)" stroke-width="1.25" stroke-linecap="round"/>
+  <path d="M 101.2 117.8 L 160.6 83.5"
+        stroke="url(#cpSlitLip)" stroke-width="1.25" stroke-linecap="round"/>
 </svg>
