@@ -3334,26 +3334,52 @@ class MessageAction(QPushButton):
 
 
 class ImageThumbnail(QPushButton):
-    """Clickable image with rounded pixels and no surrounding surface."""
+    """Square, center-cropped image card with rounded corners and a hairline border."""
+
+    SIZE = 84
+    RADIUS = 12
 
     def __init__(self, pixmap):
         super().__init__()
         self._pixmap = pixmap
-        self.setFixedSize(64, 52)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def paintEvent(self, event):
         if self._pixmap.isNull():
             return
-        size = self._pixmap.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-        target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
-                        size.width(), size.height())
+        target = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        # 居中裁切：短边铺满方块，长边两侧裁掉，不留空白。
+        src = QRectF(self._pixmap.rect())
+        side_ratio = target.width() / target.height()
+        if src.width() / src.height() > side_ratio:
+            w = src.height() * side_ratio
+            src = QRectF(src.x() + (src.width() - w) / 2, src.y(), w, src.height())
+        else:
+            h = src.width() / side_ratio
+            src = QRectF(src.x(), src.y() + (src.height() - h) / 2, src.width(), h)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             path = QPainterPath()
-            path.addRoundedRect(target, 8, 8)
+            path.addRoundedRect(target, self.RADIUS, self.RADIUS)
+            painter.save()
             painter.setClipPath(path)
-            painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+            painter.drawPixmap(target, self._pixmap, src)
+            if self.underMouse():
+                painter.fillRect(target, QColor(255, 255, 255, 18) if theme.is_dark() else QColor(0, 0, 0, 14))
+            painter.restore()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(theme.token_color("border"), 1))
+            painter.drawPath(path)
+
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
 
 
 # 用户消息气泡内边距：正文行高（1.65x）与 `_fit_body` 的留余在字形上下各已有约 7px
@@ -3776,8 +3802,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         from codepulse.desktop.chat.desktop_attachments import image_pixmap, preview_image
         self.image_strip = QWidget()
         layout = QGridLayout(self.image_strip)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 2)
+        layout.setSpacing(8)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop | (
             Qt.AlignmentFlag.AlignRight if self.role == "user" else Qt.AlignmentFlag.AlignLeft))
         for image in images:
@@ -4370,7 +4396,7 @@ class ChatMessage(CodeCardMixin, QWidget):
                 width = max(width, content_width)
             if self.image_strip is not None:
                 count = len(self.image_thumbnails)
-                width = max(width, count * 64 + max(0, count - 1) * 6
+                width = max(width, count * ImageThumbnail.SIZE + max(0, count - 1) * 8
                             + column_margins.left() + column_margins.right())
             if not self.footer_slot.isHidden():
                 width = max(width, self.footer.sizeHint().width())
@@ -4428,7 +4454,7 @@ class ChatMessage(CodeCardMixin, QWidget):
 
 
     def _reflow_images(self, width):
-        columns = max(1, min(len(self.image_thumbnails), (width+6)//70))
+        columns = max(1, min(len(self.image_thumbnails), (width + 8) // (ImageThumbnail.SIZE + 8)))
         if columns == self._image_columns:
             return
         layout = self.image_strip.layout()
