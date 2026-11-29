@@ -301,7 +301,13 @@ class Manager:
     def _restore(self):
         if self.storage_dir is None or not self.storage_dir.exists():
             return
-        for path in sorted(self.storage_dir.glob("task_*.json"), key=lambda p: p.stat().st_mtime)[-self.max_retained:]:
+        candidates: list[tuple[float, Path]] = []
+        for path in self.storage_dir.glob("task_*.json"):
+            try:
+                candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        for _, path in sorted(candidates, key=lambda item: item[0])[-self.max_retained:]:
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
                 if value["id"] != path.stem or not path.stem.startswith("task_"):

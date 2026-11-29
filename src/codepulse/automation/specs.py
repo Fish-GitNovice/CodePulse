@@ -54,15 +54,21 @@ SCHEDULE_READ_SCHEMA = obj({
 }, [])
 TOOL_SCHEMAS = {'browser': BROWSER_SCHEMA, 'browser_snapshot': BROWSER_READ_SCHEMA,
                 'schedule': SCHEDULE_SCHEMA, 'schedule_list': SCHEDULE_READ_SCHEMA}
+_VALIDATORS: dict[str, object] = {}
 
 
 def validate(tool: str, arguments):
     if tool not in TOOL_SCHEMAS:
         raise ValueError('未知自动化工具')
-    # 这里只是登记 schema；jsonschema 等到真的校验一次再加载。
-    from jsonschema import Draft202012Validator
+    validator = _VALIDATORS.get(tool)
+    if validator is None:
+        # 这里只是登记 schema；jsonschema 等到真的校验一次再加载并缓存。
+        from jsonschema import Draft202012Validator
 
-    error = next(Draft202012Validator(TOOL_SCHEMAS[tool]).iter_errors(arguments), None)
+        validator = Draft202012Validator(TOOL_SCHEMAS[tool])
+        _VALIDATORS[tool] = validator
+
+    error = next(validator.iter_errors(arguments), None)
     if error:
         raise ValueError(f'自动化参数无效：{error.message}')
     if tool == 'browser':

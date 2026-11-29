@@ -58,6 +58,12 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
             else:
                 folder = store.home / 'results'
                 folder.mkdir(exist_ok=True)
+                try:
+                    logs = sorted(folder.glob('*.log'), key=lambda p: p.stat().st_mtime)
+                    for stale in logs[:-100]:
+                        stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 logfile = folder / f'{run_id}.log'
                 try:
                     # 无人值守入口没有确认框可问，但配置里写 ${VAR} 就是显式授权：
@@ -75,12 +81,21 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                             process.wait(timeout=spec.get('timeout_seconds', 300))
                         except subprocess.TimeoutExpired:
                             if os.name == 'nt':
-                                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
-                                               **windows_hidden_process_kwargs(), timeout=10)
+                                try:
+                                    subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
+                                                   **windows_hidden_process_kwargs(), timeout=10)
+                                except (OSError, subprocess.SubprocessError):
+                                    pass
                             else:
-                                os.killpg(process.pid, signal.SIGKILL)
-                            process.kill()
-                            process.wait(timeout=10)
+                                try:
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                            try:
+                                process.kill()
+                                process.wait(timeout=10)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
                             raise
                     if process.returncode:
                         store.finish(run_id, 'failed', f'后台任务进程退出码 {process.returncode}；诊断：{logfile}')
@@ -92,7 +107,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                 except subprocess.TimeoutExpired:
                     store.finish(run_id, 'timeout', f'任务超过 {spec.get("timeout_seconds", 300)} 秒，已停止 Agent 进程。已提交的外部操作可能仍在执行，请核对后再重试。')
                 except Exception as exc:
-                    store.finish(run_id, 'failed', f'{type(exc).__name__}：无法启动任务；请检查工作目录和运行环境。')
+                    logging.getLogger(__name__).exception("后台任务调度执行失败 (%s)", run_id)
+                    store.finish(run_id, 'failed', f'{type(exc).__name__}：后台任务运行异常；请检查工作目录和运行日志 {logfile}。')
             try:
                 current = store.get(task_id)
                 if scheduled and current['spec'].get('revision') == spec.get('revision') and spec['trigger'] == 'date':
@@ -268,6 +284,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
     except Exception as exc:
         # Provider exceptions may include request URLs or credentials. Keep the
         # persisted report useful without copying arbitrary exception payloads.
+        logging.getLogger(__name__).exception("后台任务 %s 执行失败", run_id)
         store.finish(run_id, 'failed', f'{type(exc).__name__}：任务无法完成，请检查模型连接、依赖、任务授权和工作目录。')
     finally:
         if recovery_lease is not None:

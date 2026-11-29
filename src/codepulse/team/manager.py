@@ -210,15 +210,18 @@ class TeamManager:
                 await self.runtime.wake(team, member, type, payload or {})
         return [m.name for m in recipients]
 
-    def drain(self, name: str, member: str = "lead") -> list[str]:
-        messages = self.require(name).mailbox(member).receive()
+    def _drain_team(self, team: Team, member: str = "lead") -> list[str]:
+        messages = team.mailbox(member).receive()
         if not messages:
             return []
         # JSON envelope avoids unescaped XML attributes from user content.
-        return ["<team-notification>\n" + json.dumps({"team": name, "messages": [m.to_dict() for m in messages]}, ensure_ascii=False) + "\n</team-notification>"]
+        return ["<team-notification>\n" + json.dumps({"team": team.name, "messages": [m.to_dict() for m in messages]}, ensure_ascii=False) + "\n</team-notification>"]
+
+    def drain(self, name: str, member: str = "lead") -> list[str]:
+        return self._drain_team(self.require(name), member)
 
     def drain_leads(self) -> list[str]:
-        return [text for team in self.list() for text in self.drain(team.name)]
+        return [text for team in self.list() for text in self._drain_team(team)]
 
     def tasks(self, team_name: str) -> list[dict]:
         path = self.require(team_name).directory / "tasks.json"

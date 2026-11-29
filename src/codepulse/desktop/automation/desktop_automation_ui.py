@@ -279,7 +279,7 @@ def _paint_card_surface(widget: QFrame, painter: QPainter, *, hovered: bool, hov
     """Paint an automation card with a crisp outer border in standard and animation modes."""
     radius = ui_px(14)
     if not theme.paint_animation_surface(widget, painter, widget.rect(), radius, hover=hovered):
-        fill = hover_fill if hovered else 'sheet'
+        fill = hover_fill if hovered else 'wash'
         theme.paint_surface(painter, widget.rect(), radius, fill=fill, border='border_strong')
 
 

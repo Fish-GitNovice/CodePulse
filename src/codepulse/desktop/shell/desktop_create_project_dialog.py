@@ -192,11 +192,11 @@ class _FolderDropCard(QWidget):
             bg = QColor(237, 135, 144, 18) if dark else QColor(196, 71, 80, 12)
             border_color = theme.token_color('danger')
         elif self._hovered:
-            bg = QColor(255, 255, 255, 12) if dark else QColor('#f4f5f7')
-            border_color = QColor(255, 255, 255, 56) if dark else QColor('#c7ccd4')
+            bg = QColor(255, 255, 255, 12) if dark else QColor('#f2f2f2')
+            border_color = QColor(255, 255, 255, 56) if dark else QColor('#cccccc')
         else:
-            bg = QColor(255, 255, 255, 6) if dark else QColor('#fafafa')
-            border_color = QColor(255, 255, 255, 34) if dark else QColor('#d8dde4')
+            bg = QColor(255, 255, 255, 6) if dark else QColor('#f7f7f7')
+            border_color = QColor(255, 255, 255, 34) if dark else QColor('#dfdfdf')
 
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -229,7 +229,7 @@ class _FolderDropCard(QWidget):
                 icon_color = theme.token('accent_strong' if dark else 'accent')
                 svg = _FOLDER_CHECK_SVG
             else:
-                badge_bg = QColor(255, 255, 255, 20) if dark else QColor('#eceef2')
+                badge_bg = QColor(255, 255, 255, 20) if dark else QColor('#ececec')
                 icon_color = theme.token('ink_soft')
                 svg = _FOLDER_PLUS_SVG
             painter.setBrush(badge_bg)
@@ -480,8 +480,8 @@ class CreateProjectDialog(GlassDialog):
         hover = theme.token('hover')
         text_selection = theme.token('text_selection')
         danger_ink = theme.token('danger_ink')
-        field_bg = '#1b1b1e' if dark else '#f8f9fb'
-        field_border = '#35353a' if dark else '#dfe3e8'
+        field_bg = '#1b1b1e' if dark else '#f7f7f7'
+        field_border = '#35353a' if dark else '#dfdfdf'
         field_focus = '#5c5c64' if dark else '#18181b'
         submit_bg = '#f4f4f5' if dark else '#18181b'
         submit_hover = '#ffffff' if dark else '#27272a'

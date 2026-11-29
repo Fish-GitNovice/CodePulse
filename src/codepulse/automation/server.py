@@ -47,6 +47,14 @@ def _restrict_to_current_user(path: Path) -> None:
     account = os.environ.get('USERNAME') or ''
     domain = os.environ.get('USERDOMAIN') or ''
     if not account:
+        import getpass
+
+        try:
+            account = getpass.getuser() or ''
+        except Exception:
+            account = ''
+    if not account:
+        logging.getLogger(__name__).warning('无法确定当前用户名，跳过收紧 %s 的访问权限', path)
         return
     principal = f'{domain}\\{account}' if domain else account
     try:

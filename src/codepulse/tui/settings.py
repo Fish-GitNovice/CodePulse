@@ -148,6 +148,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         self._provider_index = provider_index
         self._show_usage = show_usage
         self._theme = theme
+        self._max_iterations = max_iterations
         self._show_elapsed = show_elapsed
         self._enabled_tools = set(enabled_tools)
         self._permission_mode = permission_mode
@@ -274,7 +275,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
             provider_index=int(self.query_one("#provider", Select).value),
             show_usage=self.query_one("#usage", Checkbox).value,
             theme=str(self.query_one("#theme", Select).value),
-            max_iterations=MAX_AGENT_ITERATIONS,
+            max_iterations=self._max_iterations,
             show_elapsed=self.query_one("#elapsed", Checkbox).value,
             enabled_tools=enabled,
             permission_mode=str(self.query_one("#permission-mode", Select).value),

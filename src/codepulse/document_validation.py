@@ -92,14 +92,17 @@ def _spreadsheet(path, report):
             report['calculation'] = _calculate(cells, targets)
             cache = load_workbook(path, read_only=True, keep_links=False, data_only=True)
             cached = {}
-            for sheet in cache:
-                for row in sheet.iter_rows(max_row=min(sheet.max_row or 1, 5000), max_col=min(sheet.max_column or 1, 128)):
-                    for cell in row:
-                        if not hasattr(cell, 'coordinate'):
-                            continue
-                        key = "'[BOOK.XLSX]" + sheet.title.replace("'", "''").upper() + "'!" + cell.coordinate
-                        if key in targets:
-                            cached[key] = cell.value
+            try:
+                for sheet in cache:
+                    for row in sheet.iter_rows(max_row=min(sheet.max_row or 1, 5000), max_col=min(sheet.max_column or 1, 128)):
+                        for cell in row:
+                            if not hasattr(cell, 'coordinate'):
+                                continue
+                            key = "'[BOOK.XLSX]" + sheet.title.replace("'", "''").upper() + "'!" + cell.coordinate
+                            if key in targets:
+                                cached[key] = cell.value
+            finally:
+                cache.close()
             for entry in report['calculation'].get('results', []):
                 old = cached.get(entry['cell'])
                 entry['cached'] = old if old is None or isinstance(old, (str, int, float, bool)) else str(old)
@@ -263,7 +266,10 @@ def _validate_file(path, cancelled=None):
             report['decoded_size'] = list(image.size)
             report['checks'].append('图片像素实际解码')
         elif suffix in {'.json', '.csv', '.tsv', '.txt', '.md', '.py', '.html', '.css', '.js', '.java'}:
-            raw = path.read_text(encoding='utf-8-sig')
+            try:
+                raw = path.read_text(encoding='utf-8-sig')
+            except UnicodeDecodeError:
+                raw = path.read_text(encoding='gb18030')
             if not raw.strip():
                 raise ValueError('文本内容为空或仅包含空白')
             if '\0' in raw:

@@ -505,6 +505,7 @@ class _TerminalActionButton(QPushButton):
                     QRectF(self.rect()),
                     self.width() / 2.0,
                     fill=theme.token_color('selected' if self.isDown() else 'hover'),
+                    border=None,
                 )
             paint_icon(
                 painter,
@@ -566,7 +567,7 @@ class _ShellChip(QLabel):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            fill = QColor(theme.token_color('hover' if theme.is_dark() else 'sheet'))
+            fill = QColor(theme.token_color('hover'))
             theme.paint_surface(painter, QRectF(self.rect()), 6.0, fill=fill, border='border')
             painter.setFont(self.font())
             painter.setPen(theme.token_color('ink_soft'))
@@ -586,6 +587,8 @@ class WorkspaceTerminal(QWidget):
         self._bash = False
         self._pending = []
         self._metadata = ''
+        self._rendered_lines = []
+        self._rendered_dark = None
         self.screen = TerminalScreen(80, 24, self.write)
         self.stream = pyte.Stream(self.screen)
         layout = QVBoxLayout(self)
@@ -763,10 +766,6 @@ class WorkspaceTerminal(QWidget):
         at_bottom, value = scroll.value() >= scroll.maximum() - 2, scroll.value()
         old_cursor = self.output.textCursor()
         selection = (old_cursor.anchor(), old_cursor.position()) if old_cursor.hasSelection() else None
-        cursor = QTextCursor(self.output.document())
-        cursor.beginEditBlock()
-        cursor.select(QTextCursor.SelectionType.Document)
-        cursor.removeSelectedText()
         rows = list(self.screen.history.top) + [self.screen.buffer[y] for y in range(self.screen.lines)]
         cursor_row = len(self.screen.history.top) + self.screen.cursor.y
         last = max(cursor_row,
@@ -777,30 +776,80 @@ class WorkspaceTerminal(QWidget):
         while (first < last and first < cursor_row
                and not any(c.data != ' ' or c.bg != 'default' for c in rows[first].values())):
             first += 1
-        formats = {}
+        new_lines = []
         for y in range(first, last + 1):
             row = rows[y]
             end = max((x for x, char in row.items() if char.data != ' ' or char.bg != 'default'), default=-1) + 1
             if y == cursor_row:
                 end = max(end, self.screen.cursor.x + 1)
+            runs = []
             run, previous = '', None
             for x in range(end):
                 char = row[x]
                 style = (char.fg, char.bg, char.bold, char.italics, char.underscore, char.reverse)
                 if previous is not None and style != previous:
-                    cursor.insertText(run, formats[previous])
+                    runs.append((run, previous))
                     run = ''
-                if style not in formats:
-                    formats[style] = self._format(style)
                 run += char.data
                 previous = style
-            if run:
-                cursor.insertText(run, formats[previous])
-            if y < last:
+            if run and previous is not None:
+                runs.append((run, previous))
+            new_lines.append(tuple(runs))
+
+        is_dark = theme.is_dark()
+        doc = self.output.document()
+        if is_dark == getattr(self, '_rendered_dark', None) and new_lines == getattr(self, '_rendered_lines', None):
+            self._paint_cursor(first)
+            return
+
+        prev_lines = getattr(self, '_rendered_lines', [])
+        common = 0
+        if is_dark == getattr(self, '_rendered_dark', None) and doc.blockCount() == len(prev_lines):
+            limit_common = min(len(prev_lines), len(new_lines))
+            while common < limit_common and prev_lines[common] == new_lines[common]:
+                common += 1
+
+        formats = {}
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        if common > 0 and common < len(new_lines):
+            block = doc.findBlockByNumber(common)
+            if block.isValid():
+                cursor.setPosition(block.position())
+                cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+            else:
+                common = 0
+                cursor.select(QTextCursor.SelectionType.Document)
+                cursor.removeSelectedText()
+        elif common > 0 and common == len(new_lines) and len(prev_lines) > len(new_lines):
+            block = doc.findBlockByNumber(common)
+            if block.isValid():
+                cursor.setPosition(max(0, block.position() - 1))
+                cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+            else:
+                common = 0
+                cursor.select(QTextCursor.SelectionType.Document)
+                cursor.removeSelectedText()
+        else:
+            common = 0
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.removeSelectedText()
+
+        total_lines = len(new_lines)
+        for idx in range(common, total_lines):
+            for run, style in new_lines[idx]:
+                if style not in formats:
+                    formats[style] = self._format(style)
+                cursor.insertText(run, formats[style])
+            if idx < total_lines - 1:
                 cursor.insertText('\n')
         cursor.endEditBlock()
+        self._rendered_lines = new_lines
+        self._rendered_dark = is_dark
         if selection:
-            limit = self.output.document().characterCount() - 1
+            limit = doc.characterCount() - 1
             old_cursor.setPosition(min(selection[0], limit))
             old_cursor.setPosition(min(selection[1], limit), QTextCursor.MoveMode.KeepAnchor)
             self.output.setTextCursor(old_cursor)

@@ -185,14 +185,17 @@ def mcp_server_rows(project, *, user_config=None, trust_path=None, live=None) ->
 
 
 class DesktopMCP:
-    def __init__(self, project, registry, ask_permission, notify, *, trust_path=None, session_grants=None):
+    def __init__(self, project, registry, ask_permission, notify, *, trust_path=None, session_grants=None, user_config=None):
         self.project = Path(project).resolve()
         self.registry = registry
         self.ask_permission = ask_permission
         self.notify = notify
         self.trust_path = trust_path
+        self.user_config = user_config
         self.session_grants = session_grants if session_grants is not None else set()
-        self.manager = MCPManager(load_mcp_servers(self.project), cwd=self.project)
+        servers = (load_mcp_servers(self.project, user_config=user_config)
+                   if user_config is not None else load_mcp_servers(self.project))
+        self.manager = MCPManager(servers, cwd=self.project)
 
     def connection_key(self):
         return digest([(config.name, server_fingerprint(config)) for config in self.manager.servers])

@@ -44,13 +44,32 @@ class FileHistory:
         self.store = MessageStore(self.directory)
         self.snapshots: list[Snapshot] = []
         self.tracked: dict[str, str | None] = {}
+        checkpoints_path = self.directory / "checkpoints.json"
         try:
-            data = json.loads((self.directory / "checkpoints.json").read_text(encoding="utf-8"))
-            self.snapshots = [Snapshot(**item, store=self.store) for item in data["snapshots"]][-MAX_SNAPSHOTS:]
+            data = json.loads(checkpoints_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = None
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("读取检查点索引失败，已跳过损坏文件：%s", exc)
+            data = None
+        if isinstance(data, dict):
+            raw_snaps = data.get("snapshots", [])
+            if isinstance(raw_snaps, list):
+                loaded: list[Snapshot] = []
+                for item in raw_snaps:
+                    if not isinstance(item, dict):
+                        logging.getLogger(__name__).warning("跳过格式损坏的检查点条目")
+                        continue
+                    try:
+                        loaded.append(Snapshot(**item, store=self.store))
+                    except (TypeError, ValueError, KeyError) as exc:
+                        logging.getLogger(__name__).warning("跳过损坏的检查点条目：%s", exc)
+                self.snapshots = loaded[-MAX_SNAPSHOTS:]
             raw = data.get("tracked", {})
-            self.tracked = raw if isinstance(raw, dict) else {name: None for name in raw}
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+            if isinstance(raw, dict):
+                self.tracked = {str(k): (v if isinstance(v, str) or v is None else None) for k, v in raw.items()}
+            elif isinstance(raw, list):
+                self.tracked = {str(name): None for name in raw}
         self._purge_credential_backups()
 
     def _is_secret_name(self, name: str) -> bool:
@@ -233,6 +252,15 @@ class FileHistory:
         self.snapshots = self.snapshots[:index + 1]
         self.tracked = dict(snapshot.backups)
         self.save()
+        referenced_refs = {s.message_ref for s in self.snapshots if s.message_ref}
+        msg_dir = getattr(self.store, "directory", self.directory / "messages")
+        if msg_dir.is_dir():
+            for entry in msg_dir.glob("*.json"):
+                if entry.name not in referenced_refs and entry.stem not in referenced_refs:
+                    try:
+                        entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return changes, messages
 
     def save(self) -> None:

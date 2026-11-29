@@ -35,9 +35,12 @@ class Command(BaseCommand):
                     if row["uid"] in {"u-1001", "u-2002"}:
                         skipped += 1  # Reference-service demo users have a public test password.
                         continue
+                    raw_hash = bytes(row["password_hash"])
+                    is_s2 = raw_hash.startswith(b"s2:") and len(raw_hash) == 35
+                    is_legacy = len(raw_hash) == 32
                     if (not row["username"] or len(row["username"]) > 150
                             or not row["uid"] or len(row["uid"]) > 64 or len(row["salt"]) != 16
-                            or len(row["password_hash"]) != 32):
+                            or not (is_s2 or is_legacy)):
                         raise CommandError("Invalid source account; no accounts imported")
                     existing = User.objects.filter(Q(pk=row["uid"]) | Q(legacy_phone=row["phone"])
                                                    | Q(username__iexact=row["username"])).first()
@@ -46,9 +49,14 @@ class Command(BaseCommand):
                             raise CommandError("Conflicting account; no accounts imported")
                         skipped += 1
                         continue
+                    encoded_pw = (
+                        f"codepulse_scrypt$s2${bytes(row['salt']).hex()}${raw_hash[3:].hex()}"
+                        if is_s2 else
+                        f"codepulse_scrypt${bytes(row['salt']).hex()}${raw_hash.hex()}"
+                    )
                     User.objects.create(id=row["uid"], username=row["username"], legacy_phone=row["phone"],
                         nickname=row["nickname"], date_joined=datetime.fromtimestamp(row["created_at"], tz=timezone.utc),
-                        password=f"codepulse_scrypt${bytes(row['salt']).hex()}${bytes(row['password_hash']).hex()}")
+                        password=encoded_pw)
                     added += 1
                 if not options["apply"]:
                     transaction.set_rollback(True)

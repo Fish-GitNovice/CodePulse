@@ -230,6 +230,8 @@ class PermissionEngine:
         dynamic = tool in self.skill_tools
         managed = tool in self.agent_tools
         if tool == "deliver":
+            if self.mode == "plan":
+                return PermissionDecision("deny", "规划模式下禁止交付产物声明", "plan_mode")
             # 交付声明只登记「用户要的成品」路径，不读写文件；成品常在项目外
             #（桌面上的作业），不能进 FILE_TOOLS——那会触发沙箱外路径确认。
             if not isinstance(args.get("path"), str) or not args["path"].strip():

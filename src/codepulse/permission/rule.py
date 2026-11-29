@@ -58,7 +58,10 @@ _PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
 # 通用凭据存储：.npmrc 可含 _authToken，.git-credentials/.netrc 是明文口令库，
 # credentials.json 是 gcloud 等工具的默认凭据文件名（2026-11-18 审计 G-2）。
 # PEM 证书不在列：公开证书不含私钥，私钥内容还有 secret_guard 的形态兜底。
-_CREDENTIAL_STORES = frozenset({".git-credentials", ".netrc", ".npmrc", "credentials.json"})
+_CREDENTIAL_STORES = frozenset({
+    ".git-credentials", ".netrc", "_netrc", ".npmrc", ".pypirc",
+    "credentials.json", ".dockerconfigjson",
+})
 
 
 def _file_name(value: str) -> tuple[str, str]:
@@ -89,6 +92,8 @@ def secret_file_name(value: str) -> str | None:
     name, parent = _file_name(value)
     if name == "config.yaml" and parent == ".codepulse":
         return "项目配置可能含明文密钥"
+    if (name == "credentials" and parent == ".aws") or (name == "config.json" and parent == ".docker"):
+        return "凭据存储文件（可能含访问令牌或明文口令）"
     if name == ".env" or (name.startswith(".env.") and name not in _ENV_TEMPLATES):
         return "环境变量文件可能含凭据（模板文件 .env.example 等不受限）"
     if name in _PRIVATE_KEY_NAMES or name == "private.key":
@@ -210,6 +215,7 @@ class RuleSet:
         self.reload()
 
     def reload(self) -> None:
+        self._pattern_cache.clear()
         self.layers = []
         self.policies = []
         approvals = self.trust.approvals()

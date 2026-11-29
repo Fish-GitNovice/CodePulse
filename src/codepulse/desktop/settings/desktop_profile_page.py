@@ -127,7 +127,7 @@ class ProfileCard(QFrame):
         self.setObjectName("profileAccountCard")
         self.setMinimumHeight(ui_px(78))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        theme.style_widget(self, "QFrame#profileAccountCard { background:@sheet;"
+        theme.style_widget(self, "QFrame#profileAccountCard { background:@wash;"
                            " border:1px solid @border_strong; border-radius:16px; }")
         row = QHBoxLayout(self)
         row.setContentsMargins(ui_px(18), ui_px(16), ui_px(18), ui_px(16))

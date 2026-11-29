@@ -71,8 +71,8 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)[?&]sig=[A-Za-z0-9%\-_.+/]{20,}"), MASK),
     # URL 查询参数凭据（保留 & / # 分隔符，避免误伤后续正常 query 参数）。
     (re.compile(
-        r"(?i)([?&][A-Za-z0-9_.\-]*(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token"
-        r"|client[_-]?secret|token|secret|password|passwd|pwd|credential)=)"
+        r"(?i)([?&][A-Za-z0-9_.\-]*(?:api[_-]?key|apikey|auth[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token"
+        r"|client[_-]?secret|token|secret|password|passwd|pass|pwd|credential|key)=)"
         r"(?!\[redacted\])([^&\s\"'#]{8,})"
     ), r"\1" + MASK),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"), MASK),

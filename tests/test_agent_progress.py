@@ -44,6 +44,22 @@ def test_preview_retries_cannot_be_reset_by_unrelated_successes():
     assert not tracker.stalled and tracker.preview_failures == 0
 
 
+def test_local_http_probe_success_resets_preview_failures_but_launch_does_not():
+    tracker = ToolProgress()
+    for index in range(3):
+        call = ToolCallComplete(f'p-{index}', 'run', {'command': 'curl -sS http://127.0.0.1:8000/'})
+        tracker.observe([call], [ToolResultBlock(f'p-{index}', f'connection refused {index}', True)])
+    assert tracker.preview_failures == 3
+    # 启动服务器本身退出码 0 不能算服务探活成功
+    launch = ToolCallComplete('launch', 'run', {'command': 'python -m http.server 8000'})
+    tracker.observe([launch], [ToolResultBlock('launch', 'started', False)])
+    assert tracker.preview_failures == 3
+    # 真正的本机 HTTP 探活成功应清零 preview_failures，避免长任务分散失败累加判停
+    probe_ok = ToolCallComplete('ok', 'run', {'command': 'curl -sS http://127.0.0.1:8000/'})
+    tracker.observe([probe_ok], [ToolResultBlock('ok', 'HTTP 200 OK', False)])
+    assert tracker.preview_failures == 0 and not tracker.stalled
+
+
 class RepeatingProvider:
     name = model = 'offline'
     context_window = 128000

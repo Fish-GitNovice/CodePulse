@@ -48,7 +48,7 @@ class AutomationPage(QWidget):
             return
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
-            painter.fillPath(window_surface_path(self), theme.token_color("topbar"))
+            painter.fillPath(window_surface_path(self), theme.token_color("canvas"))
 
     def __init__(self, window):
         super().__init__(window)

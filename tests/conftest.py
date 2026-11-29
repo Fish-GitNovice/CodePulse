@@ -174,3 +174,30 @@ def _no_leaked_worker_thread():
             f"用例结束仍残留 {len(leaked) - before} 个 worker 线程（{names}）；"
             "窗口没关干净或 worker 循环没停。"
         )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_theme_dark():
+    """主题明暗状态是模块级全局变量（desktop_theme._dark），用例之间必须还原，
+    否则切过暗色主题的用例会把后续全部默认浅色断言染红。"""
+    import sys
+
+    mod = sys.modules.get("codepulse.desktop.theme.desktop_theme")
+    before = getattr(mod, "_dark", False) if mod is not None else False
+    if mod is not None:
+        mod._dark = False
+    yield
+    mod = sys.modules.get("codepulse.desktop.theme.desktop_theme")
+    if mod is not None:
+        mod._dark = before
+
+
+def pytest_collection_modifyitems(items):
+    """自动为使用桌面 Qt 窗口/控件夹具的用例打上 ``desktop`` 标记，
+    方便日常用 ``pytest -m "not desktop"`` 跑秒级逻辑快回归，同时保持默认全量行为不变。"""
+    desktop_fixtures = {"window", "qtbot", "qapp", "desktop_window"}
+    desktop_mark = pytest.mark.desktop
+    for item in items:
+        fixturenames = set(getattr(item, "fixturenames", ()))
+        if (fixturenames & desktop_fixtures) or "desktop" in item.nodeid.lower():
+            item.add_marker(desktop_mark)

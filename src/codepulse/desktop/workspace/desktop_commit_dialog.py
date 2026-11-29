@@ -367,13 +367,13 @@ class CommitDialog(GlassDialog):
         text_selection = theme.token('text_selection')
         faint = theme.token('faint')
         danger_ink = theme.token('danger_ink')
-        field_bg = '#17171a' if dark else '#f7f8fa'
-        field_border = 'rgba(255, 255, 255, 0.10)' if dark else '#e2e5ea'
+        field_bg = '#17171a' if dark else '#f7f7f7'
+        field_border = 'rgba(255, 255, 255, 0.10)' if dark else '#dfdfdf'
         field_focus = 'rgba(76, 154, 255, 0.55)' if dark else 'rgba(47, 117, 195, 0.62)'
-        pill_bg = 'rgba(255, 255, 255, 0.055)' if dark else '#f3f4f6'
-        pill_border = 'rgba(255, 255, 255, 0.08)' if dark else '#e5e7eb'
-        cancel_bg = 'rgba(255, 255, 255, 0.06)' if dark else '#f3f4f6'
-        cancel_hover = 'rgba(255, 255, 255, 0.11)' if dark else '#e8eaee'
+        pill_bg = 'rgba(255, 255, 255, 0.055)' if dark else '#f3f3f3'
+        pill_border = 'rgba(255, 255, 255, 0.08)' if dark else '#e4e4e4'
+        cancel_bg = 'rgba(255, 255, 255, 0.06)' if dark else '#f3f3f3'
+        cancel_hover = 'rgba(255, 255, 255, 0.11)' if dark else '#ececec'
         ui_sans_css = UI_FONT_STACK_CSS
         theme.apply_stylesheet(self, f'''
             QDialog#commitDialog {{ background:{sheet}; border:1px solid {border}; border-radius:16px; font-family:{ui_sans_css}; }}

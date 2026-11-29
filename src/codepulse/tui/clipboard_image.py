@@ -218,11 +218,14 @@ def _unique_path(directory: Path) -> Path:
 
 
 def _file_url_to_path(url: str) -> str:
-    """`file:///C:/a.png` → `C:\\a.png`（浏览器"复制图片地址"粘出来就是这种）。"""
+    """`file:///C:/a.png` → `C:\\a.png`，`file://server/share/a.png` → `\\\\server\\share\\a.png`。"""
     from urllib.parse import unquote, urlparse
 
-    target = unquote(urlparse(url).path)
+    parsed = urlparse(url)
+    target = unquote(parsed.path)
     if os.name == "nt":
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return f"\\\\{unquote(parsed.netloc)}{target.replace('/', os.sep)}"
         target = target.lstrip("/").replace("/", os.sep)
     return target
 

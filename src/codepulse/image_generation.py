@@ -322,8 +322,9 @@ def encode_image(data, suffix):
             result = BytesIO()
             if suffix in {".jpg", ".jpeg"}:
                 if "A" in image.getbands():
+                    rgba = image.convert("RGBA")
                     background = Image.new("RGB", image.size, "white")
-                    background.paste(image.convert("RGBA"), mask=image.convert("RGBA").getchannel("A"))
+                    background.paste(rgba, mask=rgba.getchannel("A"))
                     image = background
                 else:
                     image = image.convert("RGB")

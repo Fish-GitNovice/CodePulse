@@ -146,3 +146,17 @@ def test_empty_secrets_are_left_alone(codec):
     """空字符串不加密（也不产出 ``$sealed`` 空壳），免得读出来变成 ``{}``。"""
     payload = codec.encode(session(token="").to_dict())
     assert payload["auth"]["access_token"] == ""
+
+
+def test_production_default_scrypt_n_roundtrip(monkeypatch):
+    """Verify the production default scrypt work factor (n=2**17) works end-to-end."""
+    import hmac
+    import secrets
+    from codepulse.account import web_accounts
+
+    monkeypatch.setattr(web_accounts, "_SCRYPT_N", 131072)
+    salt = secrets.token_bytes(16)
+    digest = web_accounts.password_hash("prod-smoke-pass!", salt)
+    assert len(digest) == 32
+    assert hmac.compare_digest(web_accounts.password_hash("prod-smoke-pass!", salt), digest)
+    assert not hmac.compare_digest(web_accounts.password_hash("wrong-pass!", salt), digest)

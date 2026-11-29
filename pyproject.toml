@@ -31,6 +31,7 @@ dependencies = [
     # >=1.6.1，不写死下限就永远停在有问题的版本上。
     "soupsieve>=4.0.0",
     "jsonschema>=4.20,<5",
+    "referencing>=0.35",
     "playwright>=1.58,<2",
     "APScheduler>=3.11,<4",
     "SQLAlchemy>=2,<3",
@@ -48,7 +49,7 @@ codepulse = "codepulse.cli:main"
 codepulse-automation = "codepulse.automation.__main__:main"
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-asyncio>=0.24", "jsonschema>=4.20,<5"]
+test = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "pytest-timeout>=2.3", "jsonschema>=4.20,<5"]
 
 [build-system]
 requires = ["hatchling"]
@@ -70,6 +71,9 @@ exclude = ["**/__pycache__", "**/*.pyc", "**/.codepulse", "**/.pytest_cache", "*
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "desktop: Qt / PySide6 桌面端界面用例（可用 -m 'not desktop' 跳过以运行秒级逻辑快回归）",
+]
 
 [tool.ruff]
 line-length = 120

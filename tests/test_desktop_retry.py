@@ -43,19 +43,20 @@ def test_retry_countdown_uses_deadline_and_yields_to_real_response(qapp, monkeyp
         bar.close()
 
 
-@pytest.mark.parametrize('code, message, allowed', [
-    ('NetworkError', '网络连接失败（已自动重试 5 次仍失败，不再重试）', True),
-    ('RateLimitError', '429 rate limit', True),
-    ('AuthenticationError', 'invalid api key', False),
-    ('quota', 'quota exhausted', False),
+@pytest.mark.parametrize('code, message, allowed, expected_detail', [
+    ('NetworkError', '网络连接失败（已自动重试 5 次仍失败，不再重试）', True, '网络连接失败，已自动重试 5 次。'),
+    ('NetworkError', '网络连接失败（本轮累计已自动重试 25 次仍频繁中断，不再重试）', True, '网络连接失败，本轮累计已自动重试 25 次。'),
+    ('RateLimitError', '429 rate limit', True, None),
+    ('AuthenticationError', 'invalid api key', False, None),
+    ('quota', 'quota exhausted', False, None),
 ])
-def test_failure_continuation_is_for_transient_errors(qapp, code, message, allowed):
+def test_failure_continuation_is_for_transient_errors(qapp, code, message, allowed, expected_detail):
     card = TurnFailureCard()
     try:
         card.set_error({'code': code, 'message': message})
         assert card.retry_button.isHidden() != allowed
-        if code == 'NetworkError':
-            assert card.details.text() == '网络连接失败，已自动重试 5 次。'
+        if expected_detail is not None:
+            assert card.details.text() == expected_detail
     finally:
         card.close()
 
@@ -173,3 +174,89 @@ def test_resume_runs_the_real_turn_on_the_existing_history(window, agents):
     assert '查一下玉林天气完成' in window.transcript.toPlainText()
     assert [message.role for message in window.conversation.history] == ['user', 'assistant']
     assert window.conversation.history[-1].content == '查一下玉林天气完成'
+
+
+def test_mid_turn_network_failure_keeps_timeline_change_summary_and_diagnostics(window, qapp):
+    """中途网络失败且没有最终正文时：过程时间线、已编辑文件卡、进度与诊断详情默认可看。"""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.llm import ToolUseBlock
+    from codepulse.tool import Result
+
+    window._set_chat_mode(True)
+    row = window._start_message('assistant')
+    activity = row.add_activity(time.monotonic())
+    row.append('先检查并更新配置文件。')
+    activity.tool_event(ToolEvent('t-read', 'read', {'path': 'app.py'}, ToolPhase.START))
+    activity.tool_event(ToolEvent('t-read', 'read', {'path': 'app.py'}, ToolPhase.END, Result('print(1)', False)))
+    activity.tool_event(ToolEvent('t-edit', 'edit', {'path': 'app.py', 'old_string': 'print(1)', 'new_string': 'print(2)\nprint(3)'}, ToolPhase.START))
+    activity.tool_event(ToolEvent('t-edit', 'edit', {'path': 'app.py', 'old_string': 'print(1)', 'new_string': 'print(2)\nprint(3)'}, ToolPhase.END, Result('ok', False)))
+
+    err = {'code': 'NetworkError', 'message': 'connection reset by peer（已自动重试 5 次仍失败，不再重试）'}
+    row.stream.finish('error', err)
+    activity.finish(error=err['message'], elapsed_seconds=1049)
+    qapp.processEvents()
+
+    # 1. 过程时间线保持展开，不会把已完成操作折叠消失
+    assert activity.isVisible() and activity.process_content.isVisible()
+    assert activity.summary_toggle.expanded
+    assert activity.summary_toggle.always_show_chevron
+    assert activity.summary_toggle.text() == '请求失败，用时 17m 29s'
+    assert '先检查并更新配置文件' in activity.sealed_text()
+    assert activity.records['t-edit'].state == 'end'
+
+    # 2. 已落盘的编辑文件摘要卡片直接可见，排在失败卡片上方
+    assert row.summary_card is not None and row.summary_card.isVisible()
+    assert row.summary_card.heading.text() == '已编辑 1 个文件'
+    assert row.column_layout.indexOf(row.summary_card) < row.column_layout.indexOf(row.failure_card)
+
+    # 3. 失败卡片带进度上下文、断点续跑按钮与可折叠技术详情
+    card = row.failure_card
+    assert card.isVisible()
+    assert card.details.text() == '网络连接失败，已自动重试 5 次。'
+    assert card.progress_label.isVisible()
+    assert '已完成 2 次操作' in card.progress_label.text()
+    assert '修改了 1 个文件' in card.progress_label.text()
+    assert card.retry_button.isVisible() and card.retry_button.text() == '从中断处继续'
+    assert card.diagnostic_toggle.isVisible() and card.diagnostic_view.isHidden()
+    card.diagnostic_toggle.click()
+    assert card.diagnostic_view.isVisible()
+    assert 'NetworkError' in card.diagnostic_view.text()
+    assert 'connection reset by peer' in card.diagnostic_view.text()
+
+    # 4. 重载已保存的历史会话同样保留可见时间线与编辑摘要，不丢真实错误
+    conv = Conversation()
+    conv.add_user('帮我修改 app.py')
+    conv.add_assistant('先检查并更新配置文件。', tool_uses=[
+        ToolUseBlock('t-read', 'read', {'path': 'app.py'}),
+        ToolUseBlock('t-edit', 'edit', {'path': 'app.py', 'old_string': 'print(1)', 'new_string': 'print(2)\nprint(3)'}),
+    ])
+    conv.add_tool_result('t-read', 'print(1)')
+    conv.add_tool_result('t-edit', 'ok')
+    conv.add_assistant(ERROR_NOTICE, turn_status='failed', turn_error=err['message'])
+    save_session(str(window.project), 'mid-turn-net-fail', conv)
+    window._open_session_by_id('mid-turn-net-fail')
+    pump(window, lambda: bool(window.transcript.messages)
+         and hasattr(window.transcript.messages[-1], 'failure_card'))
+    restored = window.transcript.messages[-1]
+    assert restored.activity.isVisible() and restored.activity.process_content.isVisible()
+    assert restored.summary_card is not None and restored.summary_card.isVisible()
+    assert restored.failure_card.details.text() == '网络连接失败，已自动重试 5 次。'
+    assert '已完成 2 次操作' in restored.failure_card.progress_label.text()
+    assert restored.failure_card.retry_button.text() == '从中断处继续'
+
+
+def test_zero_progress_failure_stays_compact_without_progress_line(window, qapp):
+    """刚发起就失败（零进度）：不显示多余进度提示，按钮保持「继续尝试」。"""
+    window._set_chat_mode(True)
+    row = window._start_message('assistant')
+    activity = row.add_activity()
+    row.stream.finish('error', {'code': 'NetworkError', 'message': '连接中断'})
+    activity.finish(error='连接中断', elapsed_seconds=3)
+    qapp.processEvents()
+
+    assert not activity.isVisible()
+    assert row.summary_card is None
+    assert row.failure_card.isVisible()
+    assert row.failure_card.progress_label.isHidden()
+    assert row.failure_card.retry_button.text() == '继续尝试'

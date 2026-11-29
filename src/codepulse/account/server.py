@@ -156,6 +156,9 @@ class AuthServerState:
                        expires_at=now + self.expires_in,
                        refresh_expires_at=now + self.refresh_expires_in, domain=domain)
         with self.lock:
+            expired = [k for k, g in self.grants.items() if now >= g.refresh_expires_at]
+            for k in expired:
+                self.grants.pop(k, None)
             self.grants[access] = grant
             self.grants[refresh] = grant
         return {
@@ -595,16 +598,33 @@ class AuthServer:
 
     def __init__(self, *, host: str = "127.0.0.1", port: int = 0, prefix: str = "/v2/plugin",
                  verbose: bool = False, users_path=None,
-                 allow_test_auth=False, demo_accounts=False, **state_kwargs):
-        local = host == "localhost" or ipaddress.ip_address(host).is_loopback
+                 allow_test_auth=False, demo_accounts=False, allow_remote: bool = False, **state_kwargs):
+        bare_host = host.strip()
+        if bare_host.startswith("[") and bare_host.endswith("]"):
+            bare_host = bare_host[1:-1]
+        try:
+            ip_obj = ipaddress.ip_address(bare_host)
+        except ValueError:
+            ip_obj = None
+        local = bare_host.lower() == "localhost" or (ip_obj is not None and ip_obj.is_loopback)
         if not local and (allow_test_auth or demo_accounts):
             raise ValueError("测试授权和演示账号只能绑定本机地址")
+        if not local and not allow_remote:
+            raise ValueError("参考认证服务端默认仅允许绑定本机回环地址；如确需监听非本机地址，请显式传入 allow_remote=True / --allow-remote")
         self.prefix = prefix.rstrip("/")
         self.state = AuthServerState(**state_kwargs)
-        self._httpd = ThreadingHTTPServer((host, port), _Handler)
-        names = {host.lower()}
+        if ip_obj is not None and ip_obj.version == 6:
+            import socket
+
+            class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+                address_family = socket.AF_INET6
+
+            self._httpd = _IPv6ThreadingHTTPServer((bare_host, port), _Handler)
+        else:
+            self._httpd = ThreadingHTTPServer((bare_host, port), _Handler)
+        names = {f"[{bare_host.lower()}]" if (ip_obj is not None and ip_obj.version == 6) else bare_host.lower()}
         if local:
-            names.update({"127.0.0.1", "localhost"})
+            names.update({"127.0.0.1", "localhost", "[::1]"})
         self._httpd.allowed_hosts = {f"{name}:{self.port}" for name in names}
         self._httpd.daemon_threads = True
         self._httpd.auth_state = self.state          # type: ignore[attr-defined]
@@ -690,12 +710,13 @@ def main(argv=None) -> int:
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--users-db", type=Path, help="账号数据库路径，默认位于本机账号配置目录")
     parser.add_argument("--demo-accounts", action="store_true", help="仅供本机测试：创建 HTML 稿中的演示账号")
+    parser.add_argument("--allow-remote", action="store_true", help="显式允许绑定非本机回环地址（不建议在不可信网络中使用）")
     args = parser.parse_args(argv)
 
     from .. import userdirs
     users_path = args.users_db or userdirs.home() / "account" / "server" / "users.sqlite3"
     server = AuthServer(host=args.host, port=args.port, prefix=args.prefix, verbose=args.verbose,
-                        users_path=users_path, demo_accounts=args.demo_accounts)
+                        users_path=users_path, demo_accounts=args.demo_accounts, allow_remote=args.allow_remote)
     server.start()
     print(f"认证服务端已启动：{server.base_url}{server.prefix}")
     print(f"授权页示例：{server.base_url}/sso/authorize?state=<票据>")

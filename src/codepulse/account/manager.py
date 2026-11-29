@@ -256,6 +256,8 @@ class AuthManager:
             current = self._session
             if current is None:
                 raise UnauthorizedError("尚未登录")
+            if self._rejected_token and current.auth.access_token == self._rejected_token:
+                raise UnauthorizedError("登录状态已失效，请重新登录。")
             flight = self._refresh_in_flight
             owner = flight is None
             if owner:

@@ -305,6 +305,7 @@ class Keyring:
                 raise KeyMismatchError("并发创建密钥环后无法读取已有密钥环") from exc
             if isinstance(disk_raw, dict) and disk_raw.get("key_id"):
                 return cls._restore(path, protector, disk_raw)
+            raise KeyMismatchError("并发创建密钥环后读取到的密钥环格式无效")
         return ring
 
     @classmethod
@@ -345,7 +346,14 @@ class Keyring:
             except FileExistsError:
                 won = False
             except OSError:
-                os.replace(temporary, self.path)
+                try:
+                    fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    won = False
+                else:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(text)
+                    _restrict(self.path)
         else:
             os.replace(temporary, self.path)
         try:

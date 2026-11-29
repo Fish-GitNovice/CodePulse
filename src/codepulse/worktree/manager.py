@@ -139,11 +139,19 @@ class Manager:
                 worktree = self._recover_worktree(name, wt_path)
                 self.active[name] = worktree
                 return worktree
+            existed_before = wt_path.exists()
+            branch_exists = bool(await self._git_or_empty("show-ref", "--verify", f"refs/heads/{branch}"))
+            if branch_exists:
+                unmerged = await self._git_or_empty("rev-list", "--count", f"{base_ref}..{branch}")
+                if unmerged.isdigit() and int(unmerged) > 0:
+                    raise ValueError(f"分支 {branch} 已存在且包含 {unmerged} 个未合并提交，已取消重置以防丢失提交")
             try:
-                # -B 而不是 -b：上次残留的孤儿分支不会让创建失败。
-                await run_git(self.repo_root, "worktree", "add", "-B", branch, "--", str(wt_path), base_ref)
+                # 仅在孤儿分支无未合并提交时用 -B 复用，避免强行重置丢失提交。
+                flag = "-B" if branch_exists else "-b"
+                await run_git(self.repo_root, "worktree", "add", flag, branch, "--", str(wt_path), base_ref)
             except RuntimeError:
-                shutil.rmtree(wt_path, ignore_errors=True)
+                if not existed_before:
+                    shutil.rmtree(wt_path, ignore_errors=True)
                 raise
             await perform_post_creation_setup(self.repo_root, wt_path, self.symlink_dirs)
             head = await run_git(wt_path, "rev-parse", "HEAD")
@@ -224,8 +232,6 @@ class Manager:
         if worktree is None:
             return AutoCleanupReport(kept=False)
         if worktree.manual:
-            return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
-        if await has_worktree_changes(worktree.path, worktree.head_commit):
             return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
         try:
             await self.remove(name)

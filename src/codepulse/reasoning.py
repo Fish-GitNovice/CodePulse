@@ -428,7 +428,12 @@ def continuation_config(config):
         # confirmed execution receipt only needs the minimum thinking budget.
         reduced_budget = min(reduced_budget, MIN_THINKING_BUDGET)
         params = deepcopy(reduced.params)
-        params['extra_body']['thinking_budget'] = reduced_budget
+        if isinstance(params.get('extra_body'), dict):
+            params['extra_body']['thinking_budget'] = reduced_budget
+        elif 'thinking_budget' in params:
+            params['thinking_budget'] = reduced_budget
+        else:
+            params.setdefault('extra_body', {})['thinking_budget'] = reduced_budget
         reduced = replace(reduced, params=params)
     if original_budget is not None and reduced_budget is not None and original_budget <= reduced_budget:
         return config
