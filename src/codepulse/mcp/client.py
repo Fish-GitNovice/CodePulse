@@ -17,6 +17,7 @@ from urllib.request import Request as URLRequest
 from ..config import MCPServerConfig, valid_mcp_url
 from ..child_env import runtime_environment
 from ..http_redirects import open_authenticated as urlopen
+from ..process_runtime import kill_process_tree
 from ..secret_guard import redact_with_notice
 from ..tool.base import Result, truncate
 
@@ -159,30 +160,17 @@ class _StdioTransport(_Transport):
 
     @staticmethod
     async def _terminate_process_tree(process: Any) -> None:
+        # killer 预算比别处紧（2s）：连接器关闭发生在退出路径上，不值得等。
         pid = getattr(process, "pid", None)
-        if sys.platform == "win32" and isinstance(pid, int) and pid > 0:
+        if sys.platform == "win32" and isinstance(pid, int) and pid > 0 \
+                and getattr(process, "returncode", None) is None:
+            await kill_process_tree(process, timeout=2, killer_env=runtime_environment())
+            return
+        if getattr(process, "returncode", None) is None:
             try:
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill", "/PID", str(pid), "/T", "/F",
-                    env=runtime_environment(),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                try:
-                    await asyncio.wait_for(killer.wait(), 2)
-                except asyncio.TimeoutError:
-                    killer.kill()
-                    await killer.wait()
-                if getattr(process, "returncode", None) is not None:
-                    return
-            except OSError:
+                process.kill()
+            except ProcessLookupError:
                 pass
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
 
     async def close(self) -> None:
         process = self.process

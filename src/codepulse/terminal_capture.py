@@ -18,35 +18,12 @@ import time
 from typing import Any
 
 from .child_env import filtered_environment
+from .process_runtime import kill_process_tree
 
 
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is None:
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                'taskkill', '/PID', str(process.pid), '/T', '/F',
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            try:
-                await asyncio.wait_for(killer.wait(), 5)
-            except TimeoutError:
-                try:
-                    killer.kill()
-                    await asyncio.wait_for(killer.wait(), 5)
-                except (OSError, TimeoutError):
-                    pass
-        except OSError:
-            pass
-        if process.returncode is None:
-            try:
-                process.kill()
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        try:
-            await asyncio.wait_for(process.wait(), 5)
-        except TimeoutError:
-            pass
+    # 终止整棵进程树并回收；超时预算与兜底统一走共享实现。
+    await kill_process_tree(process)
 
 
 def _publish(image_path: Path, target: Path) -> list[int]:

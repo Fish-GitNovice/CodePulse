@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from filelock import FileLock, Timeout
 from lxml import etree
 
+from .process_runtime import kill_process_tree_sync
 from .child_env import runtime_environment
 from .document_images import _cancel, render_pdf_page
 from .document_text import DOCUMENT_SIZE_LIMIT, _check_package
@@ -87,26 +88,8 @@ def _source_xml(path):
 
 
 def _stop(process):
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == 'nt':
-            subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
-        else:
-            import signal
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        process.wait(timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        try:
-            process.kill()
-            process.wait(timeout=2)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    """终止排版引擎整棵进程树并回收；超时预算与兜底统一走共享实现。"""
+    kill_process_tree_sync(process)
 
 
 def _profile_dir(root):

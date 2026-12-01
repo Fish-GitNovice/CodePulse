@@ -4,8 +4,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import logging
-import os
-import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +12,7 @@ from filelock import FileLock, Timeout
 
 from ..child_env import config_search_paths, task_environment
 from .spawn import windowless_python, windows_hidden_process_kwargs
+from ..process_runtime import kill_process_tree_sync
 from .store import Store
 from .notifications import notify
 
@@ -80,22 +79,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                         try:
                             process.wait(timeout=spec.get('timeout_seconds', 300))
                         except subprocess.TimeoutExpired:
-                            if os.name == 'nt':
-                                try:
-                                    subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
-                                                   **windows_hidden_process_kwargs(), timeout=10)
-                                except (OSError, subprocess.SubprocessError):
-                                    pass
-                            else:
-                                try:
-                                    os.killpg(process.pid, signal.SIGKILL)
-                                except OSError:
-                                    pass
-                            try:
-                                process.kill()
-                                process.wait(timeout=10)
-                            except (OSError, subprocess.SubprocessError):
-                                pass
+                            # 整树终止并回收；超时预算与兜底统一走共享实现。
+                            kill_process_tree_sync(process)
                             raise
                     if process.returncode:
                         store.finish(run_id, 'failed', f'后台任务进程退出码 {process.returncode}；诊断：{logfile}')

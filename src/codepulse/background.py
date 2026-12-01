@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .process_runtime import kill_process_tree_sync
+
 # 单个任务保留的输出上限（字节）。与 WorkBuddy 的 clampOutputBytes 一致。
 OUTPUT_LIMIT = 2 * 1024 * 1024
 _READ_CHUNK = 65536
@@ -179,24 +181,12 @@ class _Task:
 
 
 def _terminate(process: subprocess.Popen) -> bool:
-    """尽力终止整棵进程树；返回是否确认送达。"""
-    if process.poll() is not None:
-        return True
-    try:
-        if os.name == "nt":
-            done = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                  capture_output=True, timeout=10,
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
-            return done.returncode == 0 or process.poll() is not None
-        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and process.poll() is None:
-            time.sleep(0.02)
-        if process.poll() is None:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        return True
-    except (OSError, ProcessLookupError, subprocess.SubprocessError):
-        return process.poll() is not None
+    """尽力终止整棵进程树并回收；返回是否确认退出。
+
+    POSIX 侧保留 1.5s 的 SIGTERM 优雅期：后台任务多是常驻服务，得给它
+    机会收尾（写日志、关连接）。超时预算与信号策略统一走共享实现。
+    """
+    return kill_process_tree_sync(process, grace_seconds=1.5)
 
 
 class BackgroundTasks:

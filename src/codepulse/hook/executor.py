@@ -31,7 +31,7 @@ from typing import Coroutine, Any
 
 from .matcher import lookup_path
 from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, HttpAction, Payload, Rule
-from ..process_runtime import run_process
+from ..process_runtime import kill_process_tree, run_process
 from ..process_guard import ProcessProtectionError
 from ..child_env import filtered_environment
 from ..http_redirects import open_authenticated
@@ -79,29 +79,11 @@ def _tail(text: str) -> str:
 
 
 async def _terminate(process: asyncio.subprocess.Process) -> None:
-    """终止 shell 及其子进程并回收：Windows 用 taskkill /T，POSIX 杀进程组。"""
-    if process.returncode is None:
-        if os.name == "nt":
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/PID", str(process.pid), "/T", "/F",
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            await killer.wait()
-        else:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-    try:
-        await process.wait()
-    except ProcessLookupError:
-        pass
+    """终止 shell 及其子进程并回收；超时预算与兜底统一走共享实现。
+
+    此前这里的 killer.wait() 没有超时：taskkill 本身挂住会拖死整个钩子清理。
+    """
+    await kill_process_tree(process)
 
 
 async def _spawn_protected(spawn_coro: Coroutine[Any, Any, asyncio.subprocess.Process]) -> asyncio.subprocess.Process:

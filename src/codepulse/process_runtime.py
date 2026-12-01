@@ -11,6 +11,7 @@ import logging
 import os
 import signal
 import subprocess
+import time
 from collections.abc import Callable
 
 from .process_guard import check_process_command
@@ -18,6 +19,53 @@ from .process_guard import check_process_command
 OUTPUT_DRAIN_SECONDS = 0.25
 CLEANUP_SECONDS = 5.0
 _pending_cleanup: set[asyncio.Task] = set()
+
+
+def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
+                           grace_seconds: float = 0.0) -> bool:
+    """终止一棵同步（subprocess.Popen）进程树并回收。
+
+    Windows 用 taskkill /T /F；POSIX 先对进程组 SIGTERM 并留 `grace_seconds`
+    优雅期（后台常驻服务要机会收尾），再 SIGKILL。所有等待都有界，返回是否
+    确认整树退出。此前 taskkill+killpg+wait 的组合在 automation/background/
+    document_layout 各写一份，POSIX 侧有的忘了优雅期、有的收尾不等回收——
+    统一到这份，按参数取回各自原本的语义。
+    （伪终端 winpty 的 Process 不是 Popen 接口，终端关闭走自己的 close(force)。）
+    """
+    if process.poll() is not None:
+        return True
+    if os.name == 'nt':
+        try:
+            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                           capture_output=True, timeout=timeout,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            pgid = os.getpgid(process.pid)
+            os.killpg(pgid, signal.SIGTERM if grace_seconds > 0 else signal.SIGKILL)
+        except (OSError, ProcessLookupError, PermissionError):
+            pass
+        if grace_seconds > 0:
+            deadline = time.monotonic() + grace_seconds
+            while time.monotonic() < deadline and process.poll() is None:
+                time.sleep(0.02)
+        if process.poll() is None:
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (OSError, ProcessLookupError, PermissionError):
+                pass
+    if process.poll() is None:
+        try:
+            process.kill()
+        except (OSError, ProcessLookupError, subprocess.SubprocessError):
+            pass
+    try:
+        process.wait(timeout=timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def _own_cleanup(task):
@@ -94,6 +142,59 @@ def _close(transport):
             else:
                 pipe.close()
     transport.close()
+
+
+async def kill_process_tree(process, *, timeout: float = CLEANUP_SECONDS,
+                            killer_env: dict[str, str] | None = None) -> bool:
+    """终止一棵 asyncio 子进程树并回收：Windows 用 taskkill /T /F，POSIX 杀进程组。
+
+    工具/钩子/终端/MCP 此前各持一份拷贝，超时与兜底各不相同——有的
+    killer.wait() 无界（清理可能被挂死的 taskkill 拖住），有的 killer 超时后
+    不杀 killer（残留一枚 taskkill 进程）。统一为：killer 有界等待、超时先杀
+    killer、主进程未退补一次 kill()、回收等待有界。返回是否确认整树退出。
+    """
+    complete = True
+    pid = getattr(process, 'pid', None)
+    if getattr(process, 'returncode', None) is None:
+        if os.name == 'nt' and isinstance(pid, int) and pid > 0:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    'taskkill', '/PID', str(pid), '/T', '/F',
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, env=killer_env,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                try:
+                    await asyncio.wait_for(killer.wait(), timeout)
+                except TimeoutError:
+                    complete = False
+                    try:
+                        killer.kill()
+                        await killer.wait()
+                    except (OSError, ProcessLookupError):
+                        pass
+                if killer.returncode != 0 and getattr(process, 'returncode', None) is None:
+                    complete = False
+            except OSError:
+                complete = False
+        else:
+            # 非进程组长（没 start_new_session）时 killpg 找不到组，落到 kill()。
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if getattr(process, 'returncode', None) is None:
+            try:
+                process.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout)
+    except TimeoutError:
+        complete = False
+    except (ProcessLookupError, OSError):
+        pass
+    return complete
 
 
 async def _stop(transport, protocol) -> bool:

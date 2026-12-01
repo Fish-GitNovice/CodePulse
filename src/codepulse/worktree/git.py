@@ -21,6 +21,7 @@ from pathlib import Path
 
 from ..hook.executor import _spawn_protected
 from ..git_safety import config_environment, inspection_environment
+from ..process_runtime import kill_process_tree
 
 GIT_TIMEOUT = 60.0
 
@@ -47,25 +48,8 @@ async def run_git_config(work_dir: str | Path, *args: str) -> str:
 
 
 async def _kill_git_process(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is None and sys.platform == "win32":
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/PID", str(process.pid), "/T", "/F",
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            await asyncio.wait_for(killer.wait(), 5)
-        except (OSError, TimeoutError):
-            pass
-    if process.returncode is None:
-        try:
-            process.kill()
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-    try:
-        await asyncio.wait_for(process.wait(), 5)
-    except TimeoutError:
-        pass
+    # 终止整棵 git 进程树并回收；超时预算与兜底统一走共享实现。
+    await kill_process_tree(process)
 
 
 async def _run_git(work_dir: str | Path, args, env) -> str:
