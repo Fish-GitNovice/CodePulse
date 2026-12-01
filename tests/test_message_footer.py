@@ -103,15 +103,19 @@ def test_clock_and_copy_are_always_visible_and_align_by_role(make_message, role,
     assert bounds(message.footer_slot, message).top() > bounds(content, message).bottom()
     icon = bounds(message.copy_button, message.column)
     if role == "user":
-        # 撤回入口常驻在最右侧（时间 → 复制 → 撤回）。
+        # 撤回/编辑常驻最右（时间 → 复制 → 撤回 → 编辑）。
+        recall = bounds(message.recall_button, message.column)
         edit = bounds(message.edit_button, message.column)
         assert message.column.width() - 1 - edit.right() <= 1
-        assert icon.right() <= edit.left()
+        assert icon.right() <= recall.left()
+        assert recall.right() < edit.left()
         assert icon.left() >= bounds(message.time_label, message.column).right()
+        assert message.recall_button.toolTip() == "撤回消息"
+        assert message.edit_button.toolTip() == "编辑消息"
     else:
         assert icon.left() <= 1
         assert bounds(message.time_label, message.column).left() > icon.right()
-        assert message.edit_button is None
+        assert message.recall_button is None and message.edit_button is None
 
 
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
@@ -122,9 +126,11 @@ def test_narrow_user_column_keeps_the_full_date_and_actions(make_message, qapp, 
     assert message.column.width() <= 180
     assert message.user_bubble.width() < message.column.width()
     assert message.time_label.width() >= message.time_label.sizeHint().width()
-    clock, copy, edit = [bounds(widget, message.column)
-                         for widget in (message.time_label, message.copy_button, message.edit_button)]
-    assert 0 <= clock.left() < clock.right() < copy.left() < copy.right() < edit.left()
+    clock, copy, recall, edit = [bounds(widget, message.column) for widget in
+                                 (message.time_label, message.copy_button,
+                                  message.recall_button, message.edit_button)]
+    assert 0 <= clock.left() < clock.right() < copy.left() < copy.right() < recall.left()
+    assert recall.right() < edit.left()
     assert edit.right() < message.column.width()
 
 
@@ -512,3 +518,30 @@ def test_user_message_body_has_no_context_menu(make_message, qapp):
     assert QApplication.activePopupWidget() is None
     # 助手正文仍保留复制/全选/链接这些纯文本操作。
     assert not make_message("assistant", theme.LIGHT, text="助手回复").body.suppress_context_menu
+
+
+def test_staged_session_pages_wire_recall_to_the_window(qapp):
+    """侧栏点开的会话页也要接上撤回：_connect_session_actions 漏接就是死按钮。"""
+    from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
+    recalls = []
+    window = SimpleNamespace(transcript=SimpleNamespace(current=None), conversation=None,
+                             _edit_message=lambda _message: None, _recall_message=recalls.append,
+                             _undo_turn_changes=lambda: None, _show_turn_diff=lambda *_args, **_kwargs: None,
+                             _retry_failed_reply=lambda _message: None)
+    view = DesktopConversationView(window, dialog_factory=None, session_popup_factory=None,
+                                   button_factory=None, label_factory=None)
+    transcript = ChatTranscript()
+    view._connect_session_actions(transcript)
+    user = transcript.start_message('user', historical=True, history_index=0)
+    user.recall_button.click()
+    assert recalls == [user]
+    view._connect_session_actions(transcript)  # 标记生效：重复接线不叠加。
+    user.recall_button.click()
+    assert recalls == [user, user]
+
+
+def test_automation_task_rows_can_opt_out_of_the_recall_button(qapp):
+    """自动化任务卡的说明行没有可回退的对话轮，撤回按钮应当直接不存在。"""
+    message = ChatMessage('user', '', historical=True, history_index=0, with_recall=False)
+    assert message.recall_button is None
+    assert message.edit_button is not None

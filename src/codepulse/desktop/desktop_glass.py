@@ -52,6 +52,7 @@ from codepulse.desktop.chat.desktop_attachments import (
     transfer_thumb_cache,
 )
 from codepulse.desktop.chat.desktop_document_attachments import DocumentAttachments
+from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
 from codepulse.document_text import DOCUMENT_SUFFIXES
 from codepulse import history as prompt_history
 from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection
@@ -435,6 +436,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._editing_message = None
         self._edit_draft = ""
         self._edit_attachments = None
+        # “编辑消息 → 弹文件改动确认框”的后台比对：一次只跑一个，
+        # (message, index, content, images) 记住比对目标，回来后校验仍是它。
+        self._edit_probe = None
+        self._edit_probe_job = None
+        # 本轮还在跑时点了撤回/编辑：先停下，等 `Finished` 落账再执行。
+        # (message, 'recall' | 'edit')，同一次只挂一个，后点的顶掉先点的。
+        self._deferred_message_action = None
         self.acrylic_enabled = False
         self.setWindowTitle("CodePulse")
         from codepulse.desktop.shell.desktop_launch import apply_app_icon
@@ -1480,6 +1488,38 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._sync_send_controls()
         if hasattr(self, '_light_timer'):
             self._keep_animating()
+        if not value and self._deferred_message_action is not None:
+            # 等 `Finished` 的收尾（重排页脚、同步按钮）都跑完，下一拍再执行
+            # 运行中点下的撤回/编辑。
+            QTimer.singleShot(0, self._run_deferred_message_action)
+
+    def _defer_message_action(self, message, mode):
+        """本轮还在跑时点了撤回/编辑：先停下，等运行态真正落账再执行。
+
+        `stop()` 只是发出取消，`Finished` 还在队列里没到。此刻就截断历史或还原
+        文件，会跟还在收尾的 worker 抢同一份会话：它随后落盘的那条回复会接在
+        已经被截掉的轮次后面，还原过的文件也可能再被写一笔。所以这里只登记。
+        """
+        self._deferred_message_action = (message, mode)
+        self.stop()
+        self._set_status(f"正在停止，停止后继续{'撤回' if mode == 'recall' else '编辑'}…")
+
+    def _run_deferred_message_action(self):
+        pending, self._deferred_message_action = self._deferred_message_action, None
+        if pending is None:
+            return
+        message, mode = pending[0], pending[1]
+        # 停止期间页面可能已被换掉（切会话、另一次回滚）：行不在当前对话里
+        # 就丢掉，绝不按旧下标去动历史。
+        if message not in self.transcript.messages:
+            return
+        if mode == "recall_confirmed":
+            _, _, index, target_content, snap_idx, restore = pending
+            self._finish_confirmed_recall(index, target_content, snap_idx, restore)
+        elif mode == "recall":
+            self._recall_message(message)
+        else:
+            self._edit_message(message)
 
     def _set_status(self, text, *, timeout_ms=0):
         # A newer message replaces the previous notification and its timeout.
@@ -1616,21 +1656,32 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 忙时也要点亮：内容非空就允许「引导当前任务 / 排进本轮之后」（send() 的
         # busy 分支）。原来这里带着 `not self.busy`，于是运行中点「编辑」把排队
         # 消息塞回输入框后，按钮既不亮也不会从「停止」换成「发送」，改完没地方提交。
+        has_content = self._composer_has_content()
         self.send_button.setEnabled(
-            self._composer_has_content()
+            has_content
             and not self._input_locked
             and not self._document_imports.pending_paths()
         )
-        self._sync_send_controls()
+        self._sync_send_controls(has_content=has_content)
         self._show_command_hint()
 
     def _composer_has_content(self) -> bool:
+        if getattr(self, "_attached_files", None) or getattr(self, "_attached_images", None):
+            return True
         editor = getattr(self, "input", None)
-        return bool((editor.toPlainText().strip() if editor is not None else "")
-                    or getattr(self, "_attached_files", None)
-                    or getattr(self, "_attached_images", None))
+        if editor is None:
+            return False
+        doc = editor.document()
+        if doc.isEmpty():
+            return False
+        block = doc.begin()
+        while block.isValid():
+            if block.text().strip():
+                return True
+            block = block.next()
+        return False
 
-    def _sync_send_controls(self):
+    def _sync_send_controls(self, *, has_content: bool | None = None):
         """忙碌时按钮跟着输入框内容走；空闲时永远是发送（未就绪就置灰）。
 
         对齐 WorkBuddy：回答进行中、输入框空着显示「■ 停止」，一打字就换成
@@ -1643,7 +1694,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         # 忙且输入框空 = 停止；忙但有内容（含编辑排队消息塞回来的原文）= 发送。
         # 输入被锁（正在执行 Skill）时发送本来就按不动，别把停止钮挤掉。
-        staged = self._composer_has_content() and not self._input_locked
+        if has_content is None:
+            has_content = self._composer_has_content()
+        staged = has_content and not self._input_locked
         controls.setCurrentWidget(send if (not self.busy or staged) else self.stop_button)
         preparing = bool(self._document_imports.pending_paths())
         state = "preparing" if preparing else ("queue" if self.busy else "ready")
@@ -1657,6 +1710,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _show_command_hint(self):
         """Offer slash-command candidates above the composer, without a popup."""
         if self.busy:
+            return
+        doc = self.input.document()
+        first_text = doc.firstBlock().text().lstrip() if not doc.isEmpty() else ""
+        if not first_text.startswith("/"):
+            if self.status.text().startswith("命令："):
+                self._set_status("")
             return
         candidates = self._command_completions(self.input.toPlainText())
         if candidates:
@@ -3316,7 +3375,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         theme.style_widget(
             input_box,
             "QPlainTextEdit { background: transparent; border: none; color: @ink;"
-            " selection-background-color: @text_selection; selection-color: @ink;"
+            " selection-background-color: @text_selection; selection-color: @text_selection_ink;"
             f" font-family: {typography.font_css(family)};"
             f" font-weight: {typography.font_weight(family)}; font-size: {font_size}px; }}")
 
@@ -4963,58 +5022,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         for delay in (0, 40):
             QTimer.singleShot(delay, editor, lambda: editor.verticalScrollBar().setValue(0))
 
-    def _changes_since_message(self, history_index: int) -> tuple[int | None, list[tuple[str, int, int]]]:
-        """查找某条用户消息对应的检查点及其之后产生的文件改动 `(rel_path, added, removed)`。"""
-        history = getattr(self, "file_history", None)
-        snapshots = list(getattr(history, "snapshots", [])) if history is not None else []
-        if not snapshots:
-            return None, []
-        snap_idx = None
-        fallback_idx = None
-        for idx, snap in enumerate(snapshots):
-            try:
-                count = len(snap.messages)
-            except Exception:
-                continue
-            if count == history_index:
-                snap_idx = idx
-                break
-            if count == history_index + 1 and fallback_idx is None:
-                fallback_idx = idx
-        if snap_idx is None:
-            snap_idx = fallback_idx
-        if snap_idx is None:
-            return None, []
-        backups = getattr(snapshots[snap_idx], "backups", None) or {}
-        if not backups:
-            return snap_idx, []
-        import difflib
-        changed: list[tuple[str, int, int]] = []
-        for rel_path, backup_name in backups.items():
-            before = self._backup_text(history, backup_name)
-            target = self.project / rel_path
-            after = ""
-            if target.is_file():
-                try:
-                    after = target.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    after = ""
-            if before == after:
-                continue
-            added = removed = 0
-            b_lines = before.splitlines()
-            a_lines = after.splitlines()
-            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b_lines, a_lines).get_opcodes():
-                if tag == "insert":
-                    added += j2 - j1
-                elif tag == "delete":
-                    removed += i2 - i1
-                elif tag == "replace":
-                    removed += i2 - i1
-                    added += j2 - j1
-            changed.append((rel_path, added, removed))
-        return snap_idx, changed
-
     def _edit_message(self, message):
         pending = getattr(message, 'pending_message', None)
         if pending is not None:
@@ -5025,54 +5032,205 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if message.role != "user" or index is None or not 0 <= index < len(self.conversation.history):
             return
         if self.busy:
-            self.stop()
+            # 正在回复时点编辑：先停下本轮，停稳后由 `_run_deferred_message_action` 接着走。
+            self._defer_message_action(message, "edit")
+            return
         target_msg = self.conversation.history[index]
         target_content = target_msg.content
         target_images = list(target_msg.images)
+        history = getattr(self, "file_history", None)
+        if history is None or not getattr(history, "snapshots", None):
+            self._enter_message_edit(message, target_content, target_images)
+            return
+        if self._edit_probe_job is not None:
+            # 上一条的检查点比对还在跑：不叠加任务，也不中途换编辑对象。
+            self._set_status("正在比对检查点，请稍候")
+            return
+        # “这条消息之后改了哪些文件”要在工作线程里比对：备份读盘加全文
+        # difflib，大仓库会卡住 UI。结果回来后再决定弹确认框还是直接编辑。
+        self._edit_probe = (message, index, target_content, target_images, "edit")
+        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index))
+        job.signals.completed.connect(self._edit_probe_finished, Qt.ConnectionType.QueuedConnection)
+        self._edit_probe_job = job
+        QThreadPool.globalInstance().start(job)
 
-        snap_idx, changed_files = self._changes_since_message(index)
+    def _probe_checkpoint(self, history, index):
+        """工作线程入口：定位检查点并汇总其后文件改动，不碰任何 Qt 对象。"""
+        try:
+            snap_idx = history.snapshot_for_history_index(index)
+        except (OSError, ValueError):
+            return None, []
+        if snap_idx is None:
+            return None, []
+        backups = getattr(history.snapshots[snap_idx], "backups", None) or {}
+        if not backups:
+            return snap_idx, []
+        return snap_idx, history.summarize_changes(snap_idx)
+
+    def _recall_message(self, message):
+        """页脚 ↩：整条撤回。未读补充直接摘掉；历史行先确认，确认后若本轮仍在跑
+        再停下并回退到该消息之前——点「取消」绝不打断正在运行的回复。"""
+        pending = getattr(message, 'pending_message', None)
+        if pending is not None:
+            self._withdraw_pending_message(pending)
+            return
+        index = message.history_index
+        if message.role != "user" or index is None or not 0 <= index < len(self.conversation.history):
+            return
+        target_msg = self.conversation.history[index]
+        target_content = target_msg.content
+        target_images = list(target_msg.images)
+        history = getattr(self, "file_history", None)
+        if history is None or not getattr(history, "snapshots", None):
+            # 没有检查点也要先确认：撤回是不可逆动作，绝不静默删轮，也不在确认前停掉运行中的回复。
+            prompt = (
+                "当前回复正在进行中，确认后将先停止并撤回这条消息及其后的对话（没有可还原的文件检查点）。"
+                if self.busy else
+                "撤回这条消息及其后的对话？没有可还原的文件检查点。"
+            )
+            if self._confirm("确认撤回", prompt, "撤回"):
+                self._execute_confirmed_recall(message, index, target_content, None, False)
+            return
+        if self._edit_probe_job is not None:
+            # 上一条的检查点比对还在跑：不叠加任务，也不中途换撤回对象。
+            self._set_status("正在比对检查点，请稍候")
+            return
+        # “这条消息之后改了哪些文件”要在工作线程里比对（同编辑入口的探测），
+        # 结果回来后先弹确认框；只有用户点确认后才停止运行中的回复并执行回退。
+        self._edit_probe = (message, index, target_content, target_images, "recall")
+        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index))
+        job.signals.completed.connect(self._edit_probe_finished, Qt.ConnectionType.QueuedConnection)
+        self._edit_probe_job = job
+        QThreadPool.globalInstance().start(job)
+
+    def _execute_confirmed_recall(self, message, index, target_content, snap_idx, restore):
+        """用户已点「撤回」确认：若本轮仍在运行，此时才停下并在停稳后落账。"""
+        if self.busy:
+            self._deferred_message_action = (message, "recall_confirmed", index, target_content, snap_idx, restore)
+            self.stop()
+            self._set_status("正在停止，停止后完成撤回…")
+            return
+        self._finish_confirmed_recall(index, target_content, snap_idx, restore)
+
+    def _finish_confirmed_recall(self, index, target_content, snap_idx, restore):
+        if not 0 <= index < len(self.conversation.history):
+            return
+        current = self.conversation.history[index]
+        if current.role != "user" or current.content != target_content:
+            return
+        if snap_idx is None:
+            self._recall_truncate(index)
+            return
+        self._recall_rewind(snap_idx, restore)
+
+    @Slot(object)
+    def _edit_probe_finished(self, payload):
+        _kind, _ticket, result, error = payload
+        self._edit_probe_job = None
+        probe = self._edit_probe
+        self._edit_probe = None
+        if probe is None:
+            return
+        message, index, target_content, target_images = probe[:4]
+        mode = probe[4] if len(probe) > 4 else "edit"
+        if error:
+            logging.getLogger(__name__).warning("检查点比对失败：%s", error)
+        snap_idx, changed_files = result if isinstance(result, tuple) else (None, [])
+        # 比对期间会话可能已被改写（压缩 / 回滚 / 另一次编辑）：对象或内容
+        # 对不上就丢掉这次结果，绝不能拿旧差异去还原文件。
+        if not 0 <= index < len(self.conversation.history):
+            return
+        current = self.conversation.history[index]
+        if current.role != "user" or current.content != target_content:
+            return
+        if mode == "recall":
+            # 撤回必须先确认：有文件差异走「确认撤回」弹窗（列明改动、可选还原），
+            # 无差异也过一道简单确认，绝不静默删轮；点取消不打断正在运行的回复。
+            was_busy = self.busy
+            restore = False
+            if changed_files:
+                from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
+                dialog = UndoConfirmDialog(self, changed_files)
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    return
+                restore = dialog.restore_files()
+            else:
+                prompt = (
+                    "当前回复正在进行中，确认后将先停止并撤回这条消息及其后的对话。"
+                    if was_busy else
+                    "撤回这条消息及其后的对话？本轮没有文件改动。"
+                )
+                if not self._confirm("确认撤回", prompt, "撤回"):
+                    return
+                # 弹窗期间仍在跑的回复可能刚改过文件：有检查点时一并还原，无改动则是空操作。
+                restore = bool(was_busy and snap_idx is not None)
+            self._execute_confirmed_recall(message, index, target_content, snap_idx, restore)
+            return
         if snap_idx is not None and changed_files:
             from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
             dialog = UndoConfirmDialog(self, changed_files)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             if dialog.restore_files():
-                try:
-                    changes, messages = self.file_history.rewind(snap_idx, restore_files=True)
-                except (OSError, ValueError) as exc:
-                    self._set_status(f"还原文件失败：{exc}")
-                    return
-                self._editing_message = None
-                self.edit_notice.hide()
-                self.conversation.replace_messages(messages)
-                self._render_conversation()
-                self._set_chat_mode(bool(messages))
-                ring = getattr(self, "context_ring", None)
-                if ring is not None:
-                    ring.refresh()
-                workspace = getattr(self, "file_workspace", None)
-                if workspace is not None and hasattr(workspace, "refresh_changes"):
-                    try:
-                        workspace.refresh_changes()
-                    except Exception:
-                        pass
-                if self.session_id is not None:
-                    try:
-                        self.session_controller.save()
-                    except (OSError, ValueError):
-                        pass
-                self.input.setPlainText(target_content)
-                self._attached_files = {}
-                self._attached_images = {f"history:{i}": image for i, image in enumerate(target_images)}
-                self._refresh_attachments()
-                self._layout_stage()
-                self.input.setFocus()
-                self.input.moveCursor(self.input.textCursor().MoveOperation.End)
-                self._edit_view_from_top()
-                if changes:
-                    self._set_status(f"已撤回并还原 {len(changes)} 个文件")
+                self._rewind_to_checkpoint(snap_idx, target_content, target_images)
                 return
+        self._enter_message_edit(message, target_content, target_images)
 
+    def _rewind_to_checkpoint(self, snap_idx, target_content, target_images):
+        try:
+            changes, messages = self.file_history.rewind(snap_idx, restore_files=True)
+        except (OSError, ValueError) as exc:
+            self._set_status(f"还原文件失败：{exc}")
+            return
+        self._finish_rewind(messages, changes)
+        # 消息已随历史撤掉，正文回到输入框当作新草稿继续编辑。
+        self.input.setPlainText(target_content)
+        self._attached_files = {}
+        self._attached_images = {f"history:{i}": image for i, image in enumerate(target_images)}
+        self._refresh_attachments()
+        self._layout_stage()
+        self.input.setFocus()
+        self.input.moveCursor(self.input.textCursor().MoveOperation.End)
+        self._edit_view_from_top()
+
+    def _recall_rewind(self, snap_idx, restore_files):
+        """撤回：回退对话到该消息之前，按确认框的选择决定是否还原本轮文件。"""
+        try:
+            changes, messages = self.file_history.rewind(snap_idx, restore_files=restore_files)
+        except (OSError, ValueError) as exc:
+            self._set_status(f"撤回失败：{exc}")
+            return
+        self._finish_rewind(messages, changes)
+
+    def _recall_truncate(self, index):
+        """消息早于第一个检查点：没有文件可还原，只截断对话。"""
+        self._finish_rewind(self.conversation.messages()[:index], [])
+
+    def _finish_rewind(self, messages, changes):
+        """撤回/回滚共用的收尾：截掉消息、刷新各处视图并落盘会话。"""
+        self._editing_message = None
+        self.edit_notice.hide()
+        self.conversation.replace_messages(messages)
+        self._render_conversation()
+        self._set_chat_mode(bool(messages))
+        ring = getattr(self, "context_ring", None)
+        if ring is not None:
+            ring.refresh()
+        workspace = getattr(self, "file_workspace", None)
+        if workspace is not None and hasattr(workspace, "refresh_changes"):
+            try:
+                workspace.refresh_changes()
+            except Exception:
+                pass
+        if self.session_id is not None:
+            try:
+                self.session_controller.save()
+            except (OSError, ValueError):
+                pass
+        if changes:
+            self._set_status(f"已撤回并还原 {len(changes)} 个文件")
+
+    def _enter_message_edit(self, message, target_content, target_images):
         if self._editing_message is None:
             self._edit_draft = self.input.toPlainText()
             self._edit_attachments = (dict(self._attached_files), dict(self._attached_images))

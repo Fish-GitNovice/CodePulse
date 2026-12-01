@@ -15,6 +15,12 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePol
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
+from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
+
+_EDIT_PENCIL_SVG = (
+    '<path d="M4.2 19.8 5.2 15.1 16.3 4.0 20.0 7.7 8.9 18.8 Z"/>'
+    '<path d="M13.8 6.5 16.3 4.0 20.0 7.7 17.5 10.2 Z" fill="currentColor" stroke="none"/>'
+)
 
 
 @dataclass(eq=False)
@@ -105,20 +111,18 @@ class _PendingActionButton(QPushButton):
                 painter.drawLine(QPointF(cx + arm - head, cy - head), QPointF(cx + arm, cy))
                 painter.drawLine(QPointF(cx + arm - head, cy + head), QPointF(cx + arm, cy))
             elif self._kind == 'edit':
-                # Diagonal pencil matching standard toolbar icon geometry.
-                path = QPainterPath()
-                s = ui_px(5.2)
-                path.moveTo(cx - s + ui_px(0.5), cy + s - ui_px(0.5))
-                path.lineTo(cx - s + ui_px(3.4), cy + s - ui_px(1.3))
-                path.lineTo(cx + s - ui_px(0.6), cy - s + ui_px(2.7))
-                path.lineTo(cx + s - ui_px(2.7), cy - s + ui_px(0.6))
-                path.lineTo(cx - s + ui_px(1.3), cy + s - ui_px(3.4))
-                path.closeSubpath()
-                painter.drawPath(path)
-                painter.drawLine(
-                    QPointF(cx + s - ui_px(3.9), cy - s + ui_px(1.9)),
-                    QPointF(cx + s - ui_px(1.9), cy - s + ui_px(3.9)),
+                ratio = painter.device().devicePixelRatioF() or 1.0
+                pixmap = render_svg(
+                    wrap_body(_EDIT_PENCIL_SVG, theme.token('ink' if hovered else 'muted'), stroke=1.6),
+                    dpr=ratio, width=15, height=15,
                 )
+                width, height = pixmap.width() / ratio, pixmap.height() / ratio
+                origin = QPointF(
+                    round(((self.width() - width) / 2.0) * ratio) / ratio,
+                    round(((self.height() - height) / 2.0) * ratio) / ratio,
+                )
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                painter.drawPixmap(origin, pixmap)
             else:
                 # Minimal trash bin icon.
                 w = ui_px(4.6)

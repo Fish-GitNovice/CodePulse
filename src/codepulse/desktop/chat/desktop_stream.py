@@ -715,9 +715,13 @@ class StreamRenderer(QObject):
             if not self.marker and self.state.phase in {'cancelled', 'error'}:
                 self.marker = True
                 if self.state.phase == 'cancelled':
-                    if not row.suppress_footer:
-                        prefix = '\n\n' if row.body.toPlainText().strip() else ''
-                        row._append_plain(f'{prefix}已中断，可随时继续', 'meta')
+                    # 活动栏头部已明确展示「已停止，用时 Xs」；不再往正文硬塞
+                    # 「已中断，可随时继续」，避免无正文时出现多余假回复和复制栏，
+                    # 也避免污染已有半截回答的复制内容。
+                    if not row.body.toPlainText().strip():
+                        row.body.hide()
+                        if row.activity is None and not row.suppress_footer:
+                            row.add_activity()
                 else:
                     error = self.state.error or {'code': 'stream_error', 'message': '请求失败'}
                     row.show_failure(error)
@@ -726,7 +730,7 @@ class StreamRenderer(QObject):
                 if row.activity:
                     row.activity._waiting_for_response = False
                     row.activity._streaming_response = True
-                    row.activity.phase_label.show_status('已中断' if self.state.phase == 'cancelled' else '请求失败')
+                    row.activity.phase_label.show_status('已停止' if self.state.phase == 'cancelled' else '请求失败')
             needs_width = (
                 row._available_width and not row.defer_width and (
                     row.role != 'assistant'

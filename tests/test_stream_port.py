@@ -222,9 +222,9 @@ def test_07_cancel_preserves_partial_text_and_stops_finish_timer(rows, app):
     assert row.stream.state.phase == 'cancelled'
     assert '已经输出的内容。' in row.body.toPlainText()
     assert 'x = 1' in row.body.toPlainText()
-    assert row.body.toPlainText().count('已中断') == 1
+    assert '已中断' not in row.body.toPlainText()
     row.stream.flush()
-    assert row.body.toPlainText().count('已中断') == 1
+    assert '已中断' not in row.body.toPlainText()
     assert row.body.cursorWidth() == 0 and not row.stream.finish_timer.isActive()
 
 

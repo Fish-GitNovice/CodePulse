@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QPlainTextEdit, QPushButton,
     QScrollArea, QSizePolicy, QTextBrowser, QToolTip, QVBoxLayout, QWidget, QMessageBox,
 )
-from PySide6.QtGui import QTextDocument, QTextFormat, QTextLayout, QTextOption
+from PySide6.QtGui import QTextDocument, QTextFormat, QTextLayout, QTextListFormat, QTextOption
 
 from codepulse.agent_events import ToolPhase
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
@@ -40,6 +40,7 @@ from codepulse.desktop.chat import desktop_scrim
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, FONT_STACK, UI_SIZE, text_font
+from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
 from codepulse.glass.editors import (
     ChatLineEdit,
     ChatPlainTextEdit,
@@ -2116,7 +2117,7 @@ class ProcessHeader(QWidget):
     """The persistent completion disclosure, above the collapsible turn."""
 
     def paintEvent(self, event):
-        if self.property('completed'):
+        if self.property('completed') and self.property('show_divider') is not False:
             with QPainter(self) as painter:
                 ui.draw_hairline(painter, 0, self.height() - 1, self.width(),
                                  color=theme.token('line_strong'))
@@ -2707,6 +2708,16 @@ class ActivityPanel(QWidget):
         live = (not self._paused_for_input) and self.running and not self._finished and self.show_elapsed
         self.elapsed_label.setVisible(live)
         self.header.setProperty('completed', self._finished)
+        if self._outcome == "已停止":
+            owner = getattr(self, '_stream_owner', None)
+            has_body = bool(
+                owner is not None
+                and (owner._full_body_text or (not owner.body.document().isEmpty() and owner.body.toPlainText().strip()))
+            )
+            has_below = has_body or (own_details and self._history_expanded)
+            self.header.setProperty('show_divider', has_below)
+        else:
+            self.header.setProperty('show_divider', True)
         self.header.setVisible(live or visible)
         self.header.update()
         action = "收起过程" if self._history_expanded else "展开过程"
@@ -3374,6 +3385,12 @@ class ActivityPanel(QWidget):
         return "\n".join([self.elapsed_label.text() if self.started is not None else "", self._reasoning, self.sealed_text(), self.phase_label.text(), *self.notices.values()]+[record.name+"\n"+record.plain_text() for record in self.records.values()])
 
 
+_EDIT_PENCIL_SVG = (
+    '<path d="M4.2 19.8 5.2 15.1 16.3 4.0 20.0 7.7 8.9 18.8 Z"/>'
+    '<path d="M13.8 6.5 16.3 4.0 20.0 7.7 17.5 10.2 Z" fill="currentColor" stroke="none"/>'
+)
+
+
 class MessageAction(QPushButton):
     """Quiet vector actions, with clipboard confirmation while hovered."""
     def __init__(self, action, parent=None, *, ink="ink"):
@@ -3382,10 +3399,10 @@ class MessageAction(QPushButton):
         self.ink = ink
         self.copied = False
         self.revealed = True
-        self.setFixedSize(28, 28)
+        self.setFixedSize(26, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        title = {"edit": "撤回消息", "pin": "标记消息"}.get(action, "复制消息")
+        title = {"recall": "撤回消息", "edit": "编辑消息", "pin": "标记消息"}.get(action, "复制消息")
         self.title = title
         self.setToolTip(title)
         self.setAccessibleName(title)
@@ -3420,7 +3437,22 @@ class MessageAction(QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
-            painter.translate(14, 14)
+            if not self.copied and self.action == "edit":
+                ratio = painter.device().devicePixelRatioF() or 1.0
+                color = theme.token(self.ink if self.isEnabled() else "faint")
+                pixmap = render_svg(
+                    wrap_body(_EDIT_PENCIL_SVG, color, stroke=1.6),
+                    dpr=ratio, width=15, height=15,
+                )
+                width, height = pixmap.width() / ratio, pixmap.height() / ratio
+                origin = QPointF(
+                    round(((self.width() - width) / 2.0) * ratio) / ratio,
+                    round(((self.height() - height) / 2.0) * ratio) / ratio,
+                )
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                painter.drawPixmap(origin, pixmap)
+                return
+            painter.translate(self.width() / 2.0, self.height() / 2.0)
             scale = .6 if self.action == "pin" else .65
             painter.scale(scale, scale)
             painter.translate(-14, -14)
@@ -3449,6 +3481,17 @@ class MessageAction(QPushButton):
                 path.lineTo(12, 13); path.lineTo(12, 8); path.closeSubpath()
                 painter.drawPath(path)
                 painter.drawLine(QPointF(14, 16), QPointF(14, 23))
+            elif self.action == "edit":
+                # 铅笔：斜杆加笔尖三角，与撤回箭头并排（撤回 → 编辑）。
+                pencil = QPainterPath()
+                pencil.moveTo(9.0, 17.0)
+                pencil.lineTo(18.0, 8.0)
+                pencil.lineTo(20.0, 10.0)
+                pencil.lineTo(11.0, 19.0)
+                pencil.closeSubpath()
+                painter.drawPath(pencil)
+                painter.drawLine(QPointF(9.0, 17.0), QPointF(8.0, 20.0))
+                painter.drawLine(QPointF(11.0, 19.0), QPointF(8.0, 20.0))
             else:
                 arrow = QPainterPath()
                 arrow.moveTo(10.5, 7.0)
@@ -3640,6 +3683,7 @@ def summary_button(text, callback):
 class ChatMessage(CodeCardMixin, QWidget):
     changed = Signal()
     editRequested = Signal(object)
+    recallRequested = Signal(object)
     undoRequested = Signal()
     diffRequested = Signal(object)
     retryRequested = Signal(object)
@@ -3649,7 +3693,8 @@ class ChatMessage(CodeCardMixin, QWidget):
     stream_animation = True
 
     def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False,
-                 literal=False, appearance=None, suppress_footer=False, clarification_reply=False):
+                 literal=False, appearance=None, suppress_footer=False, clarification_reply=False,
+                 with_recall=True):
         super().__init__(parent)
         self.role = role
         self._typography_scale = typography.ui_scale()
@@ -3749,6 +3794,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.column_layout.setSpacing(6)
         self._heading = None
         self.body = ChatTextBrowser()
+        self.body.marker_backdrop = "user_bg" if role == "user" else "canvas"
         self.body.suppress_context_menu = role == "user"
         self.body.setFrameShape(QFrame.Shape.NoFrame)
         self.body.setOpenExternalLinks(False)
@@ -3824,10 +3870,17 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.copy_button = MessageAction("copy")
         self.copy_button.clicked.connect(self._copy)
         footer.addWidget(self.copy_button)
-        self.edit_button = MessageAction("edit") if role == "user" else None
-        if self.edit_button is not None:
-            # 撤回入口常驻页脚，放在复制右侧（时间 → 复制 → 撤回）：
-            # 用户消息的右键菜单已经关掉，这是唯一的编辑/撤回入口。
+        self.recall_button = None
+        self.edit_button = None
+        if role == "user":
+            # 撤回/编辑都常驻页脚（时间 → 复制 → 撤回 → 编辑）：↩ 整条撤回该轮，
+            # 铅笔才是改回草稿的编辑。用户消息的右键菜单已关掉，这是唯一入口。
+            if with_recall:
+                self.recall_button = MessageAction("recall")
+                self.recall_button.clicked.connect(lambda: self.recallRequested.emit(self))
+                self.recall_button.setParent(self.footer)
+                footer.addWidget(self.recall_button)
+            self.edit_button = MessageAction("edit")
             self.edit_button.clicked.connect(lambda: self.editRequested.emit(self))
             self.edit_button.setParent(self.footer)
             footer.addWidget(self.edit_button)
@@ -4284,6 +4337,9 @@ class ChatMessage(CodeCardMixin, QWidget):
             self.time_label.setVisible(False)
             self.copy_button.setVisible(False)
             self.copy_button.set_revealed(False)
+            if self.recall_button is not None:
+                self.recall_button.setVisible(False)
+                self.recall_button.set_revealed(False)
             if self.edit_button is not None:
                 self.edit_button.setVisible(False)
                 self.edit_button.set_revealed(False)
@@ -4293,7 +4349,8 @@ class ChatMessage(CodeCardMixin, QWidget):
             if has_withdraw:
                 self.withdraw_button.setVisible(True)
             return
-        if (self.role == "assistant" and self.activity is not None and self.activity._paused_for_input
+        if (self.role == "assistant" and self.activity is not None
+                and (self.activity._paused_for_input or self.activity._outcome == "已停止")
                 and not self.body.toPlainText().strip() and self._full_body_text is None):
             self.footer.setVisible(False)
             self.footer_slot.setVisible(False)
@@ -4310,6 +4367,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.time_label.setVisible(True)
         self.copy_button.setVisible(True)
         self.copy_button.set_revealed(True)
+        if self.recall_button is not None:
+            self.recall_button.setVisible(True)
+            self.recall_button.set_revealed(True)
         if self.edit_button is not None:
             self.edit_button.setVisible(True)
             self.edit_button.set_revealed(True)
@@ -5209,6 +5269,7 @@ class TranscriptEdgeFade(QWidget):
 class ChatTranscript(QScrollArea):
     SCROLL_GAP = 16
     editRequested = Signal(object)
+    recallRequested = Signal(object)
     undoRequested = Signal()
     diffRequested = Signal(object)
     retryRequested = Signal(object)
@@ -6035,6 +6096,7 @@ class ChatTranscript(QScrollArea):
         # 恢复批次里的行不必逐条重算宽度：批次收尾会对整页算一次。
         message.defer_width = self._restore_depth > 0
         message.editRequested.connect(self.editRequested)
+        message.recallRequested.connect(self.recallRequested)
         message.undoRequested.connect(self.undoRequested)
         message.diffRequested.connect(self.diffRequested)
         message.retryRequested.connect(self.retryRequested)
@@ -6394,6 +6456,7 @@ class ChatTranscript(QScrollArea):
                 prefix.rows.removeWidget(message)
                 for signal, old, new in (
                     (message.editRequested, prefix.editRequested, self.editRequested),
+                    (message.recallRequested, prefix.recallRequested, self.recallRequested),
                     (message.undoRequested, prefix.undoRequested, self.undoRequested),
                     (message.diffRequested, prefix.diffRequested, self.diffRequested),
                     (message.retryRequested, prefix.retryRequested, self.retryRequested),

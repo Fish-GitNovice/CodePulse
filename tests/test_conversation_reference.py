@@ -124,14 +124,21 @@ def test_single_line_bubble_has_reference_scale_and_edit_action(row, app):
     assert user.body.font().weight() == QFont.Weight.Normal
     assert 30 <= user.user_bubble.height() <= 38
     assert user.time_label.isVisible() and user.copy_button.revealed
-    # 撤回入口常驻页脚（时间 → 复制 → 撤回），用户消息的右键菜单已经关掉。
+    # 撤回/编辑常驻页脚（时间 → 复制 → 撤回 → 编辑），用户消息的右键菜单已经关掉。
+    assert user.recall_button.isVisible() and user.recall_button.revealed
+    assert user.recall_button.toolTip() == '撤回消息'
     assert user.edit_button.isVisible() and user.edit_button.revealed
-    assert user.edit_button.toolTip() == '撤回消息'
+    assert user.edit_button.toolTip() == '编辑消息'
     assert user.body.suppress_context_menu
     footer = user.footer.layout()
     order = [footer.itemAt(index).widget() for index in range(footer.count())]
-    assert order.index(user.time_label) < order.index(user.copy_button) < order.index(user.edit_button)
+    assert (order.index(user.time_label) < order.index(user.copy_button)
+            < order.index(user.recall_button) < order.index(user.edit_button))
     requested = []
     user.editRequested.connect(requested.append)
     user.edit_button.click()
     assert requested == [user]
+    recalled = []
+    user.recallRequested.connect(recalled.append)
+    user.recall_button.click()
+    assert recalled == [user]

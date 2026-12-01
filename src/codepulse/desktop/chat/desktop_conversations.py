@@ -788,8 +788,12 @@ class DesktopConversationView:
                             w.transcript.start_activity(w._turn_started, continuation=_cont)
                 if getattr(event, 'outcome', ''):
                     w._turn_outcome = event.outcome
-                if getattr(event, 'plan', None) is not None and w.transcript.current is not None:
-                    w.transcript.current.stream.feed([event.plan.to_event()], immediate=True)
+                if getattr(event, 'plan', None) is not None:
+                    if w.transcript.current is not None:
+                        w.transcript.current.stream.feed([event.plan.to_event()], immediate=True)
+                    overview = getattr(w, "overview_store", None)
+                    if overview is not None:
+                        overview.on_plan_updated(event.plan)
                 if getattr(event, "input_tokens", 0):
                     w.total_input_tokens += event.input_tokens
                 if getattr(event, "output_tokens", 0):

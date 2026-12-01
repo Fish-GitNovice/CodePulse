@@ -126,7 +126,8 @@ class TaskConversation(QWidget):
         self.transcript.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.transcript.apply_appearance(getattr(host, 'preferences', None) or Preferences())
         self.transcript.editRequested.connect(lambda _message: edit())
-        self.user_message = self.transcript.start_message('user', historical=True, history_index=0)
+        self.user_message = self.transcript.start_message('user', historical=True, history_index=0,
+                                                          with_recall=False)
         self.confirmation_message = self.transcript.start_message('assistant', historical=True, literal=True)
         self.prompt = self.user_message.body
         self.confirmation = self.confirmation_message.body

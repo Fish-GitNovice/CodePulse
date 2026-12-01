@@ -2730,7 +2730,101 @@ def test_message_footer_copy_and_existing_edit_cancel(window, monkeypatch):
     assert window.input.toPlainText() == "未发草稿"
     assert window.edit_notice.isHidden()
     window.transcript.set_busy(True)
-    assert not user.edit_button.isEnabled()
+    # 运行中撤回/编辑也开着：点下去由窗口先停下本轮，而不是把入口锁死。
+    assert user.edit_button.isEnabled()
+    assert user.recall_button.isEnabled()
+
+
+def test_recall_button_rewinds_whole_turn_without_entering_edit(window, monkeypatch):
+    window.conversation.add_user("要撤回的问题")
+    window.conversation.add_assistant("对应回复")
+    save_session(str(window.project), "recall-target", window.conversation)
+    window.session_id = "recall-target"
+    window._render_conversation()
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    window.input.setPlainText("未发草稿")
+    # 无文件差异也要先过确认框：这里直接确认。
+    monkeypatch.setattr(window, "_confirm", lambda *_args, **_kwargs: True)
+    user = window.transcript.messages[0]
+    user.recall_button.click()
+    QApplication.processEvents()
+    # 整轮撤回：该轮两条消息都消失，正文不回填输入框，也不进编辑态。
+    assert window.conversation.history == []
+    assert window.transcript.messages == []
+    assert window.edit_notice.isHidden()
+    assert window.input.toPlainText() == "未发草稿"
+
+
+def test_recall_confirmation_decline_keeps_the_turn(window, monkeypatch):
+    window.conversation.add_user("要撤回的问题")
+    window.conversation.add_assistant("对应回复")
+    save_session(str(window.project), "recall-decline", window.conversation)
+    window.session_id = "recall-decline"
+    window._render_conversation()
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    monkeypatch.setattr(window, "_confirm", lambda *_args, **_kwargs: False)
+    window.transcript.messages[0].recall_button.click()
+    QApplication.processEvents()
+    # 确认框点了取消：整轮消息原样保留。
+    assert [m.content for m in window.conversation.history] == ["要撤回的问题", "对应回复"]
+    assert len(window.transcript.messages) == 2
+
+
+def _seed_running_turn(window, session_id):
+    window.conversation.add_user("运行中的问题")
+    window.conversation.add_assistant("正在回复")
+    save_session(str(window.project), session_id, window.conversation)
+    window.session_id = session_id
+    window._render_conversation()
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    window.transcript.set_busy(True)
+    window.busy = True  # 与真实开轮一致：窗口与对话区同时进入运行态
+
+
+def test_recall_during_a_running_turn_waits_for_the_stop(window, monkeypatch):
+    _seed_running_turn(window, "recall-running")
+    stops = []
+    monkeypatch.setattr(window, "stop", lambda: stops.append(True))
+    monkeypatch.setattr(window, "_confirm", lambda *_args, **_kwargs: True)
+    window.transcript.messages[0].recall_button.click()
+    # 只发出停止并登记动作：本轮还没落账，历史一条不动。
+    assert stops == [True]
+    assert [m.content for m in window.conversation.history] == ["运行中的问题", "正在回复"]
+    # 运行态落账（Finished 之后 busy 归 False）：下一拍执行撤回。
+    window.busy = False
+    QApplication.processEvents()
+    assert window.conversation.history == []
+    assert window.transcript.messages == []
+
+
+def test_edit_during_a_running_turn_waits_for_the_stop(window, monkeypatch):
+    _seed_running_turn(window, "edit-running")
+    monkeypatch.setattr(window, "stop", lambda: None)
+    window.input.setPlainText("未发草稿")
+    window.transcript.messages[0].edit_button.click()
+    assert window.edit_notice.isHidden()
+    assert window.input.toPlainText() == "未发草稿"
+    window.busy = False
+    QApplication.processEvents()
+    assert window.edit_notice.isVisible()
+    assert window.input.toPlainText() == "运行中的问题"
+
+
+def test_deferred_action_is_dropped_when_the_row_left_the_page(window, monkeypatch):
+    _seed_running_turn(window, "deferred-dropped")
+    monkeypatch.setattr(window, "stop", lambda: None)
+    confirms = []
+    monkeypatch.setattr(window, "_confirm", lambda *_a, **_k: confirms.append(True) or True)
+    window.transcript.messages[0].recall_button.click()
+    # 停止期间页面被换掉（切会话）：行已不在当前对话里，绝不按旧下标动历史。
+    window.transcript.messages.clear()
+    window.busy = False
+    QApplication.processEvents()
+    assert confirms == []
+    assert len(window.conversation.history) == 2
 
 
 def test_edit_resend_creates_branch_and_preserves_original_history(window, monkeypatch):

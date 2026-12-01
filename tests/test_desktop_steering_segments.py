@@ -526,8 +526,8 @@ def test_a_step_dropped_for_the_supplement_is_not_a_failure(window, monkeypatch)
     assert "未完成" in title and "补充到达前未执行" in title
 
 
-def test_cancelled_turn_renders_single_concise_notice_instead_of_duplicate_banner(window, monkeypatch):
-    """取消任务时只留一句克制的「已中断，可随时继续」，不把内置占位语叠在正文里。"""
+def test_cancelled_turn_keeps_body_clean_and_shows_stopped_header(window, monkeypatch):
+    """取消任务时只在活动栏头部标「已停止」，不往正文硬塞占位语或「已中断，可随时继续」。"""
     from codepulse.agent import CANCELLED_NOTICE
 
     start_turn(window, monkeypatch)
@@ -539,12 +539,15 @@ def test_cancelled_turn_renders_single_concise_notice_instead_of_duplicate_banne
     QApplication.processEvents()
 
     body = reply.body.toPlainText().strip()
-    assert body == "已中断，可随时继续"
-    assert "本轮已取消" not in body and "已取消本轮回复" not in body and "内容保留" not in body
+    assert body == ""
+    assert not reply.body.isVisible()
+    assert not reply.footer.isVisible()
+    assert reply.activity is not None and reply.activity._outcome == "已停止"
+    assert reply.activity.header.property("show_divider") is False
 
 
 def test_restored_cancelled_turn_suppresses_synthetic_notice(window):
-    """从存档重新打开被取消的会话时，同样过滤占位语，仅保留简洁的中断提示。"""
+    """从存档重新打开被取消的会话时，同样不渲染冗余正文，仅保留活动栏「已停止」。"""
     from codepulse.agent import CANCELLED_NOTICE
     from codepulse.conversation import Conversation
     from codepulse.sessions import save_session
@@ -558,6 +561,43 @@ def test_restored_cancelled_turn_suppresses_synthetic_notice(window):
 
     reply = [m for m in window.transcript.messages if m.role == "assistant"][-1]
     body = reply.body.toPlainText().strip()
-    assert body == "已中断，可随时继续"
-    assert CANCELLED_NOTICE not in body
-    assert "内容保留" not in body
+    assert body == ""
+    assert not reply.body.isVisible()
+    assert not reply.footer.isVisible()
+    assert reply.activity is not None and reply.activity._outcome == "已停止"
+    assert reply.activity.header.property("show_divider") is False
+
+
+def test_recall_while_busy_does_not_stop_when_cancelled_and_stops_when_confirmed(window, monkeypatch):
+    """回复进行中点撤回：点取消绝不打断运行中的任务；点确认后才停止并在停稳后完成撤回。"""
+    window.conversation.add_user("启动项目")
+    row = window._start_message("user", "启动项目", history_index=0)
+    window.file_history = None
+    window.busy = True
+
+    stopped = []
+    monkeypatch.setattr(window, "stop", lambda: stopped.append(True))
+
+    # 1) 点撤回后选择「取消」：不调用 stop()，任务继续跑，消息还在。
+    monkeypatch.setattr(window, "_confirm", lambda *args, **kwargs: False)
+    window._recall_message(row)
+    assert stopped == []
+    assert window.busy is True
+    assert window._deferred_message_action is None
+    assert len(window.conversation.history) == 1
+
+    # 2) 点撤回后选择「确认」：此时才调用 stop()，停稳后自动截断且不再二次弹窗。
+    confirm_calls = []
+    def accept_once(*args, **kwargs):
+        confirm_calls.append(True)
+        return True
+    monkeypatch.setattr(window, "_confirm", accept_once)
+    window._recall_message(row)
+    assert stopped == [True]
+    assert confirm_calls == [True]
+    assert window._deferred_message_action is not None
+
+    window.busy = False
+    QApplication.processEvents()
+    assert confirm_calls == [True], "停稳后执行已确认的撤回不该二次弹窗"
+    assert window.conversation.history == []
