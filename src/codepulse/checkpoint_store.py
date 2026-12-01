@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from .memory.manager import atomic_write
+from .mutations import atomic_write
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _FILENAME = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -16,7 +16,9 @@ _FILENAME = re.compile(r"[A-Za-z0-9_-]{43}")
 class MessageStore:
     def __init__(self, directory):
         self.directory = Path(directory) / "messages"
+        self._resolved_dir = self.directory.resolve()
         self.known = set()
+        self._last_chain: list[tuple[str, str]] = []
 
     def _path(self, key):
         if not isinstance(key, str) or not _HASH.fullmatch(key):
@@ -25,7 +27,7 @@ class MessageStore:
         # otherwise cross MAX_PATH merely by adding a hex digest filename.
         filename = base64.urlsafe_b64encode(bytes.fromhex(key)).decode("ascii").rstrip("=")
         path = self.directory / (filename + ".json")
-        if not path.resolve().is_relative_to(self.directory.resolve()):
+        if not path.resolve().is_relative_to(self._resolved_dir):
             raise ValueError("检查点消息引用越界")
         return path
 
@@ -41,8 +43,18 @@ class MessageStore:
 
     def save(self, messages):
         parent = None
-        for message in messages:
-            parent = self._put({"parent": parent, "message": self._put(message)})
+        new_chain: list[tuple[str, str]] = []
+        prev = self._last_chain
+        matching = True
+        for idx, message in enumerate(messages):
+            msg_key = self._put(message)
+            if matching and idx < len(prev) and prev[idx][0] == msg_key and prev[idx][1] in self.known:
+                parent = prev[idx][1]
+            else:
+                matching = False
+                parent = self._put({"parent": parent, "message": msg_key})
+            new_chain.append((msg_key, parent))
+        self._last_chain = new_chain
         return parent
 
     def _read(self, key):
@@ -61,6 +73,23 @@ class MessageStore:
             messages.append(self._read(node["message"]))
             tail = node["parent"]
         return list(reversed(messages))
+
+    def chain_counts(self, tail):
+        """沿消息链回溯，返回 `{节点key: 从该节点到根的消息条数}`。
+
+        供旧检查点延迟补消息数用：同一会话的各快照共享链的前缀，走一遍
+        最新链就能顺带回答更早快照的条数。_read 自带哈希校验，损坏链在
+        这里抛 ValueError，由调用方决定降级。
+        """
+        counts: dict[str, int] = {}
+        node = tail
+        while node is not None:
+            if node in counts:
+                raise ValueError("检查点消息链存在循环")
+            parent = self._read(node).get("parent")
+            counts[node] = len(counts) + 1
+            node = parent
+        return counts
 
     def collect(self, tails):
         """Remove only our hash-named, no-longer-referenced immutable objects."""

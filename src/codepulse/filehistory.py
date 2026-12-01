@@ -6,29 +6,30 @@ import json
 import logging
 import re
 import secrets
-import os
-import tempfile
 from contextlib import ExitStack
 import threading
 from pathlib import Path
 
 from .llm import Message
-from .memory.manager import atomic_write
+from .mutations import atomic_write, atomic_write_bytes, file_lock, path_lock
 from .permission.rule import secret_file_name
 from .sessions import _message_from_dict, _message_to_dict, get_session_file_path
 from .checkpoint_store import MessageStore
-from .mutations import file_lock, path_lock
 from .tool.base import MAX_EDIT_BYTES
 
 MAX_SNAPSHOTS = 100
 
 
 class Snapshot:
-    def __init__(self, label, messages=None, backups=None, *, message_ref=None, store=None):
+    def __init__(self, label, messages=None, backups=None, *, message_ref=None, message_count=None, store=None):
         self.label = label
         self.backups = dict(backups or {})
         self._messages = messages
         self.message_ref = message_ref
+        # 快照创建时的消息条数：桌面端“编辑消息 → 弹文件改动确认框”靠它定位
+        # 锚点检查点，不必沿消息链读盘数一遍。旧索引里没有这个字段（2026-11
+        # 加入），保持 None，由 FileHistory._message_count 延迟补算。
+        self.message_count = len(messages) if messages is not None else message_count
         self.store = store
 
     @property
@@ -42,8 +43,13 @@ class FileHistory:
         self.directory = get_session_file_path(self.root, session_id).parent / "file-history"
         self._lock = threading.RLock()
         self.store = MessageStore(self.directory)
+        self._resolved_dir = self.directory.resolve()
+        self._backup_stat_cache: dict[str, tuple[int, int, str]] = {}
         self.snapshots: list[Snapshot] = []
         self.tracked: dict[str, str | None] = {}
+        # 旧快照延迟补数的缓存：{message_ref: 该引用起的消息条数}。同一会话的
+        # 快照共享消息链前缀，走一遍最新链即可顺带回答更早的快照。
+        self._ref_counts: dict[str, int] = {}
         checkpoints_path = self.directory / "checkpoints.json"
         try:
             data = json.loads(checkpoints_path.read_text(encoding="utf-8"))
@@ -90,15 +96,24 @@ class FileHistory:
         """
         referenced: set[str] = set()
         changed = False
+        secret_cache: dict[str, bool] = {}
+
+        def _secret(name: str) -> bool:
+            cached = secret_cache.get(name)
+            if cached is None:
+                cached = self._is_secret_name(name)
+                secret_cache[name] = cached
+            return cached
+
         for snapshot in self.snapshots:
             kept = {name: bak for name, bak in snapshot.backups.items()
-                    if not self._is_secret_name(name)}
+                    if not _secret(name)}
             if len(kept) != len(snapshot.backups):
                 snapshot.backups = kept
                 changed = True
             referenced.update(value for value in kept.values() if value)
         kept_tracked = {name: bak for name, bak in self.tracked.items()
-                        if not self._is_secret_name(name)}
+                        if not _secret(name)}
         if len(kept_tracked) != len(self.tracked):
             self.tracked = kept_tracked
             changed = True
@@ -122,8 +137,17 @@ class FileHistory:
         return resolved
 
     def _backup(self, path: Path) -> str | None:
-        if not path.exists():
+        try:
+            st = path.stat()
+        except OSError:
             return None
+        key = str(path)
+        cached = self._backup_stat_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            if (self.directory / cached[2]).exists():
+                return cached[2]
+        if st.st_size > MAX_EDIT_BYTES:
+            raise ValueError("检查点文件超过 16 MiB 上限")
         with path.open("rb") as handle:
             content = handle.read(MAX_EDIT_BYTES + 1)
         if len(content) > MAX_EDIT_BYTES:
@@ -131,21 +155,16 @@ class FileHistory:
         name = hashlib.sha256(content).hexdigest() + ".bak"
         self.directory.mkdir(parents=True, exist_ok=True)
         backup = self.directory / name
-        if not backup.resolve().is_relative_to(self.directory.resolve()):
+        if not backup.resolve().is_relative_to(self._resolved_dir):
             raise ValueError("备份路径越界")
-        if backup.exists():
-            with backup.open("rb") as source:
-                if source.read(MAX_EDIT_BYTES + 1) == content:
-                    return name
-        fd, temporary = tempfile.mkstemp(prefix=".codepulse-backup-", dir=self.directory)
         try:
-            with os.fdopen(fd, "wb") as target:
-                target.write(content)
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(temporary, backup)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+            if backup.stat().st_size == len(content):
+                self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
+                return name
+        except OSError:
+            pass
+        atomic_write_bytes(backup, content)
+        self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
         return name
 
     def make_snapshot(self, messages: list[Message], user_text: str) -> None:
@@ -173,7 +192,7 @@ class FileHistory:
         label = " ".join(user_text.split())
         reference = self.store.save(_message_to_dict(m) for m in messages)
         self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), backups=backups,
-                                       message_ref=reference, store=self.store))
+                                       message_ref=reference, message_count=len(messages), store=self.store))
         dropped = len(self.snapshots) > MAX_SNAPSHOTS
         self.snapshots = self.snapshots[-MAX_SNAPSHOTS:]
         # 跳过的文件同时摘出 tracked：下一轮不再在同一处反复失败；之后一旦
@@ -206,6 +225,90 @@ class FileHistory:
             snapshot.backups.setdefault(name, backup)
         self.tracked[name] = backup
         self.save()
+
+    def snapshot_for_history_index(self, index: int) -> int | None:
+        """定位“第 index 条历史消息发出前”的那个检查点，找不到返回 None。
+
+        检查点在每轮用户消息入列前创建，因此消息数恰为 index 的快照就是
+        目标；恰为 index + 1 的是消息已入列才补建的兜底。桌面端“编辑消息
+        → 弹文件改动确认框”用它找锚点。老会话的索引里没有 message_count，
+        这里沿消息链补数（结果按引用缓存，同一条链只走一遍磁盘）。
+        """
+        with self._lock:
+            fallback = None
+            for idx, snapshot in enumerate(self.snapshots):
+                count = self._message_count(snapshot)
+                if count is None:
+                    continue
+                if count == index:
+                    return idx
+                if count == index + 1 and fallback is None:
+                    fallback = idx
+            return fallback
+
+    def _message_count(self, snapshot: Snapshot) -> int | None:
+        if snapshot.message_count is not None:
+            return snapshot.message_count
+        ref = snapshot.message_ref
+        if not ref:
+            return None
+        if ref not in self._ref_counts:
+            try:
+                self._ref_counts.update(self.store.chain_counts(ref))
+            except (OSError, ValueError):
+                # 索引或链损坏：宁可不弹确认框，也不能拿错检查点去还原文件。
+                return None
+        counts = self._ref_counts.get(ref)
+        if counts is not None:
+            # 回写补数结果：下一次 save() 落盘后，旧快照也带上 message_count。
+            snapshot.message_count = counts
+        return counts
+
+    def summarize_changes(self, index: int) -> list[tuple[str, int, int]]:
+        """比对某检查点的备份与当前磁盘，返回 `(相对路径, 新增行, 删除行)`。
+
+        只读不写、不上锁：供编辑确认框在工作线程里调用，真正的还原走
+        rewind()（带锁、先校验后落盘）。读不动的文件按空内容参与比对，
+        与 _backup_text 的兜底一致；内容相同（含“文件已被还原”）不列。
+        """
+        import difflib
+
+        try:
+            snapshot = self.snapshots[index]
+        except IndexError:
+            return []
+        changed: list[tuple[str, int, int]] = []
+        for name, backup_name in dict(snapshot.backups).items():
+            before = ""
+            if backup_name:
+                try:
+                    before = (self.directory / backup_name).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    before = ""
+            try:
+                target = self._path(name)
+            except (OSError, ValueError):
+                continue
+            after = ""
+            if target.is_file():
+                try:
+                    after = target.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    after = ""
+            if before == after:
+                continue
+            added = removed = 0
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                    None, before.splitlines(), after.splitlines()).get_opcodes():
+                if tag == "insert":
+                    added += j2 - j1
+                elif tag == "delete":
+                    removed += i2 - i1
+                elif tag == "replace":
+                    removed += i2 - i1
+                    added += j2 - j1
+            changed.append((name, added, removed))
+        return changed
 
     def rewind(self, index: int, *, restore_files: bool = True) -> tuple[list[str], list[Message]]:
         with path_lock(self.root), self._lock, ExitStack() as locks:
@@ -272,6 +375,6 @@ class FileHistory:
                     snapshot.message_ref = self.store.save(snapshot._messages)
                     snapshot._messages = None
                 records.append({"label": snapshot.label, "message_ref": snapshot.message_ref,
-                                "backups": snapshot.backups})
+                                "message_count": snapshot.message_count, "backups": snapshot.backups})
             atomic_write(self.directory / "checkpoints.json", json.dumps(
                 {"version": 2, "tracked": self.tracked, "snapshots": records}, ensure_ascii=False))

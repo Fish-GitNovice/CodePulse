@@ -57,6 +57,52 @@ class BackupError(Exception):
     pass
 
 
+# Windows 上目标正被别的进程读（杀软/索引器/同步盘）时 os.replace 会以
+# PermissionError 短暂失败；这类冲突几十毫秒内自行消失，退避重试比让调用方
+# 各自加锁更贴近真实原因。
+_WRITE_RETRIES = 8
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    """随机临时名 + fsync + 原子替换写文件；共享冲突按退避重试。
+
+    全仓唯一的原子写原语：此前 config/sessions/metrics/account/team/trust 等
+    各自手写同一流程，fsync 与临时名策略各不相同——固定 `.tmp` 名会让两个
+    写方互踩（sessions.py 修过一次，worktree/session.py 一直还带着），漏掉
+    fsync 的会在崩溃后留半截文件。`mode` 在替换前施加到临时文件（凭据文件
+    落盘前收紧 POSIX 权限；Windows 的 ACL 收紧是替换后的调用方职责）。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".codepulse-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if mode is not None:
+            try:
+                os.chmod(temporary, mode)
+            except OSError:
+                pass
+        last: OSError | None = None
+        for attempt in range(_WRITE_RETRIES):
+            try:
+                os.replace(temporary, path)
+                return
+            except OSError as exc:
+                last = exc
+                time.sleep(0.02 * (attempt + 1))
+        assert last is not None  # 只有 replace 反复失败才会走到这里
+        raise last
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def atomic_write(path: Path, text: str, *, mode: int | None = None) -> None:
+    """atomic_write_bytes 的文本版（UTF-8、换行不随平台翻译）。"""
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
 def backup(history, path):
     if history is not None and path.is_relative_to(history.root):
         try:

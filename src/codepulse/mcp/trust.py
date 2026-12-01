@@ -16,16 +16,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 
 import yaml
 
+from .. import trust_store
 from ..config import MCPServerConfig
-from ..mutations import file_lock
 from .. import userdirs
 
 DEFAULT_TRUST_PATH = userdirs.path("mcp_trust.yaml")
@@ -91,53 +89,17 @@ def describe_config(config: MCPServerConfig) -> str:
 
 
 def load_trust(path: Path | None = None) -> dict[str, dict[str, str]]:
-    trust_path = path or DEFAULT_TRUST_PATH
-    try:
-        data = yaml.safe_load(trust_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(root): dict(entries) for root, entries in data.items() if isinstance(entries, dict)}
+    return trust_store.load(path or DEFAULT_TRUST_PATH)
 
 
 def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, fingerprint: str) -> bool:
-    return trust.get(project_root, {}).get(name) == fingerprint
-
-
-def _write_trust_atomic(trust_path: Path, trust: dict[str, dict[str, str]]) -> None:
-    trust_path.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(trust, allow_unicode=True, sort_keys=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".mcp_trust_", suffix=".tmp", dir=trust_path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, trust_path)
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+    return trust_store.is_trusted(trust, project_root, name, fingerprint)
 
 
 def remember_trust(path: Path | None, project_root: str, name: str, fingerprint: str) -> None:
-    """记录一条信任：加文件锁并原子替换写入，避免并发丢数据或半截文件。"""
-    trust_path = path or DEFAULT_TRUST_PATH
-    trust_path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(trust_path):
-        trust = load_trust(trust_path)
-        trust.setdefault(project_root, {})[name] = fingerprint
-        _write_trust_atomic(trust_path, trust)
+    trust_store.remember(path or DEFAULT_TRUST_PATH, project_root, name, fingerprint)
 
 
 def forget_project(path: Path | None, project_root: str) -> None:
     """项目被删除/迁移时可以调用；未提供调用方时保留（记录体积可忽略）。"""
-    trust_path = path or DEFAULT_TRUST_PATH
-    trust_path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(trust_path):
-        trust = load_trust(trust_path)
-        if trust.pop(project_root, None) is not None:
-            _write_trust_atomic(trust_path, trust)
+    trust_store.forget(path or DEFAULT_TRUST_PATH, project_root)

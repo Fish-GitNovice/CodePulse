@@ -229,32 +229,15 @@ class FileSessionStorage:
             return revision
 
     def _write_atomic(self, text: str) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(f"{self.path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
+        # 共享原子写原语（随机临时名 + fsync + Windows 共享冲突退避重试），
+        # 会话文件里带着令牌，落盘前收紧 POSIX 权限。
+        from ..mutations import atomic_write
+
         try:
-            os.chmod(temporary, 0o600)
-        except OSError:
-            pass
-        # Windows 上「目标文件正被另一个进程读」会以 EACCES/EPERM/EBUSY 形式失败，
-        # 这类错误几十毫秒后就消失，重试比加锁更贴近真实原因。
-        last: OSError | None = None
-        for attempt in range(_WRITE_RETRIES):
-            try:
-                os.replace(temporary, self.path)
-                self._writing_until = self._clock() + WRITE_QUIET_SECONDS
-                return
-            except OSError as exc:
-                last = exc
-                time.sleep(0.02 * (attempt + 1))
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
-        raise StorageError(f"写会话文件失败：{last}")
+            atomic_write(self.path, text, mode=0o600)
+        except OSError as exc:
+            raise StorageError(f"写会话文件失败：{exc}") from exc
+        self._writing_until = self._clock() + WRITE_QUIET_SECONDS
 
     def _quarantine(self, reason: str) -> None:
         """把读不懂的会话文件挪到一边（保留原字节），让登录流程能重新开始。"""

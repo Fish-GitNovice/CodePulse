@@ -4,10 +4,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import secrets
 
 from ..llm import ImageBlock, Message
 from .state import SessionRuntime
@@ -146,12 +144,9 @@ def archive_images(messages: list[Message], runtime: SessionRuntime, history_pat
             known.add(key)
             changed = True
     if changed:
-        temporary = index.with_name(f'.index-{secrets.token_hex(8)}.tmp')
-        try:
-            temporary.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding='utf-8')
-            os.replace(temporary, index)
-        finally:
-            temporary.unlink(missing_ok=True)
+        from ..mutations import atomic_write
+
+        atomic_write(index, json.dumps(records, ensure_ascii=False, indent=2))
     if not records:
         return ''
     visible = [{'name': item['name'], 'source': item['source'], 'path': item['path']}

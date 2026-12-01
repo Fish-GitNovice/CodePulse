@@ -16,8 +16,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -129,40 +127,16 @@ def remember_trust(path: str | Path | None, project_root: str | Path, value: str
 
 
 def _write_trust(target, trust) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
-                                         prefix="config-trust-", suffix=".tmp",
-                                         delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True))
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    from .mutations import atomic_write
+
+    atomic_write(Path(target), yaml.safe_dump(trust, allow_unicode=True, sort_keys=True))
 
 
 def forget_project(path: str | Path | None, project_root: str | Path) -> None:
     target = Path(path) if path is not None else default_path()
     trust = load_trust(target)
     if trust.pop(str(Path(project_root).resolve()), None) is not None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
-                                             prefix="config-trust-", suffix=".tmp",
-                                             delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True))
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(target)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        _write_trust(target, trust)
 
 
 def sanitize(data: Any, *, approved=()) -> tuple[Any, list[str]]:

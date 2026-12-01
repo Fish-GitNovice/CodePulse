@@ -20,9 +20,7 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
-
-from .. import userdirs
+from .. import trust_store, userdirs
 from .types import Skill
 
 DEFAULT_TRUST_PATH = userdirs.path("skill_trust.yaml")
@@ -56,18 +54,11 @@ def skill_fingerprint(skill: Skill, *, body: str | None = None) -> str:
 
 
 def load_trust(path: Path | None = None) -> dict[str, dict[str, str]]:
-    trust_path = path or DEFAULT_TRUST_PATH
-    try:
-        data = yaml.safe_load(trust_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(root): dict(entries) for root, entries in data.items() if isinstance(entries, dict)}
+    return trust_store.load(path or DEFAULT_TRUST_PATH)
 
 
 def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, fingerprint: str) -> bool:
-    return trust.get(project_root, {}).get(name) == fingerprint
+    return trust_store.is_trusted(trust, project_root, name, fingerprint)
 
 
 def verify_project_body(skill: Skill, body: str, *, trust_path: str | Path | None, work_dir: str | Path | None) -> None:
@@ -87,20 +78,12 @@ def verify_project_body(skill: Skill, body: str, *, trust_path: str | Path | Non
 
 
 def remember_trust(path: Path | None, project_root: str, name: str, fingerprint: str) -> None:
-    """记录一条信任；原子性要求不高，直接覆写即可（最坏情况重问一次）。"""
-    trust_path = path or DEFAULT_TRUST_PATH
-    trust = load_trust(trust_path)
-    trust.setdefault(project_root, {})[name] = fingerprint
-    trust_path.parent.mkdir(parents=True, exist_ok=True)
-    trust_path.write_text(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), encoding="utf-8")
+    trust_store.remember(path or DEFAULT_TRUST_PATH, project_root, name, fingerprint)
 
 
 def forget_project(path: Path | None, project_root: str) -> None:
     """项目被删除/迁移时可以调用；未提供调用方时保留（记录体积可忽略）。"""
-    trust_path = path or DEFAULT_TRUST_PATH
-    trust = load_trust(trust_path)
-    if trust.pop(project_root, None) is not None:
-        trust_path.write_text(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), encoding="utf-8")
+    trust_store.forget(path or DEFAULT_TRUST_PATH, project_root)
 
 
 def warn_pending(pending: list[Skill]) -> None:

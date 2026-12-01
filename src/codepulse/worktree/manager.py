@@ -32,7 +32,7 @@ from .git import git_toplevel, has_unpushed_commits, has_worktree_changes, resol
 from .session import WorktreeSession, load_session, save_session
 from .setup import DEFAULT_SYMLINK_DIRS, perform_post_creation_setup, warn
 from .slug import flat_slug, is_ephemeral, unflat_slug, validate_slug
-from ..memory.manager import atomic_write
+from ..mutations import atomic_write
 
 WORKTREE_DIRNAME = ".codepulse/worktrees"
 SESSION_FILENAME = ".codepulse/worktree_session.json"

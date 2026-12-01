@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .memory.manager import atomic_write
+from .mutations import atomic_write
 from .secret_guard import redact
 
 MAX_ENTRIES = 200
@@ -27,15 +27,17 @@ def load(directory: str | Path) -> list[str]:
     return history[-MAX_ENTRIES:]
 
 
-def append(directory: str | Path, text: str) -> None:
+def append(directory: str | Path, text: str) -> list[str]:
     text = text.strip()
+    entries = load(directory)
     if not text:
-        return
+        return entries
     # 输入框历史不经任何工具，用户直接粘贴的密钥会原样落盘并跨会话保留
     # （2026-11-18 审计 L-2）。这里只服务输入框的补全回放，落盘前统一脱敏，
     # 不参与对话上下文，掩码不影响任何模型输入。
     text = redact(text)[0]
-    entries = load(directory)
     if not entries or entries[-1] != text:
         entries.append(text)
-    atomic_write(Path(directory) / FILENAME, "".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in entries[-MAX_ENTRIES:]))
+    entries = entries[-MAX_ENTRIES:]
+    atomic_write(Path(directory) / FILENAME, "".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in entries))
+    return entries

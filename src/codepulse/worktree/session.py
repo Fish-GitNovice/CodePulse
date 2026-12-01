@@ -54,19 +54,16 @@ def load_session(path: Path) -> WorktreeSession | None:
 
 
 def save_session(path: Path, session: WorktreeSession | None) -> None:
-    """原子写：先写同目录临时文件再替换，避免写一半留下坏 JSON。"""
+    """原子写走共享原语。
+
+    此前这里用固定的 `目标名 + ".tmp"`：sessions.py 里同名互踩的 bug
+    （并发写同一会话文件时 os.replace 撞共享冲突或内容交错）在这份
+    拷贝里一直还活着——随机临时名的共享原语一并修掉它。
+    """
+    from ..mutations import atomic_write
+
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = "null" if session is None else session.to_json()
-    temporary = target.with_name(target.name + ".tmp")
-    try:
-        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    atomic_write(target, "null" if session is None else session.to_json())
 
 
 def clear_session(path: Path) -> None:

@@ -193,18 +193,14 @@ def write(project, session_id: str, name: str, payload: dict, position_entry: di
     blob.update(format=FORMAT_VERSION, schema=schema_signature(), python=python_key(),
                 position=position_entry)
     path = _entry_file(directory, name)
-    temp = path.with_name(f".{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        temp.write_text(json.dumps(blob, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, path)
+        from .mutations import atomic_write
+        atomic_write(path, json.dumps(blob, ensure_ascii=False))
         if name == STATE:
             _drop_legacy_pickle(directory)
     except Exception:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        # 缓存文件写失败只影响下次的启动速度，不值得打断调用方。
         return
     try:
         _schedule_prune(directory.parent.parent.parent, path.stat().st_size)

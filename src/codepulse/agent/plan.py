@@ -3,10 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any, Literal, cast
 
 from ..permission.sandbox import PathSandbox
@@ -97,10 +95,6 @@ class PlanStore:
         # Revalidate after directory creation; plan files cannot follow an
         # existing symlink out of the workspace, including a symlinked parent.
         path = self._path()
-        fd, name = tempfile.mkstemp(prefix='.plan-', dir=path.parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump(doc.payload(), stream, ensure_ascii=False)
-            os.replace(name, path)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        from ..mutations import atomic_write
+
+        atomic_write(path, json.dumps(doc.payload(), ensure_ascii=False))

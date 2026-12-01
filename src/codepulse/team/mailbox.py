@@ -64,23 +64,11 @@ def file_lock(path: Path, *, timeout: float = 5.0):
 
 
 def atomic_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        for attempt in range(5):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.02)
-    finally:
-        tmp.unlink(missing_ok=True)
+    """邮箱 JSON 落盘走共享原子写（此前自带的 PermissionError 重试已被
+    原语里更完整的退避重试覆盖）。"""
+    from ..mutations import atomic_write
+
+    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
 @dataclass
