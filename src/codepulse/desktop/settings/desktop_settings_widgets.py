@@ -8,6 +8,7 @@ from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron
 from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import CHAT_FONT_BOUNDS
+from codepulse.glass.surface import centered_label
 
 
 # 精简后的界面字号档位：去掉过小的 12px 与过大的 19–24px，一屏展示无需滚动条。
@@ -279,22 +280,28 @@ class StatusBadge(QFrame):
 
     def __init__(self, text="", tone="muted", parent=None):
         super().__init__(parent)
+        set_ui_height(self, 20)
         box = QHBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(ui_px(6))
-        self.dot = QLabel("●")
-        self.dot.setFont(ui_font(10, 400))
+        self.dot = QLabel()
+        dot_sz = ui_px(6)
+        self.dot.setFixedSize(dot_sz, dot_sz)
         box.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.label = QLabel()
+        self.label = centered_label()
         self.label.setFont(ui_font(12, 400))
-        box.addWidget(self.label, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.addWidget(self.label, 0)
         self._text = ""
         self.set_state(text, tone)
 
     def set_state(self, text, tone):
         self._text = str(text)
         self.label.setText(self._text)
-        theme.style_widget(self.dot, "color:@" + self.TONES.get(tone, "faint") + ";")
+        rad = ui_px(6) // 2
+        theme.style_widget(
+            self.dot,
+            f"background:@" + self.TONES.get(tone, "faint") + f"; border-radius:{rad}px; border:none;",
+        )
 
     def text(self):
         return self._text

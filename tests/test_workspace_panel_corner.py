@@ -51,18 +51,19 @@ def test_radius_stays_inside_the_header():
     assert 0 < WORKSPACE_CORNER_RADIUS <= 24
 
 
-def render_edge(height=120):
+def render_edge(height=120, hovered=False, background='#000000'):
     """把会话列/面板之间那条 1px 分隔线单独画到一张图上。"""
     QApplication.instance() or QApplication([])
     parent = QWidget()  # 留住引用：父控件被回收会连子控件一起删掉
     edge = WorkspaceEdge(parent)
+    edge._hovered = hovered
     # 真实场景里它是透明浮层（露出面板底色）；不关掉自动填背景，render 会先
     # 铺一层白底，采样全成 243。
     edge.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
     edge.setAutoFillBackground(False)
     edge.resize(WORKSPACE_RESIZE_GRIP, height)
     image = QImage(WORKSPACE_RESIZE_GRIP, height, QImage.Format.Format_ARGB32)
-    image.fill(QColor('#000000'))
+    image.fill(QColor(background))
     edge.render(image)
     return image
 
@@ -70,7 +71,7 @@ def render_edge(height=120):
 def test_divider_line_starts_below_the_rounded_corner(monkeypatch):
     """圆角缺口里不能再有一条竖线戳到顶——用户报的"多了条线"就是它。"""
     monkeypatch.setattr(theme, "animation_enabled", lambda: True)
-    image = render_edge()
+    image = render_edge(height=400)
     assert lightness(image, 0, 1) < 40
     assert lightness(image, 0, WORKSPACE_CORNER_RADIUS - 4) < 40
     # 弧线下方那条分界线照旧，不能顺手把整条扯掉。
@@ -80,5 +81,39 @@ def test_divider_line_starts_below_the_rounded_corner(monkeypatch):
 def test_divider_line_reaches_the_top_in_static_themes(monkeypatch):
     """静态主题（面板是直角）保持原样：线从最顶上开始。"""
     monkeypatch.setattr(theme, "animation_enabled", lambda: False)
-    image = render_edge()
+    image = render_edge(height=400)
     assert lightness(image, 0, 1) > 60
+
+
+def test_idle_divider_is_a_solid_line(monkeypatch):
+    """鼠标不在上面：一根到底的实线，两端**不**淡出。
+
+    用户原话是"鼠标没放上去的时候要的是实线条"——上到下每个像素一样亮。
+    """
+    monkeypatch.setattr(theme, "animation_enabled", lambda: False)
+    image = render_edge(height=1200)
+    middle = lightness(image, 0, 600)
+    assert middle > 60
+    assert lightness(image, 0, 1) == middle
+    assert lightness(image, 0, 1198) == middle
+
+
+def test_hovered_divider_only_softens_at_both_ends(monkeypatch):
+    """悬停：中段提亮，两端在固定一小段里变浅——只是变浅，线还在。
+
+    渐隐长度按物理像素钉住（`EDGE_FADE_PX`），不随面板高度按比例拉长；两端保底
+    `EDGE_HOVER_KEEP`，不会淡到透明。悬停色是半透明黑，所以铺白底量"变深"。
+    """
+    monkeypatch.setattr(theme, "animation_enabled", lambda: False)
+    white = dict(background='#ffffff')
+    idle_middle = lightness(render_edge(height=1200, **white), 0, 600)
+    image = render_edge(height=1200, hovered=True, **white)
+    middle = lightness(image, 0, 600)
+    assert middle < idle_middle  # 悬停中段比静息深
+    assert lightness(image, 0, 1) >= middle + 35  # 两端变浅
+    # 保底：两端仍比静息线深，不是透明（透明 = 白底 lightness 255）。
+    assert lightness(image, 0, 1) < idle_middle
+    assert lightness(image, 0, 1198) < idle_middle
+    # 过渡带只在两端一小段：离端点 EDGE_FADE_PX 之外就已经是满深。
+    assert lightness(image, 0, 100) == middle
+    assert lightness(image, 0, 1100) == middle

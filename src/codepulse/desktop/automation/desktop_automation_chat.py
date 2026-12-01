@@ -279,7 +279,7 @@ class TaskConversation(QWidget):
             theme.style_widget(
                 self.input,
                 'QPlainTextEdit { background:transparent; color:@ink; border:0; padding:0;'
-                ' selection-background-color:@text_selection; selection-color:@ink;'
+                ' selection-background-color:@text_selection; selection-color:@text_selection_ink;'
                 f' font-family:{typography.font_css(family)}; font-size:{size}px;'
                 f' font-weight:{typography.font_weight(family)}; }}',
             )

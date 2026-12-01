@@ -69,7 +69,6 @@ class NavigationResizeHandle(QWidget):
         self._sync_key = key
         # Leave the outer window corners free for native window resizing.
         self.setGeometry(*rect)
-        self.setToolTip('拖动展开侧栏' if hidden else '拖动调整宽度')
         self.raise_()
         self.show()
 

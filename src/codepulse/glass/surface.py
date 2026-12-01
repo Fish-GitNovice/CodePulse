@@ -4,21 +4,20 @@ from __future__ import annotations
 import ctypes
 import sys
 from ctypes import wintypes
+from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtSvg import QSvgRenderer
+
+from ..desktop.theme.svg_icon import render_svg
 from PySide6.QtWidgets import QLabel, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS
+from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS, draw_text_centred
 
 # 资源目录：glass 是 codepulse 的子包，assets 仍在包根。
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
-
-# 权限图标位图缓存，键为 (图标名, 颜色, 尺寸, dpr)。
-_ICON_CACHE: dict[tuple[str, str, int], QPixmap] = {}
 
 # 原生区域的圆角只取绘制半径的六成。区域是 1 位掩码，按像素中心取舍，比画出来
 # 的曲线「更圆」时就会把抗锯齿那圈渐隐边整列切掉，放大看是台阶（用户截图报过）。
@@ -28,40 +27,31 @@ REGION_CORNER_SCALE = 0.6
 _EFFECTS_LIGHT_HEADER_VEIL = (232, 240, 250, 100)
 
 
+@lru_cache(maxsize=256)
+def _read_svg_asset(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
 def permission_icon(name: str, color: str, size: int = 18, dpr: float = 1.0) -> QPixmap:
     """把 assets 下的权限图标按指定颜色渲染成位图。
 
     SVG 里用 `currentColor` 占位，这里替换成实际颜色：同一枚图标未选中时是墨色、
-    选中时是橙色，靠换色而不是准备两套资源。位图按 (图标, 颜色, 尺寸, dpr) 缓存。
+    选中时是橙色，靠换色而不是准备两套资源。栅格与缓存在 desktop.theme.svg_icon 统一。
 
     `dpr` 必须传绘制目标的 devicePixelRatio：位图按物理像素渲染、再标回逻辑尺寸。
     否则在 150%/200% 缩放的屏幕上，18px 的位图会被放大插值，图标看起来是糊的。
     """
-    ratio = max(1.0, float(dpr))
-    key = (name, color, size, ratio)
-    cached = _ICON_CACHE.get(key)
-    if cached is not None:
-        return cached
     source = ASSETS_DIR / f"{name}.svg"
-    svg = source.read_text(encoding="utf-8").replace("currentColor", color)
-    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
-    pixmap = QPixmap(round(size * ratio), round(size * ratio))
-    pixmap.setDevicePixelRatio(ratio)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    with QPainter(pixmap) as painter:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # 必须显式给目标矩形：只传 painter 时 QSvgRenderer 对 dpr>1 的目标会算错
-        # 视口，把 24x24 的 viewBox 放大画出界，只剩一段弧。
-        renderer.render(painter, QRectF(0, 0, pixmap.width() / ratio, pixmap.height() / ratio))
-    _ICON_CACHE[key] = pixmap
-    return pixmap
+    svg = _read_svg_asset(source).replace("currentColor", color)
+    return render_svg(svg, dpr=dpr, width=size, height=size)
 
 STYLE = """
 QWidget { background: transparent; color: @ink; font-family: __UI_FONT__; font-size:15px; font-weight: 500; }
-/* 文本选区走 `text_selection`（比 `selected` 高/低一档）；列表行、下拉项这些
-   "面上的选中态"仍是 `selected`——它们靠面积和字色读，两档不能混用。 */
+/* 文本选区走 `text_selection`：实心蓝 + 白字（浏览器式，2026-11-30 参考图）；
+   列表行、下拉项这些"面上的选中态"仍是 `selected`——它们靠面积和字色读，
+   两档不能混用。 */
 QLineEdit, QTextEdit, QPlainTextEdit {
-    selection-background-color: @text_selection; selection-color: @ink;
+    selection-background-color: @text_selection; selection-color: @text_selection_ink;
 }
 QAbstractItemView, QComboBox {
     selection-background-color: @selected; selection-color: @ink;
@@ -135,8 +125,13 @@ QLabel#crumbProject { color: @ink; font-size:15px; font-weight: 700; }
 QLabel#crumbTitle { color: @ink; font-size:15px; font-weight: 500; }
 QLabel#crumbSep { color: @faint; font-size:12px; }
 QLabel#crumbDot { color: @muted; font-size: 8px; }
-QListWidget, QTextBrowser, QPlainTextEdit {
+/* 正文/只读流是"读的文字"：选区走蓝底白字；列表是"面上的一行"：走中性灰。 */
+QTextBrowser, QPlainTextEdit {
     background: transparent; border: none; selection-background-color: @text_selection;
+    selection-color: @text_selection_ink; outline: none;
+}
+QListWidget {
+    background: transparent; border: none; selection-background-color: @selected;
     selection-color: @ink; outline: none;
 }
 QListWidget#sessionList { font-size:15px; padding: 0; }
@@ -288,6 +283,41 @@ def clip_native_glass(widget, radius, *, native_border=True, region=True):
 def label(text: str, name="", *, font_size=None) -> QLabel:
     item = QLabel(text)
     item.setTextFormat(Qt.TextFormat.PlainText)
+    if name:
+        item.setObjectName(name)
+    if font_size:
+        item.setStyleSheet(f"font-size: {font_size}px;")
+    return item
+
+
+class CenteredLabel(QLabel):
+    """单行视觉居中文本标签：消除 Qt 默认按 ascent+descent 居中带来的中文下偏 1px 错位。"""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+
+    def paintEvent(self, event):
+        text = self.text()
+        if not text:
+            return
+        rect = QRectF(self.contentsRect())
+        if rect.isEmpty():
+            return
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            painter.setFont(self.font())
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            horiz = self.alignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
+            if not horiz:
+                horiz = Qt.AlignmentFlag.AlignLeft
+            flags = horiz | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
+            draw_text_centred(painter, rect, text, flags)
+
+
+def centered_label(text: str = "", name: str = "", *, font_size=None) -> CenteredLabel:
+    """构造单行光学居中 QLabel，供图标/徽标并行行复用来对齐视觉中心。"""
+    item = CenteredLabel(text)
     if name:
         item.setObjectName(name)
     if font_size:

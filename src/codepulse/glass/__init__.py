@@ -5,9 +5,11 @@ controls 依赖 surface；desktop_glass 聚合本包并保留 SilverDesktopApp�
 """
 from .surface import (
     STYLE,
+    CenteredLabel,
     OutlineLabel,
     acrylic_tint,
     apply_acrylic,
+    centered_label,
     clip_native_glass,
     label,
     paint_lens,
@@ -61,6 +63,7 @@ from .form import (
 )
 
 __all__ = [
+    "CenteredLabel",
     "ChatLineEdit",
     "ChatPlainTextEdit",
     "DIALOG_EDGE",
@@ -94,6 +97,7 @@ __all__ = [
     "apply_acrylic",
     "belongs_to",
     "button",
+    "centered_label",
     "clip_native_glass",
     "fit_dialog_to_screen",
     "flat_button",

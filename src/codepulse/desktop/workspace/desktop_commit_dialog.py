@@ -365,6 +365,7 @@ class CommitDialog(GlassDialog):
         hover = theme.token('hover')
         selected = theme.token('selected')
         text_selection = theme.token('text_selection')
+        text_selection_ink = theme.token('text_selection_ink')
         faint = theme.token('faint')
         danger_ink = theme.token('danger_ink')
         field_bg = '#17171a' if dark else '#f7f7f7'
@@ -387,7 +388,7 @@ class CommitDialog(GlassDialog):
             #commitDialog QPlainTextEdit#commitMessageInput {{
                 background:{field_bg}; color:{ink}; border:1px solid {field_border};
                 border-radius:10px; padding:10px 12px; font-family:{ui_sans_css}; font-size:13px;
-                selection-background-color:{text_selection};
+                selection-background-color:{text_selection}; selection-color:{text_selection_ink};
             }}
             #commitDialog QPlainTextEdit#commitMessageInput:focus {{
                 border:1px solid {field_focus};

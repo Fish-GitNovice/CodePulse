@@ -140,6 +140,7 @@ from codepulse.glass import (
     apply_acrylic,
     belongs_to,
     button,
+    centered_label,
     clip_native_glass,
     flat_button,
     label,
@@ -718,12 +719,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._edit_dot.setObjectName("editNoticeDot")
         self._edit_dot.setFixedSize(6, 6)
         edit_row.addWidget(self._edit_dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        edit_row.addWidget(label("编辑消息", "muted"), 0, Qt.AlignmentFlag.AlignVCenter)
+        edit_row.addWidget(centered_label("编辑消息", "muted"), 0)
         edit_row.addStretch()
         self.cancel_edit_button = QPushButton("取消", self.edit_notice)
         self.cancel_edit_button.setObjectName("cancelEdit")
         self.cancel_edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_edit_button.setFixedHeight(22)
+        self.cancel_edit_button.setFixedHeight(18)
         self.cancel_edit_button.setToolTip("取消编辑 · Esc")
         self.cancel_edit_button.clicked.connect(lambda: self._cancel_message_edit())
         edit_row.addWidget(self.cancel_edit_button, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -3336,7 +3337,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         style(edit_muted, "QLabel { color: @muted; font-size: 12px; font-weight: 500; border: none; }")
         style(getattr(self, "cancel_edit_button", None),
               "QPushButton#cancelEdit { background: transparent; border: none;"
-              " border-radius: 6px; color: @muted; font-size: 12px; padding: 0 8px; }"
+              " border-radius: 6px; color: @muted; font-size: 12px; padding: 0 8px 3px 8px; }"
               " QPushButton#cancelEdit:hover { background: @hover; color: @ink; }")
         self._apply_input_surface_style()
         style(self.plan_badge,
@@ -3576,6 +3577,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             live=live, smooth=self._theme_smooth_requested())
         if full or 'scrollbar_width' in fields:
             self.file_workspace.sync_scrollbars(preferences.scrollbar_width)
+            self._sync_transcript_right_chrome()
         automation = getattr(self, '_automation_page', None)
         if automation is not None:
             automation.detail.apply_appearance(

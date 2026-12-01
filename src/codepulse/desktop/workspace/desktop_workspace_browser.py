@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_icon_spin import spinner_for
 from codepulse.desktop.theme.desktop_menu import rounded_menu
 from codepulse.desktop.theme.desktop_typography import set_ui_height, text_font, ui_px
 
@@ -2060,6 +2061,11 @@ class WorkspaceBrowser(QWidget):
             self.view.reload()
         elif self.url.text():
             self.open_location()
+        # 转圈转到 Chromium 真的加载完（`_load_finished` 清掉 `_loading`），
+        # 不在点下去的一瞬间就停——那和"没反应"没什么区别。
+        spinner = spinner_for(self.sender())
+        if spinner is not None:
+            spinner.start(lambda: not self._loading)
 
     def _download(self, download):
         target, _ = QFileDialog.getSaveFileName(self, '保存下载文件', download.suggestedFileName())

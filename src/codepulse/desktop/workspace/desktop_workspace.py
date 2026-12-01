@@ -9,12 +9,11 @@ import re
 import shutil
 import time
 
-from PySide6.QtCore import (QByteArray, QDir, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt,
+from PySide6.QtCore import (QDir, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                             QThreadPool, QTimer, QUrl, Slot)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
                            QTextFormat, QTextOption, QTextTable)
-from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea,
@@ -28,8 +27,10 @@ from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 from codepulse.font_catalog import UI_FONT_STACK_CSS, WORKSPACE_MONO_FONT_STACK_CSS
 from codepulse.desktop.theme.desktop_ui import draw_chevron, draw_hairline, navigation_font
 from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, text_font, workspace_mono_font
+from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
+from codepulse.desktop.theme.desktop_icon_spin import attach_spinner, spinner_for
 from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR, DiffStatsLabel, format_diff_stats
 from codepulse.desktop.theme.desktop_scrollbars import (
     RevealListWidget, RevealPlainTextEdit, RevealScrollArea, RevealScrollAreaMixin,
@@ -79,6 +80,14 @@ WORKSPACE_SNAP_DISTANCE = 24
 # "界面稍微动一下就被关掉"）。收起必须是明确的多余拖动，而不是位置巧合。
 WORKSPACE_COLLAPSE_PULL = 120
 WORKSPACE_RESIZE_GRIP = 8
+# 分隔竖线**悬停 / 拖动时**两端的渐隐长度，按**物理像素**算。早先按高度比例（16%）渐隐，
+# 1200 高的面板两端各有近 200 像素是空的：那不是"线在淡出"，是"线两头断了"。固定一小段之后，
+# 线在 100%～200% 缩放下都是同一条过渡带，宽度和手感都不随窗口高度漂。
+# 鼠标不在上面时不走这条：静息态是一根到底的实线。
+EDGE_FADE_PX = 60.0
+# 悬停渐隐的保底亮度：两端只是变浅，线本身还在，不淡到透明。0.5 时端点仍比
+# 静息线（`border_strong`）深一截；0.4 以下端点会退回静息亮度，读起来又是"没了"。
+EDGE_HOVER_KEEP = 0.5
 # 右侧栏（FileWorkspace）左上角的圆角。面板上、右、下三边都贴着窗口，只有左上角
 # 是"游离"的：它正对着会话列，圆一下才和会话栏右上角那条 16px 曲线对上——两块纸
 # 各朝内容区收一个圆角，中间的壁纸从缺口透出来。
@@ -151,8 +160,14 @@ ICONS = {
     "close": '<path d="M6 6l12 12M18 6 6 18"/>',
     "fit": '<path d="M8 3H4v4m12-4h4v4M4 17v4h4m12-4v4h-4"/>',
     "save": '<path d="M12 3v12m-5-5 5 5 5-5M4 18v3h16v-3"/>',
-    "refresh": '<path d="M5.6 10.4a6.6 6.6 0 0 1 11.4-2.8l1.6 1.5"/><path d="M18.6 5.7v3.4h-3.4"/>'
-               '<path d="M18.4 13.6a6.6 6.6 0 0 1-11.4 2.8l-1.6-1.5"/><path d="M5.4 18.3v-3.4h3.4"/>',
+    # 两个半圆弧 + 实心三角箭头（半径 7，圆心 12,12，缺口对称落在 0°/180°）。
+    # 早先的箭头是两条短折线：18px 下只剩一个拐角，"箭头"读不出来；实心三角在
+    # 27 个物理像素里仍是一个干净的楔形，转圈时每一帧的朝向也一眼看得懂。
+    # 三角的底边压在弧尾（沿切线回退 0.55），不是另贴一个点，旋转时不会脱开。
+    "refresh": '<path d="M5.42 9.61A7 7 0 0 1 18.6 9.61"/>'
+               '<path d="M18.58 14.39A7 7 0 0 1 5.4 14.39"/>'
+               '<path d="M15.83 9.65L19.71 12.71L20.71 7.87Z" fill="currentColor" stroke="none"/>'
+               '<path d="M8.17 14.35L4.29 11.29L3.29 16.13Z" fill="currentColor" stroke="none"/>',
     "changes": '<path d="M6 4v11a4 4 0 0 0 4 4h8M6 9h6a4 4 0 0 1 4 4v6"/><circle cx="6" cy="4" r="2"/><circle cx="18" cy="19" r="2"/>',
     "search": '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
     "browser": '<g stroke-width="1.5"><circle cx="12" cy="12" r="9.5"/>'
@@ -228,29 +243,42 @@ def paint_icon(painter, kind, color, rect):
     painter.restore()
 
 
-@lru_cache(maxsize=1024)
 def svg_pixmap(source, color, dpr=1.0, width=18, height=18):
-    ratio = max(1.0, float(dpr) or 1.0)
-    phys_w = max(1, round(width * ratio))
-    phys_h = max(1, round(height * ratio))
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" '
-           f'fill="none" color="{color}" stroke="{color}" stroke-width="1.6" stroke-linecap="round" '
-           f'stroke-linejoin="round">{source}</svg>')
-    pixmap = QPixmap(phys_w, phys_h)
-    pixmap.setDevicePixelRatio(ratio)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    with QPainter(pixmap) as painter:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # Render into the exact logical extent matching phys_w/phys_h so odd DPI
-        # fractions (e.g. 15 * 1.5 -> 22px) never clip half a pixel at the edge.
-        QSvgRenderer(QByteArray(svg.encode())).render(
-            painter, QRectF(0, 0, phys_w / ratio, phys_h / ratio))
-    return pixmap
+    """同一套字形按任意逻辑尺寸渲染；栅格与缓存在 desktop.theme.svg_icon 统一。"""
+    return render_svg(wrap_body(source, color), dpr=max(1.0, float(dpr) or 1.0),
+                      width=width, height=height)
 
 
-@lru_cache(maxsize=512)
 def _render_pixmap(source, color, dpr, size):
     return svg_pixmap(source, color, dpr, size, size)
+
+
+def _hairline_fade(rect: QRectF, color: QColor, fade: float = 0.16,
+                   keep: float = 0.0) -> QLinearGradient:
+    """沿线的走向做「中间亮、向两端慢慢变浅」：中段保住全亮，首尾各让 `fade` 渐隐。
+
+    竖线沿上下两端渐隐，横线沿左右两端。分隔线再高也不该是一条顶天立地的
+    实色光柱——两端淡出后跟窗口上下缘的收边才接得上。
+
+    `fade` 是按比例给的，所以面板越高、渐隐段越长：1200 高的右栏按 0.16 算，
+    两端各有近 200 像素看不到线，读起来不是"线在淡出"而是"线两头断了"。
+    拖拽竖线那种整屏高的线因此传一个折成比例的固定像素数进来。
+
+    `keep` 是两端的保底亮度（占 `color` 自身透明度的比例）：默认 0 淡到透明；
+    拖拽竖线传正值，两端只是变浅、线还在。
+    """
+    if rect.height() >= rect.width():
+        gradient = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
+    else:
+        gradient = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.top())
+    faded = QColor(color)
+    faded.setAlpha(round(color.alpha() * min(1.0, max(0.0, float(keep)))))
+    edge = min(0.45, max(0.0, float(fade)))
+    gradient.setColorAt(0.0, faded)
+    gradient.setColorAt(edge, color)
+    gradient.setColorAt(1.0 - edge, color)
+    gradient.setColorAt(1.0, faded)
+    return gradient
 
 
 class WorkspaceEdge(QWidget):
@@ -274,7 +302,6 @@ class WorkspaceEdge(QWidget):
         super().__init__(parent)
         self.setFixedWidth(WORKSPACE_RESIZE_GRIP)
         self.setCursor(Qt.CursorShape.SplitHCursor)
-        self.setToolTip('拖动调整宽度')
         self._drag_x = None
         self._drag_left = 0
         self._drag_offset = 0
@@ -423,26 +450,43 @@ class WorkspaceEdge(QWidget):
         return super().event(event)
 
     def paintEvent(self, event):
+        ratio = self.devicePixelRatioF() or 1.0
+        line_w = 1.0 / ratio
         with QPainter(self) as painter:
             # 动画主题下面板左上角是圆角（`workspace_outline_path`）：那一段边界由
             # 弧线自己收边。这条 1px 竖线要是照旧画到顶，就会从圆角缺口里直挺挺
             # 戳出来，跟弧线拼成"一条直线 + 一段弧"——用户看到的就是"多了条线"。
             top = WORKSPACE_CORNER_RADIUS if theme.animation_enabled() else 0
             span = max(0.0, self.height() - top)
-            dragging = self._drag_x is not None
-            if self._hovered or dragging:
-                dark = theme.is_dark()
-                if dark:
-                    glow = QColor(255, 255, 255, 42 if dragging else 26)
-                    core = QColor(255, 255, 255, 210 if dragging else 155)
-                else:
-                    glow = QColor(0, 0, 0, 26 if dragging else 18)
-                    core = QColor(0, 0, 0, 140 if dragging else 96)
-                painter.fillRect(QRectF(0, top, 4.0, span), glow)
-                painter.fillRect(QRectF(0, top, 2.0, span), core)
+            if span <= 0:
                 return
-            painter.fillRect(QRectF(0, top, 1 / self.devicePixelRatioF(), span),
-                             theme.token_color("sidebar_border"))
+            # 线本体恒为 1 个**物理**像素，悬停/拖动也只调亮度、不调宽度：以前
+            # 悬停态画成「2 逻辑像素实心 + 4 逻辑像素光晕」，150% 缩放下就是一道
+            # 3 设备像素宽的竖条加一圈毛边，跟旁边 1px 的接缝不在一个精度上。
+            core_rect = QRectF(0.0, top, line_w, span)
+            dragging = self._drag_x is not None
+            if not (self._hovered or dragging):
+                # 鼠标不在上面：一根到底的实线，两端不淡出。
+                painter.fillRect(core_rect, self._idle_color())
+                return
+            # 悬停 / 拖动：中段提亮，两端在固定像素内慢慢变浅——只是变浅，
+            # 保底 `EDGE_HOVER_KEEP`，线本身一直在。
+            fade_px = min(EDGE_FADE_PX, span * ratio * 0.28)
+            fade = fade_px / max(1.0, span * ratio)
+            if theme.is_dark():
+                core = QColor(255, 255, 255, 210 if dragging else 155)
+            else:
+                core = QColor(0, 0, 0, 140 if dragging else 96)
+            painter.fillRect(core_rect, _hairline_fade(core_rect, core, fade, EDGE_HOVER_KEEP))
+
+    @staticmethod
+    def _idle_color() -> QColor:
+        """静息那条线的颜色：取 `border_strong` 一档，比接缝用的 `sidebar_border` 深。
+
+        `sidebar_border`（浅色 #e3e3e3）压在纯白页面上只差 28 个灰阶，读起来像
+        接缝里漏出的一道灰；这一档差 41 个灰阶，仍是 1 物理像素的细线。
+        """
+        return QColor(theme.token_color("border_strong"))
 
 
 class ImageCanvas(QWidget):
@@ -869,7 +913,6 @@ class _HairlineSplitterGrip(QWidget):
         self._drag_origin = None
         self._drag_start = 0
         self.setCursor(Qt.CursorShape.SplitHCursor)
-        self.setToolTip('调整宽度')
         self.hide()
 
     def mousePressEvent(self, event):
@@ -908,11 +951,12 @@ class _HairlineSplitterGrip(QWidget):
             if self._splitter.orientation() == Qt.Orientation.Horizontal:
                 x = round((float(self._seam_offset) - line_w / 2.0) * ratio) / ratio
                 x = max(0.0, min(float(self.width()) - line_w, x))
-                painter.fillRect(QRectF(x, 0.0, line_w, float(self.height())), color)
+                rect = QRectF(x, 0.0, line_w, float(self.height()))
             else:
                 y = round((float(self._seam_offset) - line_w / 2.0) * ratio) / ratio
                 y = max(0.0, min(float(self.height()) - line_w, y))
-                painter.fillRect(QRectF(0.0, y, float(self.width()), line_w), color)
+                rect = QRectF(0.0, y, float(self.width()), line_w)
+            painter.fillRect(rect, _hairline_fade(rect, color))
 
 
 class _HairlineSplitterHandle(QSplitterHandle):
@@ -2287,6 +2331,14 @@ class FileWorkspace(QWidget):
             item.setProperty("circleSize", str(size))
         item.setIcon(icon(kind, theme.token("muted"), self.devicePixelRatioF(), size=icon_size))
         item.setIconSize(QSize(icon_size, icon_size))
+        if kind == "refresh":
+            # 刷新类按钮都挂旋转器：按下就转，任务真的结束才落定；静态时图标仍然是
+            # 那份多档位 QIcon（`restore` 负责把逐帧动画留下的单档位位图换回去）。
+            attach_spinner(
+                item, ICONS["refresh"], icon_size=icon_size,
+                restore=lambda b=item, k=kind, s=icon_size: b.setIcon(
+                    icon(k, theme.token("muted"), b.devicePixelRatioF(), size=s)),
+            )
         if scaled:
             # viewer_bar 这类随字号档收缩的条里的按钮（同 attach_button 的
             # 注释）：26 设计 px 写死会在字号 12 时溢出内容区。header 里的
@@ -2816,6 +2868,10 @@ class FileWorkspace(QWidget):
         elevated, ink, muted, border, hover = (theme.token(key) for key in
                                                ("field", "ink", "muted", "border", "hover"))
         selection = theme.token("selected")
+        # 文字选区单独取色：`selection` 是列表行/页签那层"面上的选中态"，
+        # 拿它画文字选区在中性面上读不出来（也盖不住行内代码的灰底）。
+        text_selection = theme.token("text_selection")
+        text_selection_ink = theme.token("text_selection_ink")
         divider = theme.token("sidebar_border")
         if self._animation_palette:
             elevated = theme.token('glass_bg')
@@ -2831,7 +2887,7 @@ class FileWorkspace(QWidget):
             QWidget#fileWorkspace {{ background:transparent; color:{ink}; border:0; font-family:{ui_sans_css}; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-family:{ui_sans_css}; font-size:12.5px; font-weight:500; border:0; }}
             #fileWorkspace QPlainTextEdit {{ font-family:{code_mono_css}; font-size:13px; font-weight:400; }}
-            #fileWorkspace QTextBrowser {{ background:transparent; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:0; font-size:16px; }}
+            #fileWorkspace QTextBrowser {{ background:transparent; color:{ink}; selection-background-color:{text_selection}; selection-color:{text_selection_ink}; padding:0; font-size:16px; }}
             #fileWorkspace QPlainTextEdit#workspaceDocumentText {{ font-family:{typography.font_css()}; font-size:16px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab {{ border:0; padding:4px 10px 6px 10px; min-width:24px; color:{muted}; background:transparent; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:selected {{ background:{elevated}; color:{ink}; border-radius:6px; }}
@@ -2892,7 +2948,7 @@ class FileWorkspace(QWidget):
             #fileWorkspace QTreeView::branch {{ image:none; }}
             #fileWorkspace QTreeView::branch:selected {{ background:{selection}; border-radius:0; }}
             #fileWorkspace QTreeView::item:selected {{ border-top-left-radius:0; border-bottom-left-radius:0; }}
-            #fileWorkspace QPlainTextEdit {{ background:transparent; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:12px; }}
+            #fileWorkspace QPlainTextEdit {{ background:transparent; color:{ink}; selection-background-color:{text_selection}; selection-color:{text_selection_ink}; padding:12px; }}
             #fileWorkspace QTabBar {{ border:0; background:transparent; }}
             #fileWorkspace QTabBar::tab {{ background:transparent; color:{muted}; padding:6px 9px; border-radius:6px; max-width:180px; }}
             #fileWorkspace QTabBar::tab:selected {{ background:{selection}; color:{ink}; }}
@@ -3418,6 +3474,7 @@ class FileWorkspace(QWidget):
         if self._tab_kind(self.tabs.currentIndex()) != self.TAB_FILE or self.active_path is None:
             return
         self._load_preview(self.active_path, force_reload=True)
+        self._spin_refresh()
 
     def refresh(self):
         if self.search.text().strip():
@@ -3435,7 +3492,31 @@ class FileWorkspace(QWidget):
         if self._showing_changes:
             self._invalidate('changes')
             self._load_changes()
-        self.host._set_status('已刷新文件与变更', timeout_ms=1600)
+        # 回执挂在旋转器落定那一刻：读盘/git 真完了才说"已刷新"，而不是按下去就喊。
+        self._spin_refresh(lambda: self.host._set_status('已刷新文件与变更', timeout_ms=1600))
+
+    def _refresh_ready(self):
+        """刷新真的完成了：后台的读文件 / 读变更都收工，网页预览也不再重排。"""
+        if self._pending('preview') or self._pending('changes'):
+            return False
+        page = getattr(self, '_html_preview_page', None)
+        view = getattr(page, 'view', None) if page is not None else None
+        if view is not None and self.pages.currentWidget() is page:
+            try:
+                return not view.page().isLoading()
+            except RuntimeError:
+                # 预览页已经在 Chromium 侧拆掉了：没有还要等的加载。
+                return True
+        return True
+
+    def _spin_refresh(self, on_settle=None):
+        """让被点的那颗刷新按钮转圈，程序化调用（没有 sender）不转。"""
+        spinner = spinner_for(self.sender())
+        if spinner is None:
+            if on_settle is not None:
+                on_settle()
+            return
+        spinner.start(self._refresh_ready, on_settle=on_settle)
 
     def _invalidate(self, kind):
         self._tickets[kind] += 1

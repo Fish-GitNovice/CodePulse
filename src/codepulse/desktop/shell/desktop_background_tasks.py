@@ -33,7 +33,7 @@ from codepulse.desktop.theme.desktop_typography import set_ui_height, control_fo
 from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK_CSS
 from codepulse.glass.controls import flat_button
 from codepulse.glass.dialog import GlassDialog
-from codepulse.glass.surface import label
+from codepulse.glass.surface import centered_label, label
 
 # 详情页最多显示的字符数：注册表本身硬截 2 MB，但把 2 MB 全塞进
 # QPlainTextEdit 会让滚动和重排变卡，所以展示层再收一道。
@@ -304,15 +304,15 @@ class BackgroundTaskRow(QWidget):
         layout.setSpacing(8)
         self.status_dot = _TaskStatusDot(self)
         layout.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.name = label(short_title(view), "backgroundTaskName")
+        self.name = centered_label(short_title(view), "backgroundTaskName")
         self.name.setFont(control_font(13))
         self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         theme.style_widget(self.name, "color:@ink; font-size:13px; background:transparent;")
-        layout.addWidget(self.name, 1, Qt.AlignmentFlag.AlignVCenter)
-        self.status = label("", "backgroundTaskStatus")
+        layout.addWidget(self.name, 1)
+        self.status = centered_label("", "backgroundTaskStatus")
         self.status.setFont(control_font(12))
         theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
-        layout.addWidget(self.status, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.status, 0)
         self.cancel_button = flat_button("", self._confirm_cancel, "backgroundTaskCancel", size=24, radius=12)
         self.cancel_button.setToolTip("取消任务")
         self.cancel_button.setAccessibleName("取消后台任务")
@@ -461,10 +461,10 @@ class BackgroundTaskCapsule(QWidget):
         header.setSpacing(6)
         self.header_icon = QLabel()
         header.addWidget(self.header_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.panel_title = label("", "backgroundTaskPanelTitle")
+        self.panel_title = centered_label("", "backgroundTaskPanelTitle")
         self.panel_title.setFont(control_font(13))
         theme.style_widget(self.panel_title, "color:@ink_soft; font-size:13px; font-weight:500; background:transparent;")
-        header.addWidget(self.panel_title, 1, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self.panel_title, 1)
         self.close_button = flat_button("", self.collapse, "backgroundTaskCollapse", size=24, radius=12)
         self.close_button.setToolTip("收起")
         self.close_button.setAccessibleName("收起后台任务")
@@ -719,12 +719,12 @@ class BackgroundTaskDetail(QWidget):
         layout.setSpacing(10)
         header = QHBoxLayout()
         header.setSpacing(8)
-        self.title = label("", "backgroundTaskDetailTitle")
+        self.title = centered_label("", "backgroundTaskDetailTitle")
         self.title.setFont(control_font(14))
         theme.style_widget(self.title, "color:@ink; font-size:14px; font-weight:700; background:transparent;")
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header.addWidget(self.title, 1)
-        self.status = label("", "backgroundTaskDetailStatus")
+        self.status = centered_label("", "backgroundTaskDetailStatus")
         self.status.setFont(control_font(12))
         theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
         header.addWidget(self.status, 0)

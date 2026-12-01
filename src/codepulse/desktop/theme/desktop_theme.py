@@ -43,10 +43,21 @@ _DARK_SIDEBAR_SELECTION = '#313132'
 # #2d2d2e 曾压在 #2c2c2e 的输入卡上只差 1 个灰阶——2026-11-20 卡面压深到
 # #202022 后差 13 个灰阶，作为整行底色读得出来了）。但拿它当**文字选区**底
 # 曾经过不去：高亮块与卡面同色、`selection-color` 又和正文同色，用户在深色档上看到的就是
-# "拖了没反应"（2026-11-16 反馈）。文字选区必须比卡面明显亮/深一档，且仍保持
-# 中性（不带蓝，与整片中性灰的设计语言一致）。
-_LIGHT_TEXT_SELECTION = '#dcdcdc'
-_DARK_TEXT_SELECTION = '#535355'
+# "拖了没反应"（2026-11-16 反馈）。
+#
+# 2026-11-30 用户给了参考图（浏览器式选区）：底色是实心蓝 #3367d1、字整片翻白。
+# 之前那档中性灰（#dcdcdc）跟行内代码芯片的灰底太近，整段选中时"哪一块是选中的"
+# 读不出来；换成高饱和蓝之后，选区和页面上任何中性面都不同色，芯片底、代码卡片底
+# 也会被选区整片盖掉——和参考图一致。`text_selection` 只管文字选区，面上选中态仍是
+# 中性灰。
+_LIGHT_TEXT_SELECTION = '#3367d1'
+# 深色档同一支蓝（色相不变）压深一档：压在 #202022 的卡面上读得出边界，
+# 白字对比约 6:1，也不会像浅色档那个蓝一样在暗底上发光。
+_DARK_TEXT_SELECTION = '#2f5cb8'
+# 选区上的字一律翻白。蓝底不能再用 `ink`：浅色档 #1a1a1a 压在 #3367d1 上只有
+# 2.4:1，读起来比不选还费力。
+_LIGHT_TEXT_SELECTION_INK = '#ffffff'
+_DARK_TEXT_SELECTION_INK = '#ffffff'
 
 # Semantic colors are independently tuned for white and black surfaces.
 # User bubbles use a subdued surface; their text keeps the theme's normal ink.
@@ -96,12 +107,15 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'artifact_hover': '#efefef',
            'artifact_pressed': '#eaeaea',
            'hover': '#efefef',
-           # 输入栏胶囊（权限 / 模型 / 能力档位）与非会话区选中底色统一为图一的轻盈浅灰 #efefef。
-           'composer_hover': '#efefef',
+           # 输入栏胶囊（权限 / 模型 / 上下文百分比）与非会话区选中底色统一为
+           # 图二那枚百分比胶囊的浅灰 #f1f1f1：底色更淡，压在输入卡面上几乎只
+           # 剩一个轮廓，文字才是主角。
+           'composer_hover': '#f1f1f1',
            'window_hover': '#efefef',
            'selected': _LIGHT_SELECTION,
-           # 文字选区底：纯中性灰。
+           # 文字选区底：实心蓝（浏览器习惯），配 `text_selection_ink` 的白字。
            'text_selection': _LIGHT_TEXT_SELECTION,
+           'text_selection_ink': _LIGHT_TEXT_SELECTION_INK,
            # 选中态（开关轨道、勾选框底）用近墨黑，白圆点/白勾对比利落。
            'checked': '#1a1a1a',
            'checked_ink': '#ffffff',
@@ -218,9 +232,10 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'composer_hover': '#313134',
           'window_hover': '#2a2a2c',
           'selected': _DARK_SELECTION,
-          # 深色档的文字选区底：压在 #202022 的输入卡上是 #535355，明显亮一档，
-          # 一眼能看出拖到哪儿；仍是无蓝的中性灰。
+          # 深色档的文字选区底：同一支蓝压深一档，配白字；压在 #202022 的
+          # 输入卡上边界清楚，且不是一条发白的亮条。
           'text_selection': _DARK_TEXT_SELECTION,
+          'text_selection_ink': _DARK_TEXT_SELECTION_INK,
           'checked': '#777779',
           'checked_ink': '#ffffff',
           # 深色档的开关轨：深底上不能沿用浅色的 #cfd4da（那是一条发白的
@@ -319,8 +334,10 @@ ANIMATION_TOKENS = {
         'activity_ink': '#586f87', 'activity_hover': '#14283f', 'faint': '#758ca3',
         'session_title': '#223b54', 'session_meta': '#607991',
         'checked': '#236e98', 'checked_ink': '#ffffff',
-        # 动画档的输入卡是浅蓝 #e6effb，文字选区跟着走更深一档的蓝灰。
-        'text_selection': '#b6cdea',
+        # 动画档的输入卡是浅蓝 #e6effb：选区仍用那支实心蓝，压在浅蓝卡面上照样
+        # 一眼可辨，字随 `text_selection_ink` 翻白。
+        'text_selection': _LIGHT_TEXT_SELECTION,
+        'text_selection_ink': _LIGHT_TEXT_SELECTION_INK,
         'code_ink': '#1c344f', 'inline_code': '#304b69', 'inline_code_accent': '#236e98',
     },
     DARK: {
@@ -349,8 +366,9 @@ ANIMATION_TOKENS = {
         'activity_ink': '#a1b5cf', 'activity_hover': '#e7effa', 'faint': '#7c94b2',
         'session_title': '#deebfa', 'session_meta': '#8fa9c6',
         'checked': '#67c5df', 'checked_ink': '#07131f',
-        # 动画档的输入卡是深蓝 #14223a：选区提高一档蓝灰才读得出来。
-        'text_selection': '#33506f',
+        # 动画档的输入卡是深蓝 #14223a：选区沿用深色档那支蓝，字翻白。
+        'text_selection': _DARK_TEXT_SELECTION,
+        'text_selection_ink': _DARK_TEXT_SELECTION_INK,
         'code_ink': '#e0eafa', 'inline_code': '#c9dcf0', 'inline_code_accent': '#8dd9ee',
     },
 }
@@ -1036,7 +1054,8 @@ def _refresh_selection_palette(app=None):
         # 取 `text_selection` 而不是 `selected`：原生控件与没有本地 QSS 的弹窗
         # 画文本选区时用的是 Highlight，用 `selected` 在深色档等于不给高亮。
         palette.setColor(group, QPalette.ColorRole.Highlight, token_color('text_selection'))
-        palette.setColor(group, QPalette.ColorRole.HighlightedText, token_color('ink'))
+        # 选区上的字翻白：蓝底配墨色只剩 2.4:1，选中反而更难读。
+        palette.setColor(group, QPalette.ColorRole.HighlightedText, token_color('text_selection_ink'))
     if palette != application.palette():
         application.setPalette(palette)
 

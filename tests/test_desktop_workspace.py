@@ -1426,8 +1426,10 @@ def test_workspace_has_a_visible_separator_from_the_conversation(window):
     # pixel instead of painting a wide strip between the two surfaces.
     rendered = workspace.divider.grab().toImage()
     middle = rendered.height() // 2
-    assert rendered.pixelColor(0, middle) == theme.token_color('sidebar_border')
-    assert rendered.pixelColor(1, middle) != theme.token_color('sidebar_border')
+    # 静息那条线取 `border_strong`：`sidebar_border` 在纯白页面上只差 28 个灰阶，
+    # 配上两端渐隐，读起来是"线两头没了"。
+    assert rendered.pixelColor(0, middle) == theme.token_color('border_strong')
+    assert rendered.pixelColor(1, middle) != theme.token_color('border_strong')
 
 
 def test_new_workspace_starts_with_a_new_tab_and_changes_stay_reachable(window):

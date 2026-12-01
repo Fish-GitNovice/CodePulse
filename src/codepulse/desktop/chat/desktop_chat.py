@@ -255,6 +255,10 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     _hover_link = None
     _hover_link_rects = ()
     _hover_link_revision = -1
+    # 整段选中时补画列表项目符号要用的底色：Qt 在 marker 矩形里刷了选区底，
+    # 补画前得先盖回去。助手正文压在画布上、用户正文压在气泡上，两处不同色，
+    # 由 `ChatMessage` 按角色指定。
+    marker_backdrop = "canvas"
     # 右键菜单开关：用户消息把它关掉（复制/编辑在页脚常驻），助手正文保留
     # 复制/全选/链接这些纯文本操作。
     suppress_context_menu = False
@@ -536,13 +540,134 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                                             border="code_border")
             painter.end()
         super().paintEvent(event)
+        # 列表项被选中时 Qt 连项目符号一起刷成选区底 + 白点，这里补回原样。
+        self._paint_selected_list_markers(event.rect())
         self._paint_block_accents(event.rect())
         # 下划线画在文字之上、只在指针压着的那条链接下面。
         self._paint_link_underline()
 
+    def _paint_selected_list_markers(self, dirty_rect):
+        """选中的列表项：把项目符号补回墨色，盖掉 Qt 刷的那枚蓝底白点。
+
+        `QTextDocumentLayoutPrivate::drawListItem` 在块命中选区时用选区的
+        前景/底画 marker（`setPen(selectionFormat->foreground())` +
+        `fillRect(r, selectionFormat->background())`），所以整段拖选之后，
+        黑点会变成"小蓝块上的一枚白点"——正文必须白字（蓝底才读得出来），
+        只有 marker 要维持原样，只能按 Qt 自己的几何重画一遍。
+
+        几何照抄 Qt：`pos = layout.position() + firstLine.naturalTextRect()`
+        （左对齐）→ `xoff = -(空格宽) - marker 宽`；
+        圆/圆环/方块 marker 宽高 = `lineSpacing()/3`，编号类取 `itemText` 的宽度。
+        """
+        selection = self.textCursor()
+        if not selection.hasSelection():
+            return
+        sel_start, sel_end = selection.selectionStart(), selection.selectionEnd()
+        document = self.document()
+        doc_layout = document.documentLayout()
+        offset_x = self.horizontalScrollBar().value()
+        offset_y = self.verticalScrollBar().value()
+        clip = QRectF(dirty_rect)
+        ink = QColor(theme.color(typography.INK))
+        backdrop = QColor(theme.token_color(self.marker_backdrop))
+        painter = None
+        block = self.cursorForPosition(QPoint(0, max(0, dirty_rect.top()))).block()
+        try:
+            while block.isValid():
+                bounds = doc_layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
+                if bounds.top() > clip.bottom():
+                    break
+                listing = block.textList()
+                selected = listing is not None and block.position() < sel_end and (
+                    block.position() + max(1, block.length()) > sel_start)
+                if selected and bounds.intersects(clip):
+                    if painter is None:
+                        painter = QPainter(self.viewport())
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    self._paint_list_marker(painter, block, listing, ink, backdrop,
+                                            QPointF(-offset_x, -offset_y))
+                block = block.next()
+        finally:
+            if painter is not None:
+                painter.end()
+
+    def _paint_list_marker(self, painter, block, listing, ink, backdrop, offset):
+        """按 Qt 的落点重画一枚项目符号（`_paint_selected_list_markers` 的实现）。"""
+        layout = block.layout()
+        if layout is None or layout.lineCount() == 0:
+            return
+        line = layout.lineAt(0)
+        font = QFont(block.charFormat().font())
+        metrics = QFontMetricsF(font)
+        style = listing.format().style()
+        if block.blockFormat().hasProperty(QTextFormat.Property.ListStyle):
+            style = QTextListFormat.Style(
+                block.blockFormat().intProperty(QTextFormat.Property.ListStyle))
+        position = layout.position() + line.naturalTextRect().topLeft() + offset
+        text = ''
+        if style in (QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle,
+                     QTextListFormat.Style.ListSquare):
+            size = metrics.lineSpacing() / 3.0
+            width = height = size
+        elif style == QTextListFormat.Style.ListStyleUndefined:
+            return
+        else:
+            text = listing.itemText(block)
+            width = metrics.horizontalAdvance(text)
+            height = metrics.height()
+        left = position.x() - metrics.horizontalAdvance(' ') - width
+        # Qt 的 marker 中心比 em 盒中心低一个 descent（Qt 6.12 实测：12px 字
+        # 低 3.3px、15px 低 3.2px），不补这一档圆点会比未选中时高两三像素。
+        top = position.y() + metrics.height() / 2 - height / 2 + metrics.descent()
+        rect = QRectF(left, top, width, height)
+        # Qt 在 marker 矩形里铺了选区底：先用正文自己的底色盖回去（留 3 像素
+        # 余量，覆盖抗锯齿描边），再画墨色符号。
+        painter.fillRect(rect.adjusted(-3.0, -3.0, 3.0, 3.0), backdrop)
+        painter.save()
+        if text:
+            marker = QTextLayout(text, font)
+            option = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignAbsolute)
+            option.setTextDirection(block.textDirection())
+            marker.setTextOption(option)
+            marker.beginLayout()
+            marker_line = marker.createLine()
+            if marker_line.isValid():
+                marker_line.setLeadingIncluded(True)
+            marker.endLayout()
+            painter.setPen(QPen(ink, 0))
+            marker.draw(painter, QPointF(rect.left(), position.y()))
+        elif style == QTextListFormat.Style.ListSquare:
+            painter.fillRect(rect, ink)
+        elif style == QTextListFormat.Style.ListCircle:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(ink, 0))
+            painter.drawEllipse(rect.translated(0.5, 0.5))
+        else:  # ListDisc
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(ink)
+            painter.drawEllipse(rect)
+        painter.restore()
+
     def _paint_block_accents(self, dirty_rect):
         """Draw restrained vertical tier bars, quote rules and chapter hairlines."""
         doc = self.document()
+        rev = doc.revision()
+        tier_tokens = {'high': 'danger', 'medium': 'warning', 'low': 'faint'}
+        if getattr(self, '_block_accents_rev', None) != rev:
+            has_accents = False
+            probe = doc.begin()
+            while probe.isValid():
+                fmt = probe.blockFormat()
+                if (fmt.property(PRIORITY_TIER_PROP) in tier_tokens
+                        or fmt.boolProperty(MAJOR_DIVIDER_PROP)
+                        or fmt.intProperty(QTextFormat.Property.BlockQuoteLevel)):
+                    has_accents = True
+                    break
+                probe = probe.next()
+            self._block_accents_rev = rev
+            self._has_block_accents = has_accents
+        if not self._has_block_accents:
+            return
         doc_layout = doc.documentLayout()
         offset_x = self.horizontalScrollBar().value()
         offset_y = self.verticalScrollBar().value()
@@ -1974,13 +2099,16 @@ class ProcessSummary(ui.KeyboardFocusMixin, QPushButton):
             text = self.text()
             if text:
                 baseline_y = self.height() / 2 + (fm.ascent() - fm.descent()) / 2
-                center_y = baseline_y + fm.tightBoundingRect(text).center().y()
+                # QPushButton 经样式表绘制的文字视觉中心比 tightBoundingRect 偏低约 1px；
+                # 加 1.0px 补偿后箭头中心与中英文混排字形视觉中线齐平。
+                center_y = baseline_y + fm.tightBoundingRect(text).center().y() + 1.0
             else:
-                center_y = self.height() / 2 + typography.visual_centre_shift(self.font())
+                center_y = self.height() / 2 + typography.visual_centre_shift(self.font()) + 1.0
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                highlighted = self.isEnabled() and (self.underMouse() or self.paints_keyboard_focus())
                 ui.draw_chevron(painter, QPointF(self.width()-11, center_y),
-                                size=3.5, color=theme.token_color("muted"),
+                                size=3.5, color=theme.token_color("ink" if highlighted else "muted"),
                                 direction="down" if self.expanded else "right")
 
 
@@ -3336,7 +3464,7 @@ class MessageAction(QPushButton):
 class ImageThumbnail(QPushButton):
     """Square, center-cropped image card with rounded corners and a hairline border."""
 
-    SIZE = 84
+    SIZE = 72
     RADIUS = 12
 
     def __init__(self, pixmap):
@@ -3756,14 +3884,22 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self.activity:
             self.activity.apply_layout()
 
-    def refresh_edit_action(self, busy):
-        """页脚的编辑入口：未读取的补充随时可改回草稿，历史消息要等本轮结束。"""
+    def refresh_edit_action(self, _busy):
+        """页脚的撤回/编辑入口：未读取的补充随时可改回草稿；历史行在本轮进行中也开着。
+
+        以前按 `busy` 整体禁用——用户正聊着，刚发的那句下面就点不动了。运行中
+        点下去由窗口负责先停下本轮、等停稳再执行（`_defer_message_action`），
+        所以这里不再看 `busy`，只看这行有没有可操作的历史记录。
+        """
         if self.edit_button is None:
             return
-        self.edit_button.setEnabled(
+        enabled = (
             self.pending_message is not None
-            or (not self.suppress_footer and not busy and self.history_index is not None)
+            or (not self.suppress_footer and self.history_index is not None)
         )
+        if self.recall_button is not None:
+            self.recall_button.setEnabled(enabled)
+        self.edit_button.setEnabled(enabled)
 
     def offer_withdraw(self, callback):
         """未读取的执行中补充：页脚多一个「撤回」，模型读过后再收走。"""

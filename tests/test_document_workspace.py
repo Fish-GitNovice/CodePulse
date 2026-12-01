@@ -131,7 +131,7 @@ def test_selection_has_contrasting_foreground_in_text_and_code(window, qapp, mod
                 palette = editor.palette()
                 foreground = palette.color(group, QPalette.ColorRole.HighlightedText)
                 background = palette.color(group, QPalette.ColorRole.Highlight)
-                assert foreground.name() == theme.token('ink')
+                assert foreground.name() == theme.token('text_selection_ink')
                 assert abs(foreground.lightness() - background.lightness()) > 100
     finally:
         theme.set_theme(previous, app=qapp)

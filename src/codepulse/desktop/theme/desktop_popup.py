@@ -6,13 +6,13 @@ from pathlib import Path
 from codepulse.desktop import ASSETS
 from math import ceil
 
-from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer, QPointF, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer, QPointF, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap, QTextLayout, QTextOption
-from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
+from codepulse.desktop.theme.svg_icon import render_svg
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_MUTED, SIDEBAR_TITLE_SIZE, apply_font_weight, control_font, ui_px, ui_scale, remember_font
 
@@ -556,31 +556,19 @@ QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {UI_FONT_ST
 QLabel {{ border: none; background: transparent; }}
 """
 
-_GLYPH_CACHE = {}
+from functools import lru_cache
+
+
+@lru_cache(maxsize=256)
+def _read_popup_svg(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
 
 
 def glyph_pixmap(name: str, colour: str, size: int = 14, dpr: float = 1.0) -> QPixmap:
-    """把 assets 下的字形按指定颜色渲染成位图。
-
-    和 `desktop_glass.permission_icon()` 是同一套做法（SVG 里 `currentColor` 占位），
-    但没有复用它——`desktop_glass` 反过来 import 本模块，顶层互相 import 会成环。
-    """
-    ratio = max(1.0, float(dpr))
-    key = (name, colour, size, ratio)
-    cached = _GLYPH_CACHE.get(key)
-    if cached is not None:
-        return cached
+    """把 assets 下的字形按指定颜色渲染成位图；栅格与缓存在 desktop.theme.svg_icon 统一。"""
     source = ASSETS / f"{name}.svg"
-    svg = source.read_text(encoding="utf-8").replace("currentColor", colour)
-    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
-    pixmap = QPixmap(round(size * ratio), round(size * ratio))
-    pixmap.setDevicePixelRatio(ratio)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    with QPainter(pixmap) as painter:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        renderer.render(painter, QRectF(0, 0, pixmap.width() / ratio, pixmap.height() / ratio))
-    _GLYPH_CACHE[key] = pixmap
-    return pixmap
+    svg = _read_popup_svg(source).replace("currentColor", colour)
+    return render_svg(svg, dpr=dpr, width=size, height=size)
 
 
 class HoverCard(QWidget):

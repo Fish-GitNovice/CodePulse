@@ -1263,7 +1263,7 @@ class DesktopConversationView:
         field = ChatLineEdit(current)
         field.setFont(control_font(17))
         field.setFixedHeight(43)
-        theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid rgba(255,255,255,155); border-radius: 11px; padding: 0 12px; color: @ink; selection-background-color: @text_selection; selection-color:@ink; }")
+        theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid rgba(255,255,255,155); border-radius: 11px; padding: 0 12px; color: @ink; selection-background-color: @text_selection; selection-color:@text_selection_ink; }")
         field.returnPressed.connect(dialog.accept)
         layout.addWidget(field)
         actions = QHBoxLayout()

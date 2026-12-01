@@ -497,6 +497,7 @@ class CreateProjectDialog(GlassDialog):
         border = theme.token('border')
         hover = theme.token('hover')
         text_selection = theme.token('text_selection')
+        text_selection_ink = theme.token('text_selection_ink')
         danger_ink = theme.token('danger_ink')
         field_bg = '#1b1b1e' if dark else '#f7f7f8'
         field_border = '#35353a' if dark else '#dcdce0'
@@ -521,7 +522,7 @@ class CreateProjectDialog(GlassDialog):
             QLineEdit {{
                 background:{field_bg}; color:{ink}; border:1px solid {field_border};
                 border-radius:10px; padding:0 14px; font-size:13.5px;
-                selection-background-color:{text_selection};
+                selection-background-color:{text_selection}; selection-color:{text_selection_ink};
             }}
             QLineEdit:focus {{ border:1px solid {field_focus}; }}
         ''')
