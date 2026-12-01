@@ -50,6 +50,7 @@ from codepulse.desktop.shell.desktop_overview_state import (
     format_tool_duration,
 )
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_menu import PLAIN_MENU_ITEMS, RoundedMenu, menu_style
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, WhitePopup, paint_popup_shadow, popup_open
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPINNER_PERIOD, paint_spinner

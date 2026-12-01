@@ -112,6 +112,14 @@ def _mask_assignment(match: re.Match[str]) -> str:
     return f"{match.group('head')}{quote}{MASK}{quote}"
 
 
+_ANY_PATTERN_HINT = re.compile(
+    r"sk[-_]|A(?:KIA|SIA|KID|Iza)|gh[pousr]_|github_pat_|glpat-|xox[abprs]-"
+    r"|hooks\.slack\.com/services/|ya29\.|hf_|npm_|LTAI|eyJ|-----BEGIN "
+    r"|://|[?&][^&\s\"'#]{1,96}=|\b(?:bearer|basic)\s+",
+    re.IGNORECASE,
+)
+
+
 def redact(text: str) -> tuple[str, int]:
     """返回 ``(脱敏后文本, 命中处数)``；无命中时原样返回且计数为 0。"""
     if not text:
@@ -124,9 +132,10 @@ def redact(text: str) -> tuple[str, int]:
         if value in text:
             hits += text.count(value)
             text = text.replace(value, MASK)
-    for pattern, template in _PATTERNS:
-        text, count = pattern.subn(template, text)
-        hits += count
+    if _ANY_PATTERN_HINT.search(text) is not None:
+        for pattern, template in _PATTERNS:
+            text, count = pattern.subn(template, text)
+            hits += count
     # 这里不能用 subn：`_mask_assignment` 对"看着像占位符"的值会原样返回，
     # 而 subn 把它也算作一次替换，于是文本没变却多报一处命中。
     assignment_hits = 0
