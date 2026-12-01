@@ -526,7 +526,8 @@ def test_settings_preserves_plan_permission_and_uses_forward_search(qapp, monkey
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QLineEdit, QListWidget
     from codepulse.desktop import desktop_glass
-    from codepulse.desktop.chat.desktop_full_access import FullAccessDialog, _FullAccessBackdrop
+    from codepulse.glass.dialog import ModalScrim
+    from codepulse.desktop.chat.desktop_full_access import FullAccessDialog
     from codepulse.desktop.settings.desktop_settings_widgets import SettingRow
 
     providers = [SimpleNamespace(name="local", model="test-model")]
@@ -555,7 +556,10 @@ def test_settings_preserves_plan_permission_and_uses_forward_search(qapp, monkey
 
         full_access = FullAccessDialog(win)
         try:
-            assert isinstance(full_access._shade, _FullAccessBackdrop)
+            # 遮罩改为 showEvent 时才挂（ModalScrim 需要宿主已可见）。
+            full_access.show()
+            qapp.processEvents()
+            assert isinstance(full_access._scrim, ModalScrim)
         finally:
             full_access.close()
             full_access.deleteLater()

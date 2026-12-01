@@ -1,28 +1,20 @@
 """Explicit acknowledgement before enabling full access from the composer."""
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from codepulse.desktop.settings.desktop_settings_backdrop import paint_surface_tint
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
-from codepulse.glass.dialog import GlassDialog, responsive_dialog_width, visible_dialog_area
+from codepulse.glass.dialog import GlassDialog, ModalScrim, responsive_dialog_width, visible_dialog_area
 from codepulse.glass.surface import ASSETS_DIR, permission_icon
 
 
-class _FullAccessBackdrop(QWidget):
-    """跟随主窗圆角廓形的半透明确认遮罩。"""
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setObjectName("fullAccessBackdrop")
-        theme.style_widget(self, "background:transparent; border:0;")
-
-    def paintEvent(self, event):
-        paint_surface_tint(self, QColor(0, 0, 0, 50))
-
-
 class FullAccessDialog(GlassDialog):
+    """「确认允许完全访问」弹窗：勾选免责声明后才放行。
+
+    面与边不自己画，交给 `GlassDialog.paintEvent`（走 `theme.paint_surface`）：
+    线宽恒为 1 个物理像素、整格压在形状内侧，缩放下不会被抗锯齿摊成 1.5 根。
+    """
+
     corner_radius = 24
     native_border = False
 
@@ -32,10 +24,8 @@ class FullAccessDialog(GlassDialog):
         self.setWindowTitle("确认允许完全访问？")
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self._shade = _FullAccessBackdrop(parent)
-        self._shade.hide()
-        parent.installEventFilter(self)
-        self.finished.connect(self._clear_backdrop)
+        self._scrim = None
+        self.finished.connect(self._release_scrim)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
@@ -193,29 +183,16 @@ class FullAccessDialog(GlassDialog):
             super().accept()
 
     def showEvent(self, event):
-        self._shade.setGeometry(self.parentWidget().rect())
-        self._shade.show()
-        self._shade.raise_()
+        if self._scrim is None:
+            host = self.parentWidget().window() if self.parentWidget() is not None else None
+            self._scrim = ModalScrim.attach(host, alpha=50)
         super().showEvent(event)
         area = visible_dialog_area(self)
         if area is not None:
             self.move(area.center()-self.rect().center())
         self.cancel_button.setFocus(Qt.FocusReason.PopupFocusReason)
 
-    def eventFilter(self, watched, event):
-        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
-            self._shade.setGeometry(watched.rect())
-        return super().eventFilter(watched, event)
-
-    def _clear_backdrop(self, *_):
-        self.parentWidget().removeEventFilter(self)
-        self._shade.hide()
-        self._shade.deleteLater()
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(theme.token_color("border"))
-            painter.setBrush(theme.token_color("sheet"))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
-                                    self.corner_radius, self.corner_radius)
+    def _release_scrim(self, *_):
+        if self._scrim is not None:
+            self._scrim.release()
+            self._scrim = None

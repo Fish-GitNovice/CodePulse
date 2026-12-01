@@ -384,16 +384,16 @@ class ModalScrim(QWidget):
     """
 
     @classmethod
-    def attach(cls, host):
+    def attach(cls, host, *, alpha: float | None = None):
         """给 `host` 所在窗口压暗；窗口还没显示过就不必了。"""
         if host is None:
             return None
         window = host.window()
         if window is None or not window.isVisible():
             return None
-        return cls(window)
+        return cls(window, alpha=alpha)
 
-    def __init__(self, host):
+    def __init__(self, host, *, alpha: float | None = None):
         super().__init__(host)
         self.setObjectName("modalScrim")
         # 不透明子控件会用父窗的底色铺满矩形，角上那圈透明必须先被清掉。
@@ -401,7 +401,9 @@ class ModalScrim(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._alpha = 0.0
-        self._target = float(SCRIM_ALPHA["dark" if theme.is_dark() else "light"])
+        # alpha 可由调用方指定：个别确认窗（撤销/完全访问）按自己的文案密度
+        # 单独调过压暗浓度，不走主题默认档。
+        self._target = float(alpha) if alpha is not None else float(SCRIM_ALPHA["dark" if theme.is_dark() else "light"])
         self._released = False
         self.setGeometry(host.rect())
         host.installEventFilter(self)

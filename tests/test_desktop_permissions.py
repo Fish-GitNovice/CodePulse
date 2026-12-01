@@ -238,7 +238,7 @@ def test_cancelling_full_access_never_commits_permissions(window, app, dismiss):
     assert selector.popup is None
     assert window.permission_mode == selector.currentData() == "default"
     assert desktop_panels.load_window_preferences(window.project, 1, settings=window._settings).permission_mode == "default"
-    assert dialog._shade.isVisible()
+    assert dialog._scrim is not None and dialog._scrim.isVisible()
     dialog.acknowledgement.setChecked(True)
     if dismiss == "cancel":
         dialog.cancel_button.click()
@@ -250,7 +250,7 @@ def test_cancelling_full_access_never_commits_permissions(window, app, dismiss):
         selector.setEnabled(False)
     assert selector.confirmation_dialog is None
     assert window.permission_mode == window.preferences.permission_mode == selector.currentData() == "default"
-    assert not dialog._shade.isVisible()
+    assert dialog._scrim is None  # finished 触发 _release_scrim，遮罩已释放
     selector.setEnabled(True)
     selector.showPopup()
     app.processEvents()

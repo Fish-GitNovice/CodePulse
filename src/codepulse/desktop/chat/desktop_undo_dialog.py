@@ -3,17 +3,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QRectF, Qt
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QVBoxLayout, QWidget,
 )
 
-from codepulse.desktop.settings.desktop_settings_backdrop import paint_surface_tint
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
-from codepulse.glass.dialog import GlassDialog, responsive_dialog_width, visible_dialog_area
+from codepulse.glass.dialog import GlassDialog, ModalScrim, responsive_dialog_width, visible_dialog_area
 from codepulse.glass.surface import ASSETS_DIR
 
 ROW_HEIGHT = 22
@@ -21,20 +20,14 @@ ROW_GAP = 4
 MAX_VISIBLE_ROWS = 5
 
 
-class _UndoBackdrop(QWidget):
-    """跟随主窗圆角廓形的半透明遮罩。"""
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setObjectName("undoConfirmBackdrop")
-        theme.style_widget(self, "background:transparent; border:0;")
-
-    def paintEvent(self, event):
-        paint_surface_tint(self, QColor(0, 0, 0, 56))
-
-
 class UndoConfirmDialog(GlassDialog):
-    """「确认撤回」弹窗：展示受影响文件及增删行数，可选是否同时还原文件更改。"""
+    """「确认撤回」弹窗：展示受影响文件及增删行数，可选是否同时还原文件更改。
+
+    面与边不自己画，交给 `GlassDialog.paintEvent`（走 `theme.paint_surface`）：
+    那条线宽恒为 1 个**物理**像素、整格压在形状内侧。早先这里按逻辑半像素内缩
+    自己描边，150% 缩放下线宽是 1.5 个物理像素、跨两格抗锯齿，读起来"边有点糊、
+    有点粗"。
+    """
 
     corner_radius = 20
     native_border = False
@@ -46,11 +39,8 @@ class UndoConfirmDialog(GlassDialog):
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._files = list(files)
-        self._shade = _UndoBackdrop(parent) if parent is not None else None
-        if self._shade is not None:
-            self._shade.hide()
-            parent.installEventFilter(self)
-        self.finished.connect(self._clear_backdrop)
+        self._scrim = None
+        self.finished.connect(self._release_scrim)
 
         QShortcut(QKeySequence("Esc"), self, activated=self.reject)
         QShortcut(QKeySequence("Return"), self, activated=self.accept)
@@ -219,36 +209,16 @@ class UndoConfirmDialog(GlassDialog):
         return lbl
 
     def showEvent(self, event):
-        if self._shade is not None and self.parentWidget() is not None:
-            self._shade.setGeometry(self.parentWidget().rect())
-            self._shade.show()
-            self._shade.raise_()
+        if self._scrim is None:
+            host = self.parentWidget().window() if self.parentWidget() is not None else None
+            self._scrim = ModalScrim.attach(host, alpha=56)
         super().showEvent(event)
         area = visible_dialog_area(self)
         if area is not None:
             self.move(area.center() - self.rect().center())
         self.confirm_button.setFocus(Qt.FocusReason.PopupFocusReason)
 
-    def eventFilter(self, watched, event):
-        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize and self._shade is not None:
-            self._shade.setGeometry(watched.rect())
-        return super().eventFilter(watched, event)
-
-    def _clear_backdrop(self, *_):
-        if self._shade is not None:
-            if self.parentWidget() is not None:
-                self.parentWidget().removeEventFilter(self)
-            self._shade.hide()
-            self._shade.deleteLater()
-            self._shade = None
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(theme.token_color("border"))
-            painter.setBrush(theme.token_color("sheet"))
-            painter.drawRoundedRect(
-                QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
-                self.corner_radius,
-                self.corner_radius,
-            )
+    def _release_scrim(self, *_):
+        if self._scrim is not None:
+            self._scrim.release()
+            self._scrim = None
