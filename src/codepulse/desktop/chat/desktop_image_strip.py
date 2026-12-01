@@ -24,8 +24,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImageReader, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QSize, QRectF, QSignalBlocker, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from codepulse.desktop.chat.desktop_attachments import (
@@ -35,6 +35,7 @@ from codepulse.desktop.chat.desktop_chat import ActivityDisclosure
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font, ui_px
+from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
 from codepulse.toolnames import canonical_tool_name
 
 # WorkBuddy 的 F1={viewimage} / I1={read,readfile} / 浏览器截图集合在本项目
@@ -45,6 +46,9 @@ VIEW_TOOLS = frozenset({'read_image', 'read_document_image', 'review_ui', 'termi
 PATH_KEYS = ('path', 'image_path', 'imagePath', 'file_path', 'file')
 
 MAX_SOURCES = 12  # 单回合折叠条的来源上限，防历史回放时无限膨胀
+# 路径来源解码的像素上限（与 desktop_attachments 的附件上限同数量级）：
+# 超限时按比例降采样解码，避免 4K 截图在缩略图上原尺寸占 100 MB 内存。
+MAX_DECODE_PIXELS = 40_000_000
 
 
 @dataclass
@@ -57,16 +61,14 @@ class ImageViewSource:
     _pixmap: QPixmap | bool | None = field(default=None, repr=False)
 
     def pixmap(self):
-        """解码一次并缓存；解不出画面返回 None（缩略图画占位）。"""
-        if self._pixmap is None:
-            if self.image is not None:
-                pixmap = image_pixmap(self.image)
-            elif self.path:
-                reader = QImageReader(self.path)
-                reader.setAutoTransform(True)
-                pixmap = QPixmap.fromImageReader(reader)
-            else:
-                pixmap = QPixmap()
+        """返回已就绪的画面；解不出/还没解完返回 None（缩略图画占位）。
+
+        base64 来源就地解码一次；路径来源由折叠条在工作线程解码
+        （见 ImagePreviewStrip._ensure_decoded），这里只做缓存持有者，
+        不再在首次绘制时同步读盘卡 UI。
+        """
+        if self._pixmap is None and self.image is not None:
+            pixmap = image_pixmap(self.image)
             self._pixmap = pixmap if not pixmap.isNull() else False
         return self._pixmap or None
 
@@ -80,6 +82,24 @@ class ImageViewSource:
             except (OSError, ValueError):
                 return None
         return None
+
+
+def decode_image(path: str) -> QImage | None:
+    """工作线程入口：把本地图片读成 QImage；超过像素上限先降采样。
+
+    返回 QImage（而非 QPixmap）：QPixmap 属于 GUI 线程的资源，转换留在
+    GUI 线程做。解不出返回 None，由调用方按“无画面”处理。
+    """
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if size.isValid() and size.width() > 0 and size.height() > 0 \
+            and size.width() * size.height() > MAX_DECODE_PIXELS:
+        scale = (MAX_DECODE_PIXELS / (size.width() * size.height())) ** 0.5
+        reader.setScaledSize(QSize(max(1, round(size.width() * scale)),
+                                   max(1, round(size.height() * scale))))
+    image = reader.read()
+    return image if not image.isNull() else None
 
 
 def _resolve_local_source(value):
@@ -137,6 +157,10 @@ class ImageThumb(QPushButton):
         super().__init__(parent)
         self.source = source
         self.more_count = 0
+        # 缩放缓存：{目标像素: 已缩放的 QPixmap}。paintEvent 每帧都进，原图
+        # （可能是 4K 截图）不缓存就会每次重绘都做一次 SmoothTransformation
+        # 全幅重采样。来源内容不可变（解码一次后固定），按尺寸键即安全。
+        self._scaled: dict[int, QPixmap] = {}
         self.setFixedSize(ui_px(self.THUMB), ui_px(self.THUMB))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(f'查看图片 {source.label}')
@@ -168,9 +192,12 @@ class ImageThumb(QPushButton):
             if pixmap is not None:
                 dpr = self.devicePixelRatioF()
                 target_px = max(1, round(side * dpr))
-                scaled = pixmap.scaled(target_px, target_px, Qt.AspectRatioMode.KeepAspectRatio,
-                                       Qt.TransformationMode.SmoothTransformation)
-                scaled.setDevicePixelRatio(dpr)
+                scaled = self._scaled.get(target_px)
+                if scaled is None:
+                    scaled = pixmap.scaled(target_px, target_px, Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation)
+                    scaled.setDevicePixelRatio(dpr)
+                    self._scaled[target_px] = scaled
                 width = scaled.width() / dpr
                 height = scaled.height() / dpr
                 painter.drawPixmap(QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height),
@@ -223,6 +250,8 @@ class ImagePreviewStrip(QWidget):
         self.user_toggled = False
         self._expanded = False
         self._show_all = False
+        self._has_stretch = False
+        self._decodes: dict[int, WorkspaceJob] = {}  # id(source) → 在跑的解码任务
         self.setVisible(False)
 
     # ── 状态 ──
@@ -231,7 +260,7 @@ class ImagePreviewStrip(QWidget):
         self.user_toggled = True
         self._expanded = checked
         self.grid.setVisible(checked)
-        self._rebuild()
+        self._sync_thumbs()
         self.changed.emit()
 
     def set_expanded(self, expanded, *, from_user=False):
@@ -246,7 +275,7 @@ class ImagePreviewStrip(QWidget):
         with QSignalBlocker(self.toggle):
             self.toggle.setChecked(expanded)
         self.grid.setVisible(expanded)
-        self._rebuild()
+        self._sync_thumbs()
 
     def set_streaming(self, active):
         """回合收尾（active=False）自动折叠，除非用户手动切换过。"""
@@ -260,33 +289,84 @@ class ImagePreviewStrip(QWidget):
         self.toggle.setText(f'已查看 {len(self.sources)} 张图像')
         self.toggle.setAccessibleName(self.toggle.text())
         self.setVisible(True)
+        self._ensure_decoded(source)
         if not self.user_toggled:
             # 流式中保持展开；历史回放等 running=False 的场景同走这里，
             # 由 ActivityPanel.finish() 统一收起。
             self.set_expanded(True)
-        self._rebuild()
+        self._sync_thumbs()
 
-    def _rebuild(self):
-        while self.row.count():
-            item = self.row.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        shown = self.sources
-        more = 0
+    def _visible_sources(self) -> tuple[list[ImageViewSource], int]:
         if not self._show_all and len(self.sources) > self.MAX_INLINE:
-            shown = self.sources[:self.MAX_INLINE]
-            more = len(self.sources) - self.MAX_INLINE
-        for index, source in enumerate(shown):
-            thumb = ImageThumb(source, self.grid)
-            if more and index == len(shown) - 1:
-                thumb.more_count = more
-                thumb._show_all_request = self._show_everything
-            self.row.addWidget(thumb)
-        self.row.addStretch()
+            return self.sources[:self.MAX_INLINE], len(self.sources) - self.MAX_INLINE
+        return self.sources, 0
+
+    def _sync_thumbs(self):
+        """把缩略图排同步到当前来源序列，尽量只动尾部。
+
+        此前每次 add_source 都整排 deleteLater 重建：流式里图片工具逐个
+        返回，是 O(n²) 的控件重建，还顺手丢掉每枚缩略图已解码的缩放缓存。
+        现在复用公共前缀，只补建/移除变化的尾部；「查看全部」覆层原地更新。
+        """
+        shown, more = self._visible_sources()
+        thumbs = [self.row.itemAt(i).widget() for i in range(self.row.count())
+                  if isinstance(self.row.itemAt(i).widget(), ImageThumb)]
+        common = 0
+        for thumb, source in zip(thumbs, shown):
+            if thumb.source is not source:
+                break
+            common += 1
+        for index in range(len(thumbs) - 1, common - 1, -1):
+            widget = thumbs[index]
+            self.row.removeWidget(widget)
+            widget.deleteLater()
+        for source in shown[common:]:
+            at = self.row.count() - 1 if self._has_stretch else self.row.count()
+            self.row.insertWidget(at, ImageThumb(source, self.grid))
+        thumbs = [self.row.itemAt(i).widget() for i in range(self.row.count())
+                  if isinstance(self.row.itemAt(i).widget(), ImageThumb)]
+        for index, thumb in enumerate(thumbs):
+            overlay = more and index == len(shown) - 1
+            want = more if overlay else 0
+            if thumb.more_count != want:
+                thumb.more_count = want
+                thumb._show_all_request = self._show_everything if overlay else None
+                thumb.update()
+        if not self._has_stretch:
+            self.row.addStretch()
+            self._has_stretch = True
+
+    def _ensure_decoded(self, source):
+        """路径来源交给工作线程解码；base64 来源与已就绪的跳过。"""
+        if source.image is not None or not source.path or source._pixmap is not None:
+            return
+        ticket = id(source)
+        if ticket in self._decodes:
+            return
+        path = source.path
+        job = WorkspaceJob('image_decode', ticket, lambda cancelled: decode_image(path))
+        job.signals.completed.connect(self._decode_finished, Qt.ConnectionType.QueuedConnection)
+        self._decodes[ticket] = job
+        QThreadPool.globalInstance().start(job)
+
+    def _decode_finished(self, payload):
+        _kind, ticket, image, error = payload
+        if self._decodes.pop(ticket, None) is None:
+            return
+        source = next((s for s in self.sources if id(s) == ticket), None)
+        if source is None:
+            return
+        if error or image is None or image.isNull():
+            source._pixmap = False
+        else:
+            source._pixmap = QPixmap.fromImage(image)
+        for i in range(self.row.count()):
+            widget = self.row.itemAt(i).widget()
+            if isinstance(widget, ImageThumb) and widget.source is source:
+                widget.update()
 
     def _show_everything(self):
         """对应 WorkBuddy 的 mediaGeneration.viewAll：展示全部来源。"""
         self._show_all = True
-        self._rebuild()
+        self._sync_thumbs()
         self.changed.emit()

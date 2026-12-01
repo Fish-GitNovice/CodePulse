@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import weakref
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -40,9 +40,18 @@ class AppearanceCoordinator(QObject):
         self._live = False
         self._background_signature = background_signature(settings)
         self._legacy_conflicts = {}
+        # 外部进程改设置的探测：文件监听 + 防抖为主，慢轮询兜底（QFileSystemWatcher
+        # 可能漏报 rename 式替换）。此前是每秒一轮“全键读取 + 壁纸 stat”的常驻
+        # 轮询，空闲时也在 GUI 线程上做 IO；改成事件驱动后空闲为零开销。
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.fileChanged.connect(self._schedule_refresh)
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(200)
+        self._debounce.timeout.connect(self.refresh)
         self._timer = QTimer(self)
-        self._timer.setInterval(1000)
-        self._timer.timeout.connect(self.refresh)
+        self._timer.setInterval(15_000)
+        self._timer.timeout.connect(self._slow_poll)
 
     @classmethod
     def existing(cls, settings):
@@ -106,7 +115,24 @@ class AppearanceCoordinator(QObject):
         self._windows.add(window)
         self.changed.connect(window._on_appearance_changed)
         window._on_appearance_changed(self.effective)
+        self._watch_settings_file()
         self._timer.start()
+
+    def _watch_settings_file(self):
+        """把设置文件挂上监听；首次写入前它还不存在，慢轮询负责补挂。"""
+        name = self.settings.fileName()
+        if name and name not in self._watcher.files():
+            self._watcher.addPath(name)
+
+    def _schedule_refresh(self, _path):
+        # 文件被 rename 式替换后监听可能失效：每次触发都补挂一次。
+        self._watch_settings_file()
+        self._debounce.start()
+
+    def _slow_poll(self):
+        """兜底轮询：顺带补挂首次写入后才出现的设置文件。"""
+        self._watch_settings_file()
+        self.refresh()
 
     def detach(self, window):
         try:
@@ -117,6 +143,9 @@ class AppearanceCoordinator(QObject):
         self.cancel(window)
         if not self._windows:
             self._timer.stop()
+            self._debounce.stop()
+            if self._watcher.files():
+                self._watcher.removePaths(self._watcher.files())
             registry = getattr(QApplication.instance(), "_codepulse_appearance", {})
             if registry.get(self._registry_key) is self:
                 registry.pop(self._registry_key)

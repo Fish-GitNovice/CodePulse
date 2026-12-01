@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import logging
 import threading
 from pathlib import Path
 import uuid
@@ -207,15 +208,22 @@ class BrowserWorker:
 
     @staticmethod
     def _login_state(page):
-        """页面当前是否停在登录墙前；探测失败一律按"不是"处理，不阻断正常操作。"""
+        """页面当前是否停在登录墙前；探测失败一律按"不是"处理，不阻断正常操作。
+
+        降级本身是设计取舍，但不能无声：页面跳转中 title()/选择器抛错时
+        login_required 会静默变 False，模型会继续在登录页上点填而无人知道
+        交接能力失效了——至少留一行 debug 日志可查。
+        """
+        password_field = False
+        title = ''
         try:
             password_field = any(field.is_visible() for field in page.query_selector_all('input[type=password]')[:4])
         except Exception:
-            password_field = False
+            logging.getLogger(__name__).debug("登录墙探测失败（密码框）", exc_info=True)
         try:
             title = page.title()
         except Exception:
-            title = ''
+            logging.getLogger(__name__).debug("登录墙探测失败（标题）", exc_info=True)
         return login_wall(page.url, title, password_field)
 
     def _snapshot(self, project, page_id=None, *, locator=None, offset=0, limit=18000, snapshot_id=None):

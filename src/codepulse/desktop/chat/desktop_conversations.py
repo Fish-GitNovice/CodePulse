@@ -89,7 +89,8 @@ def is_clarification_reply_record(history, index: int) -> bool:
     message = history[index]
     if not is_user_turn_record(message) or getattr(message, 'steering_id', ''):
         return False
-    for prior in reversed(history[:index]):
+    for pos in range(index - 1, -1, -1):
+        prior = history[pos]
         if prior.role == 'user' and not prior.tool_results:
             return False
         if prior.role == 'assistant':
@@ -471,6 +472,7 @@ class DesktopConversationView:
             return
         w = self.window
         transcript.editRequested.connect(w._edit_message)
+        transcript.recallRequested.connect(w._recall_message)
         transcript.undoRequested.connect(w._undo_turn_changes)
         transcript.diffRequested.connect(w._show_turn_diff)
         transcript.retryRequested.connect(w._retry_failed_reply)

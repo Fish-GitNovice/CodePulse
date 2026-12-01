@@ -92,8 +92,12 @@ def _unprotected_text(draft: str) -> str:
 
 def needs_review(draft: str) -> bool:
     """Skip clean/protected tails; unfamiliar wording may escape screening."""
-    return bool(draft.strip() and len(draft) <= MAX_DRAFT_CHARS
-                and TAIL_RISK.search(_unprotected_text(draft)[-TAIL_CHARS:]))
+    if not draft.strip() or len(draft) > MAX_DRAFT_CHARS:
+        return False
+    tail = draft[-TAIL_CHARS:]
+    if not TAIL_RISK.search(tail) and '我是' not in tail:
+        return False
+    return bool(TAIL_RISK.search(_unprotected_text(draft)[-TAIL_CHARS:]))
 
 
 def review_visible_chars(draft: str) -> int:
@@ -108,6 +112,10 @@ def review_visible_chars(draft: str) -> int:
     boundaries = list(SENTENCE_END.finditer(draft, visible))
     if not boundaries:
         return visible
+    # _unprotected_text 将受保护片段替换为空格，仅 `我是\s*CodePulse` 可能因
+    # 替换空格桥接命中；其余分支原文不命中则掩码后必然不命中，可直接跳过全文扫描。
+    if not TAIL_RISK.search(draft, visible) and '我是' not in draft[visible:]:
+        return boundaries[-1].end()
     text = _unprotected_text(draft)
     start = visible
     for boundary in boundaries:

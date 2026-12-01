@@ -10,6 +10,7 @@ from .extractor import MemoryExtractor
 
 SIGNALS = ('记住', '记忆', '别忘', '以后', '偏好', 'remember', 'memo', 'prefer', '不要再', '下次',
            '纠正', '更正', '说错', 'correction')
+_SIGNALS_RE = re.compile('|'.join(re.escape(word) for word in SIGNALS), re.IGNORECASE)
 
 
 def _bounded_content(text, *, user):
@@ -17,9 +18,8 @@ def _bounded_content(text, *, user):
         return text
     ranges = [(0, 1200), (len(text) - 1200, len(text))]
     if user:
-        pattern = '|'.join(re.escape(word) for word in SIGNALS)
         # Preserve explicit preference/correction windows in their source order.
-        for match in re.finditer(pattern, text, re.IGNORECASE):
+        for match in _SIGNALS_RE.finditer(text):
             ranges.append((max(0, match.start() - 160), min(len(text), match.end() + 440)))
             if len(ranges) >= 7:
                 break

@@ -4,10 +4,8 @@ from __future__ import annotations
 from collections import Counter
 import json
 import math
-import os
 from pathlib import Path
 import statistics
-import tempfile
 import time
 
 CATEGORIES = ('system', 'environment', 'tools', 'reminder', 'history', 'skill_block')
@@ -79,14 +77,10 @@ class TurnMetrics:
             self._save()
 
     def _save(self):
+        from .mutations import atomic_write
+
         self.directory.mkdir(parents=True, exist_ok=True)
-        fd, filename = tempfile.mkstemp(prefix='.turn-', dir=self.directory)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump(self.data, stream, ensure_ascii=False)
-            os.replace(filename, self.directory / self.filename)
-        finally:
-            Path(filename).unlink(missing_ok=True)
+        atomic_write(self.directory / self.filename, json.dumps(self.data, ensure_ascii=False))
 
 
 def distribution(values):
@@ -101,8 +95,26 @@ def report(directory: Path, *, days: float = 7, now: float | None = None):
     if not math.isfinite(days) or days <= 0:
         raise ValueError('统计天数必须为有限正数。')
     end = time.time() if now is None else now
+    cutoff = end - days * 86400
     records, skipped = [], 0
-    for path in sorted(directory.glob('*.json')):
+    if not directory.is_dir():
+        paths = []
+    else:
+        import os
+        paths = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith('.json'):
+                    continue
+                if now is None:
+                    try:
+                        if entry.stat().st_mtime < cutoff - 86400:
+                            continue
+                    except OSError:
+                        pass
+                paths.append(Path(entry.path))
+        paths.sort()
+    for path in paths:
         try:
             with path.open('rb') as stream:
                 raw = stream.read(32_769)
@@ -113,7 +125,7 @@ def report(directory: Path, *, days: float = 7, now: float | None = None):
                     or type(item.get('finished_at')) not in (int, float)
                     or not math.isfinite(item['finished_at'])):
                 raise ValueError('invalid record')
-            if end - days * 86400 <= item['finished_at'] <= end:
+            if cutoff <= item['finished_at'] <= end:
                 records.append(item)
         except (OSError, ValueError, UnicodeError):
             skipped += 1

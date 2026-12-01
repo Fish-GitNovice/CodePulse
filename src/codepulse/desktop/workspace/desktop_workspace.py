@@ -4313,6 +4313,11 @@ class FileWorkspace(QWidget):
             if page is not None:
                 self.pages.removeWidget(page)
                 page.deleteLater()
+        elif kind == self.TAB_SUBAGENT:
+            page = self._subagent_pages.pop(payload, None)
+            if page is not None:
+                self.pages.removeWidget(page)
+                page.deleteLater()
         elif kind == self.TAB_BROWSER:
             payload.sync_project(self._root or self.host.project)
         self._tab_kinds.pop(index)

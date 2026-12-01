@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import os
 import shutil
@@ -79,10 +80,10 @@ async def _copy_local_configs(repo_root: Path, wt_path: Path, _dirs: tuple[str, 
         if destination.exists():
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if not git_exclude.ensure_ignored(destination):
+        if not await asyncio.to_thread(git_exclude.ensure_ignored, destination):
             warn(f"copy {relative}: 目标文件会被 Git 跟踪，已跳过明文配置")
             continue
-        shutil.copy2(source, destination)
+        await asyncio.to_thread(shutil.copy2, source, destination)
 
 
 async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...]) -> None:

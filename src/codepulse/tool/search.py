@@ -189,11 +189,6 @@ def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path
             yield candidate
 
 
-def _iter_paths(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
-    for candidate, _rel in _iter_paths_checked(root, budget=budget):
-        yield candidate
-
-
 def _iter_paths_checked(root: Path, *, budget: ScanBudget | None = None) -> Iterator[tuple[Path, str | None]]:
     if root.is_file():
         yield root, None
@@ -278,15 +273,21 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
                     budget.reasons.add('文件清单大小上限')
                     raw = raw[:MAX_PATH_LIST_BYTES].rsplit(b"\0", 1)[0]
                 seen = set()
+                root_str, root_prefix = _root_prefix_pair(root)
                 for item in raw.split(b"\0"):
                     if budget is not None and not budget.available():
                         return
                     if not item or item in seen:
                         continue
                     seen.add(item)
-                    relative = Path(os.fsdecode(item))
+                    rel_text = os.fsdecode(item)
+                    relative = Path(rel_text)
+                    if any(part in IGNORED_DIRS for part in relative.parts):
+                        continue
                     candidate = root / relative
-                    if not any(part in IGNORED_DIRS for part in relative.parts) and sandbox.contains(candidate) and candidate.is_file():
+                    if _clean_relative_str(root_str, root_prefix, str(candidate), require_file=True) is not None:
+                        yield candidate
+                    elif sandbox.contains(candidate) and candidate.is_file():
                         yield candidate
                 return
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -378,9 +379,17 @@ class Grep(BaseTool):
         budget = ScanBudget()
         if not root.exists():
             return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
+        glob_pattern = args.get("glob")
+        match_all = glob_pattern in (None, "", "**/*")
+        root_is_dir = root.is_dir()
+
         def collect() -> list[str]:
             paths = []
             for path in iter_files(root, budget=budget):
+                if not match_all:
+                    rel = path.relative_to(root).as_posix() if root_is_dir else path.name
+                    if not matches(rel, str(glob_pattern)):
+                        continue
                 paths.append(str(path))
                 if len(paths) >= MAX_SCAN_FILES:
                     budget.reasons.add('文件数量上限')
@@ -456,6 +465,7 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                             yield raw_path, None
 
             candidates_str = _iter_passed_files()
+        utf8_decoder_factory = codecs.getincrementaldecoder("utf-8-sig")
         for count, (file_str, rel_posix) in enumerate(candidates_str, 1):
             if match_all:
                 matched_glob = True
@@ -472,7 +482,7 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                         content_clipped = len(data) > MAX_CONTENT
                         clipped = clipped or content_clipped
                         try:
-                            text = codecs.getincrementaldecoder("utf-8-sig")(errors="strict").decode(
+                            text = utf8_decoder_factory(errors="strict").decode(
                                 data[:MAX_CONTENT], final=not content_clipped,
                             )
                         except UnicodeDecodeError:

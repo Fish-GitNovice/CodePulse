@@ -30,6 +30,8 @@ def _kill(process: subprocess.Popen[Any] | None) -> None:
 
 
 def _stop(process: subprocess.Popen[Any] | None) -> None:
+    # 搜索 worker 是无子进程的裸 python 进程，kill() 足够，不需要
+    # kill_process_tree_sync 的 taskkill/进程组开销（那会为清理多起一个进程）。
     if process is None:
         return
     _kill(process)
@@ -73,8 +75,9 @@ class _Worker:
 
 
 class SearchPool:
-    def __init__(self, *, capacity: int = 2, idle_seconds: float = 30.) -> None:
-        self.capacity, self.idle_seconds = capacity, idle_seconds
+    def __init__(self, *, capacity: int | None = None, idle_seconds: float = 30.) -> None:
+        self.capacity = min(4, max(2, os.cpu_count() or 2)) if capacity is None else capacity
+        self.idle_seconds = idle_seconds
         self.workers: list[_Worker] = []
         self.condition = threading.Condition()
         self.closed = False
@@ -91,6 +94,7 @@ class SearchPool:
                 if len(self.workers) < self.capacity:
                     worker = _Worker()
                     self.workers.append(worker)
+                    self.condition.notify_all()
                     return worker
                 self.condition.wait(.1)
         raise InterruptedError('search pool closed or request cancelled')
@@ -175,7 +179,10 @@ class SearchPool:
                     self.workers.remove(worker)
                 self.condition.notify_all()
                 if not expired:
-                    self.condition.wait(min(self.idle_seconds, 1.))
+                    if not self.workers:
+                        self.condition.wait()
+                    else:
+                        self.condition.wait(min(self.idle_seconds, 1.))
             for worker in expired:
                 _stop(worker.process)
 

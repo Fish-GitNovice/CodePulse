@@ -379,10 +379,10 @@ def git_uncommitted_changes(project, cancelled):
                 patch_text = f'--- a/{name}\n+++ b/{name}'
                 added = 0
             else:
-                diff = list(difflib.unified_diff([], content.splitlines(),
-                                                 fromfile='a/' + name, tofile='b/' + name, lineterm=''))
-                added = sum(1 for line in diff[2:] if line.startswith('+'))
-                patch_text = '\n'.join(diff[:4000])
+                lines = content.splitlines()
+                added = len(lines)
+                header = [f'--- a/{name}', f'+++ b/{name}', f'@@ -0,0 +1,{added} @@']
+                patch_text = '\n'.join(header + ['+' + line for line in lines[:3997]])
             rows.append((name, added, 0, patch_text))
             seen.add(name)
         rows.sort(key=lambda item: item[0].casefold())

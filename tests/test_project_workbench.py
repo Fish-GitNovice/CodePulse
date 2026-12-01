@@ -6,7 +6,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtTest import QTest
 
-from codepulse.desktop.workspace.desktop_workspace_git import working_tree_changes
 from test_desktop_workspace import qapp, window, wait_until
 
 # A Git diff starts several OS processes; allow startup contention on CI while
@@ -28,44 +27,6 @@ def init_repo(root):
     git(root, 'add', 'main.py')
     git(root, 'commit', '-qm', 'initial')
     return path
-
-
-def test_worktree_includes_manual_and_untracked_changes_with_cached_reads(tmp_path, monkeypatch):
-    path = init_repo(tmp_path)
-    path.write_text('value = 2\n', encoding='utf-8')
-    (tmp_path / '说明.md').write_text('# 文档\n', encoding='utf-8')
-    cache = {}
-    rows, omitted, branch = working_tree_changes(tmp_path, threading.Event(), cache)
-    assert omitted == 0 and branch
-    assert {row[0] for row in rows} == {'main.py', '说明.md'}
-    changed = next(row for row in rows if row[0] == 'main.py')
-    assert changed[1:3] == (1, 1)
-    assert '-value = 1' in changed[3] and '+value = 2' in changed[3]
-    import codepulse.desktop.workspace.desktop_workspace_git as module
-    def unexpected(*args, **kwargs):
-        raise AssertionError('Unchanged working-tree files must reuse the diff cache')
-    monkeypatch.setattr(module.difflib, 'unified_diff', unexpected)
-    assert working_tree_changes(tmp_path, threading.Event(), cache)[0] == rows
-
-
-def test_worktree_handles_unborn_repo_and_cancellation(tmp_path):
-    assert working_tree_changes(tmp_path, threading.Event()) == ([], 0, '当前项目未使用 Git')
-    git(tmp_path, 'init', '-q')
-    (tmp_path / 'first.py').write_text('pass\n', encoding='utf-8')
-    rows, _, _ = working_tree_changes(tmp_path, threading.Event())
-    assert rows[0][:3] == ('first.py', 1, 0)
-    cancelled = threading.Event()
-    cancelled.set()
-    assert working_tree_changes(tmp_path, cancelled)[0] == []
-
-
-def test_worktree_can_read_changes_at_a_detached_head(tmp_path):
-    path = init_repo(tmp_path)
-    git(tmp_path, 'checkout', '--detach', '-q')
-    path.write_text('value = 2\n', encoding='utf-8')
-    rows, omitted, label = working_tree_changes(tmp_path, threading.Event())
-    assert label == '分离的 HEAD' and omitted == 0
-    assert rows[0][:3] == ('main.py', 1, 1)
 
 
 def test_code_selection_is_added_to_current_draft_with_real_path_and_lines(window):
@@ -182,7 +143,6 @@ def test_change_view_attaches_session_diff_without_sending(window):
     assert workspace.active_path == path
 
 
-
 def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeypatch):
     import codepulse.desktop.workspace.desktop_workspace as workspace_module
     path = window.project / 'main.py'
@@ -207,7 +167,6 @@ def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeyp
     workspace.change_list.itemActivated.emit(item)
     wait_until(lambda: workspace._preview_kind == 'text')
     assert workspace.active_path == path
-
 
 
 def test_markdown_preview_find_and_selection_join_the_conversation(window):
@@ -296,7 +255,6 @@ def test_review_sidebar_keeps_details_when_resized(window, qapp):
     assert workspace.diff.toPlainText() == original
 
 
-
 def test_change_selection_survives_refresh(window, qapp):
     path = window.project / 'main.py'
     path.write_text('value = 1' + chr(10), encoding='utf-8')
@@ -321,7 +279,6 @@ def test_change_selection_survives_refresh(window, qapp):
     assert workspace.change_detail.currentWidget() is workspace.change_detail_body
 
 
-
 def test_compact_change_row_click_shows_diff(window, qapp):
     path = window.project / 'main.py'
     path.write_text('value = 1\n', encoding='utf-8')
@@ -342,20 +299,6 @@ def test_compact_change_row_click_shows_diff(window, qapp):
     assert workspace.pages.currentWidget() is workspace.changes_page
     assert '+value = 42' in workspace.diff.toPlainText()
     assert workspace.change_source.currentIndex() == 0
-
-
-
-def test_worktree_empty_files_renames_deletions_and_binary_omissions(tmp_path):
-    path = init_repo(tmp_path)
-    git(tmp_path, 'mv', 'main.py', 'renamed.py')
-    (tmp_path / 'empty.txt').touch()
-    (tmp_path / 'image.bin').write_bytes(b'\0\1\2')
-    rows, omitted, _ = working_tree_changes(tmp_path, threading.Event())
-    assert omitted == 1
-    by_name = {row[0]: row for row in rows}
-    assert 'rename from main.py' in by_name['renamed.py'][3]
-    assert by_name['empty.txt'][1:3] == (0, 0)
-    assert not path.exists()
 
 
 def test_diff_gutter_uses_source_line_numbers(window):

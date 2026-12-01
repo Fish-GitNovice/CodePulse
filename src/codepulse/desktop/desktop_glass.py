@@ -5859,8 +5859,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = ""):
         """实际开一轮：写历史、起后台任务。调用方已决定文本。"""
-        prompt_history.append(self.project / ".codepulse", prompt)
-        self.prompt_history = prompt_history.load(self.project / ".codepulse")
+        self.prompt_history = prompt_history.append(self.project / ".codepulse", prompt)
         self.input.history = self.prompt_history
         file_context = json.dumps(
             [{"path": path, "content": content} for path, content in self._attached_files.items()],

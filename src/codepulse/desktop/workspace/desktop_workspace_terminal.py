@@ -327,6 +327,8 @@ class PtyWorker(QObject):
             self._kill_process()
 
     def _kill_process(self):
+        # 伪终端 winpty 的 PtyProcess 不是 subprocess.Popen 接口，不走
+        # kill_process_tree_sync，而是先 taskkill 清子进程树再调自有 close(force=True)。
         process = self.process
         if process is None:
             return
@@ -766,10 +768,22 @@ class WorkspaceTerminal(QWidget):
         at_bottom, value = scroll.value() >= scroll.maximum() - 2, scroll.value()
         old_cursor = self.output.textCursor()
         selection = (old_cursor.anchor(), old_cursor.position()) if old_cursor.hasSelection() else None
-        rows = list(self.screen.history.top) + [self.screen.buffer[y] for y in range(self.screen.lines)]
-        cursor_row = len(self.screen.history.top) + self.screen.cursor.y
-        last = max(cursor_row,
-                   max((i for i, row in enumerate(rows) if any(c.data.strip() for c in row.values())), default=0))
+        history_top = list(self.screen.history.top)
+        history_len = len(history_top)
+        rows = history_top + [self.screen.buffer[y] for y in range(self.screen.lines)]
+        cursor_row = history_len + self.screen.cursor.y
+        old_cache = getattr(self, '_history_row_cache', {})
+        new_cache = {}
+        row_nonempty = []
+        for idx, row in enumerate(rows):
+            if idx < history_len and id(row) in old_cache and old_cache[id(row)][0] is row:
+                cached = old_cache[id(row)]
+                new_cache[id(row)] = cached
+                row_nonempty.append(cached[1])
+            else:
+                nonempty = any(c.data.strip() for c in row.values())
+                row_nonempty.append(nonempty)
+        last = max(cursor_row, max((i for i, ne in enumerate(row_nonempty) if ne), default=0))
         # Git Bash 的 PS1 以换行开头，首条提示符会空出最上面一行。跳过开头的
         # 空行（游标行始终保留），让首条提示符贴住上边距，与左侧留白一致。
         first = 0
@@ -779,6 +793,11 @@ class WorkspaceTerminal(QWidget):
         new_lines = []
         for y in range(first, last + 1):
             row = rows[y]
+            if y < history_len and y != cursor_row:
+                cached = new_cache.get(id(row))
+                if cached is not None and cached[0] is row and cached[2] is not None:
+                    new_lines.append(cached[2])
+                    continue
             end = max((x for x, char in row.items() if char.data != ' ' or char.bg != 'default'), default=-1) + 1
             if y == cursor_row:
                 end = max(end, self.screen.cursor.x + 1)
@@ -794,7 +813,11 @@ class WorkspaceTerminal(QWidget):
                 previous = style
             if run and previous is not None:
                 runs.append((run, previous))
-            new_lines.append(tuple(runs))
+            packed = tuple(runs)
+            if y < history_len and y != cursor_row:
+                new_cache[id(row)] = (row, row_nonempty[y], packed)
+            new_lines.append(packed)
+        self._history_row_cache = new_cache
 
         is_dark = theme.is_dark()
         doc = self.output.document()
@@ -804,14 +827,39 @@ class WorkspaceTerminal(QWidget):
 
         prev_lines = getattr(self, '_rendered_lines', [])
         common = 0
+        dropped = 0
         if is_dark == getattr(self, '_rendered_dark', None) and doc.blockCount() == len(prev_lines):
             limit_common = min(len(prev_lines), len(new_lines))
             while common < limit_common and prev_lines[common] == new_lines[common]:
                 common += 1
+            # 历史缓冲满 2000 行后顶部每次滑出 k 行：检测平移前缀，只删顶部 k 块，
+            # 避免每 30ms 全量清空重写 2000 行。
+            if common == 0 and prev_lines and new_lines:
+                first_new = new_lines[0]
+                max_drop = min(len(prev_lines) - 1, 256)
+                for k in range(1, max_drop + 1):
+                    if prev_lines[k] == first_new:
+                        limit_shift = min(len(prev_lines) - k, len(new_lines))
+                        matched = 0
+                        while matched < limit_shift and prev_lines[k + matched] == new_lines[matched]:
+                            matched += 1
+                        if matched >= min(4, limit_shift):
+                            dropped = k
+                            common = matched
+                            break
 
         formats = {}
         cursor = QTextCursor(doc)
         cursor.beginEditBlock()
+        if dropped > 0:
+            drop_block = doc.findBlockByNumber(dropped)
+            if drop_block.isValid():
+                cursor.setPosition(0)
+                cursor.setPosition(drop_block.position(), QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+            else:
+                dropped = 0
+                common = 0
         if common > 0 and common < len(new_lines):
             block = doc.findBlockByNumber(common)
             if block.isValid():
@@ -822,7 +870,7 @@ class WorkspaceTerminal(QWidget):
                 common = 0
                 cursor.select(QTextCursor.SelectionType.Document)
                 cursor.removeSelectedText()
-        elif common > 0 and common == len(new_lines) and len(prev_lines) > len(new_lines):
+        elif common > 0 and common == len(new_lines) and (len(prev_lines) - dropped) > len(new_lines):
             block = doc.findBlockByNumber(common)
             if block.isValid():
                 cursor.setPosition(max(0, block.position() - 1))
@@ -832,8 +880,7 @@ class WorkspaceTerminal(QWidget):
                 common = 0
                 cursor.select(QTextCursor.SelectionType.Document)
                 cursor.removeSelectedText()
-        else:
-            common = 0
+        elif dropped == 0 and common == 0:
             cursor.select(QTextCursor.SelectionType.Document)
             cursor.removeSelectedText()
 

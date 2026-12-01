@@ -12,14 +12,22 @@ import json
 import hashlib
 from collections import Counter
 from dataclasses import replace
-from functools import lru_cache
 
 from . import ImageBlock, Message, ToolResultBlock
 
 
-@lru_cache(maxsize=256)
 def _fingerprint_url(url: str) -> bytes:
     return hashlib.sha256(url.encode('utf-8')).digest()
+
+
+def _fingerprint_image_parts(media_type: str, data: str) -> bytes:
+    """直接分段哈希 media_type + data，既不拼接数 MB 的 data URL 也不在全局 LRU 里永久滞留图片内存。"""
+    digest = hashlib.sha256()
+    digest.update(b"data:")
+    digest.update(media_type.encode('utf-8'))
+    digest.update(b";base64,")
+    digest.update(data.encode('utf-8'))
+    return digest.digest()
 
 
 def _data_url(image: ImageBlock) -> str:
@@ -39,7 +47,7 @@ def image_payload_counts(messages: list[Message], payload: object) -> dict[str, 
     if not attached and not tools:
         return counts
 
-    expected = Counter(_fingerprint_url(_data_url(image)) for image in [*attached, *tools])
+    expected = Counter(_fingerprint_image_parts(image.media_type, image.data) for image in [*attached, *tools])
     actual: Counter[bytes] = Counter()
 
     def visit(value: object) -> None:
@@ -56,7 +64,13 @@ def image_payload_counts(messages: list[Message], payload: object) -> dict[str, 
             elif kind == 'image' and isinstance(value.get('source'), dict):
                 source = value['source']
                 if source.get('type') == 'base64':
-                    url = f"data:{source.get('media_type', '')};base64,{source.get('data', '')}"
+                    media_type = source.get('media_type', '')
+                    data = source.get('data', '')
+                    if isinstance(media_type, str) and isinstance(data, str) and (media_type or data):
+                        actual[_fingerprint_image_parts(media_type, data)] += 1
+                    visit(value.get('content'))
+                    visit(value.get('output'))
+                    return
             if isinstance(url, str) and url:
                 actual[_fingerprint_url(url)] += 1
             visit(value.get('content'))

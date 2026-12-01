@@ -65,6 +65,14 @@ def image_result(name='book.jpeg', error=False):
                   image=ImageBlock('image/png', base64.b64encode(PNG_1PX).decode('ascii'), name))
 
 
+def wait_decoded(qapp, source, timeout=5.0):
+    """路径来源的解码在工作线程里跑：泵事件直到画面就绪或超时。"""
+    deadline = time.monotonic() + timeout
+    while source.pixmap() is None and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+
+
 def view_event(tool_id='view-1', name='read_image', phase=ToolPhase.END,
                path='book.jpeg', result=None, arguments=None):
     arguments = arguments if arguments is not None else {'path': path}
@@ -296,6 +304,7 @@ def test_path_source_opens_lightbox_from_disk(transcript, qapp, monkeypatch, tmp
     activity._render_tool_event(ToolEvent('t', 'review_ui', {'path': str(path)},
                                           ToolPhase.END, Result('ok')))
     thumb = activity._image_strip.row.itemAt(0).widget()
+    wait_decoded(qapp, thumb.source)  # 解码已挪到工作线程，等它就绪
     assert thumb.source.pixmap() is not None
     thumb.click()
     qapp.processEvents()
@@ -312,8 +321,10 @@ def test_missing_file_shows_placeholder(transcript, qapp):
 
 
 def test_source_pixmap_is_cached(transcript, tmp_path):
-    path = tmp_path / 'a.png'
-    path.write_bytes(PNG_1PX)
-    source = ImageViewSource(label='a.png', path=str(path))
+    # base64 来源就地解码并缓存同一对象；路径来源的缓存行为由
+    # test_path_source_opens_lightbox_from_disk 覆盖（异步解码后仍命中）。
+    source = ImageViewSource(label='a.png', image=ImageBlock(
+        'image/png', base64.b64encode(PNG_1PX).decode('ascii'), 'a.png'))
     first = source.pixmap()
+    assert first is not None
     assert first is source.pixmap()

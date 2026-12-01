@@ -20,8 +20,8 @@ from .session import (
     UnreachableError, LocalServiceUnavailableError, masked_phone,
 )
 from .store import (
-    AccountStore, activate, account_home, deactivate, describe, migrate_legacy,
-    refresh_default_paths, seed_guest_config, seed_model_config, signed_in_at,
+    AccountStore, activate, account_home, deactivate, migrate_legacy,
+    refresh_default_paths, seed_guest_config, seed_model_config,
 )
 from .storage import FileSessionStorage, SessionWatcher, StorageError, StaleRevision
 
@@ -30,8 +30,8 @@ __all__ = [
     "AuthAccount", "AuthSession", "AuthTokens", "AuthError", "BrowserOpenError",
     "SignCanceled", "SignError", "SignIpLimitError", "SignLicenseError", "SignTimeout",
     "UnauthorizedError", "UnreachableError", "LocalServiceUnavailableError", "StorageError", "StaleRevision",
-    "FileSessionStorage", "SessionWatcher", "masked_phone", "describe", "describe_error",
+    "FileSessionStorage", "SessionWatcher", "masked_phone", "describe_error",
     "error_text", "ERROR_TEXT", "load_device_nonce", "activate", "account_home",
     "deactivate", "migrate_legacy", "refresh_default_paths", "seed_guest_config",
-    "seed_model_config", "signed_in_at",
+    "seed_model_config",
 ]

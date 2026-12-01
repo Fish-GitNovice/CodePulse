@@ -12,8 +12,6 @@ from codepulse.skills import (
     ActiveSkills,
     Catalog,
     SkillSource,
-    active_to_prompt_entries,
-    catalog_to_prompt_items,
     parse_frontmatter_and_body,
     parse_skill_dir,
     parse_tool_json,
@@ -85,12 +83,11 @@ def test_catalog_validation_and_prompt_adapters(tmp_path):
         def get(self, name): return None
     issues = catalog.validate_tools(Tools())
     assert [(x.skill_name, x.tool_name) for x in issues] == [("demo", "missing")]
-    assert catalog_to_prompt_items(catalog)[0].name == "demo"
     active = ActiveSkills()
     active.activate("demo", "body")
     active.activate("demo", "updated")
     assert active.names() == ["demo"]
-    assert active_to_prompt_entries(active)[0].body == "updated"
+    assert active.snapshot()[-1].body == "updated"
     active.clear()
     assert active.snapshot() == []
 

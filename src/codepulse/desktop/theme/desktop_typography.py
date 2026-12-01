@@ -10,6 +10,7 @@
 聊天和阅读内容走 FONT_STACK / text_font，代码与终端保留等宽回退链。
 正文偏好不会改写按钮、菜单或设置页的界面字体。
 """
+import sys
 from pathlib import Path
 
 from codepulse.desktop import ASSETS
@@ -146,6 +147,33 @@ def list_item_bottom_margin(size, block):
 _CENTRE_SHIFT: dict[str, float] = {}
 
 
+def _ink_row_bounds(image: QImage, threshold: int) -> tuple[int, int] | None:
+    """用 constBits 的 alpha 通道从上下向内扫描，定位可见墨迹的首末行（比 pixelColor 循环快百倍）。"""
+    width = image.width()
+    height = image.height()
+    if width <= 0 or height <= 0:
+        return None
+    stride = image.bytesPerLine()
+    raw = memoryview(image.constBits())
+    alpha_offset = 3 if sys.byteorder == "little" else 0
+    row_span = width * 4
+    first = None
+    for y in range(height):
+        base = y * stride
+        if max(raw[base + alpha_offset:base + row_span:4]) > threshold:
+            first = y
+            break
+    if first is None:
+        return None
+    last = first
+    for y in range(height - 1, first, -1):
+        base = y * stride
+        if max(raw[base + alpha_offset:base + row_span:4]) > threshold:
+            last = y
+            break
+    return first, last
+
+
 def visual_centre_shift(font: QFont) -> float:
     """``AlignVCenter`` 居中后，文字还要上移多少才算视觉居中。
 
@@ -180,10 +208,9 @@ def visual_centre_shift(font: QFont) -> float:
                 probe.setFont(font)
                 probe.setPen(QColor(255, 255, 255))
                 probe.drawText(QRectF(0, 0, box_w, box_h), Qt.AlignmentFlag.AlignCenter, "中H")
-            rows = [y for y in range(image.height())
-                    if any(image.pixelColor(x, y).alpha() > 48 for x in range(image.width()))]
-            if rows:
-                ink_mid = (rows[0] + rows[-1] + 1) / 2.0
+            bounds = _ink_row_bounds(image, 48)
+            if bounds is not None:
+                ink_mid = (bounds[0] + bounds[1] + 1) / 2.0
                 shift = (ink_mid - image.height() / 2.0) / scale
         if shift is None:
             metrics = QFontMetricsF(font)
@@ -322,9 +349,8 @@ def glyph_centred_baseline(font: QFont, glyph: str, dpr: float,
         painter.setPen(QColor(255, 255, 255))
         painter.drawText(QPointF(box_width / 2 - advance / 2, baseline), glyph)
         painter.end()
-        rows = [y for y in range(height)
-                if any(image.pixelColor(x, y).alpha() > 64 for x in range(width))]
-        return (rows[0] + rows[-1] + 1) / 2 if rows else target
+        bounds = _ink_row_bounds(image, 64)
+        return (bounds[0] + bounds[1] + 1) / 2 if bounds is not None else target
 
     probe = metrics.ascent()
     ideal = probe + (target - ink_centre(probe)) / scale

@@ -20,6 +20,7 @@ DISCOVERY_DEFINITION: dict[str, Any] = {
         'load_all': {'type': 'boolean'},
     }, 'additionalProperties': False},
 }
+_DISCOVERY_DEFINITION_LEN = len(json.dumps(DISCOVERY_DEFINITION, ensure_ascii=False))
 
 
 class ToolLoading:
@@ -46,7 +47,7 @@ class ToolLoading:
         selected.append(DISCOVERY_DEFINITION)
         # Small registries should not pay more for a directory than they save.
         saved = len(json.dumps(deferred, ensure_ascii=False))
-        added = len(directory) + len(json.dumps(DISCOVERY_DEFINITION, ensure_ascii=False))
+        added = len(directory) + _DISCOVERY_DEFINITION_LEN
         if saved <= added:
             return available, ''
         return sorted(selected, key=lambda item: item['name']), directory

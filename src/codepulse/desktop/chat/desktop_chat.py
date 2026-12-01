@@ -677,7 +677,6 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         clip_bottom = dirty_rect.bottom()
         block = self.cursorForPosition(QPoint(0, max(0, clip_top))).block()
         painter = None
-        tier_tokens = {'high': 'danger', 'medium': 'warning', 'low': 'faint'}
         try:
             while block.isValid():
                 bounds = doc_layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
@@ -806,7 +805,6 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     def _paint_inline_code_pills(self, painter, dirty_rect):
         """Draw subtle pill chips behind inline code spans."""
         document = self.document()
-        doc_layout = document.documentLayout()
         offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
         clip = QRectF(dirty_rect)
         clip_top = clip.top() - 8.0
@@ -827,24 +825,47 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             neutral_fill.setAlpha(205)
             neutral_stroke = QColor(theme.token_color('artifact_border'))
             neutral_stroke.setAlpha(210)
-        for begin, end in self._inline_codes:
-            block = document.findBlock(begin)
-            if not block.isValid():
-                continue
-            bounds = doc_layout.blockBoundingRect(block).translated(offset)
-            if bounds.bottom() < clip_top or bounds.top() > clip_bottom:
-                continue
+        cache_key = (
+            document.revision(),
+            self.viewport().width(),
+            self.horizontalScrollBar().maximum() == 0,
+            document.defaultFont().key(),
+            accent_color.rgba(),
+            id(self._inline_codes),
+            len(self._inline_codes),
+        )
+        cached = getattr(self, '_inline_pill_geom_cache', None)
+        if cached is not None and cached[0] == cache_key:
+            entries = cached[1]
+        else:
+            entries = []
             cursor = QTextCursor(document)
-            cursor.setPosition(begin)
-            in_table = cursor.currentTable() is not None
-            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-            is_accent = cursor.charFormat().foreground().color() == accent_color
+            for begin, end in self._inline_codes:
+                block = document.findBlock(begin)
+                if not block.isValid():
+                    continue
+                cursor.setPosition(begin)
+                in_table = cursor.currentTable() is not None
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                is_accent = cursor.charFormat().foreground().color() == accent_color
+                pad_x, pad_y = (5.5, 2.5) if in_table else (5.0, 2.3)
+                rects = self._inline_code_span_rects(
+                    begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=not in_table
+                )
+                if not rects:
+                    continue
+                min_y = min(r.top() for r in rects)
+                max_y = max(r.bottom() for r in rects)
+                entries.append((min_y, max_y, is_accent, tuple(rects)))
+            self._inline_pill_geom_cache = (cache_key, entries)
+        off_y = offset.y()
+        for min_y, max_y, is_accent, rects in entries:
+            if max_y + off_y < clip_top:
+                continue
+            if min_y + off_y > clip_bottom:
+                break
             fill, stroke = ((accent_fill, accent_stroke) if is_accent
                             else (neutral_fill, neutral_stroke))
-            pad_x, pad_y = (5.5, 2.5) if in_table else (5.0, 2.3)
-            rects = self._inline_code_span_rects(
-                begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=not in_table
-            )
             last_idx = len(rects) - 1
             for idx, rect in enumerate(rects):
                 pill = rect.translated(offset)
@@ -4771,6 +4792,14 @@ class ChatMessage(CodeCardMixin, QWidget):
         following = transcript.follow_bottom
         anchor = None if following else transcript._reading_anchor()
         sealed_runs = len(self.activity._runs) if self.activity is not None else 0
+        prev_body_h = self.body.height()
+        prev_body_vis = self.body.isVisible()
+        prev_footer_vis = self.footer_slot.isVisible()
+        prev_act_vis = self.activity.isVisible() if self.activity is not None else False
+        prev_act_hint = self.activity.sizeHint().height() if self.activity is not None else 0
+        prev_summary = self.summary_card is not None
+        prev_failure = hasattr(self, 'failure_card')
+        geom_changed = True
         transcript._scroll_timer.stop()
         transcript._restore_depth += 1
         try:
@@ -4781,25 +4810,42 @@ class ChatMessage(CodeCardMixin, QWidget):
                     self.activity.tools.activate()
                     self.activity.process_content.layout().activate()
                     self.activity.layout().activate()
-                self.column_layout.activate()
-                self.row_layout.activate()
-                transcript._relayout_rows(changed=(self,))
-                if following:
-                    bar = transcript.verticalScrollBar()
-                    bar.setValue(bar.maximum())
-                else:
-                    # A preamble moves to a sealed process browser at a tool
-                    # boundary. Follow its cloned text, not the cleared body.
-                    if (anchor is not None and anchor[0] is self.body and self.activity is not None
-                            and len(self.activity._runs) > sealed_runs):
-                        browser = self.activity._runs[sealed_runs]['browser']
-                        anchor = browser, anchor[1], anchor[2]
-                        transcript._reading_position = weakref.ref(browser), anchor[1], anchor[2]
-                    transcript._restore_reading_anchor(anchor)
+                act_vis = self.activity.isVisible() if self.activity is not None else False
+                act_hint = self.activity.sizeHint().height() if self.activity is not None else 0
+                act_runs = len(self.activity._runs) if self.activity is not None else 0
+                geom_changed = (
+                    self.body.height() != prev_body_h
+                    or self.body.isVisible() != prev_body_vis
+                    or self.footer_slot.isVisible() != prev_footer_vis
+                    or act_vis != prev_act_vis
+                    or act_hint != prev_act_hint
+                    or act_runs != sealed_runs
+                    or (self.summary_card is not None) != prev_summary
+                    or hasattr(self, 'failure_card') != prev_failure
+                    or self._width_dirty
+                    or self._footer_dirty
+                )
+                if geom_changed:
+                    self.column_layout.activate()
+                    self.row_layout.activate()
+                    transcript._relayout_rows(changed=(self,))
+                    if following:
+                        bar = transcript.verticalScrollBar()
+                        bar.setValue(bar.maximum())
+                    else:
+                        # A preamble moves to a sealed process browser at a tool
+                        # boundary. Follow its cloned text, not the cleared body.
+                        if (anchor is not None and anchor[0] is self.body and self.activity is not None
+                                and act_runs > sealed_runs):
+                            browser = self.activity._runs[sealed_runs]['browser']
+                            anchor = browser, anchor[1], anchor[2]
+                            transcript._reading_position = weakref.ref(browser), anchor[1], anchor[2]
+                        transcript._restore_reading_anchor(anchor)
                 transcript.follow_bottom = following
             finally:
                 transcript._restore_depth -= 1
-                transcript._update_edge_fade()
+                if geom_changed:
+                    transcript._update_edge_fade()
 
     @contextmanager
     def _render_batch(self):

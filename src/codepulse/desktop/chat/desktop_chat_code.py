@@ -1451,10 +1451,11 @@ class CodeCardMixin:
             begin, finish, _language = blocks[index]
             pending = self._md_pending and begin >= pending_position
             button.setEnabled(not pending)
-            # 整块 selectedText() 是每帧的大头：流式期间已闭合的块范围不变、
-            # 内容也不变（变化只会伴随块结构重排，范围必然跟着变），按范围
-            # 缓存，尾部块每帧照常刷新。
-            if getattr(button, "_code_range", None) != (begin, finish):
+            # 整块 selectedText() 是每帧的大头：未闭合块（pending）按钮隐藏不可点，
+            # 没必要每来一个 token 就拷贝整块文本；等闭合后再按范围缓存提取一次。
+            if pending:
+                button._code_range = None
+            elif getattr(button, "_code_range", None) != (begin, finish):
                 reader = QTextCursor(document)
                 reader.setPosition(begin)
                 reader.setPosition(finish - 1, QTextCursor.MoveMode.KeepAnchor)
@@ -1540,7 +1541,9 @@ class CodeCardMixin:
         # 不再对每个等宽 fragment 跑线性 any()（45KB 正文每帧百万次级）。
         fenced_blocks = set()
         for first, last in fenced:
-            walker = document.findBlock(first)
+            if last <= start:
+                continue
+            walker = document.findBlock(max(first, start))
             while walker.isValid() and walker.position() < last:
                 fenced_blocks.add(walker.position())
                 walker = walker.next()

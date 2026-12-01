@@ -45,6 +45,25 @@ def repo_root(path: str | Path) -> Path | None:
         candidate = candidate.parent
     while not candidate.exists() and candidate.parent != candidate:
         candidate = candidate.parent
+    # 纯文件系统向上找 .git：非仓库路径直接短路（0 次 git 子进程）；
+    # 普通仓库的 .git 是目录，直接得到仓库根，仅 worktree/submodule (.git 文件) 才回退 git。
+    probe = candidate
+    found_git: Path | None = None
+    while True:
+        marker = probe / ".git"
+        if marker.exists():
+            found_git = marker
+            break
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    if found_git is None:
+        return None
+    if found_git.is_dir():
+        try:
+            return probe.resolve()
+        except OSError:
+            return None
     result = _run(candidate, "rev-parse", "--show-toplevel")
     if result is None or result.returncode != 0 or not result.stdout.strip():
         return None
@@ -70,6 +89,9 @@ def is_tracked(root: str | Path, path: str | Path) -> bool:
 
 
 def _exclude_path(root: Path) -> Path | None:
+    git_dir = root / ".git"
+    if git_dir.is_dir():
+        return git_dir / "info" / "exclude"
     result = _run(root, "rev-parse", "--git-path", "info/exclude")
     if result is None or result.returncode != 0 or not result.stdout.strip():
         return None
@@ -101,7 +123,8 @@ def _has_pattern(text: str, pattern: str = PATTERN) -> bool:
     return False
 
 
-def ensure_ignored(path: str | Path, pattern: str = PATTERN) -> bool:
+def ensure_ignored(path: str | Path, pattern: str = PATTERN, *,
+                   root: Path | None = None, tracked: bool | None = None) -> bool:
     """Ensure ``path`` is ignored by Git; return False when that is impossible.
 
     Outside a Git repository there is nothing to protect, so the call reports
@@ -109,10 +132,13 @@ def ensure_ignored(path: str | Path, pattern: str = PATTERN) -> bool:
     after writing the exclude rule.
     """
     target = Path(path)
-    root = repo_root(target.parent if target.suffix else target)
+    if root is None:
+        root = repo_root(target.parent if target.suffix else target)
     if root is None:
         return True
-    if is_tracked(root, target):
+    if tracked is None:
+        tracked = is_tracked(root, target)
+    if tracked:
         return False
     exclude = _exclude_path(root)
     if exclude is None:

@@ -9,6 +9,7 @@ import ast
 import configparser
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import re
 from stat import S_ISREG
@@ -615,6 +616,7 @@ class RepairGuard:
         # contents. Symbols/keys still require actual source evidence. Check
         # before any mutation so the model cannot create a missing script and
         # then present that script as the original verification target.
+        stat_failed: list[str] = []
         for target, status in self._state.items():
             if target.kind == 'file' and status == 'unverified':
                 try:
@@ -623,7 +625,13 @@ class RepairGuard:
                 except FileNotFoundError:
                     self._state[target] = 'missing'
                 except OSError:
-                    pass
+                    # 杀软锁定、坏 junction、权限问题会让 stat 一直失败：目标
+                    # 永远停在 unverified，之后每轮写/改/跑都被拦。拦是
+                    # fail-closed 的正确方向，但原因必须可见——否则模型和
+                    # 用户只能看到"请先 read"的无限循环。
+                    stat_failed.append(str(target.path))
+                    logging.getLogger(__name__).warning(
+                        "修复目标存在性探测失败，将持续拦截写改跑：%s", target.path, exc_info=True)
         if tool_name in {'write', 'edit'} and arguments and isinstance(arguments.get('path'), str):
             try:
                 resolved = (self._root / arguments['path']).resolve()
@@ -656,6 +664,11 @@ class RepairGuard:
             return Result('被指名操作的目标原本不存在：' + ', '.join(sorted(self.missing))
                           + '。未执行修改或命令；请如实报告缺失，不得补造文件、函数、配置键或测试来制造完成。'
                             '只有用户明确授权新增目标后才能扩大范围。', True, 'missing_repair_target')
+        reason = ''
+        if stat_failed:
+            reason = ('另外，以下目标连存在性探测都失败（多半被杀软/索引器占用或无权限），'
+                      'read 大概率同样失败：' + ', '.join(sorted(set(stat_failed))) + '。')
         return Result('操作前须先用 read 完整读取被指名的文件，确认目标确实存在；'
                       '局部读取只能确认可见声明，不能证明缺失。动态定义或无法解析时仍未核实，'
-                      '请说明限制或由用户明确授权新增目标，不得补造对象。', True, 'repair_target_unverified')
+                      '请说明限制或由用户明确授权新增目标，不得补造对象。' + reason,
+                      True, 'repair_target_unverified')

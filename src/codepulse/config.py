@@ -357,31 +357,19 @@ def _params_map(item: dict, index: int) -> dict[str, Any]:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """同目录临时文件 + 原子替换，避免写入中断产生半截配置。
+    """配置落盘：原子写原语 + 凭据文件的权限收紧。
 
-    POSIX 下临时文件以 0600 创建：配置可能含密钥或 MCP 定义，
-    替换后的正式文件沿用临时文件的 inode，权限随之保留。
+    POSIX 下临时文件以 0600 创建（原语的 mode 参数在替换前施加）；
     Windows 上 `chmod` 是空操作，可见性完全由继承的 ACL 决定——
     漫游配置或宽松父目录会让其他账户读到明文凭据，所以落盘后用
     `icacls` 显式裁掉继承、只授当前账户（失败仅告警：能写入配置
     比权限完美更重要，2026-11-17 审计 P0-1）。
     """
-    import tempfile
+    from .mutations import atomic_write
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".codepulse-yaml-", dir=path.parent)
-    try:
-        if os.name != "nt":
-            os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-        if os.name == "nt":
-            _restrict_windows_acl(path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    atomic_write(path, text, mode=0o600)
+    if os.name == "nt":
+        _restrict_windows_acl(path)
 
 
 def _restrict_windows_acl(path: Path) -> None:
@@ -458,8 +446,7 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
         # 2026-11-17 审计 P0-1：根级 .codepulse.yaml 可能被 git 跟踪，/mcp add 的
         # 明文 env/headers 一写进去 `git add .` 就推到远端。写前先把它加进本地排除，
         # 再做与 save_providers 同款的明文凭据守卫（被跟踪的文件直接拒绝明文）。
-        git_exclude.ensure_ignored(path, pattern=path.name)
-        _guard_secret_write(path, data)
+        _guard_secret_write(path, data, pattern=path.name)
         _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
@@ -846,7 +833,7 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
     return found
 
 
-def _guard_secret_write(path: Path, data: dict[str, Any]) -> None:
+def _guard_secret_write(path: Path, data: dict[str, Any], *, pattern: str = git_exclude.PATTERN) -> None:
     """Keep secrets out of tracked files and make new configs git-ignored."""
     try:
         repository = git_exclude.repo_root(path)
@@ -856,7 +843,7 @@ def _guard_secret_write(path: Path, data: dict[str, Any]) -> None:
         return
     secrets = _plaintext_secret_fields(data)
     tracked = git_exclude.is_tracked(repository, path)
-    ignored = False if tracked else git_exclude.ensure_ignored(path)
+    ignored = False if tracked else git_exclude.ensure_ignored(path, pattern=pattern, root=repository, tracked=False)
     if secrets and not ignored:
         where = "已被 Git 跟踪" if tracked else "无法被 Git 忽略"
         raise ConfigError(

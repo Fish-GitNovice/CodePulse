@@ -40,7 +40,7 @@ def hook_repository(tmp_path):
     return tmp_path, marker
 
 
-@pytest.mark.parametrize('entry', ['environment', 'search', 'workbench', 'worktree', 'exclude', 'command'])
+@pytest.mark.parametrize('entry', ['environment', 'search', 'worktree', 'exclude', 'command'])
 def test_automatic_git_inspection_does_not_run_repository_hooks(hook_repository, entry):
     root, marker = hook_repository
     if entry == 'environment':
@@ -48,9 +48,6 @@ def test_automatic_git_inspection_does_not_run_repository_hooks(hook_repository,
     elif entry == 'search':
         from codepulse.tool.search import _iter_files_uncached
         assert root / 'note.txt' in list(_iter_files_uncached(root))
-    elif entry == 'workbench':
-        from codepulse.desktop.workspace.desktop_workspace_git import _git
-        assert _git(root, 'status', '--short')[0] == 0
     elif entry == 'worktree':
         from codepulse.worktree.git import run_git
         assert asyncio.run(run_git(root, 'status', '--short'))

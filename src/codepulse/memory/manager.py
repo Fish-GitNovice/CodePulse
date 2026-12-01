@@ -1,16 +1,16 @@
 """Markdown notes with atomic writes and per-scope bounded indexes."""
 from __future__ import annotations
 
-import os
 import logging
 import re
 import threading
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
+
+from ..mutations import atomic_write
 
 MAX_ENTRYPOINT_LINES = 200
 MAX_ENTRYPOINT_BYTES = 25_000
@@ -30,19 +30,6 @@ def bounded_index(text: str) -> str:
             limited = limited.rpartition("\n")[0] or limited
         return limited + marker
     return limited
-
-
-def atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".codepulse-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
 
 
 def parse_frontmatter(text: str) -> tuple[dict, str]:
@@ -229,6 +216,10 @@ class MemoryManager:
                     atomic_write(path, "---\n" + yaml.safe_dump(header, allow_unicode=True, sort_keys=False) + "---\n\n" + body.strip() + "\n")
                     saved.append(filename)
                 except (ValueError, TypeError, AttributeError, OSError, yaml.YAMLError):
+                    # 静默跳过会让"记忆已保存"变成谎言：extractor 只看 saved，
+                    # slug 非法/正文超限/磁盘错误与成功无法区分。留一行可诊断。
+                    logging.getLogger(__name__).warning(
+                        "记忆写入失败，已跳过 %s", filename, exc_info=True)
                     continue
             if saved:
                 self.rebuild_index()
