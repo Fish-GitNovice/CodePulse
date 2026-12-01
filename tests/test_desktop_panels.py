@@ -184,16 +184,16 @@ def test_context_popup_is_an_in_window_card(window):
     popup = window.context_ring.popup
     assert popup.parentWidget() is window          # not a separate top-level window
     assert not popup.isWindow()
-    assert popup.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    # 卡片要接住鼠标：文字可圈选，点在卡面上不能穿透到对话区。
+    assert not popup.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
     window.conversation.add_user("你好")           # 空会话不弹气泡，先造一条消息
     window.context_ring.show_popup()
     from PySide6.QtCore import QPoint
 
-    # 气泡贴的是圆环**可见外沿**（折叠态圆环在控件里内缩），三角尖端压在圈顶
-    # 1px 上；断言用可见外沿而不是控件矩形，否则会把"尖端悬空 9px"当成正确行为。
+    # 卡片悬在圆环**可见外沿**上方，留一条呼吸缝，不压住胶囊本身。
     rect, stroke = window.context_ring._ring_geometry()
     circle_top = window.context_ring.mapTo(window, QPoint(0, 0)).y() + rect.top() - stroke / 2
-    assert abs(popup.geometry().bottom() - circle_top) <= 2, "三角尖端没有贴住圆环"
+    assert popup.geometry().bottom() <= circle_top - 8, "卡片压住了圆环"
     assert popup.geometry().right() <= window.width()
     window.context_ring.hide_popup()
 
@@ -764,12 +764,8 @@ def test_turn_registry_honours_enabled_tools(tmp_path, monkeypatch):
     assert captured["max_iterations"] == 5
 
 
-def test_hovering_the_context_ring_shows_the_one_line_popup(window):
-    """悬停圆环弹**一行气泡**（用户指定："鼠标放在小圈上就可以显示"）。
-
-    内容就是 ContextPopup 的单行 usage（"0.6% · 713 / 128.0K 上下文已使用"）；
-    大卡（账号·模型 / 输入输出 / 链接）属于已被去掉的侧栏服务卡。
-    """
+def test_hovering_the_context_ring_does_not_open_popup_until_clicked(window):
+    """悬停圆环只高亮胶囊，不自动弹卡片；点击才弹出上下文窗口明细卡。"""
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QEnterEvent
 
@@ -778,11 +774,16 @@ def test_hovering_the_context_ring_shows_the_one_line_popup(window):
     ring.hide_popup()
     ring.enterEvent(QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
     QApplication.processEvents()
-    assert ring.popup.isVisible(), "悬停圆环没有弹一行气泡"
-    assert "上下文已使用" in ring.popup.usage.text()
-    assert "\n" not in ring.popup.usage.text(), "气泡必须只有一行"
+    assert not ring.popup.isVisible(), "悬停圆环不该自动弹卡片"
+
+    _press(ring)
+    _release(ring)
+    QApplication.processEvents()
+    assert ring.popup.isVisible(), "点击圆环应该弹出上下文明细卡"
+    assert "已使用" in ring.popup.usage.text()
     ring.leaveEvent(QEvent(QEvent.Type.Leave))
-    assert not ring.popup.isVisible()
+    assert ring.popup.isVisible(), "指针离开圆环后弹窗应保持打开"
+    ring.hide_popup()
 
 
 def test_hovering_the_ring_in_a_new_task_shows_nothing(window):
@@ -829,3 +830,374 @@ def test_empty_session_shows_no_context_bubble_at_all(window):
     assert ring.popup.isVisible()
     ring.hide_popup()
     assert "% · " in used and "上下文已使用" in used, used
+
+
+def _release(widget):
+    """在控件中心松开左键（结算钉住的唯一入口）。"""
+    from PySide6.QtGui import QMouseEvent
+
+    centre = QPointF(widget.width() / 2, widget.height() / 2)
+    QApplication.sendEvent(widget, QMouseEvent(
+        QEvent.Type.MouseButtonRelease, centre, widget.mapToGlobal(centre.toPoint()),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+
+
+def _press(widget):
+    from PySide6.QtGui import QMouseEvent
+
+    centre = QPointF(widget.width() / 2, widget.height() / 2)
+    QApplication.sendEvent(widget, QMouseEvent(
+        QEvent.Type.MouseButtonPress, centre, widget.mapToGlobal(centre.toPoint()),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+
+
+def test_clicking_the_context_ring_pins_the_card(window):
+    """悬停不弹；点一下圆环打开卡片，指针移开卡片还在，再点一下收起。"""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QEnterEvent
+
+    window.conversation.add_user("你好" * 40)
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.enterEvent(QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
+    assert not ring.popup.isVisible(), "悬停圆环不该直接弹出卡片"
+
+    _press(ring)
+    _release(ring)
+    assert ring.is_pinned()
+    assert ring.popup.isVisible()
+    ring.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert ring.popup.isVisible(), "点击打开后指针移开，卡片不该跟着收"
+
+    # 指针回来再走一次也不再影响它。
+    ring.enterEvent(QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
+    ring.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert ring.popup.isVisible()
+
+    # 再点一次收起，并撤掉全局过滤器。
+    _press(ring)
+    _release(ring)
+    assert not ring.is_pinned()
+    assert not ring.popup.isVisible()
+    assert not ring._click_away
+
+
+def test_pinned_context_card_closes_on_click_elsewhere(window):
+    """钉住的卡片"点外面就收"——不然它会一直压着对话区。"""
+    window.conversation.add_user("你好" * 40)
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    _release(ring)
+    assert ring.is_pinned() and ring.popup.isVisible()
+
+    # 点在圆环自己身上不算"外面"：先按不松，卡片得留着（否则连点两下会抖）。
+    _press(ring)
+    assert ring.popup.isVisible()
+    ring.hide_popup()
+
+    ring.show_popup()
+    _release(ring)
+    assert ring.popup.isVisible()
+    _press(window.input)                      # 点输入框 = 看完了
+    assert not ring.popup.isVisible()
+    assert not ring.is_pinned()
+
+
+def test_clicking_or_selecting_inside_the_pinned_context_card_keeps_it_open(window):
+    """卡片上的读数可以圈选；在卡面按一下不能把它当「点外面」收掉。
+
+    回归：卡片原先 `WA_TransparentForMouseEvents`，点卡面等于点下面的对话区，
+    钉住态的「点外面就收」过滤器立刻收卡——用户没法选中任何一行文字复制。
+    """
+    window.conversation.add_user("你好" * 40)
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    _release(ring)
+    popup = ring.popup
+    assert ring.is_pinned() and popup.isVisible()
+
+    selectable = Qt.TextInteractionFlag.TextSelectableByMouse
+    assert popup.usage.textInteractionFlags() & selectable
+    assert popup._fraction.textInteractionFlags() & selectable
+    assert all(w.textInteractionFlags() & selectable
+               for row in popup._row_widgets
+               for w in row.findChildren(type(popup.usage)))
+
+    _press(popup)
+    assert popup.isVisible(), "点卡面就把卡片收掉了"
+    assert ring.is_pinned()
+    row = popup._row_widgets[0]
+    _press(row)
+    assert popup.isVisible(), "点明细行就把卡片收掉了"
+    QTest.mouseClick(popup.usage, Qt.MouseButton.LeftButton)
+    assert popup.isVisible(), "点读数文字就把卡片收掉了"
+    row_label = row.findChild(type(popup.usage))
+    QTest.mouseClick(row_label, Qt.MouseButton.LeftButton)
+    assert popup.isVisible(), "点明细文字就把卡片收掉了"
+
+    # 真正拖拽划选卡片里的文字：能选中且不收卡。
+    from PySide6.QtGui import QMouseEvent
+    start = QPointF(2, popup.usage.height() / 2)
+    end = QPointF(max(10.0, popup.usage.width() - 2.0), popup.usage.height() / 2)
+    QApplication.sendEvent(popup.usage, QMouseEvent(
+        QEvent.Type.MouseButtonPress, start, popup.usage.mapToGlobal(start.toPoint()),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    QApplication.sendEvent(popup.usage, QMouseEvent(
+        QEvent.Type.MouseMove, end, popup.usage.mapToGlobal(end.toPoint()),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    QApplication.sendEvent(popup.usage, QMouseEvent(
+        QEvent.Type.MouseButtonRelease, end, popup.usage.mapToGlobal(end.toPoint()),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    assert popup.isVisible(), "划选文字时把卡片收掉了"
+    assert popup.usage.hasSelectedText() and popup.usage.selectedText()
+    ring.hide_popup()
+
+
+def test_pinned_context_card_closes_on_escape(window):
+    from PySide6.QtGui import QKeyEvent
+
+    window.conversation.add_user("你好" * 40)
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    _release(ring)
+    assert ring.popup.isVisible()
+
+    QApplication.sendEvent(window.input, QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    assert not ring.popup.isVisible()
+    assert not ring._click_away
+
+
+def test_refreshing_a_visible_card_keeps_its_rows(window):
+    """卡片已经显示时再刷一遍，明细行不能被挤没。
+
+    重建行时新行还"没 show"，布局量尺寸会把它们当隐藏控件跳过，`adjustSize()`
+    就把卡片压回只剩表头的高度，接着行才显示但卡片没长回去——用户截图里
+    "只有『上下文窗口』和条形图，下面几行不见了"就是这个。钉住那一下正好
+    走这条路径（悬停先弹出、点一下又刷新一次）。
+    """
+    window.conversation.add_user("你好" * 40)
+    window.total_input_tokens = 5000
+    window.cache_read_tokens = 3000
+    ring = window.context_ring
+    popup = ring.popup
+    ring.hide_popup()
+    ring.show_popup()
+    rows = len(popup._row_widgets)
+    tall = popup.height()
+    assert rows >= 2, rows
+
+    _release(ring)                      # 钉住 = 在卡片已可见时再 set_values 一次
+    assert ring.is_pinned()
+    assert len(popup._row_widgets) == rows
+    assert all(w.isVisible() for w in popup._row_widgets), "刷新后明细行不可见"
+    assert popup.height() >= tall - 1, (popup.height(), tall)
+    # 明细行的下沿必须落在卡片里；被裁掉时它们会排到卡片外。
+    lowest = max(w.geometry().bottom() for w in popup._row_widgets)
+    assert lowest <= popup.height(), (lowest, popup.height())
+    ring.hide_popup()
+
+
+def test_reopening_a_session_keeps_the_cache_block(window, tmp_path):
+    """重开旧会话时，卡片底部「缓存复用 / 非缓存输入」不能整块消失。
+
+    服务端上报的输入/缓存 token 本地算不出来，原先只存在窗口内存里：关掉
+    再打开同一个会话就归零，卡片只剩「已使用 X% + 四类明细」，用户看到的就是
+    「下面少了一块」。现在累计用量随会话保存，恢复时要读回来。
+    """
+    from codepulse import sessions as sessions_module
+    from codepulse.llm import Message
+
+    with sessions_module.Writer(str(tmp_path), "counted") as writer:
+        writer.append(Message(role="user", content="你好"))
+        writer.save_usage((861_600, 12_000, 119_400, 3_000))
+
+    _, restored = sessions_module.load_session(str(tmp_path), "counted")
+    assert restored.usage == (861_600, 12_000, 119_400, 3_000)
+
+    window.conversation = restored
+    (
+        window.total_input_tokens, window.total_output_tokens,
+        window.cache_read_tokens, window.cache_write_tokens,
+    ) = restored.usage
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    assert ring.popup._cache_widgets, "恢复后缓存区没有画出来"
+    assert [w.isVisible() for w in ring.popup._cache_widgets] == [True, True]
+    ring.hide_popup()
+
+
+def test_archived_usage_never_borrows_another_chat(window, monkeypatch):
+    """切会话时窗口还挂着上一个会话对象，不能把它的用量搬到新会话上。"""
+    from codepulse.conversation import Conversation
+    from codepulse.desktop.chat.desktop_conversations import _archived_usage
+
+    window.conversation.usage = (100, 10, 60, 5)
+    incoming = Conversation()
+    assert _archived_usage(window) == (100, 10, 60, 5)
+    assert _archived_usage(window, incoming) == (0, 0, 0, 0)
+
+
+def test_first_turn_records_usage_even_before_the_archive_exists(window):
+    """第一轮就要把累计用量记下来。
+
+    用量事件到达时档案往往还没建（writer 为 None），`save_usage` 只能静默
+    跳过；如果只在事件上记一笔，这一轮就永久丢了——用户重开会话看到的就是
+    「缓存区没了」。所以缺 writer 时先把会话存一次，再写统计。
+    """
+    from codepulse import sessions as sessions_module
+
+    window.conversation.add_user("你好" * 120)
+    window.total_input_tokens = 861_600
+    window.total_output_tokens = 12_000
+    window.cache_read_tokens = 119_400
+    window.cache_write_tokens = 3_000
+    # 模拟第一轮：用量到了，但档案还没建，控制器手里没有 writer。
+    window.session_controller.writer = None
+
+    window._persist_usage()
+
+    assert window.session_controller.writer is not None
+    _, restored = sessions_module.load_session(str(window.project), window.session_id)
+    assert restored.usage == (861_600, 12_000, 119_400, 3_000)
+
+
+def test_context_card_hides_cache_section_without_stats(window):
+    """没有服务端缓存读数时，不显示缓存分割线与占位提示行。"""
+    window.conversation.add_user("你好" * 200)
+    window.total_input_tokens = window.cache_read_tokens = 0
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    assert not ring.popup._cache_widgets
+    assert not ring.popup._cache_divider.isVisible()
+    assert not ring.popup._cache_bar.isVisible()
+    ring.hide_popup()
+
+
+def test_context_card_shows_the_compaction_count(window):
+    """标题右侧「已压缩 N 次」：压过才显示，次数直接读会话。
+
+    图一是没压缩过的样子（只有「上下文窗口」），图二是压缩过两次的样子。
+    """
+    window.conversation.add_user("你好" * 40)
+    ring = window.context_ring
+
+    ring.hide_popup()
+    ring.show_popup()
+    assert not ring.popup._compact_pill.isVisible(), "0 次不该出现胶囊"
+    assert ring.popup._compact_pill._text == ""
+
+    window.conversation.compactions = 2
+    ring.show_popup()
+    pill = ring.popup._compact_pill
+    assert pill.isVisible()
+    assert pill._text == "已压缩 2 次"
+    # 胶囊应该在标题同一行、靠右，不能把标题挤下去。
+    assert abs(pill.mapTo(ring.popup, pill.rect().center()).y()
+               - ring.popup._title.mapTo(ring.popup, ring.popup._title.rect().center()).y()) <= 3
+    assert pill.mapTo(ring.popup, pill.rect().topLeft()).x() > ring.popup._title.geometry().right()
+    ring.hide_popup()
+
+
+def test_reopening_a_session_keeps_the_compaction_count(window, tmp_path):
+    """重开旧会话时次数还在：它随会话旁挂统计落盘。"""
+    from codepulse import sessions as sessions_module
+    from codepulse.llm import Message
+
+    with sessions_module.Writer(str(tmp_path), "compacted") as writer:
+        writer.append(Message(role="user", content="你好"))
+        writer.save_usage((861_600, 12_000, 119_400, 3_000))
+        writer.save_compactions(3)
+
+    _, restored = sessions_module.load_session(str(tmp_path), "compacted")
+    window.conversation = restored
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    assert ring.popup._compact_pill._text == "已压缩 3 次"
+    ring.hide_popup()
+
+
+def test_compaction_finish_repaints_an_open_card(window):
+    """压缩完成时卡片正开着，次数要当场变——不能等用户重新悬停才刷新。"""
+    from codepulse.compact.manager import CompactEvent
+
+    window.conversation.add_user("你好" * 40)
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    assert not ring.popup._compact_pill.isVisible()
+
+    # ContextManager 在真压缩成功时累加，界面只负责显示。
+    window.conversation.compactions += 1
+    window._show_compact(CompactEvent("auto", "after", 120_000, 24_000))
+
+    assert ring.popup.isVisible()
+    assert ring.popup._compact_pill._text == "已压缩 1 次"
+    ring.hide_popup()
+
+
+def test_compaction_count_is_persisted_even_without_usage(window):
+    """只有压缩次数、还没有服务端用量时也要落盘（别被「用量全 0」一并跳过）。"""
+    from codepulse import sessions as sessions_module
+
+    window.conversation.add_user("你好" * 120)
+    window.conversation.compactions = 2
+    window.total_input_tokens = window.cache_read_tokens = 0
+
+    window._persist_usage()
+
+    _, restored = sessions_module.load_session(str(window.project), window.session_id)
+    assert restored.compactions == 2
+
+
+def test_compaction_pill_wraps_its_text_evenly(window):
+    """胶囊高度按字形高度算，不按行盒：行盒给西文下伸留的空间会让中文上下留白不均。"""
+    window.conversation.add_user("你好" * 40)
+    window.conversation.compactions = 12
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    pill = ring.popup._compact_pill
+    metrics, ink = pill._ink()
+    assert pill._text == "已压缩 12 次"
+    assert pill.height() == int(ink.height() + 0.5) + pill.PAD_Y * 2
+    assert pill.height() < metrics.height() + pill.PAD_Y * 2, "又按行盒撑高了"
+    ring.hide_popup()
+
+
+def test_metric_swatches_sit_on_whole_pixels():
+    """指标行的小色块：偶数边长 + 按物理像素取整 + 居中，放大看不能一边圆一边方。
+
+    之前边长 9 逻辑像素，150% 缩放下是 13.5 物理像素——四条边各吃掉半颗，取整
+    方向还不一致，用户放大截图看到的就是「左上角圆、右下角发方」。
+    """
+    from codepulse.desktop.shell.desktop_panels import _Swatch
+
+    assert _Swatch.SIZE % 2 == 0, "奇数边长在 150% 缩放下一定落在半颗物理像素上"
+
+    for dot in (False, True):
+        swatch = _Swatch("#5B8DEF", dot=dot)
+        swatch.show()
+        QTest.qWait(0)
+        rect = swatch._shape_rect()
+        assert abs(rect.left() - (swatch.width() - rect.right())) < 1e-6, "左右留白不等"
+        assert abs(rect.top() - (swatch.height() - rect.bottom())) < 1e-6, "上下留白不等"
+
+        image = swatch.grab().toImage()
+        rows = [[image.pixelColor(x, y).alpha() for x in range(image.width())]
+                for y in range(image.height())]
+        columns = [sum(row[x] for row in rows) for x in range(image.width())]
+        lines = [sum(row) for row in rows]
+        swatch.close()
+        # 左右 / 上下各自的覆盖量必须镜像相等。光栅化本身带 0.2% 量级的量化
+        # 噪声（实测 ≤2/255 每像素），但「半颗像素错位」是整像素级的：首末两列
+        # 会差出几十个单位，所以卡 12 这条线能可靠区分。
+        for source, label in ((columns, "左右"), (lines, "上下")):
+            drift = max(abs(a - b) for a, b in zip(source, source[::-1]))
+            assert drift <= 12, f"{label}不对称（dot={dot}，差 {drift}/255）：半颗像素错位"

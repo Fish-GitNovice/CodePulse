@@ -4883,8 +4883,41 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         ring = getattr(self, "context_ring", None)
         if ring is not None:
             ring.refresh()
+        self._persist_usage()
         if not self.busy:
             self._set_status("")
+
+    def _persist_usage(self):
+        """把服务端上报的累计用量与压缩次数记进会话，重开时卡片还是完整的。
+
+        以前用量只活在窗口内存里：关掉再打开旧会话，卡片底部「缓存复用 / 非缓存
+        输入」整块消失（上面的百分比是本地估算，照样显示），看起来像缺了一截。
+        压缩次数的道理一样——「已压缩 N 次」得跟着会话走，否则重开就变回 0。
+
+        调用点有三处：用量事件到达、一轮结束、窗口关闭前。只挂在事件上的话，
+        第一轮的用量会永久丢掉——那一刻档案还没建，`save_usage` 手里没有
+        writer，只能静默跳过；而后面未必再来一条事件。所以这里在缺 writer 时
+        先把会话存一次（只有「本轮是第一次落盘」时才会真的去建，之后都是
+        现成的 writer，不产生额外 IO）。
+        """
+        controller = getattr(self, "session_controller", None)
+        if controller is None or controller.conversation is not self.conversation:
+            return
+        usage = (self.total_input_tokens, self.total_output_tokens,
+                 self.cache_read_tokens, self.cache_write_tokens)
+        compactions = max(0, int(getattr(self.conversation, "compactions", 0) or 0))
+        if not any(usage) and not compactions:
+            return
+        if controller.writer is None and controller.session_id is not None:
+            try:
+                controller.save()
+            except Exception:
+                logging.getLogger(__name__).debug("会话落盘失败，累计用量随之跳过", exc_info=True)
+                return
+        controller.save_stats(
+            usage=usage if any(usage) else None,
+            compactions=compactions if compactions else None,
+        )
 
     def _show_compact(self, compact):
         phase = getattr(compact, "phase", "")
@@ -4896,6 +4929,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         elif phase == "after":
             self._stage_status("等待模型响应")
             self._refresh_usage()
+            # 卡片正开着就当场重画：压缩刚发生，标题右侧的次数和上面的用量都变了，
+            # 等用户重新悬停才更新会让人以为没压成功。
+            ring = getattr(self, "context_ring", None)
+            if ring is not None and ring.popup.isVisible():
+                ring.show_popup()
             self._notice(f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens")
         elif phase == "failed":
             self._stage_status("正在检查上下文预算")
@@ -6181,6 +6219,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         if save:
             self.session_controller.save()
+            # 切项目/关会话前把累计用量一并落盘：它不在消息流里，
+            # `save()` 只写消息，不带这两个服务端读数。
+            self._persist_usage()
         if hasattr(self, "conversation_view"):
             self.conversation_view.remember_current_state()
         self.project_registry.remember(self.project, ProjectView(
@@ -6469,6 +6510,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 run.thread.join(timeout=3.0)
         # 退出前把没开始对话的「新任务」清掉——下次启动不该恢复出一条空会话。
         self._discard_blank_session()
+        # 关窗前再记一次累计用量：本轮可能是被直接关掉的（没走到 Finished），
+        # 而缓存区读数是重开会话时唯一无法本地重算的东西。
+        self._persist_usage()
         self._remember_project_view()
         navigation = getattr(self, "sidebar_navigation", None)
         if navigation is not None:

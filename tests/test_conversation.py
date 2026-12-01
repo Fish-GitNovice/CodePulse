@@ -136,3 +136,33 @@ def test_units_hit_does_not_rescan_a_long_history():
     for _ in range(200):
         assert c.estimate_tokens() == total
     assert perf_counter() - started < 0.2
+
+
+def test_unit_breakdown_matches_units_and_single_source():
+    """四类拆分与总量同口径（含 thinking+signature、每图预留、工具参数 JSON）。"""
+    from codepulse.llm import ImageBlock
+
+    c = Conversation()
+    c.add_user("问题" * 50, images=[ImageBlock("image/png", "AAAA", "p.png")])
+    c.add_assistant("回答", tool_uses=[ToolUseBlock("t1", "write", {"path": "a.txt"})],
+                    thinking_blocks=[ThinkingBlock("想法", "sig")])
+    c.add_tool_result("t1", "结果")
+    text, thinking, tool, attach = c.unit_breakdown()
+    assert thinking > 0 and tool > 0 and attach >= 1_500
+    assert text + thinking + tool + attach == c.units()
+    # 与 units() 共用缓存：追加后增量可见，不必重扫
+    c.add_user("补充")
+    text2, _t2, _tl2, _a2 = c.unit_breakdown()
+    assert text2 > text
+
+
+def test_unit_breakdown_response_items_do_not_inflate_parts():
+    """response_items 只参与总量取 max（协议载荷），不进四类分项。"""
+    from codepulse.conversation import text_units
+
+    c = Conversation()
+    c.add_assistant("正文", response_items=[{"type": "message", "content": "很长" * 200}])
+    units = c.units()
+    text, _thinking, _tool, _attach = c.unit_breakdown()
+    assert text == text_units("正文")
+    assert units >= text

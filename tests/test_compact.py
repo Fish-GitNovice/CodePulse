@@ -99,3 +99,36 @@ def test_read_cache_can_be_cleared_after_compaction(tmp_path):
         assert third.code != "already_read" and "x = 1" in third.content
 
     asyncio.run(check())
+
+
+def test_successful_compaction_counts_once(tmp_path):
+    """真压缩成功才计一次：卡片标题的「已压缩 N 次」读的就是这个数。"""
+    provider = SummaryProvider()
+    runtime = new_session_runtime(tmp_path)
+    conversation = Conversation()
+    for index in range(20):
+        conversation.add_user(f"旧输入 {index}：" + "u" * 6000)
+    conversation.add_user("任务目标")
+    assert conversation.compactions == 0
+
+    async def run():
+        manager = ContextManager(provider, runtime)
+        assert await manager.acompact(conversation, []) is True
+
+    asyncio.run(run())
+    assert conversation.compactions == 1
+
+
+def test_abandoned_compaction_is_not_counted(tmp_path):
+    """没有可压缩的更早历史时不算压过——否则次数会凭空涨。"""
+    provider = SummaryProvider()
+    runtime = new_session_runtime(tmp_path)
+    conversation = Conversation()
+    conversation.add_user("只有这一句，没有更早的历史")
+
+    async def run():
+        manager = ContextManager(provider, runtime)
+        assert await manager.acompact(conversation, []) is False
+
+    asyncio.run(run())
+    assert conversation.compactions == 0

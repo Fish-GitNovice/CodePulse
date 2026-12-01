@@ -6,6 +6,7 @@ import would be circular.
 """
 from __future__ import annotations
 
+import math
 import weakref
 from dataclasses import replace
 from pathlib import Path
@@ -149,52 +150,183 @@ class _SegmentedBar(QWidget):
                 x += draw_w
 
 
+class _Swatch(QWidget):
+    """指标行前的小色块：抗锯齿自绘，不用 QFrame + 样式表。
+
+    `border-radius` 走控件样式渲染，不做抗锯齿：小方块在 150% 缩放下四个角会
+    毛成台阶，圆点把半径写成 4（差半个像素）也还是方角。自绘之后方角与正圆都由
+    QPainter 平滑输出，浅色 / 深色两套主题共用同一套几何。
+
+    两道细节都是为了「放大看也干净」：
+
+    - 边长取 **10 逻辑像素**（偶数）：1 / 1.5 / 2 倍缩放下物理像素都是整数，
+      不会出现半颗像素——那正是「一边圆、一边方」的来源。
+    - 方形不用 `drawRoundedRect`，用超椭圆（squircle）：它从直边到拐角是连续
+      曲率，圆弧拼接在 10px 见方时能明显看出一道「折」。
+    """
+
+    SIZE = 10
+    #: 超椭圆阶数。2 是椭圆，越大越方；4 是 iOS 图标那一档的曲率。
+    SQUIRCLE_POWER = 4.0
+    #: 采样点数。10 逻辑像素的块每段折线不到 0.4 物理像素，抗锯齿后与真曲线无差。
+    _SQUIRCLE_STEPS = 64
+
+    def __init__(self, colour: str, *, dot: bool = False, parent=None):
+        super().__init__(parent)
+        self._colour = QColor(colour)
+        self._dot = dot
+        self._path: tuple[tuple[float, float, float], QPainterPath] | None = None
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        # 只画色块本身，其余像素留给卡片底色，不要系统先刷一层。
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+
+    def _shape_rect(self) -> QRectF:
+        """把色块吸附到整数物理像素上，并在控件里居中。
+
+        控件宽高按逻辑像素给，150% 缩放下 10 逻辑 = 15 物理像素，边缘正好压在
+        像素边界之间：四条边各吃到半颗像素，而且取整方向不一致时就成了「左上圆、
+        右下偏方」。这里按物理像素取整、优先取偶数边长（圆心落在像素格点上，
+        上下左右的抗锯齿完全对称）。
+        """
+        dpr = self.devicePixelRatioF() or 1.0
+        side_px = int(self.width() * dpr + 1e-6)
+        if side_px % 2:
+            side_px -= 1
+        side = max(1, side_px) / dpr
+        return QRectF((self.width() - side) / 2.0, (self.height() - side) / 2.0, side, side)
+
+    def _squircle(self, rect: QRectF) -> QPainterPath:
+        """超椭圆路径（按控件尺寸缓存，重绘不重算）。"""
+        key = (round(rect.x(), 3), round(rect.y(), 3), round(rect.width(), 3))
+        if self._path is not None and self._path[0] == key:
+            return self._path[1]
+        centre = rect.center()
+        half = rect.width() / 2.0
+        power = 2.0 / self.SQUIRCLE_POWER
+        path = QPainterPath()
+        for i in range(self._SQUIRCLE_STEPS):
+            theta = 2.0 * math.pi * i / self._SQUIRCLE_STEPS
+            cos_t, sin_t = math.cos(theta), math.sin(theta)
+            x = centre.x() + half * math.copysign(abs(cos_t) ** power, cos_t)
+            y = centre.y() + half * math.copysign(abs(sin_t) ** power, sin_t)
+            if i == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
+        path.closeSubpath()
+        self._path = (key, path)
+        return path
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._colour)
+            rect = self._shape_rect()
+            if self._dot:
+                painter.drawEllipse(rect)
+            else:
+                painter.drawPath(self._squircle(rect))
+
+
+class _CountPill(QWidget):
+    """标题行右侧的小胶囊：「已压缩 2 次」。
+
+    自绘而不是 `QLabel` + 样式表：`border-radius` 走控件样式渲染不做抗锯齿，
+    这一档小胶囊在 150% 缩放下上下两端会毛。底色取 `composer_hover`（和输入栏
+    模型 / 权限胶囊同一档灰），文字用 `muted`——它是读数，不该跟标题抢注意力。
+    """
+
+    PAD_X = 8
+    PAD_Y = 3
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._text = ""
+        self._font = typography.control_font(11)
+        # 纯展示：按压该落到卡片上（卡面要能圈选、也不该被这枚小胶囊挡住）。
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.hide()
+
+    def _ink(self):
+        """字形外接框（相对基线）。度量交给同一个 font metrics，不手写魔数。"""
+        metrics = QFontMetricsF(self._font, self)
+        ink = metrics.tightBoundingRect(self._text)
+        return metrics, ink if not ink.isEmpty() else metrics.boundingRect(self._text)
+
+    def set_count(self, count: int) -> None:
+        """次数为 0 时整枚胶囊不出现（图一那种「没压缩过」的状态）。"""
+        text = f"已压缩 {count} 次" if count > 0 else ""
+        if text == self._text:
+            return
+        self._text = text
+        if not text:
+            self.hide()
+            return
+        metrics, ink = self._ink()
+        # 高度按「字形高度 + 上下等距内边距」算，不用行盒高度：行盒给西文下伸留的
+        # 空间会把胶囊撑高，中文就只有上半段空、下半段挤，看着没对齐。
+        self.setFixedSize(
+            int(metrics.horizontalAdvance(text) + 0.5) + self.PAD_X * 2,
+            int(ink.height() + 0.5) + self.PAD_Y * 2,
+        )
+        self.show()
+
+    def paintEvent(self, event):
+        if not self._text:
+            return
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color("composer_hover"))
+            radius = self.height() / 2.0
+            # 纯填充不做半像素内缩：内缩在 150% 缩放下会被取整成「上边多、下边少」
+            # 的 1px 偏移，胶囊就比左侧标题高一线。
+            painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
+            painter.setFont(self._font)
+            painter.setPen(theme.token_color("muted"))
+            metrics, ink = self._ink()
+            # 基线定位：让字形墨迹（不是行盒）落在胶囊的正中。
+            baseline = self.height() / 2.0 - (ink.top() + ink.bottom()) / 2.0
+            painter.drawText(QPointF((self.width() - metrics.horizontalAdvance(self._text)) / 2.0, baseline),
+                             self._text)
+
+
 def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tuple[str, int, str, bool]], list[tuple[str, int, str]]]:
-    """按 CodePulse 真实 Message 结构与缓存统计拆分上下文窗口构成。"""
+    """上下文窗口构成拆分：四类历史单位按占比分摊真实用量。
+
+    「已使用」取自上一轮真实 usage 锚点；四类单位取自
+    Conversation.unit_breakdown()，按占比把 used 分摊到四类（最大余数法
+    找零，行数据仍可加总对账）。系统提示与工具定义在桌面端拿不到可靠的
+    实测口径，不单列——与其常驻一行 0，不如不占这一行。
+    """
     conversation = getattr(window, "conversation", None)
-    history = getattr(conversation, "history", None) or []
-    text_u = 0
-    thinking_u = 0
-    tool_u = 0
-    attach_u = 0
-    if history:
+    text_u = thinking_u = tool_u = attach_u = 0
+    if conversation is not None and getattr(conversation, "history", None):
         try:
-            import json
-            from codepulse.conversation import text_units
-            for msg in history:
-                text_u += text_units(getattr(msg, "content", "") or "")
-                attach_u += text_units(getattr(msg, "attachment_context", "") or "")
-                attach_u += len(getattr(msg, "images", None) or ()) * 1_500
-                for tu in getattr(msg, "tool_uses", None) or ():
-                    tool_u += text_units(json.dumps(getattr(tu, "input", {}), ensure_ascii=False))
-                for tr in getattr(msg, "tool_results", None) or ():
-                    tool_u += text_units(getattr(tr, "content", "") or "") + (1_500 if getattr(tr, "image", None) else 0)
-                for tb in getattr(msg, "thinking_blocks", None) or ():
-                    thinking_u += text_units(getattr(tb, "thinking", "") or "") + text_units(getattr(tb, "signature", "") or "")
+            text_u, thinking_u, tool_u, attach_u = conversation.unit_breakdown()
         except Exception:
+            # 拆不出来时按“全部是正文”兜底，弹层宁可失真也不留空白。
             text_u = used
 
-    anchor_overhead = max(0, int(getattr(conversation, "_anchor_overhead_tokens", 0) or 0))
-    parts_sum = text_u + thinking_u + tool_u + attach_u + anchor_overhead
+    parts_sum = text_u + thinking_u + tool_u + attach_u
 
     if used <= 0:
-        text_t = thinking_t = tool_t = attach_t = overhead_t = 0
-    elif parts_sum <= 0:
         text_t = thinking_t = tool_t = attach_t = 0
-        overhead_t = used
-    elif parts_sum > used:
-        scale = used / parts_sum
-        text_t = round(text_u * scale)
-        thinking_t = round(thinking_u * scale)
-        tool_t = round(tool_u * scale)
-        attach_t = round(attach_u * scale)
-        overhead_t = max(0, used - text_t - thinking_t - tool_t - attach_t)
+    elif parts_sum <= 0:
+        # 拆不出来时按“全部是正文”兜底，弹层宁可失真也不留空白。
+        text_t, thinking_t, tool_t, attach_t = used, 0, 0, 0
     else:
-        text_t = text_u
-        thinking_t = thinking_u
-        tool_t = tool_u
-        attach_t = attach_u
-        overhead_t = max(0, used - (text_u + thinking_u + tool_u + attach_u))
+        scale = used / parts_sum
+        shares = [text_u * scale, thinking_u * scale, tool_u * scale, attach_u * scale]
+        floored = [int(v) for v in shares]
+        # 最大余数法找零，四类加起来正好等于真实用量。
+        order = sorted(range(4), key=lambda i: shares[i] - floored[i], reverse=True)
+        for i in order[:used - sum(floored)]:
+            floored[i] += 1
+        text_t, thinking_t, tool_t, attach_t = floored
 
     remaining = max(0, window_tokens - used)
     rows: list[tuple[str, int, str, bool]] = [
@@ -202,7 +334,6 @@ def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tupl
         ("思考过程", thinking_t, "#9B7EDE", False),
         ("工具调用与结果", tool_t, "#E69B5C", False),
         ("附件与图片", attach_t, "#56B89A", False),
-        ("系统提示与工具定义", overhead_t, "#7E8A9A", False),
         ("剩余空间", remaining, "", True),
     ]
 
@@ -218,7 +349,11 @@ def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tupl
 
 
 class ContextPopup(QWidget):
-    """上下文窗口分解浮层卡片（对标现代上下文明细视图）。"""
+    """上下文窗口分解浮层卡片（对标现代上下文明细视图）。
+
+    卡片自己接住鼠标：读数可圈选复制，点在卡面上不会收起；只有点外面、
+    按 Esc 或再点一次圆环才收。
+    """
 
     RADIUS = 14
     TAIL = 0
@@ -226,7 +361,10 @@ class ContextPopup(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        # 卡片是「可读、可圈选」的：鼠标事件必须落在卡面上，文字才能选中复制。
+        # 以前这里设了 `WA_TransparentForMouseEvents`，点卡片的那一下会穿透到
+        # 下面的对话区，钉住态的应用级过滤器把它当「点外面」直接收掉——用户
+        # 看到的就是「点弹窗，弹窗消失」。
         self.setVisible(False)
         self._tip_x = 0
         self.setFixedWidth(self.CARD_WIDTH)
@@ -235,8 +373,16 @@ class ContextPopup(QWidget):
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
         self._title = QLabel("上下文窗口", self)
-        root.addWidget(self._title)
+        #: 标题右侧的「已压缩 N 次」；没压缩过就不显示。
+        self._compact_pill = _CountPill(self)
+        title_row.addWidget(self._title)
+        title_row.addStretch(1)
+        title_row.addWidget(self._compact_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(title_row)
 
         summary = QHBoxLayout()
         summary.setContentsMargins(0, 0, 0, 0)
@@ -272,6 +418,14 @@ class ContextPopup(QWidget):
         self._row_widgets: list[QWidget] = []
         self._cache_widgets: list[QWidget] = []
         self._sync_ink()
+        for label in (self._title, self.usage, self._fraction):
+            self._selectable(label)
+
+    @staticmethod
+    def _selectable(label: QLabel) -> QLabel:
+        """让卡片上的读数能像普通文本一样圈选复制。"""
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        return label
 
     def _clear_box(self, box: QVBoxLayout, store: list[QWidget]) -> None:
         while store:
@@ -289,14 +443,9 @@ class ContextPopup(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        swatch = QFrame(row)
-        swatch.setFixedSize(9, 9)
-        radius = 4 if dot_round else 2
-        if is_remaining:
-            bg = "#34343A" if theme.is_dark() else "#E4E4E7"
-            swatch.setStyleSheet(f"background:{bg}; border:none; border-radius:{radius}px;")
-        else:
-            swatch.setStyleSheet(f"background:{colour}; border:none; border-radius:{radius}px;")
+        swatch = _Swatch("#34343A" if (is_remaining and theme.is_dark()) else
+                         ("#E4E4E7" if is_remaining else colour),
+                         dot=dot_round, parent=row)
         layout.addWidget(swatch, 0, Qt.AlignmentFlag.AlignVCenter)
 
         ink = theme.token("ink")
@@ -305,27 +454,30 @@ class ContextPopup(QWidget):
 
         lbl = QLabel(name, row)
         lbl.setStyleSheet(f"background:transparent; border:none; color:{ink}; font-size:12.5px; font-weight:400; font-family:{font_css};")
-        layout.addWidget(lbl, 1)
+        layout.addWidget(self._selectable(lbl), 1)
 
         if show_tokens:
             tok = QLabel(_format_compact_tokens(tokens), row)
             tok.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             tok.setStyleSheet(f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:400; font-family:{font_css};")
-            layout.addWidget(tok)
+            layout.addWidget(self._selectable(tok))
 
         pct_lbl = QLabel(f"{pct:.1f}%", row)
         pct_lbl.setFixedWidth(44)
         pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         pct_lbl.setStyleSheet(f"background:transparent; border:none; color:{ink}; font-size:12px; font-weight:500; font-family:{font_css};")
-        layout.addWidget(pct_lbl)
+        layout.addWidget(self._selectable(pct_lbl))
         return row
 
     def set_values(self, used: int, window_tokens: int, threshold: int, hit: int,
-                   show_usage: bool = True, *, breakdown=None, cache_stats=None) -> None:
+                   show_usage: bool = True, *, breakdown=None, cache_stats=None,
+                   compactions: int = 0) -> None:
         used = max(0, int(used))
         window_tokens = max(1, int(window_tokens))
         percent = used / window_tokens * 100
         self._sync_ink()
+        # 次数即本会话真正生效过的压缩次数（见 ContextManager.acompact）。
+        self._compact_pill.set_count(int(compactions or 0))
 
         if used <= 0:
             self.usage.setText("上下文尚未使用")
@@ -346,6 +498,9 @@ class ContextPopup(QWidget):
         self._clear_box(self._rows_box, self._row_widgets)
         segments: list[tuple[float, QColor]] = []
         for name, tokens, colour, is_rem in breakdown:
+            if not is_rem and tokens <= 0:
+                # 0 的分类行跟它的色块一样不出现——常驻一行“0 0.0%”没有信息量。
+                continue
             pct = tokens / window_tokens * 100
             if not is_rem and tokens > 0:
                 segments.append((tokens / window_tokens, QColor(colour)))
@@ -370,6 +525,24 @@ class ContextPopup(QWidget):
                 self._cache_widgets.append(w)
             self._cache_bar.set_segments(c_segs)
 
+        self._relayout_after_rebuild()
+
+    def _relayout_after_rebuild(self) -> None:
+        """重建行之后先让新行真正「可见」，再量卡片尺寸。
+
+        卡片可以在**已经可见**的状态下被刷新（钉住后再次悬停、换模型、
+        会话切回来）：这时新建的行还是"刚挂上布局、尚未 show"的控件，
+        布局量尺寸会把它们当隐藏控件跳过，`adjustSize()` 于是把卡片压回
+        只剩表头的高度——接着行才被显示出来，但卡片没再长回去，明细就整片
+        被裁掉。表现是"只有『上下文窗口』和条形图，下面几行不见了"，而且
+        上一帧更高的卡片残影还留在屏幕上。所以顺序固定成：
+        show 新行 → 激活布局 → 再 adjustSize。
+        """
+        for widget in (*self._row_widgets, *self._cache_widgets):
+            widget.show()
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
         self.adjustSize()
 
     def show_at(self, anchor: QPoint) -> None:
@@ -402,6 +575,26 @@ class ContextPopup(QWidget):
             f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:400; font-family:{font_css};"
         )
         self._cache_divider.setStyleSheet(f"background:{border}; border:none;")
+        # 胶囊的底色 / 字色在 paintEvent 里按 token 取，换主题后重画一次即可。
+        self._compact_pill.update()
+
+    def mousePressEvent(self, event):
+        """卡面自己吃掉左键，空白处也不让点击穿透到下面的对话区。
+
+        文字标签各自可圈选、会处理落在字上的按下；这里兜住标签之间的间距、
+        色块和进度条。以前卡片对鼠标完全穿透，点在卡上的任何位置都会落到
+        对话区，被钉住态的「点外面就收」过滤器当成外部点击。
+        """
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -441,7 +634,8 @@ def _card_label(size: int, colour: str) -> QLabel:
 
 
 class ContextRing(QWidget):
-    """Small context ring next to the model selector; hover shows the card."""
+    """Small context ring next to the model selector; hover only highlights the
+    capsule, clicking opens the interactive breakdown card."""
 
     DIAMETER = 22
     STROKE = 2.8
@@ -456,8 +650,13 @@ class ContextRing(QWidget):
         self._text_ref = None
         #: 上一次称读数时用的那个会话对象（弱引用，不比 id，避免 id 复用误判）。
         self._conversation_ref = None
+        #: 点过之后卡片被「钉住」：鼠标松开、指针移开都不收，再点一次才收。
+        self._pinned = False
+        #: 钉住期间才挂的应用级收卡过滤器（见 `_arm_click_away`）。
+        self._click_away = False
         self.setFixedSize(self.DIAMETER, self.DIAMETER)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
+        # 这枚胶囊现在点了有反应，指针给手形；箭头会让人以为它只是个读数。
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popup = ContextPopup(self.app_window)
         self.refresh()
 
@@ -601,8 +800,9 @@ class ContextRing(QWidget):
             hovered = self.underMouse()
             if text and hovered:
                 painter.setPen(Qt.PenStyle.NoPen)
-                pill_bg = QColor(255, 255, 255, 20) if dark else QColor(0, 0, 0, 14)
-                painter.setBrush(pill_bg)
+                # 和模型 / 权限胶囊同一档底色（`composer_hover`）：输入栏里所有
+                # 小胶囊悬停时必须是一模一样的灰，否则并排看会像两套控件。
+                painter.setBrush(theme.token_color("composer_hover"))
                 painter.drawRoundedRect(QRectF(self.rect()), self.height() / 2.0, self.height() / 2.0)
             rect, stroke = self._ring_geometry()
             track_color = QColor(255, 255, 255, 42 if not hovered else 56) if dark else QColor(0, 0, 0, 34 if not hovered else 46)
@@ -626,9 +826,9 @@ class ContextRing(QWidget):
                 text_rect = QRectF(rect.right() + 7.0, 0.0, self.width() - rect.right() - 10.0, float(self.height()))
                 painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
 
-    # ── 悬停卡片 ──────────────────────────────────────────────
+    # ── 点击弹窗 ────────────────────────────────────────────────
     def show_popup(self):
-        """悬停圆环弹上下文窗口分解卡片；空会话不弹。"""
+        """点击圆环弹上下文窗口分解卡片；空会话不弹。"""
         from codepulse.desktop.theme.desktop_tooltip import hide_active_tooltip
         hide_active_tooltip()
         self.refresh()
@@ -641,26 +841,120 @@ class ContextRing(QWidget):
             getattr(self.app_window, "show_usage", True),
             breakdown=breakdown,
             cache_stats=cache_stats,
+            compactions=getattr(self.app_window.conversation, "compactions", 0),
         )
         self.popup.show_at(self.mapTo(
             self.app_window,
             QPoint(self.width() // 2, 0),
         ))
+        if self._pinned:
+            # 只有真钉住才挂应用级过滤器：纯悬停预览一律不碰全局事件流，
+            # 免得每次划过输入栏都多一道派发开销。
+            self._arm_click_away()
 
     def hide_popup(self):
+        # 任何一次收起都撤销「钉住」，否则下一次悬停离开会被残留的钉住状态挡住。
+        self._pinned = False
+        self._disarm_click_away()
         rect = self.popup.geometry()
         self.popup.hide()
         parent = self.popup.parentWidget()
         if parent is not None:
             parent.update(rect)
 
-    def enterEvent(self, event):
+    def pin_popup(self) -> None:
+        """点一下圆环 = 钉住卡片；再点一下收起。
+
+        结算放在**松开**而不是按下：连点两下时系统把第二下发成
+        ``MouseButtonDblClick``（没有配对的 press），按 release 结算才不会漏掉
+        那一下，也不会出现"按下收起、松开又打开"的抖动。
+        """
+        if self._pinned:
+            self.hide_popup()
+            return
+        self._pinned = True
         self.show_popup()
+
+    def is_pinned(self) -> bool:
+        return self._pinned
+
+    def _arm_click_away(self) -> None:
+        if self._click_away:
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._click_away = True
+
+    def _disarm_click_away(self) -> None:
+        if not self._click_away:
+            return
+        self._click_away = False
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
+    def _owns_press(self, watched, event) -> bool:
+        """这一下按压算不算「点在圆环或卡片自己身上」。
+
+        圆环不接管按下（`mousePressEvent` 走默认实现 = 忽略），事件会继续冒泡
+        给 composer，于是应用级过滤器**同一次按下要看好几遍**：第一遍
+        ``watched`` 就是圆环，之后换成 composer。所以除了认祖先链，还要按落点
+        认一次——否则「再点一下收起」会在按下那一刻就被当成点外面收掉。
+
+        卡片现在会接住鼠标（文字要能圈选），祖先链已经能认出它；落点再兜一层，
+        避免任何穿透式派发的按压被误判成外部点击，把正在看/选字的卡片收掉。
+        """
+        widget = watched if isinstance(watched, QWidget) else None
+        while widget is not None:
+            if widget is self or widget is self.popup:
+                return True
+            widget = widget.parentWidget()
+        position = getattr(event, "globalPosition", None)
+        if not callable(position):
+            return False
+        point = position().toPoint()
+        if self.rect().contains(self.mapFromGlobal(point)):
+            return True
+        popup = self.popup
+        return popup.isVisible() and popup.rect().contains(popup.mapFromGlobal(point))
+
+    def eventFilter(self, watched, event):
+        """钉住期间的收卡手势：点别处、按 Esc、滚走都算"看完了"。"""
+        etype = event.type()
+        if etype in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            if not self._owns_press(watched, event):
+                self.hide_popup()
+        elif etype == QEvent.Type.Wheel:
+            # 面板不会跟着内容滚动，用户一滚就已经在看别处了。
+            if not self._owns_press(watched, event):
+                self.hide_popup()
+        elif etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            # 不吞这一下：Esc 该继续被输入框之类的控件处理。
+            self.hide_popup()
+        return super().eventFilter(watched, event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
+            self.pin_popup()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def enterEvent(self, event):
+        # 悬停只高亮胶囊本身，不自动弹出卡片；只有点击才打开交互式弹窗。
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        self.hide_popup()
+        # 卡片仅由点击打开，指针移出胶囊只还原悬停态，不收起已打开的弹窗。
         self.update()
         super().leaveEvent(event)
 
@@ -669,7 +963,10 @@ class ContextRing(QWidget):
         super().hideEvent(event)
 
     def moveEvent(self, event):
-        self.hide_popup()
+        # 胶囊宽度变化（如 refresh 后从圆环变宽成百分比胶囊）或窗口缩放会触发
+        # 布局重排并派发 moveEvent：弹窗若正开着应重新对齐锚点，而不是把它藏掉。
+        if self.popup.isVisible():
+            self.popup.show_at(self.mapTo(self.app_window, QPoint(self.width() // 2, 0)))
         super().moveEvent(event)
 
     def event(self, event):

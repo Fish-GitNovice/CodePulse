@@ -1825,6 +1825,9 @@ class CodePulseApp(SessionHost, App):
 
     def _persist_replacement(self, messages) -> None:
         self._ensure_writer().replace_all(messages)
+        # 压缩替换历史后顺手把次数记上：次数只在真压缩时由 ContextManager 累加，
+        # 这里幂等写一次，重开这个会话「已压缩 N 次」还在。
+        self.session_controller.save_compactions(getattr(self.conversation, "compactions", 0))
 
     def _reset_session_state(self) -> None:
         """清空/新会话后重置落盘身份，下一条消息开启全新会话。"""

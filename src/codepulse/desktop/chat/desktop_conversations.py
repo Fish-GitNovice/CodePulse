@@ -114,6 +114,24 @@ def count_user_turns(history, end: int) -> int:
     )
 
 
+def _archived_usage(window, conversation=None) -> tuple[int, int, int, int]:
+    """本会话档案里记着的累计用量，恢复窗口计数时用。
+
+    服务端上报的输入/缓存 token 本地算不出来，只存在窗口字段里。以前每次
+    重开旧会话都把它清零，上下文卡片底部那一整块「缓存复用 / 非缓存输入」
+    就跟着消失（上面的百分比是本地估算的，照样有值），看起来像卡片缺了一截。
+
+    ``conversation`` 要显式传：切会话时窗口还没换上新的会话对象，按
+    ``window.conversation`` 取会拿到上一个会话的读数。
+    """
+    target = conversation if conversation is not None else getattr(window, "conversation", None)
+    usage = getattr(target, "usage", None)
+    if isinstance(usage, tuple) and len(usage) == 4 and all(
+            isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in usage):
+        return usage
+    return (0, 0, 0, 0)
+
+
 class _SessionLoadBridge(QObject):
     """Carry one background archive read back onto the GUI thread.
 
@@ -339,7 +357,7 @@ class DesktopConversationView:
             w._attached_files = dict(state.files)
             w._attached_images = dict(state.images)
             (w.total_input_tokens, w.total_output_tokens,
-             w.cache_read_tokens, w.cache_write_tokens) = state.usage if valid else (0, 0, 0, 0)
+             w.cache_read_tokens, w.cache_write_tokens) = state.usage if valid else _archived_usage(w)
             w._refresh_attachments()
             if valid and rebuilt:
                 for index, process, tools, full in state.expanded_rows:
@@ -375,14 +393,20 @@ class DesktopConversationView:
             w._attached_files.clear()
             w._attached_images.clear()
             w._popped_image_keys.clear()
-            w.total_input_tokens = w.total_output_tokens = 0
-            w.cache_read_tokens = w.cache_write_tokens = 0
+            (w.total_input_tokens, w.total_output_tokens,
+             w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w)
+            w._overview_tool_calls = []
+            w._overview_plan = None
+            w._overview_last_elapsed_sec = 0.0
             w._refresh_attachments()
         ring = getattr(w, "context_ring", None)
         if ring is not None:
             used = state.context_used if valid and state.context_signature == self._context_signature(w.conversation) else None
             ring.refresh(used=used)
         w._input_changed()
+        overview = getattr(w, "overview_store", None)
+        if overview is not None:
+            overview.on_session_changed()
 
     def _save_current_page(self):
         """Keep the actual widgets and data; no replay or history copy on return."""
@@ -512,8 +536,8 @@ class DesktopConversationView:
             w.input.clear()
             w._attached_files.clear()
             w._attached_images.clear()
-            w.total_input_tokens = w.total_output_tokens = 0
-            w.cache_read_tokens = w.cache_write_tokens = 0
+            (w.total_input_tokens, w.total_output_tokens,
+             w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w, conversation)
             w._refresh_attachments()
 
     def _restore_cached_scroll(self, page):
@@ -881,6 +905,10 @@ class DesktopConversationView:
                         # `_refresh_sessions` 把这条会话搬到最前。
                         if w.session_id is not None:
                             w.project_registry.touch_activity(w.project, w.session_id)
+                    # 轮次终点补记一次累计用量：第一轮的 usage 事件到达时档案
+                    # 还没建（writer 为 None，`save_usage` 会静默跳过），只挂
+                    # 在事件会上永久漏掉这一轮——用户重开会话就看不到缓存区。
+                    w._persist_usage()
                     w.busy = False
                     w.transcript.set_busy(False)
                 w.provider_menu.setEnabled(True)

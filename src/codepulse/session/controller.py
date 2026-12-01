@@ -169,6 +169,45 @@ class SessionController:
             self.persistence_error = None
         writer.flush()
 
+    def save_usage(self, usage):
+        """记下本会话累计用量；失败不升级为持久化错误。
+
+        只在档案已经在写的时候顺手记一笔：绝不为了统计去 `ensure_writer`
+        （那会在建档/重载档案上白花一次 IO）。写失败也只是少一行读数，不该让
+        一次对话在「无法保存会话」的报错里结束。
+        """
+        writer = self.writer
+        if writer is None or self.session_id is None:
+            return
+        try:
+            writer.save_usage(usage)
+        except Exception:
+            logging.getLogger(__name__).debug("累计用量写入失败", exc_info=True)
+
+    def save_compactions(self, count):
+        """记下本会话的压缩次数；口径与 `save_usage` 完全一致（失败不升级）。
+
+        压缩发生在轮次中间，那时 writer 通常已经存在。真没有 writer 时，
+        桌面端的 `_persist_usage` 会先把会话存一次再调回来。
+        """
+        writer = self.writer
+        if writer is None or self.session_id is None:
+            return
+        try:
+            writer.save_compactions(count)
+        except Exception:
+            logging.getLogger(__name__).debug("压缩次数写入失败", exc_info=True)
+
+    def save_stats(self, *, usage=None, compactions=None):
+        """合并落盘用量与压缩次数，避免同一时刻写两次 usage.json。"""
+        writer = self.writer
+        if writer is None or self.session_id is None:
+            return
+        try:
+            writer.save_stats(usage=usage, compactions=compactions)
+        except Exception:
+            logging.getLogger(__name__).debug("会话统计写入失败", exc_info=True)
+
     def submit_user(self, text, *, images=None, attachment_context="", checkpoint_text=None, defer_checkpoint=False):
         if self.running:
             raise RuntimeError("当前回复尚未结束")

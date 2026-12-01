@@ -397,6 +397,9 @@ class ContextManager:
                     self.last_error = '包含图片恢复索引的摘要不小于原上下文，已保留原始会话'
                     return False
                 await asyncio.to_thread(conv.replace_messages, [replacement] + kept)
+                # 计一次「真的压缩过」：历史已被摘要替换。放在 replace_messages 之后，
+                # 于是「压缩结果没变小被放弃」「摘要请求失败」这些路径天然不计。
+                conv.compactions = int(getattr(conv, "compactions", 0)) + 1
             except Exception as exc:
                 # 限流/网络/超时等瞬态上游故障不应计入自动压缩熔断计数，
                 # 否则中转站连续 3 次 429 会永久关闭整场会话的自动压缩。
@@ -405,7 +408,16 @@ class ContextManager:
                 self.last_error = str(exc)
                 raise ContextCompactionError(f"上下文压缩失败：{exc}") from exc
             with self.runtime.replacements.lock:
-                self.runtime.replacements.mutations_elided = False
+                ledger = self.runtime.replacements
+                ledger.mutations_elided = False
+                # 压缩后旧 tool_use_id 不会再出现在投影里，对应的 spilled 预览
+                # （每条最多几 KB）成了只增不减的死账——超长会话里能驻留数 MB。
+                # 裁到「仍在新历史里的 id」：kept 尾部的记录原样保留（避免下一轮
+                # 对同样的结果重新落归档），其余全部释放。
+                live = {block.tool_use_id for message in conv.history for block in message.tool_results}
+                ledger.seen_ids.intersection_update(live)
+                for tool_id in [key for key in ledger.replacements if key not in live]:
+                    del ledger.replacements[tool_id]
             self.runtime.auto_compact.succeeded()
             self.last_error = ""
             return True

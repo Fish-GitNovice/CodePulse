@@ -43,23 +43,43 @@ def text_units(text: str) -> int:
     return cjk + (len(text) - cjk) * 2 // 7
 
 
+def _block_breakdown(m: Message) -> tuple[int, int, int, int]:
+    """四类估算单位 `(text, thinking, tool, attach)`，`_block_units` 是它们的和。
+
+    每图 1500 的预留、thinking+signature 合计这些口径只在这里写一遍：
+    上下文弹层的构成拆分与总量共用它，不会各改各的。
+    """
+    text = text_units(m.content)
+    # 视觉模型按图片分辨率计费；沿用每图约 1500 token 的预留（旧口径 5250 字符 ÷ 3.5）。
+    attach = text_units(m.attachment_context) + len(m.images) * 1_500
+    tool = sum(text_units(json.dumps(tu.input, ensure_ascii=False)) for tu in m.tool_uses)
+    tool += sum(text_units(result.content) + (1_500 if result.image else 0) for result in m.tool_results)
+    thinking = sum(text_units(block.thinking) + text_units(block.signature) for block in m.thinking_blocks)
+    return text, thinking, tool, attach
+
+
 def _block_units(m: Message) -> int:
     """按 anthropic / chat-completions 的口径计量：正文 + 工具参数 + 工具结果 + thinking。"""
-    total = text_units(m.content)
-    total += text_units(m.attachment_context)
-    # 视觉模型按图片分辨率计费；沿用每图约 1500 token 的预留（旧口径 5250 字符 ÷ 3.5）。
-    total += len(m.images) * 1_500
-    for tu in m.tool_uses:
-        total += text_units(json.dumps(tu.input, ensure_ascii=False))
-    total += sum(text_units(result.content) + (1_500 if result.image else 0) for result in m.tool_results)
-    total += sum(text_units(block.thinking) + text_units(block.signature) for block in m.thinking_blocks)
-    return total
+    return sum(_block_breakdown(m))
+
+
+def _message_units_detailed(m: Message) -> tuple[int, tuple[int, int, int, int]]:
+    """单条消息的 token 估算单位与块口径拆分，一次遍历同时给出。
+
+    单位取两种协议口径里更大的那个（口径同 _message_chars）；拆分只覆盖
+    块口径——response_items 只参与总量取 max，不进四类分项。
+    """
+    breakdown = _block_breakdown(m)
+    units = sum(breakdown)
+    if m.response_items:
+        items = sum(text_units(json.dumps(item, ensure_ascii=False)) for item in m.response_items)
+        units = max(items, units)
+    return units, breakdown
 
 
 def _message_units(m: Message) -> int:
     """单条消息的 token 估算单位，取两种协议口径里更大的那个（口径同 _message_chars）。"""
-    items = sum(text_units(json.dumps(item, ensure_ascii=False)) for item in m.response_items)
-    return max(items, _block_units(m))
+    return _message_units_detailed(m)[0]
 
 
 def _block_chars(m: Message) -> int:
@@ -107,8 +127,18 @@ class Conversation:
     _units: int = field(default=0, repr=False, compare=False)
     _units_count: int = field(default=0, repr=False, compare=False)
     _units_list: int = field(default=0, repr=False, compare=False)
-    _unit_by_id: dict[int, tuple[Message, int]] = field(default_factory=dict, repr=False, compare=False)
-    _extra_unit_by_id: dict[int, tuple[Message, int]] = field(default_factory=dict, repr=False, compare=False)
+    # 值为 `(message, 单位, 块口径拆分)`：拆分供 unit_breakdown() 复用同一条缓存，
+    # 不必为构成弹层再解析一遍正文与工具参数。投影消息的拆分也算出来（同一遍历）。
+    _unit_by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = field(default_factory=dict, repr=False, compare=False)
+    _extra_unit_by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = field(default_factory=dict, repr=False, compare=False)
+    # 本会话累计实测用量 `(输入, 输出, 缓存读, 缓存写)`，随档案落盘。
+    # 上下文卡片底部的「缓存复用 / 非缓存输入」只有服务端上报才有，本地算不出来：
+    # 以前它只活在窗口内存里，重开一个旧会话就归零，卡片会少掉整块缓存区。
+    usage: tuple[int, int, int, int] = field(default=(0, 0, 0, 0), repr=False, compare=False)
+    #: 本会话真正生效过的压缩次数（摘要替换了历史才算一次）。
+    #: 上下文卡片标题右侧的「已压缩 N 次」读它；自动与手动压缩都计数，
+    #: 压缩失败、或压缩结果没变小而放弃的不算。随会话旁挂统计落盘。
+    compactions: int = field(default=0, repr=False, compare=False)
 
     @classmethod
     def from_messages(cls, messages: list[Message], on_append=None, on_replace=None) -> "Conversation":
@@ -135,10 +165,10 @@ class Conversation:
         # Persist before publishing the message to the in-memory history.
         self._notify(self.on_append, message)
         if self._units_list == id(self.history) and self._units_count == len(self.history):
-            msg_units = _message_units(message)
+            msg_units, breakdown = _message_units_detailed(message)
             self._units += msg_units
             self._units_count += 1
-            self._unit_by_id[id(message)] = (message, msg_units)
+            self._unit_by_id[id(message)] = (message, msg_units, breakdown)
         self.history.append(message)
 
     def units(self) -> int:
@@ -150,17 +180,41 @@ class Conversation:
         """
         history = self.history
         if self._units_list != id(history) or self._units_count != len(history):
-            by_id: dict[int, tuple[Message, int]] = {}
+            by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
             total = 0
             for m in history:
-                u = _message_units(m)
+                u, breakdown = _message_units_detailed(m)
                 total += u
-                by_id[id(m)] = (m, u)
+                by_id[id(m)] = (m, u, breakdown)
             self._units = total
             self._unit_by_id = by_id
             self._units_list = id(history)
             self._units_count = len(history)
         return self._units
+
+    def unit_breakdown(self) -> tuple[int, int, int, int]:
+        """全历史的四类估算单位 `(text, thinking, tool, attach)`，口径同 units()。
+
+        上下文弹层的构成拆分用。直接复用 units() 维护的每消息缓存：
+        units() 扫过的历史这里只做加法，不再重复解析正文与工具参数；
+        缓存缺失的消息（理论上是 Warm 期被原地换过的对象）当场按块口径补算。
+        """
+        history = self.history
+        if self._units_list != id(history) or self._units_count != len(history):
+            self.units()
+        text = thinking = tool = attach = 0
+        for m in history:
+            entry = self._unit_by_id.get(id(m))
+            if entry is not None and entry[0] is m:
+                breakdown = entry[2]
+            else:
+                breakdown = _block_breakdown(m)
+            b_text, b_thinking, b_tool, b_attach = breakdown
+            text += b_text
+            thinking += b_thinking
+            tool += b_tool
+            attach += b_attach
+        return text, thinking, tool, attach
 
     def _sum_units(self, messages: list[Message]) -> int:
         """按消息对象身份复用增量缓存，避免投影列表（大部分消息与历史共享）每轮全量重算。"""
@@ -178,10 +232,10 @@ class Conversation:
             if cached is not None and cached[0] is m:
                 total += cached[1]
                 continue
-            u = _message_units(m)
+            u, breakdown = _message_units_detailed(m)
             if len(extra) >= 512:
                 extra.clear()
-            extra[key] = (m, u)
+            extra[key] = (m, u, breakdown)
             total += u
         return total
 
@@ -260,9 +314,6 @@ class Conversation:
             estimate += overhead_tokens - previous_overhead
         return max(0, estimate)
 
-    def _total_chars(self) -> int:
-        return sum(_message_chars(m) for m in self.history)
-
     def messages(self) -> list[Message]:
         """返回列表浅拷贝；块仍共享，改写请求必须先深拷贝。"""
         return list(self.history)
@@ -275,12 +326,12 @@ class Conversation:
         # 而这"下一次"通常就是压缩刚结束时上下文环在 GUI 线程上刷新那一次——压缩
         # 恰好只在上下文快满时发生，正是最不该额外卡一下的时刻。就地称一遍：
         # 调用方（压缩、删掉最后一轮）本来就不是绘制路径，代价也从那条路径上消失了。
-        by_id: dict[int, tuple[Message, int]] = {}
+        by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
         total = 0
         for m in self.history:
-            u = _message_units(m)
+            u, breakdown = _message_units_detailed(m)
             total += u
-            by_id[id(m)] = (m, u)
+            by_id[id(m)] = (m, u, breakdown)
         self._units = total
         self._unit_by_id = by_id
         self._units_list = id(self.history)

@@ -531,8 +531,9 @@ class DesktopRuns:
             w._attached_files.clear()
             w._attached_images.clear()
             w._popped_image_keys.clear()
-            w.total_input_tokens = w.total_output_tokens = 0
-            w.cache_read_tokens = w.cache_write_tokens = 0
+            from codepulse.desktop.chat.desktop_conversations import _archived_usage
+            (w.total_input_tokens, w.total_output_tokens,
+             w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w)
         w._cancel_requested = run.runner._cancel_requested
         w.busy = True  # Finished, if buffered, must finalize the retained page.
         w._sync_pending_messages()

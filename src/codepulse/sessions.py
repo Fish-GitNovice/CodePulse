@@ -30,7 +30,6 @@ import time
 import uuid
 import re
 import shutil
-import tempfile
 import threading
 from collections import deque
 from dataclasses import dataclass, replace
@@ -256,17 +255,10 @@ def _read_title_override(path: Path) -> str | None:
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
-    # 同目录随机临时名：桌面重命名与后台保存可能并发写同一份 metadata，
-    # 固定的 `.tmp` 名会让两方互相踩踏（os.replace 撞共享冲突或内容交错）。
-    fd, temp_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False, indent=1))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(Path(temp_name), path)
-    finally:
-        Path(temp_name).unlink(missing_ok=True)
+    """metadata 落盘走共享原子写（随机临时名 + fsync + 共享冲突重试）。"""
+    from .mutations import atomic_write
+
+    atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=1))
 
 
 class Writer:
@@ -299,6 +291,10 @@ class Writer:
         self._lock = threading.RLock()
         self._dirty_sync = False
         self.had_records = False
+        #: 上一次写进旁挂文件的累计用量，用来去重（见 `save_usage`）。
+        self._recorded_usage: tuple[int, int, int, int] | None = None
+        #: 上一次写进旁挂文件的压缩次数，同样用来去重。
+        self._recorded_compactions: int | None = None
         self._file = self.path.open("ab")
         try:
             self._init_after_open(model, provider)
@@ -322,7 +318,10 @@ class Writer:
         self.model, self.provider = model, provider
         size = self.path.stat().st_size
         self.had_records = bool(size)
-        stored = _load_jsonl(self.path, self.session_id, cache_write=False)[0] if size else None
+        stored = _load_jsonl_meta_only(self.path, self.session_id) if size else None
+        stats = _read_stats(self.path.parent)
+        self._recorded_usage = _valid_usage(stats.get("usage"))
+        self._recorded_compactions = _valid_count(stats.get("compactions")) or 0
         self._timestamp_floor = stored.updated_at if stored is not None else 0.0
         self._recorded_model = stored.model if stored is not None else ""
         self._recorded_provider = stored.provider if stored is not None else ""
@@ -373,6 +372,54 @@ class Writer:
         if ((self.model and self.model != self._recorded_model)
                 or (self.provider and self.provider != self._recorded_provider)):
             self._write({"type": "metadata"})
+
+    def save_usage(self, usage) -> None:
+        """记下本会话累计用量，跨重启还原上下文卡片底部的缓存区。
+
+        服务端上报的输入/缓存 token 本地算不出来，以前只活在窗口内存里，重开
+        旧会话就归零，卡片便少掉整块「缓存复用 / 非缓存输入」。写到同目录的
+        旁挂文件而不是档案里，避免每次统计更新都改变档案指纹。值没变就不写。
+        """
+        clean = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None)
+        if clean is None or clean == self._recorded_usage:
+            return
+        try:
+            write_usage(self.path.parent, clean)
+        except OSError:
+            return  # 统计写不进去不该影响对话本身。
+        self._recorded_usage = clean
+
+    def save_compactions(self, count) -> None:
+        """记下本会话的压缩次数，跨重启还原卡片标题右侧的「已压缩 N 次」。
+
+        次数由压缩真正替换历史时累加（见 `ContextManager.acompact`），这里只负责
+        落盘。和用量共用一个旁挂文件、按字段合并写，值没变就不写。
+        """
+        clean = _valid_count(count)
+        if clean is None or clean == self._recorded_compactions:
+            return
+        try:
+            write_compactions(self.path.parent, clean)
+        except OSError:
+            return  # 统计写不进去不该影响对话本身。
+        self._recorded_compactions = clean
+
+    def save_stats(self, *, usage=None, compactions=None) -> None:
+        """一次原子写同时更新用量与压缩次数，避免两次读盘与两次 fsync。"""
+        clean_usage = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None) if usage is not None else None
+        clean_comp = _valid_count(compactions) if compactions is not None else None
+        write_u = clean_usage if (clean_usage is not None and clean_usage != self._recorded_usage) else None
+        write_c = clean_comp if (clean_comp is not None and clean_comp != self._recorded_compactions) else None
+        if write_u is None and write_c is None:
+            return
+        try:
+            _write_stats(self.path.parent, usage=write_u, compactions=write_c)
+        except OSError:
+            return
+        if write_u is not None:
+            self._recorded_usage = write_u
+        if write_c is not None:
+            self._recorded_compactions = write_c
 
     def mark_created(self):
         """Keep a deliberately created empty chat visible without fake messages."""
@@ -758,6 +805,85 @@ def title_from_messages(messages: list[Message]) -> str:
     return "未命名会话"
 
 
+def _valid_usage(value: object) -> tuple[int, int, int, int] | None:
+    """校验累计用量的四个计数；坏数据当作没有，不让它污染统计。
+
+    老会话没有这份旁挂文件，读到就保持 (0, 0, 0, 0)——和修复前一致，不会凭空造数。
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    out: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return None
+        out.append(item)
+    return (out[0], out[1], out[2], out[3])
+
+
+def _valid_count(value: object) -> int | None:
+    """校验一个非负计数（压缩次数）；布尔、负数和别的类型都当没有。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+#: 累计用量旁挂文件。放在会话目录里、但**不写进** conversation.jsonl：
+#: 档案版本指纹同时用来判断「切回会话时能不能复用展开态」，往里加记录会让
+#: 每次统计更新都把缓存判成过期。
+USAGE_FILE_NAME = "usage.json"
+
+
+def read_usage(directory: str | Path) -> tuple[int, int, int, int]:
+    """读会话目录记着的累计用量；文件缺失或损坏都回 (0, 0, 0, 0)。"""
+    usage = _valid_usage(_read_stats(directory).get("usage"))
+    return usage if usage is not None else (0, 0, 0, 0)
+
+
+def read_compactions(directory: str | Path) -> int:
+    """读会话目录记着的压缩次数；文件缺失、损坏或字段非法都当 0。"""
+    value = _valid_count(_read_stats(directory).get("compactions"))
+    return value if value is not None else 0
+
+
+def write_usage(directory: str | Path, usage) -> None:
+    """把累计用量写进旁挂文件（原子替换，读者永远看到完整 JSON）。"""
+    clean = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None)
+    if clean is not None:
+        _write_stats(directory, usage=list(clean))
+
+
+def write_compactions(directory: str | Path, count) -> None:
+    """把压缩次数写进旁挂文件，与累计用量共用一个文件、互不覆盖。"""
+    clean = _valid_count(count)
+    if clean is not None:
+        _write_stats(directory, compactions=clean)
+
+
+def _read_stats(directory: str | Path) -> dict:
+    """旁挂统计原样读出来；不是合法对象就当空。"""
+    try:
+        payload = json.loads((Path(directory) / USAGE_FILE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _write_stats(directory: str | Path, *, usage=None, compactions=None) -> None:
+    """合并写：只改调用方给的字段，其余保留。
+
+    用量与压缩次数落在同一个旁挂文件里，各自独立更新。直接覆盖写会让「记用量」
+    顺手把「压缩次数」抹成 0（反之亦然），所以先读旧内容再合。
+    """
+    from .mutations import atomic_write
+    payload = _read_stats(directory)
+    if usage is not None:
+        payload["usage"] = list(usage)
+    if compactions is not None:
+        payload["compactions"] = compactions
+    atomic_write(Path(directory) / USAGE_FILE_NAME,
+                 json.dumps(payload, ensure_ascii=False) + "\n")
+
+
 def _message_to_dict(m: Message) -> dict:
     tool_uses = [
         {
@@ -874,7 +1000,37 @@ def save_session(
         if title is not None or saved_title is not None:
             _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": meta.title})
         writer.snapshot(messages, meta.title)
-    return _load_jsonl(jsonl_path, session_id)[0]
+        recorded_ts = writer._timestamp_floor
+        recorded_model = writer._recorded_model
+        recorded_provider = writer._recorded_provider
+        explicitly_created = writer._explicitly_created
+    store = _store_root(jsonl_path)
+    if store is not None:
+        try:
+            file_size = jsonl_path.stat().st_size
+            replay = _ArchiveReplay(keep_messages=False)
+            replay.count = len(messages)
+            replay.last_valid = len(messages)
+            replay.saved_title = meta.title
+            replay.preview = meta.preview
+            replay.updated = recorded_ts or meta.updated_at
+            replay.model = recorded_model
+            replay.provider = recorded_provider
+            replay.explicitly_created = explicitly_created
+            replay.offset = file_size
+            _store_replay(store, session_id, jsonl_path, replay)
+        except OSError:
+            pass
+    return SessionMeta(
+        session_id=meta.session_id,
+        title=meta.title,
+        updated_at=recorded_ts or meta.updated_at,
+        message_count=meta.message_count,
+        model=recorded_model,
+        provider=recorded_provider,
+        preview=meta.preview,
+        explicitly_created=explicitly_created,
+    )
 
 
 def rename_session(cwd: str | Path, session_id: str, title: str) -> str:
@@ -1058,6 +1214,16 @@ def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
     """按 id 恢复会话。消息体完整还原，token 锚点置空（首轮估算稍偏，之后自校准）。"""
     jsonl_path = get_session_file_path(cwd, session_id)
     path = _session_json_path(cwd, session_id)
+    meta, conversation = _read_session_archive(jsonl_path, path, session_id)
+    # 累计用量是旁挂文件：老会话没有就保持 0，界面按「暂无缓存统计」处理。
+    # 用 jsonl 的目录而不是旧版 `<id>.json` 的父目录——后者是 sessions 根。
+    conversation.usage = read_usage(jsonl_path.parent)
+    conversation.compactions = read_compactions(jsonl_path.parent)
+    return meta, conversation
+
+
+def _read_session_archive(jsonl_path: Path, path: Path, session_id: str) -> tuple[SessionMeta, Conversation]:
+    """JSONL 优先、旧版 .json 兜底：按更新时间取较新的那份。"""
     if jsonl_path.exists():
         current = _load_jsonl(jsonl_path, session_id)
         if path.exists():
@@ -1098,6 +1264,9 @@ def _load_legacy(path: Path, session_id: str) -> tuple[SessionMeta, Conversation
     )
     conversation = Conversation()
     conversation.history = messages
+    legacy_usage = _valid_usage(payload.get("usage"))
+    if legacy_usage is not None:
+        conversation.usage = legacy_usage
     return meta, conversation
 
 
@@ -1216,6 +1385,20 @@ def first_screen_work(cwd: str | Path, session_id: str, *, records: int) -> int:
         work += cost
         kept += 1
     return work
+
+
+def _load_jsonl_meta_only(path: Path, session_id: str) -> SessionMeta:
+    """只读会话摘要元信息而不反序列化 Message 列表（供 Writer._init_after_open 复用）。"""
+    store = _store_root(path)
+    cached = _cached_replay(store, session_id, session_cache.META, path) if store is not None else None
+    if cached is not None:
+        replay, exact = cached
+        if not exact:
+            replay.feed_file(path, replay.offset)
+        return replay.meta(path, session_id)
+    replay = _ArchiveReplay(keep_messages=False)
+    replay.feed_file(path)
+    return replay.meta(path, session_id)
 
 
 def _scan_jsonl_meta(path: Path, session_id: str) -> SessionMeta:

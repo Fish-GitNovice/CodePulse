@@ -596,3 +596,78 @@ def test_compact_record_backfills_missing_created_at(tmp_path):
 
     _, loaded = load_session(str(tmp_path), "stamped")
     assert loaded.history[0].created_at is not None
+
+
+def test_session_usage_survives_reopen(tmp_path):
+    """累计用量随会话保存：重开旧会话时上下文卡片的缓存区还在。
+
+    以前它只活在桌面窗口的内存字段里，重开档案就归零，卡片底部「缓存复用 /
+    非缓存输入」整块消失，而上面的百分比是本地估算的、照样有值。
+    """
+    with sessions_module.Writer(str(tmp_path), "counted") as writer:
+        writer.append(Message(role="user", content="你好"))
+        writer.save_usage((861_600, 12_000, 119_400, 3_000))
+
+    _, loaded = load_session(str(tmp_path), "counted")
+    assert loaded.usage == (861_600, 12_000, 119_400, 3_000)
+
+
+def test_session_usage_ignores_broken_sidecar(tmp_path):
+    """旁挂文件坏了只是没有统计，不能把会话打不开。"""
+    with sessions_module.Writer(str(tmp_path), "broken") as writer:
+        writer.append(Message(role="user", content="你好"))
+
+    (tmp_path / ".codepulse" / "sessions" / "broken" / "usage.json").write_text(
+        '{"usage": ["x", -1]}', encoding="utf-8")
+    _, loaded = load_session(str(tmp_path), "broken")
+    assert loaded.usage == (0, 0, 0, 0)
+    assert loaded.history[0].content == "你好"
+
+
+def test_session_usage_does_not_touch_archive_fingerprint(tmp_path):
+    """写统计不能改 conversation.jsonl 的指纹：档案版本还用来判断会话状态能否复用。"""
+    with sessions_module.Writer(str(tmp_path), "steady") as writer:
+        writer.append(Message(role="user", content="你好"))
+        archive = sessions_module.get_session_file_path(str(tmp_path), "steady")
+        before = archive.stat().st_mtime_ns, archive.stat().st_size
+        writer.save_usage((10, 20, 30, 40))
+
+    assert (archive.stat().st_mtime_ns, archive.stat().st_size) == before
+
+
+def test_session_compactions_survive_reopen(tmp_path):
+    """压缩次数随会话保存：重开旧会话，「已压缩 N 次」不能归零。"""
+    with sessions_module.Writer(str(tmp_path), "compacted") as writer:
+        writer.append(Message(role="user", content="你好"))
+        writer.save_compactions(2)
+
+    _, loaded = load_session(str(tmp_path), "compacted")
+    assert loaded.compactions == 2
+
+
+def test_compaction_count_and_usage_share_one_sidecar(tmp_path):
+    """用量与压缩次数共用一个旁挂文件：写其中一个不能把另一个抹掉。"""
+    with sessions_module.Writer(str(tmp_path), "both") as writer:
+        writer.append(Message(role="user", content="你好"))
+        writer.save_usage((861_600, 12_000, 119_400, 3_000))
+        writer.save_compactions(3)
+        # 反过来再写一次用量，次数必须还在。
+        writer.save_usage((900_000, 13_000, 120_000, 3_500))
+
+    directory = tmp_path / ".codepulse" / "sessions" / "both"
+    assert sessions_module.read_usage(directory) == (900_000, 13_000, 120_000, 3_500)
+    assert sessions_module.read_compactions(directory) == 3
+    _, loaded = load_session(str(tmp_path), "both")
+    assert loaded.compactions == 3
+
+
+def test_compaction_count_ignores_broken_sidecar(tmp_path):
+    """旁挂文件坏了只是没有次数，会话照常打得开。"""
+    with sessions_module.Writer(str(tmp_path), "brokecount") as writer:
+        writer.append(Message(role="user", content="你好"))
+
+    (tmp_path / ".codepulse" / "sessions" / "brokecount" / "usage.json").write_text(
+        '{"usage": [1, 2, 3, 4], "compactions": -2}', encoding="utf-8")
+    _, loaded = load_session(str(tmp_path), "brokecount")
+    assert loaded.compactions == 0
+    assert loaded.history[0].content == "你好"
