@@ -467,6 +467,10 @@ class MessageNavigator(QWidget):
             self.hide()
             return
         parent = self.parentWidget()
+        win = self.window() if parent is not None else None
+        overview_ctrl = getattr(win, "overview_controller", None) if win is not None else None
+        if overview_ctrl is not None and overview_ctrl.is_docked_visible():
+            overview_ctrl.sync_right_reserve()
         if parent is not None and transcript.isVisible():
             if not self.isVisible():
                 self.show()

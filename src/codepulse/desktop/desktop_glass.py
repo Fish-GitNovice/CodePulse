@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl, QThreadPool, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame,
@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 from codepulse import __version__
 from codepulse.desktop.shell import desktop_panels
 from codepulse import model_scope
-from codepulse.agent import MAX_ITERATIONS
+from codepulse.runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
 from codepulse.desktop.chat.desktop_attachments import (
     IMAGE_SUFFIXES,
     MAX_IMAGES,
@@ -617,17 +617,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(0)
         self.main_stack = QStackedWidget()
-        self.main_stack.currentChanged.connect(lambda _index: self.topbar.update())
+        def _on_main_stack_changed(_index):
+            self.topbar.update()
+            ctrl = getattr(self, "overview_controller", None)
+            if ctrl is not None and self.main_stack.currentWidget() is not self.chat_panel:
+                ctrl.hide_floating()
+        self.main_stack.currentChanged.connect(_on_main_stack_changed)
         panel_layout.addWidget(self.main_stack, 1)
         self.main_panel_frame = MainPanelFrame(self.main_card)
         self.main_panel_shell.bind_sidebar(self.navigation_sidebar)
         self.chat_panel = QWidget()
         self.main_stack.addWidget(self.chat_panel)
-        main = QVBoxLayout(self.chat_panel)
-        # 对话舞台铺到主面板右缘：滚动条必须贴住窗口最右侧，不能像
-        # 阅读列那样再留 16px。标题和消息列仍由 `_layout_stage` 居中。
+        main = QHBoxLayout(self.chat_panel)
+        # 对话舞台铺到主面板右缘，右侧留出可钉住停靠的概览槽位（未钉住时隐藏零占位），
+        # 不修改 WorkspaceSplitter 的双栏假设。
         main.setContentsMargins(0, 0, 0, 0)
         main.setSpacing(0)
+        self._chat_panel_layout = main
         self.conversation_header = QWidget()
         self.conversation_header.setObjectName("conversationHeader")
         heading = QHBoxLayout(self.conversation_header)
@@ -650,8 +656,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         main.addWidget(self.stage, 1)
         self.transcript = ChatTranscript(self.stage)
         self.stage.transcript = self.transcript
-        self.message_navigator = MessageNavigator(self.stage, self.transcript)
+        self.message_navigator = MessageNavigator(self.chat_panel, self.transcript)
+        self._floating_transcript_bar = None
         self.transcript.editRequested.connect(self._edit_message)
+        self.transcript.recallRequested.connect(self._recall_message)
         self.transcript.undoRequested.connect(self._undo_turn_changes)
         self.transcript.diffRequested.connect(self._show_turn_diff)
         self.transcript.retryRequested.connect(self._retry_failed_reply)
@@ -711,10 +719,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.pending_messages_layout.setSpacing(ui_px(6))
         self.compose_layout.insertWidget(0, self.pending_messages)
         self.pending_messages.hide()
-        # 后台任务固定在聊天面板右上角（标题栏下方），列表以浮层展开。
-        from codepulse.desktop.shell.desktop_background_tasks import BackgroundTaskBoard, BackgroundTaskCapsule
+        # 统一任务概览面板（取代原单一后台任务浮层，底层 100% 复用 BackgroundTaskBoard）。
+        from codepulse.desktop.shell.desktop_background_tasks import BackgroundTaskBoard
+        from codepulse.desktop.shell.desktop_overview_state import OverviewStore
+        from codepulse.desktop.shell.desktop_overview_panel import OverviewController
         self.background_board = BackgroundTaskBoard(self)
-        self.background_capsule = BackgroundTaskCapsule(self.background_board, self.stage)
+        self.overview_store = OverviewStore(self)
+        self.overview_controller = OverviewController(self, self.overview_store, self.chat_panel, self.stage)
+        self._chat_panel_layout.addWidget(self.overview_controller.dock_frame, 0)
+        self.overview_capsule = self.overview_controller.capsule
         compose = QVBoxLayout(self.composer)
         compose.setContentsMargins(18, 14, 16, 11)
         compose.setSpacing(8)
@@ -1209,7 +1222,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         if not self.showing_chat:
             return COMPOSER_EMPTY_WIDTH
-        if self.file_workspace.isVisible():
+        overview_ctrl = getattr(self, "overview_controller", None)
+        if self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible()):
             return COMPOSER_PANEL_WIDTH
         return COMPOSER_WIDTH
 
@@ -1224,8 +1238,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 普通对话保留参考截图中的左右留白；右侧工作区展开时沿用
         # 面板拖动的紧凑布局，空会话沿用欢迎页宽度。
         lane = max(1, self.stage.width())
-        scrollbar_width = self.transcript.verticalScrollBar().sizeHint().width()
-        gutter = composer_gutter(scrollbar_width,
+        self._sync_transcript_scrollbar_mount()
+        vbar = self.transcript.verticalScrollBar()
+        bar_extent = vbar.overlay_extent() if hasattr(vbar, "overlay_extent") else vbar.sizeHint().width()
+        scrollbar_slot = 0 if getattr(vbar, "_overlay", False) else vbar.sizeHint().width()
+        gutter = composer_gutter(bar_extent,
                                  scroll_gap=self.transcript.SCROLL_GAP if self.showing_chat else 0)
         # 封顶值**不随字号缩放**：阅读列宽度是字体无关的（代码卡宽度在字号切换
         # 期间必须保持不变，见 test_code_card_layout）。大字号下工具条展开标签
@@ -1234,7 +1251,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 空会话保持旧值 780。三种状态都**居中**，见下面的 `x` 计算。
         cap = self._composer_cap()
         width = min(cap, max(1, lane-round(2*gutter)))
-        if self.showing_chat and not self.file_workspace.isVisible():
+        overview_ctrl = getattr(self, "overview_controller", None)
+        right_panel_open = self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible())
+        if self.showing_chat and not right_panel_open:
             width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
         # 「需要你的输入」不参与这一层的排版：它挂在 stage 上、和输入卡同宽，
         # 等下面 `compose_group` 定位好后由末尾的 `relayout()` 贴上去。
@@ -1329,7 +1348,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # reading width together; reflowing at the intermediate width doubles
         # the main-thread work on every divider movement.
         geometry = (0, 0, transcript_width, max(1, y))
-        inset = (max(0, x), max(0, transcript_width - x - width - scrollbar_width))
+        inset = (max(0, x), max(0, transcript_width - x - width - scrollbar_slot))
         if previous.getRect() != geometry or self.transcript._reading_inset != inset:
             with self.transcript.relayout_batch(changed=()):
                 self.transcript.setGeometry(*geometry)
@@ -1337,20 +1356,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self.transcript.geometry() != previous:
             # 阅读栏薄纱由舞台画，尺寸一变就得跟着重画一次。
             self.stage.update()
-        navigator = getattr(self, "message_navigator", None)
-        if navigator is not None:
-            navigator.bind(self.transcript)
-            # The rail follows the visible scrollbar handle (5px wide with a
-            # 2px right gap), not the full grab width: at large scrollbar
-            # settings the slot is mostly transparent, and anchoring to it
-            # left the rail floating far from the window edge.
-            rail_right = (self.stage.width() - ChatTranscript.HANDLE_RIGHT_GAP
-                          - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
-            navigator.place(self.transcript.height(), rail_right)
-            navigator.setVisible(bool(self.showing_chat and self.transcript.isVisible()
-                                      and navigator.has_entries))
-            if navigator.isVisible():
-                navigator.raise_()
+        self._sync_transcript_right_chrome()
         reference = getattr(self, "reference_chrome", None)
         if reference:
             reference.sync()
@@ -1361,9 +1367,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         window_resize = getattr(self, 'window_resize', None)
         if window_resize is not None:
             window_resize.sync_geometry()
-        capsule = getattr(self, 'background_capsule', None)
-        if capsule is not None:
-            capsule.place()
+        overview_ctrl = getattr(self, 'overview_controller', None)
+        if overview_ctrl is not None:
+            overview_ctrl.relayout()
         approvals = getattr(self, '_approvals', None)
         if approvals is not None:
             approvals.relayout()
@@ -1372,6 +1378,71 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         question = getattr(self, '_clarification_card', None)
         if question is not None:
             question.relayout()
+
+    def _restore_transcript_scrollbar(self, transcript=None) -> None:
+        """将外浮在 chat_panel 右缘的滚动条还原回原 ChatTranscript 容器。"""
+        target = self._floating_transcript_bar if transcript is None else transcript.verticalScrollBar()
+        if target is None or target is not self._floating_transcript_bar:
+            return
+        target._overlay = False
+        container = getattr(target, "_native_container", None)
+        if container is not None:
+            target.setParent(container)
+            lay = container.layout()
+            if lay is not None and lay.indexOf(target) == -1:
+                lay.addWidget(target)
+            target.updateGeometry()
+            target.setVisible(container.isVisible())
+        self._floating_transcript_bar = None
+
+    def _sync_transcript_scrollbar_mount(self) -> None:
+        """概览面板停靠右侧时，把聊天滚动条挪到 chat_panel 最右缘（概览右侧），否则留在舞台内。"""
+        overview_ctrl = getattr(self, "overview_controller", None)
+        docked = bool(overview_ctrl is not None and overview_ctrl.is_docked_visible())
+        transcript = getattr(self, "transcript", None)
+        if transcript is None:
+            return
+        bar = transcript.verticalScrollBar()
+        if self._floating_transcript_bar is not None and (
+                self._floating_transcript_bar is not bar or not docked or not self.showing_chat or not transcript.isVisible()):
+            self._restore_transcript_scrollbar()
+        if docked and self.showing_chat and transcript.isVisible():
+            if not hasattr(bar, "_native_container"):
+                bar._native_container = bar.parentWidget()
+            if bar.parentWidget() is not self.chat_panel or not getattr(bar, "_overlay", False):
+                bar._overlay = True
+                bar.setParent(self.chat_panel)
+            self._floating_transcript_bar = bar
+
+    def _sync_transcript_right_chrome(self) -> None:
+        """对齐最右缘的滚动条与消息纲要条（概览停靠时在概览右侧，未停靠时贴舞台右缘）。"""
+        self._sync_transcript_scrollbar_mount()
+        overview_ctrl = getattr(self, "overview_controller", None)
+        docked = bool(overview_ctrl is not None and overview_ctrl.is_docked_visible())
+        transcript = getattr(self, "transcript", None)
+        if transcript is None:
+            return
+        bar = self._floating_transcript_bar
+        if bar is not None and bar is transcript.verticalScrollBar():
+            bar_w = max(1, bar.overlay_extent() if hasattr(bar, "overlay_extent") else bar.sizeHint().width())
+            bar.setGeometry(max(0, self.chat_panel.width() - bar_w), 0, bar_w, max(1, transcript.height()))
+            bar.setVisible(True)
+            bar.raise_()
+        navigator = getattr(self, "message_navigator", None)
+        if navigator is not None:
+            navigator.bind(transcript)
+            nav_parent = navigator.parentWidget() or self.chat_panel
+            # The rail follows the visible scrollbar handle (5px wide with a
+            # 2px right gap), not the full grab width: at large scrollbar
+            # settings the slot is mostly transparent, and anchoring to it
+            # left the rail floating far from the window edge.
+            rail_right = (nav_parent.width() - ChatTranscript.HANDLE_RIGHT_GAP
+                          - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
+            navigator.place(transcript.height(), rail_right)
+            nav_visible = bool(self.showing_chat and transcript.isVisible() and navigator.has_entries)
+            navigator.setVisible(nav_visible)
+            if nav_visible:
+                navigator.raise_()
 
     def _set_chat_mode(self, active):
         # A prompt gate or background continuation can start while settings is
@@ -1386,6 +1457,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.welcome.setVisible(not active)
         self.transcript.setVisible(active)
         self.chat_title.setVisible(active)
+        overview_ctrl = getattr(self, "overview_controller", None)
+        if overview_ctrl is not None:
+            overview_ctrl.sync_chat_mode(active)
         picker = getattr(self, "workspace_picker", None)
         if picker is not None:
             if not active:
@@ -1406,6 +1480,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         同一句话三个写者，切段之后旧段的文案还会被周期性地盖回来。
         """
         self._turn_stage = text
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_stage_changed()
 
     def _stage_status(self, text):
         """记下阶段并**当场**显示一句状态（压缩上下文、正在停止、协作整理…）。
@@ -1418,6 +1495,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         activity = transcript.activity() if transcript is not None else None
         if activity is not None:
             activity.status(text)
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_stage_changed()
 
     def _refresh_light(self):
         if not self.busy:
@@ -1819,15 +1899,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self.transcript.geometry().getRect() != geometry:
             self.transcript.setGeometry(*geometry)
             self.stage.update()
-        navigator = getattr(self, "message_navigator", None)
-        if navigator is not None and navigator.isVisible():
-            rail_right = (self.stage.width() - ChatTranscript.HANDLE_RIGHT_GAP
-                          - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
-            navigator.place(self.transcript.height(), rail_right)
-            navigator.raise_()
-        capsule = getattr(self, 'background_capsule', None)
-        if capsule is not None:
-            capsule.place()
+        self._sync_transcript_right_chrome()
+        overview_ctrl = getattr(self, 'overview_controller', None)
+        if overview_ctrl is not None:
+            overview_ctrl.relayout()
         approvals = getattr(self, '_approvals', None)
         if approvals is not None:
             approvals.relayout()
@@ -3508,10 +3583,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._style_composer_surface()
             self._refresh_topbar_icons()
             slicer.tick()
-            capsule = getattr(self, "background_capsule", None)
-            if capsule is not None:
-                # 图标是按当前档位的颜色栅格化的 QPixmap，换主题必须重画一遍。
-                capsule.refresh_theme()
+            overview_ctrl = getattr(self, "overview_controller", None)
+            if overview_ctrl is not None:
+                # 图标与自绘组件按当前主题色渲染，换主题时整批重绘。
+                overview_ctrl.refresh_theme()
             reference = getattr(self, "reference_chrome", None)
             if reference:
                 reference.apply()
@@ -4308,6 +4383,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.team_tools = backend.team_tools
         self._start_task_notifications()
         self._start_team_consumer()
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_session_changed()
 
     def team_tool_filter(self, name: str) -> bool:
         """没建团队时把建队/派活类工具藏起来，免得模型对着空气调它们。"""
@@ -4727,10 +4805,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._cancel_requested.clear()
         provider_cfg = self._effective_provider_config(self.providers[self.provider_index])
         self.busy = True
+        self._turn_started = time.monotonic()
         self._keep_animating()
         self._last_error = ""
         self._stopped = False
         self._set_status("正在压缩上下文…")
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_turn_state_sync()
         # 空输入该是禁用的发送钮 + 停止钮；压缩期间用户仍可打字排队。
         self._input_changed()
         self.session_runs.start("_run_compact", (provider_cfg,))
@@ -5702,7 +5784,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         self._pending_prompt = (prompt, draft, include_attachments, extra_context)
         self.busy = True
+        self._turn_started = time.monotonic()
         self.send_button.setEnabled(False)
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_turn_state_sync()
         if HookEvent.USER_PROMPT_SUBMIT in events:
             self._set_status("正在检查提示词策略…")
         if HookEvent.SESSION_START in events:
@@ -5738,6 +5824,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.busy = False
         # 输入框此刻是空的（提交时已清），别再硬启用一枚点不动的发送钮。
         self._input_changed()
+        if pending is None or blocked is not None:
+            overview = getattr(self, "overview_store", None)
+            if overview is not None:
+                overview.on_turn_state_sync()
         if pending is None:
             return
         prompt, draft, include_attachments, *rest = pending
@@ -5873,6 +5963,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 开轮时输入框已清空 → 停止钮；若还有草稿（队列续发留下的），留给下一句。
         self._input_changed()
         self._set_status("")
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_turn_started()
         self.session_runs.start()
 
     # ── 团队窗口与队员消息（ch15）──────────────────────────────
@@ -6640,6 +6733,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         login = getattr(self, "_browser_login", None)
         if login is not None:
             login.cancel()
+        overview_ctrl = getattr(self, "overview_controller", None)
+        if overview_ctrl is not None:
+            overview_ctrl.shutdown()
+        overview_store = getattr(self, "overview_store", None)
+        if overview_store is not None:
+            overview_store.shutdown()
         board = getattr(self, "background_board", None)
         if board is not None:
             # 后台任务属于这个会话，窗口关了就不该留孤儿进程。

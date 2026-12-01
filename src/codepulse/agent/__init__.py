@@ -1371,7 +1371,7 @@ class Agent:
         await self._dispatch_hook(HookEvent.NOTIFICATION, kind="approval", detail=tool_name)
         return await self.permission_prompt(request)
 
-    async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, audit: Callable[..., None] | None = None) -> AsyncGenerator[tuple[ToolCallComplete, Result | ToolEvent | None], None]:
+    async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, audit: Callable[..., None] | None = None, timings: dict[str, tuple[float, float | None]] | None = None) -> AsyncGenerator[tuple[ToolCallComplete, Result | ToolEvent | None], None]:
         """按只读连续批次并发执行，写操作和命令保持串行。"""
         completed_ids: set[str] = set()
         completed_results: dict[str, Result] = {}
@@ -1418,15 +1418,21 @@ class Agent:
             async def worker() -> None:
                 for call in pending:
                     started = time.perf_counter()
+                    mono_started = time.monotonic()
+                    if timings is not None:
+                        timings[call.tool_id] = (mono_started, None)
                     queue.put_nowait((call, None))
                     try:
                         result = await self._execute_one(call, mode, conv, approval_lock,
                                                          on_complete=complete, on_state=state)
                         complete(call, result)
+                        run_ms = round((time.perf_counter() - started) * 1000, 3)
+                        if timings is not None:
+                            timings[call.tool_id] = (mono_started, run_ms)
                         if audit is not None:
                             audit('tool_timing', tool_id=call.tool_id, tool_name=call.tool_name,
                                   queue_ms=round((started - queued_at) * 1000, 3),
-                                  run_ms=round((time.perf_counter() - started) * 1000, 3))
+                                  run_ms=run_ms)
                         queue.put_nowait((call, result))
                         running = asyncio.current_task()
                         if running is not None and running.cancelling():
@@ -1975,17 +1981,25 @@ class Agent:
             if call.tool_name == "read" and not result.is_error and result.file_snapshot is not None:
                 self.context_manager.runtime.recovery.record_file(*result.file_snapshot)
 
+        timings: dict[str, tuple[float, float | None]] = {}
         async with aclosing(self._execute(active_response.calls, mode, conv,
-                                          on_complete=accept_result, audit=request.audit)) as execution:
+                                          on_complete=accept_result, audit=request.audit,
+                                          timings=timings)) as execution:
             async for call, result in execution:
                 if isinstance(result, ToolEvent):
                     yield Event(tool=result, iteration=iteration)
                     continue
                 if result is None:
-                    yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, ToolPhase.START), iteration=iteration)
+                    mono_started = timings.get(call.tool_id, (time.monotonic(), None))[0]
+                    yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, ToolPhase.START,
+                                               started_at=mono_started), iteration=iteration)
                     continue
+                mono_started, run_ms = timings.get(call.tool_id, (0.0, None))
+                if run_ms is None and mono_started > 0.0:
+                    run_ms = round(max(0.0, (time.monotonic() - mono_started) * 1000), 3)
                 yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, ToolPhase.END,
-                                           result, execution_status(call, result)), iteration=iteration)
+                                           result, execution_status(call, result),
+                                           started_at=mono_started, duration_ms=run_ms), iteration=iteration)
                 if call.tool_name == 'update_plan' and not result.is_error:
                     yield Event(plan=PlanDoc.parse(json.loads(result.content)), iteration=iteration)
         # Delivery order is independent of the stable protocol/history order.
@@ -2566,7 +2580,8 @@ class Agent:
                     # 判出问题给一次修补机会，仍不满足就如实写进回答而不是假装通过。
                     # 结构化输出（JSON 契约）不走这条：往契约正文追加一句话会破坏格式。
                     artifacts = list((completion.assessment().get('delivery') or {}).get('artifacts') or [])
-                    violations = [] if turn_contract is not None else self._spec_audit(active_response.text, artifacts)
+                    violations = [] if turn_contract is not None else await asyncio.to_thread(
+                        self._spec_audit, active_response.text, artifacts)
                     self.spec_violations = violations
                     if (violations and not self._spec_repair_used and not final_round and turn_contract is None
                             and mode is PlanMode.NORMAL and iteration < self.max_iterations):
@@ -2791,27 +2806,38 @@ class Agent:
 
     @staticmethod
     def _forward_event(event: Event, queue: asyncio.Queue[Event]) -> None:
-        """只转发聚合需要的事件：工具结束（计数 + 最近活动）与 token 用量。
+        """转发聚合与概览所需的事件：工具开始/结束、token 用量与实时上下文占用。
 
         队列是给 TaskManager / 界面看的，丢了不影响子 Agent 的执行，所以满员
         时直接丢弃而不是阻塞子 Agent。
         """
-        tool = event.tool if event.tool is not None and event.tool.phase is ToolPhase.END else None
-        if tool is None and not (event.input_tokens or event.output_tokens or event.cache_read or event.cache_write):
+        tool = (
+            event.tool
+            if event.tool is not None and event.tool.phase in (ToolPhase.START, ToolPhase.END)
+            else None
+        )
+        has_usage = bool(event.input_tokens or event.output_tokens or event.cache_read or event.cache_write)
+        has_context = bool(event.context_used or event.context_size)
+        if tool is None and not has_usage and not has_context:
             return
         payload = Event(tool=tool, iteration=event.iteration,
                         input_tokens=event.input_tokens, output_tokens=event.output_tokens,
-                        cache_read=event.cache_read, cache_write=event.cache_write)
+                        cache_read=event.cache_read, cache_write=event.cache_write,
+                        context_used=event.context_used, context_size=event.context_size)
         if tool is not None:
             # TaskManager 在队列对象上挂的动态标记（跨模块协议），绕过静态属性检查。
             setattr(queue, "codepulse_last_activity", tool.name)
+        if event.context_used:
+            setattr(queue, "codepulse_context_used", int(event.context_used))
+        if event.context_size:
+            setattr(queue, "codepulse_context_size", int(event.context_size))
         try:
             queue.put_nowait(payload)
         except asyncio.QueueFull:
             # UI detail may be dropped; counters must remain lossless when an
             # inline task runs before the background consumer is attached.
             pending: dict[str, Any] = getattr(queue, "codepulse_overflow", {})
-            if payload.tool is not None:
+            if payload.tool is not None and payload.tool.phase is ToolPhase.END:
                 pending['tool_count'] = pending.get('tool_count', 0) + 1
                 pending['last_activity'] = payload.tool.name
             for source, target in (('input_tokens', 'input'), ('output_tokens', 'output'),

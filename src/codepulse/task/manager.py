@@ -14,18 +14,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 import sys
+import threading
 import time
 from pathlib import Path
 import json
 from dataclasses import asdict, dataclass, field
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..agent_events import ToolPhase
+from ..background import current_scope
 from ..conversation import Conversation
-from ..memory.manager import atomic_write
+from ..mutations import atomic_write
 from ..sessions import _message_from_dict, _message_to_dict
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -83,6 +86,97 @@ class PartialState:
     usage: Usage = field(default_factory=Usage)
 
 
+@dataclass(frozen=True)
+class SubagentSnapshot:
+    """跨线程只读快照：供桌面端概览面板与详情页安全读取，不接触活体 Agent/Conversation。"""
+
+    id: str
+    name: str
+    subagent_type: str
+    description: str
+    task: str
+    status: str
+    model_name: str
+    context_used: int
+    context_window: int
+    input_tokens: int
+    output_tokens: int
+    cache_read: int
+    cache_write: int
+    tool_count: int
+    last_activity: str
+    start_time: float
+    end_time: float
+    session_id: str
+    is_inline: bool
+    result: str
+    error: str
+    cancellable: bool
+
+    @property
+    def running(self) -> bool:
+        return self.status in ("running", "queued")
+
+    @property
+    def context_pct(self) -> float | None:
+        if self.context_window <= 0:
+            return None
+        if self.context_used <= 0:
+            return 0.0
+        return min(100.0, max(0.0, (self.context_used / self.context_window) * 100.0))
+
+    @property
+    def display_title(self) -> str:
+        for candidate in (self.description, self.name, self.subagent_type, self.task):
+            text = " ".join((candidate or "").split())
+            if text:
+                return text
+        return "子智能体"
+
+    def duration(self, now: float | None = None) -> float:
+        end = self.end_time or (time.monotonic() if now is None else now)
+        return max(0.0, end - self.start_time)
+
+
+def _extract_agent_meta(agent: Any) -> tuple[str, int]:
+    provider = getattr(agent, "provider", None)
+    if provider is None:
+        return "", 0
+    model = str(getattr(provider, "model", "") or "")
+    try:
+        window = int(getattr(provider, "context_window", 0) or 0)
+    except (TypeError, ValueError):
+        window = 0
+    return model, max(0, window)
+
+
+def _snapshot_of(bt: "BackgroundTask") -> SubagentSnapshot:
+    return SubagentSnapshot(
+        id=bt.id,
+        name=bt.name,
+        subagent_type=bt.subagent_type,
+        description=bt.description,
+        task=bt.task,
+        status=str(bt.status),
+        model_name=bt.model_name,
+        context_used=bt.context_used,
+        context_window=bt.context_window,
+        input_tokens=bt.usage.input,
+        output_tokens=bt.usage.output,
+        cache_read=bt.usage.cache_read,
+        cache_write=bt.usage.cache_write,
+        tool_count=bt.tool_count,
+        last_activity=bt.last_activity,
+        start_time=bt.start_time,
+        end_time=bt.end_time,
+        session_id=bt.session_id,
+        is_inline=bt.is_inline,
+        result=bt.result,
+        error=f"{type(bt.err).__name__}: {bt.err}" if bt.err is not None else "",
+        cancellable=bool(not bt.terminated and bt.work is not None),
+    )
+
+
 @dataclass
 class BackgroundTask:
     """一个后台子 Agent 的完整状态快照。"""
@@ -104,6 +198,14 @@ class BackgroundTask:
     tool_count: int = 0
     last_activity: str = ""
     finalized: bool = False
+    subagent_type: str = ""
+    description: str = ""
+    model_name: str = ""
+    context_window: int = 0
+    context_used: int = 0
+    session_id: str = ""
+    is_inline: bool = False
+    _inline_aggregator: asyncio.Task | None = field(default=None, repr=False)
 
     @property
     def terminated(self) -> bool:
@@ -115,13 +217,18 @@ class BackgroundTask:
 
 
 class Manager:
-    """后台任务管理器；单事件循环内使用，协程安全。"""
+    """后台任务管理器；单事件循环内使用，协程安全；快照与订阅接口跨线程安全。"""
 
     def __init__(self, *, max_running=4, max_pending=64, max_retained=100,
                  task_timeout=1800, storage_dir=None) -> None:
         self._lock = asyncio.Lock()
         self._tasks: dict[str, BackgroundTask] = {}
+        self._inline_tasks: dict[str, BackgroundTask] = {}
         self._by_name: dict[str, str] = {}
+        self._snapshot_lock = threading.RLock()
+        self._snapshots: dict[str, SubagentSnapshot] = {}
+        self._change_listeners: list[Callable[[], None]] = []
+        self._max_inline_retained = 24
         # 完成通知队列不设上限：有界队列在积压时 put_nowait 丢帧，主 Agent 会
         # 永远错过"任务已完成"这件事。消费循环只取 id、开销极低，无界安全。
         self._done: asyncio.Queue[str] = asyncio.Queue()
@@ -131,6 +238,64 @@ class Manager:
         self.task_timeout = task_timeout
         self.storage_dir = Path(storage_dir) if storage_dir is not None else None
         self._restore()
+
+    # ── 跨线程快照与变更订阅 ──────────────────────────────────
+
+    def subscribe_change(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """注册快照变更通知回调（跨线程安全，返回退订函数）。"""
+        with self._snapshot_lock:
+            if callback not in self._change_listeners:
+                self._change_listeners.append(callback)
+
+        def unsubscribe() -> None:
+            with self._snapshot_lock:
+                if callback in self._change_listeners:
+                    self._change_listeners.remove(callback)
+
+        return unsubscribe
+
+    def snapshots(
+        self,
+        session_id: str | None = None,
+        *,
+        include_unscoped: bool = False,
+    ) -> tuple[SubagentSnapshot, ...]:
+        """跨线程安全读取全部或指定会话的子智能体只读快照。"""
+        with self._snapshot_lock:
+            items = list(self._snapshots.values())
+        if session_id:
+            items = [
+                item for item in items
+                if item.session_id == session_id or (include_unscoped and not item.session_id)
+            ]
+        items.sort(key=lambda item: item.start_time)
+        return tuple(items)
+
+    def snapshot(self, task_id: str) -> SubagentSnapshot | None:
+        with self._snapshot_lock:
+            return self._snapshots.get(task_id)
+
+    def _sync_snapshot(self, bt: BackgroundTask, *, notify: bool = True) -> None:
+        snap = _snapshot_of(bt)
+        with self._snapshot_lock:
+            self._snapshots[bt.id] = snap
+        if notify:
+            self._notify_change()
+
+    def _remove_snapshot(self, task_id: str, *, notify: bool = False) -> None:
+        with self._snapshot_lock:
+            self._snapshots.pop(task_id, None)
+        if notify:
+            self._notify_change()
+
+    def _notify_change(self) -> None:
+        with self._snapshot_lock:
+            listeners = list(self._change_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logging.getLogger(__name__).debug("task manager change listener failed", exc_info=True)
 
     # ── 查询 ──────────────────────────────────────────────────
 
@@ -150,21 +315,119 @@ class Manager:
 
     # ── 启动 ──────────────────────────────────────────────────
 
-    async def launch(self, agent: Agent, conv: Conversation, name: str, task_text: str, *, run_task: str | None = None) -> str:
+    async def launch(
+        self,
+        agent: Agent,
+        conv: Conversation,
+        name: str,
+        task_text: str,
+        *,
+        run_task: str | None = None,
+        subagent_type: str = "",
+        description: str = "",
+        model_name: str = "",
+        session_id: str = "",
+    ) -> str:
         """起一个后台子 Agent，立刻返回 task id。
 
         `task_text` 是任务元信息（列表里显示用）；`run_task` 是真正注入对话的任务，
         默认与元信息相同。Fork 路径的任务已经在子对话里装好了，所以传空串。
         """
         events: asyncio.Queue = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
+        resolved_model, ctx_window = _extract_agent_meta(agent)
         bt = BackgroundTask(
-            id=self._next_id(), name=name, sub_agent=agent, conv=conv, task=task_text, events=events,
+            id=self._next_id(),
+            name=name,
+            sub_agent=agent,
+            conv=conv,
+            task=task_text,
+            events=events,
+            subagent_type=subagent_type,
+            description=description,
+            model_name=model_name or resolved_model,
+            context_window=ctx_window,
+            session_id=session_id or current_scope()[1],
         )
         bt.status = Status.QUEUED
         await self._register(bt)
         bt.work = asyncio.create_task(self._run(bt, task_text if run_task is None else run_task))
+        self._sync_snapshot(bt)
         self._watch(bt)
         return bt.id
+
+    def begin_inline(
+        self,
+        agent: Agent,
+        conv: Conversation,
+        name: str,
+        task_text: str,
+        events: asyncio.Queue,
+        *,
+        subagent_type: str = "",
+        description: str = "",
+        model_name: str = "",
+        session_id: str = "",
+    ) -> BackgroundTask:
+        """登记一个正在前台内联运行的子 Agent（不计入后台 max_pending，也不落盘）。"""
+        resolved_model, ctx_window = _extract_agent_meta(agent)
+        bt = BackgroundTask(
+            id=self._next_id(),
+            name=name,
+            sub_agent=agent,
+            conv=conv,
+            task=task_text,
+            status=Status.RUNNING,
+            events=events,
+            subagent_type=subagent_type,
+            description=description,
+            model_name=model_name or resolved_model,
+            context_window=ctx_window,
+            session_id=session_id or current_scope()[1],
+            is_inline=True,
+        )
+        self._inline_tasks[bt.id] = bt
+        bt._inline_aggregator = asyncio.create_task(self._aggregate(bt))
+        self._sync_snapshot(bt)
+        return bt
+
+    async def finish_inline(
+        self,
+        task_id: str,
+        *,
+        status: Status,
+        result: str = "",
+        err: BaseException | None = None,
+    ) -> None:
+        """结束一个前台内联子 Agent 的观测，保留只读快照供本会话概览回看。"""
+        bt = self._inline_tasks.get(task_id)
+        if bt is None:
+            return
+        bt.status = status
+        bt.result = result
+        bt.err = err
+        bt.end_time = time.monotonic()
+        bt.finalized = True
+        agg = bt._inline_aggregator
+        bt._inline_aggregator = None
+        if bt.events is not None and agg is not None:
+            try:
+                bt.events.put_nowait(None)
+            except asyncio.QueueFull:
+                agg.cancel()
+        if agg is not None:
+            await asyncio.gather(agg, return_exceptions=True)
+        self._sync_snapshot(bt)
+        self._prune_inline()
+
+    def _prune_inline(self) -> None:
+        old = sorted(
+            (t for t in self._inline_tasks.values() if t.terminated and t.finalized),
+            key=lambda t: t.end_time,
+        )
+        while len(self._inline_tasks) > self._max_inline_retained and old:
+            task = old.pop(0)
+            self._inline_tasks.pop(task.id, None)
+            self._remove_snapshot(task.id)
 
     async def adopt_running(
         self,
@@ -174,25 +437,60 @@ class Manager:
         events: asyncio.Queue,
         work: asyncio.Task,
         partial: PartialState | None = None,
+        *,
+        inline_id: str = "",
+        subagent_type: str = "",
+        description: str = "",
+        model_name: str = "",
+        session_id: str = "",
+        task_text: str = "",
     ) -> str:
         """接管一个已经在前台跑动的子 Agent（超时切换），不重跑、不丢进度。
 
-        前台与后台共用同一个事件队列：前台阶段没有消费者，事件都攒在队列里，
-        接管后由聚合协程一次收走，所以进度不会因为切换而丢失。
+        若传入 `inline_id`，无缝复用同一个任务 ID 与已聚合的中间进度并停止旧的前台聚合协程。
         """
+        inline_bt = self._inline_tasks.pop(inline_id, None) if inline_id else None
+        if inline_bt is not None and inline_bt._inline_aggregator is not None:
+            agg = inline_bt._inline_aggregator
+            inline_bt._inline_aggregator = None
+            agg.cancel()
+            await asyncio.gather(agg, return_exceptions=True)
+        resolved_model, ctx_window = _extract_agent_meta(agent)
+        task_id = inline_bt.id if (inline_bt is not None and inline_bt.id not in self._tasks) else self._next_id()
         bt = BackgroundTask(
-            id=self._next_id(), name=name, sub_agent=agent, conv=conv, task="", events=events, work=work,
+            id=task_id,
+            name=name or (inline_bt.name if inline_bt is not None else ""),
+            sub_agent=agent,
+            conv=conv,
+            task=task_text or (inline_bt.task if inline_bt is not None else ""),
+            events=events,
+            work=work,
+            subagent_type=subagent_type or (inline_bt.subagent_type if inline_bt is not None else ""),
+            description=description or (inline_bt.description if inline_bt is not None else ""),
+            model_name=model_name or (inline_bt.model_name if inline_bt is not None else "") or resolved_model,
+            context_window=(inline_bt.context_window if inline_bt is not None and inline_bt.context_window else ctx_window),
+            context_used=inline_bt.context_used if inline_bt is not None else 0,
+            session_id=session_id or (inline_bt.session_id if inline_bt is not None else "") or current_scope()[1],
+            is_inline=False,
         )
-        if partial is not None:
+        if inline_bt is not None:
+            bt.start_time = inline_bt.start_time
+            bt.tool_count = inline_bt.tool_count
+            bt.last_activity = inline_bt.last_activity
+            bt.usage = Usage(inline_bt.usage.input, inline_bt.usage.output, inline_bt.usage.cache_write, inline_bt.usage.cache_read)
+        elif partial is not None:
             bt.tool_count = partial.tool_count
             bt.last_activity = partial.last_activity
             bt.usage = Usage(partial.usage.input, partial.usage.output, partial.usage.cache_write, partial.usage.cache_read)
         try:
             await self._register(bt)
         except BaseException:
+            if inline_bt is not None:
+                self._remove_snapshot(inline_bt.id, notify=True)
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
             raise
+        self._sync_snapshot(bt)
         self._watch(bt)
         return bt.id
 
@@ -214,13 +512,14 @@ class Manager:
         bt.end_time = 0.0
         bt.events = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
         bt.work = asyncio.create_task(self._run(bt, ""))
+        self._sync_snapshot(bt)
         self._watch(bt)
         return bt.id
 
     # ── 控制 ──────────────────────────────────────────────────
 
     async def stop(self, task_id: str) -> bool:
-        bt = self._tasks.get(task_id)
+        bt = self._tasks.get(task_id) or self._inline_tasks.get(task_id)
         if bt is None or bt.terminated or bt.work is None:
             return False
         bt.work.cancel()
@@ -236,7 +535,7 @@ class Manager:
 
     def cancel_all(self) -> None:
         """退出时取消所有还在跑的任务。"""
-        for bt in self._tasks.values():
+        for bt in list(self._tasks.values()) + list(self._inline_tasks.values()):
             if not bt.terminated and bt.work is not None:
                 bt.work.cancel()
 
@@ -266,6 +565,7 @@ class Manager:
     async def _run(self, bt, task):
         async with self._slots:
             bt.status = Status.RUNNING
+            self._sync_snapshot(bt)
             await self._persist(bt)
             work = bt.sub_agent.run_to_completion(bt.conv, task, bt.events)
             return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
@@ -283,6 +583,7 @@ class Manager:
             self._tasks.pop(task.id, None)
             if self._by_name.get(task.name) == task.id:
                 self._by_name.pop(task.name, None)
+            self._remove_snapshot(task.id)
             if self.storage_dir is not None:
                 (self.storage_dir / (task.id + ".json")).unlink(missing_ok=True)
 
@@ -294,6 +595,9 @@ class Manager:
                  "error": str(bt.err) if bt.err is not None else "",
                  "duration": bt.duration(), "usage": asdict(bt.usage),
                  "tool_count": bt.tool_count, "last_activity": bt.last_activity,
+                 "subagent_type": bt.subagent_type, "description": bt.description,
+                 "model_name": bt.model_name, "context_window": bt.context_window,
+                 "context_used": bt.context_used, "session_id": bt.session_id,
                  "messages": [_message_to_dict(m) for m in bt.conv.messages()]}
         await asyncio.to_thread(atomic_write, self.storage_dir / (bt.id + ".json"),
                                 json.dumps(value, ensure_ascii=False))
@@ -321,12 +625,19 @@ class Manager:
                                     value["task"], status=status, result=value.get("result", ""),
                                     start_time=end-max(0, value.get("duration", 0)), end_time=end,
                                     usage=Usage(**value.get("usage", {})), tool_count=value.get("tool_count", 0),
-                                    last_activity=value.get("last_activity", ""), finalized=True)
+                                    last_activity=value.get("last_activity", ""), finalized=True,
+                                    subagent_type=str(value.get("subagent_type", "") or ""),
+                                    description=str(value.get("description", "") or ""),
+                                    model_name=str(value.get("model_name", "") or ""),
+                                    context_window=int(value.get("context_window", 0) or 0),
+                                    context_used=int(value.get("context_used", 0) or 0),
+                                    session_id=str(value.get("session_id", "") or ""))
                 if value.get("error"):
                     bt.err = RuntimeError(value["error"])
                 self._tasks[bt.id] = bt
                 if bt.name:
                     self._by_name[bt.name] = bt.id
+                self._sync_snapshot(bt, notify=False)
             except (OSError, ValueError, KeyError, TypeError, StopIteration):
                 continue
 
@@ -361,6 +672,7 @@ class Manager:
                     self._prune()
             except OSError as exc:
                 print(f"[task] 无法保存后台任务状态：{exc}", file=sys.stderr)
+            self._sync_snapshot(bt)
             self._publish(bt.id)
 
     async def _aggregate(self, bt: BackgroundTask) -> None:
@@ -373,17 +685,40 @@ class Manager:
                 bt.tool_count += pending.pop("tool_count", 0)
                 pending.pop("last_activity", None)
                 bt.last_activity = getattr(bt.events, "codepulse_last_activity", bt.last_activity)
+                ctx_used = getattr(bt.events, "codepulse_context_used", 0)
+                if ctx_used:
+                    bt.context_used = int(ctx_used)
+                ctx_size = getattr(bt.events, "codepulse_context_size", 0)
+                if ctx_size:
+                    bt.context_window = int(ctx_size)
                 for name, value in pending.items():
                     setattr(bt.usage, name, getattr(bt.usage, name) + value)
                 bt.events.codepulse_overflow = {}
+                self._sync_snapshot(bt)
                 return
-            if event.tool is not None and event.tool.phase is ToolPhase.END:
-                bt.tool_count += 1
-                bt.last_activity = event.tool.name
-            bt.usage.input += event.input_tokens
-            bt.usage.output += event.output_tokens
-            bt.usage.cache_read += event.cache_read
-            bt.usage.cache_write += event.cache_write
+            changed = False
+            if event.tool is not None:
+                if event.tool.phase is ToolPhase.END:
+                    bt.tool_count += 1
+                    bt.last_activity = event.tool.name
+                    changed = True
+                elif event.tool.phase is ToolPhase.START:
+                    bt.last_activity = event.tool.name
+                    changed = True
+            if event.context_used:
+                bt.context_used = int(event.context_used)
+                changed = True
+            if event.context_size:
+                bt.context_window = int(event.context_size)
+                changed = True
+            if event.input_tokens or event.output_tokens or event.cache_read or event.cache_write:
+                bt.usage.input += event.input_tokens
+                bt.usage.output += event.output_tokens
+                bt.usage.cache_read += event.cache_read
+                bt.usage.cache_write += event.cache_write
+                changed = True
+            if changed:
+                self._sync_snapshot(bt)
 
     def _publish(self, task_id: str) -> None:
         # 无界队列 put_nowait 不会失败；保留直调形式便于将来改回有界时统一收口。
@@ -425,6 +760,7 @@ __all__ = [
     "Manager",
     "PartialState",
     "Status",
+    "SubagentSnapshot",
     "TaskBusy",
     "TaskNotFound",
     "Usage",

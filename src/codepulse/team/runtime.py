@@ -180,9 +180,19 @@ class TeamRuntime:
                 group.save()
                 return {"team": group.name, **group.snapshot()["members"][-1]}
             agent = self._make_agent(group, member)
+            member.provider_name = str(getattr(agent.provider, "name", "") or member.provider_name)
+            member.provider_model = str(getattr(agent.provider, "model", "") or member.provider_model)
             conv = self._conversation(member)
             member.status = "planning" if member.plan_mode_required else "running"
-            member.task_id = await self.tasks.launch(agent, conv, self._task_name(group, member), task)
+            member.task_id = await self.tasks.launch(
+                agent,
+                conv,
+                self._task_name(group, member),
+                task,
+                subagent_type=member.agent_type,
+                description=f"{group.name} / {member.name}",
+                model_name=member.provider_model,
+            )
             group.save()
             self._watch(group, member)
             return {"team": group.name, "name": name, "task_id": member.task_id, "status": member.status, "worktree_path": member.worktree_path, "branch": member.branch}

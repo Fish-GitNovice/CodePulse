@@ -552,3 +552,55 @@ def test_clarification_replies_are_excluded_from_navigator_entries_and_paginated
     assert nav._card.prompt_text == "帮我打开头歌系统完成作业"
     assert nav._card.summary_text == "已进入课堂开始查找作业。"
     assert nav._card.position_text == "1 / 2"
+
+
+def test_docked_overview_keeps_scrollbar_and_navigator_on_far_right(window, qapp):
+    """概览面板停靠右侧时，滚动条与消息纲要条（图二）必须在概览面板右侧、紧贴窗口右缘。"""
+    window.resize(1360, 860)
+    users = seed_turns(window, qapp, count=5)
+    ctrl = window.overview_controller
+    ctrl.topbar_button.click()
+    settle(qapp)
+
+    assert ctrl.is_docked_visible()
+    nav = window.message_navigator
+    bar = window.transcript.verticalScrollBar()
+    card = ctrl.dock_frame.card
+    assert nav.isVisible() and bar.isVisible()
+
+    card_right = card.mapTo(window.chat_panel, QPoint(card.width(), 0)).x()
+    nav_left = nav.mapTo(window.chat_panel, QPoint(0, 0)).x()
+    nav_right = nav.mapTo(window.chat_panel, QPoint(nav.width(), 0)).x()
+    bar_left = bar.mapTo(window.chat_panel, QPoint(0, 0)).x()
+    bar_right = bar.mapTo(window.chat_panel, QPoint(bar.width(), 0)).x()
+
+    # 纲要条最长横线（NAV_DASH_ACTIVE_W=18）与滚动条把手均位于概览卡面右侧，不重合也不越界
+    from codepulse.desktop.chat.desktop_chat_navigator import NAV_DASH_ACTIVE_W
+    dash_left = nav_right - NAV_DASH_ACTIVE_W
+    assert dash_left > card_right - 8  # card host 包含 8px 投影留白，实际卡面右缘还要再左 8px
+    assert nav_right <= bar_left + bar.width() - window.transcript.HANDLE_WIDTH - window.transcript.HANDLE_RIGHT_GAP
+    assert abs(bar_right - window.chat_panel.width()) <= 1
+    assert bar.height() == window.transcript.height()
+    assert bar.geometry().bottom() <= window.compose_group.y() + 1
+
+    # 在停靠状态下悬停、点击纲要条与滚动条均可正常联动
+    hover_dash(nav, 1)
+    QTest.qWait(120)
+    settle(qapp)
+    assert nav._card.isVisible()
+    assert nav._card.position_text == "2 / 5"
+
+    QTest.mouseClick(nav, Qt.MouseButton.LeftButton,
+                     pos=QPoint(nav.width() // 2, 2 * nav._spacing + nav._spacing // 2))
+    settle(qapp)
+    target = users[2]
+    top = target.mapTo(window.transcript.content, QPoint(0, 0)).y()
+    assert abs(bar.value() - max(0, min(bar.maximum(), top - 10))) <= 2
+
+    # 关闭/取消停靠概览后，滚动条应无缝还原回原 ChatTranscript 容器
+    ctrl.close_panel()
+    settle(qapp)
+    assert not ctrl.is_docked_visible()
+    assert bar.parentWidget() is not window.chat_panel
+    assert bar.isVisible()
+    assert abs(bar.mapTo(window.chat_panel, QPoint(bar.width(), 0)).x() - window.chat_panel.width()) <= 1

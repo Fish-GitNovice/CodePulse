@@ -66,6 +66,8 @@ SESSION_FIELDS = (
     "_pending_team_messages", "_pending_prompt",
     # 忙时排队与其乐观引导行：跨 park/restore 保留，切会话不打断用户排好的队。
     "_pending_prompt_queue",
+    # 概览面板单会话态：本轮工具时间线、计划文档与上轮总耗时，切会话自动隔离。
+    "_overview_tool_calls", "_overview_plan", "_overview_last_elapsed_sec",
 )
 
 
@@ -340,7 +342,8 @@ class DesktopRuns:
         runner._turn_attachment_context = context
         run.fields.update(_pending_prompt=None, _turn_attachment_context=context,
                           _turn_started=started, _turn_stage="正在连接模型", _turn_outcome="",
-                          _last_error="", _stopped=False)
+                          _last_error="", _stopped=False, _overview_tool_calls=[],
+                          _overview_last_elapsed_sec=0.0)
         if gate.get("include_attachments", True) and not gate.get('staged_message'):
             run.state.files.clear()
             run.state.images.clear()
@@ -546,6 +549,9 @@ class DesktopRuns:
         w._refresh_attachments()
         w._reload_skill_commands()
         w._refresh_usage()
+        overview = getattr(w, "overview_store", None)
+        if overview is not None:
+            overview.on_session_changed()
         if page is not None:
             view._restore_cached_scroll(page)
         self.replay.extend(run.pending)

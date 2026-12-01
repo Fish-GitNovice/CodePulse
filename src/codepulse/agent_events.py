@@ -39,6 +39,8 @@ class ToolEvent:
     result: "Result | None" = None
     execution_status: str = ""
     approval_status: str = ""
+    started_at: float = 0.0
+    duration_ms: float | None = None
 
 
 __all__ = ["Phase", "ToolEvent", "ToolPhase"]

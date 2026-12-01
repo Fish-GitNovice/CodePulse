@@ -8,6 +8,9 @@ class ReferenceChrome:
         self.w = window
         self.active = theme.is_dark()
         layout = window.topbar.layout()
+        overview_ctrl = getattr(window, "overview_controller", None)
+        if overview_ctrl is not None:
+            layout.addWidget(overview_ctrl.topbar_button)
         layout.addWidget(window.file_workspace.toggle_button)
         self._timer = QTimer(window)
         self._timer.setInterval(500)
@@ -61,5 +64,12 @@ class ReferenceChrome:
             w.file_workspace.toggle_button.setAccessibleDescription(desc)
         if w.file_workspace.toggle_button.isEnabled() != (not show_dest):
             w.file_workspace.toggle_button.setEnabled(not show_dest)
+        overview_ctrl = getattr(w, "overview_controller", None)
+        if overview_ctrl is not None:
+            show_overview = (not show_dest) and bool(getattr(w, "showing_chat", False))
+            if overview_ctrl.topbar_button.isVisible() != show_overview:
+                overview_ctrl.topbar_button.setVisible(show_overview)
+            if not show_overview and overview_ctrl.is_floating_visible():
+                overview_ctrl.hide_floating()
         # 面板打开时顶栏那枚开关让位给面板自己的标题栏按钮。
         w.file_workspace.sync_toggle_visibility()

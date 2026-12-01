@@ -32,7 +32,7 @@ from ..llm import Provider
 from ..permission import PermissionEngine, PermissionPrompt
 from ..permission.models import PermissionRequest
 from ..subagent import Catalog, Definition
-from ..task import Manager
+from ..task import Manager, Status
 from ..tool import Registry, Result, cwd_from_ctx
 from ..tool.filter import FilterParams, apply_agent_tool_filter, background_denied_tools
 from ..worktree import Manager as WorktreeManager, random_agent_name
@@ -249,7 +249,15 @@ class AgentTool:
         agent = self._build_child(host, definition, args, allowed, denied, is_fork, background, label)
 
         if background:
-            task_id = await self.task_manager.launch(agent, conv, args.name, args.prompt, run_task=task_text)
+            task_id = await self.task_manager.launch(
+                agent,
+                conv,
+                args.name,
+                args.prompt,
+                run_task=task_text,
+                subagent_type=args.subagent_type or definition.name,
+                description=args.description,
+            )
             return Result(json.dumps({"task_id": task_id, "status": "async_launched"}, ensure_ascii=False))
         return await self._run_inline(agent, conv, task_text, args)
 
@@ -426,7 +434,18 @@ class AgentTool:
 
     async def _run_inline(self, agent: Agent, conv: Conversation, task_text: str, args: AgentArgs) -> Result:
         events: asyncio.Queue[Event] = asyncio.Queue(maxsize=FOREGROUND_EVENT_QUEUE)
+        inline_bt = self.task_manager.begin_inline(
+            agent,
+            conv,
+            args.name,
+            args.prompt,
+            events,
+            subagent_type=args.subagent_type,
+            description=args.description,
+        )
         work = asyncio.create_task(self.task_manager.run_inline(agent, conv, task_text, events))
+        inline_bt.work = work
+        self.task_manager._sync_snapshot(inline_bt)
         try:
             # shield：超时只是「不等了」，子 Agent 继续在后台跑，不重头再来。
             text = await asyncio.wait_for(asyncio.shield(work), AUTO_BACKGROUND_SECONDS)
@@ -434,27 +453,46 @@ class AgentTool:
             if work.done():
                 try:
                     text = work.result()
-                except asyncio.TimeoutError:
+                except asyncio.TimeoutError as exc:
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
                     return Result("子 Agent 达到执行时限，已停止。", True, "subagent_timeout")
                 except MaxTurnsReached as exc:
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, result=exc.final_text, err=exc)
                     return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
                 except Exception as exc:
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
                     return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
+                await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "")
                 return Result(text or "子 Agent 没有返回文本")
             if not self.bg_enabled:
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
+                await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED)
                 return Result("子 Agent 达到执行时限，且已禁用后台切换，已停止。", True, "subagent_timeout")
-            task_id = await self.task_manager.adopt_running(agent, conv, args.name, events, work)
+            task_id = await self.task_manager.adopt_running(
+                agent,
+                conv,
+                args.name,
+                events,
+                work,
+                inline_id=inline_bt.id,
+                subagent_type=args.subagent_type,
+                description=args.description,
+                task_text=args.prompt,
+            )
             return Result(json.dumps({"task_id": task_id, "status": "timed_out_to_background"}, ensure_ascii=False))
         except asyncio.CancelledError:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
+            await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED)
             raise
         except MaxTurnsReached as exc:
+            await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, result=exc.final_text, err=exc)
             return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
         except Exception as exc:
+            await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
             return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
+        await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "")
         return Result(text or "子 Agent 没有返回文本")
 
 

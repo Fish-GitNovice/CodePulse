@@ -1251,7 +1251,7 @@ class WorkspaceFiles(QWidget):
             {'title': '折叠所有文件夹', 'callback': self.tree.collapseAll},
         ]
         # 和 ⋯ 菜单同一套白色圆角弹层：原生 QMenu 在深色工作台里是黑底直角。
-        menu = GlassSessionPopup(self, entries, width=214)
+        menu = GlassSessionPopup(self, entries, width=184, compact=True)
         menu.setObjectName('workspaceTreeMenu')
         anchor = self.tree.viewport().mapToGlobal(point)
         screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
@@ -2164,8 +2164,9 @@ class FileWorkspace(QWidget):
     TAB_BROWSER = "browser"      # 内嵌浏览器
     TAB_TERMINAL = "terminal"    # 持久化 PTY 终端
     TAB_BACKGROUND = "background"  # 后台任务的只读输出（载荷是 terminal id）
+    TAB_SUBAGENT = "subagent"      # 子智能体运行态与产出详情（载荷是 task id）
     # 这些页没有查看栏要维护，左侧目录默认也不展开（要展开按目录按钮）。
-    PLAIN_TABS = (TAB_HOME, TAB_WORKSPACE, TAB_BROWSER, TAB_TERMINAL, TAB_BACKGROUND)
+    PLAIN_TABS = (TAB_HOME, TAB_WORKSPACE, TAB_BROWSER, TAB_TERMINAL, TAB_BACKGROUND, TAB_SUBAGENT)
 
     def __init__(self, host):
         super().__init__(host)
@@ -2839,6 +2840,7 @@ class FileWorkspace(QWidget):
         # 后台任务详情按 terminal id 缓存：关掉标签页就随页面一起销毁，
         # 但**不**终止进程——那是「后台任务」面板的取消按钮的职责。
         self._background_pages = {}
+        self._subagent_pages = {}
         toolbar.removeWidget(self.metadata)
         self.metadata.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.metadata.setContentsMargins(12, 4, 12, 6)
@@ -3078,6 +3080,8 @@ class FileWorkspace(QWidget):
         for terminal in self._terminal_pages:
             terminal._render()
         for page in self._background_pages.values():
+            page.sync_theme()
+        for page in self._subagent_pages.values():
             page.sync_theme()
 
     def warm_terminal(self):
@@ -3700,6 +3704,9 @@ class FileWorkspace(QWidget):
             rows, omitted, *repository = result
             self._scope_cache[ticket_scope] = (list(rows), int(omitted or 0), repository)
             self._apply_change_rows(ticket_scope, list(rows), int(omitted or 0))
+            overview = getattr(self.host, "overview_store", None)
+            if overview is not None:
+                overview.ingest_workspace_changes(ticket_scope, list(rows))
 
     def _tree_clicked(self, index):
         if index.isValid() and not self.file_model.isDir(index):
@@ -3974,6 +3981,26 @@ class FileWorkspace(QWidget):
             self._tab_changed(index)
         return index
 
+    def open_subagent_detail(self, task_id: str):
+        """子智能体详情：只读模型/上下文/任务产出，按 task id 复用同一张标签页。"""
+        from codepulse.desktop.workspace.desktop_subagent_detail import SubagentDetail
+        self.set_open(True)
+        store = getattr(self.host, "overview_store", None)
+        snap = store.subagent_snapshot(task_id) if store is not None else None
+        raw_title = snap.display_title if snap is not None else "子智能体"
+        title = raw_title if len(raw_title) <= 18 else raw_title[:17] + "…"
+        index = self._find_tab(self.TAB_SUBAGENT, task_id)
+        if index < 0:
+            page = SubagentDetail(self, task_id)
+            self._subagent_pages[task_id] = page
+            self.pages.addWidget(page)
+            index = self._open_action_tab(self.TAB_SUBAGENT, task_id, title, raw_title)
+        if self.tabs.currentIndex() != index:
+            self.tabs.setCurrentIndex(index)
+        else:
+            self._tab_changed(index)
+        return index
+
     def open_file(self, path):
         path = Path(path).resolve()
         was_open = self.requested_open
@@ -4077,7 +4104,8 @@ class FileWorkspace(QWidget):
             return icon(file_icon_kind(payload), muted, dpr, size=16)
         return icon({self.TAB_CHANGES: "tab", self.TAB_HOME: "tab",
                      self.TAB_WORKSPACE: "folder", self.TAB_BROWSER: "browser",
-                     self.TAB_TERMINAL: "terminal", self.TAB_BACKGROUND: "history"}.get(kind, "workspace"),
+                     self.TAB_TERMINAL: "terminal", self.TAB_BACKGROUND: "history",
+                     self.TAB_SUBAGENT: "tool_team"}.get(kind, "workspace"),
                     muted, dpr, size=16)
 
     def _add_tab(self, kind, payload=None, title="", tooltip=""):
@@ -4246,7 +4274,8 @@ class FileWorkspace(QWidget):
                     self.TAB_WORKSPACE: self.workspace_page,
                     self.TAB_BROWSER: self.browser_page,
                     self.TAB_TERMINAL: self.terminal_page,
-                    self.TAB_BACKGROUND: self._background_pages.get(self._tab_payload(index))}[kind]
+                    self.TAB_BACKGROUND: self._background_pages.get(self._tab_payload(index)),
+                    self.TAB_SUBAGENT: self._subagent_pages.get(self._tab_payload(index))}[kind]
             self._place_change_list()
             self.attach_button.hide()
             self.viewer_refresh_button.hide()

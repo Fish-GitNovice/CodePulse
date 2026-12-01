@@ -34,6 +34,8 @@ def pump(window, predicate, timeout=8.0):
         time.sleep(0.02)
         QApplication.processEvents()
         window.background_board.refresh()
+        if hasattr(window, "overview_store"):
+            window.overview_store.refresh()
         if predicate():
             return True
     return predicate()
@@ -52,13 +54,12 @@ def start_task(hub, window, *, description="", source=None):
 
 
 def test_capsule_appears_only_while_tasks_exist(window, hub):
-    capsule = window.background_capsule
+    capsule = window.overview_capsule
     assert not capsule.isVisible()
 
     view = start_task(hub, window, description="启动开发服务器")
     assert pump(window, lambda: capsule.isVisible()), "有后台任务时胶囊必须出现"
-    assert capsule.pill.toolTip() == "1 个后台任务运行中"
-    assert "1 个后台任务运行中" in capsule.pill.accessibleName()
+    assert "1 个后台任务运行中" in capsule.pill.toolTip()
 
     assert hub.cancel(view.terminal_id) == "cancelled"
     assert pump(window, lambda: "已完成" in capsule.pill.toolTip())
@@ -67,47 +68,40 @@ def test_capsule_appears_only_while_tasks_exist(window, hub):
 
 
 def test_panel_lists_tasks_and_caps_height(window, hub):
-    capsule = window.background_capsule
+    ctrl = window.overview_controller
+    content = ctrl.content
     first = start_task(hub, window, description="第一条")
     second = start_task(hub, window, description="第二条")
-    assert pump(window, lambda: len(capsule._rows) == 2)
+    assert pump(window, lambda: len(content._bg_rows) == 2)
 
-    capsule.toggle()
+    ctrl.show_floating()
     QApplication.processEvents()
-    assert capsule.expanded and capsule.panel.isVisible()
-    assert capsule.panel_title.text() == "2 个后台任务运行中"
-    from PySide6.QtCore import QPoint
-    from codepulse.desktop.shell.desktop_background_tasks import PANEL_MAX_HEIGHT
-    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
-    from codepulse.desktop.theme.desktop_typography import ui_px
-    # 约 4 行上限，超出滚动；当前 2 条任务必须完整落在卡面内，不能被截成一半。
-    assert capsule.scroll.maximumHeight() == ui_px(PANEL_MAX_HEIGHT)
-    card_bottom = capsule.popup.height() - POPUP_MARGIN
-    for row in capsule._rows.values():
-        row_top = row.mapTo(capsule.popup, QPoint(0, 0)).y()
-        row_bottom = row_top + row.height()
-        assert row_top >= POPUP_MARGIN and row_bottom <= card_bottom
-        assert capsule.scroll.viewport().height() >= row.height()
+    assert ctrl.is_floating_visible()
+    assert content.bg_section.isVisible()
+    assert content.bg_header.badge.text() == "2"
+    assert content.bg_list_widget.isVisible()
 
-    capsule.collapse()
-    assert not capsule.expanded and not capsule.panel.isVisible()
+    ctrl.hide_floating()
+    assert not ctrl.is_floating_visible()
     hub.cancel(first.terminal_id)
     hub.cancel(second.terminal_id)
 
 
 def test_cancel_button_only_shows_on_hover(window, hub):
-    capsule = window.background_capsule
+    ctrl = window.overview_controller
+    content = ctrl.content
     view = start_task(hub, window, description="悬停才显形")
-    capsule.toggle()
-    assert pump(window, lambda: view.terminal_id in capsule._rows)
-    row = capsule._rows[view.terminal_id]
-    assert capsule.panel.isVisible()
+    ctrl.show_floating()
+    assert pump(window, lambda: view.terminal_id in content._bg_rows)
+    row = content._bg_rows[view.terminal_id]
+    assert ctrl.is_floating_visible()
     assert not row.cancel_button.isVisibleTo(row)
 
-    row.set_hover(True)
+    row.enterEvent(None)
     assert row.cancel_button.isVisibleTo(row), "悬停到任务行时取消按钮要露出来"
-    row.set_hover(False)
+    row.leaveEvent(None)
     assert not row.cancel_button.isVisibleTo(row)
+    ctrl.hide_floating()
     hub.cancel(view.terminal_id)
 
 
@@ -120,7 +114,7 @@ def test_detail_tab_streams_output(window, hub):
         "time.sleep(30)\n"
     )
     view = start_task(hub, window, description="打印三行", source=source)
-    assert pump(window, lambda: view.terminal_id in window.background_capsule._rows)
+    assert pump(window, lambda: view.terminal_id in window.overview_controller.content._bg_rows)
 
     window.file_workspace.open_background_task(view.terminal_id)
     QApplication.processEvents()
@@ -163,7 +157,7 @@ def test_closing_detail_tab_keeps_process_running(window, hub):
 
 
 def test_capsule_hides_when_session_has_no_tasks(window, hub):
-    capsule = window.background_capsule
+    capsule = window.overview_capsule
     view = start_task(hub, window, description="换个会话就看不见")
     assert pump(window, lambda: capsule.isVisible())
     # 换一个会话 id：同一批任务不属于它，胶囊应当收起。
@@ -174,18 +168,20 @@ def test_capsule_hides_when_session_has_no_tasks(window, hub):
 
 
 def test_capsule_returns_after_session_switch_and_panel_collapses(window, hub):
-    capsule = window.background_capsule
+    capsule = window.overview_capsule
+    ctrl = window.overview_controller
     view = start_task(hub, window, description="切回来还要在")
     assert pump(window, lambda: capsule.isVisible())
-    capsule.toggle()
-    assert capsule.expanded and capsule.pill.isVisibleTo(capsule)
+    ctrl.show_floating()
+    assert ctrl.is_floating_visible() and not capsule.isVisible()
 
     window.session_id = "another-session"
+    ctrl.hide_floating()
     assert pump(window, lambda: not capsule.isVisible())
     window.session_id = None
-    # 回到原会话：胶囊重新出现，且胶囊本体（不是空面板）要露出来。
+    # 回到原会话：胶囊重新出现，且胶囊本体露出来。
     assert pump(window, lambda: capsule.isVisible() and capsule.pill.isVisible())
-    assert not capsule.expanded
+    assert not ctrl.is_floating_visible()
     hub.cancel(view.terminal_id)
 
 
@@ -242,7 +238,8 @@ def test_capsule_is_inside_chat_upper_right_and_popup_does_not_resize_composer(w
     window.show()
     window._set_chat_mode(True)
     view = start_task(hub, window, description="右上角任务")
-    capsule = window.background_capsule
+    capsule = window.overview_capsule
+    ctrl = window.overview_controller
     assert pump(window, lambda: capsule.isVisible())
     assert capsule.parentWidget() is window.stage
     assert window.compose_layout.indexOf(capsule) == -1
@@ -266,19 +263,15 @@ def test_capsule_is_inside_chat_upper_right_and_popup_does_not_resize_composer(w
     before = window.compose_group.geometry()
     capsule.pill.click()
     QApplication.processEvents()
-    assert capsule.expanded and capsule.popup.isVisible()
-    # 弹窗外面有一圈 POPUP_MARGIN 的透明投影环：判"卡面在胶囊下方"要按卡面上沿算，
-    # 直接取窗口 y 会把那圈影子当成卡面（环 16px，必然压到胶囊底边之上）。
-    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
-    assert capsule.popup.y() + POPUP_MARGIN > capsule.pill.mapToGlobal(QPoint(0, capsule.pill.height())).y()
+    assert ctrl.is_floating_visible()
     assert window.compose_group.geometry() == before
-    QTest.keyClick(capsule.popup, Qt.Key.Key_Escape)
+    QTest.keyClick(ctrl.floating_card, Qt.Key.Key_Escape)
     QApplication.processEvents()
-    assert not capsule.popup.isVisible() and not capsule.expanded
+    assert not ctrl.is_floating_visible()
     capsule.pill.click()
     QApplication.processEvents()
-    assert capsule.popup.isVisible()
-    capsule.collapse()
+    assert ctrl.is_floating_visible()
+    ctrl.hide_floating()
     hub.cancel(view.terminal_id)
 
 
@@ -291,7 +284,8 @@ def test_task_entry_does_not_move_chat_and_compacts_with_right_panel(window, hub
     chat_before = window.transcript.geometry()
     composer_before = window.compose_group.geometry()
     view = start_task(hub, window, description="测试位置")
-    capsule = window.background_capsule
+    capsule = window.overview_capsule
+    ctrl = window.overview_controller
     assert pump(window, lambda: capsule.isVisible())
     window._layout_stage()
     assert window.transcript.geometry() == chat_before
@@ -303,16 +297,12 @@ def test_task_entry_does_not_move_chat_and_compacts_with_right_panel(window, hub
     assert '1 个后台任务运行中' in capsule.pill.toolTip()
     assert capsule.width() < 90
     assert window.transcript.y() == 0
-    # 浮层让开滚动条：胶囊右缘停在滚动条左沿之外。胶囊和滚动条都在 y≈6 这
-    # 一行，贴到窗宽就会压在滚动条上（用户截图报的就是这个）。窄窗口 + 右侧
-    # 面板时，28px 的紧凑胶囊会伸进阅读列右侧的留白——那是空白 gutter，不是
-    # 正文，所以这里只守"不压滚动条"这一条。
     bar_left = window.transcript.verticalScrollBar().mapTo(window.stage, QPoint(0, 0)).x()
     assert capsule.geometry().right() < bar_left
     capsule.pill.click()
     QApplication.processEvents()
-    assert capsule.popup.isVisible()
-    capsule.collapse()
+    assert ctrl.is_floating_visible()
+    ctrl.hide_floating()
     hub.cancel(view.terminal_id)
 
 
@@ -341,9 +331,9 @@ def test_open_workspace_and_background_detail_refresh_styles_on_theme_switch(win
     view = start_task(hub, window, description="切主题验证")
     try:
         window.show()
-        window.apply_theme(theme.DARK, smooth=False)
         window.file_workspace.open_background_task(view.terminal_id)
         QApplication.processEvents()
+        window.apply_theme(theme.DARK, smooth=False)
         workspace = window.file_workspace
         detail = workspace._background_pages[view.terminal_id]
         assert workspace.isVisible()

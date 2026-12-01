@@ -263,7 +263,8 @@ class DesktopConversationView:
             (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens),
             {name: getattr(w, name) for name in (
                 "_turn_stage", "_last_error", "_stopped", "_input_locked",
-                "_session_hooks_started", "_session_ended", "_turn_attachment_context") if hasattr(w, name)},
+                "_session_hooks_started", "_session_ended", "_turn_attachment_context",
+                "_overview_tool_calls", "_overview_plan", "_overview_last_elapsed_sec") if hasattr(w, name)},
             {name: getattr(w, name) for name in (
                 "active_skills", "skills_catalog", "skills_registry", "skill_tools", "skill_executor") if hasattr(w, name)},
             tuple(expanded), signature,
@@ -488,6 +489,9 @@ class DesktopConversationView:
         if runs is not None and runs.current() is not None:
             runs.detach()
             retained = True
+        restore_bar = getattr(w, "_restore_transcript_scrollbar", None)
+        if callable(restore_bar):
+            restore_bar(previous)
         previous.hide()
         if cached is not None:
             # fork 页是分片建的：激活前先补完剩余部分，否则读者会看到页面
@@ -700,6 +704,9 @@ class DesktopConversationView:
                 w.live_provider = item.live_provider
                 w.live_registry = item.live_registry
                 w.live_permission = item.live_permission
+                overview = getattr(w, "overview_store", None)
+                if overview is not None:
+                    overview.on_turn_state_sync()
             elif isinstance(item, events.ModelEvent):
                 event = item.event
                 if getattr(event, 'user_message', ''):
@@ -840,6 +847,9 @@ class DesktopConversationView:
                     w._stage("正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果")
                     if event.tool.approval_status:
                         w._stage({'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status])
+                    overview = getattr(w, "overview_store", None)
+                    if overview is not None:
+                        overview.on_tool_event(event.tool)
                 if event.notice and getattr(event, 'retry', None) is None:
                     if getattr(event, 'notice_kind', '') == 'steering':
                         # 插话被策略拦截：核销对应的乐观引导行。
@@ -931,6 +941,9 @@ class DesktopConversationView:
                 ring = getattr(w, "context_ring", None)
                 if ring is not None:
                     ring.refresh()
+                overview = getattr(w, "overview_store", None)
+                if overview is not None:
+                    overview.on_turn_finished()
                 # A reply can finish while the user edits settings. Preserve
                 # that editor's focus instead of moving it to hidden chat input.
                 if w._settings_dialog is None:
@@ -1048,7 +1061,14 @@ class DesktopConversationView:
         w._popped_image_keys.clear()
         w.total_input_tokens = w.total_output_tokens = 0
         w.cache_read_tokens = w.cache_write_tokens = 0
+        w._overview_tool_calls = []
+        w._overview_plan = None
+        w._overview_last_elapsed_sec = 0.0
+        w._turn_started = None
         w._refresh_attachments()
+        overview = getattr(w, "overview_store", None)
+        if overview is not None:
+            overview.on_session_changed(refresh_diff=not silent)
         w.sessions_box.clearSelection()
         w._set_status("")
         if not silent:
@@ -2133,7 +2153,8 @@ class DesktopConversationView:
         height = max(1, w.stage.height() - w.compose_layout.sizeHint().height() - 12)
         page.setGeometry(0, 0, width, height)
         lane = w.compose_group.geometry()
-        scrollbar = page.verticalScrollBar().sizeHint().width()
+        vbar = page.verticalScrollBar()
+        scrollbar = 0 if getattr(vbar, "_overlay", False) else vbar.sizeHint().width()
         page.set_reading_inset(lane.left(), width - lane.left() - lane.width() - scrollbar)
 
     @staticmethod
