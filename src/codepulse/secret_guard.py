@@ -24,21 +24,27 @@ MIN_REGISTERED_LENGTH = 12
 
 _lock = threading.Lock()
 _registered: set[str] = set()
+_sorted_registered: tuple[str, ...] = ()
 
 
 def register_secret(value: object) -> None:
     """登记一个真实密钥值；之后它在任何输出里都会被替换成掩码。"""
+    global _sorted_registered
     text = str(value or "").strip()
     if len(text) < MIN_REGISTERED_LENGTH:
         return
     with _lock:
-        _registered.add(text)
+        if text not in _registered:
+            _registered.add(text)
+            _sorted_registered = tuple(sorted(_registered, key=len, reverse=True))
 
 
 def reset_registered() -> None:
     """清空登记表（测试与配置重载用）。"""
+    global _sorted_registered
     with _lock:
         _registered.clear()
+        _sorted_registered = ()
 
 
 def registered_count() -> int:
@@ -126,8 +132,7 @@ def redact(text: str) -> tuple[str, int]:
         return text, 0
     hits = 0
     with _lock:
-        # 长值优先：一把密钥包含另一把的子串时，先替换长的才不会留下残渣。
-        values = sorted(_registered, key=len, reverse=True)
+        values = _sorted_registered
     for value in values:
         if value in text:
             hits += text.count(value)
@@ -139,15 +144,15 @@ def redact(text: str) -> tuple[str, int]:
     # 这里不能用 subn：`_mask_assignment` 对"看着像占位符"的值会原样返回，
     # 而 subn 把它也算作一次替换，于是文本没变却多报一处命中。
     assignment_hits = 0
+    if ":" in text or "=" in text:
+        def replace(match: re.Match[str]) -> str:
+            nonlocal assignment_hits
+            masked = _mask_assignment(match)
+            if masked != match.group(0):
+                assignment_hits += 1
+            return masked
 
-    def replace(match: re.Match[str]) -> str:
-        nonlocal assignment_hits
-        masked = _mask_assignment(match)
-        if masked != match.group(0):
-            assignment_hits += 1
-        return masked
-
-    text = _ASSIGNMENT.sub(replace, text)
+        text = _ASSIGNMENT.sub(replace, text)
     return text, hits + assignment_hits
 
 

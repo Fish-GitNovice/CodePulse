@@ -23,6 +23,9 @@ _RECREATE = re.compile(r'复刻|还原|仿写|仿制|照原版|正版|原版|\b(
 # 产物里出现这些标记才说明它在渲染/交互，而不是一份静态报告。
 _MARKUP = re.compile(r'<canvas\b|<script\b|addEventListener|onClick|useState|requestAnimationFrame|'
                      r'new\s+THREE\.|createRenderer', re.I)
+# 纯代码矢量插画（例如 SVG 动画或生物/机械场景）无须 script/canvas 也应走视觉验收，但不误伤小图标。
+_SVG_VIEWBOX = re.compile(r'<svg\b[^>]*viewBox\s*=', re.I)
+_SVG_PRIMITIVE = re.compile(r'<(?:path|circle|ellipse|rect|polygon|polyline)\b', re.I)
 _JS_RENDER_MARKUP = re.compile(
     r'getContext\s*\(\s*[\'"](?:2d|webgl2?)[\'"]|requestAnimationFrame|'
     r'\b(?:ctx|context)\.(?:fillRect|drawImage|fillText|beginPath|strokeRect)\s*\(|'
@@ -318,13 +321,19 @@ class UIQuality:
 
         return ARTIFACT_OUTPUT_FLOOR if self.active else 0
 
+    @staticmethod
+    def _has_render_or_vector_art(text: str) -> bool:
+        if _MARKUP.search(text):
+            return True
+        return bool(_SVG_VIEWBOX.search(text) and len(_SVG_PRIMITIVE.findall(text)) >= 4)
+
     def _renders(self, content, path):
         """True when this write/edit produces a page that actually renders or reacts.
 
         ``edit`` only carries a fragment, so fall back to the file on disk:
         writing a skeleton first and filling it in later must not escape the gate.
         """
-        if _MARKUP.search(content or ''):
+        if self._has_render_or_vector_art(content or ''):
             return True
         target = self._path(path) if path else ''
         if not target or not Path(target).is_file():
@@ -336,7 +345,7 @@ class UIQuality:
                 head = handle.read(400_000)
         except OSError:
             return False
-        return bool(_MARKUP.search(head))
+        return self._has_render_or_vector_art(head)
 
     def _path(self, path):
         return str((self.project / path).resolve())
@@ -401,7 +410,16 @@ class UIQuality:
         args, name = call.arguments, call.tool_name
         path = str(args.get('path', ''))
         if name in {'write', 'edit'}:
-            content = str(args.get('content', ''))
+            if name == 'write':
+                content = str(args.get('content') or '')
+            elif isinstance(args.get('edits'), list):
+                content = '\n'.join(
+                    str(item.get('new_string') or '')
+                    for item in args['edits']
+                    if isinstance(item, dict)
+                )
+            else:
+                content = str(args.get('new_string') or args.get('content') or '')
             suffix = Path(path).suffix.lower()
             # 产物驱动激活：写/改一个真正在渲染或交互的页面就进入工作流。
             # 不看字数、也不看用户第一句里有没有"网页"——分块写文件同样会进来。

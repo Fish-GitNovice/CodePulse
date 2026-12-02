@@ -14,6 +14,7 @@ import subprocess
 import time
 from collections.abc import Callable
 
+from .child_env import runtime_environment
 from .process_guard import check_process_command
 
 OUTPUT_DRAIN_SECONDS = 0.25
@@ -22,7 +23,8 @@ _pending_cleanup: set[asyncio.Task] = set()
 
 
 def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
-                           grace_seconds: float = 0.0) -> bool:
+                           grace_seconds: float = 0.0,
+                           killer_env: dict[str, str] | None = None) -> bool:
     """终止一棵同步（subprocess.Popen）进程树并回收。
 
     Windows 用 taskkill /T /F；POSIX 先对进程组 SIGTERM 并留 `grace_seconds`
@@ -38,6 +40,7 @@ def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
         try:
             subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
                            capture_output=True, timeout=timeout,
+                           env=killer_env if killer_env is not None else runtime_environment(),
                            creationflags=subprocess.CREATE_NO_WINDOW)
         except (OSError, subprocess.SubprocessError):
             pass

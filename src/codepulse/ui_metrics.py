@@ -103,6 +103,40 @@ def canvas_failure(canvas) -> str | None:
             'renderer.setPixelRatio(Math.min(devicePixelRatio, 2)) 并让 CSS 尺寸与画布同步')
 
 
+def vector_failure(vector) -> str | None:
+    """Detect broken SVG/vector illustration geometry from DOM bounding-box facts."""
+    if not isinstance(vector, dict):
+        return None
+    if vector.get('invisible'):
+        return '主 SVG 图形整体不可见（opacity=0 或 visibility=hidden）'
+    total = vector.get('primitive_count') or 0
+    instances = vector.get('instance_count', total)
+    collapsed = vector.get('collapsed_primitives') or 0
+    collapsed_inst = vector.get('collapsed_instances', collapsed)
+    if total >= 4 and instances > 0 and collapsed_inst >= instances:
+        return 'SVG 矢量图元尺寸全部坍缩为 0×0，未正确绘制图形'
+    rendered = vector.get('rendered_primitives', total)
+    rendered_instances = vector.get('rendered_instances', rendered)
+    if (vector.get('has_viewbox') and 'in_viewbox_primitives' in vector
+            and rendered >= 4 and rendered_instances > 0 and (vector.get('in_viewbox_primitives') or 0) == 0):
+        return 'SVG 所有可见图元均落在 viewBox 之外，画面为空'
+    fill = vector.get('content_fill')
+    if isinstance(fill, (int, float)) and rendered >= 4 and 0 < fill < 0.025:
+        return f'SVG 图形内容仅占据 viewBox 面积的 {fill:.1%}，坐标系与 viewBox 比例严重失调'
+    return None
+
+
+def artwork_failure(region) -> str | None:
+    """Detect empty or solid-color primary artwork region even when outer page UI has high contrast."""
+    if not isinstance(region, dict):
+        return None
+    if (region.get('dark_ratio', 0) >= BLANK_RATIO
+            or region.get('bright_ratio', 0) >= BLANK_RATIO
+            or region.get('contrast', 1) < 0.08):
+        return '主图形区域（canvas/SVG）几乎纯色或无有效层次，核心绘图未生效'
+    return None
+
+
 def judge(metrics: dict) -> dict:
     """Turn statistics into blocking failures and non-blocking warnings."""
     failures, warnings = [], []
@@ -113,6 +147,28 @@ def judge(metrics: dict) -> dict:
     blur = canvas_failure(metrics.get('canvas'))
     if blur:
         failures.append(blur)
+    vec_err = vector_failure(metrics.get('vector'))
+    if vec_err:
+        failures.append(vec_err)
+    art_err = artwork_failure(metrics.get('artwork_region'))
+    if art_err:
+        failures.append(art_err)
+    vector = metrics.get('vector')
+    if isinstance(vector, dict):
+        clipped = vector.get('severe_clips') or []
+        if clipped:
+            sample = '；'.join(str(item) for item in clipped[:3])
+            warnings.append(
+                f'SVG 有 {len(clipped)} 处元素超出 viewBox（{sample}）；'
+                '若为视差循环或背景出血可忽略，否则请结合截图确认主体未被裁切'
+            )
+        overlaps = vector.get('text_overlaps') or 0
+        if overlaps:
+            warnings.append(f'检测到 {overlaps} 对 SVG 文本标签边界重叠，确认文字清晰可读')
+        fill = vector.get('content_fill')
+        total = vector.get('primitive_count') or 0
+        if isinstance(fill, (int, float)) and total >= 4 and 0.025 <= fill < 0.12:
+            warnings.append(f'SVG 图形在 viewBox 中偏小（仅占 {fill:.1%}），请确认构图占比')
     if metrics['saturation'] < 0.10:
         warnings.append(f"平均饱和度很低（{metrics['saturation']:.2f}），确认是有意的单色调设计")
     if metrics['sharpness'] < 0.01 and metrics['contrast'] >= 0.30:

@@ -21,14 +21,19 @@ def edit_stats(name: str, arguments) -> tuple[int, int]:
     """
     if name not in EDIT_TOOLS or not isinstance(arguments, dict):
         return 0, 0
+    def lines(text: str) -> int:
+        return text.count("\n") + int(bool(text) and not text.endswith("\n")) if len(text) > 30_000 else len(text.splitlines())
+
     if name == "edit":
+        edits = arguments.get("edits")
+        if isinstance(edits, list) and edits and not arguments.get("old_string"):
+            added = sum(lines(str(item.get("new_string") or "")) for item in edits if isinstance(item, dict))
+            removed = sum(lines(str(item.get("old_string") or "")) for item in edits if isinstance(item, dict))
+            return added, removed
         old = str(arguments.get("old_string") or "")
         new = str(arguments.get("new_string") or "")
     else:
         old = ""
         new = str(arguments.get("content") or "")
-
-    def lines(text: str) -> int:
-        return text.count("\n") + int(bool(text) and not text.endswith("\n")) if len(text) > 30_000 else len(text.splitlines())
 
     return lines(new), lines(old)

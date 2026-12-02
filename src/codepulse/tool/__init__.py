@@ -82,7 +82,7 @@ class Registry:
         self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
         self._tools: dict[str, Tool] = {}
         self._disabled: set[str] = set()
-        self._validators: dict[str, tuple[str, Any]] = {}
+        self._validators: dict[str, tuple[str, Any, dict[str, Any]]] = {}
 
     def register(self, tool: Tool) -> None:
         if tool.name in self._tools:
@@ -225,7 +225,7 @@ class Registry:
             return Result('无法验证工具参数 schema 或其引用。', True, 'invalid_tool_schema')
         return None
 
-    async def execute(self, name: str, args: str | dict[str, Any], timeout: float | None = None) -> Result:
+    async def execute(self, name: str, args: str | dict[str, Any], timeout: float | None = None, *, validate: bool = True) -> Result:
         tool = self.get(name)
         if tool is None:
             return Result(f"工具未注册或已禁用：{name}", True, "unknown_tool")
@@ -233,9 +233,10 @@ class Registry:
             parsed = json.loads(args or '{}') if isinstance(args, str) else args
         except (ValueError, TypeError):
             return Result('工具参数不是有效的 JSON。', True, 'invalid_arguments')
-        error = self.validate_arguments(name, parsed)
-        if error is not None:
-            return error
+        if validate:
+            error = self.validate_arguments(name, parsed)
+            if error is not None:
+                return error
         # 每个工具可以声明自己的超时：Agent 工具要等子 Agent 跑完（上限 120 秒
         # 才切后台），bash 要跑构建 / 测试这类长命令，30 秒的默认值会把它们误杀。
         limit = timeout if timeout is not None else float(getattr(tool, "timeout", DEFAULT_TIMEOUT))

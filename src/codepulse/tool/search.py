@@ -25,11 +25,12 @@ from ..permission.sandbox import PathSandbox
 from ..git_safety import inspection_environment
 
 IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".codepulse",
-                ".pytest_cache", ".ruff_cache", ".mypy_cache", ".tox", ".next"}
+                ".pytest_cache", ".ruff_cache", ".mypy_cache", ".tox", ".next",
+                ".gradle", ".turbo", ".nuxt", ".svelte-kit", ".parcel-cache", ".sass-cache"}
 MAX_SCAN_FILES = 10000
 MAX_PATH_LIST_BYTES = 4 * 1024 * 1024
 SCAN_SECONDS = 8.0
-MAX_SCAN_DIRECTORIES = 512
+MAX_SCAN_DIRECTORIES = 2048
 
 
 @dataclass
@@ -369,8 +370,12 @@ class Glob(BaseTool):
 class Grep(BaseTool):
     name = "search"
     read_only = True
-    description = "用 Python 正则搜索文本，返回 相对路径:行号:内容。可选 path、glob 过滤。最多 100 条，每文件扫描前 256 KiB；Git 项目遵循忽略规则，跳过二进制、依赖和运行目录。"
+    description = "用 Python 正则搜索文本，返回 相对路径:行号:内容。可选 path、glob 过滤与 symbols=true（仅匹配类/函数/接口等声明行）。最多 100 条，每文件扫描前 256 KiB；Git 项目遵循忽略规则，跳过二进制、依赖和运行目录。"
     parameters = schema(["pattern"], pattern="Python 正则表达式", path="可选文件或目录，默认工作目录", glob="可选文件名过滤，如 **/*.py")
+    parameters["properties"]["symbols"] = {
+        "type": "boolean",
+        "description": "可选：设为 true 时仅保留类、函数、方法、接口、类型、结构体等符号定义行，过滤普通调用与导入噪音。",
+    }
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         from .search_worker import search_pool
@@ -466,6 +471,9 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
 
             candidates_str = _iter_passed_files()
         utf8_decoder_factory = codecs.getincrementaldecoder("utf-8-sig")
+        symbols_only = bool(args.get("symbols"))
+        if symbols_only:
+            from .symbols import symbol_definition_lines
         for count, (file_str, rel_posix) in enumerate(candidates_str, 1):
             if match_all:
                 matched_glob = True
@@ -476,7 +484,7 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                 matched_glob = matches(rel_posix, str(glob_pattern))
             if matched_glob:
                 try:
-                    with open(file_str, "rb") as handle:
+                    with Path(file_str).open("rb") as handle:
                         data = handle.read(MAX_CONTENT + 1)
                     if b"\x00" not in data:
                         content_clipped = len(data) > MAX_CONTENT
@@ -494,9 +502,18 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                                 bad_encoding_files.append(shown)
                             continue
                         shown_path: str | None = rel_posix if (same_base and rel_posix is not None) else None
+                        def_lines: set[int] | None = None
+                        if symbols_only:
+                            if not expression.search(text):
+                                continue
+                            def_lines = symbol_definition_lines(Path(file_str), text)
+                            if not def_lines:
+                                continue
                         for line_number, line in enumerate(text.splitlines(), 1):
                             if len(line) > 2000:
                                 clipped = True
+                            if def_lines is not None and line_number not in def_lines:
+                                continue
                             if expression.search(line[:2000]):
                                 if len(results) == MAX_RESULTS:
                                     clipped = True

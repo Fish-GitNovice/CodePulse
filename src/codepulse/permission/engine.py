@@ -119,12 +119,13 @@ _BUILTIN_REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
 
 _BUILTIN_OPTIONAL_ARGS: dict[str, set[str]] = {
     "review_ui": {"model"},
-    "search": {"path", "glob"},
+    "search": {"path", "glob", "symbols"},
     "find": {"path"},
+    "edit": {"edits"},
     "generate_video": {"size", "duration_seconds", "preset", "audio", "steps"},
     "generate_image": {"size", "preset", "steps"},
     "run": {"timeout", "shell", "env", "expected_exit_codes", "description", "run_in_background"},
-    "read": {"offset", "limit", "force", "count_rows", "stat", "column"},
+    "read": {"offset", "limit", "force", "outline", "count_rows", "stat", "column"},
     "read_document_image": {"index", "mode"},
 }
 
@@ -459,6 +460,10 @@ class PermissionEngine:
 
     def _validate_builtin_args(self, tool: str, args: dict[str, Any]) -> PermissionDecision | None:
         required = _BUILTIN_REQUIRED_ARGS[tool]
+        if tool == "edit" and "edits" in args:
+            if "old_string" in args or "new_string" in args:
+                return PermissionDecision("deny", "edits 与 old_string/new_string 不能同时传入", "invalid_arguments")
+            required = ("path",)
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
@@ -469,11 +474,21 @@ class PermissionEngine:
             except ValueError as exc:
                 return PermissionDecision("deny", str(exc), "invalid_arguments")
         for key, item in args.items():
+            if tool == "edit" and key == "edits":
+                if not isinstance(item, list) or not 1 <= len(item) <= 30:
+                    return PermissionDecision("deny", "edits 必须包含 1–30 条替换项", "invalid_arguments")
+                for h in item:
+                    if (not isinstance(h, dict) or not isinstance(h.get("old_string"), str)
+                            or not h["old_string"] or not isinstance(h.get("new_string"), str)):
+                        return PermissionDecision("deny", "edits 每一项必须包含非空 old_string 与 new_string", "invalid_arguments")
+                continue
             if tool == "read" and key == "stat":
                 if not isinstance(item, str) or item not in {"max", "min"}:
                     return PermissionDecision("deny", "stat 必须为 max 或 min", "invalid_arguments")
                 continue
-            if (tool == "read" and key in {"force", "count_rows"}) or (tool == "run" and key == "run_in_background"):
+            if ((tool == "read" and key in {"force", "count_rows", "outline"})
+                    or (tool == "search" and key == "symbols")
+                    or (tool == "run" and key == "run_in_background")):
                 if type(item) is not bool:
                     return PermissionDecision("deny", f"{key} 必须是布尔值", "invalid_arguments")
                 continue

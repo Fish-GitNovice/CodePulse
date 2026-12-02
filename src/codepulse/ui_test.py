@@ -63,10 +63,204 @@ _CANVAS_FACTS = '''() => {
 }'''
 
 
+_VECTOR_FACTS = '''() => {
+    const NON_RENDERED = 'defs,clipPath,mask,pattern,symbol,marker';
+    const LEAF_SELECTOR = 'path,circle,ellipse,rect,polygon,polyline,line';
+    const SHAPE_SELECTOR = LEAF_SELECTOR + ',use';
+    const expandedShapeCount = (svg, nodes) => {
+        const doc = svg.ownerDocument;
+        const countNode = (node, depth, seen) => {
+            if (!node || depth > 4) return 0;
+            const tag = (node.tagName || '').toLowerCase();
+            if (tag === 'use') {
+                const href = node.getAttribute('href') || node.getAttribute('xlink:href') || '';
+                if (href.startsWith('#') && !seen.has(href)) {
+                    const ref = doc.getElementById(href.slice(1));
+                    if (ref) {
+                        const nextSeen = new Set(seen);
+                        nextSeen.add(href);
+                        return countNode(ref, depth + 1, nextSeen);
+                    }
+                }
+                return 1;
+            }
+            if (node.matches && node.matches(LEAF_SELECTOR)) return 1;
+            let total = 0;
+            for (const child of node.children || []) {
+                if (child.matches && child.matches(NON_RENDERED)) continue;
+                total += countNode(child, depth + 1, seen);
+            }
+            return total;
+        };
+        let sum = 0;
+        for (const n of nodes) sum += countNode(n, 0, new Set());
+        return sum;
+    };
+    const svgs = Array.from(document.querySelectorAll('svg'));
+    let best = null, bestArea = 0;
+    for (const svg of svgs) {
+        const rect = svg.getBoundingClientRect();
+        const area = rect.width * rect.height;
+        const topShapes = Array.from(svg.querySelectorAll(SHAPE_SELECTOR))
+            .filter(n => !n.closest(NON_RENDERED));
+        const primCount = expandedShapeCount(svg, topShapes);
+        if (rect.width >= 120 && rect.height >= 80 && primCount >= 4 && area > bestArea) {
+            best = svg;
+            bestArea = area;
+        }
+    }
+    if (!best) return null;
+    const uniqueSelector = el => {
+        if (el.id && typeof CSS !== 'undefined' && CSS.escape) return '#' + CSS.escape(el.id);
+        if (svgs.length === 1) return 'svg';
+        const parts = [];
+        for (let cur = el; cur && cur.nodeType === 1 && cur !== document.documentElement; cur = cur.parentElement) {
+            if (cur.id && typeof CSS !== 'undefined' && CSS.escape) {
+                parts.unshift('#' + CSS.escape(cur.id));
+                break;
+            }
+            const tag = cur.tagName.toLowerCase();
+            let idx = 1;
+            for (let sib = cur.previousElementSibling; sib; sib = sib.previousElementSibling) {
+                if (sib.tagName === cur.tagName) idx++;
+            }
+            parts.unshift(`${tag}:nth-of-type(${idx})`);
+        }
+        return parts.join(' > ') || 'svg';
+    };
+    const describeNode = node => {
+        const tag = node.tagName.toLowerCase();
+        if (node.id) return `${tag}#${node.id}`;
+        for (let p = node.parentElement; p && p !== best; p = p.parentElement) {
+            if (p.id) return `#${p.id} > ${tag}`;
+        }
+        return tag;
+    };
+    const rect = best.getBoundingClientRect();
+    const style = getComputedStyle(best);
+    const vb = best.viewBox && best.viewBox.baseVal;
+    const hasVb = vb && vb.width > 0 && vb.height > 0;
+    const shapes = Array.from(best.querySelectorAll(SHAPE_SELECTOR)).filter(n => !n.closest(NON_RENDERED));
+    let rootCtmInv = null;
+    try {
+        const rootCtm = best.getScreenCTM();
+        if (rootCtm) rootCtmInv = rootCtm.inverse();
+    } catch (e) {}
+    let collapsed = 0, collapsedExpanded = 0, renderedCount = 0, inViewboxCount = 0, expandedRendered = 0;
+    const severeClips = [];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const node of shapes) {
+        try {
+            let hidden = false;
+            for (let cur = node; cur && cur !== best; cur = cur.parentElement) {
+                if (getComputedStyle(cur).display === 'none') { hidden = true; break; }
+            }
+            if (hidden || getComputedStyle(node).visibility === 'hidden') continue;
+            const nodeExpanded = expandedShapeCount(best, [node]);
+            const b = node.getBBox();
+            if (b.width <= 0 && b.height <= 0) {
+                collapsed++;
+                collapsedExpanded += nodeExpanded;
+                continue;
+            }
+            renderedCount++;
+            expandedRendered += nodeExpanded;
+            // getBBox() ignores ancestor <g transform> and <use> positioning; transform into root viewBox space.
+            let x0 = b.x, y0 = b.y, x1 = b.x + b.width, y1 = b.y + b.height;
+            const nodeCtm = typeof node.getScreenCTM === 'function' ? node.getScreenCTM() : null;
+            if (rootCtmInv && nodeCtm) {
+                const m = rootCtmInv.multiply(nodeCtm);
+                x0 = Infinity; y0 = Infinity; x1 = -Infinity; y1 = -Infinity;
+                for (const [cx, cy] of [[b.x, b.y], [b.x + b.width, b.y], [b.x, b.y + b.height], [b.x + b.width, b.y + b.height]]) {
+                    const pt = best.createSVGPoint();
+                    pt.x = cx; pt.y = cy;
+                    const q = pt.matrixTransform(m);
+                    if (q.x < x0) x0 = q.x;
+                    if (q.y < y0) y0 = q.y;
+                    if (q.x > x1) x1 = q.x;
+                    if (q.y > y1) y1 = q.y;
+                }
+            }
+            if (hasVb) {
+                const ix0 = Math.max(x0, vb.x), iy0 = Math.max(y0, vb.y);
+                const ix1 = Math.min(x1, vb.x + vb.width), iy1 = Math.min(y1, vb.y + vb.height);
+                const intersects = (ix1 > ix0 || (x1 === x0 && ix1 >= ix0)) && (iy1 > iy0 || (y1 === y0 && iy1 >= iy0));
+                if (intersects) {
+                    inViewboxCount++;
+                    if (ix0 < minX) minX = ix0;
+                    if (iy0 < minY) minY = iy0;
+                    if (ix1 > maxX) maxX = ix1;
+                    if (iy1 > maxY) maxY = iy1;
+                }
+                const isBackdrop = intersects && ((x1 - x0) >= vb.width * 0.85 || (y1 - y0) >= vb.height * 0.85);
+                if (!isBackdrop) {
+                    const tolX = vb.width * 0.12, tolY = vb.height * 0.12;
+                    const label = `${describeNode(node)}[${Math.round(x0)},${Math.round(y0)}..${Math.round(x1)},${Math.round(y1)}]`;
+                    if (x1 < vb.x - tolX || x0 > vb.x + vb.width + tolX
+                            || y1 < vb.y - tolY || y0 > vb.y + vb.height + tolY) {
+                        severeClips.push(`${label} 完全落出 viewBox`);
+                    } else if (x0 < vb.x - tolX || x1 > vb.x + vb.width + tolX
+                            || y0 < vb.y - tolY || y1 > vb.y + vb.height + tolY) {
+                        severeClips.push(`${label} 越出 viewBox 边界`);
+                    }
+                }
+            } else {
+                if (x0 < minX) minX = x0;
+                if (y0 < minY) minY = y0;
+                if (x1 > maxX) maxX = x1;
+                if (y1 > maxY) maxY = y1;
+            }
+        } catch (e) {}
+    }
+    const contentFill = !hasVb ? null : (
+        renderedCount > 0 && inViewboxCount === 0 ? 0
+        : (isFinite(minX) && maxX > minX && maxY > minY
+            ? Math.round((((maxX - minX) * (maxY - minY)) / (vb.width * vb.height)) * 10000) / 10000
+            : null)
+    );
+    const texts = Array.from(best.querySelectorAll('text')).map(t => t.getBoundingClientRect())
+        .filter(r => r.width > 1 && r.height > 1);
+    let overlaps = 0;
+    for (let i = 0; i < texts.length; i++) {
+        for (let j = i + 1; j < texts.length; j++) {
+            const a = texts[i], b = texts[j];
+            const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+            const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+            if (ox > 4 && oy > 4) overlaps++;
+        }
+    }
+    return {
+        selector: uniqueSelector(best),
+        has_viewbox: Boolean(hasVb),
+        css_width: rect.width, css_height: rect.height,
+        coverage: bestArea / Math.max(1, innerWidth * innerHeight),
+        primitive_count: expandedRendered + collapsedExpanded,
+        instance_count: renderedCount + collapsed,
+        rendered_primitives: expandedRendered,
+        rendered_instances: renderedCount,
+        in_viewbox_primitives: hasVb ? inViewboxCount : renderedCount,
+        collapsed_primitives: collapsedExpanded,
+        collapsed_instances: collapsed,
+        content_fill: contentFill,
+        severe_clips: severeClips.slice(0, 6),
+        text_overlaps: overlaps,
+        invisible: style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0,
+    };
+}'''
+
+
 def canvas_facts(page):
     """Canvas backbuffer vs CSS size; the direct evidence for a blurry render."""
     try:
         return page.evaluate(_CANVAS_FACTS)
+    except Exception:
+        return None
+
+
+def vector_facts(page):
+    """Inspect primary SVG artwork geometry, clipping, and text overlaps."""
+    try:
+        return page.evaluate(_VECTOR_FACTS)
     except Exception:
         return None
 
@@ -217,13 +411,26 @@ def run_plan(url, plan, output):
                     # 画面验收：画布占屏 ≥40% 或横屏画布在窄屏铺满宽度(≥85% 且面积 ≥25%) 时自动开启；
                     # 内联小 canvas（图表、图标）不自动上画质口径。plan 写 "visual": true/false 可显式开关。
                     facts = canvas_facts(page)
+                    v_facts = vector_facts(page)
+                    if not regions:
+                        auto_selector = (
+                            v_facts['selector'] if (v_facts and (not facts or (v_facts.get('coverage') or 0) >= (facts.get('coverage') or 0)))
+                            else ('canvas' if facts else None)
+                        )
+                        if auto_selector:
+                            try:
+                                capture('主图形区域', 'region', auto_selector)
+                                page.evaluate('window.scrollTo({top: 0, left: 0, behavior: "instant"})')
+                            except Exception:
+                                pass
                     wants_visual = plan.get('visual')
                     if wants_visual is None:
                         cov = (facts.get('coverage') or 0) if facts else 0
                         full_width = bool(facts) and (facts.get('rect_width') or 0) >= (facts.get('viewport_width') or 1) * 0.85
-                        wants_visual = bool(facts) and (cov >= 0.4 or (full_width and cov >= 0.25))
-                    # 纯展示的 canvas 场景没有两处可交互，画面指标可以顶替交互断言。
-                    if len(checks) < 2 and not (wants_visual and facts):
+                        vec_art = bool(v_facts) and (v_facts.get('coverage') or 0) >= 0.12 and (v_facts.get('primitive_count') or 0) >= 4
+                        wants_visual = (bool(facts) and (cov >= 0.4 or (full_width and cov >= 0.25))) or vec_art
+                    # 纯展示的 canvas 或 SVG 场景没有两处可交互，画面指标可以顶替交互断言。
+                    if len(checks) < 2 and not (wants_visual and (facts or v_facts)):
                         raise ValueError('每个视口至少验证两条真实交互路径')
                     layout = _check_layout(page, selectors)
                     if not (layout.get('ok') if isinstance(layout, dict) else layout):
@@ -238,6 +445,14 @@ def run_plan(url, plan, output):
                         metrics = measure(shot)
                         if facts:
                             metrics['canvas'] = facts
+                        if v_facts:
+                            metrics['vector'] = v_facts
+                        artwork_cap = next((c for c in captures if c.get('name') == '主图形区域'), None)
+                        if artwork_cap is not None:
+                            reg = measure(artwork_cap['path'])
+                            metrics['artwork_region'] = {
+                                k: reg[k] for k in ('contrast', 'dark_ratio', 'bright_ratio', 'saturation', 'sharpness')
+                            }
                         verdict = judge(metrics)
                         checks.append({'name': '画面指标：' + summarize(metrics), 'kind': 'visual',
                                        'passed': verdict['passed'], 'metrics': metrics,

@@ -36,7 +36,7 @@ class _Entry:
 
 class FileListCache:
     def __init__(self, *, ttl: float = 2., capacity: int = 8,
-                 max_directories: int = 512, max_bytes: int = 4 * 1024 * 1024) -> None:
+                 max_directories: int = 2048, max_bytes: int = 4 * 1024 * 1024) -> None:
         self.ttl, self.capacity = ttl, capacity
         self.max_directories, self.max_bytes = max_directories, max_bytes
         self.entries: OrderedDict[Path, _Entry] = OrderedDict()

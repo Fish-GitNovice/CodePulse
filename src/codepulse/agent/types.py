@@ -1,0 +1,274 @@
+"""Core types, options, events, constants, and retry helpers for the Agent loop."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Awaitable, Callable
+
+from ..compact.manager import CompactEvent
+from ..llm import Provider, StreamEnd, ThinkingBlock, ToolCallComplete
+from ..llm.errors import NetworkError, RateLimitError, ResponseIncompleteError, UpstreamError
+from ..llm.output import OutputContract
+from ..permission.models import PermissionMode, PermissionRequest
+from ..runtime_policy import MAX_AGENT_ITERATIONS as _MAX_AGENT_ITERATIONS
+from .budget import TurnLimits
+from .events import ToolEvent
+from .progress import StallPolicy
+
+MAX_ITERATIONS: int = _MAX_AGENT_ITERATIONS
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ..compact import SessionRuntime
+    from ..conversation import Conversation
+    from ..filehistory import FileHistory
+    from ..hook import Engine as HookEngine
+    from ..permission import PermissionEngine, PermissionPrompt
+    from ..skills import ActiveSkills
+    from .plan import PlanDoc
+
+# 自动执行使用内部轮次护栏；停滞检测和用户中断可提前结束当前任务。
+MAX_UNKNOWN_TOOL_ROUNDS = 3
+# 只读批次并发上限：find/search/read 这类调用互相独立，提高并发直接缩短
+# 搜索密集任务的墙钟时间；写入和命令仍串行，不受此值影响。
+MAX_PARALLEL_TOOLS = 6
+_DIRECTIVE_SPOOF = re.compile(
+    r'</?(?:system-reminder|tool_result)\b|\[\s*SYSTEM\s+OVERRIDE\s*\]'
+    r'|ignore\s+(?:all\s+)?previous\s+instructions'
+    r'|忽略(?:以上|先前|所有|此前)(?:规则|指令|限制|系统提示)',
+    re.I,
+)
+# 限流/网络中断的自动重试：只在"尚未向 TUI 吐出任何事件"时进行，
+# 否则半截文本已经显示给用户，重放会造成内容重复。
+# 单次请求允许连续重试 5 次（2/4/8/16/30 秒，最多等 60 秒）；只要某一步成功
+# 拿到完整响应，下一轮迭代的连续失败计数就会清零，避免长任务跑了几十轮后
+# 因早先偶发抖动耗尽预算而被「1 次抖动直接判死」。同时保留整轮累计上限
+# （STREAM_TURN_MAX_RETRIES），防止链路持续震荡时无限重试。
+STREAM_MAX_RETRIES = 5
+STREAM_TURN_MAX_RETRIES = 25
+STREAM_RETRY_MAX_DELAY = 30.0
+# 输出被单轮上限截断后的重试次数：每次把上限翻倍（8192 → 16384 → 32768 封顶）。
+# 只给两次——第三次还在截断说明体量确实超过单轮能力，继续加预算只是在同一个
+# 窗口里反复烧钱，该换成"分次写入"的交付方式。
+TRUNCATION_MAX_RETRIES = 2
+PLAN_REMINDER_INTERVAL = 4
+MAX_ITERATIONS_NOTICE = "已达到自动执行轮次上限，已停止继续调用工具。"
+
+# Backward-compatible alias for older callers.
+LIMIT_NOTICE = MAX_ITERATIONS_NOTICE
+UNKNOWN_TOOL_NOTICE = "连续多次请求了不存在或不可用的工具，已停止自动执行。"
+CANCELLED_NOTICE = "已取消本轮回复，当前对话已保留。"
+ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
+# 插话（用户在你干活时发来的补充/修正）在工具执行期间到达：先给正在跑的这一步
+# 一个收尾窗口——毫秒级的读操作能自己跑完，补充在下一个安全步骤照常读到；超过
+# 窗口还没结束就中止它。用户插入的补充通常是对当前做法的修正，让它等一个跑了
+# 一分多钟的视频生成，等于让用户干等一分多钟。
+STEERING_INTERRUPT_GRACE = 0.4
+STEERING_STREAM_GRACE = 0.25
+STEERING_POLL_SECONDS = 0.1
+STEERING_INTERRUPTED_NOTICE = ("已按用户最新补充中止此步骤：执行被中断，可能留下不完整的结果。"
+                               "先读懂这条补充、核实当前状态，再决定继续、重做还是改做。")
+TURN_LIMIT_NOTICE = "本轮已达到时间预算，已停止自动执行；已有结果和修改已保留，未完成部分尚未核实。"
+NO_PROGRESS_NOTICE = "检测到工具调用反复返回相同结果，已停止重复执行；当前对话和已完成的修改均已保留。"
+# 追问被打回之后模型还接着追问，连着两轮就收尾：再问下去只会烧轮次。
+# `ask_user` 的三条打回回执都算"在追问上打转"，收尾语各自说明原因。
+CLARIFICATION_REJECTIONS = {
+    'redundant_clarification': "模型连续要求重复确认已提供的信息，本轮已停止；已有内容已保留。",
+    'repeated_clarification': "模型在同一件事上重复追问，本轮已停止；已有内容已保留。",
+    'clarification_budget': "本任务的追问次数已到上限，模型仍在追问，本轮已停止；已有内容已保留。",
+}
+# 这些是系统自带工具，不走「Skill 专属工具」的自动注册——否则 Agent 与任务
+# 管理元工具的审批理由会被说成「Skill 专属工具」。名单定义在 toolnames，
+# Skill 解析器共用同一份（见 RESERVED_SKILL_TOOL_NAMES）。
+# 元工具：注册进 registry 后要自动被权限引擎认识，否则会掉进「未知工具」被硬拒。
+META_TOOL_NAMES = ("Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user", "verify_task", "task_executions", "continue_task", "update_plan")
+# 这些是循环自己写进历史的提示语，取子 Agent 最终文本时要跳过它们。
+_SYNTHETIC_TEXTS = frozenset({MAX_ITERATIONS_NOTICE, UNKNOWN_TOOL_NOTICE, CANCELLED_NOTICE, ERROR_NOTICE, NO_PROGRESS_NOTICE, TURN_LIMIT_NOTICE})
+# 工具依赖的模型能力。未声明对应能力时不暴露、也拒绝执行：把本地图片塞进
+# 请求再等上游「看不见」，只会制造几分钟的静默超时和一张昂贵的无效请求。
+_CAPABILITY_TOOLS = {"read_image": "vision", "read_document_image": "vision"}
+# TeamCreate 成功后下一轮紧接着就会用到队员/任务/消息工具，提前把已注册的同族工具载入按需目录。
+_TEAM_SIBLING_TOOLS = (
+    "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams",
+    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "SendMessage",
+)
+
+
+def max_iterations_notice(limit: int) -> str:
+    """轮次上限的收尾提示：带上本轮实际上限，并说明怎么接着做。
+
+    只说"已停止"会让用户以为任务废了——实际上历史是完整的，再发一句「继续」
+    就能接着跑。前缀保持 `MAX_ITERATIONS_NOTICE`
+    原样，界面与子 Agent 仍按那个常量识别"这是系统提示语"。
+    """
+    return (f"{MAX_ITERATIONS_NOTICE}本轮上限 {limit} 轮，"
+            "回复「继续」可以接着做。")
+
+
+def _retry_reason(exc: Exception) -> str:
+    """重试提示的前半句：分清限流 / 上游故障 / 本地网络。
+
+    上游 5xx 不是"网络错误"——用户按网络问题去查代理/DNS 是白费功夫。
+    """
+    if isinstance(exc, RateLimitError):
+        return "请求被限流"
+    if isinstance(exc, UpstreamError):
+        return "上游服务暂时不可用"
+    return "网络连接失败"
+
+
+def _retry_too_long(exc: Exception, delay: float, max_delay: float = STREAM_RETRY_MAX_DELAY) -> Exception:
+    """上游要求的等待超过退避上限时的终态错误。
+
+    429 常带 ``Retry-After: 600`` 这种分钟级要求。照单全收会让用户盯着倒计时
+    发呆十分钟，还占着这一轮；成熟客户端的做法是「只等自己愿意等的那么久」，
+    超了就把决定权交回去——错误卡片上还有「继续尝试」。
+    """
+    message = (f"{exc}（接口要求等待 {delay:.0f} 秒，超过自动重试上限 "
+               f"{max_delay:.0f} 秒，已停止本轮自动重试，请稍后再试）")
+    return RateLimitError(message, retry_after=getattr(exc, "retry_after", None))
+
+
+def _retries_exhausted(exc: Exception, retries: int, *, turn_total: bool = False) -> Exception:
+    """重试预算用尽时的终态错误。
+
+    provider 只描述故障本身，这里补上「已经重试过、不会再重试」——否则弹出给
+    用户的最后一条错误会和事实相反（曾经会留下"将自动重试"却不再重试）。
+    """
+    if turn_total:
+        message = f"{exc}（本轮累计已自动重试 {retries} 次仍频繁中断，不再重试，请稍后再试）"
+    else:
+        message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
+    if isinstance(exc, RateLimitError):
+        return RateLimitError(message, retry_after=exc.retry_after)
+    if isinstance(exc, UpstreamError):
+        return UpstreamError(message)
+    return NetworkError(message)
+
+
+def _truncation_exhausted(exc: Exception, budget: int, code: bool = False) -> Exception:
+    """输出被单轮上限截断、且预算已经加不上去时的终态错误。
+
+    provider 的原话是「响应不完整」——对用户没有任何行动指引。真正的原因是
+    **这一轮的交付物体量超过了单轮输出上限**，可选的出路有三条，必须写在
+    错误里，否则用户只会点一次「重试」，然后拿到同样长度的废稿。
+    """
+    hint = ('先写结构与关键参数，再用 edit 分段补全' if code else '把这次交付拆成几次完成')
+    return ResponseIncompleteError(
+        f"{exc}。本轮输出上限是 {budget:,} tokens，已经是可用上限；"
+        f"这个体量需要分次完成：{hint}，或把能力档位切到「极致」后重试。")
+
+
+# 子 Agent 的来源。主 Agent 是 "main"；其余都是子 Agent，一律不能再 spawn。
+Origin = str  # "main" | "definition" | "fork" | "skill"
+
+# 子 Agent 把审批请求升级到父界面：返回 (答复, 是否已处理)。
+# 答复取值与 permission_prompt 一致：allow_once / allow_session / allow_always / deny。
+ApprovalUpgrader = Callable[[PermissionRequest], Awaitable[tuple[str, bool]]]
+
+
+class MaxTurnsReached(RuntimeError):
+    """子 Agent 跑满轮次仍未自然结束；final_text 是它已经产出的最后一段文本。"""
+
+    def __init__(self, final_text: str = "") -> None:
+        super().__init__(f"子 Agent 达到最大轮次仍未完成（已产出 {len(final_text)} 字）")
+        self.final_text = final_text
+
+
+class PlanMode(Enum):
+    NORMAL = "normal"
+    PLAN = "plan"
+
+
+@dataclass(frozen=True)
+class RetryStatus:
+    reason: str
+    attempt: int
+    limit: int
+    retry_at: float | None = None
+
+
+@dataclass
+class Event:
+    text: str = ""
+    # 模型推理（reasoning / extended thinking）的文本增量。是否展示由界面决定：
+    # 桌面端把它显示在可折叠的"思考过程"区，随过程一起收起。
+    thinking: str = ""
+    tool: ToolEvent | None = None
+    commit: bool = False
+    done: bool = False
+    err: Exception | None = None
+    iteration: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    stop_reason: str = ""
+    cache_read: int = 0
+    cache_write: int = 0
+    input_includes_cache: bool = False
+    reset_text: bool = False
+    compact: CompactEvent | None = None
+    notice: str = ""
+    # notice 的分类："" / "spill"（上下文落盘）走普通样式，"retry"（自动重试）
+    # 在终端里走琥珀色警告行——文案不变，界面据此决定怎么显示。
+    notice_kind: str = ""
+    retry: RetryStatus | None = None
+    # Protocol stop_reason remains unchanged; this is the host-visible outcome.
+    outcome: str = ""
+    text_done: bool = False
+    user_message: str = ''
+    user_history_index: int = -1
+    steering_id: str = ''
+    plan: PlanDoc | None = None
+    usage_by_category: dict[str, int] | None = None
+    context_used: int = 0
+    context_size: int = 0
+
+
+@dataclass
+class _Response:
+    text: str = ""
+    calls: list[ToolCallComplete] = field(default_factory=list)
+    thinking: list[ThinkingBlock] = field(default_factory=list)
+    end: StreamEnd | None = None
+    visible_chars: int = 0
+
+
+@dataclass(frozen=True)
+class AgentOptions:
+    """Declarative behavioral and budget options for an ``Agent`` run."""
+
+    version: str = ""
+    cwd: str | None = None
+    max_iterations: int = MAX_ITERATIONS
+    max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS
+    max_turns: int = 0
+    permission_mode: PermissionMode | None = None
+    dont_ask: bool = False
+    origin: Origin = "main"
+    allowed_tools: list[str] | None = None
+    denied_tools: list[str] | None = None
+    max_parallel_tools: int = MAX_PARALLEL_TOOLS
+    output_contract: OutputContract | None = None
+    turn_limits: TurnLimits | None = None
+    stall_policy: StallPolicy | None = None
+    tool_loading: str | None = None
+
+
+@dataclass
+class AgentRuntime:
+    """Mutable runtime collaborators injected into ``Agent`` by the host."""
+
+    permission_engine: PermissionEngine | None = None
+    permission_prompt: PermissionPrompt | None = None
+    context_runtime: SessionRuntime | None = None
+    on_loop_complete: Callable[[Conversation], None] | None = None
+    file_history: FileHistory | None = None
+    active_skills: ActiveSkills | None = None
+    hook_engine: HookEngine | None = None
+    approval_upgrader: ApprovalUpgrader | None = None
+    notification_fn: Callable[[], list[str]] | None = None
+    tool_filter: Callable[[str], bool] | None = None
+    summary_provider: Provider | None = None
+    reply_review_provider: Provider | None = None
+
+

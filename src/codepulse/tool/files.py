@@ -48,12 +48,13 @@ class ReadFile(BaseTool):
     name = "read"
     read_only = True
     timeout = 120
-    description = "读取文本或提取PDF、Word、Excel文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒）；Excel附公式缓存与图表数据区域。原页图像用read_document_image，核算表格用validate_file。CSV/TSV：数据行数用count_rows=true；数值列最大/最小值及原始行号用stat=max/min和column列名。这些统计严格校验全文件，最多16 MiB，不受分页限制。表格预览默认40行、最多8K字符，不能据此统计全表；复杂汇总用严格解析的定向脚本。其他文本按行offset/limit分页，默认800行、48K字符。同一文件未变化时重复读取仅提示（force=true强制重读）。文本先search定位；独立文件可并行读取。"
+    description = "读取文本或提取PDF、Word、Excel文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒）；Excel附公式缓存与图表数据区域。原页图像用read_document_image，核算表格用validate_file。大型代码文件可先传 outline=true 获取类/函数/接口符号及精确行号范围，再用 offset/limit 精准分段读取。CSV/TSV：数据行数用count_rows=true；数值列最大/最小值及原始行号用stat=max/min和column列名。这些统计严格校验全文件，最多16 MiB，不受分页限制。表格预览默认40行、最多8K字符，不能据此统计全表；复杂汇总用严格解析的定向脚本。其他文本按行offset/limit分页，默认800行、48K字符。同一文件未变化时重复读取仅提示（force=true强制重读）。文本先search定位；独立文件可并行读取。"
     parameters = schema(["path"], path="文本、PDF、Word 或 Excel 文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数上限，文本默认800，CSV/TSV默认40且最多8K字符；仅在确有需要时扩大范围"},
         "force": {"type": "boolean", "description": "重复读取同一文件时强制返回内容，默认 False"},
+        "outline": {"type": "boolean", "description": "代码文件结构大纲模式：仅返回类、函数、方法、接口与类型定义的签名及精确行号范围，适合大型源码文件快速定位。"},
         "count_rows": {"type": "boolean", "description": "CSV/TSV统计数据记录数（不含表头、忽略空行、支持引号内换行），先严格校验整个文件；最多16 MiB。此模式忽略offset/limit，始终统计全文件。"},
         "stat": {"type": "string", "enum": ["max", "min"], "description": "CSV/TSV数值列极值查询，须同时指定column；严格解析全文件并返回精确值、数据记录号与原始物理行号，最多16 MiB，不受分页限制。"},
         "column": {"type": "string", "description": "stat查询的列名，必须与唯一的表头精确匹配；该列所有非空记录都必须是有限数值。"},
@@ -80,6 +81,8 @@ class ReadFile(BaseTool):
                               True, 'is_a_directory')
             if args.get('count_rows') or 'stat' in args or 'column' in args:
                 return self._count_rows(path, args.get('stat'), args.get('column'))
+            if args.get('outline'):
+                return self._read_outline(path)
             from ..agent.context import current_caller
             caller = current_caller()
             archived = (caller is not None and
@@ -187,6 +190,24 @@ class ReadFile(BaseTool):
                           True, 'is_a_directory')
         except OSError as exc:
             return Result(f'无法读取文件：{exc}', True, 'read_error')
+
+    @staticmethod
+    def _read_outline(path: Path) -> Result:
+        from .symbols import format_file_outline
+
+        if path.suffix.lower() in DOCUMENT_SUFFIXES:
+            return Result('outline 仅适用于代码或文本源码文件，文档请用普通 read。', True, 'unsupported_format')
+        with path.open('rb') as stream:
+            raw = stream.read(MAX_EDIT_BYTES + 1)
+        if len(raw) > MAX_EDIT_BYTES:
+            return Result('文件超过 16 MiB 大纲解析上限，请改用 search 定位。', True, 'size_limit')
+        if b'\x00' in raw:
+            return Result('不是支持的文本文件（检测到二进制内容）', True, 'binary_file')
+        try:
+            text = raw.decode('utf-8-sig', errors='strict')
+        except UnicodeDecodeError:
+            return Result('文件不是合法 UTF-8 文本，无法生成结构大纲。', True, 'decode_error')
+        return Result(_redact_output(format_file_outline(path, text)))
 
     @staticmethod
     def _count_rows(path: Path, operation: str | None = None, column: str | None = None) -> Result:
@@ -319,19 +340,108 @@ class WriteFile(BaseTool):
             return Result(f'写入文件失败：{exc}', True, 'write_error')
 
 
+def _locate_unique_span(text: str, raw_old: str, raw_new: str) -> tuple[int, int, str] | Result:
+    """Locate the single match span (start, end, normalized_new) for an edit hunk."""
+    old = raw_old
+    new = raw_new
+    count = text.count(old)
+    if count == 0 and "\r\n" in text and "\r\n" not in old and "\n" in old:
+        # read 工具展示时会按行剥掉 \r\n；唯一匹配 CRLF 版本时沿用文件原有 CRLF 与 BOM。
+        crlf_old = old.replace("\n", "\r\n")
+        crlf_count = text.count(crlf_old)
+        if crlf_count == 1:
+            old = crlf_old
+            if "\r\n" not in new:
+                new = new.replace("\n", "\r\n")
+            count = 1
+        elif crlf_count > 1:
+            count = crlf_count
+    if count != 1:
+        if count > 1:
+            hits: list[str] = []
+            pos = 0
+            while len(hits) < 5:
+                idx = text.find(old, pos)
+                if idx < 0:
+                    break
+                hits.append(str(text.count("\n", 0, idx) + 1))
+                pos = idx + max(1, len(old))
+            loc = f"（第 {'、'.join(hits)} 行{'等' if count > len(hits) else ''}）" if hits else ""
+            return Result(f"匹配到 {count} 处{loc}：原文不唯一，请提供更长上下文", True, "match_count")
+        anchor = next((line.strip() for line in old.splitlines() if len(line.strip()) >= 6), "")
+        hints = []
+        if anchor:
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if anchor in line:
+                    preview = line.strip()[:80]
+                    hints.append(f"L{lineno}: {preview}")
+                    if len(hints) >= 3:
+                        break
+        suffix = f"；相近行：{' | '.join(hints)}（请核对缩进与最新内容后重试）" if hints else ""
+        return Result(f"匹配到 0 处：未找到原文{suffix}", True, "match_count")
+    idx = text.index(old)
+    return idx, idx + len(old), new
+
+
 class EditFile(BaseTool):
     name = "edit"
-    description = "将文件中唯一匹配的 old_string 替换为 new_string；必须先用 read 读取文件，保留足够上下文确保只匹配一次。规划模式下不可用。"
-    parameters = schema(
-        ["path", "old_string", "new_string"], path="要编辑的文件路径",
-        old_string="要替换的准确原文，不能为空；包含所在函数或配置项的邻近上下文，保证唯一匹配", new_string="替换后的文本，允许空字符串",
+    description = (
+        "将文件中唯一匹配的 old_string 替换为 new_string；修改同一文件多处不相邻位置时，"
+        "可用 edits=[{old_string, new_string}, ...] 在单次原子编辑与单个检查点中完成。"
+        "必须先用 read 读取文件，保留足够上下文确保只匹配一次。规划模式下不可用。"
     )
+    parameters = schema(
+        ["path"], path="要编辑的文件路径",
+        old_string="要替换的准确原文，不能为空；包含所在函数或配置项的邻近上下文，保证唯一匹配",
+        new_string="替换后的文本，允许空字符串",
+    )
+    parameters["properties"]["edits"] = {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 30,
+        "description": "可选：同一文件内多处不重叠替换的原子列表，每项含 old_string 与 new_string；提供 edits 时可省略顶层 old_string/new_string。",
+        "items": {
+            "type": "object",
+            "required": ["old_string", "new_string"],
+            "properties": {
+                "old_string": {"type": "string", "minLength": 1},
+                "new_string": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    }
     requires_permission = True
 
+    @staticmethod
+    def _normalize_hunks(args: dict[str, Any]) -> list[tuple[str, str]] | Result:
+        raw_edits = args.get("edits")
+        if raw_edits is not None:
+            if args.get("old_string") is not None or args.get("new_string") is not None:
+                return Result("edits 与 old_string/new_string 不能同时使用", True, "invalid_arguments")
+            if not isinstance(raw_edits, list) or not 1 <= len(raw_edits) <= 30:
+                return Result("edits 必须包含 1–30 条替换项", True, "invalid_arguments")
+            hunks: list[tuple[str, str]] = []
+            for idx, item in enumerate(raw_edits, 1):
+                if (not isinstance(item, dict)
+                        or not isinstance(item.get("old_string"), str) or not item["old_string"]
+                        or not isinstance(item.get("new_string"), str)):
+                    return Result(f"edits 第 {idx} 项必须包含非空字符串 old_string 和字符串 new_string",
+                                  True, "invalid_arguments")
+                hunks.append((item["old_string"], item["new_string"]))
+            return hunks
+        old = args.get("old_string")
+        new = args.get("new_string")
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            return Result("old_string 不能为空，且 new_string 必须为字符串", True, "invalid_arguments")
+        return [(old, new)]
+
     async def _execute(self, args: dict[str, Any]) -> Result:
-        if not args["old_string"]:
-            return Result("old_string 不能为空", True, "invalid_arguments")
+        hunks_or_err = self._normalize_hunks(args)
+        if isinstance(hunks_or_err, Result):
+            return hunks_or_err
+        hunks = hunks_or_err
         path = self.path(args["path"])
+
         def edit(operation: Any, history: Any) -> Result:
             if path.is_dir():
                 return Result('目标是目录而非文件，不能编辑：' + str(args['path']), True, 'is_a_directory')
@@ -345,48 +455,25 @@ class EditFile(BaseTool):
                 text = raw.decode("utf-8")  # 不转换 CRLF 或 BOM，保持原编码与换行风格。
             except UnicodeDecodeError:
                 return Result("文件不是合法 UTF-8 文本，无法编辑；请确认源文件编码。", True, "decode_error")
-            old = args["old_string"]
-            new = args["new_string"]
-            count = text.count(old)
-            if count == 0 and "\r\n" in text and "\r\n" not in old and "\n" in old:
-                # read 工具展示时会按行剥掉 \r\n；唯一匹配 CRLF 版本时沿用文件原有 CRLF 与 BOM。
-                crlf_old = old.replace("\n", "\r\n")
-                crlf_count = text.count(crlf_old)
-                if crlf_count == 1:
-                    old = crlf_old
-                    if "\r\n" not in new:
-                        new = new.replace("\n", "\r\n")
-                    count = 1
-                elif crlf_count > 1:
-                    count = crlf_count
-            if count != 1:
-                if count > 1:
-                    hits, pos = [], 0
-                    while len(hits) < 5:
-                        idx = text.find(old, pos)
-                        if idx < 0:
-                            break
-                        hits.append(str(text.count("\n", 0, idx) + 1))
-                        pos = idx + max(1, len(old))
-                    loc = f"（第 {'、'.join(hits)} 行{'等' if count > len(hits) else ''}）" if hits else ""
-                    return Result(f"匹配到 {count} 处{loc}：原文不唯一，请提供更长上下文", True, "match_count")
-                anchor = next((line.strip() for line in old.splitlines() if len(line.strip()) >= 6), "")
-                hints = []
-                if anchor:
-                    for lineno, line in enumerate(text.splitlines(), 1):
-                        if anchor in line:
-                            preview = line.strip()[:80]
-                            hints.append(f"L{lineno}: {preview}")
-                            if len(hints) >= 3:
-                                break
-                suffix = f"；相近行：{' | '.join(hints)}（请核对缩进与最新内容后重试）" if hints else ""
-                return Result(f"匹配到 0 处：未找到原文{suffix}", True, "match_count")
-            data = text.replace(old, new, 1).encode("utf-8")
+            spans: list[tuple[int, int, str]] = []
+            for raw_old, raw_new in hunks:
+                located = _locate_unique_span(text, raw_old, raw_new)
+                if isinstance(located, Result):
+                    return located
+                spans.append(located)
+            spans.sort(key=lambda item: (item[0], item[1]))
+            for prev, curr in zip(spans, spans[1:]):
+                if prev[1] > curr[0]:
+                    return Result("edits 中存在相互重叠的替换范围，已取消全部编辑", True, "match_count")
+            updated = text
+            for start, end, replacement in reversed(spans):
+                updated = updated[:start] + replacement + updated[end:]
+            data = updated.encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("编辑结果超过 16 MiB 上限", True, "size_limit")
             backup(history, path)
             operation.publish(path, data, raw)
-            return Result(f"已编辑 {path}（唯一匹配替换 1 处）")
+            return Result(f"已编辑 {path}（唯一匹配替换 {len(spans)} 处）")
         try:
             return await run_mutation(self.cwd, path, edit)
         except SandboxViolation:

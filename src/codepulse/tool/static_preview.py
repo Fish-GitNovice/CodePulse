@@ -8,13 +8,16 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from io import BytesIO
 from os import PathLike
-from typing import BinaryIO
+from dataclasses import dataclass
+from typing import BinaryIO, Callable
 from pathlib import Path
 import threading
+import time
 from typing import Any
 from urllib.parse import quote
 from urllib.request import build_opener, ProxyHandler, Request
 
+from ..background import TerminalView, current_scope, killed, running, scope_key
 from .base import BaseTool, Result, SandboxViolation, schema
 
 
@@ -104,13 +107,67 @@ class _Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
 
+@dataclass
+class _PreviewRecord:
+    """Session-scoped metadata for an agent-started static preview server."""
+
+    service_id: str
+    root: Path
+    entry_path: Path
+    url: str
+    scope: tuple[str, str]
+    started_at: float
+    ended_at: float | None = None
+    status: str = running
+
+    def view(self) -> TerminalView:
+        return TerminalView(
+            terminal_id=self.service_id,
+            command=self.url,
+            cwd=str(self.root),
+            description=f'静态预览 {self.entry_path.name}',
+            status=self.status,
+            started_at=self.started_at,
+            ended_at=self.ended_at,
+            exit_code=0 if self.status != running else None,
+            signal='',
+            output_bytes=0,
+            truncated=False,
+        )
+
+
 class StaticPreviews:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._servers: dict[Path, tuple[ThreadingHTTPServer, threading.Thread]] = {}
+        self._records: dict[str, _PreviewRecord] = {}
+        self._listeners: list[Callable[[tuple[str, str]], None]] = []
 
-    def start(self, entry: Path) -> dict[str, Any]:
+    def subscribe(self, callback: Callable[[tuple[str, str]], None]) -> Callable[[], None]:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                if callback in self._listeners:
+                    self._listeners.remove(callback)
+
+        return _unsubscribe
+
+    def _notify(self, scope: tuple[str, str]) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for callback in listeners:
+            try:
+                callback(scope)
+            except Exception:
+                pass
+
+    def start(self, entry: Path, *, scope: tuple[str, str] | None = None) -> dict[str, Any]:
         root = entry.parent
+        norm_scope = scope_key(*scope) if scope and any(scope) else None
+        changed_scope: tuple[str, str] | None = None
         with self._lock:
             item = self._servers.get(root)
             reused = bool(item and item[1].is_alive())
@@ -131,17 +188,93 @@ class StaticPreviews:
                 self._servers[root] = server, thread
             server, _ = self._servers[root]
             url = f'http://127.0.0.1:{server.server_port}/{quote(entry.name)}'
+            if norm_scope is not None:
+                service_id = f'preview:{server.server_port}:{norm_scope[1] or "root"}'
+                existing = self._records.get(service_id)
+                if existing is None or existing.status != running or existing.entry_path != entry:
+                    self._records[service_id] = _PreviewRecord(
+                        service_id=service_id,
+                        root=root,
+                        entry_path=entry,
+                        url=url,
+                        scope=norm_scope,
+                        started_at=existing.started_at if (existing and existing.status == running) else time.time(),
+                    )
+                    changed_scope = norm_scope
         # Never use system HTTP proxies for our own loopback health check.
         with build_opener(ProxyHandler({})).open(Request(url, method='HEAD'), timeout=3) as response:
             if response.status != 200:
                 raise ValueError('静态入口探活失败')
+        if changed_scope is not None:
+            self._notify(changed_scope)
         return {'status': 'ready', 'url': url, 'path': str(entry), 'reused': reused,
                 'scope': '静态文件服务已探活；尚未进行页面交互或视觉验收'}
+
+    def snapshots(self, scope: tuple[str, str] | None = None) -> tuple[TerminalView, ...]:
+        norm_scope = scope_key(*scope) if scope is not None else None
+        with self._lock:
+            items = []
+            for rec in self._records.values():
+                if norm_scope is not None and rec.scope != norm_scope:
+                    continue
+                server_item = self._servers.get(rec.root)
+                alive = bool(server_item and server_item[1].is_alive() and rec.status == running)
+                if rec.status == running and not alive:
+                    rec.status = killed
+                    rec.ended_at = rec.ended_at or time.time()
+                items.append(rec.view())
+        items.sort(key=lambda view: view.started_at)
+        return tuple(items)
+
+    def url_of(self, service_id: str) -> str | None:
+        with self._lock:
+            rec = self._records.get(service_id)
+            if rec is None or rec.status != running:
+                return None
+            server_item = self._servers.get(rec.root)
+            if not (server_item and server_item[1].is_alive()):
+                return None
+            return rec.url
+
+    def entry_of(self, service_id: str) -> Path | None:
+        with self._lock:
+            rec = self._records.get(service_id)
+            return rec.entry_path if rec is not None else None
+
+    def stop_service(self, service_id: str) -> str:
+        closing = None
+        notify_scope: tuple[str, str] | None = None
+        with self._lock:
+            rec = self._records.get(service_id)
+            if rec is None:
+                return 'not_found'
+            if rec.status != running:
+                return 'already_finished'
+            rec.status = killed
+            rec.ended_at = time.time()
+            notify_scope = rec.scope
+            # Only shut down the HTTP server when no other running record shares it.
+            still_used = any(
+                other is not rec and other.root == rec.root and other.status == running
+                for other in self._records.values()
+            )
+            if not still_used:
+                closing = self._servers.pop(rec.root, None)
+        if closing is not None:
+            server, thread = closing
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        if notify_scope is not None:
+            self._notify(notify_scope)
+        return 'cancelled'
 
     def close_project(self, project: Path | str) -> int:
         """Close any static preview servers rooted inside *project* so the folder can be deleted."""
         target = Path(project).resolve()
         closing = []
+        scopes: set[tuple[str, str]] = set()
+        now = time.time()
         with self._lock:
             for root in list(self._servers):
                 try:
@@ -149,19 +282,34 @@ class StaticPreviews:
                         closing.append(self._servers.pop(root))
                 except (OSError, ValueError):
                     continue
+            for rec in self._records.values():
+                try:
+                    if rec.root.resolve().is_relative_to(target) and rec.status == running:
+                        rec.status = killed
+                        rec.ended_at = now
+                        scopes.add(rec.scope)
+                except (OSError, ValueError):
+                    continue
         for server, thread in closing:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+        for sc in scopes:
+            self._notify(sc)
         return len(closing)
 
     def close(self) -> None:
+        now = time.time()
         with self._lock:
             items, self._servers = list(self._servers.values()), {}
+            scopes = {rec.scope for rec in self._records.values() if rec.status == running}
+            self._records.clear()
         for server, thread in items:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+        for sc in scopes:
+            self._notify(sc)
 
 
 previews = StaticPreviews()
@@ -184,5 +332,5 @@ class StartPreview(BaseTool):
             raise SandboxViolation('静态预览需要入口所在目录在项目或受信任目录范围内')
         if not entry.is_file():
             raise ValueError('HTML 入口文件不存在')
-        payload = await asyncio.to_thread(previews.start, entry)
+        payload = await asyncio.to_thread(previews.start, entry, scope=current_scope())
         return Result(json.dumps(payload, ensure_ascii=False))
