@@ -16,12 +16,13 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import time
 from typing import Any
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -55,14 +56,14 @@ from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, Whi
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPINNER_PERIOD, paint_spinner
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
-from codepulse.desktop.theme.desktop_typography import TEXT_STRATEGY, draw_text_centred, load_bundled_fonts, set_ui_height, ui_px
+from codepulse.desktop.theme.desktop_typography import TEXT_STRATEGY, draw_text_centred, load_bundled_fonts, set_ui_height, set_ui_size, ui_px
 from codepulse.desktop.theme.svg_icon import render_svg
 from codepulse.font_catalog import UI_FONT_STACK, UI_FONT_STACK_CSS
 from codepulse.glass.controls import flat_button
 from codepulse.glass.surface import centered_label
 
 PANEL_WIDTH = 272
-STAGE_MIN_WIDTH = 420
+STAGE_MIN_WIDTH = 340
 CARD_RADIUS = 14
 DOCK_FRAME_MARGINS = (2, 6, 10, 10)
 DOCK_SCROLL_RESERVE = 14
@@ -90,21 +91,32 @@ def _ov_font(size: int = 13, *, weight: int = 400) -> QFont:
     return font
 
 
+_PIN_BODY_PATH = (
+    "M5.3 2.3 H10.7 "
+    "Q11.4 2.3 11.4 3.0 Q11.4 3.5 10.7 3.8 L9.9 4.2 "
+    "L9.9 7.5 L11.5 9.1 "
+    "Q12.1 9.6 11.8 10.2 Q11.6 10.6 11.0 10.6 "
+    "H5.0 Q4.4 10.6 4.2 10.2 Q3.9 9.6 4.5 9.1 "
+    "L6.1 7.5 L6.1 4.2 L5.3 3.8 "
+    "Q4.6 3.5 4.6 3.0 Q4.6 2.3 5.3 2.3 Z"
+)
+
 _OVERVIEW_SVGS: dict[str, str] = {
     "overview": (
-        '<rect x="2" y="2.5" width="12" height="11" rx="2.2"/>'
-        '<path d="M10 2.5v11"/>'
-        '<path d="M4.5 6h3M4.5 9h3"/>'
+        '<rect x="3" y="4" width="18" height="16" rx="3"/>'
+        '<path d="M14.5 4v16"/>'
+        '<path d="M6.8 9.8h4.4M6.8 14.2h4.4"/>'
     ),
+    # 未固定：斜向 45° 镂空图钉；固定：竖直向下实心图钉
     "pin": (
-        '<path d="M9.5 2.5 13.5 6.5"/>'
-        '<path d="M10.2 3.2 7.6 6.4 4.8 6.4 9.6 11.2 9.6 8.4 12.8 5.8Z"/>'
-        '<path d="M7.2 8.8 2.8 13.2"/>'
+        f'<g transform="translate(-0.9 0.9) rotate(45 8 8.2)">'
+        f'<path d="{_PIN_BODY_PATH}"/>'
+        f'<path d="M8 10.6 V14.1"/>'
+        f"</g>"
     ),
     "pin_filled": (
-        '<path d="M9.5 2.5 13.5 6.5"/>'
-        '<path d="M10.2 3.2 7.6 6.4 4.8 6.4 9.6 11.2 9.6 8.4 12.8 5.8Z" fill="currentColor"/>'
-        '<path d="M7.2 8.8 2.8 13.2"/>'
+        f'<path d="{_PIN_BODY_PATH}" fill="currentColor"/>'
+        f'<path d="M8 10.6 V14.1"/>'
     ),
     "more": (
         '<circle cx="8" cy="3.5" r="1.05" fill="currentColor" stroke="none"/>'
@@ -156,16 +168,18 @@ _OVERVIEW_SVGS: dict[str, str] = {
 
 
 def _svg_pixmap(name: str, color: str, dpr: float, size: int = 16, *, stroke: float = 1.2) -> QPixmap:
-    """用 16×16 像素对齐网格直接栅格化原生 DPR 位图，保证线条细锐不发虚。"""
+    """用像素对齐网格直接栅格化原生 DPR 位图，保证线条细锐不发虚。"""
     body = _OVERVIEW_SVGS.get(name, _OVERVIEW_SVGS["overview"])
+    vb = "0 0 24 24" if name == "overview" else "0 0 16 16"
     svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" color="{color}"'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" color="{color}"'
         f' fill="none" stroke="{color}" stroke-width="{stroke}" stroke-linecap="round"'
         f' stroke-linejoin="round">{body}</svg>'
     )
     return render_svg(svg, dpr=max(1.0, float(dpr or 1.0)), width=size, height=size)
 
 
+@lru_cache(maxsize=64)
 def _svg_icon(name: str, color: str, dpr: float, size: int = 16, *, stroke: float = 1.2) -> QIcon:
     icon = QIcon()
     seen: set[float] = set()
@@ -181,8 +195,57 @@ def _svg_icon(name: str, color: str, dpr: float, size: int = 16, *, stroke: floa
 # ── 自绘视觉微件 ──────────────────────────────────────────────────────
 
 
+@lru_cache(maxsize=256)
+def _pill_ink_metrics(pixel_size: int, weight: int, text: str, dpr_key: float) -> tuple[float, float, float]:
+    """Measure rasterized glyph ink center (relative to baseline origin) and ink width."""
+    if not text:
+        return 0.0, 0.0, 0.0
+    load_bundled_fonts()
+    font = QFont(_OVERVIEW_FONT_FAMILIES[0])
+    font.setFamilies(list(_OVERVIEW_FONT_FAMILIES))
+    font.setPixelSize(pixel_size)
+    if weight >= 700:
+        font.setWeight(QFont.Weight.Bold)
+    elif weight >= 500:
+        font.setWeight(QFont.Weight.Medium)
+    else:
+        font.setWeight(QFont.Weight.Normal)
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    font.setStyleStrategy(TEXT_STRATEGY)
+    font.setKerning(True)
+
+    dpr = max(1.0, float(dpr_key or 1.0))
+    fm = QFontMetricsF(font)
+    adv = max(24.0, fm.horizontalAdvance(text))
+    box_h = max(24.0, fm.height() * 2.0)
+    ox, oy = 8.0, fm.ascent() + 6.0
+    img = QImage(math.ceil((adv + 16.0) * dpr), math.ceil(box_h * dpr), QImage.Format.Format_ARGB32)
+    img.setDevicePixelRatio(dpr)
+    img.fill(QColor(0, 0, 0, 0))
+    with QPainter(img) as p:
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setFont(font)
+        p.setPen(QColor(255, 255, 255, 255))
+        p.drawText(QPointF(ox, oy), text)
+    xs: list[int] = []
+    ys: list[int] = []
+    w_px, h_px = img.width(), img.height()
+    for y in range(h_px):
+        for x in range(w_px):
+            if img.pixelColor(x, y).alpha() > 96:
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        tb = fm.tightBoundingRect(text)
+        return tb.center().x(), tb.center().y(), tb.width()
+    ink_cx = (min(xs) + max(xs) + 1) / 2.0 / dpr - ox
+    ink_cy = (min(ys) + max(ys) + 1) / 2.0 / dpr - oy
+    ink_w = (max(xs) - min(xs) + 1) / dpr
+    return ink_cx, ink_cy, ink_w
+
+
 class _PillBadge(QWidget):
-    """QPainter 抗锯齿自绘真圆角胶囊徽标：柔和底色、清晰字色与紧凑胶囊高度。"""
+    """QPainter 抗锯齿自绘真圆角胶囊徽标：按实际字形墨迹外接框居中，确保上下左右对称。"""
 
     def __init__(
         self,
@@ -198,7 +261,9 @@ class _PillBadge(QWidget):
         self._variant = variant  # 'neutral' | 'accent' | 'model'
         self._active = False
         self._design_h = height
+        self._weight = weight
         self._font = _ov_font(11, weight=weight)
+        self._font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._sync_size()
 
@@ -217,25 +282,33 @@ class _PillBadge(QWidget):
             self._sync_size()
             self.update()
 
+    def _ink_metrics(self, dpr: float) -> tuple[float, float, float]:
+        return _pill_ink_metrics(self._font.pixelSize(), self._weight, self._text, round(max(1.0, float(dpr or 1.0)), 2))
+
     def _sync_size(self) -> None:
         h = ui_px(self._design_h)
-        fm = QFontMetricsF(self._font)
-        text_w = max(fm.horizontalAdvance(self._text), fm.tightBoundingRect(self._text).width()) if self._text else 0.0
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        _, _, ink_w = self._ink_metrics(dpr)
         if self._variant == "model":
             pad_x = ui_px(7)
             min_w = ui_px(30)
         else:
-            pad_x = ui_px(4 if len(self._text) <= 1 else 6)
-            min_w = h  # 单数字（如 2 / 3 / 6）呈均衡正圆小胶囊
-        w = max(min_w, int(math.ceil(text_w)) + pad_x * 2)
+            pad_x = ui_px(4 if len(self._text) <= 1 else 7)
+            min_w = h  # 单数字（如 0 / 2 / 6）呈均衡正圆小胶囊
+        w = max(min_w, int(round(ink_w)) + pad_x * 2)
         self.setFixedSize(w, h)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange:
+            self._sync_size()
 
     def paintEvent(self, event):
         dark = theme.is_dark()
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            rect = theme.inside_stroke_rect(p, self.rect(), 0.0)
 
             if self._variant == "accent":
                 bg = QColor(96, 165, 250, 44) if dark else QColor(47, 117, 195, 38)
@@ -260,14 +333,9 @@ class _PillBadge(QWidget):
             p.setFont(self._font)
             p.setPen(fg)
             if self._text:
-                # 基于字形实际墨迹包围盒（tightBoundingRect）做光学居中，避免基线下方空白（descent）把数字压偏下
-                tb = QFontMetricsF(self._font).tightBoundingRect(self._text)
-                if not tb.isEmpty():
-                    full_rect = QRectF(self.rect())
-                    origin = QPointF(full_rect.center().x() - tb.center().x(), full_rect.center().y() - tb.center().y())
-                    p.drawText(origin, self._text)
-                else:
-                    p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, self._text)
+                dpr = max(1.0, float(p.device().devicePixelRatioF() or 1.0))
+                ink_cx, ink_cy, _ = self._ink_metrics(dpr)
+                p.drawText(QPointF(self.width() / 2.0 - ink_cx, self.height() / 2.0 - ink_cy), self._text)
 
 
 class _MiniContextRing(QWidget):
@@ -445,11 +513,13 @@ class _StepProgressBar(QWidget):
         self.setFixedHeight(ui_px(11))
 
     def set_progress(self, statuses: tuple[str, ...], *, active: bool = False, phase: float = 0.0) -> None:
-        if self._statuses != statuses or self._active != active or (active and abs(self._phase - phase) > 0.008):
+        if self._statuses != statuses or self._active != active:
             self._statuses = statuses
             self._active = active
             self._phase = phase
             self.update()
+        else:
+            self._phase = phase
 
     def paintEvent(self, event):
         dark = theme.is_dark()
@@ -779,7 +849,7 @@ class _SubagentRow(QWidget):
         layout.addWidget(self.model_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.stop_button = flat_button("", self._confirm_stop, "overviewSubagentStop", size=22, radius=11)
-        self.stop_button.setToolTip("停止子智能体")
+        self.stop_button.setToolTip("停止")
         self.stop_button.hide()
         layout.addWidget(self.stop_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -915,7 +985,7 @@ class _OverviewBgTaskRow(QWidget):
         layout.addWidget(self.status, 0)
 
         self.cancel_button = flat_button("", self._confirm_cancel, "overviewBgCancel", size=22, radius=11)
-        self.cancel_button.setToolTip("取消后台任务")
+        self.cancel_button.setToolTip("取消")
         self.cancel_button.hide()
         layout.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1109,6 +1179,7 @@ class _ToolCallRow(QWidget):
         layout.addWidget(self.rail, 0)
 
         self.name_label = centered_label("", "overviewToolName")
+        self.name_label.set_selectable(True)
         self.name_label.setFont(_ov_font(13, weight=400))
         self.name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         theme.style_widget(
@@ -1158,6 +1229,7 @@ class _ToolCallRow(QWidget):
             text = f"{self._name_raw}  {self._summary_raw}"
         else:
             text = self._name_raw
+        self.name_label.set_copy_source(text)
         w = self.name_label.width() or ui_px(180)
         fm = QFontMetrics(self.name_label.font())
         self.name_label.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, max(60, w)))
@@ -1272,14 +1344,12 @@ class _SectionHeader(QWidget):
         if not self._collapsible:
             self.chevron.hide()
             return
-        show_arrow = active or self._prominent
-        self.chevron.setVisible(show_arrow)
-        if show_arrow:
-            dpr = self.devicePixelRatioF()
-            name = "chevron_down" if self._expanded else "chevron_right"
-            color = theme.token("ink" if active else ("ink_soft" if self._prominent else "muted"))
-            stroke = 1.65 if self._prominent else 1.5
-            self.chevron.setPixmap(_svg_pixmap(name, color, dpr, 12, stroke=stroke))
+        self.chevron.show()
+        dpr = self.devicePixelRatioF()
+        name = "chevron_down" if self._expanded else "chevron_right"
+        color = theme.token("ink" if active else ("ink_soft" if self._prominent else "muted"))
+        stroke = 1.65 if self._prominent else 1.5
+        self.chevron.setPixmap(_svg_pixmap(name, color, dpr, 12, stroke=stroke))
 
     def mousePressEvent(self, event):
         if self._collapsible and event.button() == Qt.MouseButton.LeftButton and callable(self._on_toggle):
@@ -1495,7 +1565,7 @@ class OverviewPanelContent(QWidget):
 
         self.setObjectName("overviewContent")
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 6, 0, 4)
+        root.setContentsMargins(0, 6, 0, 1)
         root.setSpacing(2)
 
         # ── 标题行（左侧与下方所有图标/分组标题严格对齐 x = 14px 单基准轴） ──
@@ -1511,20 +1581,16 @@ class OverviewPanelContent(QWidget):
         )
         header.addWidget(self.title_label, 1)
 
+        self._pin_hovered = False
         self.pin_button = flat_button("", self.controller.toggle_pinned, "overviewPinButton", size=ui_px(26), radius=7)
-        self.pin_button.setToolTip("钉住到右侧")
+        self.pin_button.setToolTip("固定到右侧")
         self.pin_button.setAccessibleName("钉住概览面板")
-        theme.style_widget(
-            self.pin_button,
-            "QPushButton#overviewPinButton { background:transparent; border:0; border-radius:7px; padding:0; color:@muted; }"
-            "QPushButton#overviewPinButton:hover, QPushButton#overviewPinButton:focus { background:@hover; color:@ink; }"
-            "QPushButton#overviewPinButton[pinned=\"true\"] { background:@selected; }"
-            "QPushButton#overviewPinButton:pressed { background:@selected; }",
-        )
+        self.pin_button.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.pin_button.installEventFilter(self)
         header.addWidget(self.pin_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.more_button = flat_button("", self._open_more_menu, "overviewMoreButton", size=ui_px(26), radius=7)
-        self.more_button.setToolTip("自定义显示项")
+        self.more_button.setToolTip("显示项")
         self.more_button.setAccessibleName("自定义概览显示项")
         PopupToggle.attach(
             self.more_button,
@@ -1540,6 +1606,7 @@ class OverviewPanelContent(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         theme.style_widget(self.scroll, "QScrollArea#overviewScroll { background:transparent; border:none; }")
 
         self.body = QWidget(self.scroll)
@@ -1578,11 +1645,18 @@ class OverviewPanelContent(QWidget):
         self.subagent_list = QVBoxLayout(self.subagent_list_widget)
         self.subagent_list.setContentsMargins(0, 0, 0, 2)
         self.subagent_list.setSpacing(2)
+        self._subagent_empty = centered_label("当前会话暂无子智能体", "overviewSectionEmpty")
+        set_ui_height(self._subagent_empty, 24)
+        self._subagent_empty.setFont(_ov_font(12, weight=400))
+        theme.style_widget(
+            self._subagent_empty,
+            f"color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; padding:0 8px; background:transparent;",
+        )
+        self.subagent_list.addWidget(self._subagent_empty)
         sub_layout.addWidget(self.subagent_list_widget)
         self.subagent_list_widget.hide()
         sub_outer.addWidget(sub_inner)
         body_layout.addWidget(self.subagent_section)
-        self.subagent_section.hide()
 
         # 3. 后台任务区（Shell 进程）
         self.bg_section = QWidget(self.body)
@@ -1602,6 +1676,14 @@ class OverviewPanelContent(QWidget):
         self.bg_list = QVBoxLayout(self.bg_list_widget)
         self.bg_list.setContentsMargins(0, 0, 0, 2)
         self.bg_list.setSpacing(2)
+        self._bg_empty = centered_label("当前会话暂无后台任务", "overviewSectionEmpty")
+        set_ui_height(self._bg_empty, 24)
+        self._bg_empty.setFont(_ov_font(12, weight=400))
+        theme.style_widget(
+            self._bg_empty,
+            f"color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; padding:0 8px; background:transparent;",
+        )
+        self.bg_list.addWidget(self._bg_empty)
         bg_layout.addWidget(self.bg_list_widget)
         self.bg_list_widget.hide()
         bg_outer.addWidget(bg_inner)
@@ -1625,11 +1707,18 @@ class OverviewPanelContent(QWidget):
         self.artifact_list = QVBoxLayout(self.artifact_list_widget)
         self.artifact_list.setContentsMargins(0, 0, 0, 2)
         self.artifact_list.setSpacing(2)
+        self._artifact_empty = centered_label("当前会话暂无文件产物", "overviewSectionEmpty")
+        set_ui_height(self._artifact_empty, 24)
+        self._artifact_empty.setFont(_ov_font(12, weight=400))
+        theme.style_widget(
+            self._artifact_empty,
+            f"color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; padding:0 8px; background:transparent;",
+        )
+        self.artifact_list.addWidget(self._artifact_empty)
         art_layout.addWidget(self.artifact_list_widget)
         self.artifact_list_widget.hide()
         art_outer.addWidget(art_inner)
         body_layout.addWidget(self.artifact_section)
-        self.artifact_section.hide()
 
         # 4. 任务进度区（通栏发丝线，折叠时紧致贴底）
         self.plan_section = QWidget(self.body)
@@ -1640,7 +1729,7 @@ class OverviewPanelContent(QWidget):
         plan_outer.addWidget(self._plan_div)
         plan_inner = QWidget(self.plan_section)
         plan_layout = QVBoxLayout(plan_inner)
-        plan_layout.setContentsMargins(6, 4, 6, 3)
+        plan_layout.setContentsMargins(6, 4, 1, 4)
         plan_layout.setSpacing(3)
         self.plan_header = _SectionHeader(
             "任务进度",
@@ -1659,7 +1748,7 @@ class OverviewPanelContent(QWidget):
         plan_body.setSpacing(6)
 
         status_row = QHBoxLayout()
-        status_row.setContentsMargins(8, 2, 8, 2)
+        status_row.setContentsMargins(8, 2, 13, 2)
         status_row.setSpacing(10)
         self.status_orb = _PulseStatusBadge(self.plan_body_widget)
         status_row.addWidget(self.status_orb, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1683,7 +1772,7 @@ class OverviewPanelContent(QWidget):
         plan_body.addLayout(status_row)
 
         bar_wrap = QHBoxLayout()
-        bar_wrap.setContentsMargins(8, 2, 8, 2)
+        bar_wrap.setContentsMargins(8, 2, 13, 2)
         bar_wrap.setSpacing(0)
         self.dot_bar = _StepProgressBar(self.plan_body_widget)
         bar_wrap.addWidget(self.dot_bar, 1)
@@ -1691,7 +1780,7 @@ class OverviewPanelContent(QWidget):
 
         self.plan_steps_widget = QWidget(self.plan_body_widget)
         self.plan_steps_layout = QVBoxLayout(self.plan_steps_widget)
-        self.plan_steps_layout.setContentsMargins(0, 0, 0, 0)
+        self.plan_steps_layout.setContentsMargins(0, 0, 5, 0)
         self.plan_steps_layout.setSpacing(2)
         plan_body.addWidget(self.plan_steps_widget)
 
@@ -1708,12 +1797,15 @@ class OverviewPanelContent(QWidget):
         self.tools_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.tools_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tools_scroll.setMaximumHeight(ui_px(136))
+        tools_sb = self.tools_scroll.verticalScrollBar()
+        if hasattr(tools_sb, "HANDLE_RIGHT_GAP"):
+            tools_sb.HANDLE_RIGHT_GAP = 1
         theme.style_widget(self.tools_scroll, "QScrollArea#overviewToolsScroll { background:transparent; border:none; }")
 
         self.tools_list_widget = QWidget(self.tools_scroll)
         theme.style_widget(self.tools_list_widget, "background:transparent;")
         self.tools_list = QVBoxLayout(self.tools_list_widget)
-        self.tools_list.setContentsMargins(0, 0, 0, 0)
+        self.tools_list.setContentsMargins(0, 0, 7, 0)
         self.tools_list.setSpacing(0)
         self.tools_scroll.setWidget(self.tools_list_widget)
         self._tools_layout.addWidget(self.tools_scroll)
@@ -1722,7 +1814,7 @@ class OverviewPanelContent(QWidget):
         self.tools_bar_widget = QWidget(self.tools_section)
         set_ui_height(self.tools_bar_widget, 24)
         tools_bar = QHBoxLayout(self.tools_bar_widget)
-        tools_bar.setContentsMargins(8, 0, 8, 0)
+        tools_bar.setContentsMargins(8, 0, 13, 0)
         tools_bar.setSpacing(4)
 
         self.tools_pill_wrap = QWidget(self.tools_bar_widget)
@@ -1792,21 +1884,24 @@ class OverviewPanelContent(QWidget):
 
     def set_pinned_visual(self, pinned: bool) -> None:
         self._pinned = pinned
-        self.pin_button.setProperty("pinned", pinned)
-        self.pin_button.setToolTip("取消钉住（切回浮层）" if pinned else "钉住到右侧")
-        self.sync_theme()
+        self._pin_hovered = self.pin_button.isVisible() and self.pin_button.underMouse()
+        self.pin_button.setToolTip("取消固定" if pinned else "固定到右侧")
+        self._update_pin_button()
+
+    def _update_pin_button(self) -> None:
+        dpr = self.devicePixelRatioF()
+        btn_icon_sz = ui_px(16)
+        pin_name = "pin_filled" if self._pinned else "pin"
+        pin_color = theme.token("ink" if (self._pinned or self._pin_hovered) else "ink_soft")
+        self.pin_button.setIcon(_svg_icon(pin_name, pin_color, dpr, btn_icon_sz, stroke=1.15))
+        self.pin_button.setIconSize(QSize(btn_icon_sz, btn_icon_sz))
+        self.pin_button.setProperty("pinned", self._pinned)
+        self.pin_button.update()
 
     def sync_theme(self) -> None:
         dpr = self.devicePixelRatioF()
         btn_icon_sz = ui_px(16)
-        pin_name = "pin_filled" if self._pinned else "pin"
-        pin_color = theme.token("accent" if self._pinned else "ink_soft")
-        self.pin_button.setIcon(_svg_icon(pin_name, pin_color, dpr, btn_icon_sz, stroke=1.35))
-        self.pin_button.setIconSize(QSize(btn_icon_sz, btn_icon_sz))
-        self.pin_button.setProperty("pinned", self._pinned)
-        self.pin_button.style().unpolish(self.pin_button)
-        self.pin_button.style().polish(self.pin_button)
-        self.pin_button.update()
+        self._update_pin_button()
         self.more_button.setIcon(_svg_icon("more", theme.token("ink_soft"), dpr, btn_icon_sz, stroke=1.2))
         self.more_button.setIconSize(QSize(btn_icon_sz, btn_icon_sz))
         for div in (self._subagent_div, self._bg_div, self._artifact_div, self._plan_div):
@@ -1832,6 +1927,19 @@ class OverviewPanelContent(QWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.Type.DevicePixelRatioChange, QEvent.Type.ParentChange):
             self.sync_theme()
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "pin_button", None):
+            etype = event.type()
+            if etype in (QEvent.Type.Enter, QEvent.Type.HoverEnter):
+                if not self._pin_hovered:
+                    self._pin_hovered = True
+                    self._update_pin_button()
+            elif etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave, QEvent.Type.Hide):
+                if self._pin_hovered:
+                    self._pin_hovered = False
+                    self._update_pin_button()
+        return super().eventFilter(obj, event)
 
     def _tick_animation(self) -> None:
         if not self.isVisible():
@@ -1865,18 +1973,20 @@ class OverviewPanelContent(QWidget):
         self.review_row.set_diff_stats(snap.diff.added, snap.diff.removed, visible=snap.diff.available)
         scope_label = "Git" if snap.diff.scope == "git" else "本会话"
         if snap.diff.available and snap.diff.file_count > 0:
-            self.review_row.setToolTip(f"{scope_label}变更：{snap.diff.file_count} 个文件（+{snap.diff.added} / -{snap.diff.removed}）")
+            self.review_row.setToolTip(f"{snap.diff.file_count} 文件 +{snap.diff.added} -{snap.diff.removed}")
         else:
-            self.review_row.setToolTip(f"查看{scope_label}代码变更")
+            self.review_row.setToolTip("查看变更")
 
-        # 2. 子智能体区
-        has_sub = len(snap.subagents) > 0 and self.is_section_enabled("subagents")
-        self.subagent_section.setVisible(has_sub)
-        if has_sub:
-            self.subagent_header.set_badge(str(len(snap.subagents)))
+        # 2. 子智能体区（仅在有条目且已启用时显示）
+        sub_count = len(snap.subagents)
+        show_sub = sub_count > 0 and self.is_section_enabled("subagents")
+        self.subagent_section.setVisible(show_sub)
+        if show_sub:
+            self.subagent_header.set_badge(str(sub_count))
             self._sync_subagent_rows(snap.subagents)
+            self._subagent_empty.setVisible(False)
 
-        # 3. 后台任务区（Shell）
+        # 3. 后台任务区（Shell / 预览服务，仅在有条目且已启用时显示）
         bg_count = len(snap.background_tasks)
         show_bg = bg_count > 0 and self.is_section_enabled("bg")
         self.bg_section.setVisible(show_bg)
@@ -1887,14 +1997,16 @@ class OverviewPanelContent(QWidget):
                     and not snap.is_busy and not snap.plan.has_steps):
                 self._apply_accordion("bg")
             self._sync_bg_rows(snap.background_tasks)
+            self._bg_empty.setVisible(False)
 
-        # 3.5 产物区
+        # 3.5 产物区（仅在有条目且已启用时显示）
         art_count = len(snap.artifacts)
         show_art = art_count > 0 and self.is_section_enabled("artifacts")
         self.artifact_section.setVisible(show_art)
         if show_art:
             self.artifact_header.set_badge(str(art_count))
             self._sync_artifact_rows(snap.artifacts)
+            self._artifact_empty.setVisible(False)
 
         # 4. 任务进度区（有结构化步骤且用户未手动点选过其它分区时自动展开；无步骤时保持单行状态胶囊）
         show_plan = self.is_section_enabled("plan")
@@ -1908,7 +2020,7 @@ class OverviewPanelContent(QWidget):
         # 仅在前面存在可见区块时才显示顶部分隔线，避免隐藏全部快捷项时顶栏下多出横线
         has_above = show_review or show_files or show_term
         for visible_flag, div in (
-            (has_sub, self._subagent_div),
+            (show_sub, self._subagent_div),
             (show_bg, self._bg_div),
             (show_art, self._artifact_div),
             (show_plan, self._plan_div),
@@ -2321,26 +2433,11 @@ class OverviewPanelContent(QWidget):
 
 
 def _paint_crisp_card(widget: QWidget, painter: QPainter, surface: QRectF, radius: float) -> None:
-    """绘制与图二一致的纯净卡面 + 严格 1 物理像素（cosmetic）锐利圆角外框。"""
+    """绘制纯净圆角卡面 + 严格 1 物理像素同心矢量圆角外框（全缩放档位四角顺滑无毛边）。"""
     if theme.paint_animation_surface(widget, painter, surface, radius, backdrop=True):
         return
-    dpr = max(1.0, float(widget.devicePixelRatioF() or 1.0))
-    hair = 1.0 / dpr
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(theme.token_color("sheet"))
-    painter.drawRoundedRect(surface, radius, radius)
-
     border_col = QColor(255, 255, 255, 32) if theme.is_dark() else QColor(0, 0, 0, 28)
-    pen = QPen(border_col, 1.0)
-    pen.setCosmetic(True)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    inset = hair * 0.5
-    painter.drawRoundedRect(
-        surface.adjusted(inset, inset, -inset, -inset),
-        max(0.0, radius - inset),
-        max(0.0, radius - inset),
-    )
+    theme.paint_surface(painter, surface, radius, fill=theme.token_color("sheet"), border=border_col)
 
 
 class OverviewFloatingCard(QWidget):
@@ -2592,7 +2689,7 @@ class OverviewCapsule(QWidget):
 
         width = min(width, max(ui_px(28), parent.width() - ui_px(20)))
         self.pill.setText(text)
-        self.pill.setToolTip(f"{self._full_text}（点击打开任务概览）")
+        self.pill.setToolTip(self._full_text)
         self.pill.setFixedWidth(width)
         self.setFixedSize(width, self.pill.height())
 
@@ -2614,30 +2711,49 @@ class OverviewTopbarButton(QPushButton):
         self.controller = controller
         self.setObjectName("overviewTopbarButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("任务概览（审查、子智能体、后台任务、进度与工具调用）")
+        self.setToolTip("任务概览")
         self.setAccessibleName("打开任务概览")
-        set_ui_height(self, 28)
-        self.setFixedWidth(ui_px(28))
-        theme.style_widget(
-            self,
-            "QPushButton#overviewTopbarButton { background:transparent; border:none; border-radius:7px; }"
-            "QPushButton#overviewTopbarButton:hover { background:@hover; }"
-            "QPushButton#overviewTopbarButton[open=\"true\"] { background:@selected; }",
-        )
+        set_ui_size(self, 28)
+        self._circle_radius = -1
+        self._sync_circle_style()
         self.clicked.connect(self.controller.toggle)
         self.sync_theme()
 
+    def _sync_circle_style(self) -> None:
+        side = max(self.width(), self.height(), ui_px(28))
+        radius = max(1, side // 2)
+        if radius == getattr(self, "_circle_radius", -1):
+            return
+        self._circle_radius = radius
+        theme.style_widget(
+            self,
+            f"QPushButton#overviewTopbarButton {{ background:transparent; border:0; border-radius:{radius}px; padding:0; }}"
+            "QPushButton#overviewTopbarButton:hover { background:@hover; }"
+            "QPushButton#overviewTopbarButton:pressed, QPushButton#overviewTopbarButton[open=\"true\"] { background:@selected; }",
+        )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_circle_style()
+
     def sync_theme(self) -> None:
-        dpr = self.devicePixelRatioF()
+        self._sync_circle_style()
+        dpr = round(float(self.devicePixelRatioF() or 1.0), 3)
         opened = self.controller.is_open()
-        sz = ui_px(18)
         color = theme.token("ink")
-        self.setIcon(_svg_icon("overview", color, dpr, sz, stroke=1.3))
-        self.setIconSize(QSize(sz, sz))
-        self.setProperty("open", opened)
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.update()
+        active = bool(self.store.snapshot.has_active_work)
+        key = (color, dpr, opened)
+        if getattr(self, "_last_theme_key", None) != key:
+            self._last_theme_key = key
+            self.setIcon(_svg_icon("overview", color, dpr, 18, stroke=1.6))
+            self.setIconSize(QSize(18, 18))
+            self.setProperty("open", opened)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+        elif getattr(self, "_last_active_dot", None) != active:
+            self.update()
+        self._last_active_dot = active
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -2714,8 +2830,12 @@ class OverviewController(QObject):
     def toggle(self) -> None:
         if self.is_open():
             self.close_panel()
-        elif self._prefer_pinned and self._can_dock():
-            self._activate_dock()
+        elif self._prefer_pinned:
+            if self._can_dock():
+                self._activate_dock()
+            else:
+                self._dock_suspended = True
+                self._show_floating_card(pinned_visual=True)
         else:
             self.show_floating()
 
@@ -2740,37 +2860,47 @@ class OverviewController(QObject):
                 self.hide_floating()
                 self._activate_dock()
             else:
-                # 空间暂不足时保留偏好，当前先以浮层展示
+                # 空间暂不足时保留偏好：先以「已钉住暂挂」浮层保留显示，加宽后自动停靠
                 self._dock_suspended = True
-                self.content.set_pinned_visual(True)
-                self.show_floating()
+                self._show_floating_card(pinned_visual=True)
                 setter = getattr(self.window, "_set_status", None)
                 if callable(setter):
                     setter("当前窗口较窄，概览暂以浮层展示，加宽后将自动停靠", timeout_ms=2600)
         self._sync_chrome()
 
-    def show_floating(self) -> None:
-        self._deactivate_dock()
+    def _show_floating_card(self, *, pinned_visual: bool, refresh_data: bool = True) -> None:
+        if self._docked_active or self.dock_frame.isVisible():
+            self._deactivate_dock(reflow=False)
         self.floating_card.set_content(self.content)
-        self.content.set_pinned_visual(False)
+        self.content.set_pinned_visual(pinned_visual)
         self._floating_open = True
-        self.store.refresh()
-        self.store.request_diff_refresh()
-        self.content.render(self.store.snapshot)
+        if refresh_data:
+            self.store.refresh()
+            self.store.request_diff_refresh()
+            self.content.render(self.store.snapshot)
         self.place_floating(force=True)
         self.floating_card.show()
         self.floating_card.raise_()
         self._install_dismiss_filter()
         self._sync_chrome()
 
-    def hide_floating(self) -> None:
+    def show_floating(self) -> None:
+        self._deactivate_dock()
+        self._show_floating_card(pinned_visual=False)
+
+    def _close_floating_widget(self) -> bool:
         self.content._close_more_menu()
         if not self._floating_open and not self.floating_card.isVisible():
-            return
+            return False
         self._floating_open = False
         self.floating_card.hide()
         self._remove_dismiss_filter()
-        self._sync_chrome()
+        return True
+
+    def hide_floating(self) -> None:
+        self._dock_suspended = False
+        if self._close_floating_widget():
+            self._sync_chrome()
 
     def close_panel(self) -> None:
         self._dock_suspended = False
@@ -2782,14 +2912,17 @@ class OverviewController(QObject):
         avail = self.chat_panel.width()
         return avail >= self.dock_frame.dock_total_width() + ui_px(STAGE_MIN_WIDTH)
 
+    def _activate_chat_layout(self) -> None:
+        lay = self.chat_panel.layout()
+        if lay is not None:
+            lay.activate()
+
     def _reflow_stage_now(self) -> None:
         if self._in_dock_sync:
             return
         self._in_dock_sync = True
         try:
-            lay = self.chat_panel.layout()
-            if lay is not None:
-                lay.activate()
+            self._activate_chat_layout()
             layout_stage = getattr(self.window, "_layout_stage", None)
             if callable(layout_stage):
                 layout_stage()
@@ -2808,7 +2941,7 @@ class OverviewController(QObject):
             self._reflow_stage_now()
         return changed
 
-    def _activate_dock(self) -> None:
+    def _activate_dock(self, *, reflow: bool = True) -> None:
         self.dock_frame.set_right_reserve(self._desired_right_reserve())
         self.dock_frame.setFixedWidth(self.dock_frame.dock_total_width())
         self.dock_frame.set_content(self.content)
@@ -2819,31 +2952,49 @@ class OverviewController(QObject):
         self.store.refresh()
         self.store.request_diff_refresh()
         self.content.render(self.store.snapshot)
-        self._reflow_stage_now()
+        if reflow:
+            self._reflow_stage_now()
+        else:
+            self._activate_chat_layout()
         self.place_docked()
         self._sync_chrome()
 
-    def _deactivate_dock(self) -> None:
+    def _deactivate_dock(self, *, reflow: bool = True) -> None:
         was_visible = self._docked_active or self.dock_frame.isVisible()
         self._docked_active = False
         if self.dock_frame.isVisible():
             self.content._close_more_menu()
             self.dock_frame.hide()
         if was_visible:
-            self._reflow_stage_now()
+            if reflow:
+                self._reflow_stage_now()
+            else:
+                self._activate_chat_layout()
 
     # ── 布局、窄屏让位与主题同步 ──────────────────────────────────
 
+    def sync_dock_visibility(self, *, reflow_stage: bool = False) -> bool:
+        """根据当前 chat_panel 宽度决定停靠栏是否让位或恢复；返回是否发生切换。"""
+        if self._in_dock_sync or not self._prefer_pinned:
+            return False
+        can_dock = self._can_dock()
+        if can_dock and self._dock_suspended and not self._docked_active:
+            # 只有未打开其他浮层、或当前正处于因窄屏暂挂的浮层时才恢复停靠
+            if not self._floating_open or self._prefer_pinned:
+                self._close_floating_widget()
+                self._activate_dock(reflow=reflow_stage)
+                return True
+        if not can_dock and self._docked_active:
+            self._dock_suspended = True
+            self._deactivate_dock(reflow=reflow_stage)
+            # 停靠让位时保持悬浮展示，避免一拖窄右侧栏就整块消失
+            self._show_floating_card(pinned_visual=True, refresh_data=False)
+            return True
+        return False
+
     def relayout(self) -> None:
-        # 1. 处理停靠态窄屏自动让位 / 宽屏自动恢复（仅当先前是展开并因空间不足被暂挂时恢复）
-        if not self._in_dock_sync and self._prefer_pinned:
-            can_dock = self._can_dock()
-            if can_dock and self._dock_suspended and not self._docked_active and not self._floating_open:
-                self._activate_dock()
-            elif not can_dock and self._docked_active:
-                self._dock_suspended = True
-                self._deactivate_dock()
-                self._sync_chrome()
+        # 1. 处理停靠态窄屏自动让位 / 宽屏自动恢复（若已在 _layout_stage 顶部同步过则此处无动作）
+        self.sync_dock_visibility(reflow_stage=True)
         # 2. 更新胶囊、停靠卡高度与浮层几何
         self.capsule.place()
         if self._docked_active and self.dock_frame.isVisible():
@@ -2898,11 +3049,11 @@ class OverviewController(QObject):
         root = self.content.layout()
         rm = root.contentsMargins()
         hm = self.content._header_layout.contentsMargins()
-        header_h = ui_px(24) + hm.top() + hm.bottom()
+        header_h = max(ui_px(26), self.content.title_label.sizeHint().height()) + hm.top() + hm.bottom()
         visible_body_h = self._measure_layout_height(self.content.body.layout())
         return min(
             max_h,
-            max(ui_px(76), rm.top() + header_h + max(0, root.spacing()) + visible_body_h + rm.bottom() + 2),
+            max(ui_px(76), rm.top() + header_h + max(0, root.spacing()) + visible_body_h + rm.bottom()),
         )
 
     def place_docked(self) -> None:
@@ -2923,21 +3074,45 @@ class OverviewController(QObject):
         total_w = card_w + POPUP_MARGIN * 2
         total_h = card_h + POPUP_MARGIN * 2
 
+        card_top = ui_px(8)
+        card_bottom = card_top + card_h
         right_edge = parent.width() - ui_px(10)
         transcript = getattr(self.window, "transcript", None)
         if transcript is not None and transcript.isVisible():
             bar = transcript.verticalScrollBar() if hasattr(transcript, "verticalScrollBar") else None
             if bar is not None and bar.isVisible():
-                bar_x = bar.mapTo(parent, QPoint(0, 0)).x()
-                if bar_x > card_w:
-                    right_edge = min(right_edge, bar_x - ui_px(8))
+                bar_right = bar.mapTo(parent, QPoint(bar.width(), 0)).x()
+                handle_w = getattr(bar, "HANDLE_WIDTH", 5) + getattr(bar, "HANDLE_RIGHT_GAP", 2)
+                bar_visual_left = bar_right - handle_w
+                if bar_visual_left > card_w:
+                    right_edge = min(right_edge, bar_visual_left - ui_px(6))
+
+        # 窄栏/右侧工作区展开时，消息与气泡右缘贴近边沟，浮层卡片直接对齐对话阅读列最右侧边缘，
+        # 避免正文从卡片右侧探出；宽窗下仍保留右上角贴边落位。
+        compose = getattr(self.window, "compose_group", None)
+        if (
+            compose is not None
+            and compose.isVisible()
+            and compose.width() > 0
+            and getattr(self.window, "showing_chat", False)
+        ):
+            compose_right = compose.mapTo(parent, QPoint(compose.width(), 0)).x()
+            if card_w < compose_right and 0 < (parent.width() - compose_right) <= ui_px(56):
+                right_edge = min(right_edge, compose_right)
+
+        # 仅当消息纲要条在纵向上与浮层卡片重叠时才为其让出可见短横线宽度
         nav = getattr(self.window, "message_navigator", None)
         if nav is not None and nav.isVisible():
-            nav_x = nav.mapTo(parent, QPoint(0, 0)).x()
-            if nav_x > card_w:
-                right_edge = min(right_edge, nav_x - ui_px(6))
+            nav_top = nav.mapTo(parent, QPoint(0, 0)).y()
+            nav_bottom = nav_top + nav.height()
+            if nav_top < card_bottom + ui_px(4) and nav_bottom > card_top:
+                nav_right = nav.mapTo(parent, QPoint(nav.width(), 0)).x()
+                nav_visual_left = nav_right - ui_px(18)
+                if nav_visual_left > card_w:
+                    right_edge = min(right_edge, nav_visual_left - ui_px(4))
+
         x = max(-POPUP_MARGIN + ui_px(6), right_edge - card_w - POPUP_MARGIN)
-        y = max(-POPUP_MARGIN + ui_px(6), ui_px(8) - POPUP_MARGIN)
+        y = max(-POPUP_MARGIN + ui_px(6), card_top - POPUP_MARGIN)
         geo = (int(x), int(y), int(total_w), int(total_h))
         if not force and geo == self._last_float_geo:
             return
@@ -2997,11 +3172,23 @@ class OverviewController(QObject):
             self.hide_floating()
             return True
         if etype == QEvent.Type.MouseButtonPress:
-            # 点击卡片内、触发按钮或弹出菜单/对话框时绝不收起
+            # 钉住态只是因空间不足临时悬浮时，点击聊天区/工作台或拖动分隔条不应把概览收掉
+            if self._prefer_pinned and self._dock_suspended:
+                return False
+            # 点击卡片内、触发按钮、弹出菜单/对话框或任何面板拖拽分隔条时绝不收起
             if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
                 return False
+            fw = getattr(self.window, "file_workspace", None)
+            guards = (
+                self.floating_card,
+                self.capsule,
+                self.topbar_button,
+                getattr(fw, "divider", None),
+                getattr(self.window, "navigation_resize", None),
+                getattr(self.window, "window_resize", None),
+            )
             gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
-            for guard in (self.floating_card, self.capsule, self.topbar_button):
+            for guard in guards:
                 if guard is not None and guard.isVisible():
                     local = guard.mapFromGlobal(gpos)
                     if guard.rect().contains(local):

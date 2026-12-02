@@ -486,8 +486,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             block = doc.findBlockByNumber(index)
             if block.isValid():
                 block.setVisible(False)
-        if hidden_indices:
-            doc.markContentsDirty(0, doc.characterCount())
+                doc.markContentsDirty(block.position(), max(1, block.length()))
         self.line_numbers = numbers
         self._sync_gutter_metrics()
 
@@ -622,20 +621,30 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
         self.setFont(navigation_font(13, 500))
         self.setItemDelegate(_WorkspaceTreeDelegate(self))
 
+    def _repaint_hover_row(self, index):
+        if index is None or not index.isValid():
+            return
+        rect = self.visualRect(index)
+        if rect.isValid():
+            self.viewport().update(QRect(0, rect.y(), self.viewport().width(), rect.height()))
+
     def _set_hover_pos(self, pos):
         hovered = self.indexAt(pos)
         next_index = hovered if hovered.isValid() else None
         if next_index != self._hover_row_index:
+            prev = self._hover_row_index
             self._hover_row_index = next_index
-            self.viewport().update()
+            self._repaint_hover_row(prev)
+            self._repaint_hover_row(next_index)
 
     def viewportEvent(self, event):
         if event.type() == QEvent.Type.HoverMove:
             self._set_hover_pos(event.position().toPoint())
         elif event.type() == QEvent.Type.HoverLeave:
             if self._hover_row_index is not None:
+                prev = self._hover_row_index
                 self._hover_row_index = None
-                self.viewport().update()
+                self._repaint_hover_row(prev)
         return super().viewportEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -644,8 +653,9 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
 
     def leaveEvent(self, event):
         if self._hover_row_index is not None:
+            prev = self._hover_row_index
             self._hover_row_index = None
-            self.viewport().update()
+            self._repaint_hover_row(prev)
         super().leaveEvent(event)
 
     def drawRow(self, painter, option, index):
@@ -1269,9 +1279,9 @@ class ChangeScopeSegmentBar(QFrame):
     """Crisp segmented pill switcher for Changes scope (本会话 / 未提交 / 本轮)."""
 
     _SEGMENTS = (
-        ('session', '本会话', '相对会话初始检查点的所有文件变更'),
-        ('git', '未提交', 'Git 工作区相对 HEAD 的未提交更改'),
-        ('turn', '本轮', '当前选中对话轮次修改的文件快照'),
+        ('session', '本会话', '本会话变更'),
+        ('git', '未提交', 'Git 未提交'),
+        ('turn', '本轮', '本轮变更'),
     )
 
     def __init__(self, on_select, parent=None):
@@ -1328,9 +1338,9 @@ class ChangeScopeSegmentBar(QFrame):
         btn.setEnabled(self._git_enabled)
         btn.setVisible(self._git_enabled or self._scope == 'git')
         if self._git_enabled:
-            tip = f'Git 工作区相对 HEAD 的未提交更改（分支：{branch}）' if branch else 'Git 工作区相对 HEAD 的未提交更改'
+            tip = f'Git 未提交 · {branch}' if branch else 'Git 未提交'
         else:
-            tip = '当前目录还不是 Git 仓库（点击「提交」时将自动初始化）'
+            tip = '非 Git 仓库'
         btn.setToolTip(tip)
         btn.setCursor(Qt.CursorShape.PointingHandCursor if self._git_enabled else Qt.CursorShape.ArrowCursor)
         self._sync_layout_mode()
@@ -1340,7 +1350,7 @@ class ChangeScopeSegmentBar(QFrame):
         self._turn_title = title or ''
         btn = self.buttons['turn']
         btn.setVisible(self._turn_visible)
-        btn.setToolTip(self._turn_title or '当前选中对话轮次修改的文件快照')
+        btn.setToolTip(self._turn_title or '本轮变更')
         self._sync_layout_mode()
 
     def _sync_layout_mode(self):

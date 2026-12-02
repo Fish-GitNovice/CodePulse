@@ -5,13 +5,13 @@ import re
 import threading
 
 from PySide6.QtCore import QObject, QRectF, Qt, Signal, QTimer
-from PySide6.QtGui import QPainter
+from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.account import describe_error, masked_phone
 from codepulse.desktop.settings.desktop_avatar import paint_avatar, prepare_avatar
-from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_typography import control_font, ui_px
 from codepulse.glass.form import FormCard, FormDialog, FormField, FormRow
 
 PERSON = '<circle cx="12" cy="8" r="3.2"/><path d="M5.7 20v-1.6a6.3 6.3 0 0 1 12.6 0V20"/>'
@@ -213,8 +213,9 @@ class ProfileEditor(FormDialog):
         self.status = _label("正在同步账号资料…", "color:@muted; font-size:12px;")
         self.status.setObjectName("profileStatus")
         self.status.setWordWrap(True)
-        # 同步、校验与保存共用预留的提示区；清空提示不应改变窗口几何。
-        self.status.setMinimumHeight(self.status.fontMetrics().lineSpacing() * 2)
+        # 同步、校验与保存共用预留的提示区；固定高度，清空或换长文案不改变窗口几何。
+        status_height = max(ui_px(40), QFontMetrics(control_font(12)).lineSpacing() * 2 + ui_px(8))
+        self.status.setFixedHeight(status_height)
         status_policy = self.status.sizePolicy()
         status_policy.setRetainSizeWhenHidden(True)
         self.status.setSizePolicy(status_policy)

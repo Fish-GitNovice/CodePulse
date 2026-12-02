@@ -255,7 +255,7 @@ class TaskConversation(QWidget):
                      'danger': bool(action.property('dangerAction'))}
                     if action is not None else (None, None))
                    for action in self._menu_actions]
-        menu = GlassSessionPopup(self, entries, width=210)
+        menu = GlassSessionPopup(self, entries, width=156, compact=True)
         menu.trigger = self.more
         self._action_popup = menu
         for action, row in zip((action for action in self._menu_actions if action is not None), menu.rows):

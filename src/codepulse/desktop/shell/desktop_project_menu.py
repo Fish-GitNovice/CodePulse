@@ -19,12 +19,12 @@ from codepulse.desktop.workspace.desktop_file_icons import FILE_ICONS
 # 旧值 185 让菜单比最长的一项宽出一大截，深色档下像一块空面板；只剩三项之后
 # 再收到 96：卡片宽度由「打开文件夹」五个字决定，右边不再拖一块空白。
 PROJECT_MENU_ITEMS = (
-    "QMenu::item { padding:10px 22px 10px 26px; min-width:96px; border-radius:8px;"
+    "QMenu::item { padding:6px 14px 6px 26px; min-width:72px; border-radius:6px;"
     " background:transparent; }"
     "QMenu::item:selected { background:@hover; }"
     "QMenu::item:disabled { color:@faint; }"
-    f"QMenu::separator {{ height:1px; background:@divider; margin:{MENU_RULE_MARGIN}px 10px; }}"
-    "QMenu::icon { left:14px; }"
+    f"QMenu::separator {{ height:1px; background:@divider; margin:{MENU_RULE_MARGIN}px 6px; }}"
+    "QMenu::icon { left:10px; }"
 )
 
 # 工作区右键只剩三件事（2026-11-02 用户要求）：打开文件夹、重命名、移除项目。
@@ -37,7 +37,7 @@ _PATHS = {
 }
 
 
-def action_icon(kind, dpr, *, color=None, size=16):
+def action_icon(kind, dpr, *, color=None, size=15):
     from codepulse.desktop.workspace.desktop_workspace import svg_icon
 
     return svg_icon(_PATHS[kind], color or theme.token("ink_soft"), dpr, size=size)

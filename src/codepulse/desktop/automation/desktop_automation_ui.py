@@ -538,7 +538,7 @@ class TaskCard(QFrame):
             {'title': '立即执行', 'callback': lambda: self.on_run_now(self.task_id), 'enabled': True},
             {'title': '删除', 'callback': lambda: self.on_delete(self.task_id), 'enabled': True, 'danger': True},
         ]
-        menu = GlassSessionPopup(self, entries, width=196)
+        menu = GlassSessionPopup(self, entries, width=156, compact=True)
         menu.trigger = self.more_button
         self._action_popup = menu
         corner = self.more_button.mapToGlobal(QPoint(self.more_button.width(), self.more_button.height()))

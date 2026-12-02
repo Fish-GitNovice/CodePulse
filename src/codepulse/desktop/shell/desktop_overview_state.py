@@ -13,11 +13,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, replace
+import json
 import logging
 import re
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal
@@ -28,6 +31,8 @@ from codepulse.desktop.workspace.desktop_workspace_data import (
     git_uncommitted_changes,
     session_changes,
 )
+from codepulse.failure_visibility import failure_state, recovered_tool_failures, resolved_nonzero_run_retries
+from codepulse.toolnames import canonical_tool_name
 
 log = logging.getLogger(__name__)
 
@@ -290,7 +295,8 @@ class OverviewStore(QObject):
         self._listeners: list[Callable[[], None]] = []
         self._diff_scope = "session"
         self._diff_scope_locked = False
-        self._diff_cache: dict[tuple[str, str, str], DiffSummary] = {}
+        self._diff_cache: OrderedDict[tuple[str, str, str], DiffSummary] = OrderedDict()
+        self._diff_cache_limit = 32
         self._diff_ticket = 0
         self._diff_cancel: threading.Event | None = None
         self._plan_ticket = 0
@@ -305,11 +311,15 @@ class OverviewStore(QObject):
         self._artifact_cache: tuple[ArtifactItem, ...] = ()
         self._hist_tools_sig: Any = None
         self._hist_tools_cache: tuple[ToolCallItem, ...] = ()
+        self._hist_subagent_sig: Any = None
+        self._hist_subagent_cache: tuple[SubagentItem, ...] = ()
+        self._hist_subagent_snaps: dict[str, Any] = {}
         self._hist_turn_sig: Any = None
         self._hist_turn_cache: tuple[bool, float, str] = (False, 0.0, "")
         self._busy_fallback_started: float | None = None
         self._stage_text: str = ""
         self._stage_started_at: float = 0.0
+        self._live_retry_pending: dict[tuple[str, str], list[str]] = {}
 
         if not hasattr(window, "_overview_tool_calls"):
             window._overview_tool_calls = []
@@ -390,12 +400,22 @@ class OverviewStore(QObject):
         self._busy_fallback_started = None
         self._stage_text = ""
         self._stage_started_at = 0.0
+        self._live_retry_pending.clear()
         self._bind_task_manager()
         self.refresh(force=True)
+
+    @staticmethod
+    def _retry_key(name: str, arguments: Any) -> tuple[str, str]:
+        return (
+            canonical_tool_name(name),
+            json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str),
+        )
 
     def on_tool_event(self, event: ToolEvent) -> None:
         """将 Agent 发来的 ToolEvent 投影进本轮工具调用时间线。"""
         items: list[ToolCallItem] = list(getattr(self.window, "_overview_tool_calls", []) or [])
+        if not items:
+            self._live_retry_pending.clear()
         tool_id = str(event.tool_id or "")
         name = str(event.name or "")
         if not tool_id:
@@ -406,12 +426,23 @@ class OverviewStore(QObject):
         if event.phase == ToolPhase.END:
             res = event.result
             is_err = bool(getattr(res, "is_error", False)) if res is not None else False
+            code = str(getattr(res, "code", "") or "") if res is not None else ""
+            exec_status = str(getattr(event, "execution_status", "") or "")
+            key = self._retry_key(name, event.arguments)
             if event.approval_status == "denied":
                 status = "denied"
             elif is_err:
-                status = "error"
+                state = failure_state(True, code, exec_status, tool_name=name)
+                status = "notice" if state == "notice" else "error"
+                if (key[0] == "run" and code == "nonzero_exit") or (state == "notice" and exec_status == "failed"):
+                    self._live_retry_pending.setdefault(key, []).append(tool_id)
             else:
                 status = "ok"
+                if (not code or code == "ok") and key in self._live_retry_pending:
+                    resolved = set(self._live_retry_pending.pop(key))
+                    for pos, prev in enumerate(items):
+                        if prev.tool_id in resolved and prev.status == "error":
+                            items[pos] = replace(prev, status="notice")
             started = event.started_at or (existing.started_at if existing is not None else 0.0)
             dur = event.duration_ms
             if dur is None and started > 0.0:
@@ -518,9 +549,16 @@ class OverviewStore(QObject):
             loading=False,
             available=True,
         )
-        self._diff_cache[(project, session_id, scope)] = summary
+        cache_key = (project, session_id, scope)
+        self._store_diff_cache(cache_key, summary)
         if scope == self._diff_scope:
             self._schedule_coalesce()
+
+    def _store_diff_cache(self, cache_key: tuple[str, str, str], summary: DiffSummary) -> None:
+        self._diff_cache[cache_key] = summary
+        self._diff_cache.move_to_end(cache_key)
+        while len(self._diff_cache) > self._diff_cache_limit:
+            self._diff_cache.popitem(last=False)
 
     def set_diff_scope(self, scope: str) -> None:
         if scope not in ("session", "git"):
@@ -578,9 +616,11 @@ class OverviewStore(QObject):
     def subagent_snapshot(self, task_id: str):
         """线程安全获取单个子智能体的最新完整只读快照（供详情页使用）。"""
         self._bind_task_manager()
-        if self._bound_task_manager is None or not hasattr(self._bound_task_manager, "snapshot"):
-            return None
-        return self._bound_task_manager.snapshot(task_id)
+        if self._bound_task_manager is not None and hasattr(self._bound_task_manager, "snapshot"):
+            snap = self._bound_task_manager.snapshot(task_id)
+            if snap is not None:
+                return snap
+        return self._hist_subagent_snaps.get(task_id)
 
     # ── 异步冷加载（Diff / PlanStore） ─────────────────────────────
 
@@ -646,9 +686,9 @@ class OverviewStore(QObject):
             return
         cache_key = (project, session_id, scope)
         if isinstance(result, DiffSummary):
-            self._diff_cache[cache_key] = result
+            self._store_diff_cache(cache_key, result)
         else:
-            self._diff_cache[cache_key] = DiffSummary(scope=scope, loading=False, available=False)
+            self._store_diff_cache(cache_key, DiffSummary(scope=scope, loading=False, available=False))
         self._schedule_coalesce()
 
     def _load_plan_async(self, project: str, session_id: str) -> None:
@@ -692,32 +732,22 @@ class OverviewStore(QObject):
         return project, session_id
 
     def _collect_extensions(self, project: str) -> ExtensionSummary:
-        mcp_connected = 0
-        mcp_total = 0
-        try:
-            from codepulse.desktop.settings.desktop_mcp import mcp_server_rows
-            live = dict(getattr(self.window, "mcp_summary", None) or ())
-            rows = mcp_server_rows(
-                project,
-                user_config=getattr(self.window, "user_config_path", None),
-                trust_path=getattr(self.window, "mcp_trust_path", None),
-                live=live,
-            )
-            mcp_total = len(rows)
-            mcp_connected = sum(
-                1 for row in rows
-                if row.get("enabled") and (row.get("tone") == "positive" or row.get("name") in live)
-            )
-        except Exception:
-            pass
+        from pathlib import Path
+        from codepulse.config import user_config_path
+        from codepulse.mcp import trust as mcp_trust
 
+        live_raw = getattr(self.window, "mcp_summary", None) or {}
+        live_sig = tuple(sorted((str(k), str(v)) for k, v in dict(live_raw).items()))
+        active_obj = getattr(self.window, "active_skills", None)
         active_skills = 0
-        total_skills = 0
         try:
-            active_obj = getattr(self.window, "active_skills", None)
             if active_obj is not None and hasattr(active_obj, "names"):
                 active_skills = len(active_obj.names())
-            catalog_obj = getattr(self.window, "skills_catalog", None)
+        except Exception:
+            pass
+        catalog_obj = getattr(self.window, "skills_catalog", None)
+        total_skills = 0
+        try:
             if catalog_obj is not None and hasattr(catalog_obj, "names"):
                 total_skills = len(catalog_obj.names())
         except Exception:
@@ -734,6 +764,55 @@ class OverviewStore(QObject):
         except Exception:
             pass
 
+        user_cfg = getattr(self.window, "user_config_path", None)
+        trust_cfg = getattr(self.window, "mcp_trust_path", None)
+        stamps = []
+        for path in (
+            Path(project) / ".codepulse.yaml" if project else None,
+            Path(project) / ".codepulse" / "config.yaml" if project else None,
+            user_config_path(user_cfg),
+            Path(trust_cfg) if trust_cfg is not None else mcp_trust.DEFAULT_TRUST_PATH,
+        ):
+            if path is None:
+                stamps.append(None)
+                continue
+            try:
+                st = path.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append(None)
+
+        ext_key = (
+            project,
+            str(user_cfg) if user_cfg is not None else None,
+            str(trust_cfg) if trust_cfg is not None else None,
+            tuple(stamps),
+            live_sig,
+        )
+        cached_ext = getattr(self, "_ext_mcp_cache", None)
+        if cached_ext is not None and cached_ext[0] == ext_key:
+            mcp_connected, mcp_total = cached_ext[1]
+        else:
+            mcp_connected = 0
+            mcp_total = 0
+            try:
+                from codepulse.desktop.settings.desktop_mcp import mcp_server_rows
+                live = dict(live_raw)
+                rows = mcp_server_rows(
+                    project,
+                    user_config=user_cfg,
+                    trust_path=trust_cfg,
+                    live=live,
+                )
+                mcp_total = len(rows)
+                mcp_connected = sum(
+                    1 for row in rows
+                    if row.get("enabled") and (row.get("tone") == "positive" or row.get("name") in live)
+                )
+            except Exception:
+                pass
+            self._ext_mcp_cache = (ext_key, (mcp_connected, mcp_total))
+
         return ExtensionSummary(
             mcp_connected=mcp_connected,
             mcp_total=mcp_total,
@@ -743,27 +822,177 @@ class OverviewStore(QObject):
             total_plugins=total_plugins,
         )
 
+    def _collect_history_subagents(
+        self,
+        session_id: str,
+        existing_ids: set[str],
+        existing_keys: set[tuple[str, str]] | None = None,
+    ) -> tuple[SubagentItem, ...]:
+        """从最近一轮历史会话记录还原已结束的内联/历史子智能体调用（实时或磁盘快照优先）。"""
+        showing_chat = bool(getattr(self.window, "showing_chat", False))
+        conv = getattr(self.window, "conversation", None)
+        history = getattr(conv, "history", None) if conv is not None else None
+        if not history or (not session_id and not showing_chat):
+            self._hist_subagent_sig = None
+            self._hist_subagent_cache = ()
+            self._hist_subagent_snaps = {}
+            return ()
+
+        last_msg = history[-1]
+        norm_existing_keys = tuple(sorted(existing_keys or ()))
+        sig = (
+            session_id,
+            id(history),
+            len(history),
+            id(last_msg),
+            len(getattr(last_msg, "tool_uses", ()) or ()),
+            len(getattr(last_msg, "tool_results", ()) or ()),
+            tuple(sorted(existing_ids)),
+            norm_existing_keys,
+        )
+        if sig == self._hist_subagent_sig:
+            return self._hist_subagent_cache
+
+        start = 0
+        for idx in range(len(history) - 1, -1, -1):
+            msg = history[idx]
+            if getattr(msg, "role", "") == "user" and not getattr(msg, "tool_results", None):
+                start = idx + 1
+                break
+
+        recent_history = history[start:]
+        if not recent_history:
+            self._hist_subagent_sig = sig
+            self._hist_subagent_cache = ()
+            self._hist_subagent_snaps = {}
+            return ()
+
+        res_map: dict[str, tuple[bool, str]] = {}
+        for msg in recent_history:
+            for res in getattr(msg, "tool_results", None) or ():
+                tid = str(getattr(res, "tool_use_id", "") or "")
+                if tid:
+                    raw = getattr(res, "content", "")
+                    res_map[tid] = (bool(getattr(res, "is_error", False)), raw if isinstance(raw, str) else str(raw or ""))
+
+        from codepulse.task.manager import SubagentSnapshot
+
+        items: list[SubagentItem] = []
+        snaps: dict[str, SubagentSnapshot] = {}
+        seen_ids = set(existing_ids)
+        seen_keys: set[tuple[str, str]] = set(existing_keys or ())
+        for msg_idx in range(len(recent_history) - 1, -1, -1):
+            msg = recent_history[msg_idx]
+            calls = getattr(msg, "tool_uses", None) or getattr(msg, "tool_calls", None) or ()
+            for call_idx in range(len(calls) - 1, -1, -1):
+                call = calls[call_idx]
+                call_id = str(getattr(call, "tool_use_id", "") or getattr(call, "id", "") or "")
+                canon = canonical_tool_name(str(getattr(call, "name", "") or "")).lower()
+                if canon not in ("agent", "invoke_subagent", "subagent"):
+                    continue
+                args = getattr(call, "input", None)
+                if args is None:
+                    args = getattr(call, "arguments", None)
+                if not isinstance(args, dict):
+                    args = {}
+                is_err, raw_res = res_map.get(call_id, (False, ""))
+                parsed = {}
+                if raw_res.startswith("{"):
+                    try:
+                        obj = json.loads(raw_res)
+                        if isinstance(obj, dict):
+                            parsed = obj
+                    except (ValueError, TypeError):
+                        pass
+                task_id = str(parsed.get("task_id") or "")
+                if task_id and task_id in seen_ids:
+                    continue
+                item_id = f"hist_sub:{task_id}" if task_id else (f"hist_sub:{call_id}" if call_id else f"hist_sub:{len(items)}")
+                role = str(args.get("subagent_type") or args.get("role") or "")
+                title = str(args.get("description") or args.get("name") or role or "子智能体").strip()
+                if not title:
+                    title = "子智能体"
+                dedup_key = (role or "Subagent", title)
+                if item_id in seen_ids or dedup_key in seen_keys:
+                    continue
+                if task_id:
+                    seen_ids.add(task_id)
+                seen_ids.add(item_id)
+                seen_keys.add(dedup_key)
+
+                prompt = str(args.get("prompt") or "")
+                model_full = str(args.get("model") or "")
+                status = "failed" if is_err else "completed"
+                snaps[item_id] = SubagentSnapshot(
+                    id=item_id,
+                    name=str(args.get("name") or ""),
+                    subagent_type=role,
+                    description=title,
+                    task=prompt,
+                    status=status,
+                    model_name=model_full,
+                    context_used=0,
+                    context_window=0,
+                    input_tokens=0,
+                    output_tokens=0,
+                    cache_read=0,
+                    cache_write=0,
+                    tool_count=0,
+                    last_activity="",
+                    start_time=0.0,
+                    end_time=0.0,
+                    session_id=session_id,
+                    is_inline=not bool(args.get("run_in_background")),
+                    result="" if is_err else raw_res,
+                    error=raw_res if is_err else "",
+                    cancellable=False,
+                )
+                items.append(SubagentItem(
+                    id=item_id,
+                    title=title,
+                    role=role or "Subagent",
+                    status=status,
+                    running=False,
+                    context_pct=None,
+                    model_label=format_short_model_name(model_full),
+                    model_full=model_full,
+                    tool_count=0,
+                    last_activity="",
+                    elapsed_sec=0.0,
+                    is_inline=not bool(args.get("run_in_background")),
+                    cancellable=False,
+                    session_id=session_id,
+                ))
+
+        items.reverse()
+        self._hist_subagent_sig = sig
+        self._hist_subagent_cache = tuple(items)
+        self._hist_subagent_snaps = snaps
+        return self._hist_subagent_cache
+
     def _collect_subagents(self, session_id: str, now: float) -> tuple[tuple[SubagentItem, ...], int]:
         self._bind_task_manager()
         manager = self._bound_task_manager
-        if manager is None or not hasattr(manager, "snapshots"):
-            return (), 0
-        try:
-            if self._show_all_subagents:
-                raw_snaps = manager.snapshots(session_id=None)
-            elif session_id:
-                raw_snaps = manager.snapshots(session_id=session_id, include_unscoped=False)
-            else:
-                # 尚未建立会话（欢迎页）绝不把磁盘恢复的历史旧任务倒进来，仅保留内存中未归属的正在运行任务
-                raw_snaps = tuple(
-                    s for s in manager.snapshots(session_id=None)
-                    if not s.session_id and s.running
-                )
-        except Exception:
-            return (), 0
+        raw_snaps: tuple[Any, ...] = ()
+        if manager is not None and hasattr(manager, "snapshots"):
+            try:
+                if self._show_all_subagents:
+                    raw_snaps = manager.snapshots(session_id=None)
+                elif session_id:
+                    raw_snaps = manager.snapshots(session_id=session_id, include_unscoped=False)
+                else:
+                    # 尚未建立会话（欢迎页）绝不把磁盘恢复的历史旧任务倒进来，仅保留内存中未归属的正在运行任务
+                    raw_snaps = tuple(
+                        s for s in manager.snapshots(session_id=None)
+                        if not s.session_id and s.running
+                    )
+            except Exception:
+                raw_snaps = ()
         items: list[SubagentItem] = []
         running_count = 0
+        seen_ids: set[str] = set()
         for snap in raw_snaps:
+            seen_ids.add(snap.id)
             if snap.running:
                 running_count += 1
             items.append(SubagentItem(
@@ -782,7 +1011,9 @@ class OverviewStore(QObject):
                 cancellable=snap.cancellable,
                 session_id=snap.session_id,
             ))
-        # 运行中的排在前面，其余按启动时间倒序（最新的在前）
+        seen_keys = {(item.role or "Subagent", item.title) for item in items}
+        items.extend(self._collect_history_subagents(session_id, seen_ids, seen_keys))
+        # 运行中的排在前面，其余保持出现/倒序排列
         items.sort(key=lambda item: (0 if item.running else 1, -item.elapsed_sec if item.running else 0))
         return tuple(items), running_count
 
@@ -834,13 +1065,28 @@ class OverviewStore(QObject):
             if getattr(history[idx], "role", "") == "user" and not getattr(history[idx], "tool_results", None):
                 start = idx + 1
                 break
-        err_map: dict[str, bool] = {}
+        res_map: dict[str, tuple[bool, str, str]] = {}
         for msg in history[start:]:
             for res in getattr(msg, "tool_results", None) or ():
                 tid = str(getattr(res, "tool_use_id", "") or "")
-                if tid:
-                    err_map[tid] = bool(getattr(res, "is_error", False))
-        items: list[ToolCallItem] = []
+                if not tid:
+                    continue
+                is_err = bool(getattr(res, "is_error", False))
+                code = ""
+                raw = getattr(res, "content", "")
+                if isinstance(raw, str) and raw.startswith("{"):
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            code = str(parsed.get("code", "") or "")
+                    except (ValueError, TypeError):
+                        pass
+                if not code and not is_err:
+                    code = "ok"
+                exec_status = str(getattr(res, "execution_status", "") or "")
+                res_map[tid] = (is_err, code, exec_status)
+        attempts = []
+        raw_calls = []
         for msg in history[start:]:
             calls = getattr(msg, "tool_uses", None) or getattr(msg, "tool_calls", None) or ()
             for call in calls:
@@ -851,14 +1097,39 @@ class OverviewStore(QObject):
                 args = getattr(call, "input", None)
                 if args is None:
                     args = getattr(call, "arguments", None)
-                items.append(ToolCallItem(
-                    tool_id=tid or f"hist_{len(items)}",
+                entry = res_map.get(tid)
+                result_obj = SimpleNamespace(is_error=entry[0], code=entry[1]) if entry is not None else None
+                exec_status = entry[2] if entry is not None else ""
+                attempts.append(SimpleNamespace(
+                    tool_id=tid or f"hist_{len(attempts)}",
                     name=name,
-                    summary=summarize_tool_args(name, args),
-                    status="error" if err_map.get(tid, False) else "ok",
-                    started_at=0.0,
-                    duration_ms=None,
+                    arguments=args if isinstance(args, dict) else {},
+                    result=result_obj,
+                    execution_status=exec_status,
                 ))
+                raw_calls.append((tid, name, args, entry))
+        recovered = recovered_tool_failures(attempts)
+        resolved_runs = resolved_nonzero_run_retries(attempts)
+        items: list[ToolCallItem] = []
+        for idx, (tid, name, args, entry) in enumerate(raw_calls):
+            item_id = tid or f"hist_{idx}"
+            if entry is not None and entry[0]:
+                is_err, code, exec_status = entry
+                if (item_id in recovered or item_id in resolved_runs
+                        or failure_state(True, code, exec_status, tool_name=name) == "notice"):
+                    status = "notice"
+                else:
+                    status = "error"
+            else:
+                status = "ok"
+            items.append(ToolCallItem(
+                tool_id=item_id,
+                name=name,
+                summary=summarize_tool_args(name, args),
+                status=status,
+                started_at=0.0,
+                duration_ms=None,
+            ))
         self._hist_tools_sig = sig
         self._hist_tools_cache = tuple(items)
         return self._hist_tools_cache

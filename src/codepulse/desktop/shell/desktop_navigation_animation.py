@@ -1,11 +1,13 @@
 """Height transitions for sidebar disclosures without replacing their contents."""
-from PySide6.QtCore import QEasingCurve, QObject, QVariantAnimation, Signal
+from PySide6.QtCore import QObject, QVariantAnimation, Signal
+
+from codepulse.desktop.theme.desktop_ui import DISCLOSURE_DURATION, DISCLOSURE_EASING
 
 
 class HeightDisclosure(QObject):
     changed = Signal()
-    DURATION = 200
-    EASING = QEasingCurve.Type.OutCubic
+    DURATION = DISCLOSURE_DURATION
+    EASING = DISCLOSURE_EASING
     # Start moving immediately, then settle quickly. Skip subpixel/small tail
     # changes to avoid redundant column layouts; _finish always snaps to the
     # exact endpoint. QVariantAnimation lets us skip those property writes.

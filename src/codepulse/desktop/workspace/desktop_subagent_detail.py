@@ -67,7 +67,7 @@ class SubagentDetail(QWidget):
         self.stop_button = QPushButton("停止任务")
         self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_button.setFont(control_font(12))
-        self.stop_button.setToolTip("取消运行中的子智能体")
+        self.stop_button.setToolTip("停止任务")
         theme.style_widget(
             self.stop_button,
             "QPushButton { background:transparent; border:1px solid @border; border-radius:7px;"

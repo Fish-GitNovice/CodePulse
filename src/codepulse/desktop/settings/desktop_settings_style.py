@@ -12,41 +12,11 @@ from codepulse.desktop.theme.desktop_tooltip import (
 from codepulse.desktop.theme.desktop_typography import LIGHT_MUTED
 
 ROOT_PROPERTY = "_codepulseSettingsRoot"
-# Settings and model forms share the workbench semantic palettes.
-def _settings_palette(t, *, card="sheet"):
-    # 两档共用页面与卡片的层次：深色为黑底灰卡，浅色为白底浅灰卡。
-    # 卡片独立取色，输入框和操作按钮继续使用 sheet，避免在浅色卡片里糊成一片。
-    roles = {"page":"canvas", "shell":"canvas", "nav":"canvas", "panel":"sheet",
-             "panel_end":"sheet", "field":"sheet", "border":"border", "soft":"hairline",
-             "text":"ink", "muted":"muted", "sub":"ink_soft", "accent":"accent",
-             "accent_end":"accent_strong", "focus":"focus", "selected":"selected", "hover":"hover",
-             # 文字选区单独一档：`selected` 是"面上的选中态"，压在与它同色的输入
-             # 框上等于没有高亮（深色档相差 1 个灰阶）。底色是实心蓝，字随
-             # `text_selection_ink` 翻白。
-             "text_selection":"text_selection", "text_selection_ink":"text_selection_ink",
-             "primary_ink":"accent_ink", "checked":"checked", "checked_ink":"checked_ink",
-             "preview":"sheet_alt", "preview_end":"field",
-             "preview_border":"border_strong", "success":"positive", "success_bg":"positive_soft",
-             "disabled":"faint", "mono":"muted", "danger":"danger", "danger_bg":"danger_soft",
-             "line":"line", "line_strong":"line_strong", "live":"live",
-             "danger_ink":"danger_ink", "wash":"wash",
-             # 按钮的细描边走冷调的 border_strong：比 line_strong 轻半档，
-             # 和紧凑弹窗里「取消」那枚带框按钮是同一种灰。
-             "border_strong":"border_strong",
-             "faint":"faint", "ink_soft":"ink_soft", "ink":"ink",
-             "positive":"positive", "warning":"warning", "warning_soft":"warning_soft",
-             "accent_soft":"accent_soft", "sheet":"sheet",
-             "card":card}
-    return {role:t[token] for role, token in roles.items()}
-
-LIGHT_PALETTE = _settings_palette(theme.DESIGN_TOKENS[theme.LIGHT], card="wash")
-DARK_PALETTE = _settings_palette(theme.DESIGN_TOKENS[theme.DARK])
-
-
-def palette():
-    if theme.animation_enabled():
-        return _settings_palette(theme.tokens(), card="sheet" if theme.is_dark() else "wash")
-    return DARK_PALETTE if theme.is_dark() else LIGHT_PALETTE
+# Settings and model forms share the workbench semantic palettes (defined in desktop_theme).
+_settings_palette = theme._settings_palette
+LIGHT_PALETTE = theme.LIGHT_PALETTE
+DARK_PALETTE = theme.DARK_PALETTE
+palette = theme.settings_palette
 
 
 # Compatibility names for shared controls/tests; these are the light palette.
@@ -133,8 +103,8 @@ def stylesheet(p):
     QPushButton#providerLink { background:@panel; border:1px solid @border_strong; border-radius:8px; color:@sub; padding:3px 10px 5px 10px; font-size:14px; }
     QPushButton#providerLink:hover { color:@text; }
     QPushButton#providerLink:disabled { color:@faint; }
-    /* Token 档位按钮走紧凑尺寸：四个档位并排时别把整列撑到 640 以上。 */
-    QPushButton#providerTokenPreset { padding:2px 8px 4px 8px; font-size:12px; border-radius:8px; }
+    /* Token 档位按钮走紧凑尺寸：多档位并排时取消 Fusion 默认 80px 最小宽度，别把输入框挤没。 */
+    QPushButton#providerTokenPreset { min-width:0px; padding:2px 8px 4px 8px; font-size:12px; border-radius:8px; }
     QFrame#providerEditor { background:@card; border:1px solid @border; border-radius:14px; }
     /* 弹窗里的表单铺满滚动区：不要卡片底色，免得窗里再套一层框。 */
     QFrame#providerEditor[providerForm="dialog"] { background:transparent; border:none; border-radius:0; }
@@ -201,9 +171,9 @@ def stylesheet(p):
     QPushButton#providerModelRemove:hover { background:@danger_bg; border-color:@danger; }
     /* 展开区：上下文窗口 / 输出上限两行 + 内置能力说明。输入框沿用
        `QFrame#providerModelRow QLineEdit`，这里只压一下档位按钮的尺寸，
-       四个档位并排才不会把模型行撑破。 */
+       六个档位（含 512K）并排也不会把输入框挤窄或撑破模型行。 */
     QWidget#providerModelDetail QPushButton#providerTokenPreset {
-        padding:2px 7px; font-size:12px; border-radius:7px; min-height:24px;
+        min-width:0px; padding:2px 7px; font-size:12px; border-radius:7px; min-height:24px;
     }
     /* 空目录：一块占位说明模型选择器此刻的行为。边框同样是实线（理由见
        providerAddRow），只是比卡片浅一档。 */
@@ -667,3 +637,6 @@ def finish_surface(root: QWidget, *, sheet=False):
             if widget.maximumHeight() >= 30:
                 widget.setMinimumHeight(max(30, widget.minimumHeight()))
     refresh_surface(root)
+
+
+theme.register_surface_refresher(ROOT_PROPERTY, refresh_surface)

@@ -13,9 +13,12 @@
 """
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
+import time
 
-from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QFontMetrics, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -24,8 +27,10 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.background import (
-    background_hub, completed, failed, format_duration, killed, running, scope_key,
+    TerminalView, background_hub, completed, failed, format_duration, killed, running, scope_key,
 )
+from codepulse.tool.static_preview import previews
+from codepulse.toolnames import canonical_tool_name
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup, PopupToggle
 from codepulse.desktop.theme.desktop_scrollbars import RevealPlainTextEdit, RevealScrollArea
 from codepulse.desktop.theme.desktop_tooltip import TIP_GAP, anchored_position
@@ -46,14 +51,18 @@ PANEL_MAX_HEIGHT = ROW_HEIGHT * 4 + ROW_SPACING * 3 + LIST_PAD_Y * 2
 
 
 def status_text(view) -> str:
-    """状态文案：运行中补耗时，结束的补总耗时；killed 与 cancelled 共用「已取消」。"""
+    """状态文案：运行中补耗时，历史快照显示「已结束」，其余显示总耗时。"""
     if view.status == running:
         return "已运行 " + format_duration(view.started_at, None)
+    if view.status == "historical":
+        return "已结束"
     if view.status == completed:
         return "已完成 · " + view.duration()
     if view.status == killed:
         return "已取消 · " + view.duration()
     if view.status == failed:
+        if getattr(view, "terminal_id", "").startswith("hist_") or view.ended_at == view.started_at:
+            return "任务失败"
         return "任务失败 · " + view.duration()
     return ""
 
@@ -73,6 +82,126 @@ def pill_text(active_count: int, total: int) -> str:
     return f"{total} 个后台任务已完成"
 
 
+def _parse_tool_json(raw: object) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+    return {}
+
+
+def _history_background_tasks(
+    window,
+    *,
+    existing_ids: set[str],
+    existing_urls: set[str],
+    existing_cmds: set[str] | None = None,
+) -> tuple[TerminalView, ...]:
+    """从最近一轮会话历史中还原已结束的后台命令与静态预览（实时进程优先，同命令去重）。"""
+    showing_chat = bool(getattr(window, "showing_chat", False))
+    session_id = str(getattr(window, "session_id", "") or "")
+    conv = getattr(window, "conversation", None)
+    history = getattr(conv, "history", None) if conv is not None else None
+    if not history or (not session_id and not showing_chat):
+        return ()
+
+    start = 0
+    for idx in range(len(history) - 1, -1, -1):
+        msg = history[idx]
+        if getattr(msg, "role", "") == "user" and not getattr(msg, "tool_results", None):
+            start = idx + 1
+            break
+
+    recent_history = history[start:]
+    if not recent_history:
+        return ()
+
+    res_map: dict[str, tuple[bool, dict]] = {}
+    for msg in recent_history:
+        for res in getattr(msg, "tool_results", None) or ():
+            tid = str(getattr(res, "tool_use_id", "") or "")
+            if tid:
+                res_map[tid] = (bool(getattr(res, "is_error", False)), _parse_tool_json(getattr(res, "content", "")))
+
+    deduped: list[TerminalView] = []
+    seen_ids = set(existing_ids)
+    seen_urls = set(existing_urls)
+    seen_cmds = set(existing_cmds or ())
+    seen_keys: set[tuple[str, str]] = set()
+    for msg_idx in range(len(recent_history) - 1, -1, -1):
+        msg = recent_history[msg_idx]
+        msg_ts = getattr(msg, "created_at", None)
+        ts = float(msg_ts) if isinstance(msg_ts, (int, float)) and msg_ts > 0 else time.time()
+        calls = getattr(msg, "tool_uses", None) or getattr(msg, "tool_calls", None) or ()
+        for call_idx in range(len(calls) - 1, -1, -1):
+            call = calls[call_idx]
+            call_id = str(getattr(call, "tool_use_id", "") or getattr(call, "id", "") or "")
+            canon = canonical_tool_name(str(getattr(call, "name", "") or "")).lower()
+            args = getattr(call, "input", None)
+            if args is None:
+                args = getattr(call, "arguments", None)
+            if not isinstance(args, dict):
+                args = {}
+            is_err, payload = res_map.get(call_id, (False, {}))
+
+            if canon in ("run", "bash") and args.get("run_in_background"):
+                tid = str(payload.get("terminal_id") or "")
+                cmd = str(payload.get("command") or args.get("command") or "")
+                norm_cmd = cmd.strip()
+                dedup_key = ("bg", norm_cmd or tid or call_id)
+                if (tid and tid in seen_ids) or (norm_cmd and norm_cmd in seen_cmds) or dedup_key in seen_keys:
+                    continue
+                if tid:
+                    seen_ids.add(tid)
+                if norm_cmd:
+                    seen_cmds.add(norm_cmd)
+                seen_keys.add(dedup_key)
+                desc = str(payload.get("description") or args.get("description") or "").strip()
+                cwd = str(payload.get("cwd") or getattr(window, "project", "") or "")
+                deduped.append(TerminalView(
+                    terminal_id=f"hist_bg:{tid or call_id or len(deduped)}",
+                    command=cmd,
+                    cwd=cwd,
+                    description=desc,
+                    status=failed if is_err else "historical",
+                    started_at=ts,
+                    ended_at=ts,
+                    exit_code=1 if is_err else 0,
+                    signal="",
+                    output_bytes=0,
+                    truncated=False,
+                ))
+            elif canon == "start_preview" and not is_err:
+                url = str(payload.get("url") or "")
+                path_str = str(payload.get("path") or args.get("path") or "")
+                dedup_key = ("preview", url or path_str)
+                if (url and url in seen_urls) or dedup_key in seen_keys:
+                    continue
+                if url:
+                    seen_urls.add(url)
+                seen_keys.add(dedup_key)
+                name = Path(path_str).name if path_str else ""
+                deduped.append(TerminalView(
+                    terminal_id=f"hist_preview:{call_id or len(deduped)}",
+                    command=url or path_str,
+                    cwd=path_str,
+                    description=f"静态预览 {name}".strip(),
+                    status="historical",
+                    started_at=ts,
+                    ended_at=ts,
+                    exit_code=0,
+                    signal="",
+                    output_bytes=0,
+                    truncated=False,
+                ))
+    deduped.reverse()
+    return tuple(deduped)
+
+
 class BackgroundTaskBoard(QObject):
     """注册表与界面之间唯一的桥：跨线程唤醒、按会话取快照、统一取消。"""
 
@@ -86,9 +215,12 @@ class BackgroundTaskBoard(QObject):
         self.cancel_supported = True
         self.version = 0
         self._last_snapshot_sig = None
+        self._hist_cache_sig = None
+        self._hist_cache_tasks: tuple[TerminalView, ...] = ()
         self._listeners = []
         self._hub = background_hub()
         self._unsubscribe = self._hub.subscribe(self._hub_changed)
+        self._preview_unsubscribe = previews.subscribe(self._hub_changed)
         # 工作线程 emit → 队列投递到 GUI 线程；合并成一帧再读快照。
         self.wake.connect(self._schedule, Qt.ConnectionType.QueuedConnection)
         self._coalesce = QTimer(self)
@@ -131,7 +263,35 @@ class BackgroundTaskBoard(QObject):
 
     def refresh(self) -> None:
         scope = self.scope()
-        tasks = self._hub.snapshot(scope)
+        hub_tasks = tuple(self._hub.snapshot(scope))
+        preview_tasks = previews.snapshots(scope)
+        live_ids = {task.terminal_id for task in hub_tasks}
+        live_urls = {task.command for task in preview_tasks}
+        live_cmds = {task.command.strip() for task in hub_tasks if task.command and task.command.strip()}
+        conv = getattr(self.window, "conversation", None)
+        history = getattr(conv, "history", None) if conv is not None else None
+        last_msg = history[-1] if history else None
+        hist_key = (
+            scope,
+            bool(getattr(self.window, "showing_chat", False)),
+            id(history) if history else None,
+            len(history) if history else 0,
+            id(last_msg) if last_msg is not None else None,
+            len(getattr(last_msg, "tool_uses", ()) or ()) if last_msg is not None else 0,
+            len(getattr(last_msg, "tool_results", ()) or ()) if last_msg is not None else 0,
+            tuple(sorted(live_ids)),
+            tuple(sorted(live_urls)),
+            tuple(sorted(live_cmds)),
+        )
+        if hist_key != self._hist_cache_sig:
+            self._hist_cache_sig = hist_key
+            self._hist_cache_tasks = _history_background_tasks(
+                self.window,
+                existing_ids=live_ids,
+                existing_urls=live_urls,
+                existing_cmds=live_cmds,
+            )
+        tasks = list(hub_tasks) + list(preview_tasks) + list(self._hist_cache_tasks)
         active = sum(1 for task in tasks if task.running)
         sig = (
             scope,
@@ -154,13 +314,37 @@ class BackgroundTaskBoard(QObject):
     # ── 动作 ──────────────────────────────────────────────────────
     def open_detail(self, terminal_id: str) -> None:
         workspace = getattr(self.window, "file_workspace", None)
-        if workspace is not None:
-            workspace.open_background_task(terminal_id)
+        if workspace is None:
+            return
+        if terminal_id.startswith("preview:"):
+            entry = previews.entry_of(terminal_id)
+            if entry is not None and entry.is_file():
+                workspace.open_file(entry)
+                return
+            url = previews.url_of(terminal_id)
+            if url:
+                workspace.open_in_browser()
+                browser = getattr(workspace, "browser_page", None)
+                if browser is not None and browser._ensure_view():
+                    browser.set_location(url)
+                    browser.view.load(QUrl(url))
+                return
+        if terminal_id.startswith("hist_preview:"):
+            view = self.view_of(terminal_id)
+            if view is not None and view.cwd:
+                entry = Path(view.cwd)
+                if entry.is_file():
+                    workspace.open_file(entry)
+                    return
+        workspace.open_background_task(terminal_id)
 
     def cancel(self, terminal_id: str) -> str:
         if not self.cancel_supported:
             return "unsupported"
-        outcome = self._hub.cancel(terminal_id)
+        if terminal_id.startswith("preview:"):
+            outcome = previews.stop_service(terminal_id)
+        else:
+            outcome = self._hub.cancel(terminal_id)
         if outcome == "cancel_failed":
             self.window._set_status("后台任务取消失败，它可能仍在运行", timeout_ms=4200)
         self.refresh()
@@ -169,10 +353,12 @@ class BackgroundTaskBoard(QObject):
     def shutdown(self) -> None:
         self._poller.stop()
         self._coalesce.stop()
-        try:
-            self._unsubscribe()
-        except Exception:
-            pass
+        for unsub in (self._unsubscribe, getattr(self, "_preview_unsubscribe", None)):
+            if callable(unsub):
+                try:
+                    unsub()
+                except Exception:
+                    pass
         self._listeners.clear()
         self._hub.kill_scope(self.scope())
 
@@ -794,6 +980,11 @@ class BackgroundTaskDetail(QWidget):
         self.cancel_button.setEnabled(view.running and self.board.cancel_supported)
         if not self._header_written:
             self._write_header(view)
+        if self.board.hub().get(self.terminal_id) is None:
+            if not getattr(self, "_hist_notice_written", False):
+                self._hist_notice_written = True
+                self._append("（历史会话或已结束的服务记录，当前进程未持有实时输出流）\n")
+            return
         text, offset = self.board.hub().output_text(self.terminal_id, self.offset)
         self.offset = offset
         if text:

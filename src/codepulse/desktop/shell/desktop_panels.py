@@ -6,7 +6,9 @@ import would be circular.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import weakref
 from dataclasses import replace
 from pathlib import Path
@@ -55,7 +57,7 @@ from codepulse.desktop.theme.desktop_popup import style_combo_popup
 from codepulse.desktop.theme.desktop_tooltip import TOOLTIP_BG, TOOLTIP_FG
 from codepulse.desktop.settings.desktop_settings_window import FloatingSettingsWindow
 from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas, compose_background
-from codepulse.llm.validator import resolve_context_window
+from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from codepulse.preferences import (
     APPEARANCE_FIELDS,
     CHAT_FONT_CHOICES,
@@ -134,20 +136,29 @@ class _SegmentedBar(QWidget):
             painter.setClipPath(clip)
             track = QColor(255, 255, 255, 18) if theme.is_dark() else QColor(0, 0, 0, 14)
             painter.fillRect(rect, track)
-            x = rect.left()
+            if not self._segments:
+                return
+            total_ratio = min(1.0, sum(r for r, _ in self._segments))
+            avail_w = rect.width() * total_ratio
             gap = 1.5
+            n = len(self._segments)
+            total_gap = gap * max(0, n - 1)
+            if avail_w <= total_gap + n:
+                gap = 0.0
+                total_gap = 0.0
+            draw_budget = max(0.0, avail_w - total_gap)
+            x = rect.left()
             for idx, (ratio, colour) in enumerate(self._segments):
-                seg_w = rect.width() * min(1.0, ratio)
-                if seg_w < 2.0:
-                    seg_w = 2.0
                 if x >= rect.right():
                     break
-                draw_w = min(seg_w, rect.right() - x)
-                if idx > 0 and x + gap < rect.right():
+                if idx > 0 and gap > 0 and x + gap < rect.right():
                     x += gap
-                    draw_w = max(1.0, min(seg_w, rect.right() - x))
-                painter.fillRect(QRectF(x, rect.top(), draw_w, rect.height()), colour)
-                x += draw_w
+                share = (ratio / total_ratio) if total_ratio > 0 else 0.0
+                seg_w = max(1.0 if draw_budget >= n else 0.0, draw_budget * share)
+                draw_w = min(seg_w, rect.right() - x)
+                if draw_w > 0:
+                    painter.fillRect(QRectF(x, rect.top(), draw_w, rect.height()), colour)
+                    x += draw_w
 
 
 class _Swatch(QWidget):
@@ -294,42 +305,455 @@ class _CountPill(QWidget):
                              self._text)
 
 
-def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tuple[str, int, str, bool]], list[tuple[str, int, str]]]:
-    """上下文窗口构成拆分：四类历史单位按占比分摊真实用量。
+_DEFAULT_TOOL_DEF_MAP: dict[str, dict] | None = None
 
-    「已使用」取自上一轮真实 usage 锚点；四类单位取自
-    Conversation.unit_breakdown()，按占比把 used 分摊到四类（最大余数法
-    找零，行数据仍可加总对账）。系统提示与工具定义在桌面端拿不到可靠的
-    实测口径，不单列——与其常驻一行 0，不如不占这一行。
+
+def _utf8_tokens(text: str) -> int:
+    """与 request_overhead 同源的保守 token 估算（UTF-8 字节 / 3 向上取整）。"""
+    if not text:
+        return 0
+    return math.ceil(len(text.encode("utf-8")) / 3)
+
+
+def _json_tools_tokens(defs: list[dict]) -> int:
+    """按 request_overhead 口径估算工具 schema 序列化与单工具包装开销。"""
+    if not defs:
+        return 0
+    payload = json.dumps(defs, ensure_ascii=False)
+    return _utf8_tokens(payload) + 16 * len(defs)
+
+
+def _default_tool_definition_map() -> dict[str, dict]:
+    """懒加载并全局缓存内置默认工具 schema，避免浮窗刷新时反复建表。"""
+    global _DEFAULT_TOOL_DEF_MAP
+    if _DEFAULT_TOOL_DEF_MAP is None:
+        from codepulse.tool import new_default_registry
+
+        registry = new_default_registry(Path("."))
+        _DEFAULT_TOOL_DEF_MAP = {item["name"]: item for item in registry.definitions()}
+    return _DEFAULT_TOOL_DEF_MAP
+
+
+def _has_prompt_context_source(window) -> bool:
+    """区分完整应用窗口与仅含对话对象的极简测试替身。"""
+    return any(
+        getattr(window, attr, None) is not None
+        for attr in (
+            "project",
+            "live_registry",
+            "enabled_tools",
+            "memory_manager",
+            "skills_catalog",
+            "active_skills",
+            "team_manager",
+        )
+    ) or bool(getattr(window, "instruction_text", ""))
+
+
+def _resolve_tool_definitions(window) -> tuple[list[dict], set[str]]:
+    """获取当前窗口有效工具定义列表与系统核心工具名集合。"""
+    live_registry = getattr(window, "live_registry", None)
+    if live_registry is not None and hasattr(live_registry, "definitions"):
+        defs = list(live_registry.definitions())
+        sys_tools = {
+            str(d.get("name", ""))
+            for d in defs
+            if hasattr(live_registry, "is_system_tool") and live_registry.is_system_tool(d.get("name", ""))
+        }
+        return defs, sys_tools
+
+    if not _has_prompt_context_source(window):
+        return [], set()
+
+    enabled = getattr(window, "enabled_tools", None)
+    enabled_set = set(enabled) if enabled is not None else None
+    builtin_set = set(BUILTIN_TOOLS)
+    defs_by_name: dict[str, dict] = {}
+    for name, item in _default_tool_definition_map().items():
+        if enabled_set is not None:
+            if name == "open_preview" and "browser" not in enabled_set:
+                continue
+            if name in builtin_set and name not in enabled_set:
+                continue
+        defs_by_name[name] = item
+
+    sys_tools: set[str] = set()
+    for attr, is_skill_group in (("skill_tools", True), ("agent_tools", False), ("team_tools", False)):
+        for tool in getattr(window, attr, ()) or ():
+            definition = getattr(tool, "definition", None)
+            if not callable(definition):
+                continue
+            item = definition()
+            name = str(item.get("name", ""))
+            if not name:
+                continue
+            defs_by_name.setdefault(name, item)
+            if is_skill_group or name in {"load_skill", "install_skill", "discover_tools"}:
+                sys_tools.add(name)
+    return list(defs_by_name.values()), sys_tools
+
+
+def _select_effective_tools(
+    all_defs: list[dict],
+    sys_tools: set[str],
+    history_tools: frozenset[str],
+) -> tuple[list[dict], str]:
+    """按 Agent 同款 adaptive/full 策略筛出实际会随请求发送的工具定义。"""
+    if not all_defs:
+        return [], ""
+    loading = os.getenv("CODEPULSE_TOOL_LOADING", "adaptive")
+    if loading != "adaptive":
+        return all_defs, ""
+    from codepulse.agent.tool_loading import ToolLoading
+
+    loader = ToolLoading()
+    loader.loaded.update(sys_tools)
+    loader.loaded.update(history_tools)
+    return loader.select(all_defs)
+
+
+def _history_tool_names(window, conversation) -> frozenset[str]:
+    """按历史标识缓存已调用过的工具名集合，供自适应工具加载口径一致计算。"""
+    if conversation is None or not getattr(conversation, "history", None):
+        return frozenset()
+    history = conversation.history
+    sig = (id(history), len(history), id(history[-1]))
+    cached = getattr(window, "_context_history_tools_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
+        return cached[1]
+    names = frozenset(
+        tu.name
+        for msg in history
+        for tu in getattr(msg, "tool_uses", ()) or ()
+        if getattr(tu, "name", "")
+    )
+    try:
+        window._context_history_tools_cache = (sig, names)
+    except Exception:
+        pass
+    return names
+
+
+def _effective_history(window, conversation) -> list | None:
+    """只读还原经第一层转存/裁剪后实际进上下文的消息序列，与实测锚点口径保持一致。"""
+    if conversation is None or not getattr(conversation, "history", None):
+        return None
+    runtime = getattr(window, "context_runtime", None)
+    ledger = getattr(runtime, "replacements", None)
+    if ledger is None:
+        return None
+    history = conversation.history
+    with ledger.lock:
+        rep_map = dict(ledger.replacements)
+        elide_mutations = bool(getattr(ledger, "mutations_elided", False))
+
+    sig = (id(history), len(history), id(history[-1]), len(rep_map), elide_mutations)
+    cached = getattr(window, "_effective_history_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
+        return cached[1]
+
+    has_tool_img = any(
+        getattr(tr, "image", None) is not None
+        for msg in history
+        for tr in getattr(msg, "tool_results", ()) or ()
+    )
+    if not rep_map and not elide_mutations and not has_tool_img:
+        try:
+            window._effective_history_cache = (sig, None)
+        except Exception:
+            pass
+        return None
+
+    from dataclasses import replace as dc_replace
+    from codepulse.compact.layer1 import (
+        _elide_edit_payloads,
+        _elide_stale_tool_images,
+        _elide_write_payloads,
+    )
+
+    projected = list(history)
+    if rep_map:
+        for idx, msg in enumerate(history):
+            results = getattr(msg, "tool_results", None)
+            if not results:
+                continue
+            updated = None
+            for b_idx, block in enumerate(results):
+                cached_text = rep_map.get(getattr(block, "tool_use_id", ""))
+                if cached_text is not None and cached_text != block.content:
+                    if updated is None:
+                        updated = list(results)
+                    updated[b_idx] = dc_replace(block, content=cached_text)
+            if updated is not None:
+                projected[idx] = dc_replace(msg, tool_results=updated)
+    if elide_mutations:
+        projected = _elide_write_payloads(projected)
+        projected = _elide_edit_payloads(projected)
+    if has_tool_img:
+        projected = _elide_stale_tool_images(projected)
+
+    try:
+        window._effective_history_cache = (sig, projected)
+    except Exception:
+        pass
+    return projected
+
+
+def _effective_unit_breakdown(conversation, projected: list | None) -> tuple[int, int, int, int]:
+    """按实际入模消息序列统计四类历史单位，复用 Conversation 增量缓存。"""
+    if projected is None:
+        return conversation.unit_breakdown()
+    from codepulse.conversation import _block_breakdown
+
+    conversation.units()
+    by_id = conversation._unit_by_id
+    extra = getattr(conversation, "_extra_unit_by_id", {})
+    text = thinking = tool = attach = 0
+    for msg in projected:
+        key = id(msg)
+        entry = by_id.get(key)
+        if entry is not None and entry[0] is msg:
+            b = entry[2]
+        else:
+            cached = extra.get(key)
+            if cached is not None and cached[0] is msg:
+                b = cached[2]
+            else:
+                b = _block_breakdown(msg)
+        text += b[0]
+        thinking += b[1]
+        tool += b[2]
+        attach += b[3]
+    return text, thinking, tool, attach
+
+
+def _estimate_overhead_parts(
+    window,
+    conversation=None,
+    *,
+    include_history_tools: bool = True,
+) -> dict[str, int]:
+    """估算当前窗口的系统提示词、指令/记忆、技能与工具定义 token 开销。
+
+    结果按状态签名缓存在窗口对象上，确保上下文环刷新维持在亚毫秒级且绝不在 GUI
+    线程扫描工作区 git 状态或对话全历史。
+    """
+    zero = {"system": 0, "instructions_memory": 0, "skills": 0, "builtin_tools": 0, "mcp_tools": 0}
+    if not _has_prompt_context_source(window):
+        return zero
+
+    live_reg = getattr(window, "live_registry", None)
+    live_reg_sig = (
+        id(live_reg),
+        live_reg.count() if live_reg is not None and hasattr(live_reg, "count") else 0,
+    ) if live_reg is not None else None
+    enabled = getattr(window, "enabled_tools", None)
+    enabled_sig = frozenset(enabled) if enabled is not None else None
+    inst_text = str(getattr(window, "instruction_text", "") or "")
+    cap_mode = str(getattr(window, "capability_mode", "") or "")
+
+    mem_mgr = getattr(window, "memory_manager", None)
+    mem_text = mem_mgr.build_system_reminder() if mem_mgr is not None and hasattr(mem_mgr, "build_system_reminder") else ""
+
+    catalog = getattr(window, "skills_catalog", None)
+    records = list(catalog.to_prompt_records()) if catalog is not None and hasattr(catalog, "to_prompt_records") else []
+    catalog_sig = tuple((getattr(r, "name", ""), len(getattr(r, "description", ""))) for r in records)
+
+    active_sk = getattr(window, "active_skills", None)
+    active_names = tuple(active_sk.names()) if active_sk is not None and hasattr(active_sk, "names") else ()
+
+    team_mgr = getattr(window, "team_manager", None)
+    team_count = len(team_mgr.list()) if team_mgr is not None and hasattr(team_mgr, "list") else 0
+    extra_counts = tuple(len(getattr(window, k, ()) or ()) for k in ("skill_tools", "agent_tools", "team_tools"))
+
+    providers = getattr(window, "providers", None) or ()
+    p_idx = int(getattr(window, "provider_index", 0) or 0)
+    provider_cfg = providers[p_idx] if 0 <= p_idx < len(providers) else None
+    model_name = str(getattr(provider_cfg, "model", "") or "")
+    model_caps = getattr(provider_cfg, "capabilities", None)
+
+    history_tools = _history_tool_names(window, conversation) if include_history_tools else frozenset()
+
+    cache_key = (
+        str(getattr(window, "project", "") or ""),
+        live_reg_sig,
+        enabled_sig,
+        len(inst_text),
+        hash(inst_text),
+        cap_mode,
+        len(mem_text),
+        hash(mem_text),
+        catalog_sig,
+        active_names,
+        team_count if team_mgr is not None else -1,
+        extra_counts,
+        model_name,
+        getattr(model_caps, "vision", None) if model_caps is not None else None,
+        os.getenv("CODEPULSE_TOOL_LOADING", "adaptive"),
+        history_tools,
+    )
+    cached = getattr(window, "_context_overhead_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+        return dict(cached[1])
+
+    from codepulse import __version__
+    from codepulse.capability import CAPABILITY_DIRECTIVES
+    from codepulse.prompt import (
+        build_system_prompt,
+        gather_environment,
+        optional_modules,
+        render_active_skills_block,
+        render_capabilities,
+        render_skills_catalog,
+    )
+    from codepulse.prompt.budget import CATALOG_BYTES, INSTRUCTION_BYTES, MEMORY_BYTES, bounded_text
+    from codepulse.prompt.projection import project_system_prompt, render_tool_guidance
+
+    all_defs, sys_tools = _resolve_tool_definitions(window)
+    sent_defs, tool_directory = _select_effective_tools(all_defs, sys_tools, history_tools)
+    exposed_names = {str(d.get("name", "")) for d in sent_defs if d.get("name")}
+
+    # 1. 系统提示词（固定系统核心 + 工具边界 + 能力说明 + 运行环境 + 团队 Lead 指引）
+    core_stable = project_system_prompt(build_system_prompt())
+    guidance = render_tool_guidance(exposed_names)
+    caps_block = render_capabilities(exposed_names, model_capabilities=model_caps)
+    project_str = str(getattr(window, "project", "") or ".")
+    env_block = gather_environment(
+        __version__,
+        model_name,
+        project_str,
+        include_git=False,
+    ).render()
+    team_block = ""
+    if team_mgr is not None:
+        from codepulse.team.coordinator import lead_prompt
+
+        worktree_mgr = getattr(window, "worktree_manager", None)
+        if worktree_mgr is None:
+            worktree_mgr = getattr(getattr(window, "agent_tool", None), "worktree_mgr", None)
+        team_block = lead_prompt(worktree_enabled=worktree_mgr is not None)
+        teams = team_mgr.list()
+        if teams:
+            team_block += "\nCurrent teams: " + json.dumps(
+                [item.snapshot() for item in teams], ensure_ascii=False
+            )
+    system_text = "\n\n".join(part for part in (core_stable, guidance, caps_block, env_block, team_block) if part)
+
+    # 2. 项目指令与记忆（CODEPULSE.md + 档位指令 + 长期记忆索引）
+    directive = CAPABILITY_DIRECTIVES.get(cap_mode, "")
+    full_instructions = f"{inst_text}\n\n{directive}".strip() if directive else inst_text
+    opt_mods = optional_modules(
+        bounded_text(full_instructions, INSTRUCTION_BYTES, "项目指令"),
+        bounded_text(mem_text, MEMORY_BYTES, "记忆索引"),
+        "",
+    )
+    inst_mem_text = "\n\n".join(m.content for m in opt_mods if m.name != "skills_catalog" and m.content.strip())
+
+    # 3. 技能目录与激活
+    catalog_text = bounded_text(render_skills_catalog(records), CATALOG_BYTES, "Skill 清单") if records else ""
+    active_entries = ()
+    if active_sk is not None:
+        active_entries = (
+            active_sk.prompt_entries() if hasattr(active_sk, "prompt_entries") else active_sk.snapshot()
+        )
+    active_text = render_active_skills_block(active_entries) if active_entries else ""
+    skills_text = "\n\n".join(part for part in (catalog_text, active_text) if part)
+
+    # 4 & 5. 内置工具定义 vs MCP 工具定义
+    builtin_defs = [d for d in sent_defs if not str(d.get("name", "")).startswith("mcp__")]
+    mcp_defs = [d for d in sent_defs if str(d.get("name", "")).startswith("mcp__")]
+
+    result = {
+        "system": _utf8_tokens(system_text),
+        "instructions_memory": _utf8_tokens(inst_mem_text),
+        "skills": _utf8_tokens(skills_text),
+        "builtin_tools": _json_tools_tokens(builtin_defs) + _utf8_tokens(tool_directory),
+        "mcp_tools": _json_tools_tokens(mcp_defs),
+    }
+    try:
+        window._context_overhead_cache = (cache_key, result)
+    except Exception:
+        pass
+    return result
+
+
+def _allocate_largest_remainder(total: int, weights: list[int]) -> list[int]:
+    """最大余数法分摊整数总量，保证各分项之和严格等于 total。"""
+    n = len(weights)
+    if total <= 0 or n == 0:
+        return [0] * n
+    parts_sum = sum(max(0, w) for w in weights)
+    if parts_sum <= 0:
+        return [0] * n
+    scale = total / parts_sum
+    shares = [max(0, w) * scale for w in weights]
+    floored = [int(v) for v in shares]
+    order = sorted(range(n), key=lambda i: shares[i] - floored[i], reverse=True)
+    for i in order[:total - sum(floored)]:
+        floored[i] += 1
+    return floored
+
+
+def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tuple[str, int, str, bool]], list[tuple[str, int, str]]]:
+    """上下文窗口完整构成拆分：系统开销（提示词/指令记忆/技能/工具定义）与四类历史用量。
+
+    当存在真实 usage 锚点时，结合 `request_overhead` 锚点与转存后投影历史按最大余数法
+    分摊到实测 `used` 上下文中；重开无锚点会话时，系统开销与历史用量恰好对账相加。
     """
     conversation = getattr(window, "conversation", None)
+    projected = _effective_history(window, conversation)
     text_u = thinking_u = tool_u = attach_u = 0
     if conversation is not None and getattr(conversation, "history", None):
         try:
-            text_u, thinking_u, tool_u, attach_u = conversation.unit_breakdown()
+            text_u, thinking_u, tool_u, attach_u = _effective_unit_breakdown(conversation, projected)
         except Exception:
             # 拆不出来时按“全部是正文”兜底，弹层宁可失真也不留空白。
             text_u = used
 
-    parts_sum = text_u + thinking_u + tool_u + attach_u
+    overhead = _estimate_overhead_parts(window, conversation, include_history_tools=True)
+    sys_u = overhead["system"]
+    inst_u = overhead["instructions_memory"]
+    skills_u = overhead["skills"]
+    builtin_u = overhead["builtin_tools"]
+    mcp_u = overhead["mcp_tools"]
+    raw_ov = sys_u + inst_u + skills_u + builtin_u + mcp_u
 
+    anchor_overhead = max(0, int(getattr(conversation, "_anchor_overhead_tokens", 0) or 0))
+    if anchor_overhead > 0:
+        if raw_ov > 0:
+            sys_u, inst_u, skills_u, builtin_u, mcp_u = _allocate_largest_remainder(
+                anchor_overhead, [sys_u, inst_u, skills_u, builtin_u, mcp_u]
+            )
+        else:
+            sys_u = anchor_overhead
+
+    weights = [sys_u, inst_u, skills_u, builtin_u, mcp_u, text_u, thinking_u, tool_u, attach_u]
     if used <= 0:
-        text_t = thinking_t = tool_t = attach_t = 0
-    elif parts_sum <= 0:
+        sys_t = inst_t = skills_t = builtin_t = mcp_t = text_t = thinking_t = tool_t = attach_t = 0
+    elif sum(weights) <= 0:
         # 拆不出来时按“全部是正文”兜底，弹层宁可失真也不留空白。
+        sys_t = inst_t = skills_t = builtin_t = mcp_t = 0
         text_t, thinking_t, tool_t, attach_t = used, 0, 0, 0
     else:
-        scale = used / parts_sum
-        shares = [text_u * scale, thinking_u * scale, tool_u * scale, attach_u * scale]
-        floored = [int(v) for v in shares]
-        # 最大余数法找零，四类加起来正好等于真实用量。
-        order = sorted(range(4), key=lambda i: shares[i] - floored[i], reverse=True)
-        for i in order[:used - sum(floored)]:
-            floored[i] += 1
-        text_t, thinking_t, tool_t, attach_t = floored
+        (
+            sys_t,
+            inst_t,
+            skills_t,
+            builtin_t,
+            mcp_t,
+            text_t,
+            thinking_t,
+            tool_t,
+            attach_t,
+        ) = _allocate_largest_remainder(used, weights)
 
     remaining = max(0, window_tokens - used)
     rows: list[tuple[str, int, str, bool]] = [
+        ("系统提示词", sys_t, "#7C8594", False),
+        ("项目指令与记忆", inst_t, "#D4789C", False),
+        ("技能目录与激活", skills_t, "#8AB157", False),
+        ("内置工具定义", builtin_t, "#46ACC2", False),
+        ("MCP 工具定义", mcp_t, "#D4A742", False),
         ("对话消息", text_t, "#5B8DEF", False),
         ("思考过程", thinking_t, "#9B7EDE", False),
         ("工具调用与结果", tool_t, "#E69B5C", False),
@@ -337,15 +761,36 @@ def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tupl
         ("剩余空间", remaining, "", True),
     ]
 
-    cache_read = max(0, int(getattr(window, "cache_read_tokens", 0) or 0))
-    incoming = max(0, int(getattr(window, "total_input_tokens", 0) or 0))
+    cache_read, incoming = _step_cache_numbers(window, used, window_tokens)
     cache_rows: list[tuple[str, int, str]] = []
     if cache_read > 0 or incoming > 0:
         cache_rows = [
             ("缓存复用上下文", cache_read, "#5B8DEF"),
-            ("非缓存输入", incoming, "#E69B5C"),
+            ("本步新增输入", incoming, "#E69B5C"),
         ]
     return rows, cache_rows
+
+
+def _step_cache_numbers(window, used: int | None = None, window_tokens: int | None = None) -> tuple[int, int]:
+    """Return ``(cache_read, step_uncached_input)`` for the latest request.
+
+    ``total_input_tokens`` accumulates across all turns in a session, whereas
+    ``cache_read_tokens`` records only the latest request. Mixing them inflates
+    the non-cached row (e.g. multi-million totals vs one step's cache read), so
+    prefer per-step ``last_input_tokens``.
+    """
+    cache_read = max(0, int(getattr(window, "cache_read_tokens", 0) or 0))
+    last_in = getattr(window, "last_input_tokens", None)
+    if isinstance(last_in, int) and not isinstance(last_in, bool) and last_in >= 0:
+        return cache_read, last_in
+    total_in = max(0, int(getattr(window, "total_input_tokens", 0) or 0))
+    win_cap = int(window_tokens or getattr(window, "context_window", DEFAULT_CONTEXT_WINDOW) or DEFAULT_CONTEXT_WINDOW)
+    if cache_read > 0 and total_in > max(win_cap, cache_read * 2):
+        # Legacy archives only saved cumulative total_input_tokens; bound the fallback
+        # using current context usage rather than displaying multi-turn cumulative totals.
+        est = max(0, int(used or 0))
+        return cache_read, max(0, est - cache_read) if est >= cache_read else 0
+    return cache_read, total_in
 
 
 class ContextPopup(QWidget):
@@ -474,7 +919,6 @@ class ContextPopup(QWidget):
                    compactions: int = 0) -> None:
         used = max(0, int(used))
         window_tokens = max(1, int(window_tokens))
-        percent = used / window_tokens * 100
         self._sync_ink()
         # 次数即本会话真正生效过的压缩次数（见 ContextManager.acompact）。
         self._compact_pill.set_count(int(compactions or 0))
@@ -483,8 +927,9 @@ class ContextPopup(QWidget):
             self.usage.setText("上下文尚未使用")
             self._fraction.setText(_format_compact_tokens(window_tokens) if show_usage else "")
         else:
+            used_tenths = round(used * 1000 / window_tokens)
             suffix = " · 已达压缩阈值" if (threshold and used >= threshold) else ""
-            self.usage.setText(f"已使用 {percent:.1f}%{suffix}")
+            self.usage.setText(f"已使用 {used_tenths / 10:.1f}%{suffix}")
             self._fraction.setText(
                 f"{_format_compact_tokens(used)} / {_format_compact_tokens(window_tokens)}" if show_usage else ""
             )
@@ -496,12 +941,29 @@ class ContextPopup(QWidget):
             ] if used > 0 else [("剩余空间", window_tokens, "", True)]
 
         self._clear_box(self._rows_box, self._row_widgets)
+        visible_rows = [(name, tokens, colour, is_rem)
+                        for name, tokens, colour, is_rem in breakdown
+                        if is_rem or tokens > 0]
+        used_items = [i for i, (_, _, _, is_rem) in enumerate(visible_rows) if not is_rem]
+        used_sum = sum(visible_rows[i][1] for i in used_items)
+        if used <= 0:
+            row_tenths = [1000 if visible_rows[i][3] else 0 for i in range(len(visible_rows))]
+        else:
+            header_tenths = round(used * 1000 / window_tokens)
+            used_pct_alloc = _allocate_largest_remainder(
+                header_tenths, [visible_rows[i][1] for i in used_items]
+            ) if used_sum > 0 else [0] * len(used_items)
+            alloc_iter = iter(used_pct_alloc)
+            row_tenths = []
+            for i in range(len(visible_rows)):
+                if visible_rows[i][3]:
+                    row_tenths.append(max(0, 1000 - header_tenths))
+                else:
+                    row_tenths.append(next(alloc_iter))
+
         segments: list[tuple[float, QColor]] = []
-        for name, tokens, colour, is_rem in breakdown:
-            if not is_rem and tokens <= 0:
-                # 0 的分类行跟它的色块一样不出现——常驻一行“0 0.0%”没有信息量。
-                continue
-            pct = tokens / window_tokens * 100
+        for idx, (name, tokens, colour, is_rem) in enumerate(visible_rows):
+            pct = row_tenths[idx] / 10.0
             if not is_rem and tokens > 0:
                 segments.append((tokens / window_tokens, QColor(colour)))
             w = self._make_metric_row(name, tokens, pct, colour, is_remaining=is_rem, show_tokens=show_usage)
@@ -515,9 +977,10 @@ class ContextPopup(QWidget):
         self._cache_bar.setVisible(has_cache)
         if has_cache:
             total_cache_io = sum(t for _, t, _ in cache_stats) or 1
+            c_tenths = _allocate_largest_remainder(1000, [t for _, t, _ in cache_stats])
             c_segs: list[tuple[float, QColor]] = []
-            for name, tokens, colour in cache_stats:
-                pct = tokens / total_cache_io * 100
+            for idx, (name, tokens, colour) in enumerate(cache_stats):
+                pct = c_tenths[idx] / 10.0
                 if tokens > 0:
                     c_segs.append((tokens / total_cache_io, QColor(colour)))
                 w = self._make_metric_row(name, tokens, pct, colour, dot_round=True, show_tokens=True)
@@ -599,21 +1062,17 @@ class ContextPopup(QWidget):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-            path = QPainterPath()
-            path.addRoundedRect(rect, self.RADIUS, self.RADIUS)
+            rect = QRectF(self.rect())
             if theme.animation_enabled():
+                path = QPainterPath()
+                path.addRoundedRect(rect, self.RADIUS, self.RADIUS)
                 theme.paint_animation_backdrop(self, painter, rect, self.RADIUS, path=path)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.animation_surface_color())
-                painter.drawPath(path)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(theme.outline_pen(theme.token_color("border_strong")))
-                painter.drawPath(path)
+                theme.paint_surface(
+                    painter, rect, self.RADIUS,
+                    fill=theme.animation_surface_color(), border="border_strong",
+                )
                 return
-            painter.setBrush(theme.token_color("sheet"))
-            painter.setPen(theme.outline_pen(theme.token_color("border")))
-            painter.drawPath(path)
+            theme.paint_surface(painter, rect, self.RADIUS, fill=theme.token_color("sheet"), border="border")
 
 
 def _card_label(size: int, colour: str) -> QLabel:
@@ -644,8 +1103,8 @@ class ContextRing(QWidget):
         super().__init__(parent)
         self.app_window = window
         self.used = 0
-        self.window_tokens = 200_000
-        self.threshold = compaction_threshold(200_000)
+        self.window_tokens = DEFAULT_CONTEXT_WINDOW
+        self.threshold = compaction_threshold(DEFAULT_CONTEXT_WINDOW)
         self.hit = 0
         self._text_ref = None
         #: 上一次称读数时用的那个会话对象（弱引用，不比 id，避免 id 复用误判）。
@@ -677,25 +1136,46 @@ class ContextRing(QWidget):
         if ref is not None and getattr(ref, 'compact', False):
             return 0.0
         font = ref.font() if ref is not None else text_font(15)
-        metrics = QFontMetricsF(font, self)
         text = ref.text() if ref is not None else ""
+        cache_key = (id(ref) if ref is not None else 0, ref.height() if ref is not None else 0, font.key(), text)
+        cached = getattr(self, "_compact_offset_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        metrics = QFontMetricsF(font, self)
         if not text:
-            return (metrics.ascent() - metrics.capHeight()) / 2
+            offset = (metrics.ascent() - metrics.capHeight()) / 2
+            self._compact_offset_cache = (cache_key, offset)
+            return offset
         line_box_centre = ref.height() / 2
         baseline = line_box_centre + (metrics.ascent() - metrics.descent()) / 2
         glyphs = metrics.tightBoundingRect(text)
         # 旁边的模型名由 `draw_text_centred` 绘制：它已经按视觉中心上移了
         # `visual_centre_shift`。这里要减掉同一个位移，圆环才跟文字同一条中线。
         from codepulse.desktop.theme.desktop_typography import visual_centre_shift
-        return (baseline + (glyphs.top() + glyphs.bottom()) / 2 - line_box_centre
-                - visual_centre_shift(font))
+        offset = (baseline + (glyphs.top() + glyphs.bottom()) / 2 - line_box_centre
+                  - visual_centre_shift(font))
+        self._compact_offset_cache = (cache_key, offset)
+        return offset
 
     def _numbers(self, used=None):
+        conversation = self.app_window.conversation
         if used is None:
-            used = self.app_window.conversation.estimate_tokens()
-        total = int(getattr(self.app_window, "context_window", 200_000))
-        cache = getattr(self.app_window, "cache_read_tokens", 0)
-        incoming = getattr(self.app_window, "total_input_tokens", 0)
+            projected = _effective_history(self.app_window, conversation)
+            if (
+                getattr(conversation, "_anchor_input_tokens", None) is None
+                and getattr(conversation, "history", None)
+            ):
+                est_overhead = sum(
+                    _estimate_overhead_parts(self.app_window, conversation, include_history_tools=True).values()
+                )
+                used = conversation.estimate_tokens(
+                    projected,
+                    overhead_tokens=est_overhead if est_overhead > 0 else None,
+                )
+            else:
+                used = conversation.estimate_tokens(projected)
+        total = int(getattr(self.app_window, "context_window", DEFAULT_CONTEXT_WINDOW))
+        cache, incoming = _step_cache_numbers(self.app_window, used, total)
         hit = round(cache / (incoming + cache) * 100) if (incoming + cache) else 0
         return used, total, compaction_threshold(total), hit
 
@@ -725,14 +1205,20 @@ class ContextRing(QWidget):
             return ""
         return f"{self.used / self.window_tokens * 100:.1f}%"
 
+    def _ring_font(self):
+        from codepulse.desktop.theme.desktop_typography import control_font
+
+        font = control_font(12.5)
+        font.setWeight(font.Weight.Medium)
+        return font
+
     def _sync_capsule_width(self) -> None:
         text = self._percent_text()
         if not text:
             if self.width() != self.DIAMETER or self.height() != self.DIAMETER:
                 self.setFixedSize(self.DIAMETER, self.DIAMETER)
             return
-        from codepulse.desktop.theme.desktop_typography import control_font
-        font = control_font(12.5)
+        font = self._ring_font()
         metrics = QFontMetricsF(font, self)
         h = 26
         w = int(round(10 + 13 + 7 + metrics.horizontalAdvance(text) + 10))
@@ -760,15 +1246,21 @@ class ContextRing(QWidget):
         return min(1.0, self.used / self.window_tokens) if self.window_tokens else 0.0
 
     def _colour(self) -> QColor:
-        pressure = self.used / self.threshold if self.threshold else 0
-        if pressure >= 1:
+        ratio = self.ratio()
+        dark = theme.is_dark()
+        if ratio >= 0.95:
             return theme.token_color("danger")
-        if pressure >= .8:
-            return theme.token_color("warning")
+        if ratio >= 0.75:
+            return QColor("#e0ad2b") if dark else QColor("#ac830b")
+        if ratio >= 0.50:
+            return QColor("#60a5fa") if dark else QColor("#2563eb")
         if self.property("composerCompact"):
-            # 参考图的输入栏圆环是中性墨色，不抢模型名与权限色的注意力。
+            # 低占用态保持中性墨色，不抢模型名与权限色的注意力。
             return theme.token_color("ink_soft")
         return theme.token_color("accent")
+
+    def _is_tinted_level(self) -> bool:
+        return self.ratio() >= 0.50
 
     def _ring_geometry(self) -> tuple[QRectF, float]:
         """圆环的绘制矩形与线宽；有百分比文字时靠左居中绘制。"""
@@ -805,26 +1297,34 @@ class ContextRing(QWidget):
                 painter.setBrush(theme.token_color("composer_hover"))
                 painter.drawRoundedRect(QRectF(self.rect()), self.height() / 2.0, self.height() / 2.0)
             rect, stroke = self._ring_geometry()
-            track_color = QColor(255, 255, 255, 42 if not hovered else 56) if dark else QColor(0, 0, 0, 34 if not hovered else 46)
+            ratio = self.ratio()
+            tinted = self._is_tinted_level()
+            semantic = self._colour() if tinted else theme.token_color("ink" if hovered else "muted")
+            if tinted:
+                track_color = QColor(semantic)
+                track_color.setAlpha((56 if hovered else 46) if dark else (54 if hovered else 44))
+            else:
+                track_color = QColor(255, 255, 255, 42 if not hovered else 56) if dark else QColor(0, 0, 0, 34 if not hovered else 46)
             pen = QPen(track_color, stroke)
             pen.setCapStyle(Qt.PenCapStyle.FlatCap if text else Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.drawArc(rect, 90 * 16, -360 * 16)
-            ratio = self.ratio()
-            fg_color = theme.token_color("ink" if hovered else "muted")
             if ratio > 0:
-                arc_color = fg_color if (text and self.used < self.threshold * 0.8) else self._colour()
+                arc_color = semantic if (text or tinted) else self._colour()
                 pen.setColor(arc_color)
                 painter.setPen(pen)
                 painter.drawArc(rect, 90 * 16, -int(360 * 16 * ratio))
             if text:
-                from codepulse.desktop.theme.desktop_typography import control_font
-                font = control_font(12.5)
-                font.setWeight(font.Weight.Medium)
+                font = self._ring_font()
                 painter.setFont(font)
-                painter.setPen(fg_color)
+                painter.setPen(semantic)
                 text_rect = QRectF(rect.right() + 7.0, 0.0, self.width() - rect.right() - 10.0, float(self.height()))
-                painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+                typography.draw_text_centred(
+                    painter,
+                    text_rect,
+                    text,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                )
 
     # ── 点击弹窗 ────────────────────────────────────────────────
     def show_popup(self):

@@ -186,11 +186,15 @@ class ArtifactCard(QPushButton):
         menu = GlassSessionPopup(self, [
             ('打开文件夹', lambda: open_artifact_folder(self, self.path)),
             ('复制文件路径', lambda: QApplication.clipboard().setText(str(self.path))),
-        ])
+        ], width=156, compact=True)
         menu.setObjectName('artifactMenu')
-        from codepulse.desktop.theme.desktop_typography import ui_px
-        menu.setFixedWidth(ui_px(200))
         menu.trigger = self.more_button
+        hover_only_style = (
+            MENU_ROW_STYLE
+            .replace('QPushButton:hover, QPushButton:focus', 'QPushButton:hover')
+            .replace('padding: 0 12px;', 'padding: 0 8px;')
+            + 'QPushButton { font-size:13px; border-radius:6px; }\n'
+        )
         icons = [('artifactOpenFolder', '打开文件夹', 'folder_open'),
                  ('artifactCopyPath', '复制文件路径', 'copy')]
         for row, (obj_name, label, icon_kind) in zip(menu.rows, icons):
@@ -198,10 +202,9 @@ class ArtifactCard(QPushButton):
             row.setAccessibleName(label)
             # Opening the menu focuses its first action; only pointer hover should
             # paint this action's background, while keyboard activation still works.
-            theme.style_widget(row, MENU_ROW_STYLE.replace('QPushButton:hover, QPushButton:focus',
-                                                           'QPushButton:hover'))
-            row.setIcon(icon(icon_kind, theme.token('ink'), self.devicePixelRatioF(), 18))
-            row.setIconSize(QSize(18, 18))
+            theme.style_widget(row, hover_only_style)
+            row.setIcon(icon(icon_kind, theme.token('ink'), self.devicePixelRatioF(), 15))
+            row.setIconSize(QSize(15, 15))
         return menu
 
     def _show_menu(self):

@@ -91,28 +91,38 @@ class PreviewFilename(QLabel):
 
 
 def edit_rows(name, arguments):
-    before = str(arguments.get('old_string') or '') if name == 'edit' else ''
-    after = str(arguments.get('new_string') or '') if name == 'edit' else str(arguments.get('content') or '')
-    old, new = before.splitlines(), after.splitlines()
+    if name == 'edit' and isinstance(arguments.get('edits'), list) and arguments['edits']:
+        pairs = [
+            (str(item.get('old_string') or ''), str(item.get('new_string') or ''))
+            for item in arguments['edits']
+            if isinstance(item, dict)
+        ]
+        after = '\n'.join(new_text for _, new_text in pairs if new_text)
+    else:
+        before = str(arguments.get('old_string') or '') if name == 'edit' else ''
+        after = str(arguments.get('new_string') or '') if name == 'edit' else str(arguments.get('content') or '')
+        pairs = [(before, after)]
     rows, kinds = [], []
     added = removed = 0
-    groups = difflib.SequenceMatcher(None, old, new).get_grouped_opcodes(3)
-    for group in groups:
-        if rows:
-            rows.append((None, '…'))
-            kinds.append('context')
-        for tag, i, j, a, b in group:
-            if tag in {'delete', 'replace'}:
-                removed += j - i
-                rows.extend((index + 1, old[index]) for index in range(i, j))
-                kinds.extend(['removed'] * (j - i))
-            if tag in {'insert', 'replace'}:
-                added += b - a
-                rows.extend((index + 1, new[index]) for index in range(a, b))
-                kinds.extend(['added'] * (b - a))
-            if tag == 'equal':
-                rows.extend((index + 1, new[index]) for index in range(a, b))
-                kinds.extend(['context'] * (b - a))
+    for before, part_after in pairs:
+        old, new = before.splitlines(), part_after.splitlines()
+        groups = difflib.SequenceMatcher(None, old, new).get_grouped_opcodes(3)
+        for group in groups:
+            if rows:
+                rows.append((None, '…'))
+                kinds.append('context')
+            for tag, i, j, a, b in group:
+                if tag in {'delete', 'replace'}:
+                    removed += j - i
+                    rows.extend((index + 1, old[index]) for index in range(i, j))
+                    kinds.extend(['removed'] * (j - i))
+                if tag in {'insert', 'replace'}:
+                    added += b - a
+                    rows.extend((index + 1, new[index]) for index in range(a, b))
+                    kinds.extend(['added'] * (b - a))
+                if tag == 'equal':
+                    rows.extend((index + 1, new[index]) for index in range(a, b))
+                    kinds.extend(['context'] * (b - a))
     return rows, kinds, added, removed, after
 
 

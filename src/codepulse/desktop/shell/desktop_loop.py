@@ -516,8 +516,12 @@ class TurnRunner:
                     **{name: 'connected' for name in mcp.manager.clients},
                     **{name: 'failed' for name in mcp.manager.errors}}, 'startup': {
                         **startup, 'duration_ms': round((time.perf_counter() - startup_started) * 1000, 3)}}
-                with with_cwd(active_cwd), background_scope(
-                        self.project, getattr(controller, "session_id", "") or getattr(self, "session_id", "")):
+                _bg_session_id = (
+                    getattr(getattr(controller, "identity", None), "session_id", "")
+                    or getattr(controller, "session_id", "")
+                    or getattr(self, "session_id", "")
+                )
+                with with_cwd(active_cwd), background_scope(self.project, _bg_session_id):
                     stream = controller.run(self.agent) if controller is not None else self.agent.run(self.conversation)
                     async for event in stream:
                         messages.put(events.ModelEvent(event))

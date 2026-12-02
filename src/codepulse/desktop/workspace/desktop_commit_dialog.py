@@ -543,7 +543,7 @@ class CommitDialog(GlassDialog):
                     elif value.get('last_message') and not self.message.toPlainText().strip():
                         self.message.setPlainText(str(value['last_message']))
                 elif not self._is_repo:
-                    self.branch_label.setToolTip('提交时将自动初始化 Git 仓库')
+                    self.branch_label.setToolTip('将初始化 Git')
             return
 
         self._busy = False

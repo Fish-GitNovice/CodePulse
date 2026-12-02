@@ -5,6 +5,8 @@ from math import ceil, floor
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QPainter, QPainterPath
 
+from codepulse.desktop.theme.desktop_ui import snap_frame
+
 WINDOW_RADIUS = 8
 MAIN_PANEL_RADIUS = 12
 MAIN_PANEL_MARGIN = 8
@@ -114,26 +116,6 @@ def painter_scale(painter) -> float:
                 (float(painter.device().devicePixelRatioF()) or 1.0)) or 1.0
     except RuntimeError:            # 画笔已 end()
         return 1.0
-
-
-def snap_frame(bounds, ratio: float = 1.0) -> QRectF:
-    """把窗口轮廓吸到设备像素边界上，四条边一律**向外**取整。
-
-    窗口尺寸是逻辑像素，150% 屏上 `height=61` 就是 91.5 个物理像素：轮廓落在
-    半格上，1 物理像素宽的描边环和 `clear_window_corners` 的擦除带就各自被劈成
-    两行、各占一半覆盖率。两遍抗锯齿不互相抵消——擦除带没擦干净的半行白底
-    渗进环里，底边于是读成"两格、α≈0.75、颜色被壁纸稀释"的灰带，圆角处环
-    还会断成一截一截的白洞（2026-11-16 用户两张截图）。
-
-    向外取整（而不是向内）有两个原因：向内会让窗口缩水最多一格、边缘留一条
-    透明的缝；向外最多多半格，肉眼看不出，而环正好整格压在轮廓最外那一格上。
-    """
-    ratio = ratio or 1.0
-    left = floor(bounds.left() * ratio) / ratio
-    top = floor(bounds.top() * ratio) / ratio
-    right = ceil(bounds.right() * ratio) / ratio
-    bottom = ceil(bounds.bottom() * ratio) / ratio
-    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top))
 
 
 def _align_hole_to_frame(hole, bounds: QRectF, frame: QRectF):

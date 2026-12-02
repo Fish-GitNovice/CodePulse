@@ -154,10 +154,10 @@ class ConversationDelegate(QStyledItemDelegate):
         key = (compact, typography.ui_scale(), NAVIGATION_FONT_STACK)
         if key != self._font_key:
             title_size = typography.SIDEBAR_TITLE_SIZE if compact else 14
-            self._title_font = navigation_font(title_size)
-            # 当前这条用更重的字重：参考图里选中的标题明显比其余行粗。
-            self._title_strong_font = navigation_font(title_size, 700)
-            self._detail_font = navigation_font(10 if compact else 12)
+            self._title_font = navigation_font(title_size, 400)
+            # 选中态使用原生 Medium(500)，避免 13px 圆体 Bold(700) 笔画过粗粘连发黑。
+            self._title_strong_font = navigation_font(title_size, 500)
+            self._detail_font = navigation_font(10 if compact else 12, 400)
             self._title_metrics = QFontMetricsF(self._title_font)
             self._title_strong_metrics = QFontMetricsF(self._title_strong_font)
             self._detail_metrics = QFontMetricsF(self._detail_font)
@@ -240,7 +240,7 @@ class ConversationDelegate(QStyledItemDelegate):
         top = area.top() + (0 if compact else typography.ui_px(4))
         title_rect = QRectF(left, top, max(0, area.width() - (left - area.left()) - reserve),
                             area.height() if compact else typography.ui_px(23))
-        # 置顶标记留在标题前；运行标记仅在最近列表的行尾绘制。默认缩进（36）里
+        # 置顶标记留在标题前；运行标记在行尾绘制（含「最近」与「空间」子列表）。默认缩进（36）里
         # 那块留白够画点；和分区标题齐平的列表标题贴着左缘，点跟着退到 6，免得压字。
         dot_center = QPointF(area.left() + (6 if heading_aligned else (16 if compact else 5.5)),
                              title_rect.center().y())
@@ -422,6 +422,35 @@ class SidebarNavigation:
     def title(session):
         return "新任务" if not session.message_count and session.title == "未命名会话" else " ".join(session.title.split()) or "未命名会话"
 
+    def _tip_payload(self, session, project) -> tuple:
+        title = self.title(session)
+        return (
+            title,
+            float(getattr(session, "updated_at", 0.0)),
+            self.w.project_registry.display_name(project),
+            str(getattr(session, "preview", "") or ""),
+        )
+
+    def sync_listing_tips(self, listing, sessions_by_key: dict[tuple, object]) -> None:
+        """在不重建列表行控件的前提下，原地同步时间戳与摘要元数据。"""
+        if listing is None:
+            return
+        touched = False
+        for row in range(listing.count()):
+            item = listing.item(row)
+            sid = item.data(Qt.ItemDataRole.UserRole)
+            stored = item.data(PROJECT_ROLE)
+            project = Path(str(stored)) if stored else self.w.project
+            session = sessions_by_key.get((project, sid))
+            if session is None:
+                continue
+            tip = self._tip_payload(session, project)
+            if item.data(TIP_ROLE) != tip:
+                item.setData(TIP_ROLE, tip)
+                touched = True
+        if touched:
+            listing.viewport().update()
+
     def item(self, session, project):
         title = self.title(session)
         item = QListWidgetItem(title)
@@ -435,9 +464,7 @@ class SidebarNavigation:
         # 悬停信息交给 `HoverCard`：固定显示在行的**右侧**。
         # 原来这里挂的是原生提示，它按光标摆放、空间不够还自己翻转，落在行的右下方
         # 把下面的会话记录整条盖住（用户给的图六）。而且它铺的是完整项目路径，很长。
-        item.setData(TIP_ROLE, (title, float(getattr(session, "updated_at", 0.0)),
-                                self.w.project_registry.display_name(project),
-                                str(getattr(session, "preview", "") or "")))
+        item.setData(TIP_ROLE, self._tip_payload(session, project))
         return item
 
     # ── 会话列表 ──────────────────────────────────────────────
@@ -696,6 +723,10 @@ class SidebarNavigation:
             finally:
                 if updates_enabled:
                     tree.setUpdatesEnabled(True)
+        else:
+            for project, listing in self.project_lists.items():
+                sessions_by_key = {(project, s.session_id): s for s in grouped.get(project, ())}
+                self.sync_listing_tips(listing, sessions_by_key)
         # 标题记的是**空间（项目）数量**，不是会话数（会话数在每行末尾）。默认
         # 工作区是内置空间，不计入——它只是会话的兜底去处。折叠箭头由
         # SectionHeading 自己画，不进文本；计数在这里即时刷新。计数从注册表
@@ -847,6 +878,7 @@ class SidebarNavigation:
         children = SessionList()
         children.setObjectName("sessionList")
         children.setProperty("compactConversation", True)
+        children.setProperty("runningIndicator", True)
         children.setItemDelegate(ConversationDelegate(children))
         children.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         children.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1019,6 +1051,7 @@ class SidebarNavigation:
         self._project_snapshot = snapshot
         children = self.project_lists[project]
         sessions = grouped[project]
+        self.sync_listing_tips(children, {(project, s.session_id): s for s in sessions})
         if project in self.show_all:
             for session in sessions[children.count():]:
                 children.addItem(self.item(session, project))

@@ -11,7 +11,7 @@ import time
 
 from PySide6.QtCore import (QDir, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                             QThreadPool, QTimer, QUrl, Slot)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPixmap,
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
                            QTextFormat, QTextOption, QTextTable)
 from PySide6.QtWidgets import (
@@ -901,6 +901,40 @@ class _PaneHeaderBar(QWidget):
             draw_hairline(painter, 0, self.height() - 1 / ratio, self.width(), color=color)
 
 
+class _FilterCapsule(QFrame):
+    """Unified rounded search capsule holding the leading icon and borderless input."""
+
+    def __init__(self, icon_label: QLabel, line_edit: QLineEdit, parent=None, *, on_focus_change=None):
+        super().__init__(parent)
+        self._line_edit = line_edit
+        self._on_focus_change = on_focus_change
+        self.setFixedHeight(28)
+        self.setProperty('focused', False)
+        self.setCursor(Qt.CursorShape.IBeamCursor)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(9, 0, 4, 0)
+        row.setSpacing(6)
+        row.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(line_edit, 1)
+        line_edit.installEventFilter(self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._line_edit.setFocus(Qt.FocusReason.MouseFocusReason)
+        super().mousePressEvent(event)
+
+    def eventFilter(self, watched, event):
+        if watched is self._line_edit and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            focused = event.type() == QEvent.Type.FocusIn
+            if self.property('focused') != focused:
+                self.setProperty('focused', focused)
+                self.style().unpolish(self)
+                self.style().polish(self)
+                if callable(self._on_focus_change):
+                    self._on_focus_change(focused)
+        return super().eventFilter(watched, event)
+
+
 class _HairlineSplitterGrip(QWidget):
     """Zero-gap overlay grip painting a 1-physical-pixel divider along the seam."""
 
@@ -1665,24 +1699,43 @@ def _diff_band_token_formats():
 class DiffHighlighter(QSyntaxHighlighter):
     dark = True
     band_mode = False
+    _HTML_DETECT_RE = re.compile(r'^\s*</?[A-Za-z_?]|</[A-Za-z_][\w:.-]*>|^\s*<!--|^\s*[A-Za-z_][\w:.-]*\s*=\s*["\']')
+    _HTML_TAG_RE = re.compile(r'</?[A-Za-z_?][\w:.-]*|\??/?\s*>')
+    _HTML_ATTR_RE = re.compile(r'\b[A-Za-z_][\w:.-]*(?=\s*=)')
+    _HTML_STR_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
+    _HTML_COMMENT_RE = re.compile(r'<!--.*?-->')
+    _PREVIEW_HELPERS = None
+
+    @classmethod
+    def _preview_helpers(cls):
+        if cls._PREVIEW_HELPERS is None:
+            from codepulse.desktop.workspace.desktop_file_preview import code_token_formats, format_cjk_runs, tokenize_code_line
+            cls._PREVIEW_HELPERS = (code_token_formats, format_cjk_runs, tokenize_code_line)
+        return cls._PREVIEW_HELPERS
+
+    def _muted_format(self, mode):
+        cached = getattr(self, '_cached_muted_fmt', None)
+        if cached is not None and cached[0] == mode:
+            return cached[1]
+        fmt = QTextCharFormat()
+        fmt.setForeground(theme.token_color('muted'))
+        self._cached_muted_fmt = (mode, fmt)
+        return fmt
 
     def highlightBlock(self, text):
-        from codepulse.desktop.workspace.desktop_file_preview import code_token_formats, format_cjk_runs, tokenize_code_line
+        code_token_formats, format_cjk_runs, tokenize_code_line = self._preview_helpers()
 
         kinds = self.document().property('_line_kinds') if self.band_mode else None
         number = self.currentBlock().blockNumber()
         kind = kinds[number] if isinstance(kinds, list) and 0 <= number < len(kinds) else None
+        mode = theme.current()
 
         if kind == 'H' or text.startswith(('+++ ', '--- ')):
-            fmt = QTextCharFormat()
-            fmt.setForeground(theme.token_color('muted'))
-            self.setFormat(0, len(text), fmt)
+            self.setFormat(0, len(text), self._muted_format(mode))
             self.setCurrentBlockState(0)
             return
         if kind == '@' or text.startswith('@@'):
-            fmt = QTextCharFormat()
-            fmt.setForeground(theme.token_color('muted'))
-            self.setFormat(0, len(text), fmt)
+            self.setFormat(0, len(text), self._muted_format(mode))
             self.setCurrentBlockState(0)
             return
 
@@ -1699,7 +1752,6 @@ class DiffHighlighter(QSyntaxHighlighter):
         elif kind is None and text.startswith(' '):
             code_offset = 1
 
-        mode = theme.current()
         if self.band_mode:
             band_theme = mode, theme.animation_enabled()
             if getattr(self, '_band_format_theme', None) != band_theme:
@@ -1733,14 +1785,14 @@ class DiffHighlighter(QSyntaxHighlighter):
             self.setFormat(code_offset, end_len, formats['string'])
             tokenize_code_line(body[end_len:], self.setFormat, formats, offset=code_offset + end_len)
             next_state = 0
-        elif re.search(r'^\s*</?[A-Za-z_?]|</[A-Za-z_][\w:.-]*>|^\s*<!--|^\s*[A-Za-z_][\w:.-]*\s*=\s*["\']', body):
-            for m in re.finditer(r'</?[A-Za-z_?][\w:.-]*|\??/?\s*>', body):
+        elif self._HTML_DETECT_RE.search(body):
+            for m in self._HTML_TAG_RE.finditer(body):
                 self.setFormat(code_offset + m.start(), m.end() - m.start(), formats['keyword'])
-            for m in re.finditer(r'\b[A-Za-z_][\w:.-]*(?=\s*=)', body):
+            for m in self._HTML_ATTR_RE.finditer(body):
                 self.setFormat(code_offset + m.start(), m.end() - m.start(), formats['method'])
-            for m in re.finditer(r'"[^"]*"|\'[^\']*\'', body):
+            for m in self._HTML_STR_RE.finditer(body):
                 self.setFormat(code_offset + m.start(), m.end() - m.start(), formats['string'])
-            for m in re.finditer(r'<!--.*?-->', body):
+            for m in self._HTML_COMMENT_RE.finditer(body):
                 self.setFormat(code_offset + m.start(), m.end() - m.start(), formats['comment'])
             next_state = 0
         else:
@@ -2625,7 +2677,7 @@ class FileWorkspace(QWidget):
         self.change_source.hide()
         self.change_totals = DiffStatsLabel('暂无文件改动')
         self.change_totals.setObjectName('workspaceChangeTotals')
-        self.change_totals.setFont(navigation_font(12, 500))
+        self.change_totals.setFont(navigation_font(12.5, 500))
         self.change_totals.setFixedHeight(28)
         self.change_totals.setMinimumWidth(0)
         self.change_totals.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -2642,7 +2694,7 @@ class FileWorkspace(QWidget):
         summary_group.setSpacing(6)
         self._change_files_pill = CrispTextLabel('', self._change_topbar, role='muted')
         self._change_files_pill.setObjectName('workspaceChangeFilesPill')
-        self._change_files_pill.setFont(navigation_font(12, 500))
+        self._change_files_pill.setFont(navigation_font(12.5, 500))
         self._change_files_pill.setFixedHeight(28)
         self._change_files_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._change_files_pill.hide()
@@ -2698,17 +2750,24 @@ class FileWorkspace(QWidget):
                                                   dark_alpha=115, light_alpha=140)
         self._change_filter_wrap.setObjectName('workspaceChangeFilterWrap')
         filter_row = QHBoxLayout(self._change_filter_wrap)
-        filter_row.setContentsMargins(10, 8, 10, 8)
-        filter_row.setSpacing(6)
-        self._change_filter_icon = QLabel(self._change_filter_wrap)
-        self._change_filter_icon.setFixedSize(14, 14)
-        filter_row.addWidget(self._change_filter_icon)
-        self.change_filter = QLineEdit(self._change_filter_wrap)
+        filter_row.setContentsMargins(8, 6, 8, 6)
+        filter_row.setSpacing(0)
+        self._change_filter_icon = QLabel()
+        self._change_filter_icon.setFixedSize(13, 13)
+        self._change_filter_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.change_filter = QLineEdit()
         self.change_filter.setObjectName('workspaceChangeFilter')
         self.change_filter.setPlaceholderText('筛选文件名或路径…')
         self.change_filter.setClearButtonEnabled(True)
         self.change_filter.textChanged.connect(self._search_changed)
-        filter_row.addWidget(self.change_filter, 1)
+        self._change_filter_box = _FilterCapsule(
+            self._change_filter_icon,
+            self.change_filter,
+            self._change_filter_wrap,
+            on_focus_change=self._sync_change_filter_icon,
+        )
+        self._change_filter_box.setObjectName('workspaceChangeFilterBox')
+        filter_row.addWidget(self._change_filter_box, 1)
         self._change_filter_wrap.hide()
         right_col.addWidget(self._change_filter_wrap)
         self._change_filter_empty = QLabel('没有匹配的变更文件', self.change_sidebar)
@@ -2831,6 +2890,7 @@ class FileWorkspace(QWidget):
         self.pages.addWidget(self.home)
         self.workspace_page = WorkspaceFiles(self)
         self.pages.addWidget(self.workspace_page)
+        self._browser_use_seq = 0
         self.browser_page = WorkspaceBrowser(self)
         self._browser_pages = [self.browser_page]
         self.pages.addWidget(self.browser_page)
@@ -2999,8 +3059,11 @@ class FileWorkspace(QWidget):
             #fileWorkspace QPushButton#workspaceFindNext:hover {{ background:{hover}; }}
             #fileWorkspace QPushButton#workspaceFindClose {{ background:transparent; border:0; border-radius:13px; padding:0; color:{muted}; }}
             #fileWorkspace QPushButton#workspaceFindClose:hover {{ background:{hover}; color:{ink}; }}
-            #fileWorkspace #workspaceChangeFilter {{ background:{elevated}; border:1px solid {border}; border-radius:8px; padding:5px 9px; font-size:12px; color:{ink}; }}
-            #fileWorkspace #workspaceChangeFilter:focus {{ border-color:#2f75c3; background:{theme.token('sheet')}; }}
+            #fileWorkspace #workspaceChangeFilterBox {{ background:{'rgba(255, 255, 255, 0.05)' if self.dark else 'rgba(0, 0, 0, 0.035)'}; border:1px solid {'rgba(255, 255, 255, 0.09)' if self.dark else 'rgba(0, 0, 0, 0.09)'}; border-radius:8px; }}
+            #fileWorkspace #workspaceChangeFilterBox:hover {{ border-color:{'rgba(255, 255, 255, 0.17)' if self.dark else 'rgba(0, 0, 0, 0.16)'}; }}
+            #fileWorkspace #workspaceChangeFilterBox[focused="true"] {{ background:{'rgba(255, 255, 255, 0.075)' if self.dark else theme.token('sheet')}; border:1px solid {'rgba(121, 184, 255, 0.52)' if self.dark else 'rgba(47, 117, 195, 0.55)'}; }}
+            #fileWorkspace #workspaceChangeFilter {{ background:transparent; border:0; border-radius:0; padding:0; font-size:12.5px; font-weight:400; color:{ink}; }}
+            #fileWorkspace #workspaceChangeFilter:focus {{ background:transparent; border:0; }}
             #fileWorkspace #workspaceChangeFilterEmpty {{ color:{muted}; font-size:12.5px; font-weight:400; padding:24px 12px; }}
             #fileWorkspace #workspaceChangeSidebar {{ border:0; background:transparent; }}
             #fileWorkspace #workspaceChangeDivider {{ background:{divider}; }}
@@ -3043,7 +3106,10 @@ class FileWorkspace(QWidget):
         self.tree.viewport().update()
         self.workspace_page.sync_theme()
         self.change_prompt.sync_theme()
-        self._change_filter_icon.setPixmap(icon_pixmap('search', muted, self._icon_dpr, size=13))
+        self._sync_change_filter_icon(self.change_filter.hasFocus())
+        filter_pal = self.change_filter.palette()
+        filter_pal.setColor(QPalette.ColorRole.PlaceholderText, theme.token_color('muted'))
+        self.change_filter.setPalette(filter_pal)
         if self.active_path is not None:
             self._update_file_title()
         if hasattr(self, '_project_icon') and getattr(self, '_root', None) is not None:
@@ -3379,7 +3445,12 @@ class FileWorkspace(QWidget):
     def sync_context(self, from_poll: bool = False):
         if self._closed or self.isHidden() or getattr(self, '_live_resizing', False):
             return
-        root = Path(self.host.project).resolve()
+        raw_project = str(self.host.project)
+        if raw_project == getattr(self, "_last_raw_project", None) and self._root is not None:
+            root = self._root
+        else:
+            root = Path(raw_project).resolve()
+            self._last_raw_project = raw_project
         controller = self.host.session_controller
         context = (root, controller.runtime.session_id, controller.generation)
         project_changed = root != self._root
@@ -3865,6 +3936,40 @@ class FileWorkspace(QWidget):
             self._tab_changed(index)
         return index
 
+    def _touch_browser(self, browser):
+        if browser is not None:
+            self._browser_use_seq += 1
+            browser._last_used_seq = self._browser_use_seq
+
+    def _find_matching_browser_tab(self, target):
+        current = self.tabs.currentIndex()
+        if self._tab_kind(current) == self.TAB_BROWSER:
+            page = self._tab_payload(current)
+            if page is not None and page.matches_url(target):
+                return current
+        for index, (kind, page) in enumerate(self._tab_kinds):
+            if kind == self.TAB_BROWSER and page is not None and page.matches_url(target):
+                return index
+        return -1
+
+    def _find_blank_browser_tab(self):
+        for index, (kind, page) in enumerate(self._tab_kinds):
+            if kind == self.TAB_BROWSER and page is not None and page.is_blank():
+                return index
+        return -1
+
+    def _select_browser_tab_for_reuse(self):
+        open_browsers = [
+            (index, page) for index, (kind, page) in enumerate(self._tab_kinds)
+            if kind == self.TAB_BROWSER and page is not None
+        ]
+        if not open_browsers:
+            return -1, None
+        return min(
+            open_browsers,
+            key=lambda item: (0 if item[1].is_blank() else 1, item[1]._last_used_seq),
+        )
+
     def open_url(self, url):
         """打开链接：本机文件进文件预览，其余进浏览器。
 
@@ -3875,7 +3980,7 @@ class FileWorkspace(QWidget):
         浏览器标签只留给网址与手动输入的地址。
         """
         from PySide6.QtCore import QUrl
-        from codepulse.desktop.workspace.desktop_workspace_browser import local_file_path
+        from codepulse.desktop.workspace.desktop_workspace_browser import browser_url, local_file_path
         raw = url.toString() if isinstance(url, QUrl) else str(url)
         local = local_file_path(raw, self._root)
         if local is not None:
@@ -3892,8 +3997,38 @@ class FileWorkspace(QWidget):
             self.host._set_status('文件不存在或已被移动：' + missing)
             return
         self.set_open(True)
-        if self._tab_kind(self.tabs.currentIndex()) != self.TAB_BROWSER:
-            self.open_in_browser()
+        try:
+            target = browser_url(raw, self._root)
+        except ValueError as exc:
+            self.host._set_status(str(exc))
+            return
+        if target.isEmpty():
+            return
+        matched_index = self._find_matching_browser_tab(target)
+        if matched_index >= 0:
+            browser = self._tab_payload(matched_index)
+            if self.tabs.currentIndex() != matched_index:
+                self.tabs.setCurrentIndex(matched_index)
+            else:
+                self._touch_browser(browser)
+            if browser is not None and browser.needs_reload():
+                browser.open_path(raw)
+            return
+        current_index = self.tabs.currentIndex()
+        current_kind = self._tab_kind(current_index)
+        current_browser = self._tab_payload(current_index) if current_kind == self.TAB_BROWSER else None
+        if current_browser is not None and current_browser.is_blank():
+            self._touch_browser(current_browser)
+            current_browser.open_path(raw)
+            return
+        if current_kind != self.TAB_HOME:
+            blank_index = self._find_blank_browser_tab()
+            if blank_index >= 0:
+                blank_browser = self._tab_payload(blank_index)
+                self.tabs.setCurrentIndex(blank_index)
+                blank_browser.open_path(raw)
+                return
+        self._open_browser_tab(focus_url=False)
         self.browser_page.open_path(raw)
 
     def open_preview(self, request):
@@ -3905,7 +4040,7 @@ class FileWorkspace(QWidget):
             self.open_in_browser()
         self.browser_page.open_preview(request)
 
-    def open_in_browser(self):
+    def _open_browser_tab(self, *, focus_url=True):
         """将首页变成独立浏览器，或新增一个独立浏览器标签（上限 4 个以限制 Chromium profile 内存）。"""
         if hasattr(self, "toggle_button") and not self.requested_open:
             self.set_open(True)
@@ -3913,20 +4048,27 @@ class FileWorkspace(QWidget):
                         if self._find_tab(self.TAB_BROWSER, page) < 0), None)
         if browser is None:
             if len(self._browser_pages) >= 4:
-                browser = self.browser_page if self.browser_page in self._browser_pages else self._browser_pages[-1]
-                tab_index = self._find_tab(self.TAB_BROWSER, browser)
-                if tab_index >= 0:
+                tab_index, browser = self._select_browser_tab_for_reuse()
+                if tab_index >= 0 and browser is not None:
                     self.tabs.setCurrentIndex(tab_index)
+                    self._touch_browser(browser)
                     self.host._set_status("浏览器标签已达上限（4 个），已复用现有标签页。", timeout_ms=2400)
-                    browser.setFocus_url()
+                    if focus_url:
+                        browser.setFocus_url()
                     return tab_index
             else:
                 browser = WorkspaceBrowser(self)
                 self._browser_pages.append(browser)
                 self.pages.addWidget(browser)
         index = self._open_action_tab(self.TAB_BROWSER, browser, '新标签页', '浏览器')
-        browser.setFocus_url()
+        self._touch_browser(browser)
+        if focus_url:
+            browser.setFocus_url()
         return index
+
+    def open_in_browser(self):
+        """将首页变成独立浏览器，或新增一个独立浏览器标签（上限 4 个以限制 Chromium profile 内存）。"""
+        return self._open_browser_tab(focus_url=True)
 
     def reveal_workspace(self):
         """打开完整项目文件树。"""
@@ -4268,6 +4410,7 @@ class FileWorkspace(QWidget):
             # 新标签页 / 工作空间 / 浏览器 / 终端 / 后台任务：各自的页面，没有查看栏要维护。
             if kind == self.TAB_BROWSER:
                 self.browser_page = self._tab_payload(index)
+                self._touch_browser(self.browser_page)
             elif kind == self.TAB_TERMINAL:
                 self.terminal_page = self._tab_payload(index)
             page = {self.TAB_HOME: self.home,
@@ -4431,9 +4574,9 @@ class FileWorkspace(QWidget):
         self.changes_caption.setText(caption + (f"\n{omitted} 个大文件、二进制或不可读文件未计入" if omitted else ""))
         if rows:
             stats_summary = format_diff_stats(sum(r[1] for r in rows), sum(r[2] for r in rows), file_count=len(rows))
-            base_tip = {'session': '本会话变更', 'git': 'Git 未提交更改', 'turn': self._turn_title or '本轮变更'}.get(scope, '')
+            base_tip = {'session': '本会话', 'git': 'Git', 'turn': self._turn_title or '本轮'}.get(scope, '')
             if scope == 'git' and self._active_git_branch():
-                base_tip = f'{base_tip}（{self._active_git_branch()}）'
+                base_tip = f'{base_tip} ({self._active_git_branch()})'
             self.change_scope_bar.set_scope_tooltip(scope, f'{base_tip} · {stats_summary}')
         self._set_change_title(len(rows))
         self._sync_change_totals_and_pill(rows)
@@ -4459,7 +4602,7 @@ class FileWorkspace(QWidget):
                 item = QListWidgetItem(name)
                 item.setData(Qt.ItemDataRole.UserRole,
                              ('M' if added and removed else 'A' if added else 'D', added, removed))
-                item.setToolTip(name)
+                item.setToolTip(str(Path(self._root) / name) if getattr(self, '_root', None) else name)
                 self.change_list.addItem(item)
             if rows:
                 index = next((i for i, row in enumerate(rows) if row[0] == selected), 0)
@@ -4751,6 +4894,13 @@ class FileWorkspace(QWidget):
             self.change_source.setCurrentIndex(TURN_SOURCE)
         self.show_changes()
 
+    def _sync_change_filter_icon(self, focused: bool = False):
+        if not hasattr(self, '_change_filter_icon'):
+            return
+        dpr = getattr(self, '_icon_dpr', None) or self.devicePixelRatioF()
+        color = ('#79b8ff' if self.dark else '#2f75c3') if focused else theme.token('muted')
+        self._change_filter_icon.setPixmap(icon_pixmap('search', color, dpr, size=13))
+
     def _toggle_change_filter(self):
         if self._change_filter_wrap.isVisible():
             self.change_filter.clear()
@@ -4876,7 +5026,7 @@ class FileWorkspace(QWidget):
                 {'title': '撤销此文件更改…', 'danger': True,
                  'callback': lambda r=row_index: self.discard_selected_change(r)},
             ]
-        menu = GlassSessionPopup(self, entries, width=204)
+        menu = GlassSessionPopup(self, entries, width=172, compact=True)
         menu.setObjectName('workspaceChangeContextMenu')
         self.change_context_menu_popup = menu
         anchor = self.change_list.viewport().mapToGlobal(point)

@@ -28,6 +28,8 @@ class ReferenceChrome:
 
     def sync(self):
         w = self.w
+        if w.isMinimized():
+            return
         settings = w._settings_dialog is not None
         embedded_settings = settings and not w._settings_dialog.isWindow()
         automation = getattr(w, '_automation_active', False)

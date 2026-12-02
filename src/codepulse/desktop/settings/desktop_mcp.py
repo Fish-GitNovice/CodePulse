@@ -99,7 +99,7 @@ def mcp_definition_from_config(config) -> dict:
     return definition
 
 
-def mcp_server_origins(project, *, user_config=None) -> dict[str, str]:
+def mcp_server_origins(project, *, user_config=None, configs=None) -> dict[str, str]:
     """给合并后的每个 MCP 服务器标出来源，供设置页分组。
 
     load_mcp_servers 合并两层后不保留"来自哪层"，这里补上：
@@ -109,7 +109,9 @@ def mcp_server_origins(project, *, user_config=None) -> dict[str, str]:
     project_root = Path(project).resolve()
     project_names = project_mcp_server_names(project_root)
     origins: dict[str, str] = {}
-    for config in load_mcp_servers(project_root, user_config=user_config, include_disabled=True):
+    if configs is None:
+        configs = load_mcp_servers(project_root, user_config=user_config, include_disabled=True)
+    for config in configs:
         if is_bundled_server(project_root, config):
             origins[config.name] = "bundled"
         elif config.name in project_names:
@@ -145,11 +147,12 @@ def mcp_server_rows(project, *, user_config=None, trust_path=None, live=None) ->
     bundled/user 层不需要信任确认；项目层按 mcp_trust.yaml 的指纹判断是否待信任。
     """
     project_root = Path(project).resolve()
-    origins = mcp_server_origins(project_root, user_config=user_config)
+    configs = load_mcp_servers(project_root, user_config=user_config, include_disabled=True)
+    origins = mcp_server_origins(project_root, user_config=user_config, configs=configs)
     trust = load_trust(trust_path)
     live = dict(live or {})
     rows = []
-    for config in load_mcp_servers(project_root, user_config=user_config, include_disabled=True):
+    for config in configs:
         origin = origins[config.name]
         fingerprint = server_fingerprint(config)
         trusted = is_bundled_server(project_root, config) or is_trusted(

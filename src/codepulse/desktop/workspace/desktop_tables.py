@@ -425,9 +425,9 @@ def paint_tables(browser, painter, clip=None):
         ratio = painter.device().devicePixelRatioF() or 1.0
         hairline = 1.0 / ratio
         header_rule = QColor(theme.token_color('border'))
-        header_rule.setAlpha(200 if theme.animation_enabled() else 220)
+        header_rule.setAlpha(230 if theme.animation_enabled() else 235)
         row_rule = QColor(theme.token_color('border'))
-        row_rule.setAlpha(155 if theme.animation_enabled() else 120)
+        row_rule.setAlpha(195)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setPen(Qt.PenStyle.NoPen)
         for index, y in enumerate(rows):

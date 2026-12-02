@@ -1158,6 +1158,51 @@ def browser_url(raw, root):
     return QUrl('https://www.google.com/search?q=' + bytes(QUrl.toPercentEncoding(text)).decode())
 
 
+def browser_url_origin(url) -> tuple[str, str, int] | None:
+    """Return normalized (scheme, host, effective_port) for HTTP(S) URLs."""
+    qurl = url if isinstance(url, QUrl) else QUrl(str(url))
+    if not qurl.isValid() or qurl.isEmpty():
+        return None
+    scheme = qurl.scheme().lower()
+    if scheme not in ('http', 'https'):
+        return None
+    host = qurl.host().lower()
+    if not host:
+        return None
+    port = qurl.port()
+    if (scheme == 'http' and port == 80) or (scheme == 'https' and port == 443):
+        port = -1
+    return (scheme, host, port)
+
+
+def normalize_browser_url(url) -> str:
+    """Return a canonical comparison key so trailing slashes/default ports match."""
+    qurl = url if isinstance(url, QUrl) else QUrl(str(url))
+    if not qurl.isValid() or qurl.isEmpty():
+        return ''
+    scheme = qurl.scheme().lower()
+    if scheme == 'file':
+        return qurl.toString(QUrl.UrlFormattingOption.NormalizePathSegments)
+    host = qurl.host().lower()
+    if not host:
+        return qurl.toString()
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    port = qurl.port()
+    if (scheme == 'http' and port == 80) or (scheme == 'https' and port == 443):
+        port = -1
+    path = qurl.path() or '/'
+    query = qurl.query()
+    fragment = qurl.fragment()
+    authority = f'{host}:{port}' if port != -1 else host
+    base = f'{scheme}://{authority}{path}'
+    if query:
+        base += f'?{query}'
+    if fragment:
+        base += f'#{fragment}'
+    return base
+
+
 class BrowserPages(QFrame):
     """页面区：网页页在前面时自己就是一层实心 canvas。
 
@@ -1668,6 +1713,9 @@ class WorkspaceBrowser(QWidget):
         self.root = Path(owner.host.project)
         self.view = None
         self._loading = False
+        self._load_failed = False
+        self._entry_url = None
+        self._last_used_seq = 0
         self._preview_request = None
         self._preview_started = False
         self._preview_timer = QTimer(self)
@@ -1878,6 +1926,9 @@ class WorkspaceBrowser(QWidget):
     def sync_project(self, root):
         self._cancel_preview('preview_scope_changed', '工作区已切换，原预览请求已结束。')
         self.root = Path(root)
+        self._entry_url = None
+        self._load_failed = False
+        self._last_used_seq = 0
         if self.view is not None:
             self.view.stop()
             self.view.history().clear()
@@ -1914,6 +1965,46 @@ class WorkspaceBrowser(QWidget):
         self.url.setFocus()
         self.url.selectAll()
 
+    def current_url(self) -> QUrl:
+        """Return the live WebEngine URL, falling back to the address bar."""
+        if self.view is not None:
+            live = self.view.url()
+            if live.isValid() and not live.isEmpty() and live.toString() != 'about:blank':
+                return live
+        raw = self.url.text().strip()
+        if not raw:
+            return QUrl()
+        try:
+            return browser_url(raw, self.root)
+        except ValueError:
+            return QUrl()
+
+    def is_blank(self) -> bool:
+        """Whether this browser tab has not navigated to any URL yet."""
+        return (not self.url.text().strip() and self._entry_url is None
+                and self.pages.currentWidget() is self.empty)
+
+    def matches_url(self, target: QUrl) -> bool:
+        """Whether this tab currently represents `target` (directly or via same-origin redirect)."""
+        target_key = normalize_browser_url(target)
+        if not target_key:
+            return False
+        current = self.current_url()
+        if normalize_browser_url(current) == target_key:
+            return True
+        if self._entry_url is not None and normalize_browser_url(self._entry_url) == target_key:
+            entry_origin = browser_url_origin(self._entry_url)
+            current_origin = browser_url_origin(current)
+            if (current.isEmpty() or current.toString() == 'about:blank'
+                    or entry_origin is None or current_origin is None
+                    or current_origin == entry_origin):
+                return True
+        return False
+
+    def needs_reload(self) -> bool:
+        """Whether switching back to a matched tab should re-issue navigation."""
+        return self._load_failed or self.view is None or self.pages.currentWidget() is self.empty
+
     def open_path(self, path):
         self.set_location(path)
         self.open_location()
@@ -1927,6 +2018,8 @@ class WorkspaceBrowser(QWidget):
             return
         if target.isEmpty() or not self._ensure_view():
             return
+        self._entry_url = target
+        self._load_failed = False
         self.pages.setCurrentWidget(self.view)
         # file:// 导航与 HtmlPreview 同一口径（2026-11-17 审计 P2-11）：本地页面
         # 不给脚本执行权，否则对话里的 markdown 链接 `file:///...` 一经点击，
@@ -1950,6 +2043,8 @@ class WorkspaceBrowser(QWidget):
         self.view.stop()
         self._preview_request = request
         self._preview_started = False
+        self._entry_url = target
+        self._load_failed = False
         self.set_location(target.toDisplayString())
         self.pages.setCurrentWidget(self.view)
         self._preview_timer.start(45000)
@@ -2020,6 +2115,7 @@ class WorkspaceBrowser(QWidget):
 
     def _load_started(self):
         self._loading = True
+        self._load_failed = False
         self.progress.setValue(0)
         self.progress.show()
         self.progress.raise_()
@@ -2030,6 +2126,7 @@ class WorkspaceBrowser(QWidget):
         self._sync_navigation()
         if self.view.url().toString() == 'about:blank':
             return
+        self._load_failed = not ok
         if ok:
             self.pages.setCurrentWidget(self.view)
         else:
