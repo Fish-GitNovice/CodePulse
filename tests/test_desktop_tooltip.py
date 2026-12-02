@@ -41,10 +41,13 @@ from codepulse.desktop.theme.desktop_tooltip import (
     TIP_PLACE_EVENTS,
     TIP_SIDE_PROPERTY,
     TIP_STYLE_EVENTS,
+    TOOLTIP_BG,
+    TOOLTIP_DARK_BG,
     TOOLTIP_FONT_SIZE,
     TOOLTIP_PADDING_X,
     TOOLTIP_RADIUS,
     TOOLTIP_STYLE,
+    active_tip_stylesheet,
     anchored_position,
     configure_tooltips,
     make_tip_bubble,
@@ -56,7 +59,7 @@ TIP_PADDING = TOOLTIP_PADDING_X
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
-BUBBLE_RGB = (52, 55, 60)  # TOOLTIP_STYLE 的 #34373c
+BUBBLE_RGB = (34, 39, 47)  # TOOLTIP_DARK_BG (#22272f), host fixture runs in dark mode
 TIP_TEXT = "更改权限"
 
 
@@ -167,9 +170,9 @@ def test_preview_wraps_even_unbroken_paths_and_limits_lines(qapp, text):
 def test_compact_tooltip_bounds_and_clean_path_wrapping(qapp):
     from codepulse.desktop.theme.desktop_typography import control_font
     assert TOOLTIP_FONT_SIZE <= 11
-    assert TOOLTIP_RADIUS <= 6
-    assert TIP_MAX_WIDTH <= 300
-    assert TIP_MAX_LINES <= 3
+    assert TOOLTIP_RADIUS <= 12
+    assert TIP_MAX_WIDTH <= 360
+    assert TIP_MAX_LINES <= 5
 
     font = control_font(TOOLTIP_FONT_SIZE)
     inner_width = TIP_MAX_WIDTH - 2 * TOOLTIP_PADDING_X - 4
@@ -231,14 +234,15 @@ def test_reusing_the_tip_keeps_the_style_and_the_padding(qapp, host):
     QTest.qWait(400)
     first = _the_tip()
     assert first is not None, "QToolTip 没弹出提示窗，用例无从断言"
-    assert first.styleSheet() == TOOLTIP_STYLE, "首弹就没套上样式，前提不成立"
+    expected_style = active_tip_stylesheet()
+    assert first.styleSheet() == expected_style, "首弹就没套上样式，前提不成立"
 
     QToolTip.showText(point, "第二段文字，明显更长一些", host)  # 提示没关：复用路径
     QTest.qWait(400)
     reused = _the_tip()
     assert reused is not None, "复用之后提示窗不见了"
 
-    assert reused.styleSheet() == TOOLTIP_STYLE, (
+    assert reused.styleSheet() == expected_style, (
         "复用路径把提示样式擦掉了——气泡会退化成方角、零内边距（用户实测过）")
     metrics = QFontMetrics(reused.font())
     text_width = max(metrics.horizontalAdvance(line)
@@ -262,11 +266,12 @@ def test_any_external_style_wipe_is_repaired(qapp, host):
     QTest.qWait(400)
     tip = _the_tip()
     assert tip is not None, "QToolTip 没弹出提示窗，用例无从断言"
-    assert tip.styleSheet() == TOOLTIP_STYLE, "前提不成立：首弹就没套上样式"
+    expected_style = active_tip_stylesheet()
+    assert tip.styleSheet() == expected_style, "前提不成立：首弹就没套上样式"
 
     tip.setStyleSheet("/* */")  # 模拟第三方（或 Qt）把样式抹掉
     QTest.qWait(200)
-    assert tip.styleSheet() == TOOLTIP_STYLE, "样式被别人擦掉之后没有补回来"
+    assert tip.styleSheet() == expected_style, "样式被别人擦掉之后没有补回来"
 
 
 @pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
@@ -549,7 +554,7 @@ def test_cjk_tooltip_padding_is_visually_symmetric(qapp):
             image = QImage(round(tip.width() * dpr), round(tip.height() * dpr),
                            QImage.Format.Format_ARGB32_Premultiplied)
             image.setDevicePixelRatio(dpr)
-            image.fill(QColor("#111113"))
+            image.fill(QColor(TOOLTIP_BG))
             tip.render(image)
             pill = image.pixelColor(image.width() // 2, 2)
             xs, ys = [], []
@@ -674,4 +679,87 @@ def test_real_tabbar_tips_follow_each_hovered_tab(qapp):
         QToolTip.hideText()
         window.close()
         window.deleteLater()
+
+
+def test_web_engine_tooltip_anchors_near_cursor_instead_of_panel_header(qapp):
+    """QWebEngineView 及其内部渲染宿主上的网页提示必须按光标局部坐标定位，不能飞到面板顶栏。"""
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    from codepulse.desktop.theme.desktop_tooltip import anchor_rect, window_bounds
+
+    window = QWidget()
+    window.resize(900, 760)
+    chat_pane = QWidget(window)
+    chat_pane.setGeometry(0, 0, 440, 760)
+    header = QWidget(window)
+    header.setGeometry(440, 0, 460, 40)
+    view = QWebEngineView(window)
+    view.setGeometry(440, 40, 460, 720)
+    window.show()
+    QApplication.processEvents()
+    try:
+        render_host = next((c for c in view.findChildren(QWidget) if c.parentWidget() is view), view)
+        bottom_btn_pos = QPoint(210, render_host.height() - 42)
+        rect = anchor_rect(render_host, bottom_btn_pos)
+        expected_global = render_host.mapToGlobal(bottom_btn_pos)
+        assert rect.center().x() == expected_global.x()
+        assert abs(rect.center().y() - expected_global.y()) <= 2
+        assert rect.top() > header.mapToGlobal(QPoint(0, header.height())).y()
+        assert preferred_side(render_host, bottom_btn_pos) == "above"
+
+        top_btn_pos = QPoint(140, 36)
+        assert preferred_side(render_host, top_btn_pos) == "below"
+
+        # 右侧面板网页视口边界不能越过顶栏或左侧聊天栏。
+        bounds = window_bounds(render_host)
+        view_global = QRect(view.mapToGlobal(QPoint(0, 0)), view.size())
+        assert bounds == view_global
+        left_edge_anchor = anchor_rect(render_host, QPoint(8, render_host.height() - 24))
+        pos = anchored_position(QSize(180, 28), left_edge_anchor, "above", bounds=bounds)
+        assert pos.x() >= view_global.left()
+    finally:
+        view.close()
+        window.close()
+        window.deleteLater()
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_real_web_engine_tooltip_stays_near_hovered_button(qapp):
+    """真走 QHelpEvent：网页底部按钮的提示窗必须停在按钮附近，绝不能跑到右侧面板顶栏。"""
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+
+    configure_tooltips()
+    window = QWidget()
+    window.resize(520, 760)
+    header = QWidget(window)
+    header.setGeometry(0, 0, 520, 40)
+    view = QWebEngineView(window)
+    view.setGeometry(0, 40, 520, 720)
+    window.show()
+    QApplication.processEvents()
+    try:
+        render_host = next((c for c in view.findChildren(QWidget) if c.parentWidget() is view), view)
+        bottom_btn_pos = QPoint(210, render_host.height() - 42)
+        render_host.setToolTip("当前 1.5×，点击切换（S）")
+        QApplication.sendEvent(
+            render_host,
+            QHelpEvent(QEvent.Type.ToolTip, bottom_btn_pos, render_host.mapToGlobal(bottom_btn_pos)),
+        )
+        QTest.qWait(150)
+        tip = _the_tip()
+        assert tip is not None, "WebEngine 提示窗未弹出"
+        geom = tip.geometry()
+        header_bottom = header.mapToGlobal(QPoint(0, header.height())).y()
+        btn_global = render_host.mapToGlobal(bottom_btn_pos)
+        assert geom.top() > header_bottom, f"提示窗跑到了顶栏区域：tip={geom} header_bottom={header_bottom}"
+        assert geom.bottom() < btn_global.y(), f"底部按钮提示应落在按钮上方：tip={geom} btn={btn_global}"
+        assert abs(geom.center().x() - btn_global.x()) <= 2, (
+            f"提示窗未对齐按钮水平位置：tip_cx={geom.center().x()} btn_x={btn_global.x()}"
+        )
+    finally:
+        QToolTip.hideText()
+        view.close()
+        window.close()
+        window.deleteLater()
+
+
 

@@ -25,8 +25,8 @@ def test_conversation_estimate_tokens_reuses_unit_cache_for_projected_messages(m
     base = conv.units()
     assert base > 0
 
-    spy = Mock(wraps=conv_module._message_units)
-    monkeypatch.setattr(conv_module, "_message_units", spy)
+    spy = Mock(wraps=conv_module._message_units_detailed)
+    monkeypatch.setattr(conv_module, "_message_units_detailed", spy)
 
     # Shifted projection (e.g. prepended active skill block) + one replaced tail message
     prepended = Message("user", "skill block")
@@ -185,8 +185,8 @@ def test_usage_categories_reuses_conversation_unit_cache(monkeypatch):
         conv.add_user(f"历史 {i}：" + "测" * 80)
     conv.units()
 
-    spy = Mock(wraps=conv_module._message_units)
-    monkeypatch.setattr(conv_module, "_message_units", spy)
+    spy = Mock(wraps=conv_module._message_units_detailed)
+    monkeypatch.setattr(conv_module, "_message_units_detailed", spy)
 
     req = Request(messages=list(conv.history), system=System(stable="sys", environment="env"))
     cats = usage_categories(req, conv)

@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from codepulse import stream_widgets
+from codepulse.desktop.chat import desktop_stream_widgets as stream_widgets
 from codepulse.desktop import desktop_events as events
 from codepulse.agent import ERROR_NOTICE, Event, RetryStatus
 from codepulse.conversation import Conversation
-from codepulse.stream_widgets import PhaseBar, TurnFailureCard
+from codepulse.desktop.chat.desktop_stream_widgets import PhaseBar, TurnFailureCard
 from codepulse.sessions import save_session
 from test_desktop_glass import qapp, window  # noqa: F401
 from test_desktop_background_runs import agents, pump  # noqa: F401

@@ -82,8 +82,8 @@ def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qa
     try:
         for size in (18, 13, 16, 14):
             change_size(window, size)
-            assert menu.width() == typography.ui_px(200)
-            assert menu.rows[0].font().pixelSize() == typography.ui_px(14)
+            assert menu.width() == typography.ui_px(156)
+            assert menu.rows[0].font().pixelSize() == typography.ui_px(13)
             assert menu.rows[0].height() >= menu.rows[0].fontMetrics().height()
             assert all(font.pixelSize() == size for font in choices._delegate.fonts.values())
             assert choices._delegate.metrics[False].height() == choices._delegate.metrics[True].height()
@@ -231,7 +231,7 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
         qapp.processEvents()
         dialog.layout().activate()
         assert dialog.width() == typography.ui_px(520)
-        assert dialog.acknowledgement.font().pixelSize() == size
+        assert dialog.acknowledgement.font().pixelSize() == typography.ui_px(13)
         assert dialog.acknowledgement.width() >= dialog.acknowledgement.minimumSizeHint().width()
         assert dialog.close_button.width() == typography.ui_px(26)
         dialog.reject()
@@ -241,7 +241,8 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
         tip.ensurePolished()
         qapp.processEvents()
         tip.adjustSize()
-        assert tip.usage.font().pixelSize() == typography.ui_px(12)
+        assert tip.usage.font().pixelSize() == typography.ui_px(13)
+        assert tip._fraction.font().pixelSize() == typography.ui_px(12)
         assert tip.height() >= tip.usage.fontMetrics().height()
         tip.deleteLater()
 
@@ -269,7 +270,7 @@ def test_open_confirmation_reflows_after_all_child_fonts_change(window, qapp):
         for size in (18, 13, 16, 14):
             change_size(window, size)
             assert dialog.width() == typography.ui_px(520)
-            assert dialog.acknowledgement.font().pixelSize() == size
+            assert dialog.acknowledgement.font().pixelSize() == typography.ui_px(13)
             assert dialog.acknowledgement.width() >= dialog.acknowledgement.minimumSizeHint().width()
             assert dialog.height() == dialog.layout().totalHeightForWidth(dialog.width())
     finally:
@@ -456,6 +457,7 @@ def test_font_size_choice_clamps_out_of_range_legacy_values(window):
 def test_deferred_hidden_transcript_and_workspace_sync_typography(window, qapp, monkeypatch):
     from codepulse.desktop.chat import desktop_chat
     from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
+    from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.resize(1360, 860)
@@ -503,5 +505,5 @@ def test_deferred_hidden_transcript_and_workspace_sync_typography(window, qapp, 
     qapp.processEvents()
     assert window.file_workspace._typography_scale == typography.ui_scale()
     for button in window.file_workspace.findChildren(QLabel):
-        if button.font().pixelSize() > 0:
+        if button.font().pixelSize() > 0 and not button.property(ABSOLUTE_TEXT):
             assert button.font().pixelSize() >= typography.ui_px(11)

@@ -172,7 +172,7 @@ def test_light_field_styles_differ_from_the_glass_variant():
     combo = desktop_panels._combo_style(light=True)
     assert combo != desktop_panels._combo_style(), "浅色变体必须和玻璃变体不同"
     assert "background: #ffffff" in combo
-    assert "#d3dae2" in combo
+    assert desktop_panels.LIGHT_FIELD_BORDER in combo
     assert "scroll-down.svg" in combo
 
     spin = desktop_panels._spin_style(light=True)

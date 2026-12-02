@@ -398,7 +398,9 @@ def test_continue_tool_runs_original_context_with_intersection_of_grants(tmp_pat
     assert '原任务角色' in provider.requests[0].system.stable
     saved = journal.get(json.loads(result.content)['execution_id'])
     assert saved['policy']['origin'] == 'fork' and saved['policy']['max_iterations'] == 2
-    assert {tool['name'] for tool in provider.requests[0].tools} <= {'write', 'verify_task', 'read', 'ask_user'}
+    assert {tool['name'] for tool in provider.requests[0].tools} <= {
+        'write', 'verify_task', 'read', 'ask_user', 'update_plan', 'discover_tools',
+    }
 
 
 @pytest.mark.parametrize('verify', [False, True])
@@ -808,8 +810,8 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
     from codepulse.desktop import desktop_glass
     from codepulse.desktop.shell import desktop_loop
     config = ProviderConfig('offline', 'openai', 'unused', 'offline', context_window=200_000)
-    monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
-    monkeypatch.setattr('codepulse.desktop.settings.desktop_mcp.load_mcp_servers', lambda _: [])
+    monkeypatch.setattr(desktop_glass, 'load', lambda *_args, **_kwargs: SimpleNamespace(providers=[config]))
+    monkeypatch.setattr('codepulse.desktop.settings.desktop_mcp.load_mcp_servers', lambda *_args, **_kwargs: [])
     # Trigger the existing local screen so this test exercises the semantic
     # review provider rather than the intentionally skipped ordinary-reply path.
     chat = Provider([[TextDelta('记住了。如需帮助，随时告诉我。'), StreamEnd()]])
@@ -817,8 +819,8 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
     memory = Provider([[TextDelta(json.dumps([{'action': 'create', 'type': 'project', 'title': '语言',
                     'slug': 'language', 'description': '使用中文', 'content': '以后用中文回复',
                     'evidence': '本项目以后用中文回复'}], ensure_ascii=False)), StreamEnd()]])
-    monkeypatch.setattr(desktop_loop, 'new_provider', lambda cfg: review if cfg.max_output_tokens == 1024 else chat)
-    monkeypatch.setattr('codepulse.llm.new_provider', lambda _: memory)
+    monkeypatch.setattr(desktop_loop, 'new_provider', lambda cfg, **_kwargs: review if cfg.max_output_tokens == 1024 else chat)
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda _cfg, **_kwargs: memory)
     app = QApplication.instance() or QApplication([])
     window = desktop_glass.SilverDesktopApp(tmp_path)
     window.user_config_path = tmp_path / 'missing-config.yaml'

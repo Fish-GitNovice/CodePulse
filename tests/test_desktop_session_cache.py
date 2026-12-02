@@ -683,7 +683,7 @@ def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_swit
     assert activity.has_reasoning() and activity.has_details()
     assert '读取文件' in activity.activities_toggle.text()
     # 失败的搜索不再被摘要当成"搜索了文件内容"，只留一句计数（那一行仍在过程区）。
-    assert '另有 1 项未完成' in activity.activities_toggle.text()
+    assert '另有 1 项未成功' in activity.activities_toggle.text()
     assert not activity._records and not activity._thought_rows and not activity._runs
     for mode in (theme.DARK, theme.LIGHT):
         window.apply_theme(mode)
@@ -757,10 +757,9 @@ def test_first_mouse_click_after_restart_opens_historical_activities(window, qap
                 message.content = ''
                 message.thinking_blocks = []
     if failed:
-        from codepulse.agent import ERROR_NOTICE
         conversation.history[-1].turn_status = 'failed'
         conversation.history[-1].turn_error = '网络连接失败'
-        conversation.history[-1].content = ERROR_NOTICE
+        conversation.history[-1].content = '已输出部分排查结论。'
     save_session(str(window.project), 'cold-process', conversation, title='cold-process')
     reopened = desktop_glass.SilverDesktopApp(window.project)
     reopened.user_config_path = window.user_config_path

@@ -923,7 +923,8 @@ def test_tool_continuation_does_not_repeat_user_message_hook(tmp_path):
     assert '本轮用户消息提醒' not in provider.requests[1].reminder
 
 
-def test_agent_fires_stop_before_done_and_notification_on_failure(tmp_path):
+def test_agent_fires_stop_before_done_and_notification_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr("codepulse.agent.STREAM_RETRY_MAX_DELAY", 0.001)
     executor = RecordingExecutor()
     engine = Engine([shell_rule("stop", Event.STOP, "x"), shell_rule("notify", Event.NOTIFICATION, "x")], executor=executor)
     _, _, events, _ = run_agent(tmp_path, [[TextDelta("hi"), StreamEnd()]], engine=engine)
@@ -940,7 +941,8 @@ def test_agent_fires_stop_before_done_and_notification_on_failure(tmp_path):
     assert executor.calls[0][1]["kind"] == "stream_error" and "NetworkError" in executor.calls[0][1]["detail"]
 
 
-def test_agent_retries_network_error_then_succeeds(tmp_path):
+def test_agent_retries_network_error_then_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setattr("codepulse.agent.STREAM_RETRY_MAX_DELAY", 0.001)
     # 首次流被 NetworkError 打断且尚未吐出事件 → 自动重试一次后成功。
     _, _, events, _ = run_agent(tmp_path, [[NetworkError("boom")], [TextDelta("hi"), StreamEnd()]])
     assert any("自动重试" in (e.notice or "") for e in events)

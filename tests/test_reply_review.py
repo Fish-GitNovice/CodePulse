@@ -350,6 +350,7 @@ def test_clean_sentences_stream_before_response_finishes(tmp_path):
         async def stream(self, request):
             self.requests.append(request)
             yield TextDelta('答案是 42。')
+            await asyncio.sleep(0)
             assert seen == ['答案是 42。']
             yield StreamEnd()
 

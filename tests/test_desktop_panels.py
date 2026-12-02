@@ -53,7 +53,7 @@ def test_workspace_keeps_window_buttons_at_the_window_edge(window, request, them
     window.resize(*size)
     QApplication.processEvents()
 
-    assert window.topbar.mapTo(window, QPoint()).x() + window.topbar.width() == window.width()
+    assert window.topbar.mapTo(window, QPoint()).x() + window.topbar.width() == window.width() - desktop_glass.MAIN_PANEL_MARGIN
     for button in (window.min_button, window.max_button, window.close_button):
         assert button.isVisible()
         assert button.mapTo(window, QPoint()).x() + button.width() <= window.width()
@@ -173,8 +173,8 @@ def test_context_popup_matches_the_reference_layout(window):
     popup = window.context_ring.popup
     window.context_ring.show_popup()
     assert popup.isVisible()
-    assert "% · " in popup.usage.text()
-    assert "/ 258.0K 上下文已使用" in popup.usage.text()
+    assert popup.usage.text().startswith("已使用 ") and "%" in popup.usage.text()
+    assert "/ 258.0k" in popup._fraction.text()
     assert "\n" not in popup.usage.text()
     window.context_ring.hide_popup()
     assert not popup.isVisible()
@@ -205,7 +205,8 @@ def test_context_popup_uses_crisp_regular_fonts(window):
     from PySide6.QtGui import QFont
     assert popup.usage.font().weight() < QFont.Weight.Bold
     assert popup.usage.font().families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
-    assert popup.usage.font().pixelSize() == 12
+    assert popup.usage.font().pixelSize() == 13
+    assert popup._fraction.font().pixelSize() == 12
 
 
 def _body_pixel(popup):
@@ -265,8 +266,8 @@ def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(windo
     window.context_ring.show_popup()
     popup.repaint()
     colour = _body_pixel(popup)
-    assert colour.getRgb()[:3] == QColor(TOOLTIP_BG).getRgb()[:3], colour.name()
-    assert TOOLTIP_FG in popup.usage.styleSheet()
+    assert colour.getRgb()[:3] == theme.token_color("sheet").getRgb()[:3], colour.name()
+    assert theme.token("ink") in popup.usage.styleSheet()
     window.context_ring.hide_popup()
 
 
@@ -290,7 +291,7 @@ def test_context_window_comes_from_the_provider_config(window):
     # 容量体现在气泡的分母上；空会话不弹气泡，所以先有一条消息再悬停。
     window.conversation.add_user("你好")
     window.context_ring.show_popup()
-    assert "/ 258.0K" in window.context_ring.popup.usage.text()
+    assert "/ 258.0k" in window.context_ring.popup._fraction.text()
     window.context_ring.hide_popup()
 
 
@@ -316,7 +317,8 @@ def test_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path, capac
     window.context_ring.refresh()
     ring = window.context_ring
     ring.show_popup()
-    assert f'18.2% · {used/1000:.1f}K / {capacity/1000:.1f}K' in ring.popup.usage.text()
+    assert "已使用 18.2%" in ring.popup.usage.text()
+    assert f'{used/1000:.1f}k / {capacity/1000:.1f}k' == ring.popup._fraction.text()
     manager = ContextManager(NS(context_window=window.context_window), new_session_runtime(tmp_path))
     assert ring.threshold == manager.auto_threshold == threshold
     ring.hide_popup()
@@ -337,7 +339,7 @@ def test_context_popup_marks_the_adaptive_boundary(window, capacity, threshold):
     window.context_ring.hide_popup()
     window.conversation.update_usage(threshold)
     window.context_ring.show_popup()
-    assert f'{threshold/1000:.1f}K / {capacity/1000:.1f}K' in window.context_ring.popup.usage.text()
+    assert f'{threshold/1000:.1f}k / {capacity/1000:.1f}k' == window.context_ring.popup._fraction.text()
     assert '已达压缩阈值' in window.context_ring.popup.usage.text()
     window.context_ring.hide_popup()
 
@@ -829,7 +831,8 @@ def test_empty_session_shows_no_context_bubble_at_all(window):
     used = ring.popup.usage.text()
     assert ring.popup.isVisible()
     ring.hide_popup()
-    assert "% · " in used and "上下文已使用" in used, used
+    assert used.startswith("已使用 ") and "%" in used, used
+    assert "/" in ring.popup._fraction.text()
 
 
 def _release(widget):
@@ -1201,3 +1204,62 @@ def test_metric_swatches_sit_on_whole_pixels():
         for source, label in ((columns, "左右"), (lines, "上下")):
             drift = max(abs(a - b) for a, b in zip(source, source[::-1]))
             assert drift <= 12, f"{label}不对称（dot={dot}，差 {drift}/255）：半颗像素错位"
+
+
+def test_context_cache_breakdown_uses_single_step_uncached_input(window):
+    """「本步新增输入」按最近一次请求口径统计，不把全会话累计输入和单步缓存混算。"""
+    from codepulse import sessions as sessions_module
+    from codepulse.agent import Event
+    from codepulse.desktop import desktop_events as events
+    from codepulse.desktop.shell.desktop_panels import _context_breakdown
+
+    window.conversation.add_user("你好" * 40)
+    window.context_window = 200_000
+
+    # 1. OpenAI/DeepSeek 口径（input_includes_cache=True）：多轮累计后仅展示本步新增与缓存复用
+    for step_in, cached in ((120_000, 80_000), (96_900, 93_000)):
+        window.messages.put(
+            events.ModelEvent(
+                Event(input_tokens=step_in, output_tokens=500, cache_read=cached, input_includes_cache=True),
+            )
+        )
+    while not window.messages.empty():
+        window.conversation_view._drain()
+
+    assert window.total_input_tokens == 216_900
+    assert window.cache_read_tokens == 93_000
+    assert window.last_input_tokens == 3_900
+    _, cache_rows = _context_breakdown(window, 97_000, 200_000)
+    assert cache_rows == [
+        ("缓存复用上下文", 93_000, "#5B8DEF"),
+        ("本步新增输入", 3_900, "#E69B5C"),
+    ]
+    assert window.context_ring.hit == 96
+
+    # 持久化与重开后仍保留单步非缓存读数（且 usage 保持 4 元组兼容）
+    window._persist_usage()
+    _, restored = sessions_module.load_session(str(window.project), window.session_id)
+    assert restored.usage == (216_900, 1_000, 93_000, 0)
+    assert restored.last_input_tokens == 3_900
+
+    # 2. Anthropic 口径（input_includes_cache=False）与冷缓存（cache_read=0 清零旧值）
+    window.messages.put(
+        events.ModelEvent(
+            Event(input_tokens=1_200, output_tokens=300, cache_read=0, cache_write=2_000, input_includes_cache=False),
+        )
+    )
+    while not window.messages.empty():
+        window.conversation_view._drain()
+    assert window.cache_read_tokens == 0
+    assert window.last_input_tokens == 3_200
+
+    # 3. 历史老档案缺少 last_input_tokens 时，不把 > 窗口容量的全会话累计 input 误显示为本步新增输入
+    window.last_input_tokens = None
+    window.total_input_tokens = 2_907_800
+    window.cache_read_tokens = 132_200
+    _, legacy_rows = _context_breakdown(window, 136_000, 200_000)
+    assert legacy_rows == [
+        ("缓存复用上下文", 132_200, "#5B8DEF"),
+        ("本步新增输入", 3_800, "#E69B5C"),
+    ]
+

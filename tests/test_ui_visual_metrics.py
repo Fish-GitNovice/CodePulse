@@ -214,8 +214,13 @@ class Writer:
 
 
 def guides(request):
-    return [json.loads(message.content.split('\n', 2)[2])['active_skills']
-            for message in request.messages if message.content.startswith('## Active Skills\n')]
+    env = request.system.environment
+    marker = '## Active Skills\n'
+    idx = env.find(marker)
+    if idx < 0:
+        return []
+    block = env[idx:].split('\n\n', 1)[0]
+    return [json.loads(block.split('\n', 2)[2])['active_skills']]
 
 
 def test_graphics_guide_is_injected_for_scene_requests(tmp_path):
@@ -356,3 +361,88 @@ def test_ui_test_cli_supports_local_html_eval_wait_and_default_smoke(tmp_path):
     assert combat.returncode == 0, combat.stderr
     evidence = ui_test_evidence(Result(json.dumps({'exit_code': 0, 'output_complete': True, 'stdout': combat.stdout})), Path)
     assert any(item['name'] == '实战态' for item in evidence['viewports'][0]['screenshots'])
+
+
+SVG_SCENE = '''<!doctype html><html><meta charset="utf-8"><title>svg-scene</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#8ecae6}svg{display:block;width:100%;height:100%}</style>
+<svg id="scene" viewBox="120 0 900 520" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <path id="cloudTpl" d="M -60,-30 C -70,-45 -30,-50 0,-35 C 30,-50 70,-40 60,-10 Z"/>
+    <g id="wheelTpl"><circle cx="0" cy="0" r="46" fill="none" stroke="#222" stroke-width="8"/></g>
+  </defs>
+  <rect x="-200" y="0" width="1400" height="440" fill="#a8dadc"/>
+  <rect x="-200" y="440" width="1400" height="100" fill="#457b9d"/>
+  <g transform="translate(820 96)">
+    <circle cx="0" cy="0" r="56" fill="#ffd166"/>
+  </g>
+  <use href="#cloudTpl" x="300" y="100" fill="#ffffff"/>
+  <use href="#wheelTpl" x="450" y="394"/>
+  <use href="#wheelTpl" x="650" y="394"/>
+  <rect x="1080" y="478" width="90" height="10" rx="5" fill="#f1faee"/>
+</svg>'''
+
+
+def test_svg_defs_transforms_and_bleed_do_not_false_fail_ui_test(tmp_path, preview_server):
+    from codepulse.ui_test import run_plan
+
+    (tmp_path / 'svg_scene.html').write_text(SVG_SCENE, encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    result = asyncio.run(registry.execute('start_preview', {'path': 'svg_scene.html'}))
+    assert not result.is_error, result.content
+    url = json.loads(result.content)['url']
+    plan = {'steps': [{'action': 'wait', 'ms': 100}], 'mobile_steps': [{'action': 'wait', 'ms': 100}]}
+    report = run_plan(url, plan, tmp_path / 'svg_shots')
+    visual = [check for viewport in report['viewports'] for check in viewport['checks'] if check['kind'] == 'visual']
+    assert len(visual) == 2 and all(check['passed'] for check in visual)
+    vec = visual[0]['metrics']['vector']
+    assert vec['in_viewbox_primitives'] >= 5
+    assert 0.5 <= vec['content_fill'] <= 1.0
+
+
+def test_svg_vector_failure_catches_real_broken_geometry():
+    from codepulse.ui_metrics import vector_failure
+
+    base = {'contrast': 0.5, 'saturation': 0.3, 'dark_ratio': 0.0, 'bright_ratio': 0.0,
+            'luma_p5': 0.2, 'luma_p95': 0.8, 'sharpness': 0.1}
+    assert vector_failure({'invisible': True, 'primitive_count': 6})
+    assert vector_failure({'primitive_count': 6, 'collapsed_primitives': 6})
+    assert vector_failure({'has_viewbox': True, 'primitive_count': 6,
+                           'rendered_primitives': 6, 'in_viewbox_primitives': 0, 'content_fill': 0.0})
+    assert vector_failure({'has_viewbox': True, 'primitive_count': 6,
+                           'rendered_primitives': 6, 'in_viewbox_primitives': 6, 'content_fill': 0.01})
+    # Partial out-of-viewBox shapes are non-blocking warnings, not hard failures.
+    verdict = judge({**base, 'vector': {
+        'has_viewbox': True, 'primitive_count': 6, 'rendered_primitives': 6,
+        'in_viewbox_primitives': 5, 'collapsed_primitives': 0, 'content_fill': 0.8,
+        'severe_clips': ['rect[1080,478..1170,488] 完全落出 viewBox'],
+    }})
+    assert verdict['passed']
+    assert any('超出 viewBox' in item for item in verdict['warnings'])
+
+
+def test_svg_single_use_group_expands_primitive_count_and_passes(tmp_path, preview_server):
+    from codepulse.ui_test import run_plan
+
+    html = '''<!doctype html><html><meta charset="utf-8"><title>use-group</title>
+<style>html,body{margin:0;height:100%;overflow:hidden}svg{display:block;width:100%;height:100%}</style>
+<svg id="scene" viewBox="0 0 800 500" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <g id="wholeScene">
+      <rect x="0" y="0" width="800" height="360" fill="#8ecae6"/>
+      <rect x="0" y="360" width="800" height="140" fill="#219ebc"/>
+      <circle cx="640" cy="110" r="48" fill="#ffb703"/>
+      <path d="M120,360 Q280,220 440,360 Z" fill="#023047"/>
+      <ellipse cx="240" cy="120" rx="70" ry="26" fill="#ffffff"/>
+    </g>
+  </defs>
+  <use href="#wholeScene"/>
+</svg>'''
+    (tmp_path / 'use_group.html').write_text(html, encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    result = asyncio.run(registry.execute('start_preview', {'path': 'use_group.html'}))
+    assert not result.is_error, result.content
+    url = json.loads(result.content)['url']
+    plan = {'steps': [{'action': 'wait', 'ms': 80}], 'mobile_steps': [{'action': 'wait', 'ms': 80}]}
+    report = run_plan(url, plan, tmp_path / 'use_shots')
+    vec = report['viewports'][0]['checks'][1]['metrics']['vector']
+    assert vec['primitive_count'] == 5 and vec['rendered_instances'] == 1 and vec['in_viewbox_primitives'] == 1

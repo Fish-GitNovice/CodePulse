@@ -68,3 +68,48 @@ def test_composer_outline_reads_against_its_own_surface(app, mode):
     # 深色：线比卡面亮；浅色：线比卡面暗（白卡 + 中性灰描边）。
     delta = edge - surface if mode == theme.DARK else surface - edge
     assert delta >= 15, f'{mode} 档的 composer 描边读不出来：edge={edge:.0f} surface={surface:.0f}'
+
+
+@pytest.mark.parametrize('mode', [theme.DARK, theme.LIGHT])
+@pytest.mark.parametrize('ratio', [1.0, 1.5])
+def test_composer_outline_renders_all_four_edges_and_symmetric_corners(app, mode, ratio):
+    """奇数尺寸及 150% 缩放下四条边均不被剪裁，且同心圆角左右对称、无毛边。"""
+    import math
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from codepulse.glass.controls import LiquidPanel
+
+    theme.set_theme(mode)
+    w, h = 241, 97
+    panel = LiquidPanel(radius=24, strength=.8)
+    panel.setObjectName('composer')
+    panel.resize(w, h)
+
+    image = QImage(int(w * ratio), int(h * ratio), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(QColor('#111113' if mode == theme.DARK else '#ffffff'))
+    with QPainter(image) as painter:
+        painter.setClipRect(QRectF(0, 0, w, h))
+        panel._paint_composer(painter)
+
+    mx, my = image.width() // 2, image.height() // 2
+    surface = image.pixelColor(mx, my)
+    x_end = math.floor(w * ratio) - 1
+    y_end = math.floor(h * ratio) - 1
+    for pt in ((mx, 0), (mx, y_end), (0, my), (x_end, my)):
+        c = image.pixelColor(*pt)
+        diff = max(abs(c.red() - surface.red()), abs(c.green() - surface.green()), abs(c.blue() - surface.blue()))
+        assert diff >= 10, f'边线像素 {pt} 丢失或未画出: {c.name()} vs surface {surface.name()}'
+
+    # 左右同心圆角对称：左上与右上对角像素亮度一致
+    for offset in range(4, 14):
+        tl = image.pixelColor(offset, offset)
+        tr = image.pixelColor(x_end - offset, offset)
+        assert abs(tl.red() - tr.red()) <= 2
+        assert abs(tl.green() - tr.green()) <= 2
+        assert abs(tl.blue() - tr.blue()) <= 2
+        bl = image.pixelColor(offset, y_end - offset)
+        br = image.pixelColor(x_end - offset, y_end - offset)
+        assert abs(bl.red() - br.red()) <= 2
+        assert abs(bl.green() - br.green()) <= 2
+        assert abs(bl.blue() - br.blue()) <= 2

@@ -170,3 +170,21 @@ def test_background_task_board_skips_unchanged_idle_poll(qapp, tmp_path):
     assert len(notifications) == 1
     board._poller.stop()
     parent.deleteLater()
+
+
+def test_frozen_markdown_inline_code_prefix_scan_anchors_incrementally(qapp):
+    message = ChatMessage('assistant', 'CodePulse')
+    message.set_width(720)
+    accumulated = ''
+    for index in range(12):
+        accumulated += f'Paragraph {index} references `sym_{index}` and **`imp_{index}`**.\n\n'
+        message._append_markdown(accumulated, done=False, live=True)
+    message._append_markdown(accumulated, done=True, live=True)
+
+    scan = getattr(message, '_inline_code_prefix_scan', None)
+    assert scan is not None and scan[0] is message.body.document()
+    anchor = message.body.document().findBlock(scan[1])
+    assert anchor.isValid() and anchor.position() == scan[1]
+    assert anchor.text() == scan[2] and scan[2] != ''
+    assert scan[3] > 0
+    message.deleteLater()

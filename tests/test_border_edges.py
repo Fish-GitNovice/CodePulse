@@ -162,3 +162,25 @@ def test_no_magic_pixel_insets_left_in_painting_code():
             if pattern in text:
                 offenders.append(f"{path.name}: {pattern}")
     assert not offenders, "内缩请改用 theme.inside_stroke_rect / paint_surface：" + ", ".join(offenders)
+
+
+def test_rounded_paint_surface_keeps_all_four_edges_on_clipped_odd_widget_at_150_percent(qapp):
+    """奇数尺寸部件在 150% 缩放且开启剪裁时，paint_surface 圆角四边均不得被剪裁掉。"""
+    ratio = 1.5
+    w, h = 241, 97
+    image = QImage(int(w * ratio), int(h * ratio), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(BACKGROUND)
+    with QPainter(image) as painter:
+        painter.setClipRect(QRectF(0, 0, w, h))
+        theme.paint_surface(painter, QRectF(0, 0, w, h), 14, fill=FILL, border=BORDER)
+
+    mx, my = image.width() // 2, image.height() // 2
+    x_end = math.floor(w * ratio) - 1
+    y_end = math.floor(h * ratio) - 1
+    assert image.pixelColor(mx, 0) == BORDER
+    assert image.pixelColor(mx, y_end) == BORDER
+    assert image.pixelColor(0, my) == BORDER
+    assert image.pixelColor(x_end, my) == BORDER
+    assert image.pixelColor(mx, 1) == FILL
+    assert image.pixelColor(mx, y_end - 1) == FILL

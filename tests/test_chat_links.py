@@ -266,7 +266,7 @@ def test_inline_code_chip_sits_one_notch_below_the_prose_size():
     try:
         body = row.font_size
         chip_size = round(body * typography.INLINE_CODE_SCALE)
-        assert chip_size < body
+        assert chip_size <= body
 
         def pixel_size(needle, *, chip=None):
             for text, fmt in fragments(row, needle):

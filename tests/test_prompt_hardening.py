@@ -168,12 +168,13 @@ def test_active_skill_is_transient_and_survives_compaction(tmp_path, compact_mod
     if compact_mode != 'none':
         assert any(event.compact and event.compact.phase == 'after' for event in events)
     for request in provider.requests:
-        assert 'PRIVATE_SKILL_SENTINEL' not in request.system.stable + request.system.environment
+        assert 'PRIVATE_SKILL_SENTINEL' not in request.system.stable
+        assert all('PRIVATE_SKILL_SENTINEL' not in message.content for message in request.messages)
         if request.tools:
-            assert request.messages[0].content.startswith('## Active Skills')
-            assert sum('PRIVATE_SKILL_SENTINEL' in message.content for message in request.messages) == 1
+            assert '## Active Skills' in request.system.environment
+            assert request.system.environment.count('PRIVATE_SKILL_SENTINEL') == 1
         else:
-            assert all('PRIVATE_SKILL_SENTINEL' not in message.content for message in request.messages)
+            assert 'PRIVATE_SKILL_SENTINEL' not in request.system.environment
     assert all('PRIVATE_SKILL_SENTINEL' not in message.content for message in conv.history)
 
 

@@ -2488,3 +2488,69 @@ def test_sidebar_and_workspace_picker_have_no_redundant_tooltips(client, qapp):
     group = client.sidebar_navigation.project_groups.get(general)
     assert group is not None and group.more_button is not None
     assert group.more_button.toolTip() == ""
+
+
+def test_project_list_row_syncs_fresh_timestamp_without_order_change(client, qapp, monkeypatch):
+    """同一会话顺序与标题未变时，项目子列表行尾时间仍随 updated_at 原地刷新（不会停在「4天前」）。"""
+    from time import time as now_epoch
+
+    expand_default_workspace(client, qapp)
+    nav = client.sidebar_navigation
+    listing = nav.project_lists[client.project]
+    top_item = listing.item(0)
+    sid = top_item.data(Qt.ItemDataRole.UserRole)
+    assert top_item.data(navigation.TIP_ROLE)[1] > 0
+
+    four_days_ago = now_epoch() - 4 * 86400
+    fresh_now = now_epoch()
+
+    def _entry(ts: float):
+        return (
+            SimpleNamespace(session_id=sid, title=top_item.text(), updated_at=ts, message_count=4, preview=""),
+            client.project,
+        )
+
+    monkeypatch.setattr(client, "_iter_recent_sessions", lambda: [_entry(four_days_ago)])
+    client._refresh_sessions()
+    listing = nav.project_lists[client.project]
+    assert navigation.ConversationDelegate.stamp_text(listing.item(0).data(navigation.TIP_ROLE)[1]) == "4天前"
+
+    monkeypatch.setattr(client, "_iter_recent_sessions", lambda: [_entry(fresh_now)])
+    client._refresh_sessions()
+    assert nav.project_lists[client.project] is listing
+    assert navigation.ConversationDelegate.stamp_text(listing.item(0).data(navigation.TIP_ROLE)[1]) == "刚刚"
+
+
+def test_project_list_row_enables_running_spinner_matching_recent(client, qapp, monkeypatch):
+    """空间下的会话子列表与「最近」列表一样开启行尾运行态加载环。"""
+    from pathlib import Path
+
+    expand_default_workspace(client, qapp)
+    nav = client.sidebar_navigation
+    listing = nav.project_lists[client.project]
+    assert listing.property("runningIndicator") is True
+    item = listing.item(0)
+    sid = item.data(Qt.ItemDataRole.UserRole)
+
+    running = True
+
+    class _FakeRuns:
+        @staticmethod
+        def find(project, target_sid):
+            if running and Path(project) == client.project and target_sid == sid:
+                return SimpleNamespace(running=True)
+            return None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(client, "session_runs", _FakeRuns())
+        client.conversation_view._sync_running_rows()
+        assert bool(item.data(navigation.RUNNING_ROLE)) is True
+        delegate = listing.itemDelegate()
+        assert isinstance(delegate, navigation.ConversationDelegate)
+        assert delegate._shows_running(listing.indexFromItem(item)) is True
+        assert delegate._spin_timer.isActive() is True
+
+        running = False
+        client.conversation_view._sync_running_rows()
+        assert bool(item.data(navigation.RUNNING_ROLE)) is False
+        assert delegate._spin_timer.isActive() is False

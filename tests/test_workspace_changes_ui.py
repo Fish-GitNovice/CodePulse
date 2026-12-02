@@ -99,7 +99,7 @@ def test_changes_page_matches_right_sidebar_layout_and_band_highlighter(window, 
     assert not workspace.save_changes.isVisible()
     assert workspace.change_actions.isVisible()
     assert workspace.diff.isVisible()
-    assert workspace.diff.font().pixelSize() == 12
+    assert workspace.diff.font().pixelSize() == workspace.diff.DIFF_FONT_SIZE
     blk = workspace.diff.document().firstBlock()
     while blk.isValid() and not blk.isVisible():
         blk = blk.next()

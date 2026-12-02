@@ -182,7 +182,7 @@ def test_disclosure_arrows_follow_hover_and_open_state(qapp, monkeypatch, kind):
         if kind == 'thought':
             assert centers[0].toPoint() == point
         QApplication.sendEvent(row, QEvent(QEvent.Type.Leave))
-        assert paint() == []
+        assert paint() == (['down'] if kind == 'summary' else [])
         if record is not None:
             assert not record.details.isHidden()
     finally:

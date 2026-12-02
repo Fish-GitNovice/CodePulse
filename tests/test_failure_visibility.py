@@ -86,3 +86,22 @@ def test_only_confirmed_ordinary_failures_with_an_exact_successful_retry_are_hid
     assert recovered_tool_failures([first, second]) == ({'first'} if recovered else set())
     assert recovered_tool_failures([second, first]) == set()
     assert first.result.is_error and first.execution_status == status
+
+
+def test_discovery_timeout_folds_while_exact_nonzero_run_rerun_is_resolved_for_summary():
+    from types import SimpleNamespace
+    from codepulse.failure_visibility import failure_presentation, resolved_nonzero_run_retries
+
+    assert failure_presentation('find', 'timeout', 'failed') == 'aggregate'
+    assert failure_presentation('search', 'timeout', 'failed') == 'aggregate'
+    assert failure_presentation('run', 'nonzero_exit', 'uncertain') == 'row'
+
+    first = SimpleNamespace(tool_id='r1', name='run', arguments={'command': 'pytest'},
+                            result=Result('{"exit_code":1}', True, 'nonzero_exit'), execution_status='uncertain')
+    other_ok = SimpleNamespace(tool_id='r2', name='run', arguments={'command': 'git status'},
+                               result=Result('{"exit_code":0}', False, 'ok'), execution_status='completed')
+    same_ok = SimpleNamespace(tool_id='r3', name='run', arguments={'command': 'pytest'},
+                              result=Result('{"exit_code":0}', False, 'ok'), execution_status='completed')
+    assert resolved_nonzero_run_retries([first, other_ok]) == set()
+    assert resolved_nonzero_run_retries([first, other_ok, same_ok]) == {'r1'}
+    assert resolved_nonzero_run_retries([same_ok, first]) == set()

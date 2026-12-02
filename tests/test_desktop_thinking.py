@@ -337,17 +337,15 @@ def test_restored_history_does_not_invent_durations(qapp):
 
 @pytest.mark.parametrize('elapsed', [-1e12, 1e12])
 def test_spinner_bounds_native_angles_even_when_the_clock_changes(qapp, monkeypatch, elapsed):
-    from codepulse import stream_widgets
+    from codepulse.desktop.chat import desktop_stream_widgets as stream_widgets
     from PySide6.QtGui import QPainter
 
     angles = []
 
     class RecordingPainter(QPainter):
-        def drawArc(self, rect, start, span):
-            angles.append(start)
-            # Keep a regressing implementation from crashing Qt while recording
-            # the actual argument it attempted to pass to the native API.
-            return super().drawArc(rect, start % (360 * 16), span)
+        def rotate(self, angle):
+            angles.append(angle)
+            return super().rotate(angle % 360.0)
 
     monkeypatch.setattr(stream_widgets, 'QPainter', RecordingPainter)
     label = stream_widgets.PhaseBar()
@@ -357,7 +355,33 @@ def test_spinner_bounds_native_angles_even_when_the_clock_changes(qapp, monkeypa
     try:
         label.show()
         label.grab()
-        assert angles and all(-360 * 16 <= angle <= 360 * 16 for angle in angles)
+        assert angles and all(0.0 <= angle <= 360.0 for angle in angles)
+    finally:
+        label.close()
+        label.deleteLater()
+
+
+def test_phase_bar_uses_conic_comet_spinner_matching_sidebar(qapp, monkeypatch):
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from codepulse.desktop.chat import desktop_stream_widgets as stream_widgets
+
+    monkeypatch.setattr(stream_widgets.time, "monotonic", lambda: 100.0)
+    label = stream_widgets.PhaseBar()
+    label.resize(120, 28)
+    label.start("思考中…")
+    try:
+        image = QImage(label.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(QColor(0, 0, 0, 255))
+        with QPainter(image) as p:
+            label._paint_contents(p, muted=QColor(160, 160, 160), ink=QColor(255, 255, 255))
+        # Center of the 14px spinner ring (x=1..15, y=7..21) must remain dark background (no static disk).
+        cy = label.height() // 2
+        assert image.pixelColor(8, cy).red() < 20
+        # Top head at 12 o'clock (around x=8, y=cy-6..cy-5) and left tail are bright while clockwise 1-2 o'clock opening stays near 0.
+        head_brightness = max(image.pixelColor(x, y).red() for x in (7, 8, 9) for y in (cy - 7, cy - 6, cy - 5))
+        opening_brightness = max(image.pixelColor(x, cy - 4).red() for x in (13, 14))
+        assert head_brightness > 150
+        assert opening_brightness < 40
     finally:
         label.close()
         label.deleteLater()

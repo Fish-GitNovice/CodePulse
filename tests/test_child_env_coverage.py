@@ -55,14 +55,8 @@ SINGLE_POLICY = {
 # 允许不传 env 的调用：(相对路径, 所在函数) → (允许条数, 理由)。
 # 「允许条数」让同一个函数里新增第二处未传参调用时仍然会失败。
 EXEMPT: dict[tuple[str, str], tuple[int, str]] = {
-    ("background.py", "_terminate"): (1, "taskkill 只按 PID 结束进程，是系统工具，不承载不可信代码"),
-    ("automation/runner.py", "run_task"): (1, "taskkill 超时兜底，同上"),
-    ("automation/server.py", "_restrict_to_current_user"): (1, "icacls 只改 ACL，argv 里只有路径与账户名"),
-    ("document_layout.py", "_stop"): (1, "taskkill 超时兜底，同上"),
     ("desktop/workspace/desktop_workspace_terminal.py", "_kill_process"): (1, "taskkill 超时兜底，同上"),
-    ("hook/executor.py", "_terminate"): (1, "taskkill 超时兜底，同上"),
     ("process_runtime.py", "_stop"): (1, "taskkill 超时兜底，同上"),
-    ("terminal_capture.py", "_kill_tree"): (1, "taskkill 超时兜底，同上"),
     ("automation/__main__.py", "main"): (
         1,
         "playwright install chromium 要读 PLAYWRIGHT_BROWSERS_PATH；"

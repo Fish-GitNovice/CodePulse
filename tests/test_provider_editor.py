@@ -897,18 +897,21 @@ def test_empty_catalogue_shows_the_placeholder_copy(qapp, tmp_path):
 
 
 def test_token_preset_row_offers_the_plain_300k_slot(qapp):
-    """300K 是中转站按整十万报的档位：按钮写 300K，点下去必须填 300000。
+    """300K / 512K 是中转站按整千报的档位：按钮写 300K / 512K，点下去必须填 300000 / 512000。
 
-    2 的幂档位（262144）按 1024 换算成 256K；300K 若也按 1024 换算会写成
-    292K，跟圆环上的 300.0K 分母对不上，所以文字走 `preset_label` 分流。
+    2 的幂档位（262144）按 1024 换算成 256K；300K / 512K 若也按 1024 换算会写成
+    292K / 500K，跟圆环弹窗上的 300.0k / 512.0k 分母对不上，所以文字走 `preset_label` 分流。
     """
     picked = []
     row = editor_module.TokenPresets(editor_module.TOKEN_PRESETS_INPUT, picked.append)
     chips = row.findChildren(QPushButton)
-    assert [chip.text() for chip in chips] == ['32K', '64K', '128K', '256K', '300K']
+    assert [chip.text() for chip in chips] == ['32K', '64K', '128K', '256K', '300K', '512K']
     assert editor_module.preset_label(262_144) == '256K'
+    assert editor_module.preset_label(512_000) == '512K'
+    assert editor_module.preset_label(524_288) == '512K'
+    chips[-2].click()
     chips[-1].click()
-    assert picked == [300_000]
+    assert picked == [300_000, 512_000]
 
 
 def test_capacity_keeps_the_300k_window_through_save(qapp, tmp_path):
@@ -923,6 +926,45 @@ def test_capacity_keeps_the_300k_window_through_save(qapp, tmp_path):
     assert page.providers()[0].context_window == 300_000
     save_providers(tmp_path, page.providers())
     assert load(project_config_path(tmp_path)).providers[0].context_window == 300_000
+
+
+def test_capacity_keeps_the_512k_window_through_save(qapp, tmp_path):
+    """窗口填 512000 再保存，即使模型目录默认 1M 也落盘为 512000；6 档按钮不挤占输入框。"""
+    from codepulse.desktop.settings.desktop_settings_style import finish_surface
+
+    page = build_page(tmp_path, [provider(
+        provider='dashscope',
+        model='deepseek-v4.1-flash',
+        base_url='https://dashscope.aliyuncs.com/compatible-mode/v1',
+        context_window=512_000,
+    )])
+    finish_surface(page.host, sheet=True)
+    page.host.resize(680, 720)
+    page.host.show()
+    qapp.processEvents()
+    page._edit(0)
+    for _ in range(4):
+        qapp.processEvents()
+    editor = page._editor
+    more = editor.panel.findChild(QPushButton, 'providerModelMore')
+    assert more is not None
+    more.click()
+    for _ in range(4):
+        qapp.processEvents()
+    field = editor._capacity_fields[('deepseek-v4.1-flash', 'context_window')]
+    presets = editor.panel.findChild(editor_module.TokenPresets, 'providerTokenPresets')
+    assert presets is not None
+    chips = presets.findChildren(QPushButton)
+    assert [chip.text() for chip in chips] == ['32K', '64K', '128K', '256K', '300K', '512K']
+    assert field.width() >= 100
+    assert presets.x() + presets.width() <= field.parentWidget().width()
+    assert all(chip.x() + chip.width() <= presets.width() for chip in chips)
+    assert field.text() == '512000'
+    editor._pick_capacity('deepseek-v4.1-flash', 'context_window', 512_000)
+    assert editor._accept() is True
+    assert page.providers()[0].context_window == 512_000
+    save_providers(tmp_path, page.providers())
+    assert load(project_config_path(tmp_path)).providers[0].context_window == 512_000
 
 
 def _layout_snapshot(host, widgets):

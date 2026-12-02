@@ -119,7 +119,8 @@ def test_connection_pool_coalesces_concurrent_identical_acquires():
     asyncio.run(check())
 
 
-def test_writer_batches_fsync_on_stream_append_while_keeping_immediate_visibility(tmp_path):
+def test_writer_batches_fsync_on_stream_append_while_keeping_immediate_visibility(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEPULSE_CACHE_DIR", "")
     fsync_calls = []
     real_fsync = sessions.os.fsync
 
@@ -252,3 +253,80 @@ def test_turn_trace_transport_reuses_unchanged_item_hashes(tmp_path):
     records = [json.loads(line) for line in trace.path.read_text(encoding='utf-8').splitlines()]
     transports = [r for r in records if r['event'] == 'transport']
     assert transports[1]['shared_input_items'] == 10
+
+
+def test_patch_message_preserves_prefix_identities_and_token_anchor(tmp_path):
+    from codepulse.execution import ExecutionJournal
+
+    conv = Conversation()
+    conv.add_user('question 1')
+    conv.add_assistant('answer 1')
+    conv.add_user('question 2')
+    conv.add_assistant('answer 2')
+    conv.estimate_tokens()
+    conv._anchor_input_tokens = 1234
+    conv._anchor_units = conv._units
+    prefix_before = list(conv.history[:3])
+
+    journal = ExecutionJournal(tmp_path)
+    try:
+        run_id = journal.begin(conv.messages(), {'mode': 'test'})
+        conv.patch_message(-1, completion_report={'status': 'completed', 'delivery': ['ok']})
+        assert [m is old for m, old in zip(conv.history[:3], prefix_before)]
+        assert conv.history[-1].completion_report == {'status': 'completed', 'delivery': ['ok']}
+        assert conv._anchor_input_tokens == 1234
+
+        with patch('codepulse.sessions._message_to_dict', wraps=sessions._message_to_dict) as spy:
+            journal.checkpoint(run_id, conv.messages(), status='completed', report={'status': 'completed'})
+        # Prefix 0..2 object identities were preserved, so only the patched trailing message is re-serialized.
+        assert spy.call_count == 1
+    finally:
+        journal.close()
+
+
+def test_execution_journal_reuses_sqlite_connection_and_skips_processed_steering(tmp_path):
+    import sqlite3
+    from codepulse.execution import ExecutionJournal
+
+    real_connect = sqlite3.connect
+    connect_calls = 0
+
+    def counted_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        return real_connect(*args, **kwargs)
+
+    with patch('codepulse.execution.sqlite3.connect', side_effect=counted_connect):
+        journal = ExecutionJournal(tmp_path)
+        try:
+            conv = Conversation()
+            conv.add_user('hello')
+            run_id = journal.begin(conv.messages(), {})
+            sid = journal.accept_steering(run_id, 'follow up')
+            conv.add_user('follow up', turn_status='', steering_id=sid)
+            journal.checkpoint(run_id, conv.messages())
+            conv.add_assistant('done')
+            journal.checkpoint(run_id, conv.messages(), status='completed')
+            assert connect_calls == 1
+            assert sid in journal._processed_steering
+        finally:
+            journal.close()
+
+
+def test_mcp_server_rows_loads_servers_once(tmp_path):
+    from codepulse.desktop.settings import desktop_mcp
+
+    with patch('codepulse.desktop.settings.desktop_mcp.load_mcp_servers', wraps=desktop_mcp.load_mcp_servers) as spy:
+        desktop_mcp.mcp_server_rows(tmp_path, user_config=tmp_path / 'user.yaml', trust_path=tmp_path / 'trust.yaml')
+    assert spy.call_count == 1
+
+
+def test_patch_message_when_units_unwarmed_invalidates_cleanly():
+    conv = Conversation()
+    conv.add_user('hello')
+    conv.add_assistant('world')
+    conv._units = None
+    conv._units_list = 0
+    conv.patch_message(-1, turn_status='completed')
+    assert conv.history[-1].turn_status == 'completed'
+    assert conv.units() > 0

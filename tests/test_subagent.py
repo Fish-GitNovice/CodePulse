@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from codepulse.agent import MAX_ITERATIONS_NOTICE, Agent, MaxTurnsReached, PlanMode
+from codepulse.agent import MAX_ITERATIONS_NOTICE, Agent, MaxTurnsReached, PlanMode, ToolPhase
 from codepulse.agent.agent_tool import AgentTool, SubAgentHost
 from codepulse.agent.context import active_agent
 from codepulse.agent.fork import FORK_BOILERPLATE_TAG, build_forked_messages, is_fork_context
@@ -352,7 +352,10 @@ def test_run_to_completion_executes_tools_and_reports_events(tmp_path):
     forwarded = []
     while not events.empty():
         forwarded.append(events.get_nowait())
-    assert [e.tool.name for e in forwarded if e.tool] == ["write"]
+    assert [(e.tool.name, e.tool.phase) for e in forwarded if e.tool] == [
+        ("write", ToolPhase.START),
+        ("write", ToolPhase.END),
+    ]
     assert sum(e.input_tokens for e in forwarded) == 15
 
 

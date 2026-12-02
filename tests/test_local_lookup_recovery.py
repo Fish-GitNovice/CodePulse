@@ -64,7 +64,13 @@ def test_missing_and_empty_lookup_are_observations_with_next_steps(tmp_path):
 def test_unavailable_tool_name_falls_back_only_to_authorized_catalog():
     loading = ToolLoading()
     allowed = [{'name': 'read', 'description': 'read files'}, {'name': 'find', 'description': 'find files'}]
-    result = loading.discover({'names': ['read', 'invented_or_filtered']}, allowed)
+    partial = loading.discover({'names': ['read', 'invented_or_filtered']}, allowed)
+    partial_data = json.loads(partial.content)
+    assert not partial.is_error and partial_data['full_fallback'] is False
+    assert partial_data['loaded'] == ['read']
+    assert 'invented_or_filtered' not in partial.content
+
+    result = loading.discover({'names': ['invented_or_filtered']}, allowed)
     data = json.loads(result.content)
     assert not result.is_error and data['full_fallback']
     assert data['loaded'] == ['find', 'read']

@@ -121,3 +121,39 @@ def _paint_row(listing, item, rect):
         delegate.paint(painter, option, listing.model().index(listing.row(item), 0))
     finally:
         painter.end()
+
+
+def test_cancel_edit_button_centres_ink_symmetrically(qapp, monkeypatch):
+    """编辑提示条「取消」按钮的悬停底色内上下留白必须视觉对称。"""
+    from PySide6.QtGui import QColor
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.glass.controls import LiquidButton
+
+    before = theme.current()
+    theme.set_theme("light")
+    btn = LiquidButton("取消")
+    btn.setObjectName("cancelEdit")
+    btn.setFixedSize(46, 24)
+    theme.style_widget(
+        btn,
+        "QPushButton#cancelEdit { background: transparent; border: none; font-size: 12px; padding: 0 11px; }",
+    )
+    monkeypatch.setattr(btn, "underMouse", lambda: True)
+    dpr = 2.0
+    image = QImage(round(btn.width() * dpr), round(btn.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(QColor("#ffffff"))
+    try:
+        btn.render(image)
+    finally:
+        btn.close()
+        theme.set_theme(before)
+
+    ink_rows = [
+        y for y in range(image.height())
+        if any(image.pixelColor(x, y).red() < 200 for x in range(image.width()))
+    ]
+    assert ink_rows
+    top_pad = ink_rows[0]
+    bot_pad = image.height() - 1 - ink_rows[-1]
+    assert abs(top_pad - bot_pad) <= 1, (top_pad, bot_pad)

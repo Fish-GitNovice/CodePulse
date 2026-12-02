@@ -95,3 +95,57 @@ def test_broken_image_does_not_open(host):
     block = ImageBlock("image/png", base64.b64encode(b"not an image").decode("ascii"), "坏图.png")
     assert preview_image(block, host) is None
     assert getattr(host, "_image_lightbox", None) is None
+
+
+def test_large_screenshot_leaves_generous_window_margin(host):
+    from codepulse.desktop.workspace.desktop_lightbox import MAX_CARD_HEIGHT, MAX_CARD_WIDTH
+
+    host.resize(1600, 960)
+    QApplication.processEvents()
+    box = preview_image(make_image(1920, 1080), host)
+    assert box is not None
+    card = box.card_rect()
+    assert card.width() <= MAX_CARD_WIDTH + 1
+    assert card.height() <= MAX_CARD_HEIGHT + 1
+    assert card.left() >= 100 and card.top() >= 100
+
+
+def test_dimmed_backdrop_and_bottom_zoom_pill(host):
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.workspace.desktop_lightbox import VEIL_ALPHA
+
+    assert VEIL_ALPHA[theme.LIGHT] >= 80
+    box = preview_image(make_image(1200, 800), host)
+    assert box is not None
+    QApplication.processEvents()
+
+    pill = box.zoom_pill
+    assert pill.isVisible()
+    assert pill.pct_label.text() == "100%"
+    assert abs(pill.geometry().center().x() - box.width() // 2) <= 2
+    assert pill.geometry().bottom() <= box.height()
+
+    base_w = box.card_rect().width()
+    pill.zoom_in_btn.click()
+    QApplication.processEvents()
+    assert pill.pct_label.text() == "125%"
+    assert box.card_rect().width() > base_w
+    assert getattr(host, "_image_lightbox", None) is box
+
+    # 点击胶囊空白区或百分比可重置且不关闭灯箱
+    QTest.mouseClick(pill, Qt.MouseButton.LeftButton, pos=pill.pct_label.geometry().center())
+    QApplication.processEvents()
+    assert pill.pct_label.text() == "100%"
+    assert round(box.card_rect().width()) == round(base_w)
+    assert getattr(host, "_image_lightbox", None) is box
+
+    pill.zoom_out_btn.click()
+    QApplication.processEvents()
+    assert pill.pct_label.text() == "75%"
+    assert box.card_rect().width() < base_w
+    assert getattr(host, "_image_lightbox", None) is box
+
+    # 点四周暗色遮罩依然关闭灯箱
+    QTest.mouseClick(box, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+    assert getattr(host, "_image_lightbox", None) is None
+

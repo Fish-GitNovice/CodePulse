@@ -54,9 +54,10 @@ def test_deepseek_without_thinking_uses_the_smaller_tier():
 def test_deepseek_max_effort_gets_the_top_tier():
     assert output_budget(cfg(model="deepseek-v4.1-flash-1017", params={"reasoning_effort": "max"})) == 131_072
     assert output_budget(cfg(context_window=1_000_000, params={"reasoning_effort": "max"})) == 131_072
-    # 未显式写 context_window 的 200K 模型（如 deepseek-v4-pro）同样受 window // 2 约束，
-    # 避免 131K 输出预留把 200K 窗口的可用输入压垮到 58K。
-    assert output_budget(cfg(model="deepseek-v4-pro-0813", params={"reasoning_effort": "max"})) == 100_000
+    assert output_budget(cfg(model="deepseek-v4-pro-0813", params={"reasoning_effort": "max"})) == 131_072
+    # 显式 200K 窗口的模型同样受 window // 2 约束，避免 131K 输出预留把 200K 可用输入压垮。
+    assert output_budget(cfg(model="deepseek-v4-pro-0813", context_window=200_000,
+                             params={"reasoning_effort": "max"})) == 100_000
 
 
 def test_explicit_budget_wins():

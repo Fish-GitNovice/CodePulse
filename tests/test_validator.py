@@ -22,7 +22,7 @@ def test_qwen_flash_window_is_recognized_through_compatible_endpoints(model):
 
 @pytest.mark.parametrize('model', ['qwen3.6-flash-custom', 'qwen3.6-flash-lite', 'my-qwen3.6-flash'])
 def test_qwen_custom_variants_keep_the_conservative_fallback(model):
-    assert resolve_context_window(None, model, 'openai-compat') == 200_000
+    assert resolve_context_window(None, model, 'openai-compat') == 512_000
 
 
 def test_substring_map_hits():
@@ -32,15 +32,15 @@ def test_substring_map_hits():
 
 
 def test_unknown_model_falls_back_to_default():
-    assert resolve_context_window(None, "gpt-5.5") == 200_000
+    assert resolve_context_window(None, "gpt-5.5") == 512_000
 
 
 def test_unknown_model_fallback_is_uniform():
-    """未知模型统一回退 200K，不再按协议区分。"""
-    assert resolve_context_window(None, "gpt-5.5", "openai") == 200_000
-    assert resolve_context_window(None, "gpt-5.5", "openai-compat") == 200_000
-    assert resolve_context_window(None, "gpt-5.5", "anthropic") == 200_000
-    assert resolve_context_window(None, "gpt-5.5") == 200_000
+    """未知模型统一回退 512K，不再按协议区分。"""
+    assert resolve_context_window(None, "gpt-5.5", "openai") == 512_000
+    assert resolve_context_window(None, "gpt-5.5", "openai-compat") == 512_000
+    assert resolve_context_window(None, "gpt-5.5", "anthropic") == 512_000
+    assert resolve_context_window(None, "gpt-5.5") == 512_000
 
 
 def test_one_m_token_needs_a_boundary_not_a_bare_substring():
@@ -49,8 +49,8 @@ def test_one_m_token_needs_a_boundary_not_a_bare_substring():
     assert resolve_context_window(None, "glm-4.6_1m", "openai") == 1_000_000
     assert resolve_context_window(None, "claude-3-5-1m", "anthropic") == 1_000_000
     # 这几个只是"恰好包含 1m 两个字符"，不该被当成 1M 窗口
-    assert resolve_context_window(None, "some-1model", "openai") == 200_000
-    assert resolve_context_window(None, "vision-1mini", "openai") == 200_000
+    assert resolve_context_window(None, "some-1model", "openai") == 512_000
+    assert resolve_context_window(None, "vision-1mini", "openai") == 512_000
 
 
 def test_more_specific_families_win_over_the_generic_one_m_rule():
@@ -65,7 +65,7 @@ def test_more_specific_families_win_over_the_generic_one_m_rule():
 ])
 def test_deepseek_flash_v4_1_window_is_recognized(model):
     """百炼帮助页：deepseek-v4.1-flash 上下文 1M。之前它没进映射表，
-    没有显式配置的工作区会静默回落到 200K（圆环上就是 200.0K）。"""
+    没有显式配置的工作区会静默回落到默认兜底。"""
     assert resolve_context_window(None, model, 'openai-compat') == 1_000_000
     assert resolve_context_window(300_000, model, 'openai-compat') == 300_000
 
@@ -73,4 +73,16 @@ def test_deepseek_flash_v4_1_window_is_recognized(model):
 @pytest.mark.parametrize('model', ['deepseek-v4-pro-0813', 'deepseek-v3', 'deepseek-v4.1-flash-lite'])
 def test_unverified_deepseek_variants_keep_the_conservative_fallback(model):
     """只认核实过的型号：写成 "deepseek" 全家匹配会给未核实的模型虚报 1M。"""
-    assert resolve_context_window(None, model, 'openai-compat') == 200_000
+    assert resolve_context_window(None, model, 'openai-compat') == 512_000
+
+
+def test_512k_token_needs_a_boundary_and_wins_over_family_defaults():
+    """`512k` 独立分段识别为 512_000，不被误伤也优先于基础家族默认值。"""
+    assert resolve_context_window(None, "qwen3-512k") == 512_000
+    assert resolve_context_window(None, "glm-4.6_512k", "openai") == 512_000
+    assert resolve_context_window(None, "claude-sonnet-4-5-512k", "anthropic") == 512_000
+    assert resolve_context_window(None, "gpt-4o-512k-variant", "openai") == 512_000
+    assert resolve_context_window(None, "org/512k-model", "openai-compat") == 512_000
+    assert resolve_context_window(None, "gpt-4o-512kb", "openai") == 128_000
+    assert resolve_context_window(None, "claude-512key", "anthropic") == 200_000
+    assert resolve_context_window(300_000, "qwen3-512k", "openai-compat") == 300_000

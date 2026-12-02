@@ -11,7 +11,7 @@ from codepulse.desktop.theme.desktop_menu import rounded_menu
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, HoverCard, WhitePopup
 from codepulse.desktop.settings.desktop_settings_style import palette as settings_palette
 from codepulse.desktop.workspace.desktop_tables import paint_tables
-from codepulse.desktop.theme.desktop_tooltip import ensure_tip_style
+from codepulse.desktop.theme.desktop_tooltip import _current_tip_colors, ensure_tip_style
 from test_desktop_redesign import app, settle, window  # noqa: F401
 
 
@@ -82,7 +82,8 @@ def test_existing_messages_popups_and_native_controls_switch_and_restore(window,
     assert theme.token('ink') in card.title.styleSheet()
     popup.resize(200, 120)
     assert popup.grab().toImage().pixelColor(100, 90) != theme.token_color('sheet')
-    assert theme.token('glass_bg') in tip.styleSheet()
+    assert _current_tip_colors()[0] == theme.token('glass_bg')
+    assert theme.token('ink') in tip.styleSheet()
     assert settings_palette()['panel'] == theme.token('sheet')
     assert answer._appearance_signature != signature
     first_fragment = answer.body.document().begin().begin().fragment()

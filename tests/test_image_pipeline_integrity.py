@@ -192,7 +192,8 @@ def test_archived_image_names_are_metadata_and_recovery_index_is_bounded(tmp_pat
 
 def test_archive_images_normalizes_jpg_alias_and_whitespace_base64(tmp_path):
     runtime = new_session_runtime(tmp_path)
-    encoded = base64.b64encode(PNG).decode('ascii')
+    jpeg = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9'
+    encoded = base64.b64encode(jpeg).decode('ascii')
     wrapped = encoded[:16] + '\n  ' + encoded[16:]
     messages = [Message('user', '附图', images=[ImageBlock('image/JPG; charset=binary', wrapped, 'photo.jpg')])]
     recovery = archive_images(messages, runtime, runtime.session_dir / 'compactions' / 'raw.json')

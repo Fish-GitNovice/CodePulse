@@ -394,7 +394,7 @@ def test_quota_failure_preserves_unflushed_answer_and_keeps_error_separate(rows,
     ('request_error', '', '请求失败，请稍后重试。'),
 ])
 def test_failure_messages_are_concise_without_exposing_provider_payload(code, message, expected):
-    from codepulse.stream_widgets import failure_text
+    from codepulse.desktop.chat.desktop_stream_widgets import failure_text
 
     error = {'code': code, 'message': message}
     assert failure_text(error) == expected

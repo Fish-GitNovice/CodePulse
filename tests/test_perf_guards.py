@@ -11,7 +11,7 @@ from codepulse.desktop.chat.desktop_chat import ToolGlyph, _PULSING_TOOL_GLYPHS
 from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
 from codepulse.desktop.shell.desktop_shell_frames import MainPanelShell
 from codepulse.glass import PromptEdit
-from codepulse.stream_widgets import PhaseBar
+from codepulse.desktop.chat.desktop_stream_widgets import PhaseBar
 from codepulse.tool import Result
 from test_message_content_layout import qapp, window, settle  # noqa: F401
 

@@ -5,7 +5,7 @@ import asyncio
 import time
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -195,28 +195,38 @@ def test_overview_formatting_helpers():
 
 
 def test_pill_badge_centers_single_digit_optically(qapp):
-    """Single-digit badges stay circular and center glyph ink within 1px vertically/horizontally."""
+    """Single-digit and multi-digit badges center glyph ink within 1px vertically/horizontally across DPRs."""
     from PySide6.QtGui import QColor, QImage
     from codepulse.desktop.shell.desktop_overview_panel import _PillBadge
+    from codepulse.desktop.theme import desktop_theme as theme
 
-    badge = _PillBadge("6")
-    assert badge.width() == badge.height()
-    img = QImage(badge.size(), QImage.Format.Format_ARGB32)
-    img.fill(QColor(0, 0, 0, 0))
-    badge.render(img)
-    bg = img.pixelColor(badge.width() // 2, 1)
-    xs, ys = [], []
-    for y in range(img.height()):
-        for x in range(img.width()):
-            c = img.pixelColor(x, y)
-            if c.alpha() > 100 and max(abs(c.red() - bg.red()), abs(c.green() - bg.green()), abs(c.blue() - bg.blue())) > 20:
-                xs.append(x)
-                ys.append(y)
-    assert xs and ys
-    left_pad, right_pad = min(xs), img.width() - 1 - max(xs)
-    top_pad, bottom_pad = min(ys), img.height() - 1 - max(ys)
-    assert abs(left_pad - right_pad) <= 1
-    assert abs(top_pad - bottom_pad) <= 1
+    prev = theme.current()
+    theme.set_theme("dark")
+    try:
+        for text, variant, height in (("6", "neutral", 17), ("0", "neutral", 18), ("15", "neutral", 18), ("进行中 2:17", "accent", 18)):
+            badge = _PillBadge(text, variant=variant, height=height, weight=500)
+            if len(text) <= 1:
+                assert badge.width() == badge.height()
+            for dpr in (1.0, 1.5):
+                img = QImage(round(badge.width() * dpr), round(badge.height() * dpr), QImage.Format.Format_ARGB32)
+                img.setDevicePixelRatio(dpr)
+                img.fill(QColor(0, 0, 0, 0))
+                badge.render(img)
+                bg = img.pixelColor(1, img.height() // 2)
+                xs, ys = [], []
+                for y in range(img.height()):
+                    for x in range(img.width()):
+                        c = img.pixelColor(x, y)
+                        if c.alpha() > 100 and max(abs(c.red() - bg.red()), abs(c.green() - bg.green()), abs(c.blue() - bg.blue())) > 30:
+                            xs.append(x)
+                            ys.append(y)
+                assert xs and ys
+                left_pad, right_pad = min(xs), img.width() - 1 - max(xs)
+                top_pad, bottom_pad = min(ys), img.height() - 1 - max(ys)
+                assert abs(left_pad - right_pad) <= 1, (text, dpr, left_pad, right_pad)
+                assert abs(top_pad - bottom_pad) <= 1, (text, dpr, top_pad, bottom_pad)
+    finally:
+        theme.set_theme(prev)
 
 
 def test_section_header_aligns_title_and_badge_centers(qapp):
@@ -328,6 +338,41 @@ def test_all_overview_rows_center_align_icons_and_text(qapp):
     _check_row(trow, [(trow.rail, 20), (trow.name_label, 25), (trow.dur_label, 20)])
 
 
+def test_tool_call_row_supports_text_selection_and_topbar_icon_multidpr(qapp):
+    """Verify tool timeline text supports mouse-drag selection/Ctrl+C and topbar icon includes native HiDPI sizes."""
+    from PySide6.QtCore import QPoint, QSize
+    from PySide6.QtGui import QKeySequence
+    from codepulse.desktop.shell.desktop_overview_panel import _ToolCallRow, _svg_icon
+    from codepulse.desktop.shell.desktop_overview_state import ToolCallItem
+
+    long_desc = "Inspect workspace icon definition and stroke alignment across HiDPI scales"
+    item = ToolCallItem("t_sel", "Agent", long_desc, "ok", 0.0, 210.0)
+    row = _ToolCallRow(item)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.resize(210, 26)
+    row.update_item(item, has_prev=False, has_next=False, now=0.0)
+    row.show()
+    qapp.processEvents()
+    try:
+        lbl = row.name_label
+        QTest.mousePress(lbl, Qt.MouseButton.LeftButton, pos=QPoint(2, lbl.height() // 2))
+        QTest.mouseMove(lbl, pos=QPoint(48, lbl.height() // 2))
+        QTest.mouseRelease(lbl, Qt.MouseButton.LeftButton, pos=QPoint(48, lbl.height() // 2))
+        assert lbl.selected_text()
+        assert long_desc.startswith(lbl.selected_text())
+
+        QTest.mouseDClick(lbl, Qt.MouseButton.LeftButton, pos=QPoint(10, lbl.height() // 2))
+        assert lbl.selected_text() == long_desc
+        QTest.keySequence(lbl, QKeySequence(QKeySequence.StandardKey.Copy))
+        assert qapp.clipboard().text() == long_desc
+    finally:
+        row.close()
+
+    icon = _svg_icon("overview", "#111111", 1.0, 18, stroke=1.6)
+    pm_15 = icon.pixmap(QSize(18, 18), 1.5)
+    assert pm_15.width() >= 27 and pm_15.height() >= 27
+
+
 # ── 3. OverviewStore 与 OverviewPanel 全功能 UI 验证 ──
 
 
@@ -383,7 +428,17 @@ def test_overview_panel_sections_and_dual_mode_docking(window):
     assert content._tools_expanded is True
     assert content.tools_list_widget.isVisibleTo(content)
 
-    # 4. 宽屏点击顶栏概览按钮：默认以右侧圆角分栏打开，并立即把对话区与输入卡向左居中让位
+    # 4. 宽屏点击顶栏概览按钮：同一布局内所有圆形图标按钮（顶栏、概览头、工作台查看栏）保持尺寸与正圆一致
+    assert ctrl.topbar_button.size() == window.file_workspace.toggle_button.size()
+    assert window.side_toggle.size() == ctrl.topbar_button.size()
+    assert window.theme_toggle.size() == ctrl.topbar_button.size()
+    assert ctrl.topbar_button.width() == 28 and ctrl.topbar_button.height() == 28
+    assert "border-radius:14px" in ctrl.topbar_button.styleSheet()
+    assert content.pin_button.size() == content.more_button.size() == ctrl.topbar_button.size()
+    assert "border-radius:14px" in content.pin_button.styleSheet()
+    assert "border-radius:14px" in content.more_button.styleSheet()
+    assert window.file_workspace.attach_button.size() == window.file_workspace.more_button.size()
+    assert window.file_workspace.zoom_in.size() == window.file_workspace.more_button.size()
     compose_center_closed = window.compose_group.geometry().center().x()
     ctrl.topbar_button.click()
     QApplication.processEvents()
@@ -402,9 +457,12 @@ def test_overview_panel_sections_and_dual_mode_docking(window):
     assert ctrl.is_floating_visible()
     assert not ctrl.is_docked_visible()
     from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
-    plan_bottom = content.plan_header.mapTo(ctrl.floating_card, content.plan_header.rect().bottomLeft()).y()
+    div_bottom = content._plan_div.mapTo(ctrl.floating_card, QPoint(0, content._plan_div.height())).y()
+    plan_top = content.plan_header.mapTo(ctrl.floating_card, QPoint(0, 0)).y()
+    plan_bottom = content.plan_header.mapTo(ctrl.floating_card, QPoint(0, content.plan_header.height())).y()
     card_bottom = ctrl.floating_card.height() - POPUP_MARGIN
-    assert 0 <= (card_bottom - plan_bottom) <= 14
+    assert 0 <= (card_bottom - plan_bottom) <= 10
+    assert abs((plan_top - div_bottom) - (card_bottom - 1 - plan_bottom)) <= 1
     QTest.keyClick(ctrl.floating_card, Qt.Key.Key_Escape)
     QApplication.processEvents()
     assert not ctrl.is_floating_visible()
@@ -418,14 +476,37 @@ def test_overview_panel_sections_and_dual_mode_docking(window):
     assert not ctrl.capsule.isVisible()
     assert window.workspace_splitter.count() == 2
 
-    # 6. 打开右侧 FileWorkspace 挤压空间时自动让位（不压扁对话区）
-    window.resize(940, 720)
+    # 6. 打开右侧 FileWorkspace 挤压空间时自动让位（不压扁对话区），且悬浮卡片右缘对齐对话阅读列最右侧边缘
+    window.resize(1100, 760)
+    for i in range(4):
+        window.transcript.start_message("user", f"Msg {i} " + "x" * 60)
+        window.transcript.start_message("assistant", "")
+        window.transcript.append_text(f"Reply {i} " + "测试对齐对话最右侧边缘。" * 6)
     window.file_workspace.set_open(True)
     QApplication.processEvents()
+    window._layout_stage()
     ctrl.relayout()
     QApplication.processEvents()
     assert not ctrl.is_docked_visible()
     assert ctrl.is_pinned()  # 记住用户钉住偏好
+    if ctrl.is_floating_visible():
+        from codepulse.desktop.theme.desktop_typography import ui_px
+        fc_geo = ctrl.floating_card.geometry()
+        fc_right = fc_geo.right() - POPUP_MARGIN + 1
+        compose_right = window.compose_group.mapTo(
+            window.chat_panel, window.compose_group.rect().topRight()
+        ).x() + 1
+        expected_right = compose_right
+        nav = getattr(window, "message_navigator", None)
+        if nav is not None and nav.isVisible():
+            nav_top = nav.mapTo(window.chat_panel, QPoint(0, 0)).y()
+            nav_bottom = nav_top + nav.height()
+            card_top = fc_geo.top() + POPUP_MARGIN
+            card_bottom = fc_geo.bottom() - POPUP_MARGIN + 1
+            if nav_top < card_bottom + ui_px(4) and nav_bottom > card_top:
+                nav_right = nav.mapTo(window.chat_panel, QPoint(nav.width(), 0)).x()
+                expected_right = min(expected_right, nav_right - ui_px(18) - ui_px(4))
+        assert abs(fc_right - expected_right) <= 2
 
     # 恢复宽屏且关掉右侧工作台后自动恢复停靠
     window.file_workspace.set_open(False)
@@ -588,7 +669,11 @@ def test_customize_sections_popup_stays_inside_window_and_toggles(window):
         assert card_right <= win_right
         assert (popup.width() - POPUP_MARGIN * 2) <= 180
 
-        # 2. 实时隐藏快捷区全部三项时，任务进度顶部分隔线应同步隐藏避免孤立横线
+        # 2. 子智能体 / 后台任务 / 产物在 0 条时自动隐藏；隐藏快捷区全部三项时，任务进度顶部分隔线应同步隐藏避免孤立横线
+        assert content.subagent_section.isHidden()
+        assert content.bg_section.isHidden()
+        assert content.artifact_section.isHidden()
+
         for key in ("review", "files", "terminal"):
             content.set_section_enabled(key, False)
         QApplication.processEvents()
@@ -740,6 +825,8 @@ def test_overview_completed_turn_without_plan_shows_done_and_history_tools(windo
         assert content.plan_header.badge._variant == "neutral"
         assert content.tools_scroll.isVisibleTo(content)
         assert not content.tools_bar_widget.isVisibleTo(content)
+        assert content.scroll.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert content.tools_scroll.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         assert len(content._tool_rows) == 1
 
         # 3. 失败与停止状态映射为「已失败」与「已停止」
@@ -895,7 +982,8 @@ def test_overview_active_timer_ticks_and_finished_turn_with_background_shows_don
 
 
 def test_overview_pin_button_hidpi_and_active_state(window):
-    from PySide6.QtCore import QSize
+    from PySide6.QtCore import QEvent, QPointF, QSize
+    from PySide6.QtGui import QEnterEvent
     from codepulse.desktop.theme import desktop_theme as theme
 
     window.show()
@@ -917,36 +1005,350 @@ def test_overview_pin_button_hidpi_and_active_state(window):
             QApplication.processEvents()
             btn = content.pin_button
             assert btn.property("pinned") is False
-            pm2 = btn.icon().pixmap(QSize(16, 16), 2.0)
-            assert pm2.devicePixelRatio() >= 1.5
-            assert pm2.width() >= 24
+            pm_idle = btn.icon().pixmap(QSize(16, 16), 2.0)
+            assert pm_idle.devicePixelRatio() >= 1.5
+            assert pm_idle.width() >= 24
 
-            unpinned_img = btn.grab().toImage()
-            unpinned_blue = sum(
-                1
-                for y in range(unpinned_img.height())
-                for x in range(unpinned_img.width())
-                if unpinned_img.pixelColor(x, y).blue() > unpinned_img.pixelColor(x, y).red() + 25
-            )
-            assert unpinned_blue == 0
+            def _icon_ink_score(pm):
+                img = pm.toImage()
+                w, h = img.width(), img.height()
+                opaque = []
+                for y in range(h):
+                    for x in range(w):
+                        c = img.pixelColor(x, y)
+                        if c.alpha() > 40:
+                            luma = (c.red() + c.green() + c.blue()) / 3.0
+                            opaque.append((x, y, luma))
+                center_alpha = img.pixelColor(w // 2, h // 2).alpha()
+                return len(opaque), sum(v[2] for v in opaque) / len(opaque), center_alpha
+
+            idle_cnt, idle_luma, idle_center = _icon_ink_score(pm_idle)
+            assert idle_center == 0  # 未固定斜向镂空：正中透明
+
+            QApplication.sendEvent(btn, QEnterEvent(QPointF(8, 8), QPointF(8, 8), QPointF(8, 8)))
+            QApplication.processEvents()
+            hover_cnt, hover_luma, hover_center = _icon_ink_score(btn.icon().pixmap(QSize(16, 16), 2.0))
+            assert hover_center == 0
+            if mode == "dark":
+                assert hover_luma > idle_luma + 15
+            else:
+                assert hover_luma < idle_luma - 15
+            QApplication.sendEvent(btn, QEvent(QEvent.Type.Leave))
+            QApplication.processEvents()
 
             ctrl.toggle_pinned()
             QApplication.processEvents()
             assert ctrl.is_docked_visible()
             assert btn.property("pinned") is True
-            pinned_img = btn.grab().toImage()
-            pinned_blue = sum(
-                1
-                for y in range(pinned_img.height())
-                for x in range(pinned_img.width())
-                if pinned_img.pixelColor(x, y).blue() > pinned_img.pixelColor(x, y).red() + 25
-            )
-            assert pinned_blue >= 20
+            pm_pinned = btn.icon().pixmap(QSize(16, 16), 2.0)
+            pinned_cnt, _, pinned_center = _icon_ink_score(pm_pinned)
+            assert pinned_center > 200  # 固定竖直实心图钉：中心实心填充
+            assert pinned_cnt > idle_cnt
     finally:
         theme.set_theme("dark" if orig_dark else "light")
         content.sync_theme()
         if ctrl.is_pinned() != orig_pinned:
             ctrl.toggle_pinned()
         ctrl.close_panel()
+
+
+def test_docked_overview_splitter_threshold_single_pass(window):
+    """滑动右侧工作台跨过停靠临界线时，概览让位/恢复在单次 _layout_stage 内完成、不二次重排。"""
+    from codepulse.desktop.shell.desktop_overview_panel import STAGE_MIN_WIDTH
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    assert STAGE_MIN_WIDTH == 340
+    window.show()
+    window.resize(1400, 860)
+    window._set_chat_mode(True)
+    window._set_sidebar_visible(False)
+    ctrl = window.overview_controller
+    orig_pinned = ctrl.is_pinned()
+    calls = []
+    orig_layout_stage = window._layout_stage
+
+    def _tracked_layout():
+        calls.append((window.chat_panel.width(), window.stage.width(), ctrl.is_docked_visible()))
+        return orig_layout_stage()
+
+    try:
+        if not ctrl.is_pinned():
+            ctrl.toggle_pinned()
+        if not ctrl.is_docked_visible():
+            ctrl.toggle()
+        window.file_workspace.set_open(True)
+        window.workspace_splitter.moveSplitter(860, 1)
+        window._layout_stage()
+        QApplication.processEvents()
+        assert ctrl.is_docked_visible()
+
+        threshold = ctrl.dock_frame.dock_total_width() + ui_px(STAGE_MIN_WIDTH)
+        window._layout_stage = _tracked_layout
+        window.workspace_splitter.begin_live_drag()
+
+        # 1. 向左拖窄跨过临界线：一次 flush_resize 只跑一遍 _layout_stage，舞台立即拿回全宽且平滑转为钉住暂挂浮层不消失
+        calls.clear()
+        window.workspace_splitter._pending_position = threshold - 40
+        window.workspace_splitter.flush_resize()
+        assert len(calls) == 1
+        assert not ctrl.is_docked_visible()
+        assert ctrl.is_floating_visible()
+        assert ctrl.content.pin_button.property("pinned") is True
+        assert ctrl._dock_suspended is True
+        assert window.stage.width() == window.chat_panel.width()
+
+        # 按住右侧工作台分隔条滑动时，浮层概览绝不因外部点击而被意外关闭
+        divider = window.file_workspace.divider
+        QTest.mousePress(divider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, divider.rect().center())
+        QApplication.processEvents()
+        assert ctrl.is_floating_visible()
+        QTest.mouseRelease(divider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, divider.rect().center())
+        QApplication.processEvents()
+
+        # 2. 向右拖宽跨回临界线：同样单次 _layout_stage 完成恢复停靠并收起浮层
+        calls.clear()
+        window.workspace_splitter._pending_position = threshold + 60
+        window.workspace_splitter.flush_resize()
+        assert len(calls) == 1
+        assert ctrl.is_docked_visible()
+        assert not ctrl.is_floating_visible()
+        assert window.stage.width() == window.chat_panel.width() - ctrl.dock_frame.dock_total_width()
+
+        # 3. 即使在未钉住的普通浮层模式下，按住右侧面板分隔条也不关闭浮层
+        ctrl.toggle_pinned()
+        QApplication.processEvents()
+        assert ctrl.is_floating_visible()
+        assert ctrl.content.pin_button.property("pinned") is False
+        QTest.mousePress(divider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, divider.rect().center())
+        QApplication.processEvents()
+        assert ctrl.is_floating_visible()
+        QTest.mouseRelease(divider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, divider.rect().center())
+        QApplication.processEvents()
+    finally:
+        window.workspace_splitter.finish_live_drag()
+        window._layout_stage = orig_layout_stage
+        window.file_workspace.set_open(False)
+        if ctrl.is_pinned() != orig_pinned:
+            ctrl.toggle_pinned()
+        ctrl.close_panel()
+
+
+def test_overview_softens_quiet_failures_and_resolved_nonzero_run_retries(window):
+    """Quiet discovery trials and resolved exact run retries stay neutral instead of painting error dots."""
+    import json
+    from codepulse.agent_events import ToolEvent, ToolPhase
+    from codepulse.llm import Message, ToolResultBlock, ToolUseBlock
+    from codepulse.tool import Result
+
+    store = window.overview_controller.store
+    orig_history = list(window.conversation.history)
+    orig_tool_calls = list(getattr(window, "_overview_tool_calls", []) or [])
+    try:
+        # 1. Live events: quiet read failure -> notice; nonzero run resolved by identical ok rerun -> notice;
+        #    unrelated failing run stays error.
+        store.on_turn_started()
+        store.on_tool_event(ToolEvent(
+            "live_read_miss", "read", {"path": "missing.txt"}, ToolPhase.END,
+            Result("not found", True, "file_not_found"), "failed",
+        ))
+        store.on_tool_event(ToolEvent(
+            "live_run_fail", "run", {"command": "pytest"}, ToolPhase.END,
+            Result('{"exit_code":1}', True, "nonzero_exit"), "uncertain",
+        ))
+        store.on_tool_event(ToolEvent(
+            "live_run_other", "run", {"command": "ruff check"}, ToolPhase.END,
+            Result('{"exit_code":1}', True, "nonzero_exit"), "uncertain",
+        ))
+        store.on_tool_event(ToolEvent(
+            "live_run_pass", "run", {"command": "pytest"}, ToolPhase.END,
+            Result('{"exit_code":0}', False, "ok"), "completed",
+        ))
+        live_statuses = {item.tool_id: item.status for item in window._overview_tool_calls}
+        assert live_statuses == {
+            "live_read_miss": "notice",
+            "live_run_fail": "notice",
+            "live_run_other": "error",
+            "live_run_pass": "ok",
+        }
+
+        # 2. History projection matches the same classification.
+        window._overview_tool_calls = []
+        window.conversation.history = [
+            Message(role="user", content="verify", created_at=100.0),
+            Message(
+                role="assistant",
+                content="",
+                tool_uses=[
+                    ToolUseBlock("h_read", "read", {"path": "missing.txt"}),
+                    ToolUseBlock("h_fail", "run", {"command": "pytest"}),
+                    ToolUseBlock("h_other", "run", {"command": "ruff check"}),
+                    ToolUseBlock("h_pass", "run", {"command": "pytest"}),
+                ],
+                created_at=101.0,
+            ),
+            Message(
+                role="user",
+                content="",
+                tool_results=[
+                    ToolResultBlock("h_read", json.dumps({"content": "not found", "code": "file_not_found", "is_error": True}), True, execution_status="failed"),
+                    ToolResultBlock("h_fail", json.dumps({"content": "1 failed", "code": "nonzero_exit", "is_error": True}), True, execution_status="uncertain"),
+                    ToolResultBlock("h_other", json.dumps({"content": "lint err", "code": "nonzero_exit", "is_error": True}), True, execution_status="uncertain"),
+                    ToolResultBlock("h_pass", json.dumps({"content": "passed", "code": "ok", "is_error": False}), False, execution_status="completed"),
+                ],
+                created_at=102.0,
+            ),
+            Message(role="assistant", content="done", created_at=105.0),
+        ]
+        store._hist_tools_sig = None
+        store.refresh(force=True)
+        hist_statuses = {item.tool_id: item.status for item in store.snapshot.tool_calls}
+        assert hist_statuses == {
+            "h_read": "notice",
+            "h_fail": "notice",
+            "h_other": "error",
+            "h_pass": "ok",
+        }
+    finally:
+        window.conversation.history = orig_history
+        window._overview_tool_calls = orig_tool_calls
+        store._hist_tools_sig = None
+        store.refresh(force=True)
+
+
+def test_overview_tracks_static_previews_and_history_bg_and_subagents(window):
+    """会话内 start_preview、历史后台命令与历史子智能体均真实进入概览面板并支持查看或停止。"""
+    import json
+    from codepulse.background import background_scope
+    from codepulse.conversation import Message, ToolResultBlock, ToolUseBlock
+    from codepulse.tool.static_preview import previews
+
+    window.show()
+    window._set_chat_mode(True)
+    orig_session = window.session_id
+    orig_history = list(window.conversation.history)
+    orig_chat = bool(getattr(window, "showing_chat", False))
+    store = window.overview_store
+    board = window.background_board
+    ctrl = window.overview_controller
+    content = ctrl.content
+
+    try:
+        window.session_id = "preview-and-history-session"
+        entry = window.project / "demo_preview.html"
+        entry.write_text("<!doctype html><title>Demo</title><h1>OK</h1>", encoding="utf-8")
+
+        # 1. 无会话作用域的本地 HTML 打开不会污染后台任务；0 条时分区隐藏；带会话作用域的 start_preview 自动进入后台任务并显现
+        previews.start(entry)
+        board.refresh()
+        store.refresh(force=True)
+        assert not any(t.terminal_id.startswith("preview:") for t in store.snapshot.background_tasks)
+        assert content.bg_section.isHidden()
+        assert content.subagent_section.isHidden()
+
+        with background_scope(window.project, window.session_id):
+            info = previews.start(entry, scope=(str(window.project), window.session_id))
+        board.refresh()
+        store.refresh(force=True)
+        preview_tasks = [t for t in store.snapshot.background_tasks if t.terminal_id.startswith("preview:")]
+        assert len(preview_tasks) == 1
+        assert preview_tasks[0].running is True
+        assert preview_tasks[0].command == info["url"]
+        assert content.bg_section.isVisibleTo(content)
+        assert content.bg_header.badge.text() == "1"
+        assert content.bg_header.chevron.isVisibleTo(content)
+
+        assert board.cancel(preview_tasks[0].terminal_id) == "cancelled"
+        store.refresh(force=True)
+        stopped = [t for t in store.snapshot.background_tasks if t.terminal_id == preview_tasks[0].terminal_id]
+        assert len(stopped) == 1 and not stopped[0].running
+
+        # 2. 重启/回看历史会话时，只还原最近一轮的后台与内联子智能体，按命令去重并标记为已结束
+        from codepulse.desktop.shell.desktop_background_tasks import status_text
+
+        window.conversation.history = [
+            Message(role="user", content="第一轮启动后端", created_at=10.0),
+            Message(
+                role="assistant",
+                content="",
+                tool_uses=[
+                    ToolUseBlock("old_bg", "run", {"command": "mvn spring-boot:run", "run_in_background": True, "description": "旧轮次 Spring Boot"}),
+                    ToolUseBlock("old_sub", "Agent", {"description": "旧轮次子智能体", "subagent_type": "research", "prompt": "旧检查"}),
+                ],
+                created_at=11.0,
+            ),
+            Message(
+                role="user",
+                content="",
+                tool_results=[
+                    ToolResultBlock("old_bg", json.dumps({"background": True, "terminal_id": "term_old_1", "command": "mvn spring-boot:run", "cwd": str(window.project)}), False),
+                    ToolResultBlock("old_sub", "旧结果", False),
+                ],
+                created_at=12.0,
+            ),
+            Message(role="user", content="启动服务并派发检查", created_at=100.0),
+            Message(
+                role="assistant",
+                content="",
+                tool_uses=[
+                    ToolUseBlock("bg_call_1", "run", {"command": "python -m http.server 8123", "run_in_background": True, "description": "本地测试服务"}),
+                    ToolUseBlock("bg_call_2", "run", {"command": "python -m http.server 8123", "run_in_background": True, "description": "本地测试服务"}),
+                    ToolUseBlock("sub_call", "Agent", {"description": "代码审查助手", "subagent_type": "research", "prompt": "检查静态页面", "model": "claude-sonnet-4-5"}),
+                ],
+                created_at=101.0,
+            ),
+            Message(
+                role="user",
+                content="",
+                tool_results=[
+                    ToolResultBlock("bg_call_1", json.dumps({"background": True, "terminal_id": "term_hist_1", "command": "python -m http.server 8123", "cwd": str(window.project)}), False),
+                    ToolResultBlock("bg_call_2", json.dumps({"background": True, "terminal_id": "term_hist_2", "command": "python -m http.server 8123", "cwd": str(window.project)}), False),
+                    ToolResultBlock("sub_call", "已完成静态页面检查", False),
+                ],
+                created_at=102.0,
+            ),
+        ]
+        board.refresh()
+        store.refresh(force=True)
+        QApplication.processEvents()
+
+        hist_bgs = [t for t in store.snapshot.background_tasks if t.terminal_id.startswith("hist_bg:")]
+        assert len(hist_bgs) == 1
+        assert hist_bgs[0].terminal_id == "hist_bg:term_hist_2"
+        assert hist_bgs[0].status == "historical"
+        assert status_text(hist_bgs[0]) == "已结束"
+        assert not any("old_1" in t.terminal_id or "旧轮次" in t.description for t in store.snapshot.background_tasks)
+
+        assert not any(s.title == "旧轮次子智能体" for s in store.snapshot.subagents)
+        assert any(s.title == "代码审查助手" and s.role == "research" for s in store.snapshot.subagents)
+        hist_sub = next(s for s in store.snapshot.subagents if s.title == "代码审查助手")
+        sub_snap = store.subagent_snapshot(hist_sub.id)
+        assert sub_snap is not None and sub_snap.result == "已完成静态页面检查"
+        assert int(content.bg_header.badge.text()) == 2
+        assert int(content.subagent_header.badge.text()) == 1
+
+        # 3. 实时进程存在同命令时不再追加重复的 hist_bg 记录；回到欢迎页（无会话且不在聊天态）不泄露历史后台任务
+        board._hub.start("python -m http.server 8123", cwd=str(window.project), description="本地测试服务", scope=board.scope())
+        board.refresh()
+        store.refresh(force=True)
+        QApplication.processEvents()
+        same_cmd = [t for t in store.snapshot.background_tasks if "8123" in t.command]
+        assert len(same_cmd) == 1 and not same_cmd[0].terminal_id.startswith("hist_bg:")
+        board._hub.kill_scope(board.scope())
+
+        window.session_id = None
+        window._set_chat_mode(False)
+        board.refresh()
+        store.refresh(force=True)
+        assert not any(t.terminal_id.startswith("hist_bg:") for t in store.snapshot.background_tasks)
+        assert not any(s.id.startswith("hist_sub:") for s in store.snapshot.subagents)
+    finally:
+        previews.close()
+        window.session_id = orig_session
+        window._set_chat_mode(orig_chat)
+        window.conversation.history = orig_history
+        board.refresh()
+        store._hist_subagent_sig = None
+        store.refresh(force=True)
+
 
 

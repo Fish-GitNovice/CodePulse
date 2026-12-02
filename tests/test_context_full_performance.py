@@ -119,6 +119,43 @@ def test_context_ring_reads_the_meter_without_walking_history(qapp, monkeypatch)
         host.deleteLater()
 
 
+def test_context_ring_tints_ring_and_percentage_by_usage_tier(qapp):
+    from PySide6.QtGui import QColor, QImage
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    host = _Host(near_full_conversation())
+    host.context_window = 100_000
+    ring = ContextRing(host)
+    ring.setProperty("composerCompact", True)
+    before = theme.current()
+    theme.set_theme("light")
+    try:
+        colors = {}
+        for pct in (18.8, 51.1, 90.1, 96.5):
+            ring.refresh(used=int(pct * 1000))
+            colors[pct] = ring._colour().name()
+            img = QImage(ring.width() * 2, ring.height() * 2, QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(2.0)
+            img.fill(QColor("#ffffff"))
+            ring.render(img)
+            # 右侧百分比文字区域必须带对应语义色（不再全灰）
+            text_pixels = [
+                img.pixelColor(x, y)
+                for y in range(img.height())
+                for x in range(int(img.width() * 0.45), img.width())
+                if img.pixelColor(x, y).red() < 240 or img.pixelColor(x, y).blue() < 240
+            ]
+            assert text_pixels
+            if pct >= 50:
+                assert any(abs(c.red() - c.blue()) > 30 for c in text_pixels), (pct, colors[pct])
+        assert len(set(colors.values())) == 4
+        assert colors[90.1] == "#ac830b"
+    finally:
+        theme.set_theme(before)
+        ring.deleteLater()
+        host.deleteLater()
+
+
 class _Settings:
     """ProjectRegistry 只需要 QSettings 那四个方法。"""
 

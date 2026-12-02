@@ -343,8 +343,8 @@ def test_agent_usage_anchor_saved_after_reply(tmp_path):
 
 
 def test_protocol_defaults_and_command_registry():
-    assert resolve_context_window(None, "unknown", "anthropic") == 200_000
-    assert resolve_context_window(None, "unknown", "openai") == 200_000
+    assert resolve_context_window(None, "unknown", "anthropic") == 512_000
+    assert resolve_context_window(None, "unknown", "openai") == 512_000
     assert resolve_context_window(100_000, "unknown", "openai") == 100_000
     # 断言真实 registry 索引：别名归一化与"是否接受参数"由它决定，
     # normalize_command 包装层无生产调用者，已删除。
@@ -459,7 +459,7 @@ def test_transient_exhaustion_counts_as_exactly_one_failure(tmp_path):
     with pytest.raises(ContextCompactionError):
         asyncio.run(ContextManager(provider, runtime).acompact(conv, [], reason="auto"))
     assert len(provider.requests) == SUMMARY_MAX_RETRIES + 1
-    assert runtime.auto_compact.consecutive_failures == 1
+    assert runtime.auto_compact.consecutive_failures == 0
 
 
 def test_truncated_summary_shrinks_the_input_instead_of_failing(tmp_path):

@@ -579,7 +579,8 @@ def test_a_failed_write_keeps_its_own_row_and_the_entry(row, app):
     assert not record.isHidden() and not record._aggregated
     # 没有成功操作时摘要不能变成空行，但也不能再谎报「创建了文件」。
     # 前面没有有效操作时不加「另有」，否则读起来像漏了半句。
-    assert activity.activities_toggle.text() == '有 1 项未完成'
+    # 已结束的写操作失败应如实标为「未成功」，避免与顶部「已完成」矛盾。
+    assert activity.activities_toggle.text() == '有 1 项未成功'
     assert activity._aggregate_row is None
 
 
@@ -594,3 +595,82 @@ def test_a_turn_that_only_tried_read_only_calls_still_says_what_happened(row, ap
     app.processEvents()
     assert activity.activities_toggle.text() == '有 2 项未成功'
     assert activity.has_details()
+
+
+def test_run_failures_name_commands_when_unresolved(row, app):
+    """未重跑通过的命令提示「次命令未成功」，避免写成与「已完成」矛盾的「未完成」。"""
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('ok1', 'run', {'command': 'git status'}, ToolPhase.END, Result('ok')), immediate=True)
+    row.stream.tool(ToolEvent('fail1', 'run', {'command': 'pytest tests/a.py'}, ToolPhase.END,
+                              Result('{"exit_code":1}', True, 'nonzero_exit'), 'uncertain'), immediate=True)
+    activity = row.activity
+    activity.finish(elapsed_seconds=5)
+    app.processEvents()
+    assert activity.activities_toggle.text() == '运行了命令，另有 1 次命令未成功'
+
+
+def test_exact_clean_run_rerun_clears_summary_alert_while_keeping_audit_row(row, app):
+    """同一轮中后续以完全相同参数重跑并通过的命令，不再在摘要里重复报警。"""
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('fail1', 'run', {'command': 'pytest tests/a.py'}, ToolPhase.END,
+                              Result('{"exit_code":1}', True, 'nonzero_exit'), 'uncertain'), immediate=True)
+    row.stream.tool(ToolEvent('rerun', 'run', {'command': 'pytest tests/a.py'}, ToolPhase.END, Result('ok')),
+                    immediate=True)
+    activity = row.activity
+    activity.finish(elapsed_seconds=8)
+    app.processEvents()
+    assert activity.activities_toggle.text() == '运行了命令'
+    assert not activity.records['fail1'].isHidden()
+    assert activity.records['fail1'].dot._icon_role == 'activity_ink'
+
+
+def test_cross_segment_clean_run_rerun_resolves_earlier_segment_alert_and_icon(row, app):
+    """同一用户回合被分成多段时，后段重跑通过也要消除前段的未成功告警与红标。"""
+    seg2 = ChatMessage('assistant', '')
+    row.parentWidget().layout().addWidget(seg2)
+    seg2.apply_appearance(Preferences(theme=theme.current()))
+    seg2.turn_head = row
+    row.turn_segments.append(seg2)
+
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('ok1', 'run', {'command': 'git status'}, ToolPhase.END, Result('ok')), immediate=True)
+    row.stream.tool(ToolEvent('fail1', 'run', {'command': 'pytest tests/a.py'}, ToolPhase.END,
+                              Result('{"exit_code":1}', True, 'nonzero_exit'), 'uncertain'), immediate=True)
+    row.activity.finish(elapsed_seconds=4)
+    app.processEvents()
+    assert row.activity.activities_toggle.text() == '运行了命令，另有 1 次命令未成功'
+    assert row.activity.records['fail1'].dot._icon_role == 'danger'
+
+    seg2.add_activity(time.monotonic())
+    seg2.stream.tool(ToolEvent('rerun', 'run', {'command': 'pytest tests/a.py'}, ToolPhase.END, Result('ok')),
+                     immediate=True)
+    seg2.activity.finish(elapsed_seconds=3)
+    app.processEvents()
+    assert row.activity.activities_toggle.text() == '运行了命令'
+    assert row.activity.records['fail1'].dot._icon_role == 'activity_ink'
+    assert not row.activity.records['fail1'].isHidden()
+
+
+def test_interrupted_steps_keep_unfinished_wording_and_search_timeout_folds(row, app):
+    """仅真正中断未执行完的步骤才称「未完成」；搜索超时折入只读未成功提示。"""
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('ok1', 'run', {'command': 'echo ok'}, ToolPhase.END, Result('ok')), immediate=True)
+    row.stream.tool(ToolEvent('cut1', 'run', {'command': 'pytest'}, ToolPhase.END,
+                              Result('interrupted', True, 'user_steering_interrupted'), 'failed'), immediate=True)
+    activity = row.activity
+    activity.finish(elapsed_seconds=3)
+    app.processEvents()
+    assert activity.activities_toggle.text() == '运行了命令，另有 1 项未完成'
+
+
+def test_discovery_timeout_folds_into_aggregate_row(row, app):
+    """find/search 的 timeout 已归类为提示，应折叠进未成功计数而不单独保留失败行。"""
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('ok2', 'read', {'path': 'a.py'}, ToolPhase.END, Result('content')), immediate=True)
+    row.stream.tool(ToolEvent('f1', 'find', {'path': '.'}, ToolPhase.END,
+                              Result('timeout', True, 'timeout'), 'failed'), immediate=True)
+    activity = row.activity
+    activity.finish(elapsed_seconds=3)
+    app.processEvents()
+    assert activity.records['f1']._aggregated and activity.records['f1'].isHidden()
+    assert activity.activities_toggle.text() == '已读取文件，另有 1 项未成功'

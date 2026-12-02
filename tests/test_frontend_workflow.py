@@ -46,8 +46,13 @@ def run(agent, conv, text):
 
 
 def references(request):
-    return [json.loads(message.content.split('\n', 2)[2])['active_skills']
-            for message in request.messages if message.content.startswith('## Active Skills\n')]
+    env = request.system.environment
+    marker = '## Active Skills\n'
+    idx = env.find(marker)
+    if idx < 0:
+        return []
+    block = env[idx:].split('\n\n', 1)[0]
+    return [json.loads(block.split('\n', 2)[2])['active_skills']]
 
 
 def test_first_website_request_gets_design_guide_only_for_that_turn(tmp_path):

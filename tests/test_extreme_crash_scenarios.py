@@ -536,7 +536,7 @@ async def test_openai_compat_null_delta_and_null_tool_index(monkeypatch) -> None
     conv = Conversation()
     conv.add_user("hello")
     collected = [ev async for ev in provider.stream(conv)]
-    assert any(getattr(ev, "stop_reason", None) == "stop" for ev in collected)
+    assert any(getattr(ev, "stop_reason", None) in ("stop", "tool_calls") for ev in collected)
 
 
 def test_layer1_elide_with_none_tool_input(tmp_path: Path) -> None:

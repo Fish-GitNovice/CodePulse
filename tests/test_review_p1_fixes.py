@@ -53,7 +53,7 @@ def test_rewind_resets_auto_compact_fuse_via_context_runtime():
         query_one=lambda *args, **kwargs: SimpleNamespace(write=lambda block: calls.append("log")),
     )
 
-    CodePulseApp._handle_rewind(stub, (0, "conversation"))
+    asyncio.run(CodePulseApp._apply_rewind(stub, 0, "conversation"))
 
     assert calls[0] == "replayed"
     assert calls[1] == "fuse-reset"

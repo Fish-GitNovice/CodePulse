@@ -621,3 +621,123 @@ def test_missing_local_file_link_reports_instead_of_opening_the_browser(window):
     assert workspace._tab_kind(workspace.tabs.currentIndex()) != workspace.TAB_BROWSER
     assert len(workspace._browser_pages) == browsers
     assert 'gone-report.md' in window.status.text()
+
+
+def test_normalize_browser_url_and_origin_helpers():
+    from PySide6.QtCore import QUrl
+
+    from codepulse.desktop.workspace.desktop_workspace_browser import (
+        browser_url_origin,
+        normalize_browser_url,
+    )
+
+    assert normalize_browser_url('HTTP://LocalHost:3000') == 'http://localhost:3000/'
+    assert normalize_browser_url('http://localhost:3000/') == 'http://localhost:3000/'
+    assert normalize_browser_url('http://localhost:80/') == 'http://localhost/'
+    assert normalize_browser_url('https://example.com:443/docs?a=1#top') == 'https://example.com/docs?a=1#top'
+    assert normalize_browser_url('http://[::1]:3000/') == 'http://[::1]:3000/'
+    assert browser_url_origin(QUrl('http://localhost:3000/login')) == ('http', 'localhost', 3000)
+    assert browser_url_origin(QUrl('http://localhost:8090/#/')) == ('http', 'localhost', 8090)
+    assert browser_url_origin(QUrl('https://example.com:443/a')) == ('https', 'example.com', -1)
+
+
+def test_open_url_opens_separate_tabs_for_different_links_and_switches_back(window, monkeypatch):
+    from PySide6.QtCore import QUrl
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+
+    workspace.open_url('http://127.0.0.1:3000')
+    settle(window)
+    assert workspace.tabs.count() == 1
+    first_browser = workspace.browser_page
+    # Simulate an SPA redirect to /login?redirect=/dashboard on the same origin.
+    monkeypatch.setattr(first_browser, 'current_url', lambda: QUrl('http://127.0.0.1:3000/login?redirect=/dashboard'))
+    assert first_browser.matches_url(QUrl('http://127.0.0.1:3000'))
+
+    workspace.open_url('http://127.0.0.1:8090')
+    settle(window)
+    assert workspace.tabs.count() == 2
+    assert workspace.tabs.currentIndex() == 1
+    second_browser = workspace.browser_page
+    assert second_browser is not first_browser
+    assert first_browser.matches_url(QUrl('http://127.0.0.1:3000'))
+    assert second_browser.matches_url(QUrl('http://127.0.0.1:8090/'))
+
+    # Clicking the first link again switches back without opening a duplicate tab or reloading.
+    reloaded = []
+    monkeypatch.setattr(first_browser, 'open_path', reloaded.append)
+    workspace.open_url('http://127.0.0.1:3000')
+    settle(window)
+    assert workspace.tabs.count() == 2
+    assert workspace.tabs.currentIndex() == 0
+    assert workspace.browser_page is first_browser
+    assert reloaded == []
+
+    # Trailing slash variant still matches and switches back to the second tab.
+    workspace.open_url('http://127.0.0.1:8090/')
+    settle(window)
+    assert workspace.tabs.count() == 2
+    assert workspace.tabs.currentIndex() == 1
+    assert workspace.browser_page is second_browser
+
+
+def test_open_url_reuses_blank_tab_and_evicts_lru_at_tab_limit(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+
+    workspace.open_in_browser()
+    blank = workspace.browser_page
+    assert blank.is_blank()
+    workspace.open_url('http://127.0.0.1:3001')
+    settle(window)
+    assert workspace.tabs.count() == 1
+    assert workspace.browser_page is blank
+    assert not blank.is_blank()
+
+    for port in (3002, 3003, 3004):
+        workspace.open_url(f'http://127.0.0.1:{port}')
+        settle(window)
+    assert workspace.tabs.count() == 4
+    assert workspace.tabs.currentIndex() == 3
+
+    # Touch tab 0 (3001) so tab 1 (3002) becomes the least-recently-used tab.
+    workspace.open_url('http://127.0.0.1:3001')
+    settle(window)
+    assert workspace.tabs.currentIndex() == 0
+    lru_browser = workspace._tab_payload(1)
+
+    workspace.open_url('http://127.0.0.1:3005')
+    settle(window)
+    assert workspace.tabs.count() == 4
+    assert workspace.tabs.currentIndex() == 1
+    assert workspace.browser_page is lru_browser
+    assert workspace._tab_payload(0).url.text() == 'http://127.0.0.1:3001'
+    assert workspace._tab_payload(3).url.text() == 'http://127.0.0.1:3004'
+
+
+def test_open_url_reloads_matched_tab_after_load_failure(window, monkeypatch):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+
+    workspace.open_url('http://127.0.0.1:1/fail')
+    settle(window)
+    failed_browser = workspace.browser_page
+    failed_browser._load_finished(False)
+    assert failed_browser.needs_reload()
+
+    workspace.open_url('http://127.0.0.1:2/other')
+    settle(window)
+    assert workspace.tabs.currentIndex() == 1
+
+    calls = []
+    orig_open_path = failed_browser.open_path
+    monkeypatch.setattr(failed_browser, 'open_path', lambda raw: (calls.append(raw), orig_open_path(raw)))
+    workspace.open_url('http://127.0.0.1:1/fail')
+    settle(window)
+    assert workspace.tabs.currentIndex() == 0
+    assert calls == ['http://127.0.0.1:1/fail']
+    assert not failed_browser._load_failed
