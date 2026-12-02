@@ -643,8 +643,8 @@ class CodeCardMixin:
                         metrics = QFontMetricsF(marker_font)
                         widest = max(metrics.horizontalAdvance(listing.itemText(listing.item(index)))
                                      for index in range(listing.count()))
-                        number_gutters[identity] = max(0, widest+metrics.horizontalAdvance(" ")+4
-                                                       - document.indentWidth()*style.indent())
+                        # Suffix already includes `\u2002`; avoid double-counting a trailing space.
+                        number_gutters[identity] = max(0, widest + 4 - document.indentWidth() * style.indent())
                 if not unordered:
                     layout.setLeftMargin(number_gutters[identity])
             if (not layout.leftMargin() and listing is None and not quote_level
@@ -709,19 +709,25 @@ class CodeCardMixin:
             if scan is not None and scan[0] is body_doc:
                 anchor = body_doc.findBlock(scan[1])
                 if anchor.isValid() and anchor.position() == scan[1] and anchor.text() == scan[2]:
-                    previous = anchor
+                    # `scan` captures totals inclusive of `anchor`; resume strictly after it.
+                    previous = anchor.next()
                     previous_count, previous_highlights, seen = scan[3], scan[4], set(scan[5])
                 else:
                     previous = body_doc.firstBlock()
             else:
                 previous = body_doc.firstBlock()
+            tail_block = body_doc.lastBlock()
             checkpoint_saved = False
             while previous.isValid():
-                if not checkpoint_saved and not previous.next().isValid():
-                    self._inline_code_prefix_scan = (
-                        body_doc, previous.position(), previous.text(),
-                        previous_count, previous_highlights, frozenset(seen),
-                    )
+                if not checkpoint_saved and previous == tail_block:
+                    # `insertFragment` immediately populates `tail_block` after we return,
+                    # so anchor on its preceding frozen block instead of the empty tail.
+                    frozen_tail = previous.previous()
+                    if frozen_tail.isValid():
+                        self._inline_code_prefix_scan = (
+                            body_doc, frozen_tail.position(), frozen_tail.text(),
+                            previous_count, previous_highlights, frozenset(seen),
+                        )
                     checkpoint_saved = True
                 fmt = previous.blockFormat()
                 if not (fmt.hasProperty(QTextFormat.Property.BlockCodeFence)

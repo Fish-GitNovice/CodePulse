@@ -611,6 +611,23 @@ def inside_stroke_rect(painter: QPainter | None, rect, width: float = 1.0) -> QR
     return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top))
 
 
+def _snapped_surface_rect(painter: QPainter | None, rect) -> tuple[QRectF, float]:
+    """把圆角表面或贴边控件矩形吸附到设备像素网格内侧，防止奇数列宽高下底/右边线被 Qt 剪裁。"""
+    frame = QRectF(rect)
+    ratio = _device_ratio(painter)
+    if painter is None:
+        return frame, ratio
+    xform = painter.combinedTransform()
+    tl = xform.map(frame.topLeft())
+    br = xform.map(frame.bottomRight())
+    eps = 1e-4
+    left = frame.left() + (math.ceil(tl.x() - eps) - tl.x()) / ratio
+    top = frame.top() + (math.ceil(tl.y() - eps) - tl.y()) / ratio
+    right = frame.right() - (br.x() - math.floor(br.x() + eps)) / ratio
+    bottom = frame.bottom() - (br.y() - math.floor(br.y() + eps)) / ratio
+    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top)), ratio
+
+
 def paint_surface(painter: QPainter, rect, radius: float, *, fill=None,
                   border="border", width: float = 1.0) -> None:
     """按「以线为边缘」的规范画一块面：面铺满形状，线压在形状内侧。
@@ -618,21 +635,49 @@ def paint_surface(painter: QPainter, rect, radius: float, *, fill=None,
     `fill` 收语义色名 / 字面色值 / QColor / 任意笔刷；`border` 收语义色名 /
     字面色值 / QColor / QPen，传 None 表示这块面不描边（例如纯高亮底）。
 
-    面和线用的是**同一条设备像素网格**：形状边界先吸到最近的格子边界，面铺到这
-    条边界，线再占住边界里侧那一格。于是形状外侧一格都不会被染到，面与线之间
-    也不会留缝。
+    对圆角矩形采用设备像素网格内对齐与 `OddEvenFill` 同心矢量环描边：相比
+    `1px QPen` 描边，拐角零锯齿、零外溢，100%/125%/150%/200% 下四边与四角
+    均匀锐利且不会被奇数列宽高控件的剪裁区切掉半格。
     """
     frame = QRectF(rect)
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    is_custom_pen = isinstance(border, QPen) and border.style() != Qt.PenStyle.SolidLine
+    if radius > 0.0 and not is_custom_pen:
+        outer, ratio = _snapped_surface_rect(painter, frame)
+        r = min(float(radius), outer.width() / 2.0, outer.height() / 2.0)
+        if fill is not None:
+            fill_path = QPainterPath()
+            fill_path.addRoundedRect(outer, r, r)
+            painter.fillPath(fill_path, paint_color(fill))
+        if border is not None:
+            d = float(width) / ratio
+            inner = outer.adjusted(d, d, -d, -d)
+            r_inner = max(0.0, r - d)
+            ring = QPainterPath()
+            ring.setFillRule(Qt.FillRule.OddEvenFill)
+            ring.addRoundedRect(outer, r, r)
+            if inner.width() > 0.0 and inner.height() > 0.0:
+                ring.addRoundedRect(inner, r_inner, r_inner)
+            brush = border.brush() if isinstance(border, QPen) else paint_color(border)
+            painter.fillPath(ring, brush)
+        painter.restore()
+        return
+
     if fill is not None:
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(paint_color(fill))
-        painter.drawRoundedRect(inside_stroke_rect(painter, frame, 0.0), radius, radius)
+        fill_rect = _snapped_surface_rect(painter, frame)[0] if (frame.left() == 0.0 and frame.top() == 0.0) else inside_stroke_rect(painter, frame, 0.0)
+        painter.drawRoundedRect(fill_rect, radius, radius)
     if border is not None:
         pen = border if isinstance(border, QPen) else outline_pen(paint_color(border))
-        path = inside_stroke_rect(painter, frame, width)
-        inner_radius = max(0.0, radius - width / 2)
+        if frame.left() == 0.0 and frame.top() == 0.0:
+            outer, ratio = _snapped_surface_rect(painter, frame)
+            half = float(width) / 2.0 / ratio
+            path = outer.adjusted(half, half, -half, -half)
+        else:
+            path = inside_stroke_rect(painter, frame, width)
+        inner_radius = max(0.0, radius - width / 2 / _device_ratio(painter))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(pen)
         painter.drawRoundedRect(path, inner_radius, inner_radius)
@@ -1217,7 +1262,7 @@ def _substitute_light_tokens_cached(text: str) -> str:
 
 @lru_cache(maxsize=1024)
 def _css_cached(dark: bool, animation_theme: bool, text: str) -> str:
-    palette = (ANIMATION_TOKENS if animation_theme else DESIGN_TOKENS)[DARK if dark else LIGHT]
+    palette = (_ANIMATION_PALETTES if animation_theme else DESIGN_TOKENS)[DARK if dark else LIGHT]
     if not dark:
         return _substitute_tokens(text, palette)
 
@@ -1475,22 +1520,61 @@ def _refresh_widgets_inner(root, *, yield_ms, update_widgets, QApplication, QWid
             # 只放行定时器/绘制，不吃鼠标键盘：拖动中的输入不会被这次重排打断。
             QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
             slice_start = perf_counter()
-    # Settings use their own explicit light/dark palette, rather than the
-    # wallpaper-oriented color conversion used by the chat surfaces.
-    from codepulse.desktop.settings.desktop_settings_style import ROOT_PROPERTY, refresh_surface
-    for widget in widgets:
-        if isValid(widget) and widget.property(ROOT_PROPERTY):
-            refresh_surface(widget)
+    for prop_name, refresh_fn in _surface_refreshers:
+        for widget in widgets:
+            if isValid(widget) and widget.property(prop_name):
+                refresh_fn(widget)
     from codepulse.desktop.theme.desktop_tooltip import refresh_tooltip_theme
     refresh_tooltip_theme()
 
 
+_surface_refreshers: list[tuple[str, object]] = []
+
+
+def register_surface_refresher(prop_name: str, refresher) -> None:
+    """Register an explicit root property refresher without importing higher UI layers."""
+    entry = (prop_name, refresher)
+    if entry not in _surface_refreshers:
+        _surface_refreshers.append(entry)
+
+
+def _settings_palette(t, *, card="sheet"):
+    roles = {"page":"canvas", "shell":"canvas", "nav":"canvas", "panel":"sheet",
+             "panel_end":"sheet", "field":"sheet", "border":"border", "soft":"hairline",
+             "text":"ink", "muted":"muted", "sub":"ink_soft", "accent":"accent",
+             "accent_end":"accent_strong", "focus":"focus", "selected":"selected", "hover":"hover",
+             "text_selection":"text_selection", "text_selection_ink":"text_selection_ink",
+             "primary_ink":"accent_ink", "checked":"checked", "checked_ink":"checked_ink",
+             "preview":"sheet_alt", "preview_end":"field",
+             "preview_border":"border_strong", "success":"positive", "success_bg":"positive_soft",
+             "disabled":"faint", "mono":"muted", "danger":"danger", "danger_bg":"danger_soft",
+             "line":"line", "line_strong":"line_strong", "live":"live",
+             "danger_ink":"danger_ink", "wash":"wash",
+             "border_strong":"border_strong",
+             "faint":"faint", "ink_soft":"ink_soft", "ink":"ink",
+             "positive":"positive", "warning":"warning", "warning_soft":"warning_soft",
+             "accent_soft":"accent_soft", "sheet":"sheet",
+             "card":card}
+    return {role:t[token] for role, token in roles.items()}
+
+
+LIGHT_PALETTE = _settings_palette(DESIGN_TOKENS[LIGHT], card="wash")
+DARK_PALETTE = _settings_palette(DESIGN_TOKENS[DARK])
+
+
+def settings_palette():
+    if animation_enabled():
+        return _settings_palette(tokens(), card="sheet" if is_dark() else "wash")
+    return DARK_PALETTE if is_dark() else LIGHT_PALETTE
+
+
 __all__ = [
-    "DARK", "DEFAULT_THEME", "DESIGN_TOKENS", "LIGHT", "LIGHT_ISLAND_PROPERTY",
-    "SYSTEM", "THEME_CHOICES", "accent", "apply_stylesheet", "color", "css",
+    "DARK", "DARK_PALETTE", "DEFAULT_THEME", "DESIGN_TOKENS", "LIGHT", "LIGHT_ISLAND_PROPERTY",
+    "LIGHT_PALETTE", "SYSTEM", "THEME_CHOICES", "accent", "apply_stylesheet", "color", "css",
     "current", "is_dark", "make_light_island", "paint_sidebar_row_background",
     "paint_switch", "paint_outline", "paint_surface",
-    "refresh_widgets", "resolve", "set_theme", "style_widget", "ThemeSlicer",
+    "refresh_widgets", "register_surface_refresher", "resolve", "set_theme", "settings_palette",
+    "style_widget", "ThemeSlicer",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
     "ANIMATION_TOKENS", "animation_enabled", "set_animation_theme",
     "animation_surface_color", "paint_animation_surface",

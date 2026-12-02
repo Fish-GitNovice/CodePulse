@@ -237,9 +237,9 @@ def _legacy_json_beside(archive: Path, session_id: str) -> Path | None:
 
 def _title_metadata_path(cwd: str | Path, session_id: str) -> Path:
     """JSONL sessions keep their editable title beside the append-only log."""
-    directory = sessions_dir(str(cwd)).resolve()
-    path = get_session_file_path(cwd, session_id).with_name("metadata.json")
-    if not path.resolve().is_relative_to(directory):
+    session_file = get_session_file_path(cwd, session_id)
+    path = session_file.with_name("metadata.json")
+    if path.is_symlink() and not path.resolve().is_relative_to(session_file.parent):
         raise ValueError("会话路径超出项目范围")
     return path
 
@@ -322,6 +322,7 @@ class Writer:
         stats = _read_stats(self.path.parent)
         self._recorded_usage = _valid_usage(stats.get("usage"))
         self._recorded_compactions = _valid_count(stats.get("compactions")) or 0
+        self._recorded_last_input = _valid_count(stats.get("last_input"))
         self._timestamp_floor = stored.updated_at if stored is not None else 0.0
         self._recorded_model = stored.model if stored is not None else ""
         self._recorded_provider = stored.provider if stored is not None else ""
@@ -404,22 +405,26 @@ class Writer:
             return  # 统计写不进去不该影响对话本身。
         self._recorded_compactions = clean
 
-    def save_stats(self, *, usage=None, compactions=None) -> None:
-        """一次原子写同时更新用量与压缩次数，避免两次读盘与两次 fsync。"""
+    def save_stats(self, *, usage=None, compactions=None, last_input=None) -> None:
+        """一次原子写同时更新用量、最近单步非缓存输入与压缩次数，避免多次读盘与 fsync。"""
         clean_usage = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None) if usage is not None else None
         clean_comp = _valid_count(compactions) if compactions is not None else None
+        clean_last = _valid_count(last_input) if last_input is not None else None
         write_u = clean_usage if (clean_usage is not None and clean_usage != self._recorded_usage) else None
         write_c = clean_comp if (clean_comp is not None and clean_comp != self._recorded_compactions) else None
-        if write_u is None and write_c is None:
+        write_l = clean_last if (clean_last is not None and clean_last != getattr(self, "_recorded_last_input", None)) else None
+        if write_u is None and write_c is None and write_l is None:
             return
         try:
-            _write_stats(self.path.parent, usage=write_u, compactions=write_c)
+            _write_stats(self.path.parent, usage=write_u, compactions=write_c, last_input=write_l)
         except OSError:
             return
         if write_u is not None:
             self._recorded_usage = write_u
         if write_c is not None:
             self._recorded_compactions = write_c
+        if write_l is not None:
+            self._recorded_last_input = write_l
 
     def mark_created(self):
         """Keep a deliberately created empty chat visible without fake messages."""
@@ -845,6 +850,11 @@ def read_compactions(directory: str | Path) -> int:
     return value if value is not None else 0
 
 
+def read_last_input(directory: str | Path) -> int | None:
+    """读会话目录记着的最近单步非缓存输入 token；缺失或非法返回 None。"""
+    return _valid_count(_read_stats(directory).get("last_input"))
+
+
 def write_usage(directory: str | Path, usage) -> None:
     """把累计用量写进旁挂文件（原子替换，读者永远看到完整 JSON）。"""
     clean = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None)
@@ -868,7 +878,7 @@ def _read_stats(directory: str | Path) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def _write_stats(directory: str | Path, *, usage=None, compactions=None) -> None:
+def _write_stats(directory: str | Path, *, usage=None, compactions=None, last_input=None) -> None:
     """合并写：只改调用方给的字段，其余保留。
 
     用量与压缩次数落在同一个旁挂文件里，各自独立更新。直接覆盖写会让「记用量」
@@ -880,6 +890,8 @@ def _write_stats(directory: str | Path, *, usage=None, compactions=None) -> None
         payload["usage"] = list(usage)
     if compactions is not None:
         payload["compactions"] = compactions
+    if last_input is not None:
+        payload["last_input"] = last_input
     atomic_write(Path(directory) / USAGE_FILE_NAME,
                  json.dumps(payload, ensure_ascii=False) + "\n")
 
@@ -1008,7 +1020,8 @@ def save_session(
     if store is not None:
         try:
             file_size = jsonl_path.stat().st_size
-            replay = _ArchiveReplay(keep_messages=False)
+            replay = _ArchiveReplay(keep_messages=True)
+            replay.messages = list(messages)
             replay.count = len(messages)
             replay.last_valid = len(messages)
             replay.saved_title = meta.title
@@ -1217,8 +1230,12 @@ def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
     meta, conversation = _read_session_archive(jsonl_path, path, session_id)
     # 累计用量是旁挂文件：老会话没有就保持 0，界面按「暂无缓存统计」处理。
     # 用 jsonl 的目录而不是旧版 `<id>.json` 的父目录——后者是 sessions 根。
-    conversation.usage = read_usage(jsonl_path.parent)
-    conversation.compactions = read_compactions(jsonl_path.parent)
+    stats = _read_stats(jsonl_path.parent)
+    usage = _valid_usage(stats.get("usage"))
+    conversation.usage = usage if usage is not None else (0, 0, 0, 0)
+    compactions = _valid_count(stats.get("compactions"))
+    conversation.compactions = compactions if compactions is not None else 0
+    conversation.last_input_tokens = _valid_count(stats.get("last_input"))
     return meta, conversation
 
 
@@ -1495,9 +1512,11 @@ _LAST_META_LIMIT = 4096
 
 
 def _remember_meta(cwd: str, session_id: str, meta: SessionMeta) -> SessionMeta:
-    if len(_LAST_META) >= _LAST_META_LIMIT:
-        _LAST_META.clear()
-    _LAST_META[(str(cwd), session_id)] = meta
+    key = (str(cwd), session_id)
+    _LAST_META.pop(key, None)
+    _LAST_META[key] = meta
+    while len(_LAST_META) > _LAST_META_LIMIT:
+        _LAST_META.pop(next(iter(_LAST_META)))
     return meta
 
 

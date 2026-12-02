@@ -24,7 +24,12 @@ from codepulse.agent_events import ToolPhase
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from codepulse.editstat import EDIT_TOOLS, edit_stats
-from codepulse.failure_visibility import failure_presentation, failure_state, recovered_tool_failures
+from codepulse.failure_visibility import (
+    failure_presentation,
+    failure_state,
+    recovered_tool_failures,
+    resolved_nonzero_run_retries,
+)
 from codepulse.desktop.desktop_tools import code_reason, failure_reason, quiet_tool_activity, tool_activity_title, tool_display, tool_icon, tool_summary
 from codepulse.toolnames import canonical_tool_name
 from codepulse.desktop.workspace.desktop_diff import DiffStatsLabel
@@ -33,7 +38,7 @@ from codepulse.desktop.workspace.desktop_tables import paint_tables, reflow_tabl
 from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
 from codepulse.desktop.chat.desktop_stream import MarkdownStream, ReasoningMarkdown, StreamRenderer, regular_process_text
 from codepulse.desktop.theme.desktop_scrollbars import ReasoningScrollBar, RevealScrollBar, reveal_scrollbar_style
-from codepulse.stream_widgets import PhaseBar, TurnFailureCard, span_text
+from codepulse.desktop.chat.desktop_stream_widgets import PhaseBar, TurnFailureCard, span_text
 from codepulse.stream_markdown import PlainLabelStream, fence_blocks, plain_response_labels
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.chat import desktop_scrim
@@ -836,14 +841,29 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         )
         cached = getattr(self, '_inline_pill_geom_cache', None)
         if cached is not None and cached[0] == cache_key:
-            entries = cached[1]
+            span_cache = cached[1]
         else:
-            entries = []
-            cursor = QTextCursor(document)
-            for begin, end in self._inline_codes:
+            span_cache = {}
+            self._inline_pill_geom_cache = (cache_key, span_cache)
+        off_y = offset.y()
+        doc_layout = document.documentLayout()
+        cursor = None
+        band_top = clip_top - off_y - 32.0
+        band_bottom = clip_bottom - off_y + 32.0
+        for key in self._inline_codes:
+            entry = span_cache.get(key)
+            if entry is None:
+                begin, end = key
                 block = document.findBlock(begin)
                 if not block.isValid():
+                    span_cache[key] = ()
                     continue
+                block_rect = doc_layout.blockBoundingRect(block)
+                # 仅计算与当前绘制裁切带相交的段落，流式长文不再每帧全量排版所有药丸。
+                if block_rect.bottom() < band_top or block_rect.top() > band_bottom:
+                    continue
+                if cursor is None:
+                    cursor = QTextCursor(document)
                 cursor.setPosition(begin)
                 in_table = cursor.currentTable() is not None
                 cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
@@ -853,17 +873,21 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                     begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=not in_table
                 )
                 if not rects:
+                    span_cache[key] = ()
                     continue
                 min_y = min(r.top() for r in rects)
                 max_y = max(r.bottom() for r in rects)
-                entries.append((min_y, max_y, is_accent, tuple(rects)))
-            self._inline_pill_geom_cache = (cache_key, entries)
-        off_y = offset.y()
-        for min_y, max_y, is_accent, rects in entries:
+                entry = (min_y, max_y, is_accent, in_table, tuple(rects))
+                span_cache[key] = entry
+            if not entry:
+                continue
+            min_y, max_y, is_accent, in_table, rects = entry
             if max_y + off_y < clip_top:
                 continue
             if min_y + off_y > clip_bottom:
-                break
+                if not in_table:
+                    break
+                continue
             fill, stroke = ((accent_fill, accent_stroke) if is_accent
                             else (neutral_fill, neutral_stroke))
             last_idx = len(rects) - 1
@@ -1065,6 +1089,7 @@ class RowTitle(ContentHitButton):
         self.opened = False
         self._inline_suffix = False
         self.file_path = ""
+        self.hover_path = ""
         self._file_pressed = False
         self.suffix = None
         # Set font metrics and compact row height together after global scaling.
@@ -1119,6 +1144,10 @@ class RowTitle(ContentHitButton):
         self._fit_inline_suffix()
         self._sync_tooltip()
         self.update()
+
+    def set_hover_path(self, path):
+        self.hover_path = path or ""
+        self._sync_tooltip()
 
     def set_suffix(self, label):
         self.suffix = label
@@ -1201,17 +1230,22 @@ class RowTitle(ContentHitButton):
 
     def _sync_tooltip(self):
         # Fully visible labels already explain themselves. Only elided content
-        # needs a preview; the full command stays in the click-to-open details.
+        # or file-backed rows need a full-path preview; the full command stays in details.
         from codepulse.desktop.theme.desktop_tooltip import TIP_MAX_WIDTH, TOOLTIP_FONT_SIZE, wrap_tip_text
         shown = self._text_layout()[3]
         verb_clipped = self._shown_verb() != self.verb
         clipped = verb_clipped or shown != self.arguments
         text = ""
-        if self.file_path:
+        if verb_clipped and not self.opened:
+            width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 24, self.width()))
+            text = wrap_tip_text(self.verb, ui.ui_font(TOOLTIP_FONT_SIZE), width, max_lines=2)
+        elif self.file_path:
             text = self.file_path
+        elif self.hover_path and not self.opened:
+            text = self.hover_path
         elif clipped and not self.opened:
-            width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 18, self.width()))
-            text = wrap_tip_text(self.verb if verb_clipped else self.arguments, ui.ui_font(TOOLTIP_FONT_SIZE), width, max_lines=2)
+            width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 24, self.width()))
+            text = wrap_tip_text(self.arguments, ui.ui_font(TOOLTIP_FONT_SIZE), width, max_lines=2)
         self.setToolTip(text)
 
     def resizeEvent(self, event):
@@ -1483,19 +1517,39 @@ def aggregated_phrase(names) -> str:
     return f'另有 {pending}' if pending else ''
 
 
-def pending_phrase(kept, folded) -> str:
-    """摘要末尾那句"没做完"的计数（不带「另有」，由调用方拼）。
+_INTERRUPTED_CODES = frozenset({'user_steering_interrupted', 'user_steering_pending'})
+_PENDING_STATUSES = frozenset({'not_applied', 'waiting', 'stopped'})
 
-    逐条保留的失败也在这里报一句：摘要不再谎称"创建了文件"，但用户得知道
-    这一轮有一件没成——细节仍在过程区那一行里。
+
+def _failure_entry(item) -> tuple[str, str, str]:
+    if isinstance(item, tuple):
+        return canonical_tool_name(item[0]), item[1], item[2]
+    return canonical_tool_name(item), '', ''
+
+
+def pending_phrase(kept, folded) -> str:
+    """摘要末尾那句未成项的计数（不带「另有」，由调用方拼）。
+
+    仅真正被中断/未执行的步骤才称「未完成」；已运行结束但失败或返回非零退出码的
+    操作统一标为「未成功」（同一类动作可点名时直接点出命令/网页），避免与顶部
+    「已完成」语义矛盾。
     """
-    if kept:
-        return f'{len(kept) + len(folded)} 项未完成'
-    if not folded:
+    kept_items = [_failure_entry(item) for item in kept]
+    folded_items = [_failure_entry(item) for item in folded]
+    items = [*kept_items, *folded_items]
+    if not items:
         return ''
-    if all(canonical_tool_name(name) == 'web_fetch' for name in folded):
-        return f'{len(folded)} 个网页未读取'
-    return f'{len(folded)} 项未成功'
+    total = len(items)
+    if kept_items and all(
+        code in _INTERRUPTED_CODES or status in _PENDING_STATUSES
+        for _, code, status in kept_items
+    ):
+        return f'{total} 项未完成'
+    if all(name == 'web_fetch' for name, _, _ in items):
+        return f'{total} 个网页未读取'
+    if all(name == 'run' for name, _, _ in items):
+        return f'{total} 次命令未成功'
+    return f'{total} 项未成功'
 
 
 _PULSING_TOOL_GLYPHS = weakref.WeakSet()
@@ -1626,6 +1680,7 @@ class ToolRecord(QFrame):
         self.failed = False
         self.quiet_failure = False
         self._recovered_failure = False
+        self._resolved_retry = False
         # 本段被插话切断时置真：结果会跟在下一条消息里，这里不再冒充「正在执行」。
         self._frozen = False
         self.result = None
@@ -1813,7 +1868,10 @@ class ToolRecord(QFrame):
         # Tool state changes here; RowTitle handles clipping on resize itself.
         # Rebuilding this row on every divider move repolishes all tool icons.
         symbol = tool_icon(self.name)
-        self.dot.set_symbol(symbol, 'danger' if self.failed and not self.quiet_failure else 'activity_ink')
+        self.dot.set_symbol(
+            symbol,
+            'danger' if self.failed and not self.quiet_failure and not self._resolved_retry else 'activity_ink',
+        )
         # 执行中让图标自己呼吸，替代原来"一行蓝点 + 静态图标"的双重状态提示。
         # 被切断的段落（seal）不再呼吸：它已经交出去了，动画留在原地就是假活。
         self.dot.set_pulsing(self.state in {"requested", "start", "waiting"} and not self._frozen)
@@ -1821,17 +1879,23 @@ class ToolRecord(QFrame):
         reason = self.failure_reason()
         title = tool_activity_title(self.name, self.state, reason)
         summary = self.summary()
+        raw_path = str(self.arguments.get('path') or self.arguments.get('file_path') or '')
         file_path = str(self.arguments.get('path') or '') if self.name in EDIT_TOOLS else ''
+        hover_path = (
+            raw_path
+            if (file_path or (self.name in {'read', 'validate_file', 'read_media'} and raw_path and raw_path != summary))
+            else ''
+        )
         if file_path:
             summary = file_path.replace('\\', '/').rsplit('/', 1)[-1]
         if self.name in EDIT_TOOLS and self.state == 'end' and self.toggle.isChecked():
-            title, summary, file_path = '已编辑的文件', '', ''
+            title, summary, file_path, hover_path = '已编辑的文件', '', '', ''
         # Keep each operation identifiable in the timeline without opening its
         # arguments: paths, queries, commands, and locations stay in the row.
         # 动作与参数分成两段画（中间不插「·」），参数由 RowTitle 自己省略。
         if hasattr(self, 'canonical_title') and tool_display(self.name)[1] == '工具':
             title, summary = self.canonical_title, ""
-            file_path = ''
+            file_path, hover_path = '', ''
             if self.state in {'failed', 'notice', 'uncertain'}:
                 title = {'failed': '执行失败', 'notice': '未完成', 'uncertain': '结果不确定'}[self.state] + ' · ' + title
             if reason:
@@ -1841,6 +1905,7 @@ class ToolRecord(QFrame):
             if self.result is not None and self.result.code == 'timeout':
                 title += ' · 可缩小目录继续查找'
             # Preserve diagnostics in expandable details, not a red error banner.
+        self.toggle.set_hover_path(hover_path)
         self.toggle.set_file_path(file_path)
         self.toggle.set_row(title, summary, self.toggle.isChecked())
         self.toggle.setAccessibleName(title+(" · "+summary if summary else ""))
@@ -2502,6 +2567,52 @@ class ActivityPanel(QWidget):
     def ensure_history_details(self):
         if self._deferred_stream is not None:
             self._deferred_stream.materialize_history()
+            self._sync_turn_resolutions()
+
+    def _turn_segments(self):
+        owner = getattr(self, '_stream_owner', None)
+        if owner is None:
+            return (self,)
+        head = owner.turn_head or owner
+        sections = []
+        for seg in (head, *head.turn_segments):
+            activity = getattr(seg, 'activity', None)
+            if activity is not None and activity not in sections:
+                sections.append(activity)
+        return tuple(sections) if sections else (self,)
+
+    def _turn_attempts(self):
+        attempts = []
+        for activity in self._turn_segments():
+            if activity._deferred_stream is not None:
+                attempts.extend(activity._deferred_stream.native_tools.values())
+            else:
+                attempts.extend(activity._records.values())
+        return tuple(attempts)
+
+    def _sync_turn_resolutions(self):
+        segments = self._turn_segments()
+        if not any(seg._has_error_records for seg in segments):
+            return
+        turn_attempts = self._turn_attempts()
+        recovered = recovered_tool_failures(turn_attempts)
+        resolved_runs = resolved_nonzero_run_retries(turn_attempts)
+        for seg in segments:
+            if seg._deferred_stream is not None:
+                if seg is not self:
+                    seg._refresh_summary(not seg.process_content.isHidden())
+                continue
+            changed = False
+            for previous in seg._records.values():
+                hidden = previous.tool_id in recovered
+                resolved = previous.tool_id in resolved_runs
+                if previous._recovered_failure != hidden or previous._resolved_retry != resolved:
+                    previous._recovered_failure = hidden
+                    previous._resolved_retry = resolved
+                    previous._render_title()
+                    changed = True
+            if changed and seg is not self:
+                seg._refresh_summary(not seg.process_content.isHidden())
 
     def _history_tool_names(self):
         """摘要只报**有效**操作。
@@ -2522,25 +2633,34 @@ class ActivityPanel(QWidget):
                 if not record.failed and not record._recovered_failure
                 and not quiet_tool_activity(record.name, record.arguments, record.state, failed=record.failed)]
 
-    def _failure_rows(self):
-        """本轮失败行的两本账：(逐条保留的, 折成计数的)，都是工具名列表。
+    def _failure_rows(self, *, include_resolved_runs: bool = False):
+        """本轮失败行的两本账：(逐条保留的, 折成计数的)，每项为 `(工具名, 错误码, 执行状态)`。
 
-        摘要只报有效操作，但"逐条保留的失败"确实占着一行——入口得留着，否则
-        一个只失败了的回合会把过程区整块藏掉，用户再也看不到原因。
+        摘要只报有效操作，但逐条保留的失败仍占一行——入口得留着，否则一个只失败了的
+        回合会把过程区整块藏掉，用户再也看不到原因；不过同参数重跑已通过的 `run`
+        只保留明细行用于审计，不再在折叠摘要里重复报警。
         """
         kept, folded = [], []
+        turn_attempts = self._turn_attempts()
         if self._deferred_stream is not None:
-            recovered = recovered_tool_failures(self._deferred_stream.native_tools.values())
+            recovered = recovered_tool_failures(turn_attempts)
+            resolved_runs = set() if include_resolved_runs else resolved_nonzero_run_retries(turn_attempts)
             for event in self._deferred_stream.native_tools.values():
-                if (event.tool_id in recovered or event.result is None or not event.result.is_error
+                if (event.tool_id in recovered or event.tool_id in resolved_runs
+                        or event.result is None or not event.result.is_error
                         or quiet_tool_activity(event.name, event.arguments, event.phase.value, failed=True)):
                     continue
-                (folded if aggregates_failure(event) else kept).append(event.name)
+                entry = (event.name, event.result.code, getattr(event, 'execution_status', ''))
+                (folded if aggregates_failure(event) else kept).append(entry)
             return kept, folded
+        resolved_runs = set() if include_resolved_runs else resolved_nonzero_run_retries(turn_attempts)
         for record in self._records.values():
-            if not record.failed or record._recovered_failure or record._quiet_activity:
+            if (not record.failed or record._recovered_failure or record._quiet_activity
+                    or record.tool_id in resolved_runs):
                 continue
-            (folded if record._aggregated else kept).append(record.name)
+            code = record.result.code if record.result is not None else ''
+            entry = (record.name, code, record.execution_status)
+            (folded if record._aggregated else kept).append(entry)
         return kept, folded
 
     def _trial_failures(self):
@@ -2810,7 +2930,7 @@ class ActivityPanel(QWidget):
             deferred_details = any(block.kind == 'thinking' and block.buf
                                    or block.kind == 'text' and i < last_tool and block.buf
                                    for i, block in enumerate(blocks))
-        kept, folded = self._failure_rows()
+        kept, folded = self._failure_rows(include_resolved_runs=True)
         return bool(deferred_details or names or self._reasoning or self._runs or self.notices
                     or kept or folded)
 
@@ -3141,13 +3261,8 @@ class ActivityPanel(QWidget):
         owner = getattr(self, '_stream_owner', None)
         if owner is not None and owner.suppress_footer:
             self.phase_label.setVisible(False)
-        if event.phase == ToolPhase.END and event.result is not None and self._has_error_records:
-            recovered = recovered_tool_failures(self._records.values())
-            for previous in self._records.values():
-                hidden = previous.tool_id in recovered
-                if previous._recovered_failure != hidden:
-                    previous._recovered_failure = hidden
-                    previous._render_title()
+        if event.phase == ToolPhase.END and event.result is not None:
+            self._sync_turn_resolutions()
         self._observe_image_views(event, record)
         if self.running:
             self.process_content.show()
@@ -3540,19 +3655,19 @@ class ImageThumbnail(QPushButton):
     def paintEvent(self, event):
         if self._pixmap.isNull():
             return
-        target = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        # 居中裁切：短边铺满方块，长边两侧裁掉，不留空白。
-        src = QRectF(self._pixmap.rect())
-        side_ratio = target.width() / target.height()
-        if src.width() / src.height() > side_ratio:
-            w = src.height() * side_ratio
-            src = QRectF(src.x() + (src.width() - w) / 2, src.y(), w, src.height())
-        else:
-            h = src.width() / side_ratio
-            src = QRectF(src.x(), src.y() + (src.height() - h) / 2, src.width(), h)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            target = theme.inside_stroke_rect(painter, self.rect(), 0.0)
+            # 居中裁切：短边铺满方块，长边两侧裁掉，不留空白。
+            src = QRectF(self._pixmap.rect())
+            side_ratio = target.width() / max(1.0, target.height())
+            if src.width() / max(1.0, src.height()) > side_ratio:
+                w = src.height() * side_ratio
+                src = QRectF(src.x() + (src.width() - w) / 2, src.y(), w, src.height())
+            else:
+                h = src.width() / side_ratio
+                src = QRectF(src.x(), src.y() + (src.height() - h) / 2, src.width(), h)
             path = QPainterPath()
             path.addRoundedRect(target, self.RADIUS, self.RADIUS)
             painter.save()
@@ -3561,9 +3676,7 @@ class ImageThumbnail(QPushButton):
             if self.underMouse():
                 painter.fillRect(target, QColor(255, 255, 255, 18) if theme.is_dark() else QColor(0, 0, 0, 14))
             painter.restore()
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(theme.token_color("border"), 1))
-            painter.drawPath(path)
+            theme.paint_outline(painter, self.rect(), self.RADIUS, "border")
 
     def enterEvent(self, event):
         self.update()
@@ -5391,6 +5504,7 @@ class ChatTranscript(QScrollArea):
         self.content.setProperty('_codepulseDeferredTheme', True)
         self.content._typography_visible_children = lambda: list(self._visible_messages())
         self._appearance_slice_queue = None
+        self._appearance_clean_key = None
         self._appearance_slice_timer = QTimer(self)
         self._appearance_slice_timer.setSingleShot(True)
         self._appearance_slice_timer.setInterval(0)
@@ -5476,22 +5590,29 @@ class ChatTranscript(QScrollArea):
             return
         if slicer is None and theme.is_restyle_active():
             return
+        signature = message_appearance_signature(self.appearance)
+        scale = typography.ui_scale()
+        clean_key = (signature, scale)
+        if not smooth and self._appearance_slice_queue is None and self._appearance_clean_key == clean_key:
+            return
         self._syncing_appearance = True
         try:
-            signature = message_appearance_signature(self.appearance)
-            scale = typography.ui_scale()
             scaling = scaling_controller()
             # 进行中的一轮里，当前流式消息往往是最长的那条：逐条重贴照旧同步会
             # 把事件循环又独占十几到几十毫秒（见 `theme.refresh_widgets` 的
             # `yield_ms`）。主题切换期间（调用方传 smooth）逐条之间也 tick 一下
             # 切片阀——那把阀是整条重贴链（窗口 → 消息）共用的 8ms 节拍。
             yield_ms = 4 if smooth else None
+            seen = 0
             for message in self._visible_messages():
+                seen += 1
                 if self._apply_message_appearance(
                         message, self.appearance, None, scale=scale, scaling=scaling,
                         signature=signature, full=True, yield_ms=yield_ms):
                     if slicer is not None:
                         slicer.tick()
+            if not smooth and self._appearance_slice_queue is None and seen >= len(self.messages):
+                self._appearance_clean_key = clean_key
         finally:
             self._syncing_appearance = False
 
@@ -5992,6 +6113,7 @@ class ChatTranscript(QScrollArea):
             self.setUpdatesEnabled(False)
         self._restore_depth += 1
         resizable = self.widgetResizable()
+        restored_resizable = False
         if resizable:
             self.setWidgetResizable(False)
         try:
@@ -6001,24 +6123,24 @@ class ChatTranscript(QScrollArea):
                 transient = self._live_resize and not explicit_anchor
                 self._relayout_rows(force=explicit_anchor, changed=changed,
                                     transient=transient)
-                if following:
-                    self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
-                else:
-                    self._restore_reading_anchor(anchor)
-                # 拖动变宽时行高缩短、滚动条回退，可能把上方原本冻结的离屏行露进视口；
-                # 补一次过渡重排把新露出的行解冻到当前宽度，避免当帧画出旧宽或错位气泡。
                 if transient:
                     available = max(150, self.viewport().width())
                     if any(getattr(m, '_live_frozen', False) or m._available_width != available
                            for m in self._visible_messages()):
                         self._relayout_rows(changed=(), transient=True)
-                        if following:
-                            self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
-                        else:
-                            self._restore_reading_anchor(anchor)
+                # Re-enable widgetResizable BEFORE committing scroll position so
+                # QScrollArea applies sizeHint()-driven content height while updates
+                # remain paused and bar.maximum()/anchor offsets match final geometry.
+                if resizable:
+                    self.setWidgetResizable(True)
+                    restored_resizable = True
+                if following:
+                    self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                else:
+                    self._restore_reading_anchor(anchor)
                 self.follow_bottom = following
             finally:
-                if resizable:
+                if resizable and not restored_resizable:
                     self.setWidgetResizable(True)
                 self._restore_depth -= 1
                 self._update_edge_fade()
@@ -6158,6 +6280,8 @@ class ChatTranscript(QScrollArea):
         # 先落外观还有一个好处——正文从一开始就按用户字号排版，不用事后重排。
         if self.appearance is not None:
             message.apply_appearance(self.appearance)
+        if self.appearance is None or self._restore_depth > 0:
+            self._appearance_clean_key = None
         message.append(text)
         if not message.defer_width:
             message.set_width(max(150, self.viewport().width()))
@@ -6304,6 +6428,7 @@ class ChatTranscript(QScrollArea):
             self._appearance_slice_timer.start(0)
         else:
             self._appearance_slice_queue = None
+            self._appearance_clean_key = (signature, scale)
             self._schedule_scroll()
 
     def apply_appearance(self, preferences, fields=None, *, live=False, smooth=False,
@@ -6330,6 +6455,7 @@ class ChatTranscript(QScrollArea):
         touches_messages = fields is None or bool(fields & MESSAGE_APPEARANCE_FIELDS)
         if live or touches_messages:
             self._cancel_appearance_slice()
+            self._appearance_clean_key = None
         self.viewport().invalidate_ground()
         if full:
             self._apply_layout()
@@ -6349,10 +6475,11 @@ class ChatTranscript(QScrollArea):
                 msg_fields = None if full else fields
                 top = self.window()
                 if not self.messages:
-                    pass
+                    self._appearance_clean_key = (message_appearance_signature(preferences), typography.ui_scale())
                 elif (top is not None and not top.isVisible()) or len(self.messages) <= 4:
                     # 少量消息或无头测试：直接同步落完，即时可读且没有额外定时器开销。
                     self._apply_messages_held(self.messages, preferences, msg_fields)
+                    self._appearance_clean_key = (message_appearance_signature(preferences), typography.ui_scale())
                 elif self.isVisible():
                     visible = list(self._visible_messages())
                     self._apply_messages_held(visible, preferences, msg_fields)
@@ -6360,9 +6487,12 @@ class ChatTranscript(QScrollArea):
                     remaining = [m for m in self.messages if m not in visible_set]
                     if len(remaining) <= 4:
                         self._apply_messages_held(remaining, preferences, msg_fields)
+                        self._appearance_clean_key = (message_appearance_signature(preferences), typography.ui_scale())
                     elif remaining:
                         self._appearance_slice_queue = (preferences, msg_fields, remaining, 0)
                         self._appearance_slice_timer.start(0)
+                    else:
+                        self._appearance_clean_key = (message_appearance_signature(preferences), typography.ui_scale())
                 else:
                     # 对话区被设置页盖住时不再在点击那一帧同步重排整段长对话：
                     # 改成 8ms 分片在事件循环空闲时补齐，切回对话时 showEvent 优先补可见行。
@@ -6453,6 +6583,7 @@ class ChatTranscript(QScrollArea):
 
     def clear(self):
         self._cancel_appearance_slice()
+        self._appearance_clean_key = None
         self._wheel_scroll.stop()
         self._scroll_timer.stop()
         self._reading_position = None
@@ -6484,13 +6615,30 @@ class ChatTranscript(QScrollArea):
         bar = self.verticalScrollBar()
         value, maximum, following = bar.value(), bar.maximum(), self.follow_bottom
         # 每条行的 `setParent` 要 ~30ms，几乎全在重挂载引发的逐控件
-        # Polish/StyleChange 上（一页 40 条 ≈ 1.2s）。字号缩放控制器本来就有
-        # 挂起机制，整页补一遍远便宜于逐事件走：挂起再放，样式与字号结果一致。
+        # Polish/StyleChange 上（一页 40 条 ≈ 1.2s）。字号缩放控制器与全局
+        # tooltip/app 过滤器在此期间挂起，收尾再统一同步。
+        self._appearance_clean_key = None
         scaling = scaling_controller()
         if scaling is not None:
             scaling.hold()
+        from codepulse.desktop.theme import desktop_tooltip as tooltip_mod
+        tooltip_mod.suspend_tooltip_filter()
+        candidate_win = self.window()
+        host_window = (
+            candidate_win
+            if candidate_win is not None and callable(getattr(candidate_win, "suspend_app_filter", None))
+            else None
+        )
+        if host_window is not None:
+            host_window.suspend_app_filter()
         self._restore_depth += 1
         self.setUpdatesEnabled(False)
+        content_updates = self.content.updatesEnabled()
+        if content_updates:
+            self.content.setUpdatesEnabled(False)
+        rows_was_enabled = self.rows.isEnabled()
+        if rows_was_enabled:
+            self.rows.setEnabled(False)
         try:
             for message in self.messages[:replace_leading]:
                 self.rows.removeWidget(message)
@@ -6521,6 +6669,9 @@ class ChatTranscript(QScrollArea):
                 self.current = self.messages[-1] if self.messages else None
             prefix.messages.clear()
             prefix.current = None
+            if rows_was_enabled:
+                self.rows.setEnabled(True)
+                rows_was_enabled = False
             # Only the inserted page needs measuring. The already-loaded rows
             # keep valid height hints, and this runs while the reader is still
             # scrolling upward — re-invalidating hundreds of them here is what
@@ -6529,7 +6680,14 @@ class ChatTranscript(QScrollArea):
             bar.setValue(bar.maximum() if following else value + bar.maximum() - maximum)
             self.follow_bottom = following
         finally:
+            if rows_was_enabled:
+                self.rows.setEnabled(True)
+            if content_updates:
+                self.content.setUpdatesEnabled(True)
             self._restore_depth -= 1
+            if host_window is not None:
+                host_window.resume_app_filter()
+            tooltip_mod.resume_tooltip_filter()
             if scaling is not None:
                 scaling.release(self.content)
             self.setUpdatesEnabled(True)

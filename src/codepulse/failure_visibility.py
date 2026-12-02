@@ -43,13 +43,13 @@ def is_visible_failure(code: str) -> bool:
 def failure_presentation(tool_name: str, code: str, execution_status: str = '') -> str:
     """这条失败在界面上该去哪：``'aggregate'`` 折成计数，``'row'`` 逐条保留。
 
-    只读尝试里的"普通失败"（来源不可达、文件不存在、策略拦截……）不单独占行；
-    权限拒绝、规则拦截、超时这类需要用户动手或说明边界的，以及任何有副作用、
-    结果不确定的调用，仍旧逐条留在过程区——那些正是"以为改了其实没改"的来源。
+    只读尝试里的"普通失败"（来源不可达、文件不存在、搜索超时、策略拦截……）不单独占行；
+    权限拒绝、规则拦截、以及任何有副作用、结果不确定的调用，仍旧逐条留在过程区——
+    那些正是"以为改了其实没改"的来源。
     """
     if execution_status == 'uncertain' or not is_read_only_trial(tool_name):
         return 'row'
-    return 'row' if is_visible_failure(code) else 'aggregate'
+    return 'aggregate' if failure_state(True, code, execution_status, tool_name=tool_name) == 'notice' else 'row'
 
 
 def failure_state(is_error: bool, code: str, execution_status: str = '', *, tool_name: str = '') -> str:
@@ -64,6 +64,31 @@ def failure_state(is_error: bool, code: str, execution_status: str = '', *, tool
     if not is_visible_failure(code):
         return 'notice'
     return 'failed'
+
+
+def _attempt_key(arguments) -> str:
+    return json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def resolved_nonzero_run_retries(attempts) -> set[str]:
+    """Identify earlier nonzero-exit ``run`` attempts whose exact command later passed.
+
+    Timeline rows stay visible so mutation boundaries remain auditable, while the
+    turn-level disclosure drops the resolved alert once a clean re-run succeeds.
+    """
+    pending: dict[str, list[str]] = {}
+    resolved: set[str] = set()
+    for attempt in attempts:
+        result = attempt.result
+        if result is None or canonical_tool_name(attempt.name) != 'run':
+            continue
+        key = _attempt_key(attempt.arguments)
+        if result.is_error:
+            if result.code == 'nonzero_exit':
+                pending.setdefault(key, []).append(attempt.tool_id)
+        elif result.code == 'ok' and key in pending:
+            resolved.update(pending.pop(key))
+    return resolved
 
 
 def recovered_tool_failures(attempts) -> set[str]:
@@ -86,7 +111,7 @@ def recovered_tool_failures(attempts) -> set[str]:
                 continue
         elif result.code != 'ok' or name not in pending:
             continue
-        key = json.dumps(attempt.arguments, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        key = _attempt_key(attempt.arguments)
         if result.is_error:
             pending.setdefault(name, {}).setdefault(key, []).append(attempt.tool_id)
         else:

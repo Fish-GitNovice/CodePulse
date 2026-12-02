@@ -1,6 +1,7 @@
 """Project registry and view snapshots, independent of either UI toolkit."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import time
 from dataclasses import dataclass, field
@@ -20,7 +21,7 @@ from ..model_scope import catalogue_path, same_path
 # 项目身份在一次运行期里不会变（换符号链接目标属于重建注册表的事），按绝对
 # 路径字符串缓存是安全的；相对路径不缓存（会跟着 cwd 变）。
 _RESOLVED_LIMIT = 512
-_resolved_cache: dict[str, Path] = {}
+_resolved_cache: OrderedDict[str, Path] = OrderedDict()
 
 
 def resolved_path(project) -> Path:
@@ -31,11 +32,12 @@ def resolved_path(project) -> Path:
     key = str(path)
     cached = _resolved_cache.get(key)
     if cached is not None:
+        _resolved_cache.move_to_end(key)
         return cached
     resolved = path.resolve()
-    if len(_resolved_cache) >= _RESOLVED_LIMIT:
-        _resolved_cache.clear()
     _resolved_cache[key] = resolved
+    while len(_resolved_cache) > _RESOLVED_LIMIT:
+        _resolved_cache.popitem(last=False)
     return resolved
 
 
@@ -48,6 +50,7 @@ class ProjectView:
     files: dict = field(default_factory=dict)
     images: dict = field(default_factory=dict)
     usage: tuple[int, int, int, int] = (0, 0, 0, 0)
+    last_input: int | None = None
 
 
 class ProjectRegistry:

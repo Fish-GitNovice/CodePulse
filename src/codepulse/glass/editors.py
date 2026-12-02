@@ -4,7 +4,7 @@ from __future__ import annotations
 import weakref
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QKeySequence, QPainter
+from PySide6.QtGui import QFontMetricsF, QKeySequence, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -25,7 +25,7 @@ class TextContextRow(QPushButton):
         super().__init__(parent)
         self.title, self.shortcut = title, shortcut
         self.setAccessibleName(title)
-        typography.set_ui_height(self, 30)
+        typography.set_ui_height(self, 25)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def paintEvent(self, event):
@@ -34,37 +34,51 @@ class TextContextRow(QPushButton):
             if self.isEnabled() and (self.underMouse() or self.hasFocus()):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 0.0), 7, 7)
-            painter.setFont(typography.text_font(typography.BODY_SIZE))
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 0.0), 6, 6)
+            painter.setFont(typography.text_font(13))
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
-            typography.draw_text_centred(painter, QRectF(12, 0, self.width() - 24, self.height()), self.title)
+            typography.draw_text_centred(painter, QRectF(9, 0, self.width() - 18, self.height()), self.title)
             if self.shortcut:
                 painter.setFont(ui.mono_font(10.5, 500))
                 painter.setPen(theme.token_color("muted" if self.isEnabled() else "faint"))
                 typography.draw_text_centred(
                     painter,
-                    QRectF(12, 0, self.width() - 24, self.height()),
+                    QRectF(9, 0, self.width() - 18, self.height()),
                     self.shortcut,
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                 )
 
 
 class TextContextPopup(WhitePopup):
-    """A readable context menu on the translucent desktop surface."""
+    """A compact, readable context menu on the translucent desktop surface."""
+
+    corner_radius = 11
 
     def __init__(self, owner, actions):
         super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setFixedWidth(typography.ui_px(220))
+        title_fm = QFontMetricsF(typography.text_font(13))
+        short_fm = QFontMetricsF(ui.mono_font(10.5, 500))
+        row_widths = [
+            title_fm.horizontalAdvance(title)
+            + ((typography.ui_px(18) + short_fm.horizontalAdvance(shortcut)) if shortcut else 0.0)
+            + typography.ui_px(18)
+            for title, shortcut, _cb, _en in actions
+        ]
+        pad = POPUP_MARGIN + typography.ui_px(5)
+        content_w = max(row_widths, default=0.0) + pad * 2
+        self.setFixedWidth(min(typography.ui_px(210), max(typography.ui_px(164), round(content_w))))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN + 7, POPUP_MARGIN + 7, POPUP_MARGIN + 7, POPUP_MARGIN + 7)
+        layout.setContentsMargins(pad, pad, pad, pad)
         layout.setSpacing(2)
         self.rows = []
         for title, shortcut, callback, enabled in actions:
             if self.rows and title in {"剪切", "全选"}:
+                layout.addSpacing(2)
                 rule = QFrame(self)
                 rule.setFixedHeight(1)
-                theme.style_widget(rule, "background:@hairline; border:none;")
+                theme.style_widget(rule, "background:@divider; border:none;")
                 layout.addWidget(rule)
+                layout.addSpacing(2)
             row = TextContextRow(title, shortcut, self)
             row.setEnabled(enabled)
             row.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)

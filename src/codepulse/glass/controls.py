@@ -10,11 +10,12 @@ from PySide6.QtCore import (
     QSize, Qt, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QCursor, QFontMetricsF, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+    QColor, QCursor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
-    QFrame, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
@@ -26,9 +27,9 @@ from codepulse.desktop.theme.desktop_popup import (
 from codepulse.desktop.theme.desktop_tooltip import TIP_SIDE_PROPERTY
 from codepulse.desktop.theme.desktop_typography import control_font
 from codepulse.desktop.theme.desktop_ui import (
-    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, ui_font,
+    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, snap_frame, ui_font,
 )
-from .surface import label, paint_lens, paint_panel_surface, permission_icon
+from .surface import centered_label, label, paint_lens, paint_panel_surface, permission_icon
 
 # 发送按钮色阶：黑白两档采用高对比单色圆形主钮（浅色墨黑 / 深色亮白），
 # 空输入态走柔和中性圆底，运行中补充/排队发送用强调蓝区分，停止态走克制柔红描边圆钮。
@@ -48,15 +49,47 @@ SEND_QUEUE_DARK_PRESSED = QColor("#3b58e8")
 SEND_IDLE_DARK = QColor("#2d2d30")
 SEND_IDLE_LIGHT = QColor("#ebebeb")
 
-# composer 卡片那一圈细线。深色档取比卡面亮一档的中性灰 #333337；
-# 浅色档取轻盈清晰的中性灰 #dfdfdf，勾出浮层边界而不显厚重。
-COMPOSER_OUTLINE_DARK = QColor("#333337")
-COMPOSER_OUTLINE_LIGHT = QColor("#dfdfdf")
+# composer 卡片那一圈 1px 细线。深色档取比卡面亮一档的精致中性灰并从上沿微高光自然过渡；
+# 浅色档取轻盈清晰的中性冷灰，勾出细腻的浮层轮廓。
+COMPOSER_OUTLINE_DARK = QColor("#38383d")
+COMPOSER_OUTLINE_DARK_BOTTOM = QColor("#2c2c30")
+COMPOSER_OUTLINE_LIGHT = QColor("#dcdce1")
+COMPOSER_OUTLINE_LIGHT_BOTTOM = QColor("#d0d0d6")
 
 
 def composer_outline() -> QColor:
-    """composer 卡片描边色：跟着当前档位走。"""
+    """composer 卡片描边主色：跟着当前档位走。"""
     return COMPOSER_OUTLINE_DARK if theme.is_dark() else COMPOSER_OUTLINE_LIGHT
+
+
+def _composer_outline_brush(rect: QRectF) -> QLinearGradient:
+    """细腻的顶部微光 1px 描边画刷，令圆角输入卡轮廓自然柔和而不生硬。"""
+    grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
+    if theme.is_dark():
+        grad.setColorAt(0.0, COMPOSER_OUTLINE_DARK)
+        grad.setColorAt(0.45, QColor("#323237"))
+        grad.setColorAt(1.0, COMPOSER_OUTLINE_DARK_BOTTOM)
+    else:
+        grad.setColorAt(0.0, COMPOSER_OUTLINE_LIGHT)
+        grad.setColorAt(0.5, QColor("#d6d6dc"))
+        grad.setColorAt(1.0, COMPOSER_OUTLINE_LIGHT_BOTTOM)
+    return grad
+
+
+def _widget_device_bounds(painter: QPainter, rect: QRectF) -> tuple[QRectF, float]:
+    """把控件矩形对齐到设备像素网格**内侧**，避免 125%/150% 缩放下底边和右边被剪掉半格。"""
+    from codepulse.desktop.theme.desktop_ui import paint_device_ratio
+
+    ratio = paint_device_ratio(painter)
+    xform = painter.combinedTransform()
+    tl = xform.map(rect.topLeft())
+    br = xform.map(rect.bottomRight())
+    eps = 1e-4
+    left = (math.ceil(tl.x() - eps) - tl.x()) / ratio
+    top = (math.ceil(tl.y() - eps) - tl.y()) / ratio
+    right = rect.width() - (br.x() - math.floor(br.x() + eps)) / ratio
+    bottom = rect.height() - (br.y() - math.floor(br.y() + eps)) / ratio
+    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top)), ratio
 
 
 def send_fill(hover: bool = False, *, pressed: bool = False, queue: bool = False) -> QColor:
@@ -113,20 +146,32 @@ class LiquidPanel(QFrame):
                 paint_lens(painter, self.rect(), self.radius, strength=self.strength, hover=self.underMouse())
 
     def _paint_composer(self, painter):
-        """A uniform paper surface with a fine, neutral outline."""
+        """A uniform paper surface with a concentric 1-device-pixel hairline outline."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         frame = QRectF(self.rect())
         if theme.paint_animation_surface(self, painter, frame, self.radius, backdrop=True):
             if self.property("attachmentDropActive"):
                 theme.paint_outline(painter, frame, self.radius, 'focus')
             return
-        fill = theme.token_color("sheet")
-        theme.paint_surface(painter, frame, self.radius, border=None, fill=fill)
-        if self.property("attachmentDropActive"):
-            theme.paint_surface(painter, frame, self.radius,
-                                fill=theme.token_color("selected"), border="focus")
-        else:
-            theme.paint_outline(painter, frame, self.radius, composer_outline())
+        outer, ratio = _widget_device_bounds(painter, frame)
+        r = min(float(self.radius), outer.width() / 2.0, outer.height() / 2.0)
+        d = 1.0 / ratio
+        inner = outer.adjusted(d, d, -d, -d)
+        r_inner = max(0.0, r - d)
+
+        fill_path = QPainterPath()
+        fill_path.addRoundedRect(outer, r, r)
+        drop_active = bool(self.property("attachmentDropActive"))
+        fill = theme.token_color("selected" if drop_active else "sheet")
+        painter.fillPath(fill_path, fill)
+
+        ring = QPainterPath()
+        ring.setFillRule(Qt.FillRule.OddEvenFill)
+        ring.addRoundedRect(outer, r, r)
+        if inner.width() > 0 and inner.height() > 0:
+            ring.addRoundedRect(inner, r_inner, r_inner)
+        brush = theme.token_color("focus") if drop_active else _composer_outline_brush(outer)
+        painter.fillPath(ring, brush)
 
     def paint_composer_glow(self, painter, bounds):
         """Paint outside the card on its stage, keeping text sharp and layout intact."""
@@ -327,8 +372,7 @@ class LiquidButton(QPushButton):
                         painter.drawRect(QRectF(x-4.5, y-4.5, 9, 9))
                 return
             if name in {"settingsPrimary", "settingsGhost"} or self.property("settingsControl"):
-                from codepulse.desktop.settings.desktop_settings_style import palette
-                colors = palette()
+                colors = theme.settings_palette()
                 area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
                 hover = self.underMouse() and self.isEnabled()
                 painter.setFont(self.font())
@@ -424,6 +468,27 @@ class LiquidButton(QPushButton):
                     painter.setPen(theme.token_color("ink" if hover else "muted"))
                 typography.draw_text_centred(painter, self.rect(), self.text(),
                                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                return
+            if name == "cancelEdit":
+                hover = self.underMouse() and self.isEnabled()
+                pressed = self.isDown() and self.isEnabled()
+                dark = theme.is_dark()
+                if pressed:
+                    fill = theme.token_color("selected")
+                    border = theme.token_color("border_strong")
+                elif hover:
+                    fill = theme.token_color("hover")
+                    border = theme.token_color("border_strong")
+                else:
+                    fill = QColor("#2a2a2e") if dark else theme.token_color("sheet")
+                    border = QColor("#3a3a40") if dark else theme.token_color("border")
+                theme.paint_surface(painter, self.rect(), ui_px(8), fill=fill, border=border)
+                painter.setFont(self.font())
+                painter.setPen(theme.token_color("ink"))
+                typography.draw_text_centred(
+                    painter, QRectF(self.rect()), self.text(),
+                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                )
                 return
             if name in {"send", "stop"}:
                 # 内缩 1.5px 留出完整抗锯齿余量，彻底避免圆缘在控件四边被裁平。
@@ -667,10 +732,12 @@ class CaptionButton(QPushButton):
         # 只有真正压在窗口右上角的那枚按钮才走这条路径。
         if origin.y() > 1 or origin.x() + self.width() < window.width() - 1:
             return None
-        from codepulse.desktop.shell.desktop_window_shape import snap_frame
         scale = self.devicePixelRatioF() or 1.0
         frame = snap_frame(QRectF(window.rect()), scale)
-        border = window.findChild(QWidget, "windowBorder")
+        border = getattr(self, "_cached_window_border", None)
+        if border is None or not isValid(border) or border.window() is not window:
+            border = window.findChild(QWidget, "windowBorder")
+            self._cached_window_border = border
         # 上方有可见 `WindowBorder` 按 `frame` 精裁时，红块向外多铺 1 个物理像素，
         # 让圆弧抗锯齿像素完全由纯红提供（不混入底下的深灰标题栏），外侧溢出由
         # `clear_window_corners` 精确擦除；无边框层时严格贴 `frame`，不外扩。
@@ -2554,7 +2621,7 @@ class GlassSessionPopup(GlassAddPopup):
     ROW_HEIGHT = 28
     INSET = 10
 
-    def __init__(self, owner, actions, width=216):
+    def __init__(self, owner, actions, width=216, *, compact: bool = False):
         """`actions` 每项三种写法：
 
         * `(标题, 回调)`——最常用，`(None, None)` 是分隔线；
@@ -2563,11 +2630,12 @@ class GlassSessionPopup(GlassAddPopup):
         * 两种可以混着写。
         """
         GlassPopup.__init__(self, owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self._compact = compact
         self.setFixedWidth(ui_px(width))
         layout = QVBoxLayout(self)
-        inset = POPUP_MARGIN + self.INSET
+        inset = POPUP_MARGIN + (ui_px(6) if compact else self.INSET)
         layout.setContentsMargins(inset, inset, inset, inset)
-        layout.setSpacing(3)
+        layout.setSpacing(2 if compact else 3)
         self.rows = []
         for entry in actions:
             if isinstance(entry, dict):
@@ -2610,13 +2678,19 @@ class GlassSessionPopup(GlassAddPopup):
     def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None,
                  danger=False, subtitle=""):
         row = MenuRow(title, self, subtitle=subtitle)
-        set_ui_height(row, 42 if subtitle else self.ROW_HEIGHT)
-        row.setFont(control_font(14))
+        compact = getattr(self, "_compact", False) and not subtitle
+        set_ui_height(row, 42 if subtitle else (25 if compact else self.ROW_HEIGHT))
+        row.setFont(control_font(13 if compact else 14))
         row.setCursor(Qt.CursorShape.PointingHandCursor)
         # 删除/移除这类不可逆动作统一红字：菜单里最容易被误点的一项，颜色是
         # 唯一来得及的提示。悬停底色同步换成淡红，和普通项的灰底区分开。
         # 追加在 `MENU_ROW_STYLE` 之后——同优先级下后写的规则生效。
         style = MENU_ROW_STYLE
+        if compact:
+            style = (
+                style.replace("padding: 0 12px;", "padding: 0 8px;")
+                + "QPushButton { font-size:13px; border-radius:6px; }\n"
+            )
         if danger:
             row.setProperty("danger", True)
             style += ("QPushButton { color: @danger_ink; }\n"
@@ -2625,7 +2699,7 @@ class GlassSessionPopup(GlassAddPopup):
         theme.style_widget(row, style)
         if icon is not None:
             row.setIcon(icon)
-            row.setIconSize(QSize(16, 16))
+            row.setIconSize(QSize(15, 15) if compact else QSize(16, 16))
         if checked is not None:
             row.setCheckable(True)
             row.setChecked(bool(checked))
@@ -2909,4 +2983,74 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         if not self.isEnabled() and self.popup is not None:
             self.popup.close()
         super().changeEvent(event)
+
+
+class EditNoticeBar(QFrame):
+    """输入卡上方的独立「编辑消息」提示条：白底圆角条 + 提示文案 + 描边取消按钮。"""
+
+    _FULL_TEXT = "正在编辑此条消息（发送后将从此处重新生成）"
+    _SHORT_TEXT = "正在编辑此条消息"
+
+    def __init__(self, *, on_cancel, parent=None):
+        super().__init__(parent)
+        self.setObjectName("editNotice")
+        set_ui_height(self, 36)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(ui_px(14), 0, ui_px(6), 0)
+        row.setSpacing(ui_px(8))
+
+        self.title_label = centered_label(self._FULL_TEXT, "editNoticeTitle")
+        self.title_label.setMinimumWidth(0)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.title_label, 1)
+
+        self.cancel_button = LiquidButton("取消", self)
+        self.cancel_button.setObjectName("cancelEdit")
+        self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        set_ui_height(self.cancel_button, 24)
+        self.cancel_button.setToolTip("取消编辑 · Esc")
+        self.cancel_button.clicked.connect(on_cancel)
+        row.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.sync_theme()
+
+    def _sync_text(self):
+        avail = self.title_label.width()
+        if avail <= 0:
+            self.title_label.setText(self._FULL_TEXT)
+            return
+        fm = QFontMetricsF(self.title_label.font())
+        if fm.horizontalAdvance(self._FULL_TEXT) <= avail:
+            self.title_label.setText(self._FULL_TEXT)
+        elif fm.horizontalAdvance(self._SHORT_TEXT) <= avail:
+            self.title_label.setText(self._SHORT_TEXT)
+        else:
+            self.title_label.setText(fm.elidedText(self._SHORT_TEXT, Qt.TextElideMode.ElideRight, max(24, avail)))
+
+    def sync_theme(self):
+        theme.style_widget(
+            self.title_label,
+            "QLabel#editNoticeTitle { color: @muted; font-size: 13px; font-weight: 400;"
+            " border: none; background: transparent; }",
+        )
+        theme.style_widget(
+            self.cancel_button,
+            "QPushButton#cancelEdit { background: transparent; border: none;"
+            " font-size: 12px; padding: 0 11px; }",
+        )
+        self._sync_text()
+        self.cancel_button.update()
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_text()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(12)):
+                border = "border_strong" if theme.is_dark() else "border"
+                theme.paint_surface(painter, self.rect(), ui_px(12), fill="sheet", border=border)
 

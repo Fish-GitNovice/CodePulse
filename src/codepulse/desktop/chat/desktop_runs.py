@@ -528,15 +528,17 @@ class DesktopRuns:
             w._attached_files, w._attached_images = dict(state.files), dict(state.images)
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = state.usage
+            w.last_input_tokens = state.last_input
         else:
             with QSignalBlocker(w.input):
                 w.input.clear()
             w._attached_files.clear()
             w._attached_images.clear()
             w._popped_image_keys.clear()
-            from codepulse.desktop.chat.desktop_conversations import _archived_usage
+            from codepulse.desktop.chat.desktop_conversations import _archived_last_input, _archived_usage
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w)
+            w.last_input_tokens = _archived_last_input(w)
         w._cancel_requested = run.runner._cancel_requested
         w.busy = True  # Finished, if buffered, must finalize the retained page.
         w._sync_pending_messages()

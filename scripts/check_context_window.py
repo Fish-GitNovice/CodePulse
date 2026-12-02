@@ -10,7 +10,7 @@
 
     python scripts/check_context_window.py                    # 当前目录
     python scripts/check_context_window.py <工作区路径>
-    python scripts/check_context_window.py <路径> --expect 300000   # 不一致时退 1
+    python scripts/check_context_window.py <路径> --expect 512000   # 不一致时退 1
 
 只读，不写盘、不联网、不需要 Qt。
 """

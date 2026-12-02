@@ -25,6 +25,7 @@ from .dialog import (
     _diff_counts,
 )
 from .controls import (
+    EditNoticeBar,
     GlassAddPopup,
     GlassAddRow,
     GlassChoicePopup,
@@ -67,6 +68,7 @@ __all__ = [
     "ChatLineEdit",
     "ChatPlainTextEdit",
     "DIALOG_EDGE",
+    "EditNoticeBar",
     "TextContextPopup",
     "TextContextRow",
     "editors_with_selection",

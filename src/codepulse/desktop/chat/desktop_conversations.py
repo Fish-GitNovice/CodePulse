@@ -6,6 +6,7 @@ so existing shortcuts and integrations retain their entry points.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import queue
@@ -133,6 +134,15 @@ def _archived_usage(window, conversation=None) -> tuple[int, int, int, int]:
     return (0, 0, 0, 0)
 
 
+def _archived_last_input(window, conversation=None) -> int | None:
+    """本会话最近一次请求的单步非缓存输入 token；老档案未记录则返回 None。"""
+    target = conversation if conversation is not None else getattr(window, "conversation", None)
+    value = getattr(target, "last_input_tokens", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 class _SessionLoadBridge(QObject):
     """Carry one background archive read back onto the GUI thread.
 
@@ -180,7 +190,8 @@ class DesktopConversationView:
         self._view_metadata = None
         self._view_archive_version = None
         self._view_history_version = None
-        self.session_states = {}
+        self.session_states = OrderedDict()
+        self._max_session_states = 48
         self._loader = LatestSessionLoader()
         self._navigation_timer = QTimer(self._session_load_bridge)
         self._navigation_timer.setSingleShot(True)
@@ -272,7 +283,17 @@ class DesktopConversationView:
             ring.used if ring is not None and getattr(ring, "conversation_signature", None) == signature else None,
             (conversation._anchor_input_tokens, conversation._anchor_units),
             (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint,
-            activity_disclosures=tuple(activity_disclosures), pending_messages=tuple(w._pending_prompt_queue))
+            activity_disclosures=tuple(activity_disclosures), pending_messages=tuple(w._pending_prompt_queue),
+            last_input=getattr(w, "last_input_tokens", None))
+        self.session_states.move_to_end(key)
+        if len(self.session_states) > self._max_session_states:
+            for candidate_key in list(self.session_states):
+                if len(self.session_states) <= self._max_session_states:
+                    break
+                if candidate_key == key:
+                    continue
+                if not self.session_states[candidate_key].pending_messages and not w.runs.active(candidate_key):
+                    self.session_states.pop(candidate_key, None)
 
     def _restore_session_state(self, state, *, rebuilt=False):
         w = self.window
@@ -282,7 +303,6 @@ class DesktopConversationView:
         known = {item.steering_id for item in w._pending_prompt_queue if item.steering_id}
         for message in w.conversation.history:
             if message.steering_id and message.turn_status == 'steering_pending' and message.steering_id not in known:
-                import json
                 files = {}
                 if message.attachment_context:
                     try:
@@ -360,6 +380,7 @@ class DesktopConversationView:
             w._attached_images = dict(state.images)
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = state.usage if valid else _archived_usage(w)
+            w.last_input_tokens = state.last_input if valid else _archived_last_input(w)
             w._refresh_attachments()
             if valid and rebuilt:
                 for index, process, tools, full in state.expanded_rows:
@@ -397,6 +418,7 @@ class DesktopConversationView:
             w._popped_image_keys.clear()
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w)
+            w.last_input_tokens = _archived_last_input(w)
             w._overview_tool_calls = []
             w._overview_plan = None
             w._overview_last_elapsed_sec = 0.0
@@ -453,7 +475,8 @@ class DesktopConversationView:
             self._history_start, w.transcript.verticalScrollBar().value(), w.transcript.follow_bottom,
             theme.current(), (size + checkpoint_size) * 3 + len(w.transcript.messages) * 16_384,
             w.input.toPlainText(), dict(w._attached_files), dict(w._attached_images),
-            (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens))
+            (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens),
+            last_input=getattr(w, "last_input_tokens", None))
         if run is not None:
             run.page = page
         else:
@@ -544,6 +567,7 @@ class DesktopConversationView:
             w._attached_images.clear()
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w, conversation)
+            w.last_input_tokens = _archived_last_input(w, conversation)
             w._refresh_attachments()
 
     def _restore_cached_scroll(self, page):
@@ -703,6 +727,9 @@ class DesktopConversationView:
                 w.mcp_summary = list(item.mcp_summary)
                 if item.context_window:
                     w.context_window = item.context_window
+                    ring = getattr(w, "context_ring", None)
+                    if ring is not None and getattr(ring, "window_tokens", None) != item.context_window:
+                        ring.refresh()
                 w.live_provider = item.live_provider
                 w.live_registry = item.live_registry
                 w.live_permission = item.live_permission
@@ -803,15 +830,25 @@ class DesktopConversationView:
                     overview = getattr(w, "overview_store", None)
                     if overview is not None:
                         overview.on_plan_updated(event.plan)
+                has_input = bool(getattr(event, "input_tokens", 0)
+                                 or getattr(event, "cache_read", 0)
+                                 or getattr(event, "cache_write", 0))
                 if getattr(event, "input_tokens", 0):
                     w.total_input_tokens += event.input_tokens
                 if getattr(event, "output_tokens", 0):
                     w.total_output_tokens += event.output_tokens
-                if getattr(event, "cache_read", 0):
-                    w.cache_read_tokens = event.cache_read
-                if getattr(event, "cache_write", 0):
-                    w.cache_write_tokens = event.cache_write
-                if getattr(event, "input_tokens", 0) or getattr(event, "output_tokens", 0):
+                if has_input:
+                    step_cache_read = max(0, int(getattr(event, "cache_read", 0) or 0))
+                    step_cache_write = max(0, int(getattr(event, "cache_write", 0) or 0))
+                    step_in = max(0, int(getattr(event, "input_tokens", 0) or 0))
+                    if getattr(event, "input_includes_cache", False):
+                        step_uncached = max(0, step_in - step_cache_read)
+                    else:
+                        step_uncached = max(0, step_in + step_cache_write)
+                    w.cache_read_tokens = step_cache_read
+                    w.cache_write_tokens = step_cache_write
+                    w.last_input_tokens = step_uncached
+                if has_input or getattr(event, "output_tokens", 0):
                     w._refresh_usage()
                 if getattr(event, "compact", None) is not None:
                     w._show_compact(event.compact)
@@ -1063,6 +1100,7 @@ class DesktopConversationView:
         w._popped_image_keys.clear()
         w.total_input_tokens = w.total_output_tokens = 0
         w.cache_read_tokens = w.cache_write_tokens = 0
+        w.last_input_tokens = None
         w._overview_tool_calls = []
         w._overview_plan = None
         w._overview_last_elapsed_sec = 0.0
@@ -1222,6 +1260,10 @@ class DesktopConversationView:
                 # viewport scrolls both sections together.
                 from codepulse.desktop.theme.desktop_typography import ui_px
                 recent.reveal_extent = len(display_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+            else:
+                navigation.sync_listing_tips(
+                    recent, {(project, session.session_id): session for session, project in display_recent}
+                )
             # 标题计数在签名门外即时刷新（箭头由 SectionHeading 自己画，不进文本）。
             # 计数始终是会话总数，不随「查看更多」折叠变。
             w.recent_heading.setText(f"最近 ({len(visible_recent)})")
@@ -1296,7 +1338,7 @@ class DesktopConversationView:
             session_id = item.data(Qt.ItemDataRole.UserRole)
             actions.insert(0, ("取消置顶" if navigation.is_pinned(session_id, project) else "置顶",
                                lambda: navigation.toggle_pin(session_id, project)))
-        menu = self.session_popup_factory(w, actions)
+        menu = self.session_popup_factory(w, actions, width=136, compact=True)
         w._session_menu = menu
         point = source.viewport().mapToGlobal(position)
         screen = QApplication.screenAt(point) or QApplication.primaryScreen()
@@ -1732,7 +1774,8 @@ class DesktopConversationView:
                 state.follow_bottom if state else True, job["theme"],
                 sum(item[2] for item in version if item) * 3 + len(page.messages) * 16_384,
                 state.draft if state else "", dict(state.files) if state else {},
-                dict(state.images) if state else {}, state.usage if state else (0, 0, 0, 0))
+                dict(state.images) if state else {}, state.usage if state else (0, 0, 0, 0),
+                last_input=state.last_input if state else None)
             self._staged_restore = None
             committed = self._commit_loaded_session(
                 project, session_id, title, from_sidebar, metadata, conversation,

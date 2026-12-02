@@ -1,10 +1,49 @@
 """Short wheel easing for scroll views; drag, keyboard and touchpad input remain direct."""
 from __future__ import annotations
 
+import gc
 from time import monotonic
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QApplication
+
+MAX_GC_HOLD_SECONDS = 1.5
+_SCROLL_GC_HOLDERS: dict[int, float] = {}
+_SCROLL_GC_PRIOR_ENABLED: bool | None = None
+
+
+def _prune_expired_scroll_gc_holds(now: float | None = None) -> None:
+    if not _SCROLL_GC_HOLDERS:
+        return
+    current = monotonic() if now is None else now
+    expired = [hid for hid, started in _SCROLL_GC_HOLDERS.items() if current - started >= MAX_GC_HOLD_SECONDS]
+    for hid in expired:
+        _release_scroll_gc_hold(hid)
+
+
+def _acquire_scroll_gc_hold(holder_id: int) -> None:
+    """Pause cyclic GC across a brief smooth-scroll burst without leaking state."""
+    global _SCROLL_GC_PRIOR_ENABLED
+    now = monotonic()
+    _prune_expired_scroll_gc_holds(now)
+    if holder_id in _SCROLL_GC_HOLDERS:
+        return
+    if not _SCROLL_GC_HOLDERS:
+        _SCROLL_GC_PRIOR_ENABLED = gc.isenabled()
+        if _SCROLL_GC_PRIOR_ENABLED:
+            gc.disable()
+    _SCROLL_GC_HOLDERS[holder_id] = now
+
+
+def _release_scroll_gc_hold(holder_id: int) -> None:
+    global _SCROLL_GC_PRIOR_ENABLED
+    if holder_id not in _SCROLL_GC_HOLDERS:
+        return
+    _SCROLL_GC_HOLDERS.pop(holder_id, None)
+    if not _SCROLL_GC_HOLDERS:
+        if _SCROLL_GC_PRIOR_ENABLED and not gc.isenabled():
+            gc.enable()
+        _SCROLL_GC_PRIOR_ENABLED = None
 
 
 class SmoothWheelScroll(QObject):
@@ -36,6 +75,7 @@ class SmoothWheelScroll(QObject):
         self.bar.sliderPressed.connect(self.stop)
         self.bar.valueChanged.connect(self.external_change)
         self.bar.rangeChanged.connect(self._clamp_target)
+        self.destroyed.connect(lambda _obj=None, hid=id(self): _release_scroll_gc_hold(hid))
 
     def _clamp_target(self, minimum: int, maximum: int) -> None:
         if not self.timer.isActive():
@@ -56,6 +96,7 @@ class SmoothWheelScroll(QObject):
 
     def stop(self):
         self.timer.stop()
+        _release_scroll_gc_hold(id(self))
         self.target = float(self.bar.value())
         self.start = self.target
         self._position = self.target
@@ -120,6 +161,8 @@ class SmoothWheelScroll(QObject):
             self.timer.setInterval(interval)
         self.started = monotonic()
         self._before_start()
+        if not self.timer.isActive():
+            _acquire_scroll_gc_hold(id(self))
         self.timer.start()
         if self.immediate_first_step:
             self.started -= interval / 1000.0
@@ -128,6 +171,7 @@ class SmoothWheelScroll(QObject):
         return True
 
     def advance(self):
+        _prune_expired_scroll_gc_holds()
         u = min(1.0, max(0.0, (monotonic() - self.started) / self.DURATION))
         u2 = u * u
         u3 = u2 * u

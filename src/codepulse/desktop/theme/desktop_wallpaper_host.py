@@ -47,15 +47,16 @@ def refresh_background_surfaces(window) -> None:
         current = pages.currentWidget() if pages is not None else None
         probe = getattr(current, "theme_live_surface", None)
         workspace_opaque_live = bool(callable(probe) and probe())
+    workspace_expanded = bool(workspace is not None and getattr(workspace, "expanded", False))
+    occluded_surfaces = {"file_workspace", "stage", "main_panel", "main_panel_frame"} if (workspace_opaque_live and workspace_expanded) else {"file_workspace"} if workspace_opaque_live else ()
     for name in window.BACKGROUND_SURFACES:
         surface = getattr(window, name, None)
         if surface is None or surface.isHidden():
             continue
-        if name == "file_workspace" and workspace_opaque_live:
+        if name in occluded_surfaces:
             continue
         surface.update()
     transcript = getattr(window, "transcript", None)
-    workspace_expanded = bool(workspace is not None and getattr(workspace, "expanded", False))
     if (transcript is not None and getattr(transcript, "_local_backdrop", False)
             and transcript.isVisible() and getattr(window, "showing_chat", False)
             and not workspace_expanded):

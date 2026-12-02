@@ -13,6 +13,7 @@ from typing import Any
 from ..conversation import Conversation
 from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallStart, ToolCallComplete, stream_request
 from ..llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
+from ..llm.validator import DEFAULT_CONTEXT_WINDOW
 from .const import (
     RECENT_MESSAGE_MINIMUM,
     RECENT_TOKEN_MINIMUM,
@@ -129,7 +130,7 @@ class ContextManager:
         # 摘要请求（全应用最大的单请求）可路由到同连接的廉价模型；未配置时沿用主 provider。
         self.summary_provider = summary_provider or provider
         self.runtime = runtime
-        fallback_window = int(getattr(provider, "context_window", 200_000) or 200_000)
+        fallback_window = int(getattr(provider, "context_window", DEFAULT_CONTEXT_WINDOW) or DEFAULT_CONTEXT_WINDOW)
         self.context_window = int(context_window) if context_window else fallback_window
         self.summary_window = (int(getattr(summary_provider, 'context_window', self.context_window))
                                if summary_provider is not None else self.context_window)

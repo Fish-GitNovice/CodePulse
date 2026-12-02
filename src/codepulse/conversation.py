@@ -135,6 +135,9 @@ class Conversation:
     # 上下文卡片底部的「缓存复用 / 非缓存输入」只有服务端上报才有，本地算不出来：
     # 以前它只活在窗口内存里，重开一个旧会话就归零，卡片会少掉整块缓存区。
     usage: tuple[int, int, int, int] = field(default=(0, 0, 0, 0), repr=False, compare=False)
+    #: 最近一次请求对应的单步非缓存输入 token；与 cache_read 配对供上下文卡片
+    #: 展示「本步新增输入」，避免和跨轮累加的 usage[0] 混淆。
+    last_input_tokens: int | None = field(default=None, repr=False, compare=False)
     #: 本会话真正生效过的压缩次数（摘要替换了历史才算一次）。
     #: 上下文卡片标题右侧的「已压缩 N 次」读它；自动与手动压缩都计数，
     #: 压缩失败、或压缩结果没变小而放弃的不算。随会话旁挂统计落盘。
@@ -339,3 +342,22 @@ class Conversation:
         self._anchor_input_tokens = None
         self._anchor_units = 0
         self._anchor_overhead_tokens = 0
+
+    def patch_message(self, index: int, **changes) -> None:
+        """原地替换单条消息字段（如末尾状态/验收摘要），保留其余前缀对象标识与缓存。"""
+        from dataclasses import replace
+
+        old = self.history[index]
+        new = replace(old, **changes)
+        patched = list(self.history)
+        patched[index] = new
+        self._notify(self.on_replace, patched)
+        was_warm = self._units_list == id(self.history) and self._units_count == len(self.history)
+        self.history[index] = new
+        old_entry = self._unit_by_id.pop(id(old), None)
+        if was_warm and old_entry is not None and old_entry[0] is old:
+            new_u, new_breakdown = _message_units_detailed(new)
+            self._unit_by_id[id(new)] = (new, new_u, new_breakdown)
+            self._units += new_u - old_entry[1]
+        else:
+            self._units_list = 0

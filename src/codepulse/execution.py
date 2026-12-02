@@ -12,7 +12,9 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from uuid import uuid4
+import weakref
 
 
 def encoded(value):
@@ -57,6 +59,11 @@ class ExecutionJournal:
         self.messages = MessageStore(self.path.parent / 'execution-history')
         self._prefixes = {}
         self._last_prefix = ([], [])
+        self._processed_steering: set[str] = set()
+        self._local = threading.local()
+        self._connections: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = []
+        self._conn_lock = threading.Lock()
+        self._finalizer = weakref.finalize(self, self._close_connections, self._connections, self._conn_lock)
         with self.connect() as db:
             db.executescript('''
                 PRAGMA journal_mode=WAL;
@@ -84,15 +91,71 @@ class ExecutionJournal:
             if 'payload' not in {column['name'] for column in db.execute('PRAGMA table_info(steering_inputs)')}:
                 db.execute("ALTER TABLE steering_inputs ADD COLUMN payload TEXT NOT NULL DEFAULT '{}'")
 
+    @staticmethod
+    def _close_connections(
+        connections: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]],
+        lock: threading.Lock,
+    ) -> None:
+        with lock:
+            items = list(connections)
+            connections.clear()
+        for _tref, db in items:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        self._local = threading.local()
+        self._close_connections(self._connections, self._conn_lock)
+
+    def _acquire_thread_connection(self, timeout: float) -> sqlite3.Connection:
+        db = getattr(self._local, 'db', None)
+        if db is None:
+            db = sqlite3.connect(self.path, timeout=timeout)
+            db.row_factory = sqlite3.Row
+            self._local.db = db
+            dead_conns: list[sqlite3.Connection] = []
+            current_ref = weakref.ref(threading.current_thread())
+            with self._conn_lock:
+                alive = []
+                for tref, old_db in self._connections:
+                    thread = tref()
+                    if thread is None or not thread.is_alive():
+                        dead_conns.append(old_db)
+                    else:
+                        alive.append((tref, old_db))
+                alive.append((current_ref, db))
+                self._connections[:] = alive
+            for old_db in dead_conns:
+                try:
+                    old_db.close()
+                except sqlite3.Error:
+                    pass
+        else:
+            db.execute(f"PRAGMA busy_timeout = {max(0, int(float(timeout) * 1000))}")
+        return db
+
     @contextmanager
     def connect(self, *, timeout=10):
-        db = sqlite3.connect(self.path, timeout=timeout)
-        db.row_factory = sqlite3.Row
+        depth = getattr(self._local, 'depth', 0)
         try:
-            with db:
+            db = self._acquire_thread_connection(timeout)
+        except sqlite3.ProgrammingError:
+            self._local.db = None
+            db = self._acquire_thread_connection(timeout)
+        self._local.depth = depth + 1
+        try:
+            if depth == 0:
+                with db:
+                    yield db
+            else:
                 yield db
+        except sqlite3.ProgrammingError:
+            self._local.db = None
+            raise
         finally:
-            db.close()
+            self._local.depth = depth
 
     def begin(self, messages, policy, run_id=None):
         run_id = run_id or uuid4().hex
@@ -127,9 +190,11 @@ class ExecutionJournal:
             db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=? WHERE id=? AND project=?',
                        (self._messages(run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
             for message in messages:
-                if message.steering_id and message.turn_status != 'steering_pending':
+                sid = message.steering_id
+                if sid and message.turn_status != 'steering_pending' and sid not in self._processed_steering:
                     db.execute("UPDATE steering_inputs SET status='processed' WHERE id=? AND status='pending'",
-                               (message.steering_id,))
+                               (sid,))
+                    self._processed_steering.add(sid)
         if status != 'running':
             self._prefixes.pop(run_id, None)
 

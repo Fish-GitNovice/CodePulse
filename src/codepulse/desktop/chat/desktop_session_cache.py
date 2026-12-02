@@ -46,6 +46,7 @@ class SessionState:
     checkpoint: tuple | None = None
     activity_disclosures: tuple = ()
     pending_messages: tuple = ()
+    last_input: int | None = None
 
 
 @dataclass
@@ -65,6 +66,7 @@ class SessionPage:
     files: dict
     images: dict
     usage: tuple
+    last_input: int | None = None
 
 
 class SessionPageCache:

@@ -144,8 +144,12 @@ class FileHistory:
         key = str(path)
         cached = self._backup_stat_cache.get(key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            if (self.directory / cached[2]).exists():
-                return cached[2]
+            cached_backup = self.directory / cached[2]
+            try:
+                if cached_backup.is_file() and cached_backup.stat().st_size == st.st_size:
+                    return cached[2]
+            except OSError:
+                pass
         if st.st_size > MAX_EDIT_BYTES:
             raise ValueError("检查点文件超过 16 MiB 上限")
         with path.open("rb") as handle:
@@ -158,7 +162,8 @@ class FileHistory:
         if not backup.resolve().is_relative_to(self._resolved_dir):
             raise ValueError("备份路径越界")
         try:
-            if backup.stat().st_size == len(content):
+            if (backup.stat().st_size == len(content)
+                    and hashlib.sha256(backup.read_bytes()).hexdigest() + ".bak" == name):
                 self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
                 return name
         except OSError:
@@ -190,7 +195,8 @@ class FileHistory:
                 logging.getLogger(__name__).warning("检查点跳过文件 %s", name, exc_info=True)
                 skipped.append(name)
         label = " ".join(user_text.split())
-        reference = self.store.save(_message_to_dict(m) for m in messages)
+        messages_list = list(messages)
+        reference = self._save_message_chain(messages_list)
         self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), backups=backups,
                                        message_ref=reference, message_count=len(messages), store=self.store))
         dropped = len(self.snapshots) > MAX_SNAPSHOTS
@@ -204,6 +210,24 @@ class FileHistory:
                 "检查点本轮未覆盖 %d 个文件：%s", len(skipped), ", ".join(skipped))
         if dropped:
             self.store.collect(s.message_ref for s in self.snapshots)
+
+    def _save_message_chain(self, messages: list) -> str | None:
+        """增量构建检查点消息哈希链：共享前缀跳过 `_message_to_dict` 与 SHA-256。"""
+        prev_msgs, prev_chain = getattr(self, "_chain_prefix", ([], []))
+        common = 0
+        while common < min(len(prev_msgs), len(messages)) - 1 and prev_msgs[common] is messages[common]:
+            common += 1
+        while common > 0 and prev_chain[common - 1][1] not in self.store.known:
+            common -= 1
+        chain = list(prev_chain[:common])
+        parent = chain[-1][1] if chain else None
+        for message in messages[common:]:
+            msg_key = self.store._put(_message_to_dict(message))
+            parent = self.store._put({"parent": parent, "message": msg_key})
+            chain.append((msg_key, parent))
+        self._chain_prefix = (list(messages), chain)
+        self.store._last_chain = chain
+        return parent
 
     def track_edit(self, value: str) -> None:
         with path_lock(self.root), self._lock:

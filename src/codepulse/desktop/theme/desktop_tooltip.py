@@ -45,8 +45,8 @@ Qt 默认把提示摆在**光标**附近，并且在"这一侧没地方了"时�
 """
 import inspect
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPalette, QTextLayout, QTextOption
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QPainter, QPalette, QPen, QTextLayout, QTextOption
 from PySide6.QtWidgets import QApplication, QLabel, QTabBar, QToolTip, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -54,29 +54,40 @@ from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.desktop.theme.desktop_typography import control_font
 
 
-TOOLTIP_BG = "#34373c"
-TOOLTIP_FG = "#f5f6f7"
+TOOLTIP_BG = "#ffffff"
+TOOLTIP_FG = "#1f2328"
+TOOLTIP_EDGE = "rgba(0, 0, 0, 0.07)"
+TOOLTIP_DARK_BG = "#22272f"
+TOOLTIP_DARK_FG = "#eef2f7"
+TOOLTIP_DARK_EDGE = "rgba(255, 255, 255, 0.09)"
 TOOLTIP_FONT_SIZE = 11
-TOOLTIP_RADIUS = 6
-# CJK 字形偏下（Qt 按 ascent+descent 行盒居中）：顶留 2、底留 5 才能让文字墨迹上下对称。
+TOOLTIP_RADIUS = 12
+# CJK 字形偏下（Qt 按 ascent+descent 行盒居中）：上略少、下略多才能让文字墨迹上下对称。
 TOOLTIP_PADDING_TOP = 2
-TOOLTIP_PADDING_BOTTOM = 5
+TOOLTIP_PADDING_BOTTOM = 4
 TOOLTIP_PADDING_Y = 3
-TOOLTIP_PADDING_X = 8
+TOOLTIP_PADDING_X = 9
+TIP_SHADOW_RING = 4
 
-TOOLTIP_STYLE = f"""
+
+def _tip_stylesheet(bg: str, fg: str, edge: str) -> str:
+    ring = TIP_SHADOW_RING
+    return f"""
 QToolTip, QLabel {{
-    background-color: {TOOLTIP_BG};
-    color: {TOOLTIP_FG};
+    background-color: transparent;
+    color: {fg};
     border: none;
     border-radius: {TOOLTIP_RADIUS}px;
-    padding: {TOOLTIP_PADDING_TOP}px {TOOLTIP_PADDING_X}px {TOOLTIP_PADDING_BOTTOM}px {TOOLTIP_PADDING_X}px;
+    padding: {TOOLTIP_PADDING_TOP + ring}px {TOOLTIP_PADDING_X + ring}px {TOOLTIP_PADDING_BOTTOM + ring}px {TOOLTIP_PADDING_X + ring}px;
     font-family: {UI_FONT_STACK_CSS};
     font-size:{TOOLTIP_FONT_SIZE}px;
-    font-weight: 500;
+    font-weight: 400;
     opacity: 255;
 }}
 """
+
+
+TOOLTIP_STYLE = _tip_stylesheet(TOOLTIP_BG, TOOLTIP_FG, TOOLTIP_EDGE)
 
 # 提示窗要认的三个事件，缺一不可：
 #   Polish      —— 原生窗口还没建，补 `FramelessWindowHint` 只有这一次机会；
@@ -105,14 +116,14 @@ TIP_PLACE_EVENTS = frozenset({
 # 里，早先用 `kind not in TIP_STYLE_EVENTS` 做闸门时它会被直接拦掉，"尺寸变了再摆一次"
 # 这条就形同虚设。
 TIP_EVENTS = TIP_STYLE_EVENTS | TIP_PLACE_EVENTS
-_TIP_WATCH_EVENTS = TIP_EVENTS | frozenset((QEvent.Type.ToolTip, QEvent.Type.Hide))
+_TIP_WATCH_EVENTS = TIP_EVENTS | frozenset((QEvent.Type.ToolTip, QEvent.Type.Hide, QEvent.Type.Paint))
 
 # 控件用这个属性声明提示固定在哪一侧；缺省按锚点在窗口里的上下半部推。
 TIP_SIDE_PROPERTY = "codepulseTipSide"
 TIP_SIDES = ("above", "below", "right", "left")
 TIP_GAP = 8
-TIP_MAX_WIDTH = 300
-TIP_MAX_LINES = 3
+TIP_MAX_WIDTH = 360
+TIP_MAX_LINES = 5
 
 
 def _first_line_len(text: str, font, width: int, wrap_mode: QTextOption.WrapMode) -> int:
@@ -217,25 +228,36 @@ def make_tip_bubble(tip: QWidget) -> None:
     `PlatformSurface` / `WinIdChange`。`Show` 时窗口已经建好，再改 flags 只会让
     Qt 走一遍 hide/show，所以那里只做兜底（正常情况下标志位已经在了，是空操作）。
     """
+    needed = Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
     flags = tip.windowFlags()
-    if not flags & Qt.WindowType.FramelessWindowHint:
-        tip.setWindowFlags(flags | Qt.WindowType.FramelessWindowHint)
+    if (flags & needed) != needed:
+        tip.setWindowFlags(flags | needed)
+
+
+def _current_tip_colors() -> tuple[str, str, str]:
+    dark = theme.is_dark()
+    edge = TOOLTIP_DARK_EDGE if dark else TOOLTIP_EDGE
+    if theme.animation_enabled():
+        return theme.token('glass_bg'), theme.token('ink'), edge
+    if dark:
+        return TOOLTIP_DARK_BG, TOOLTIP_DARK_FG, TOOLTIP_DARK_EDGE
+    return TOOLTIP_BG, TOOLTIP_FG, TOOLTIP_EDGE
+
+
+def active_tip_stylesheet() -> str:
+    """Return the scaled tooltip stylesheet for the active light/dark/glass theme."""
+    from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
+    return scaled_stylesheet(_tip_stylesheet(*_current_tip_colors()))
 
 
 def ensure_tip_style(tip: QWidget) -> bool:
-    """把提示窗校成 `TOOLTIP_STYLE`，返回**是否真的补过**（即样式被别人擦掉过）。
+    """把提示窗校成当前主题的卡片样式，返回**是否真的补过**（即样式被别人擦掉过）。
 
     幂等：样式已经对的时候一个字节都不动。这一点很要紧——它让这个函数可以挂在
     每一个相关事件上而不会递归：`setStyleSheet()` 自己会发 `StyleChange`，但那次
     进来时样式已经等于模板，直接原路返回。
     """
-    from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
-    sheet = TOOLTIP_STYLE
-    if theme.animation_enabled():
-        sheet = sheet.replace(TOOLTIP_BG, theme.token('glass_bg')).replace(TOOLTIP_FG, theme.token('ink'))
-        edge = 'rgba(255, 255, 255, 0.09)' if theme.is_dark() else 'rgba(0, 0, 0, 0.08)'
-        sheet = sheet.replace('border: none;', f'border: 1px solid {edge};')
-    sheet = scaled_stylesheet(sheet)
+    sheet = active_tip_stylesheet()
     if tip.styleSheet() == sheet:
         return False
     # 主题刷新或白色菜单祖先的样式都可能顺手改到这个气泡，所以模板由我们自己持有。
@@ -243,6 +265,7 @@ def ensure_tip_style(tip: QWidget) -> bool:
     # QTipLabel is a reused native singleton and may be styled before Polish.
     # Give it the final size here, and exclude it from a second global scaling.
     tip.setProperty("codepulseAbsoluteTypography", True)
+    tip.setProperty("_codepulseStandaloneStyle", True)
     tip.setFont(control_font(TOOLTIP_FONT_SIZE))
     theme.style_widget(tip, sheet, light=True)
     return True
@@ -320,12 +343,32 @@ def _custom_anchor_rect(anchor: QWidget, pos: QPoint | None) -> QRect | None:
     return content()
 
 
+def _web_engine_view(widget: QWidget | None) -> QWidget | None:
+    """Return the enclosing `QWebEngineView` for `widget` or its render host."""
+    current = widget
+    while current is not None:
+        if current.inherits("QWebEngineView"):
+            return current
+        current = current.parentWidget()
+    return None
+
+
+def _web_engine_local_pos(anchor: QWidget, pos: QPoint | None) -> QPoint:
+    """Resolve cursor position inside a web view in `anchor` local coordinates."""
+    if pos is not None:
+        return pos
+    local = anchor.mapFromGlobal(QCursor.pos())
+    if anchor.rect().contains(local):
+        return local
+    return anchor.rect().center()
+
+
 def anchor_rect(anchor: QWidget, pos: QPoint | None = None) -> QRect:
     """锚点控件在全局坐标里的矩形。
 
-    容器型控件（如 `QTabBar` 的多个页签）会把 `QEvent.Type.ToolTip` 发给整条容器；
-    传入事件局部坐标 `pos` 后优先定位到当前命中的子项矩形，避免不同页签的提示都
-    叠在容器正中同一个位置。
+    容器型控件（如 `QTabBar` 的多个页签、`QWebEngineView` 内部网页元素）会把
+    `QEvent.Type.ToolTip` 发给整条容器；传入事件局部坐标 `pos` 后优先定位到
+    当前命中的子项或光标附近区域，避免提示被推到整块面板顶边。
     """
     rect = _custom_anchor_rect(anchor, pos)
     if rect is not None and not rect.isEmpty():
@@ -336,6 +379,14 @@ def anchor_rect(anchor: QWidget, pos: QPoint | None = None) -> QRect:
             tab_rect = anchor.tabRect(index)
             if not tab_rect.isEmpty():
                 return QRect(anchor.mapToGlobal(tab_rect.topLeft()), tab_rect.size())
+    if _web_engine_view(anchor) is not None and anchor.width() > 0 and anchor.height() > 0:
+        local_pos = _web_engine_local_pos(anchor, pos)
+        x = max(0, min(anchor.width() - 1, local_pos.x()))
+        y = max(0, min(anchor.height() - 1, local_pos.y()))
+        top = max(0, y - 8)
+        bottom = min(anchor.height() - 1, y + 8)
+        local = QRect(x, top, 1, max(1, bottom - top + 1))
+        return QRect(anchor.mapToGlobal(local.topLeft()), local.size())
     return QRect(anchor.mapToGlobal(QPoint(0, 0)), anchor.size())
 
 
@@ -344,27 +395,38 @@ def window_bounds(anchor: QWidget) -> QRect | None:
 
     锚点**本身**就是顶层窗口时（自己的提示挂在整块面板上），拿它自己的矩形当边界
     等于把"上方"这条路封死了：气泡会被压到锚点顶边上，看着就是没定位。这种情形
-    退回屏幕可用区。
+    退回屏幕可用区；若锚点在 `QWebEngineView` 内，则进一步收束在网页视口矩形内，
+    防止靠近边缘的网页提示压到面板顶栏或跨出分隔条。
     """
     window = anchor.window()
     if window is not None and window is not anchor:
-        return QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
-    screen = QGuiApplication.screenAt(anchor.mapToGlobal(QPoint(0, 0))) or QGuiApplication.primaryScreen()
-    return screen.availableGeometry() if screen is not None else None
+        bounds = QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
+    else:
+        screen = QGuiApplication.screenAt(anchor.mapToGlobal(QPoint(0, 0))) or QGuiApplication.primaryScreen()
+        bounds = screen.availableGeometry() if screen is not None else None
+    view = _web_engine_view(anchor)
+    if bounds is not None and view is not None and view is not window and view.width() > 0 and view.height() > 0:
+        view_rect = QRect(view.mapToGlobal(QPoint(0, 0)), view.size())
+        clipped = bounds.intersected(view_rect)
+        if not clipped.isEmpty():
+            return clipped
+    return bounds
 
 
-def preferred_side(anchor: QWidget) -> str:
+def preferred_side(anchor: QWidget, pos: QPoint | None = None) -> str:
     """这个控件的提示固定在哪一侧。
 
     控件（或任一祖先）可以用 `codepulseTipSide` 显式指定；没指定就按**控件的形状和
     位置**推：
 
+    * 网页视图（`QWebEngineView` 及其渲染宿主）的提示来自内部元素，按触发光标
+      `pos` 所在网页视口上下半部决定弹上方还是下方，避免被当作整块面板推到标题栏；
     * 竖长条（侧栏分隔条那种 4x820 的把手）弹左右——它上下都够不着边，硬按"上下半部"
       判会判到"下方"，再被窗口边界一夹，气泡就跑到窗口底边去了，跟把手毫无关系；
     * 其余（按钮、芯片、输入框）按在窗口上下半部决定弹上方还是下方。
 
-    判据全是**控件几何**，不是光标位置——所以同一组件每次都在同一侧，不会因为光标
-    落在组件哪个角落而左右横跳。
+    普通原生组件判据全是**控件几何**，不是光标位置——所以同一组件每次都在同一侧，
+    不会因为光标落在组件哪个角落而左右横跳。
     """
     widget = anchor
     while widget is not None:
@@ -375,6 +437,11 @@ def preferred_side(anchor: QWidget) -> str:
     window = anchor.window()
     if window is None or window.height() <= 0:
         return "below"
+    view = _web_engine_view(anchor)
+    if view is not None and view.height() > 0:
+        local_pos = _web_engine_local_pos(anchor, pos)
+        cursor_y = anchor.mapTo(view, local_pos).y()
+        return "above" if cursor_y > view.height() / 2 else "below"
     # 竖长条：宽不到高的三分之一。分隔条把手是最典型的一个（宽 4、高等于整窗）。
     if anchor.height() >= anchor.width() * 3:
         middle_x = anchor.mapTo(window, QPoint(anchor.width() // 2, 0)).x()
@@ -417,6 +484,9 @@ class _TooltipStyle(QObject):
                 if watched is self._active_tip:
                     self._active_tip = None
             return False
+        if kind == QEvent.Type.Paint and watched.windowType() == Qt.WindowType.ToolTip:
+            self._paint_tip(watched)
+            return False
         if watched.windowType() != Qt.WindowType.ToolTip:
             return False
         self._active_tip = watched
@@ -437,6 +507,39 @@ class _TooltipStyle(QObject):
         if kind in TIP_PLACE_EVENTS:
             self._place(watched)
         return False
+
+    @staticmethod
+    def _parse_tip_color(spec: str) -> QColor:
+        color = QColor(spec)
+        if color.isValid():
+            return color
+        text = spec.strip()
+        if text.startswith("rgba(") and text.endswith(")"):
+            parts = [part.strip() for part in text[5:-1].split(",")]
+            if len(parts) == 4:
+                r, g, b = (int(float(parts[i])) for i in range(3))
+                a_raw = float(parts[3])
+                a = round(a_raw * 255) if a_raw <= 1.0 else round(a_raw)
+                return QColor(r, g, b, max(0, min(255, a)))
+        return QColor(0, 0, 0, 20)
+
+    def _paint_tip(self, tip: QWidget) -> None:
+        """Paint smooth antialiased capsule/card fill, border, and soft shadow."""
+        from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
+
+        bg, _fg, edge = _current_tip_colors()
+        bg_color = theme.token_color('glass_bg') if theme.animation_enabled() else self._parse_tip_color(bg)
+        edge_color = self._parse_tip_color(edge)
+        ring = TIP_SHADOW_RING
+        surface = QRectF(tip.rect()).adjusted(ring, ring, -ring, -ring)
+        if surface.width() <= 0 or surface.height() <= 0:
+            return
+        radius = min(surface.height() / 2.0, float(TOOLTIP_RADIUS) if surface.height() <= 30.0 else 10.0)
+        with QPainter(tip) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if not theme.animation_enabled():
+                paint_popup_shadow(painter, surface, radius, ring=ring, peak=26.0 if theme.is_dark() else 20.0)
+            theme.paint_surface(painter, surface, radius, fill=bg_color, border=edge_color)
 
     def _fit_text(self, tip):
         """Bound the native singleton on both first display and Qt's reuse path."""
@@ -500,7 +603,8 @@ class _TooltipStyle(QObject):
             if bounds is None:
                 return
             position = anchored_position(tip.size(), anchor_rect(anchor, self._anchor_pos),
-                                         preferred_side(anchor), bounds=bounds)
+                                         preferred_side(anchor, self._anchor_pos),
+                                         gap=max(2, TIP_GAP - TIP_SHADOW_RING), bounds=bounds)
         except RuntimeError:
             # 锚点或提示窗的 C++ 对象已经析构（列表刷新把行换掉了是常见原因）。
             self._anchor = None

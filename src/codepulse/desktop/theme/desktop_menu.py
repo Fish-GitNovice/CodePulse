@@ -40,27 +40,27 @@ from codepulse.desktop.theme.desktop_typography import BODY_SIZE, control_font
 
 # 与 `GlassSessionPopup` 的 12 对齐：参考稿（2026-11-02）里菜单卡片的圆角明显比
 # 行内的 hover 块钝，10 和 8px 的行内圆角放在一起几乎分不出来。
-MENU_RADIUS = 14
+MENU_RADIUS = 11
 # 卡片内沿到菜单行的呼吸空间。
-MENU_PAD = 7
+MENU_PAD = 5
 # 窗口边缘到卡片的投影环宽度，直接取 `WhitePopup` 的 POPUP_MARGIN：
 # 同一个界面上的浮层影子应当是同一种宽窄深浅（2026-11-21 分层投影加宽后
 # 两处必须同步，这里不再各写一个数）。
 MENU_SHADOW_RING = POPUP_MARGIN
 
 # 分组线的上下留白：比行内边距大一档，菜单才读成"几段"而不是"一串"。
-MENU_RULE_MARGIN = 6
+MENU_RULE_MARGIN = 4
 
 # 纯文字菜单（终端、网页预览）：没有图标列，左右不用留图标位置。
 PLAIN_MENU_ITEMS = (
-    "QMenu::item { padding:8px 26px 8px 14px; border-radius:5px; }"
+    "QMenu::item { padding:5px 14px 5px 10px; border-radius:6px; }"
     "QMenu::item:selected { background:@hover; }"
     "QMenu::item:disabled { color:@faint; }"
-    f"QMenu::separator {{ height:1px; background:@divider; margin:{MENU_RULE_MARGIN}px 8px; }}"
+    f"QMenu::separator {{ height:1px; background:@divider; margin:{MENU_RULE_MARGIN}px 6px; }}"
 )
 
 
-def menu_style(items: str = "", *, font_size: int = BODY_SIZE, radius: int = MENU_RADIUS,
+def menu_style(items: str = "", *, font_size: int = 13, radius: int = MENU_RADIUS,
                pad: int = MENU_PAD, ring: int = MENU_SHADOW_RING) -> str:
     """菜单的完整样式表：圆角面板 + 字体 + 调用方自己的行规则。
 
@@ -96,7 +96,7 @@ class RoundedMenu(QMenu):
         self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFont(control_font())
+        self.setFont(control_font(13))
 
     def showEvent(self, event):
         super().showEvent(event)

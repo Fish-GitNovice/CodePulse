@@ -227,7 +227,9 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                     continue
                 else:
                     replacement = _spill(block.content, block.tool_use_id, runtime)
-                if replacement is None or len(replacement) >= size:
+                if replacement is None:
+                    continue
+                if len(replacement) >= size:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
                 blocks[block_index] = replace(block, content=replacement)
@@ -319,9 +321,9 @@ def _edit_placeholder(label: str, size: int, path: str) -> str:
 
 
 def _elide_edit_payloads(messages: list[Message]) -> list[Message]:
-    """把历史里较早的大段成功 edit 参数（old_string/new_string）换成紧凑占位符。"""
+    """把历史里较早的大段成功 edit 参数（old_string/new_string 或 edits）换成紧凑占位符。"""
     results = {block.tool_use_id: block for message in messages for block in message.tool_results}
-    targets: list[tuple[int, int, str, int, int]] = []
+    targets: list[tuple[int, int, str, int, int, bool]] = []
     for message_index, message in enumerate(messages):
         for call_index, call in enumerate(message.tool_uses):
             if call.name != 'edit':
@@ -329,25 +331,42 @@ def _elide_edit_payloads(messages: list[Message]) -> list[Message]:
             tool_result = results.get(call.tool_use_id)
             if tool_result is None or tool_result.is_error or not isinstance(call.input, dict):
                 continue
-            old_s = call.input.get('old_string')
-            new_s = call.input.get('new_string')
-            if not isinstance(old_s, str) or not isinstance(new_s, str):
-                continue
-            if len(old_s) + len(new_s) <= EDIT_ELIDE_MIN_CHARS:
-                continue
             path = str(call.input.get('path') or call.input.get('file_path') or '')
-            targets.append((message_index, call_index, path, len(old_s), len(new_s)))
+            batch = call.input.get('edits')
+            if isinstance(batch, list) and batch:
+                valid = [item for item in batch if isinstance(item, dict)]
+                old_len = sum(len(item['old_string']) for item in valid if isinstance(item.get('old_string'), str))
+                new_len = sum(len(item['new_string']) for item in valid if isinstance(item.get('new_string'), str))
+                is_batch = True
+            else:
+                old_s = call.input.get('old_string')
+                new_s = call.input.get('new_string')
+                if not isinstance(old_s, str) or not isinstance(new_s, str):
+                    continue
+                old_len, new_len = len(old_s), len(new_s)
+                is_batch = False
+            if old_len + new_len <= EDIT_ELIDE_MIN_CHARS:
+                continue
+            targets.append((message_index, call_index, path, old_len, new_len, is_batch))
     if len(targets) <= EDIT_ELIDE_KEEP_RECENT:
         return messages
     keep = set(range(len(targets) - EDIT_ELIDE_KEEP_RECENT, len(targets)))
-    edits: dict[int, dict[int, dict[str, str]]] = {}
-    for position, (message_index, call_index, path, old_len, new_len) in enumerate(targets):
+    edits: dict[int, dict[int, dict[str, Any]]] = {}
+    for position, (message_index, call_index, path, old_len, new_len, is_batch) in enumerate(targets):
         if position in keep:
             continue
-        edits.setdefault(message_index, {})[call_index] = {
-            'old_string': _edit_placeholder('old_string', old_len, path),
-            'new_string': _edit_placeholder('new_string', new_len, path),
-        }
+        if is_batch:
+            edits.setdefault(message_index, {})[call_index] = {
+                'edits': [{
+                    'old_string': _edit_placeholder('old_string', old_len, path),
+                    'new_string': _edit_placeholder('new_string', new_len, path),
+                }],
+            }
+        else:
+            edits.setdefault(message_index, {})[call_index] = {
+                'old_string': _edit_placeholder('old_string', old_len, path),
+                'new_string': _edit_placeholder('new_string', new_len, path),
+            }
     if not edits:
         return messages
     result = list(messages)

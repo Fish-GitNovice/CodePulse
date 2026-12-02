@@ -11,7 +11,6 @@ import logging
 import math
 import os
 import re
-import shlex
 import shutil
 import sys
 import threading
@@ -116,6 +115,13 @@ from codepulse.session.controller import SessionController, SessionHost
 from codepulse.session.projects import ProjectRegistry, ProjectView
 from codepulse.session.hooks import HookBinding
 from codepulse.session.backends import ProjectBackend
+from codepulse.desktop.chat.desktop_command_handlers import (
+    DesktopCommandHandlers,
+    MCP_COMMAND_USAGE,
+    MCP_PROBE_TIMEOUT,
+    split_mcp_definition,
+)
+from codepulse.desktop.chat.desktop_pending_queue import DesktopPendingQueue, PROMPT_QUEUE_LIMIT
 from codepulse.desktop.chat.desktop_conversations import DesktopConversationView, SESSION_PROJECT_ROLE
 
 
@@ -124,6 +130,7 @@ from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
 # desktop_glass.load / SilverDesktopApp 类属性 / load_user_fonts 的 monkeypatch
 # 依赖这里的模块全局名；控件层只按类名使用，可以安全下沉。
 from codepulse.glass import (
+    EditNoticeBar,
     GlassAddPopup,
     GlassChoicePopup,
     GlassDialog,
@@ -189,23 +196,6 @@ CAPABILITY_PULSE_MS = {
 }
 CAPABILITY_PULSE_FALLBACK = CAPABILITY_PULSE_MS[CAPABILITY_DEFAULT]
 
-# 忙时排队上限（对齐 WorkBuddy 引导队列的 19 条）：满了直接拒绝并提示，
-# 不做静默丢弃——排队的每一条都是用户明确的发送意图。
-PROMPT_QUEUE_LIMIT = 19
-
-# /mcp 的用法文本。桌面端与终端版共用同一套子命令语义；写清楚"Server 会以你的身份
-# 在本机运行"，因为 /mcp add 会把命令原样落进 .codepulse.yaml 并在下一轮执行。
-MCP_COMMAND_USAGE = (
-    "用法：\n"
-    "  /mcp                                                          查看已配置的服务与连接状态\n"
-    "  /mcp add <名称> <命令> [参数...] [-e KEY=VALUE ...]           添加本地 stdio 服务并验证连接\n"
-    "  /mcp add <名称> <http(s)://地址> [-H KEY=VALUE ...]           添加远程 HTTP 服务并验证连接\n"
-    "  /mcp remove <名称>                                            断开并从项目配置移除\n"
-    "示例：/mcp add github npx -y @modelcontextprotocol/server-github -e GITHUB_TOKEN=xxx\n"
-    "注意：Server 会以你的身份在本机运行，只添加可信来源。"
-)
-# 验证连接的超时：MCP 单个 Server 的连接超时是 30 秒，留一点余量。
-MCP_PROBE_TIMEOUT = 45.0
 # 队员邮箱的轮询间隔，与终端版一致。
 TEAM_POLL_SECONDS = 0.5
 # 停止队员是一次取消操作，不该让界面等太久。
@@ -287,6 +277,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # `SessionController`——它构造 `SessionRuntime` 时就会用到会话目录。
         from codepulse import sessions as session_store
         session_store.set_client(session_store.CLIENT_DESKTOP)
+        # 减少长会话数万个 Qt 对象在滚动/动画途中频繁触发整代 Gen2 GC 停顿。
+        if gc.get_threshold() == (700, 10, 10):
+            gc.set_threshold(2000, 20, 50)
         self.session_controller = SessionController(self.project)
         self._settings = self._make_settings()
         self._appearance_preview = None
@@ -319,10 +312,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # the same queue the model worker uses.
         self.command_registry = new_desktop_registry()
         self.command_ui = DesktopCommandUI(self)
+        self._command_handlers = DesktopCommandHandlers(self)
+        self._pending_queue = DesktopPendingQueue(self)
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.cache_read_tokens = 0
         self.cache_write_tokens = 0
+        self.last_input_tokens: int | None = None
         self.tool_count = 7
         self.mcp_summary = []
         # MCP 信任库的位置：None 表示用默认的 ~/.codepulse/mcp_trust.yaml。
@@ -728,29 +724,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.overview_controller = OverviewController(self, self.overview_store, self.chat_panel, self.stage)
         self._chat_panel_layout.addWidget(self.overview_controller.dock_frame, 0)
         self.overview_capsule = self.overview_controller.capsule
+        self.edit_notice = EditNoticeBar(on_cancel=lambda: self._cancel_message_edit(), parent=self.compose_group)
+        self.cancel_edit_button = self.edit_notice.cancel_button
+        self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer), self.edit_notice)
+        self.edit_notice.hide()
         compose = QVBoxLayout(self.composer)
         compose.setContentsMargins(18, 14, 16, 11)
         compose.setSpacing(8)
-        self.edit_notice = QFrame()
-        self.edit_notice.setObjectName("editNotice")
-        edit_row = QHBoxLayout(self.edit_notice)
-        edit_row.setContentsMargins(2, 0, 0, 6)
-        edit_row.setSpacing(6)
-        self._edit_dot = QFrame(self.edit_notice)
-        self._edit_dot.setObjectName("editNoticeDot")
-        self._edit_dot.setFixedSize(6, 6)
-        edit_row.addWidget(self._edit_dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        edit_row.addWidget(centered_label("编辑消息", "muted"), 0)
-        edit_row.addStretch()
-        self.cancel_edit_button = QPushButton("取消", self.edit_notice)
-        self.cancel_edit_button.setObjectName("cancelEdit")
-        self.cancel_edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_edit_button.setFixedHeight(18)
-        self.cancel_edit_button.setToolTip("取消编辑 · Esc")
-        self.cancel_edit_button.clicked.connect(lambda: self._cancel_message_edit())
-        edit_row.addWidget(self.cancel_edit_button, 0, Qt.AlignmentFlag.AlignVCenter)
-        compose.addWidget(self.edit_notice)
-        self.edit_notice.hide()
         compose.addWidget(self.attachment_strip)
         self.attachment_strip.hide()
         self.input = PromptEdit()
@@ -1145,6 +1125,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if workspace is not None:
             workspace.sync_theme()
             workspace.refresh_toggle_icon()
+        overview_ctrl = getattr(self, "overview_controller", None)
+        if overview_ctrl is not None:
+            overview_ctrl.topbar_button.sync_theme()
         command_bar = getattr(self, 'window_bar', None)
         if command_bar is not None:
             command_bar.apply_palette()
@@ -1230,6 +1213,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _layout_stage(self):
         # Synchronous callers also consume any already scheduled relayout.
         self._compose_relayout.stop()
+        overview_ctrl = getattr(self, "overview_controller", None)
+        if overview_ctrl is not None:
+            # 先按当前 chat_panel 宽度决定停靠概览是否让位/恢复，再读取 stage.width()，
+            # 避免跨临界点时先按旧宽度排一遍、末尾 relayout 切换后再二次重排的抖动。
+            overview_ctrl.sync_dock_visibility(reflow_stage=False)
         resize = getattr(self, 'navigation_resize', None)
         # Navigation width and visibility belong to explicit user gestures and
         # the toolbar toggle. Responsive layout must never fold or resize it.
@@ -1783,7 +1771,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if send.property("sendState") != state:
             send.setProperty("sendState", state)
             send.update()
-        tip = "正在解析附件…" if preparing else ("补充发送 · Enter" if self.busy else "发送 · Enter")
+        tip = "解析附件中" if preparing else ("补充发送 · Enter" if self.busy else "发送 · Enter")
         if send.toolTip() != tip:
             send.setToolTip(tip)
 
@@ -2842,7 +2830,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _provider_window(self, index=None) -> int:
         providers = getattr(self, "providers", [])
         if not providers:
-            return 200_000
+            from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
+            return DEFAULT_CONTEXT_WINDOW
         position = self.provider_index if index is None else index
         return desktop_panels.resolve_window_tokens(providers[min(max(position, 0), len(providers) - 1)])
 
@@ -2957,7 +2946,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if disabled:
                 tooltip = '思考已关闭'
             elif downgraded:
-                tooltip = f"不支持「{REASONING_TITLES[requested]}」，按「{reasoning_title(config, level) or 'Default'}」发送"
+                tooltip = f"已回退：{reasoning_title(config, level) or 'Default'}"
             elif not options:
                 tooltip = '不支持推理调节'
             else:
@@ -3245,8 +3234,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._adopt_remembered_catalogue()
         self.providers = self.config.providers
         self.provider_index = 0
+        from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
         self.context_window = (
-            desktop_panels.resolve_window_tokens(self.providers[0]) if self.providers else 200_000
+            desktop_panels.resolve_window_tokens(self.providers[0]) if self.providers else DEFAULT_CONTEXT_WINDOW
         )
         self.preferences_path = desktop_panels.preferences_path(self.project)
         self.preferences = desktop_panels.load_window_preferences(
@@ -3462,17 +3452,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if widget is not None:
                 theme.style_widget(widget, sheet)
 
-        style(getattr(self, "edit_notice", None),
-              "QFrame#editNotice { background: transparent; border: none;"
-              " border-bottom: 1px solid @border; }")
-        style(getattr(self, "_edit_dot", None),
-              "QFrame#editNoticeDot { background: @warning; border: none; border-radius: 3px; }")
-        edit_muted = self.edit_notice.findChild(QLabel) if getattr(self, "edit_notice", None) else None
-        style(edit_muted, "QLabel { color: @muted; font-size: 12px; font-weight: 500; border: none; }")
-        style(getattr(self, "cancel_edit_button", None),
-              "QPushButton#cancelEdit { background: transparent; border: none;"
-              " border-radius: 6px; color: @muted; font-size: 12px; padding: 0 8px 3px 8px; }"
-              " QPushButton#cancelEdit:hover { background: @hover; color: @ink; }")
+        if getattr(self, "edit_notice", None) is not None and hasattr(self.edit_notice, "sync_theme"):
+            self.edit_notice.sync_theme()
         self._apply_input_surface_style()
         style(self.plan_badge,
               "QLabel { color: @warning; background: @warning_soft;"
@@ -4645,371 +4626,51 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return self.conversation_view._open_session_by_id(session_id)
 
     def _command_extension(self, name, arguments):
-        if name == "memory":
-            self._memory_command(arguments)
-        elif name == "permission":
-            requested = arguments.removeprefix("mode ").strip()
-            if requested in {"trust project", "trust local"}:
-                self.permission_menu.request_policy_review(requested.split()[1])
-            elif requested == "policies" or requested.startswith(("trust ", "revoke ")):
-                from codepulse.permission.review import policy_command
-                from codepulse.permission.rule import RuleSet
-                try:
-                    self._command_output(policy_command(RuleSet(self.project), requested))
-                    live = getattr(self, "live_permission", None)
-                    if live is not None:
-                        live.reload_rules()
-                except (OSError, ValueError) as exc:
-                    self._command_output(str(exc), True)
-            elif requested in {"default", "acceptEdits", "plan", "bypassPermissions"}:
-                # 只有真的应用成功才说"已切换"；旧档位会在这里如实说明原因。
-                if self._apply_permission_mode(requested):
-                    self._command_output(f"权限模式已切换为 {requested}。")
-            elif requested == "reload":
-                self._command_output("已重新读取权限规则（每轮请求都会重新加载规则文件）。")
-            else:
-                self._command_output(
-                    "用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]", True
-                )
-        elif name == "resume":
-            self._resume_from_command(arguments)
-        elif name == "rewind":
-            self._rewind_command(arguments)
-        elif name == "mcp":
-            self._mcp_command(arguments)
-        elif name == "doctor":
-            self._doctor_command(arguments)
-        elif name == "hooks_allow":
-            self._hooks_allow_command(arguments)
-        elif name == "skills_allow":
-            self._skills_allow_command(arguments)
-        elif name == "settings":
-            self.open_settings()
-        elif name == "teams":
-            # 延后一拍再开模态窗：`_command_extension` 是在 `_drain` 的循环里被调的，
-            # 直接在这里 exec() 会把队列的后续处理一起卡在嵌套事件循环里。
-            QTimer.singleShot(0, self, self._show_teams)
-        else:
-            self._command_output(f"/{name} 在桌面端尚未接入。", True)
+        return self._command_handlers.handle_extension(name, arguments)
 
     def _memory_command(self, arguments):
-        # memory_manager 由 _reset_session_resources() 无条件创建，桌面端长期记忆
-        # 是接好的；这里不再留"尚未接入"的分支（那是终端版时代的过时文案）。
-        manager = self.memory_manager
-        if arguments in {"", "list"}:
-            manager.rebuild_index()
-            self._command_output(manager.build_system_reminder() or "尚无长期记忆。")
-        elif arguments == "rebuild":
-            manager.rebuild_index()
-            self._command_output("已重建记忆索引。")
-        elif arguments.startswith("clear"):
-            scope = arguments.partition(" ")[2] or "project"
-            if self._confirm("清空长期记忆", f"将删除 {scope} 范围的记忆笔记文件，此操作不可撤销。", "清空"):
-                manager.clear(scope)
-                self._command_output(f"已清空 {scope} 范围的长期记忆。")
-        else:
-            self._command_output("用法：/memory [list | rebuild | clear project | clear user | clear all]", True)
+        return self._command_handlers.memory_command(arguments)
 
-    # ── 本轮变更：差异 / 撤销 ────────────────────────────────
-    def _backup_text(self, history, backup_name) -> str:
-        if not backup_name or history is None:
-            return ""
-        try:
-            return (history.directory / backup_name).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
+    @staticmethod
+    def _backup_text(history, backup_name) -> str:
+        return DesktopCommandHandlers.backup_text(history, backup_name)
 
     def _undo_turn_changes(self):
-        snapshots = list(getattr(getattr(self, "file_history", None), "snapshots", []))
-        if not snapshots:
-            self._set_status("没有可回滚的检查点")
-            return
-        self._rewind_command(str(len(snapshots) - 1))
+        return self._command_handlers.undo_turn_changes()
 
     def _show_turn_diff(self, files, *, backups=None, title="本轮代码变更"):
-        history = getattr(self, "file_history", None)
-        snapshots = list(getattr(history, "snapshots", [])) if history is not None else []
-        if backups is None:
-            backups = (snapshots[-1].backups or {}) if snapshots else {}
-        rows = []
-        seen = set()
-        for name, _added, _removed in files or []:
-            if name in seen:
-                continue
-            seen.add(name)
-            before = self._backup_text(history, backups.get(name))
-            target = self.project / name
-            after = ""
-            if target.is_file():
-                try:
-                    after = target.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    after = ""
-            rows.append((name, before, after))
-        # Reuse the right-hand workspace for turn and checkpoint differences.
-        from codepulse.desktop.workspace.desktop_diff import show_turn_diff
-        show_turn_diff(self, title, rows)
+        return self._command_handlers.show_turn_diff(files, backups=backups, title=title)
 
     def _rewind_command(self, arguments):
-        history = getattr(self, "file_history", None)
-        snapshots = list(getattr(history, "snapshots", []))
-        if not snapshots:
-            self._command_output("当前会话没有可回滚的检查点（检查点在每轮用户消息前创建）。")
-            return
-        if not arguments.strip():
-            lines = ["可回滚的检查点（用 /rewind <序号> 恢复代码与对话）："]
-            lines.extend(f"  {index}  {snapshot.label}" for index, snapshot in enumerate(snapshots))
-            self._command_output("\n".join(lines))
-            return
-        try:
-            index = int(arguments.strip())
-        except ValueError:
-            self._command_output("用法：/rewind 或 /rewind <序号>", True)
-            return
-        if not 0 <= index < len(snapshots):
-            self._command_output(f"序号需在 0–{len(snapshots) - 1} 之间。", True)
-            return
-        snapshot = snapshots[index]
-        if not self._confirm("回滚检查点", f"恢复到检查点 {index}（{snapshot.label}），并回退对话历史。项目内的代码改动会被撤销。", "回滚"):
-            return
-        try:
-            changes, messages = history.rewind(index, restore_files=True)
-        except (OSError, ValueError) as exc:
-            self._command_output(f"回滚失败：{exc}", True)
-            return
-        # Rewind stays in this session: publish the replacement through its
-        # writer callback so reopening restores the same rewound history.
-        self.conversation.replace_messages(messages)
-        self._render_conversation()
-        self._set_chat_mode(bool(messages))
-        self._command_output(
-            f"已回滚到检查点 {index}；恢复的文件：{', '.join(changes) if changes else '无'}"
-        )
-        if self.session_id is not None:
-            try:
-                self.session_controller.save()
-            except (OSError, ValueError):
-                pass
+        return self._command_handlers.rewind_command(arguments)
 
     def _start_compact(self):
-        if self.busy:
-            self._command_output("请等待当前任务完成。", True)
-            return
-        if not self.conversation.history:
-            self._command_output("当前没有可压缩的对话。")
-            return
-        monitor = getattr(self, '_model_config_watch', None)
-        if monitor is not None:
-            monitor.check_now()
-        self.session_controller.prepare_turn()
-        self._cancel_requested.clear()
-        provider_cfg = self._effective_provider_config(self.providers[self.provider_index])
-        self.busy = True
-        self._turn_started = time.monotonic()
-        self._keep_animating()
-        self._last_error = ""
-        self._stopped = False
-        self._set_status("正在压缩上下文…")
-        overview = getattr(self, "overview_store", None)
-        if overview is not None:
-            overview.on_turn_state_sync()
-        # 空输入该是禁用的发送钮 + 停止钮；压缩期间用户仍可打字排队。
-        self._input_changed()
-        self.session_runs.start("_run_compact", (provider_cfg,))
+        return self._command_handlers.start_compact()
 
     def _mcp_command(self, arguments=""):
-        """查看 / 增删 MCP 工具服务；子命令语义与终端版保持一致。
-
-        增删改的是项目级 `.codepulse.yaml`，与终端版同一个文件。桌面端每轮请求都会
-        重新连接，所以写入后下一条消息即可生效；这里额外连接一次只是为了当场告诉
-        用户"能用/不能用"，验证完就断开，不留下长期存活的客户端。
-        """
-        parts = [item.strip('"') for item in shlex.split(arguments, posix=False)] if arguments else []
-        sub = (parts[0] if parts else "list").lower()
-        if sub in {"list", ""}:
-            self._mcp_list_command()
-        elif sub == "add":
-            self._mcp_add_command(parts[1:])
-        elif sub == "remove":
-            self._mcp_remove_command(parts[1:])
-        else:
-            self._command_output(MCP_COMMAND_USAGE, True)
+        return self._command_handlers.mcp_command(arguments)
 
     def _mcp_list_command(self):
-        rows = configured_mcp_servers(self.project)
-        if not rows:
-            self._command_output("当前项目未配置 MCP 工具服务。\n\n" + MCP_COMMAND_USAGE)
-            return
-        state = dict(getattr(self, "mcp_summary", []))
-        # 停用的条目不会出现在本轮连接摘要里：不标出来会被读成"连过了但没成功"。
-        disabled = {config.name for config in load_mcp_servers(
-            self.project, user_config=getattr(self, "user_config_path", None),
-            include_disabled=True) if not config.enabled}
-        lines = ["MCP 工具服务："]
-        for name, kind, target in rows:
-            status = "已停用" if name in disabled else state.get(name, '本轮未连接')
-            lines.append(f"  {name}  ·  {kind}  ·  {status}\n      {target}")
-        lines.append(f"配置文件：{Path(self.project) / '.codepulse.yaml'}")
-        self._command_output("\n".join(lines))
+        return self._command_handlers.mcp_list_command()
 
     @staticmethod
     def _split_mcp_definition(tokens):
-        """把 `-e K=V` / `-H K=V` 从命令行里摘出来，返回 (endpoint 与参数, definition)。
-
-        与终端版同一套解析：`-e/--env` 只对 stdio 有意义，`-H/--header` 只对 http
-        有意义，所以按 endpoint 类型决定挂到哪一边。
-        """
-        env: dict[str, str] = {}
-        headers: dict[str, str] = {}
-        rest: list[str] = []
-        pending = None
-        for token in tokens:
-            if pending == "env" and "=" in token:
-                key, value = token.split("=", 1)
-                env[key] = value
-                pending = None
-                continue
-            if pending == "header" and "=" in token:
-                key, value = token.split("=", 1)
-                headers[key] = value
-                pending = None
-                continue
-            if token in {"-e", "--env"}:
-                pending = "env"
-                continue
-            if token in {"-H", "--header"}:
-                pending = "header"
-                continue
-            rest.append(token)
-        if not rest:
-            return rest, None
-        endpoint = rest[0]
-        if endpoint.lower().startswith(("http://", "https://")):
-            definition = {"type": "http", "url": endpoint}
-            if headers:
-                definition["headers"] = headers
-        else:
-            definition = {"type": "stdio", "command": endpoint, "args": rest[1:]}
-            if env:
-                definition["env"] = env
-        return rest, definition
+        return split_mcp_definition(tokens)
 
     def _mcp_add_command(self, rest):
-        if len(rest) < 2:
-            self._command_output(MCP_COMMAND_USAGE, True)
-            return
-        name = rest[0]
-        if name in {row[0] for row in configured_mcp_servers(self.project)}:
-            self._command_output(f"{name} 已在配置中；如需更换请先 /mcp remove {name}。", True)
-            return
-        _tokens, definition = self._split_mcp_definition(rest[1:])
-        if definition is None:
-            self._command_output(MCP_COMMAND_USAGE, True)
-            return
-        try:
-            upsert_mcp_server(self.project, name, definition)
-        except ValueError as exc:
-            self._command_output(f"写入配置失败：{exc}", True)
-            return
-        path = Path(self.project) / ".codepulse.yaml"
-        config = next((item for item in load_mcp_servers(self.project) if item.name == name), None)
-        if config is None:
-            self._command_output(f"配置校验未通过，已写入 {path} 但连接时会被跳过；修正后重试。", True)
-            return
-        # 用户刚刚亲手写下了启动命令，等于已经确认过来源：直接记住信任，
-        # 免得下一条消息又为同一个服务弹一次确认框。
-        remember_mcp_trust(self.mcp_trust_path, str(self.project.resolve()), name, server_fingerprint(config))
-        self._command_output(f"已写入 {path}，正在验证连接 …")
-        self._verify_mcp_connection(config)
+        return self._command_handlers.mcp_add_command(rest)
 
     def _verify_mcp_connection(self, config):
-        """连一次、报结果、立刻断开；真正的注册发生在下一轮请求里。
-
-        必须另起线程：命令分派发生在 GUI 线程上（`_command_extension` 由 `_drain`
-        调用），而连接一个 MCP Server 动辄几十秒，在这里同步等待会把整个界面冻住。
-        完成后把结果投回队列，由 `_drain` 在 GUI 线程上渲染。
-        """
-        from codepulse.desktop.settings.desktop_mcp import probe_mcp_server
-
-        project = self.project
-        sink = self.messages.bind()
-        def worker():
-            future = None
-            try:
-                loop = self.worker_loop()
-                future = asyncio.run_coroutine_threadsafe(probe_mcp_server(config, project), loop)
-                ok, _badge_summary, message = future.result(timeout=MCP_PROBE_TIMEOUT)
-            except Exception as exc:  # 超时 / 连接炸了都要给出结论，不能哑火
-                if future is not None and not future.done():
-                    future.cancel()
-                ok, message = False, f"{config.name} 验证失败：{type(exc).__name__}: {exc}"
-            suffix = "发送下一条消息时会自动加载。" if ok else "配置已保留，修正后重试。"
-            sink.put(events.CommandOutput(f"{message}；{suffix}", not ok))
-
-        threading.Thread(target=worker, name="mcp-probe", daemon=True).start()
+        return self._command_handlers.verify_mcp_connection(config)
 
     def _doctor_command(self, arguments=""):
-        from codepulse.desktop.chat.desktop_doctor import run_doctor_check
-
-        mode = arguments.strip().lower()
-        if mode not in {"", "quick"}:
-            self._command_output(
-                "用法：/doctor [quick]\n"
-                "  /doctor       运行完整自检（含并发探测已启用的 MCP 服务）\n"
-                "  /doctor quick 仅检查运行环境、诊断日志与本地配置，不连接 MCP",
-                True,
-            )
-            return
-        probe_mcp = mode != "quick"
-        self._command_output("正在运行自检 …" if probe_mcp else "正在检查本地环境与配置 …")
-        project = self.project
-        user_config = getattr(self, "user_config_path", None)
-        active_cwd = getattr(self, "active_cwd", "") or project
-        model_name = self.command_ui.model_name() if hasattr(self, "command_ui") else ""
-        perm_mode = self.command_ui.mode() if hasattr(self, "command_ui") else getattr(self, "permission_mode", "")
-        sink = self.messages.bind()
-
-        def worker():
-            try:
-                report, _summary = asyncio.run(
-                    run_doctor_check(
-                        project,
-                        user_config=user_config,
-                        active_cwd=active_cwd,
-                        model_name=model_name,
-                        permission_mode=perm_mode,
-                        probe_mcp=probe_mcp,
-                    )
-                )
-                sink.put(events.CommandOutput(report, False))
-            except Exception as exc:
-                sink.put(events.CommandOutput(f"自检失败：{type(exc).__name__}: {exc}", True))
-
-        threading.Thread(target=worker, name="doctor-check", daemon=True).start()
+        return self._command_handlers.doctor_command(arguments)
 
     def _mcp_remove_command(self, rest):
-        if not rest:
-            self._command_output(MCP_COMMAND_USAGE, True)
-            return
-        name = rest[0]
-        if remove_mcp_server(self.project, name):
-            from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
-
-            clear_mcp_summary(self, name)
-            self._command_output(f"已从 {Path(self.project) / '.codepulse.yaml'} 移除 {name}；下一条消息起不再连接。")
-        else:
-            self._command_output(f"项目配置里没有 {name}。")
+        return self._command_handlers.mcp_remove_command(rest)
 
     def _confirm(self, title, detail, accept_text="确认"):
-        # 同一个紧凑骨架：标题一行、说明一段、动作条一行，宽度收到 408。
-        # 走到这里的都是不可逆动作（删会话 / 清记忆 / 回滚检查点）：确认键
-        # 走实心红（白字 + 深红描边），取消键补一圈边框，两个才读成一对。
-        from codepulse.glass.form import FormDialog
-        dialog = FormDialog(self, title, hint=detail, width=408)
-        dialog.footer.addStretch(1)
-        dialog.add_footer("取消", dialog.reject, "outline")
-        dialog.add_footer(accept_text, dialog.accept, "dangerSolid")
-        return dialog.exec() == QDialog.DialogCode.Accepted
+        return self._command_handlers.confirm(title, detail, accept_text)
 
     # ── 用量与压缩 ────────────────────────────────────────────
     def _usage_text(self):
@@ -5024,8 +4685,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         ring = getattr(self, "context_ring", None)
         if ring is not None:
             ring.refresh()
-        self._persist_usage()
+        # 回合进行中（busy=True）只先推迟用量落盘，避免每次流式 Usage 事件都在
+        # GUI 线程做 `atomic_write` + `os.fsync`；回合结束、切会话与关窗前仍立即落盘。
         if not self.busy:
+            self._persist_usage()
             self._set_status("")
 
     def _persist_usage(self):
@@ -5047,7 +4710,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         usage = (self.total_input_tokens, self.total_output_tokens,
                  self.cache_read_tokens, self.cache_write_tokens)
         compactions = max(0, int(getattr(self.conversation, "compactions", 0) or 0))
-        if not any(usage) and not compactions:
+        last_input = getattr(self, "last_input_tokens", None)
+        if not any(usage) and not compactions and last_input is None:
             return
         if controller.writer is None and controller.session_id is not None:
             try:
@@ -5058,6 +4722,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         controller.save_stats(
             usage=usage if any(usage) else None,
             compactions=compactions if compactions else None,
+            last_input=last_input,
         )
 
     def _show_compact(self, compact):
@@ -5373,340 +5038,52 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._input_changed()
         self._submit(prompt, draft=draft)
 
-    # ── 忙时引导与排队（对齐 WorkBuddy「队列发送方式」）────────────
+    # ── 忙时引导与排队（委托 DesktopPendingQueue）────────────
 
     def _dispatch_busy_prompt(self, prompt):
-        """Stage drafts that are not in the conversation yet; never as history."""
-        from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
-        if len(self._pending_prompt_queue) >= PROMPT_QUEUE_LIMIT:
-            self._set_status(f'待处理消息已达 {PROMPT_QUEUE_LIMIT} 条上限。')
-            return
-        resolved_images = self._resolve_images_dict(self._attached_images)
-        if resolved_images is None:
-            return
-        message = PendingMessage(prompt, dict(self._attached_files), resolved_images)
-        self._pending_prompt_queue.append(message)
-        self.input.clear()
-        self._attached_files.clear()
-        self._attached_images.clear()
-        self._refresh_attachments()
-        # 输入框空了：发送钮该收回禁用态，右侧按钮也从「发送」换回「停止」，
-        # 否则这一轮还在跑，按钮却停在一个点不动的箭头上。
-        self._input_changed()
-        self._sync_pending_messages()
-        if getattr(self.preferences, 'queue_send_mode', 'immediate') == 'immediate':
-            self._guide_pending_message(message)
-        else:
-            self._set_status('消息已暂存；点击“引导”可立即补充当前任务，或等待本轮结束后发送。')
+        return self._pending_queue.dispatch_busy_prompt(prompt)
 
     def _sync_pending_messages(self):
-        from codepulse.desktop.chat.desktop_pending_messages import PendingMessageRow
-        # Widgets belong to the visible composer; only message data is session-owned.
-        while self.pending_messages_layout.count():
-            item = self.pending_messages_layout.takeAt(0)
-            item.widget().hide()
-            item.widget().deleteLater()
-        self._pending_guidance_rows = []
-        # 已提交（模型还没读到）的补充是对话里的消息，不占暂存区；暂存区只留
-        # 真正还没进入对话的草稿——排队等本轮结束的，和被策略拦下的。
-        staged = [message for message in self._pending_prompt_queue if message.kind != 'pending']
-        for message in staged:
-            row = PendingMessageRow(message, self._guide_pending_message,
-                                    self._remove_pending_message, self._edit_pending_message,
-                                    self.pending_messages_content)
-            self.pending_messages_layout.addWidget(row)
-            self._pending_guidance_rows.append((row, message.kind))
-        self._sync_pending_transcript_rows()
-        self.pending_messages_layout.invalidate()
-        height = sum(row.sizeHint().height() for row, _kind in self._pending_guidance_rows)
-        height += max(0, len(self._pending_guidance_rows) - 1) * self.pending_messages_layout.spacing()
-        self.pending_messages_content.setMinimumHeight(height)
-        self.pending_messages.setFixedHeight(min(ui_px(144), height))
-        self.pending_messages.setVisible(bool(staged))
-        self._schedule_compose_relayout()
+        return self._pending_queue.sync_pending_messages()
 
     def _sync_pending_transcript_rows(self):
-        """让每条已提交待读取的补充在对话末尾都有一行真实消息。"""
-        for message in self._pending_prompt_queue:
-            if message.kind != 'pending':
-                continue
-            row = getattr(message, 'row', None)
-            if row is not None and row in self.transcript.messages:
-                continue
-            message.row = self.transcript.start_pending_message(
-                message.text or '请查看我添加的图片或文件。',
-                created_at=message.created_at,
-                images=list(message.images.values()),
-                files=list(message.files.keys()),
-                pending=message)
-            message.row.offer_withdraw(
-                lambda _checked=False, message=message: self._withdraw_pending_message(message))
+        return self._pending_queue.sync_pending_transcript_rows()
 
     def _remove_pending_row(self, message):
-        """摘掉一条不再属于对话的行（撤回、被拦截，或改回草稿）。"""
-        row = getattr(message, 'row', None)
-        message.row = None
-        if row is not None and row in self.transcript.messages:
-            self.transcript.remove_message(row)
+        return self._pending_queue.remove_pending_row(message)
 
     def _guide_pending_message(self, message):
-        if self._input_locked:
-            return
-        if message not in self._pending_prompt_queue:
-            return
-        if message.kind == 'pending':
-            # 已经提交过：它在对话里，等的只是模型读到（见 _continue_pending_guidance）。
-            return
-        if not self.busy:
-            self._send_pending_message(message)
-            return
-        import json
-        kwargs = {}
-        if message.files:
-            kwargs['attachment_context'] = json.dumps([
-                {'path': path, 'content': content} for path, content in message.files.items()], ensure_ascii=False)
-        if message.images:
-            resolved_images = self._resolve_images_dict(message.images)
-            if resolved_images is None:
-                return
-            kwargs['images'] = list(resolved_images.values())
-        result = self.session_runs.steer(message.text or '请查看我添加的图片或文件。', **kwargs)
-        if result and getattr(result, 'steered', False):
-            message.kind = 'pending'
-            message.steering_id = getattr(result, 'steering_id', '')
-            self._sync_pending_messages()
-            self._cut_for_steering(message)
-            self._set_status('补充已提交：模型会先读懂它，正在跑的步骤会尽快让路。')
-        else:
-            # Preparation/finalization can race with Enter; keep the complete
-            # staged draft so Finished can dispatch it instead of stranding it.
-            if getattr(result, 'reason', '') == 'invalid':
-                message.kind = 'held'
-                self._set_status('消息未能提交，请编辑后重试。')
-            else:
-                self._set_status('当前任务正在准备或结束，消息已保留，将在本轮结束后发送。')
+        return self._pending_queue.guide_pending_message(message)
 
     def _cut_for_steering(self, message):
-        """插话提交后留在同一轮连续对话里：不封「已完成」，只把后续阶段移到气泡下面。"""
-        previous = self.transcript.current
-        if previous is None or previous.role != 'assistant' or previous.activity is None:
-            return None
-        if previous.activity._streaming_response or previous.activity._response_kind == 'text':
-            # 模型正在出字：等 agent 停流后再切段，避免把同一句话劈成两半。
-            return None
-        head = previous.turn_head or previous
-        provisional = False
-        for key, row in list(self._steering_rows.items()):
-            if row is previous:
-                self._steering_rows.pop(key, None)
-                self._steering_cut.add(key)
-                provisional = True
-        if provisional and previous.is_blank():
-            self.transcript.remove_message(previous)
-            previous = next((seg for seg in reversed([head, *head.turn_segments])
-                             if seg in self.transcript.messages), head)
-        previous.suppress_footer = True
-        previous.stream.feed(previous.stream.adapter.close('text'), immediate=True)
-        previous.stream.flush()
-        previous.set_generating(False)
-        previous._refresh_footer()
-        if previous.activity is not None:
-            previous.activity.phase_label.setVisible(False)
-        started = getattr(self, '_turn_started', time.monotonic())
-        segment = self._start_message('assistant', supersede=False, continuation=True, turn_head=head)
-        self.transcript.start_activity(started, continuation=True)
-        segment.stream.flush()
-        has_waiting = any(
-            record.state == 'waiting'
-            for seg in (head, *head.turn_segments)
-            if seg.activity is not None
-            for record in seg.activity._records.values()
-        )
-        has_running = any(
-            record.state in {'requested', 'start'}
-            for seg in (head, *head.turn_segments)
-            if seg.activity is not None
-            for record in seg.activity._records.values()
-        )
-        if has_waiting:
-            segment.activity._response_kind = 'tool'
-            segment.activity.phase_label.start('等待你的授权')
-        elif has_running:
-            segment.activity._response_kind = 'tool'
-            segment.activity.phase_label.start('正在执行工具…')
-        else:
-            segment.activity.begin_waiting()
-        if message.steering_id:
-            self._steering_rows[message.steering_id] = segment
-            self._steering_cut.add(message.steering_id)
-        return segment
+        return self._pending_queue.cut_for_steering(message)
 
     def _withdraw_pending_message(self, message):
-        if message not in self._pending_prompt_queue:
-            return False
-        if message.kind == 'pending':
-            if not self.busy:
-                persisted = next((item for item in self.conversation.history
-                                  if item.steering_id == message.steering_id
-                                  and item.turn_status == 'steering_pending'), None)
-                if persisted is None:
-                    return False
-                from codepulse.execution import ExecutionJournal
-                import sqlite3
-                try:
-                    ExecutionJournal(self.project).reject_steering(message.steering_id)
-                    self.conversation.replace_messages([item for item in self.conversation.history if item is not persisted])
-                    if self.session_id is not None:
-                        self.session_controller.save()
-                except (OSError, sqlite3.Error):
-                    self._set_status('消息未能撤回，请稍后重试。')
-                    return False
-            elif not message.steering_id or not self.session_runs.unsteer(message.steering_id):
-                self._set_status('这条补充已开始读取，请在输入框继续补充修改。')
-                return False
-            seg = self._steering_rows.pop(message.steering_id, None)
-            self._steering_cut.discard(message.steering_id)
-            if seg is not None and seg is self.transcript.current and seg.is_blank() and seg.turn_head is not None:
-                chain = [seg.turn_head, *seg.turn_head.turn_segments]
-                idx = chain.index(seg) if seg in chain else -1
-                prev = chain[idx - 1] if idx > 0 else seg.turn_head
-                self.transcript.remove_message(seg)
-                if prev in self.transcript.messages:
-                    self.transcript.current = prev
-                    prev.suppress_footer = False
-                    prev.set_generating(self.busy)
-                    prev._refresh_footer()
-                    if prev.activity is not None and prev.activity.running:
-                        if any(r.state in {'requested', 'start'} for r in prev.activity._records.values()):
-                            prev.activity.phase_label.start('正在执行工具…')
-                        else:
-                            prev.activity.begin_waiting()
-        self._pending_prompt_queue.remove(message)
-        self._remove_pending_row(message)
-        self._sync_pending_messages()
-        return True
+        return self._pending_queue.withdraw_pending_message(message)
 
     def _remove_pending_message(self, message):
-        self._withdraw_pending_message(message)
+        return self._pending_queue.withdraw_pending_message(message)
 
     def _edit_pending_message(self, message):
-        if self._document_imports.pending_paths():
-            self._set_status('正在读取当前草稿的附件，请完成后再编辑消息。')
-            return
-        # Keep an existing new draft as its own staged item instead of silently
-        # overwriting text or merging different attachment identities.
-        from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
-        draft = self.input.toPlainText()
-        replacement = (PendingMessage(draft, dict(self._attached_files), dict(self._attached_images), kind='held')
-                       if draft or self._attached_files or self._attached_images else None)
-        if not self._withdraw_pending_message(message):
-            return
-        if replacement is not None:
-            self._pending_prompt_queue.append(replacement)
-        self.input.setPlainText(message.text)
-        self._attached_files = dict(message.files)
-        self._attached_images = dict(message.images)
-        self._refresh_attachments()
-        # 只有附件、没有文字时 setPlainText("") 不会发 textChanged：显式重算，
-        # 否则运行中点「编辑」后右侧还停在「停止」，改完的这句没地方提交。
-        self._input_changed()
-        self._sync_pending_messages()
-        self.input.setFocus()
-        self.input.moveCursor(self.input.textCursor().MoveOperation.End)
-        self._edit_view_from_top()
+        return self._pending_queue.edit_pending_message(message)
 
     def _drop_pending_guidance(self, kind=None):
-        kept = deque(message for message in self._pending_prompt_queue
-                     if kind is not None and message.kind != kind)
-        for message in self._pending_prompt_queue:
-            if message not in kept:
-                self._remove_pending_row(message)
-        self._pending_prompt_queue = kept
-        self._sync_pending_messages()
+        return self._pending_queue.drop_pending_guidance(kind)
 
-    def _pop_pending_guidance(self, kind, steering_id=''):
-        for message in self._pending_prompt_queue:
-            if message.kind == kind and (not steering_id or message.steering_id == steering_id):
-                self._pending_prompt_queue.remove(message)
-                self._remove_pending_row(message)
-                self._sync_pending_messages()
-                return True
-        return False
+    def _pop_pending_guidance(self, kind, steering_id=""):
+        return self._pending_queue.pop_pending_guidance(kind, steering_id)
 
-    def _take_pending_steering(self, steering_id=''):
-        """模型读到了这条补充：队列出队，但保留它在对话里的那一行。
-
-        与 `_pop_pending_guidance` 的区别就是这个「保留」：消息进入历史后仍然
-        是同一行，只是不再有「撤回」入口。
-        """
-        message = next((item for item in self._pending_prompt_queue
-                        if item.kind == 'pending'
-                        and (not steering_id or item.steering_id == steering_id)), None)
-        if message is None:
-            return None, None
-        self._pending_prompt_queue.remove(message)
-        row = getattr(message, 'row', None)
-        message.row = None
-        if row is not None:
-            row.clear_withdraw()
-            row.pending_message = None
-            row.refresh_edit_action(self.busy)
-        return message, row
+    def _take_pending_steering(self, steering_id=""):
+        return self._pending_queue.take_pending_steering(steering_id)
 
     def _send_pending_message(self, message):
-        if self.busy or message not in self._pending_prompt_queue or message.kind == 'pending':
-            return
-        # The staged message has its own attachment snapshot. Preserve the new
-        # draft even through a prompt hook, which may complete asynchronously.
-        draft = self.input.toPlainText()
-        files, images = self._attached_files, self._attached_images
-        self._attached_files, self._attached_images = dict(message.files), dict(message.images)
-        self._pending_prompt_queue.remove(message)
-        self._sync_pending_messages()
-        try:
-            self._submit(message.text or '请查看我添加的图片或文件。', draft=message.text)
-            run = self.session_runs.current()
-            if run is not None and run.gate is not None:
-                run.gate['staged_message'] = message
-        finally:
-            self.input.setPlainText(draft)
-            self._attached_files, self._attached_images = files, images
-            self._refresh_attachments()
+        return self._pending_queue.send_pending_message(message)
 
     def _flush_queued_prompts(self):
-        if self.busy or self._last_error or self._stopped:
-            return
-        message = next((item for item in self._pending_prompt_queue if item.kind == 'queued'), None)
-        if message is not None:
-            self._send_pending_message(message)
+        return self._pending_queue.flush_queued_prompts()
 
     def _continue_pending_guidance(self):
-        pending = [message for message in self._pending_prompt_queue if message.kind == 'pending']
-        if not pending:
-            return
-        saved = {message.steering_id: message for message in self.conversation.history if message.steering_id}
-        resume = False
-        for message in pending:
-            persisted = saved.get(message.steering_id)
-            if persisted is None:
-                # 历史里已经没有这条补充（被拦下或没落盘）：退回草稿区，等本轮结束再发。
-                message.kind = 'queued'
-                self._remove_pending_row(message)
-            elif persisted.turn_status == 'steering_pending':
-                resume = True
-            else:
-                self._pending_prompt_queue.remove(message)
-                self._remove_pending_row(message)
-        self._sync_pending_messages()
-        if resume and not self.busy and not self._last_error and not self._stopped:
-            prev = next((m for m in reversed(self.transcript.messages) if m.role == 'assistant'), None)
-            head = (prev.turn_head or prev) if prev is not None else None
-            if head is not None:
-                self._start_message('assistant', supersede=False, continuation=True, turn_head=head)
-                self._launch_turn(resuming_head=head)
-            else:
-                self._start_message('assistant')
-                self._launch_turn()
+        return self._pending_queue.continue_pending_guidance()
 
     def _retry_failed_reply(self, message):
         if (self.busy or self._input_locked or self._editing_message is not None
@@ -6479,6 +5856,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.chat_title.toolTip() or self.chat_title.text(), self.input.toPlainText(),
             dict(self._attached_files), dict(self._attached_images),
             (self.total_input_tokens, self.total_output_tokens, self.cache_read_tokens, self.cache_write_tokens),
+            last_input=self.last_input_tokens,
         ))
 
     def _restore_project_view(self):
@@ -6499,6 +5877,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._attached_files = dict(view.files)
             self._attached_images = dict(view.images)
             self.total_input_tokens, self.total_output_tokens, self.cache_read_tokens, self.cache_write_tokens = view.usage
+            self.last_input_tokens = view.last_input
             self.input.setPlainText(view.draft)
             self._refresh_attachments()
             self._set_status("")
@@ -6510,6 +5889,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._popped_image_keys.clear()
         self.total_input_tokens = self.total_output_tokens = 0
         self.cache_read_tokens = self.cache_write_tokens = 0
+        self.last_input_tokens = None
         self._refresh_attachments()
         session_id = self._settings.value(self._project_session_key(self.project), "")
         if isinstance(session_id, str) and session_id:

@@ -19,16 +19,29 @@ def message_units(message: Message) -> int:
     return _message_units(message)
 
 
+def _tools_utf8_bytes(request: Request) -> int:
+    if not request.tools:
+        return 0
+    key = (id(request.tools), len(request.tools))
+    cached = getattr(request, '_tools_bytes_cache', None)
+    if cached is not None and cached[0] == key:
+        return int(cached[1])
+    size = len(json.dumps(request.tools, ensure_ascii=False).encode('utf-8'))
+    try:
+        object.__setattr__(request, '_tools_bytes_cache', (key, size))
+    except Exception:
+        pass
+    return size
+
+
 def request_overhead(request: Request) -> int:
     """Conservative extra input estimate; provider usage remains the anchor.
 
     UTF-8 bytes / 3 deliberately reserves more room for non-ASCII instructions
     than the history's unit heuristic. This is not an exact tokenizer.
     """
-    parts = [request.system.stable, request_context(request)]
-    if request.tools:
-        parts.append(json.dumps(request.tools, ensure_ascii=False))
-    return math.ceil(sum(len(part.encode('utf-8')) for part in parts) / 3) + 16 * len(request.tools)
+    base = sum(len(part.encode('utf-8')) for part in (request.system.stable, request_context(request)))
+    return math.ceil((base + _tools_utf8_bytes(request)) / 3) + 16 * len(request.tools)
 
 
 def estimate_request(request: Request, conversation: Conversation) -> int:
@@ -62,7 +75,7 @@ def usage_categories(request: Request, conversation: Conversation, *, skill_mess
     stable_bytes = len(request.system.stable.encode('utf-8'))
     context_bytes = len(context.encode('utf-8'))
     env_bytes = len(environment.encode('utf-8'))
-    tools_bytes = len(json.dumps(request.tools, ensure_ascii=False).encode('utf-8')) if request.tools else 0
+    tools_bytes = _tools_utf8_bytes(request)
     tool_count_overhead = 16 * len(request.tools)
     components = {
         'system': stable_bytes / 3,

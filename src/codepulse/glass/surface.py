@@ -8,10 +8,10 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 
 from ..desktop.theme.svg_icon import render_svg
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS, draw_text_centred
@@ -291,11 +291,171 @@ def label(text: str, name="", *, font_size=None) -> QLabel:
 
 
 class CenteredLabel(QLabel):
-    """单行视觉居中文本标签：消除 Qt 默认按 ascent+descent 居中带来的中文下偏 1px 错位。"""
+    """单行视觉居中文本标签：消除 Qt 默认按 ascent+descent 居中带来的中文下偏 1px 错位，可选支持拖拽划选复制。"""
 
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
         self.setTextFormat(Qt.TextFormat.PlainText)
+        self._selectable = False
+        self._copy_source = ""
+        self._sel_anchor = -1
+        self._sel_cursor = -1
+        self._dragging = False
+
+    def set_selectable(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._selectable == flag:
+            return
+        self._selectable = flag
+        self.setCursor(Qt.CursorShape.IBeamCursor if flag else Qt.CursorShape.ArrowCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus if flag else Qt.FocusPolicy.NoFocus)
+        if not flag:
+            self.clear_selection()
+
+    def set_copy_source(self, text: str) -> None:
+        self._copy_source = str(text or "")
+
+    def setText(self, text: str) -> None:
+        if text != self.text():
+            self._sel_anchor = -1
+            self._sel_cursor = -1
+        super().setText(text)
+
+    def clear_selection(self) -> None:
+        if self._sel_anchor != -1 or self._sel_cursor != -1:
+            self._sel_anchor = -1
+            self._sel_cursor = -1
+            self._dragging = False
+            self.update()
+
+    def selected_range(self) -> tuple[int, int]:
+        n = len(self.text())
+        if not self._selectable or self._sel_anchor < 0 or self._sel_cursor < 0 or n == 0:
+            return 0, 0
+        start = max(0, min(n, min(self._sel_anchor, self._sel_cursor)))
+        end = max(0, min(n, max(self._sel_anchor, self._sel_cursor)))
+        return start, end
+
+    def selected_text(self) -> str:
+        text = self.text()
+        start, end = self.selected_range()
+        if end <= start:
+            return ""
+        if self._copy_source and start == 0 and end == len(text):
+            return self._copy_source
+        return text[start:end]
+
+    def copy_selection(self) -> bool:
+        chosen = self.selected_text()
+        if not chosen:
+            return False
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(chosen)
+            return True
+        return False
+
+    def _horiz_align(self):
+        horiz = self.alignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
+        return horiz if horiz else Qt.AlignmentFlag.AlignLeft
+
+    def _text_origin_x(self, rect: QRectF, fm: QFontMetricsF, text: str) -> float:
+        horiz = self._horiz_align()
+        adv = fm.horizontalAdvance(text)
+        if horiz & Qt.AlignmentFlag.AlignHCenter:
+            return rect.center().x() - adv / 2.0
+        if horiz & Qt.AlignmentFlag.AlignRight:
+            return rect.right() - adv
+        return rect.left()
+
+    def _char_index_at(self, pos_x: float) -> int:
+        text = self.text()
+        if not text:
+            return 0
+        rect = QRectF(self.contentsRect())
+        fm = QFontMetricsF(self.font())
+        rel = pos_x - self._text_origin_x(rect, fm, text)
+        if rel <= 0.0:
+            return 0
+        prev_x = 0.0
+        for idx in range(1, len(text) + 1):
+            cur_x = fm.horizontalAdvance(text[:idx])
+            if rel <= (prev_x + cur_x) / 2.0:
+                return idx - 1
+            prev_x = cur_x
+        return len(text)
+
+    def mousePressEvent(self, event):
+        if self._selectable and event.button() == Qt.MouseButton.LeftButton:
+            pos_x = event.position().x() if hasattr(event, "position") else float(event.x())
+            idx = self._char_index_at(pos_x)
+            self._sel_anchor = idx
+            self._sel_cursor = idx
+            self._dragging = True
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._selectable and self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            pos_x = event.position().x() if hasattr(event, "position") else float(event.x())
+            idx = self._char_index_at(pos_x)
+            if idx != self._sel_cursor:
+                self._sel_cursor = idx
+                self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._selectable and self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            if self._sel_anchor == self._sel_cursor:
+                self._sel_anchor = -1
+                self._sel_cursor = -1
+                self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self._selectable and event.button() == Qt.MouseButton.LeftButton and self.text():
+            self._sel_anchor = 0
+            self._sel_cursor = len(self.text())
+            self._dragging = False
+            self.update()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if self._selectable:
+            self.clear_selection()
+
+    def keyPressEvent(self, event):
+        if self._selectable and event.matches(QKeySequence.StandardKey.Copy) and self.copy_selection():
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        if not self._selectable or not self.text():
+            super().contextMenuEvent(event)
+            return
+        from codepulse.desktop.theme.desktop_menu import rounded_menu
+
+        menu = rounded_menu(self)
+        chosen = self.selected_text()
+        act_copy = menu.addAction("复制" if chosen else "复制整行")
+        act_copy.triggered.connect(
+            self.copy_selection
+            if chosen
+            else (lambda: QApplication.clipboard().setText(self._copy_source or self.text()))
+        )
+        menu.exec(event.globalPos())
 
     def paintEvent(self, event):
         text = self.text()
@@ -305,13 +465,29 @@ class CenteredLabel(QLabel):
         if rect.isEmpty():
             return
         with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             painter.setFont(self.font())
+            start, end = self.selected_range()
+            if end > start:
+                fm = QFontMetricsF(self.font())
+                x0 = self._text_origin_x(rect, fm, text)
+                x1 = x0 + fm.horizontalAdvance(text[:start])
+                x2 = x0 + fm.horizontalAdvance(text[:end])
+                sel_h = min(rect.height(), fm.height() + 2.0)
+                sel_rect = QRectF(
+                    max(rect.left(), x1),
+                    rect.center().y() - sel_h / 2.0,
+                    max(1.0, min(rect.right(), x2) - max(rect.left(), x1)),
+                    sel_h,
+                )
+                sel_col = QColor(theme.token_color("accent"))
+                sel_col.setAlpha(72 if theme.is_dark() else 62)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(sel_col)
+                painter.drawRoundedRect(sel_rect, 2.5, 2.5)
             painter.setPen(self.palette().color(self.foregroundRole()))
-            horiz = self.alignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
-            if not horiz:
-                horiz = Qt.AlignmentFlag.AlignLeft
-            flags = horiz | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
+            flags = self._horiz_align() | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
             draw_text_centred(painter, rect, text, flags)
 
 
@@ -351,12 +527,17 @@ class OutlineLabel(QLabel):
     _STROKE_EM = {800: .019, 900: .031}
 
     def _text_path(self, font, text):
+        key = (font.key(), text)
+        cached = getattr(self, "_cached_text_path", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         spacing = font.letterSpacing()
         plain = spacing == 0 or (
             font.letterSpacingType() == QFont.SpacingType.PercentageSpacing and spacing == 100)
         path = QPainterPath()
         if plain:
             path.addText(QPointF(0, 0), font, text)
+            self._cached_text_path = (key, path)
             return path
         # metrics 里的 advance 已经含字距，直接拿来做步进即可。
         metrics = QFontMetricsF(font)
@@ -364,6 +545,7 @@ class OutlineLabel(QLabel):
         for char in text:
             path.addText(QPointF(x, 0), font, char)
             x += metrics.horizontalAdvance(char)
+        self._cached_text_path = (key, path)
         return path
 
     def _stroke_width(self, font):

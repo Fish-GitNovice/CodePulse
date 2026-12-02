@@ -132,24 +132,38 @@ class TeamManager:
         # Pane managers keep their own objects, but new peers are registered by
         # the lead after the pane starts. Merge only missing roster entries so
         # refreshing never overwrites this process's current execution state.
+        stamps = getattr(team, "_file_stamps", None)
+        if stamps is None:
+            stamps = {}
+            setattr(team, "_file_stamps", stamps)
+        cfg_path = team.directory / "config.json"
         try:
-            data = json.loads((team.directory / "config.json").read_text(encoding="utf-8"))
-            for item in data["members"]:
-                if item["name"] not in team.members:
-                    team.members[item["name"]] = Member(**item)
+            cfg_mtime = cfg_path.stat().st_mtime_ns
+            if stamps.get("config") != cfg_mtime:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                for item in data["members"]:
+                    if item["name"] not in team.members:
+                        team.members[item["name"]] = Member(**item)
+                stamps["config"] = cfg_mtime
         except (ValueError, KeyError, TypeError, OSError):
             pass
         for member in team.members.values():
             if member.backend_type != "in-process" and member.name != "lead":
                 path = team.directory / "progress" / f"{member.agent_id}.json"
-                if path.exists():
-                    try:
-                        value = json.loads(path.read_text(encoding="utf-8"))
-                        for key in ("status", "last_message", "plan_mode_required", "tool_count", "tokens", "last_activity"):
-                            if key in value:
-                                setattr(member, key, value[key])
-                    except (ValueError, KeyError, OSError):
-                        pass
+                try:
+                    mtime = path.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if stamps.get(member.agent_id) == mtime:
+                    continue
+                try:
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    for key in ("status", "last_message", "plan_mode_required", "tool_count", "tokens", "last_activity"):
+                        if key in value:
+                            setattr(member, key, value[key])
+                    stamps[member.agent_id] = mtime
+                except (ValueError, KeyError, OSError):
+                    pass
 
     def create(self, name: str, backend: str | None = None) -> Team:
         base = sanitize_team_name(name)

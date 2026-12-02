@@ -347,8 +347,7 @@ class GlassDialog(QDialog):
 
     def paintEvent(self, event):
         if self.property("_codepulseSettingsRoot"):
-            from codepulse.desktop.settings.desktop_settings_style import palette
-            colors = palette()
+            colors = theme.settings_palette()
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 theme.paint_surface(painter, self.rect(), self.corner_radius,

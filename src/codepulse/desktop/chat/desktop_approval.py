@@ -178,7 +178,7 @@ class ApprovalCard(QWidget):
         menu = GlassSessionPopup(self.scope_button, [
             ('允许本次', self.accept),
             ('允许本会话', lambda: self.answer('allow_session')),
-        ], width=190)
+        ], width=136, compact=True)
         menu.rows[1].setToolTip('仅当前会话有效')
         self.popup = menu
         def cleared():

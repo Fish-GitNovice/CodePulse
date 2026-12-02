@@ -5,6 +5,8 @@ monospaced stack. Semantic colors and keyboard focus are shared across pages.
 """
 from __future__ import annotations
 
+from math import ceil, floor
+
 from PySide6.QtCore import (
     QEasingCurve, QEvent, QObject, QPointF, Property, QPropertyAnimation, QRectF, QSize, Qt, QTimer,
     Signal,
@@ -315,6 +317,20 @@ def draw_chevron(
     painter.restore()
 
 
+DISCLOSURE_DURATION = 200
+DISCLOSURE_EASING = QEasingCurve.Type.OutCubic
+
+
+def snap_frame(bounds, ratio: float = 1.0) -> QRectF:
+    """Snap window bounds outward to device pixel boundaries."""
+    ratio = ratio or 1.0
+    left = floor(bounds.left() * ratio) / ratio
+    top = floor(bounds.top() * ratio) / ratio
+    right = ceil(bounds.right() * ratio) / ratio
+    bottom = ceil(bounds.bottom() * ratio) / ratio
+    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top))
+
+
 class SectionHeading(QPushButton):
     """侧栏/工作台分区标题（最近/空间/产物）：可点按折叠，文字右侧一枚细箭头。
 
@@ -327,9 +343,8 @@ class SectionHeading(QPushButton):
         self.setCheckable(True)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        from codepulse.desktop.shell.desktop_navigation_animation import HeightDisclosure
-        self.chevron = ChevronAnimator(self, duration=HeightDisclosure.DURATION,
-                                       easing=HeightDisclosure.EASING)
+        self.chevron = ChevronAnimator(self, duration=DISCLOSURE_DURATION,
+                                       easing=DISCLOSURE_EASING)
         self.chevron.changed.connect(self.update)
         self.toggled.connect(lambda checked: self.chevron.set_open(checked, animate=self.isVisible()))
 

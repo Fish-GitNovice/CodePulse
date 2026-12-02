@@ -198,13 +198,13 @@ class SessionController:
         except Exception:
             logging.getLogger(__name__).debug("压缩次数写入失败", exc_info=True)
 
-    def save_stats(self, *, usage=None, compactions=None):
-        """合并落盘用量与压缩次数，避免同一时刻写两次 usage.json。"""
+    def save_stats(self, *, usage=None, compactions=None, last_input=None):
+        """合并落盘用量、单步非缓存输入与压缩次数，避免同一时刻写两次 usage.json。"""
         writer = self.writer
         if writer is None or self.session_id is None:
             return
         try:
-            writer.save_stats(usage=usage, compactions=compactions)
+            writer.save_stats(usage=usage, compactions=compactions, last_input=last_input)
         except Exception:
             logging.getLogger(__name__).debug("会话统计写入失败", exc_info=True)
 
