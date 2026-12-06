@@ -382,6 +382,96 @@ def install_preview_perf_guard(profile, *, max_pixels: int = PREVIEW_MAX_WEBGL_P
 
 
 _SHARED_WEB_PROFILES = {}
+_GUARDED_PAGE_CLS = None
+
+
+def _browser_host_kind(hostname: str) -> str:
+    """Classify host as ``metadata``, ``local``, or ``public``."""
+    import ipaddress
+    import socket
+
+    host = (hostname or "").strip("[]").lower()
+    if not host:
+        return "public"
+    if host == "localhost" or host.endswith(".localhost"):
+        return "local"
+    ips = []
+    literal = True
+    try:
+        ips.append(ipaddress.ip_address(host))
+    except ValueError:
+        literal = False
+        try:
+            for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+                addr = item[4][0].split("%", 1)[0]
+                ips.append(ipaddress.ip_address(addr))
+        except OSError:
+            return "public"
+    from codepulse.public_http import _FAKE_IP_NETWORKS, _METADATA_ADDRESSES, _SHARED_NETWORKS
+
+    for ip in ips:
+        check = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        if (str(check) in _METADATA_ADDRESSES or check.is_link_local
+                or any(check in net for net in _SHARED_NETWORKS)
+                or (literal and any(check in net for net in _FAKE_IP_NETWORKS))):
+            return "metadata"
+        if check.is_loopback or check.is_private or check.is_unspecified or check.is_reserved:
+            if not literal and any(check in net for net in _FAKE_IP_NETWORKS):
+                continue
+            return "local"
+    return "public"
+
+
+def _guarded_web_page_cls():
+    """Return a QWebEnginePage subclass that syncs JS policy on every main navigation."""
+    global _GUARDED_PAGE_CLS
+    if _GUARDED_PAGE_CLS is not None:
+        return _GUARDED_PAGE_CLS
+    from PySide6.QtWebEngineCore import QWebEnginePage
+
+    class _GuardedWebPage(QWebEnginePage):
+        def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+            scheme = (url.scheme() or "").lower()
+            if scheme in {"http", "https"}:
+                if _browser_host_kind(url.host()) == "metadata":
+                    return False
+            if is_main_frame:
+                apply_page_security(self, javascript=javascript_allowed_for(url))
+            return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
+    _GUARDED_PAGE_CLS = _GuardedWebPage
+    return _GUARDED_PAGE_CLS
+
+
+def _install_ssrf_interceptor(profile):
+    """Block cloud metadata requests and public-to-local redirects/subresources."""
+    if profile is None:
+        return
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor
+    except ImportError:
+        return
+    if getattr(profile, "_ssrf_interceptor", None) is not None:
+        return
+
+    class _SsrfInterceptor(QWebEngineUrlRequestInterceptor):
+        def interceptRequest(self, info):
+            url = info.requestUrl()
+            scheme = (url.scheme() or "").lower()
+            if scheme not in {"http", "https"}:
+                return
+            kind = _browser_host_kind(url.host())
+            if kind == "metadata":
+                info.block(True)
+                return
+            if kind == "local":
+                origin = info.firstPartyUrl()
+                if (origin.scheme() or "").lower() in {"http", "https"} and _browser_host_kind(origin.host()) == "public":
+                    info.block(True)
+
+    interceptor = _SsrfInterceptor(profile)
+    profile.setUrlRequestInterceptor(interceptor)
+    profile._ssrf_interceptor = interceptor
 
 
 def _clear_shared_web_profiles():
@@ -404,6 +494,7 @@ def shared_web_profile(*, loopback_only: bool = False):
         shared_web_profile._quit_hooked = True
     configure_preview_profile(profile)
     install_preview_perf_guard(profile, loopback_only=loopback_only)
+    _install_ssrf_interceptor(profile)
     _SHARED_WEB_PROFILES[loopback_only] = profile
     return profile
 
@@ -420,12 +511,11 @@ def prewarm_web_engine():
         return
     try:
         from PySide6.QtWebEngineWidgets import QWebEngineView
-        from PySide6.QtWebEngineCore import QWebEnginePage
     except ImportError:
         return
     view = QWebEngineView()
     profile = shared_web_profile(loopback_only=True)
-    page = QWebEnginePage(profile, view)
+    page = _guarded_web_page_cls()(profile, view)
     apply_page_security(page)
     view.setPage(page)
     view.page().setBackgroundColor(theme.token_color('canvas'))
@@ -2136,6 +2226,8 @@ class WorkspaceBrowser(QWidget):
 
     def hideEvent(self, event):
         self._web_resize.cancel()
+        if self._preview_request is not None:
+            self._cancel_preview('preview_not_visible', '右侧浏览器已被收起或切换，请回到浏览器标签查看。')
         if self.view is not None:
             _set_page_lifecycle(self.view, active=False)
         super().hideEvent(event)
@@ -2188,10 +2280,12 @@ class WorkspaceBrowser(QWidget):
             if hasattr(view, '_owned_profile'):
                 del view._owned_profile
             view.setParent(self)
+            guarded_cls = _guarded_web_page_cls()
+            if not isinstance(view.page(), guarded_cls):
+                view.setPage(guarded_cls(self.profile, view))
         else:
             try:
                 from PySide6.QtWebEngineWidgets import QWebEngineView
-                from PySide6.QtWebEngineCore import QWebEnginePage
             except ImportError:
                 self.hint.setText('浏览器组件未安装，请安装项目依赖后重启。')
                 self.hint.show()
@@ -2199,7 +2293,7 @@ class WorkspaceBrowser(QWidget):
             self.view = QWebEngineView(self)
             # Reuse the shared off-the-record loopback browser profile cleanly across tabs.
             self.profile = shared_web_profile(loopback_only=True)
-            page = QWebEnginePage(self.profile, self.view)
+            page = _guarded_web_page_cls()(self.profile, self.view)
             apply_page_security(page)
             self.view.setPage(page)
             view = self.view
@@ -2207,6 +2301,7 @@ class WorkspaceBrowser(QWidget):
         # 预热视图可能是在收紧设置之前建的；收养后统一再应用一次。
         configure_preview_profile(self.profile)
         install_preview_perf_guard(self.profile, loopback_only=True)
+        _install_ssrf_interceptor(self.profile)
         apply_page_security(self.view.page())
         configure_preview_page_settings(self.view.page())
         # 撤掉渲染委托的不透明声明并锁定清屏底色，防止 RHI 纹理重建期漏出桌面。
@@ -2349,6 +2444,7 @@ class WorkspaceBrowser(QWidget):
         self._load_failed = False
         self.set_location(target.toDisplayString())
         self.pages.setCurrentWidget(self.view)
+        apply_page_security(self.view.page(), javascript=javascript_allowed_for(target))
         self._preview_timer.start(45000)
         self.view.load(target)
 
@@ -2443,7 +2539,9 @@ class WorkspaceBrowser(QWidget):
             self.pages.setCurrentWidget(self.view)
             history = self.view.history()
             if history.canGoBack():
-                history.goToItem(history.itemAt(history.currentItemIndex() - 1))
+                item = history.itemAt(history.currentItemIndex() - 1)
+                apply_page_security(self.view.page(), javascript=javascript_allowed_for(item.url()))
+                history.goToItem(item)
 
     def forward(self):
         self._cancel_preview('preview_navigation_changed', '已手动前进，原预览请求已结束。')
@@ -2451,7 +2549,9 @@ class WorkspaceBrowser(QWidget):
             self.pages.setCurrentWidget(self.view)
             history = self.view.history()
             if history.canGoForward():
-                history.goToItem(history.itemAt(history.currentItemIndex() + 1))
+                item = history.itemAt(history.currentItemIndex() + 1)
+                apply_page_security(self.view.page(), javascript=javascript_allowed_for(item.url()))
+                history.goToItem(item)
 
     def reload(self):
         self._cancel_preview('preview_navigation_changed', '已手动刷新，原预览请求已结束。')
@@ -2485,6 +2585,9 @@ class WorkspaceBrowser(QWidget):
             self.owner.host._set_status(str(exc))
             return
         if not target.isEmpty():
+            if (target.scheme() or '').lower() not in {'http', 'https'}:
+                self.owner.host._set_status('仅支持在系统浏览器打开 HTTP/HTTPS 网页')
+                return
             QDesktopServices.openUrl(target)
 
     def show_menu(self):

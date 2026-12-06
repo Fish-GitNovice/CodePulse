@@ -1053,6 +1053,8 @@ def _config_from_mapping(data: Any) -> Config:
             if raw_base is not None and str(raw_base).strip()
             else (preset.base_url if preset is not None else None)
         )
+        if base_url is not None and not _valid_provider_base_url(base_url):
+            raise ConfigError(f"providers[{i}].base_url 必须是不含账号密码和控制字符的 http(s) 地址")
 
         # ⑧ 能力：显式替换 > 目录预设 > 协议默认。
         raw_capabilities = item.get("capabilities")
@@ -1131,6 +1133,26 @@ def _config_from_mapping(data: Any) -> Config:
 
 
 _MCP_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _valid_provider_base_url(value: str) -> bool:
+    """Validate provider base_url: http(s) only, no userinfo or control characters."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if any(ord(char) < 32 or char.isspace() for char in value.strip()):
+        return False
+    try:
+        parsed = urlsplit(value.strip())
+        return (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and "@" not in parsed.netloc
+            and (parsed.port is None or 1 <= parsed.port <= 65535)
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def valid_mcp_url(value: str) -> bool:

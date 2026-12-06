@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
 import posixpath
-from xml.etree import ElementTree as ET
+from lxml import etree as ET
 from zipfile import BadZipFile, ZipFile
+
+_SAFE_XML_PARSER = ET.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
 
 from .document_text import DOCUMENT_SIZE_LIMIT, _check_cancel, _check_package
 
@@ -23,7 +25,7 @@ def inspect_presentation(path, cancelled=None):
         with ZipFile(path) as book:
             def xml(name):
                 _check_cancel(cancelled)
-                return ET.fromstring(book.read(name))
+                return ET.fromstring(book.read(name), parser=_SAFE_XML_PARSER)
 
             def relationships(part):
                 name = str(PurePosixPath(part).parent / '_rels' / (PurePosixPath(part).name + '.rels'))

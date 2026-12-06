@@ -76,8 +76,9 @@ CREDENTIAL_NAMES = frozenset({
 # 代价是 CACHE_KEY / LICENSE_KEY 也被算作凭据——宁严勿宽（审计 H-3）。
 CREDENTIAL_SUFFIXES = (
     "_API_KEY", "_APIKEY", "_ACCESS_KEY", "_SECRET_KEY", "_SECRET",
-    "_TOKEN", "_PASSWORD", "_PASSWD", "_CREDENTIALS", "_PRIVATE_KEY",
-    "_KEY", "_PASS", "_PWD", "_DSN", "_CONNECTION_STRING", "_AUTH",
+    "_TOKEN", "_AUTHTOKEN", "_PASSWORD", "_PASSWD", "_PASSPHRASE",
+    "_CREDENTIALS", "_PRIVATE_KEY", "_KEY", "_PASS", "_PWD",
+    "_DSN", "_CONNECTION_STRING", "_AUTH", "_URI",
 )
 # 少数凭据靠前缀标记（没有统一后缀）。
 CREDENTIAL_PREFIXES = ("AWS_SECRET", "AWS_SESSION")
@@ -136,7 +137,14 @@ def runtime_environment(base: Mapping[str, str] | None = None) -> dict[str, str]
 def filtered_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """全继承但剔除凭据：给用户直接批准过的 ``run`` 命令。"""
     source = os.environ if base is None else base
-    return {key: value for key, value in source.items() if not is_credential(key)}
+    env: dict[str, str] = {}
+    for key, value in source.items():
+        if is_credential(key):
+            continue
+        if key in _PROXY_KEYS or key.lower() in _PROXY_KEYS:
+            value = _strip_proxy_userinfo(value)
+        env[key] = value
+    return env
 
 
 def config_search_paths(project_root: str | Path) -> tuple[Path, Path]:
@@ -171,8 +179,33 @@ def referenced_env_names(*config_paths: str | Path) -> frozenset[str]:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        names.update(ENV_REF_PATTERN.findall(text))
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            names.update(ENV_REF_PATTERN.findall(line))
     return frozenset(names)
+
+
+def _trusted_project_env_names(config_path: Path) -> set[str]:
+    """Extract ``${VAR}`` only from trusted routing sections of a project config."""
+    import yaml
+    from . import config_trust
+
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    trust = config_trust.load_trust()
+    approved = config_trust.trusted_sections(trust, config_path.parent.parent, data)
+    if not approved:
+        return set()
+    names: set[str] = set()
+    for section in approved:
+        if section in data:
+            names.update(ENV_REF_PATTERN.findall(yaml.safe_dump(data[section], allow_unicode=True)))
+    return names
 
 
 def task_environment(config_paths: tuple[str | Path, ...] = (),
@@ -183,9 +216,36 @@ def task_environment(config_paths: tuple[str | Path, ...] = (),
     能读到"用户自己在配置里指名要用"的环境变量。``${OPENAI_API_KEY}`` 写在
     配置里就是一次显式授权，没写到的凭据一律不给。
     """
+    from .config import user_config_path
+
+    env = filtered_environment(base)
     source = os.environ if base is None else base
-    env = {key: value for key, value in source.items() if not is_credential(key)}
-    wanted = referenced_env_names(*config_paths)
+    try:
+        user_resolved = os.path.normcase(str(user_config_path().resolve(strict=False)))
+    except (OSError, ValueError, RuntimeError):
+        user_resolved = ""
+
+    wanted: set[str] = set()
+    other_paths: list[str | Path] = []
+    for raw in config_paths:
+        if not raw:
+            continue
+        try:
+            resolved = Path(raw).resolve(strict=False)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        is_project_cfg = (
+            resolved.name == "config.yaml"
+            and resolved.parent.name == ".codepulse"
+            and os.path.normcase(str(resolved)) != user_resolved
+        )
+        if is_project_cfg:
+            wanted.update(_trusted_project_env_names(resolved))
+        else:
+            other_paths.append(raw)
+
+    if other_paths:
+        wanted.update(referenced_env_names(*other_paths))
     if wanted:
         for key, value in source.items():
             if key in wanted:

@@ -19,7 +19,7 @@ import time
 
 from ..config import ProviderConfig
 from ..reasoning import can_disable_thinking, reasoning_options
-from . import Message, Request, StreamEnd, new_provider
+from . import Message, Request, StreamEnd, new_provider, safe_error_text
 from .errors import (
     AuthenticationError,
     LLMError,
@@ -117,7 +117,7 @@ def probe_provider(
     except LLMError as exc:
         return False, _describe(exc)
     except Exception as exc:  # 兜底：SDK 之外的意外也要变成一句人话
-        return False, f"{type(exc).__name__}: {exc}"
+        return False, f"{type(exc).__name__}: {safe_error_text(exc)}"
     # 延迟一起报出来：同一个模型换两条线路时，"能用"之外最有用的信息就是快慢。
     elapsed = int((time.perf_counter() - started) * 1000)
     return True, f"连接正常，模型已成功响应 · {elapsed} ms"

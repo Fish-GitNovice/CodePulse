@@ -522,10 +522,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.output_format == "json":
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     elif options.output_format == "text":
+        from .tui.view import strip_terminal_escapes
         if result.answer:
-            print(result.answer)
+            print(strip_terminal_escapes(result.answer))
         if result.error:
-            print(f"[codepulse run] {result.error}", file=sys.stderr)
+            print(f"[codepulse run] {strip_terminal_escapes(result.error)}", file=sys.stderr)
     return result.exit_code
 
 

@@ -82,6 +82,8 @@ class _Handler(SimpleHTTPRequestHandler):
         return None
 
     def send_head(self) -> BytesIO | BinaryIO | None:
+        from ..permission.rule import secret_file_name
+
         # GET 与 HEAD 都汇到这里，Host 校验放在唯一入口上。
         if not self._host_allowed():
             self.send_error(403, 'Host not allowed')
@@ -94,8 +96,26 @@ class _Handler(SimpleHTTPRequestHandler):
             self.send_error(400, 'Invalid request path')
             return None
         root = Path(self.directory).resolve()
-        if not target.is_relative_to(root) or any(part.startswith('.') for part in target.relative_to(root).parts):
+        if (not target.is_relative_to(root)
+                or any(part.startswith('.') for part in target.relative_to(root).parts)
+                or secret_file_name(str(target))):
             self.send_error(403)
+            return None
+        if target.is_dir():
+            for index_name in ('index.html', 'index.htm'):
+                candidate = target / index_name
+                try:
+                    resolved = candidate.resolve()
+                except (ValueError, OSError):
+                    continue
+                if (resolved.is_file() and resolved.is_relative_to(root)
+                        and not any(part.startswith('.') for part in resolved.relative_to(root).parts)
+                        and resolved.suffix.lower() in self.ALLOWED_SUFFIXES
+                        and not secret_file_name(str(resolved))):
+                    rel = resolved.relative_to(root).as_posix()
+                    self.path = '/' + rel
+                    return super().send_head()
+            self.send_error(403, 'Directory listing is disabled')
             return None
         if target.is_file() and target.suffix.lower() not in self.ALLOWED_SUFFIXES:
             self.send_error(403, 'File type not served by static preview')

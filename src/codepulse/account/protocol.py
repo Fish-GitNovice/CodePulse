@@ -111,6 +111,8 @@ class AuthConfig:
             valid_endpoint = False
         if not valid_endpoint:
             raise SignError("登录服务地址无效，请将 auth.json 的 endpoint 配置为 HTTP(S) 服务地址。")
+        if parts.scheme != "https" and not is_loopback(parts.hostname or ""):
+            raise SignError("非本机登录服务地址必须使用 HTTPS，避免明文传输认证凭据。")
         if not isinstance(self.prefix, str) or not self.prefix.startswith("/") or any(c in self.prefix for c in "?#"):
             raise SignError("登录接口前缀无效，请检查 auth.json 的 prefix。")
         for name in ("interval", "timeout"):

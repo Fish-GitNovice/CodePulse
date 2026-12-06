@@ -79,7 +79,7 @@ def _file_name(value: str) -> tuple[str, str]:
     if len(parts) == 1 and len(raw_last) >= 2 and raw_last[1] == ":" and raw_last[0].isalpha():
         raw_last = raw_last[2:]
     name = raw_last.split(":", 1)[0].rstrip(". ").lower()
-    parent = parts[-2].lower() if len(parts) > 1 else ""
+    parent = parts[-2].split(":", 1)[0].rstrip(". ").lower() if len(parts) > 1 else ""
     return name, parent
 
 
@@ -151,7 +151,9 @@ def _parse_entry(entry: Any, source: Path) -> Rule | None:
     if not pattern:
         raise ValueError(f"rule {raw_rule!r} parse failed: empty matcher pattern")
     try:
-        matcher = compile_matcher(pattern, is_command=tool in _COMMAND_TOOLS)
+        is_path = tool in {"read", "read_image", "review_ui", "read_document_image", "validate_file", "write", "edit",
+                           "generate_image", "generate_video"}
+        matcher = compile_matcher(pattern, is_command=tool in _COMMAND_TOOLS, is_path=is_path)
     except ValueError as exc:
         raise ValueError(f"rule {raw_rule!r} parse failed: {exc}") from exc
     return Rule(tool, pattern, effect, source, False, matcher)

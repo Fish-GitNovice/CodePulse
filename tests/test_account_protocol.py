@@ -264,18 +264,18 @@ def test_unreachable_endpoint_is_reported_as_network_error():
         prov.create_session()
 
 
-@pytest.mark.parametrize("host,expected", [
-    ("127.0.0.1", LocalServiceUnavailableError),
-    ("localhost", LocalServiceUnavailableError),
-    ("[::1]", LocalServiceUnavailableError),
-    ("auth.example.test", UnreachableError),
+@pytest.mark.parametrize("scheme,host,expected", [
+    ("http", "127.0.0.1", LocalServiceUnavailableError),
+    ("http", "localhost", LocalServiceUnavailableError),
+    ("http", "[::1]", LocalServiceUnavailableError),
+    ("https", "auth.example.test", UnreachableError),
 ])
-def test_connection_failure_identifies_local_service_and_ticket_stage(host, expected):
+def test_connection_failure_identifies_local_service_and_ticket_stage(scheme, host, expected):
     def refused(request):
         raise httpx.ConnectError("connection refused", request=request)
 
     with httpx.Client(transport=httpx.MockTransport(refused)) as client:
-        prov = ExternalLinkAuthProvider(AuthConfig(endpoint=f"http://{host}:8765"), client=client)
+        prov = ExternalLinkAuthProvider(AuthConfig(endpoint=f"{scheme}://{host}:8765"), client=client)
         events = []
         with pytest.raises(expected) as error:
             prov.login(on_step=lambda name, detail: events.append((name, detail)))

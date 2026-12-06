@@ -306,7 +306,7 @@ class ConfirmScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog-panel"):
-            yield Static(self.message)
+            yield Static(self.message, markup=False)
             with Horizontal(id="dialog-actions"):
                 yield Button("取消", id="cancel")
                 yield Button("确认", id="confirm", variant="warning")

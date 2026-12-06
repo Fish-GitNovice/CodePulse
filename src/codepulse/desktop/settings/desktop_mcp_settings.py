@@ -154,6 +154,9 @@ class McpServerRow(SettingRow):
                 lambda: self.section.test_connection(self.data),
                 f"mcpTest_{row['name']}",
             )
+            if row["origin"] == "project" and not row["trusted"]:
+                self._test_button.setEnabled(False)
+                self._test_button.setToolTip("项目配置尚未信任，请先点击「信任此服务」后再测试连接")
             actions.addWidget(self._test_button)
         toggle = _action_button("停用" if row["enabled"] else "启用",
                                 lambda: self.section.set_enabled(self.data, not self.data["enabled"]),
@@ -541,6 +544,8 @@ class McpToolsSection:
         return None
 
     def test_connection(self, row: dict) -> None:
+        if row.get("origin") == "project" and not row.get("trusted"):
+            return
         name = row["name"]
         if name in self._probing:
             return

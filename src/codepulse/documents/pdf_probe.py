@@ -29,15 +29,15 @@ PDF_PROBE_SECONDS = 20
 # + 页树解析，约 0.5–2 s），而 read 分页读同一份 PDF 时每一页都会重跑一遍。
 # 指纹是 (normcase 路径, mtime_ns, size)——文件被替换即失效；只缓存成功结果，
 # 失败（损坏/加密）的处置要求调用方每次重新面对。
-_PROBE_CACHE: OrderedDict[tuple[str, int, int], dict] = OrderedDict()
+_PROBE_CACHE: OrderedDict[tuple[str, int, int, bool], dict] = OrderedDict()
 _PROBE_CACHE_LOCK = Lock()
 _PROBE_CACHE_LIMIT = 16
 
 
-def _probe_key(path):
+def _probe_key(path, *, extract_text: bool = False):
     target = Path(path)
     stat = target.stat()
-    return (os.path.normcase(str(target)), stat.st_mtime_ns, stat.st_size)
+    return (os.path.normcase(str(target)), stat.st_mtime_ns, stat.st_size, bool(extract_text))
 
 
 def _python_executable() -> Path:
@@ -48,15 +48,22 @@ def _python_executable() -> Path:
     return executable
 
 
-def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
-    """返回 ``{'status': 'ok', 'pages': int, 'encrypted': bool}``。
+def probe_pdf(
+    path,
+    *,
+    timeout: float = PDF_PROBE_SECONDS,
+    extract_text: bool = False,
+    max_pages: int = 500,
+    text_limit: int = 96_000,
+) -> dict:
+    """返回 ``{'status': 'ok', 'pages': int, 'encrypted': bool}``（按需附带 ``extracted``）。
 
     失败一律抛 `ValueError`，消息可以直接给用户看；调用方不需要区分"文件坏了"
     与"解析太慢"，两者的处置都是"不要在这个文件上继续"。
     """
     options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
     try:
-        key = _probe_key(path)
+        key = _probe_key(path, extract_text=extract_text)
     except OSError:
         key = None
     if key is not None:
@@ -65,10 +72,13 @@ def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
             if cached is not None:
                 _PROBE_CACHE.move_to_end(key)
                 return dict(cached)
+    req: dict = {'path': str(path)}
+    if extract_text:
+        req.update(extract_text=True, max_pages=int(max_pages), text_limit=int(text_limit))
     try:
         result = subprocess.run(
             [str(_python_executable()), '-m', 'codepulse.pdf_worker'],
-            input=json.dumps({'path': str(path)}),
+            input=json.dumps(req),
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout,
             # 解析不可信文件进程没必要读宿主凭据；pypdf 也不依赖任何环境变量。
             env=filtered_environment(), **options,
@@ -93,19 +103,21 @@ def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
         pages = payload.get('pages')
         if not isinstance(pages, int) or pages < 0:
             raise ValueError('PDF 结构无法解析，文件可能损坏或不是有效 PDF')
+        entry: dict = {'status': 'ok', 'pages': pages, 'encrypted': bool(payload.get('encrypted'))}
+        if extract_text and isinstance(payload.get('extracted'), list):
+            entry['extracted'] = payload['extracted']
         # 子进程跑完再取指纹：探测的正是这一刻的内容，期间文件被替换也不落脏缓存。
         try:
-            key = _probe_key(path)
+            key = _probe_key(path, extract_text=extract_text)
         except OSError:
             key = None
         if key is not None:
-            entry = {'status': 'ok', 'pages': pages, 'encrypted': bool(payload.get('encrypted'))}
             with _PROBE_CACHE_LOCK:
-                _PROBE_CACHE[key] = entry
+                _PROBE_CACHE[key] = dict(entry)
                 _PROBE_CACHE.move_to_end(key)
                 while len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
                     _PROBE_CACHE.popitem(last=False)
-        return {'status': 'ok', 'pages': pages, 'encrypted': bool(payload.get('encrypted'))}
+        return entry
     if status == 'encrypted':
         raise ValueError(payload.get('reason') or 'PDF 已加密，请解密后再添加')
     raise ValueError(payload.get('reason') or 'PDF 结构无法解析，文件可能损坏或不是有效 PDF')

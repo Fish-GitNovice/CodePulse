@@ -98,7 +98,14 @@ class VerifyTask(BaseTool):
                             value = value[int(part)] if isinstance(value, list) else value[part]
                         passed = json.dumps(value, sort_keys=True, allow_nan=False) == json.dumps(
                             check['expected'], sort_keys=True, allow_nan=False)
-                        return passed, {'path': str(path), 'key': check['key'], 'actual': value}
+                        from ..secret_guard import redact
+                        if isinstance(value, str):
+                            redacted_actual: Any = redact(value)[0]
+                        elif isinstance(value, (dict, list)):
+                            redacted_actual = json.loads(redact(json.dumps(value, ensure_ascii=False))[0])
+                        else:
+                            redacted_actual = value
+                        return passed, {'path': str(path), 'key': check['key'], 'actual': redacted_actual}
                     passed, evidence = await _background(inspect_file)
                 elif kind == 'browser':
                     if caller is None or not caller[0]._tool_allowed('browser_snapshot'):
@@ -162,9 +169,10 @@ class VerifyTask(BaseTool):
                 raw = json.dumps(evidence, ensure_ascii=False)
                 if len(raw) > 8000:
                     import hashlib
+                    from ..secret_guard import redact
                     evidence = {'path': evidence.get('path'), 'status': evidence.get('status'), 'tool_id': evidence.get('tool_id'),
                                 'details_truncated': True, 'sha256': hashlib.sha256(raw.encode()).hexdigest(),
-                                'preview': raw[:4000]}
+                                'preview': redact(raw)[0][:4000]}
                 reports.append({'kind': kind, 'passed': bool(passed), 'evidence': evidence, 'condition': dict(check)})
             except (ValueError, OSError, PermissionError, KeyError, IndexError, TypeError) as exc:
                 reports.append({'kind': kind, 'passed': False, 'error': str(exc)[:500], 'condition': dict(check)})

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import math
 import os
 import time
@@ -32,11 +33,14 @@ import re
 import shutil
 import threading
 from collections import deque
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+_LOG = logging.getLogger(__name__)
 
 from . import session_cache
 from .conversation import Conversation
@@ -176,7 +180,7 @@ def _preview_text(content: str) -> str:
     return text
 
 
-def _last_assistant_preview(messages) -> str:
+def _last_assistant_preview(messages: list[Message]) -> str:
     for message in reversed(messages):
         if message.role == "assistant" and message.content.strip():
             return _preview_text(message.content)
@@ -201,13 +205,17 @@ def new_session_id() -> str:
     return f"{stamp}-{uuid.uuid4().hex}"
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+
+
 def get_session_file_path(cwd: str | Path, session_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         raise ValueError("无效的会话 ID")
     directory = sessions_dir(str(cwd)).resolve()
     session_dir = directory / session_id
     path = session_dir / "conversation.jsonl"
-    if (session_dir.is_symlink() or path.is_symlink()) and not path.resolve().is_relative_to(directory):
+    if _is_reparse_or_symlink(session_dir) or _is_reparse_or_symlink(path) or not path.resolve().is_relative_to(directory):
         raise ValueError("会话路径超出项目范围")
     return path
 
@@ -222,7 +230,7 @@ def _session_json_path(cwd: str | Path, session_id: str) -> Path:
         raise ValueError("无效的会话 ID")
     directory = sessions_dir(str(cwd)).resolve()
     path = directory / f"{session_id}.json"
-    if path.is_symlink() and not path.resolve().is_relative_to(directory):
+    if _is_reparse_or_symlink(path) or not path.resolve().is_relative_to(directory):
         raise ValueError("会话路径超出项目范围")
     return path
 
@@ -265,7 +273,7 @@ def _read_title_override(path: Path) -> str | None:
     return _read_title_override_cached(str(path), fp)
 
 
-def _write_json_atomic(path: Path, payload: dict) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     """metadata 落盘走共享原子写（随机临时名 + fsync + 共享冲突重试）。"""
     from .mutations import atomic_write
 
@@ -347,7 +355,7 @@ class Writer:
                     self._file.flush()
                     os.fsync(self._file.fileno())
 
-    def _write(self, record: dict, *, timestamp: float | None = None, sync: bool = True) -> None:
+    def _write(self, record: dict[str, Any], *, timestamp: float | None = None, sync: bool = True) -> None:
         with self._lock:
             if self._file.closed:
                 return
@@ -380,12 +388,12 @@ class Writer:
         """One durable record replaces the view without truncating the log."""
         self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title})
 
-    def save_metadata(self):
+    def save_metadata(self) -> None:
         if ((self.model and self.model != self._recorded_model)
                 or (self.provider and self.provider != self._recorded_provider)):
             self._write({"type": "metadata"})
 
-    def save_usage(self, usage) -> None:
+    def save_usage(self, usage: object) -> None:
         """记下本会话累计用量，跨重启还原上下文卡片底部的缓存区。
 
         服务端上报的输入/缓存 token 本地算不出来，以前只活在窗口内存里，重开
@@ -401,7 +409,7 @@ class Writer:
             return  # 统计写不进去不该影响对话本身。
         self._recorded_usage = clean
 
-    def save_compactions(self, count) -> None:
+    def save_compactions(self, count: object) -> None:
         """记下本会话的压缩次数，跨重启还原卡片标题右侧的「已压缩 N 次」。
 
         次数由压缩真正替换历史时累加（见 `ContextManager.acompact`），这里只负责
@@ -416,7 +424,7 @@ class Writer:
             return  # 统计写不进去不该影响对话本身。
         self._recorded_compactions = clean
 
-    def save_stats(self, *, usage=None, compactions=None, last_input=None) -> None:
+    def save_stats(self, *, usage: object = None, compactions: object = None, last_input: object = None) -> None:
         """一次原子写同时更新用量、最近单步非缓存输入与压缩次数，避免多次读盘与 fsync。"""
         clean_usage = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None) if usage is not None else None
         clean_comp = _valid_count(compactions) if compactions is not None else None
@@ -437,7 +445,7 @@ class Writer:
         if write_l is not None:
             self._recorded_last_input = write_l
 
-    def mark_created(self):
+    def mark_created(self) -> None:
         """Keep a deliberately created empty chat visible without fake messages."""
         if not self._explicitly_created:
             self._write({"type": "metadata", "explicitly_created": True})
@@ -463,14 +471,14 @@ class Writer:
                 finally:
                     self._file.close()
 
-    def __enter__(self):
+    def __enter__(self) -> "Writer":
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_: object) -> None:
         self.close()
 
 
-def _valid_message(record: dict) -> Message:
+def _valid_message(record: dict[str, Any]) -> Message:
     record = dict(record)
     if record.get("role") == "tool":
         record["role"] = "user"
@@ -501,10 +509,10 @@ def rebuild_from_session(messages: list[Message]) -> list[Message]:
         elif pending:
             break
         if message.tool_uses:
-            ids = [u.tool_use_id for u in message.tool_uses]
-            if not all(ids) or len(ids) != len(set(ids)):
+            use_ids = [u.tool_use_id for u in message.tool_uses]
+            if not all(use_ids) or len(use_ids) != len(set(use_ids)):
                 break
-            pending.update(ids)
+            pending.update(use_ids)
         result.append(message)
         if not pending:
             last_valid = len(result)
@@ -515,11 +523,11 @@ _DEFERRED_CACHE_LOCAL = threading.local()
 
 
 @contextmanager
-def defer_cache_writes(pending: list | None = None):
+def defer_cache_writes(pending: list[Any] | None = None) -> Iterator[list[Any]]:
     """Collect replay cache writes on this thread instead of blocking archive load."""
     prev_defer = getattr(_DEFERRED_CACHE_LOCAL, "defer", False)
     prev_pending = getattr(_DEFERRED_CACHE_LOCAL, "pending", None)
-    target = [] if pending is None else pending
+    target: list[Any] = [] if pending is None else pending
     _DEFERRED_CACHE_LOCAL.defer = True
     _DEFERRED_CACHE_LOCAL.pending = target
     try:
@@ -529,13 +537,13 @@ def defer_cache_writes(pending: list | None = None):
         _DEFERRED_CACHE_LOCAL.pending = prev_pending
 
 
-def flush_deferred_cache_writes(pending: list) -> None:
+def flush_deferred_cache_writes(pending: list[Any]) -> None:
     """Persist replay cache entries collected under `defer_cache_writes`."""
     for store, session_id, path, replay, before in pending:
         try:
             _store_replay(store, session_id, path, replay, before)
         except OSError:
-            pass
+            _LOG.debug("延后写入会话缓存失败", exc_info=True)
 
 
 def _remember_loaded_meta(
@@ -653,7 +661,7 @@ def _store_root(path: Path) -> str | None:
     return None
 
 
-def _cached_replay(store: str, session_id: str, name: str, path: Path):
+def _cached_replay(store: str, session_id: str, name: str, path: Path) -> tuple["_ArchiveReplay", bool] | None:
     hit = session_cache.read(store, session_id, name, path)
     if hit is None and name == session_cache.STATE:
         hit = session_cache.read(store, session_id, session_cache.STATE_COMPACT, path)
@@ -726,7 +734,7 @@ def _compact_state_exceeds_budget(replay: "_ArchiveReplay", compact_limit: int) 
 
 
 def _store_replay(store: str, session_id: str, path: Path, replay: "_ArchiveReplay",
-                  fingerprint_before=None) -> None:
+                  fingerprint_before: Any = None) -> None:
     position = session_cache.position(path, replay.offset, fingerprint_before=fingerprint_before)
     if position is None:
         return
@@ -747,7 +755,7 @@ _REPLACE_MARKERS = (b'"compact"', b'"compact_boundary"', b'"snapshot"')
 _REVERSE_SCAN_CHUNK = 512 * 1024
 
 
-def _read_line_from(handle, pos: int) -> tuple[int, bytes]:
+def _read_line_from(handle: BinaryIO, pos: int) -> tuple[int, bytes]:
     """Return ``(line_start, line_bytes)`` for the JSONL line containing ``pos``."""
     chunk_start = pos
     while chunk_start > 0:
@@ -765,7 +773,7 @@ def _read_line_from(handle, pos: int) -> tuple[int, bytes]:
     return line_start, handle.readline()
 
 
-def _find_last_replace_pos(handle, size: int, min_pos: int) -> int:
+def _find_last_replace_pos(handle: BinaryIO, size: int, min_pos: int) -> int:
     """Scan backwards from EOF in buffered chunks for the final replace boundary."""
     end = size
     tail_overlap = 64
@@ -801,7 +809,7 @@ def _find_last_replace_pos(handle, size: int, min_pos: int) -> int:
                     if isinstance(rec, dict) and rec.get("type") in {"compact", "compact_boundary", "snapshot"}:
                         return line_start
                 except (ValueError, TypeError):
-                    pass
+                    _LOG.debug("反向扫描替换标记时忽略损坏 JSONL 行", exc_info=True)
             if nl_before <= 0:
                 next_end = min(next_end, line_start) if line_start > min_pos else min_pos
                 break
@@ -964,11 +972,11 @@ class _ArchiveReplay:
             self.stopped = True
             return
         if message.tool_uses:
-            ids = [call.tool_use_id for call in message.tool_uses]
-            if not all(ids) or len(ids) != len(set(ids)):
+            use_ids = [call.tool_use_id for call in message.tool_uses]
+            if not all(use_ids) or len(use_ids) != len(set(use_ids)):
                 self.stopped = True
                 return
-            self.pending.update(ids)
+            self.pending.update(use_ids)
         self.count += 1
         if message.role == "assistant" and message.content.strip():
             self.preview = _preview_text(message.content)
@@ -1030,7 +1038,7 @@ class _ArchiveReplay:
         return payload
 
     @classmethod
-    def from_cache(cls, payload: dict, *, keep_messages: bool = True) -> "_ArchiveReplay":
+    def from_cache(cls, payload: dict[str, Any], *, keep_messages: bool = True) -> "_ArchiveReplay":
         replay = cls(keep_messages=keep_messages)
         if keep_messages:
             # 命中路径不做逐条校验（写入前就是合法 Message，读取侧已过
@@ -1163,21 +1171,21 @@ def read_last_input(directory: str | Path) -> int | None:
     return _valid_count(_read_stats(directory).get("last_input"))
 
 
-def write_usage(directory: str | Path, usage) -> None:
+def write_usage(directory: str | Path, usage: object) -> None:
     """把累计用量写进旁挂文件（原子替换，读者永远看到完整 JSON）。"""
     clean = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None)
     if clean is not None:
         _write_stats(directory, usage=list(clean))
 
 
-def write_compactions(directory: str | Path, count) -> None:
+def write_compactions(directory: str | Path, count: object) -> None:
     """把压缩次数写进旁挂文件，与累计用量共用一个文件、互不覆盖。"""
     clean = _valid_count(count)
     if clean is not None:
         _write_stats(directory, compactions=clean)
 
 
-def _read_stats(directory: str | Path) -> dict:
+def _read_stats(directory: str | Path) -> dict[str, Any]:
     """旁挂统计原样读出来；不是合法对象就当空。"""
     try:
         payload = json.loads((Path(directory) / USAGE_FILE_NAME).read_text(encoding="utf-8"))
@@ -1186,7 +1194,13 @@ def _read_stats(directory: str | Path) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def _write_stats(directory: str | Path, *, usage=None, compactions=None, last_input=None) -> None:
+def _write_stats(
+    directory: str | Path,
+    *,
+    usage: tuple[int, ...] | list[int] | None = None,
+    compactions: int | None = None,
+    last_input: int | None = None,
+) -> None:
     """合并写：只改调用方给的字段，其余保留。
 
     用量与压缩次数落在同一个旁挂文件里，各自独立更新。直接覆盖写会让「记用量」
@@ -1246,7 +1260,7 @@ def _message_to_dict(m: Message, *, include_tool_calls: bool = True) -> dict[str
     return out
 
 
-def _message_from_dict(d: dict) -> Message:
+def _message_from_dict(d: dict[str, Any]) -> Message:
     stamp = d.get("created_at")
     stamp = float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(stamp) and stamp > 0 else None
     return Message(
@@ -1456,7 +1470,7 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
     # Never replace the underlying archive through the export dialog.
     if path.resolve().is_relative_to(sessions_dir(str(cwd)).resolve()):
         raise ValueError("请选择会话存储目录之外的导出位置")
-    def _redact_json(value):
+    def _redact_json(value: Any) -> tuple[Any, int]:
         if isinstance(value, str):
             return redact(value)
         if isinstance(value, list):
@@ -1525,7 +1539,7 @@ def _messages_from_payload(records: object) -> list[Message]:
     return messages
 
 
-def _legacy_messages(payload: dict) -> list[Message]:
+def _legacy_messages(payload: dict[str, Any]) -> list[Message]:
     """旧版 .json 会话的消息体，口径与 JSONL 完全一致。
 
     两边都必须过 `_valid_message` + `rebuild_from_session`：坏条目跳过、孤儿工具
@@ -1565,7 +1579,7 @@ def _read_session_archive(jsonl_path: Path, path: Path, session_id: str) -> tupl
             try:
                 legacy = _load_legacy(path, session_id)
             except (OSError, ValueError, TypeError):
-                pass
+                _LOG.debug("读取旧版 JSON 会话兜底失败", exc_info=True)
             else:
                 if legacy[0].updated_at > current[0].updated_at:
                     return legacy
@@ -1758,7 +1772,7 @@ def _scan_jsonl_meta(path: Path, session_id: str) -> SessionMeta:
 
 
 @lru_cache(maxsize=1024)
-def _listed_jsonl_meta(archive: Path, session_id: str, fingerprint: tuple) -> SessionMeta:
+def _listed_jsonl_meta(archive: Path, session_id: str, fingerprint: tuple[Any, ...]) -> SessionMeta:
     # A listing needs only the summary. Reuse it until the archive, legacy
     # backup, or editable title changes; opening a session still loads afresh.
     #
@@ -1807,15 +1821,15 @@ def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> Sessio
         updated_at = 0.0
     if not math.isfinite(updated_at) or updated_at < 0:
         updated_at = 0.0
-    model = payload.get("model") if isinstance(payload.get("model"), str) else ""
-    provider = payload.get("provider") if isinstance(payload.get("provider"), str) else ""
+    model_val = payload.get("model")
+    provider_val = payload.get("provider")
     return SessionMeta(
         session_id=session_id,
         title=title,
         updated_at=updated_at,
         message_count=len(messages),
-        model=model,
-        provider=provider,
+        model=model_val if isinstance(model_val, str) else "",
+        provider=provider_val if isinstance(provider_val, str) else "",
         preview=_last_assistant_preview(messages),
     )
 
@@ -1835,11 +1849,11 @@ def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> Sessio
 # exception — see ``_live_title``.
 _META_CACHE_LOCK = threading.RLock()
 _LAST_META: dict[tuple[str, str], SessionMeta] = {}
-_LAST_META_FINGERPRINT: dict[tuple[str, str], tuple] = {}
+_LAST_META_FINGERPRINT: dict[tuple[str, str], tuple[Any, ...]] = {}
 _LAST_META_LIMIT = 4096
 
 
-def _remember_meta(cwd: str, session_id: str, meta: SessionMeta, fingerprint: tuple | None = None) -> SessionMeta:
+def _remember_meta(cwd: str, session_id: str, meta: SessionMeta, fingerprint: tuple[Any, ...] | None = None) -> SessionMeta:
     key = (str(cwd), session_id)
     with _META_CACHE_LOCK:
         _LAST_META.pop(key, None)
@@ -1854,7 +1868,7 @@ def _remember_meta(cwd: str, session_id: str, meta: SessionMeta, fingerprint: tu
     return meta
 
 
-def _get_remembered_meta(cwd: str, session_id: str, fingerprint: tuple | None = None) -> SessionMeta | None:
+def _get_remembered_meta(cwd: str, session_id: str, fingerprint: tuple[Any, ...] | None = None) -> SessionMeta | None:
     key = (str(cwd), session_id)
     with _META_CACHE_LOCK:
         meta = _LAST_META.get(key)
@@ -1865,7 +1879,7 @@ def _get_remembered_meta(cwd: str, session_id: str, fingerprint: tuple | None = 
         return meta
 
 
-def _live_title(cwd: str, session_id: str, messages, cached: str) -> str:
+def _live_title(cwd: str, session_id: str, messages: list[Message], cached: str) -> str:
     """开着的会话，标题也必须跟着走。
 
     `_LAST_META` 只信任「上一次完整扫描」的标题，可空壳会话第一次被列出时档案里
@@ -1883,7 +1897,7 @@ def _live_title(cwd: str, session_id: str, messages, cached: str) -> str:
     return candidate if candidate not in PLACEHOLDER_TITLES else cached
 
 
-def _live_meta(cwd: str, session_id: str, messages) -> SessionMeta:
+def _live_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMeta:
     """Summarise an open conversation without re-reading its archive."""
     meta = _get_remembered_meta(cwd, session_id)
     if meta is None:
@@ -1942,7 +1956,7 @@ def _fast_jsonl_meta_preview(archive: Path, session_id: str, size: int) -> Sessi
                 for raw in tail_lines:
                     replay.feed(raw)
     except OSError:
-        pass
+        _LOG.debug("快速预览扫描大 JSONL 会话失败: %s", archive, exc_info=True)
     stat = archive.stat()
     title = (_read_title_override(archive.with_name("metadata.json")) or replay.saved_title
              or replay.fallback_title or "未命名会话")
@@ -1990,7 +2004,7 @@ def _meta_from_cache_hit(
     return current
 
 
-def warm_jsonl_meta(cwd: str, archive: Path, session_id: str, fingerprint: tuple) -> SessionMeta:
+def warm_jsonl_meta(cwd: str, archive: Path, session_id: str, fingerprint: tuple[Any, ...]) -> SessionMeta:
     """Warm on-disk metadata cache and in-memory fingerprint index in a worker thread."""
     meta = replace(_listed_jsonl_meta(archive, session_id, fingerprint))
     mem_fingerprint = (str(session_cache.cache_root() or ""), fingerprint)
@@ -2000,9 +2014,9 @@ def warm_jsonl_meta(cwd: str, archive: Path, session_id: str, fingerprint: tuple
 def list_sessions(
     cwd: str,
     *,
-    live: dict[str, list] | None = None,
+    live: dict[str, list[Message]] | None = None,
     fast_uncached_bytes: int | None = None,
-    deferred: list[tuple[Path, str, tuple]] | None = None,
+    deferred: list[tuple[Path, str, tuple[Any, ...]]] | None = None,
 ) -> list[SessionMeta]:
     """列出**本客户端**在当前项目下的会话，updated_at 从新到旧；坏文件静默跳过。
 
@@ -2024,9 +2038,12 @@ def list_sessions(
         for entry in scanner:
             name = entry.name
             try:
-                if entry.is_dir():
+                entry_path = Path(entry.path)
+                if _is_reparse_or_symlink(entry_path) or not entry_path.resolve().is_relative_to(directory):
+                    continue
+                if entry.is_dir(follow_symlinks=False) and re.fullmatch(r"[A-Za-z0-9_-]+", name):
                     session_dirs.append((name, entry.path))
-                elif name.endswith(".json") and entry.is_file():
+                elif name.endswith(".json") and entry.is_file(follow_symlinks=False):
                     stem = name[:-5]
                     try:
                         st = entry.stat()
@@ -2092,11 +2109,11 @@ def list_sessions(
         except (OSError, ValueError):
             continue
     jsonl_ids = {m.session_id for m in metas}
-    for stem, (legacy_path_str, fingerprint) in legacy_files.items():
-        if stem in jsonl_ids or fingerprint is None:
+    for stem, (legacy_path_str, legacy_fp_item) in legacy_files.items():
+        if stem in jsonl_ids or legacy_fp_item is None:
             continue
         try:
-            metas.append(replace(_listed_legacy_meta(Path(legacy_path_str), fingerprint)))
+            metas.append(replace(_listed_legacy_meta(Path(legacy_path_str), legacy_fp_item)))
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
             continue
     metas.sort(key=lambda m: m.updated_at, reverse=True)
@@ -2158,8 +2175,10 @@ def delete_session(cwd: str, session_id: str) -> bool:
     try:
         json_path.unlink()
         removed = True
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError:
+        _LOG.debug("删除旧版 JSON 会话失败: %s", json_path, exc_info=True)
     if removed:
         session_cache.forget(str(sessions_dir(cwd)), session_id)
     return removed

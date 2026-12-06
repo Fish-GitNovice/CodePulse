@@ -36,14 +36,13 @@ class Deliver(BaseTool):
         def declare(cancelled: Event) -> Result:
             # 不走沙箱：成品常在项目外（如桌面上的作业），登记也不受目录限制。
             raw = resolve_path(args["path"])
+            if raw.startswith(("\\\\", "//")):
+                return Result(f"不支持交付网络共享路径：{raw}", True, "invalid_arguments")
             candidate = Path(raw).expanduser()
             path = (candidate if candidate.is_absolute() else self.cwd / candidate).resolve()
-            if not path.exists():
-                return Result(f"文件不存在，无法交付：{path}", True, "file_not_found")
-            if not path.is_file():
-                return Result(f"交付的必须是文件，不是目录：{path}", True, "not_a_file")
             # Declaring an outside artifact still grants no read access.
-            can_validate = self.sandbox.contains(str(path))
+            in_sandbox = self.sandbox.contains(str(path))
+            can_validate = in_sandbox
             if caller is not None:
                 # The engine is authoritative for approved outside paths too:
                 # full access, exact file rules and session grants must not be
@@ -54,14 +53,22 @@ class Deliver(BaseTool):
                                 and agent._tool_allowed('validate_file')
                                 and (agent.tool_filter is None or agent.tool_filter('validate_file'))
                                 and agent.permission_engine.check('validate_file', {'path': str(path)}).effect == 'allow')
-            if not can_validate:
+            if caller is not None and not in_sandbox and not can_validate:
                 report = {'status': 'unverified', 'path': str(path),
                           'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
             else:
-                from ..documents.document_validation import validate_file
-                from ..verification import file_verification
-                raw_report = validate_file(path, cancelled)
-                report = file_verification(raw_report)
+                if not path.exists():
+                    return Result(f"文件不存在，无法交付：{path}", True, "file_not_found")
+                if not path.is_file():
+                    return Result(f"交付的必须是文件，不是目录：{path}", True, "not_a_file")
+                if not can_validate:
+                    report = {'status': 'unverified', 'path': str(path),
+                              'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
+                else:
+                    from ..documents.document_validation import validate_file
+                    from ..verification import file_verification
+                    raw_report = validate_file(path, cancelled)
+                    report = file_verification(raw_report)
             failed = report['status'] == 'failed'
             return Result(json.dumps({'path': str(path), 'verification': report}, ensure_ascii=False),
                           failed, 'verification_failed' if failed else 'ok', verification=report)

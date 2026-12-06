@@ -39,9 +39,11 @@ from . import (
     ToolCallDelta,
     ToolCallStart,
     client_options,
+    disable_redirects,
     generation_options,
     normalize_request,
     request_context,
+    safe_error_text,
     stream_client,
 )
 from .errors import (
@@ -81,7 +83,7 @@ def _supports_adaptive_thinking(model: str) -> bool:
     return False
 
 
-def _mark_last_user_tail_for_cache(messages: list[dict]) -> None:
+def _mark_last_user_tail_for_cache(messages: list[dict[str, Any]]) -> None:
     """在最后一条 user 消息的尾部 block 上打缓存断点（原地修改构建产物）。
 
     prompt cache 的断点语义：标记处之前的内容若与前缀完全一致则命中缓存。
@@ -107,7 +109,7 @@ def _mark_last_user_tail_for_cache(messages: list[dict]) -> None:
             return
 
 
-def _append_context_tail(messages: list[dict], context: str) -> None:
+def _append_context_tail(messages: list[dict[str, Any]], context: str) -> None:
     """把每轮都会变的运行时上下文（环境快照、模式提醒）追加到末尾 user 消息。
 
     这些内容不能放进 system：Anthropic 的缓存前缀顺序是 tools → system →
@@ -152,9 +154,9 @@ def _mark_last_tool_for_cache(tools: list[dict[str, Any]]) -> list[dict[str, Any
 
 class AnthropicProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
-        self._client = AsyncAnthropic(
+        self._client = disable_redirects(AsyncAnthropic(
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
-        )
+        ))
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
@@ -354,19 +356,19 @@ class AnthropicProvider:
             # 连接由上面的 async with 自动释放。
             raise
         except _anthropic.AuthenticationError as e:
-            raise AuthenticationError(f"Anthropic 认证失败：{e}") from e
+            raise AuthenticationError(f"Anthropic 认证失败：{safe_error_text(e)}") from e
         except _anthropic.RateLimitError as e:
             # retry-after 头告诉上层等多久（秒）；缺失时给 None
-            raise RateLimitError(f"Anthropic 限流：{e}", retry_after=parse_retry_after(e)) from e
+            raise RateLimitError(f"Anthropic 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
         except _anthropic.APIConnectionError as e:
             # 代理挂掉、DNS 失败等都归到这里（真实踩过：127.0.0.1:7897 代理死亡）
-            raise NetworkError(f"Anthropic 连接失败：{e}") from e
+            raise NetworkError(f"Anthropic 连接失败：{safe_error_text(e)}") from e
         except _anthropic.APIStatusError as e:
             if looks_like_prompt_too_long(e):
-                raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{e}") from e
+                raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{safe_error_text(e)}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:
                 # 529 overloading / 5xx 是瞬时故障：归 UpstreamError 让 Agent 自动重试。
                 # 「会自动重试」由 Agent 在决定重试时补，provider 只说清故障本身。
                 raise UpstreamError(f"Anthropic 上游返回 {status}：服务暂时不可用。") from e
-            raise LLMError(f"Anthropic API 错误：{e}") from e
+            raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}") from e

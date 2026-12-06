@@ -20,27 +20,25 @@ class PublicAddressError(ValueError):
     """目标不是公共 http(s) 地址：本机、内网或云元数据服务一律拒绝。"""
 
 
-def http_url(value: str) -> str:
+def http_url(value: str, *, allow_custom_ports: bool = False) -> str:
     try:
-        url = urlsplit(value.strip())
+        stripped = value.strip()
+        url = urlsplit(stripped)
+        port = url.port
         if (url.scheme not in {"http", "https"} or not url.hostname
-                or url.username or url.password or url.port not in {None, 80, 443}
-                or any(c in value for c in "\r\n\x00")):
+                or url.username or url.password or "@" in url.netloc
+                or (not allow_custom_ports and port not in {None, 80, 443})
+                or any(ord(c) < 32 for c in value)):
             raise ValueError
         return url.geturl()
     except ValueError:
-        raise PublicAddressError("只支持不含账号密码、使用标准端口的 HTTP/HTTPS 地址") from None
+        msg = "只支持不含账号密码的有效 HTTP/HTTPS 地址" if allow_custom_ports else "只支持不含账号密码、使用标准端口的 HTTP/HTTPS 地址"
+        raise PublicAddressError(msg) from None
 
 
 def is_public_address(value: str) -> bool:
     try:
-        address = ipaddress.ip_address(value)
-        if isinstance(address, ipaddress.IPv6Address):
-            if address.ipv4_mapped:
-                return is_public_address(str(address.ipv4_mapped))
-            if address.sixtofour or address.teredo or address.is_site_local:
-                return False
-        return address.is_global and not address.is_multicast
+        return not _address_reason(value)
     except ValueError:
         return False
 
@@ -123,8 +121,8 @@ def public_target(url: str) -> tuple[str, str]:
     return parsed.hostname, _checked(list(dict.fromkeys(answer[4][0] for answer in answers)))
 
 
-async def public_target_async(url: str) -> tuple[str, str]:
-    parsed = urlsplit(http_url(url))
+async def public_target_async(url: str, *, allow_custom_ports: bool = False) -> tuple[str, str]:
+    parsed = urlsplit(http_url(url, allow_custom_ports=allow_custom_ports))
     answers = await asyncio.get_running_loop().getaddrinfo(
         parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
     return parsed.hostname, _checked(list(dict.fromkeys(answer[4][0] for answer in answers)))

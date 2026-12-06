@@ -307,8 +307,28 @@ def clear_mcp_summary(host, name: str) -> None:
         host.mcp_summary = updated
 
 
-async def probe_mcp_server(config, cwd) -> tuple[bool, str, str]:
+def trusted_mcp_config(config, cwd, *, trust_path=None) -> bool:
+    """Return True when ``config`` is user-defined, bundled, or trusted for ``cwd``."""
+    from codepulse.config import project_mcp_server_names
+
+    root = str(Path(cwd).resolve())
+    project_names = project_mcp_server_names(root)
+    if config.name not in project_names:
+        return True
+    if mcp_trust.is_bundled_server(Path(root), config):
+        return True
+    trust = mcp_trust.load_trust(trust_path)
+    return mcp_trust.is_trusted(trust, root, config.name, mcp_trust.server_fingerprint(config))
+
+
+async def probe_mcp_server(config, cwd, *, trust_path=None, allow_untrusted: bool = False) -> tuple[bool, str, str]:
     """Connect one MCP server temporarily and return ``(ok, badge_summary, detail)``."""
+    if not allow_untrusted and not trusted_mcp_config(config, cwd, trust_path=trust_path):
+        return (
+            False,
+            "未信任 · 已跳过连接",
+            f"{config.name} 来自项目配置且尚未信任，请先确认「信任此服务」后再测试连接。",
+        )
     manager = MCPManager([config], cwd=cwd, catalog_path=resolve_catalog_path(mcp_trust.DEFAULT_TRUST_PATH))
     try:
         tools = await manager.connect_one(config, force=True)

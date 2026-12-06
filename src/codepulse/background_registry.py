@@ -290,10 +290,11 @@ def _safe_command(command: str) -> str:
     """落盘的命令行必须脱敏。
 
     agent 完全可能跑过 ``curl -H "Authorization: Bearer sk-..."``——把原始命令
-    写进用户目录等于把密钥抄了一份到磁盘上。脱敏失败时宁可不记命令（返回空），
+    写进用户目录等于把密钥抄了一份到磁盘上。先脱敏再截断，避免长私钥或跨
+    200 字符边界的凭据被截短后逃过匹配。脱敏失败时宁可不记命令（返回空），
     也不要落一份可能是原文的东西。
     """
-    text = str(command)[:200]
+    text = str(command)
     try:
         from .secret_guard import redact
 

@@ -103,6 +103,7 @@ class _Grant:
     expires_at: float
     refresh_expires_at: float
     domain: str
+    family: str = ""
 
 
 @dataclass
@@ -117,6 +118,7 @@ class AuthServerState:
     account_pending_polls: int = 0
     states: dict[str, _State] = field(default_factory=dict)
     grants: dict[str, _Grant] = field(default_factory=dict)
+    retired_refresh: dict[str, str] = field(default_factory=dict)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     # ── 票据 ────────────────────────────────────────────────────────────
@@ -149,13 +151,15 @@ class AuthServerState:
             return self.states.get(state)
 
     # ── 令牌 ────────────────────────────────────────────────────────────
-    def issue(self, identity: Identity, domain: str) -> dict:
+    def issue(self, identity: Identity, domain: str, *, family: str = "") -> dict:
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
+        family_id = family or secrets.token_urlsafe(16)
         now = time.time()
         grant = _Grant(identity=identity, access_token=access, refresh_token=refresh,
                        expires_at=now + self.expires_in,
-                       refresh_expires_at=now + self.refresh_expires_in, domain=domain)
+                       refresh_expires_at=now + self.refresh_expires_in, domain=domain,
+                       family=family_id)
         with self.lock:
             expired = [k for k, g in self.grants.items() if now >= g.refresh_expires_at]
             for k in expired:
@@ -188,8 +192,14 @@ class AuthServerState:
         return True
 
     def rotate(self, refresh_token: str) -> dict | None:
-        """刷新即轮换：旧的一对立即失效。"""
+        """刷新即轮换：旧的一对立即失效；重放已轮换的旧刷新令牌时吊销整族。"""
         with self.lock:
+            replayed_family = self.retired_refresh.get(refresh_token)
+            if replayed_family:
+                for k, g in list(self.grants.items()):
+                    if g.family == replayed_family:
+                        self.grants.pop(k, None)
+                return None
             grant = self.grants.get(refresh_token)
             if grant is None or time.time() >= grant.refresh_expires_at:
                 return None
@@ -197,7 +207,10 @@ class AuthServerState:
                 return None
             self.grants.pop(grant.access_token, None)
             self.grants.pop(grant.refresh_token, None)
-        return self.issue(grant.identity, grant.domain)
+            if len(self.retired_refresh) >= 2048:
+                self.retired_refresh.clear()
+            self.retired_refresh[refresh_token] = grant.family
+        return self.issue(grant.identity, grant.domain, family=grant.family)
 
 
 # ── 授权页 ──────────────────────────────────────────────────────────────
@@ -425,13 +438,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._cookie = self._session_cookie(token, session)
         identities = self._browser_identities(session.uid)
         desktop_pending = bool(entry and entry.identity and session.uid and session.uid != entry.identity.uid)
+        can_continue = bool(identities and entry is not None and entry.identity is None
+                            and session.desktop_handoff_until > time.time())
         config = {"state": state, "csrf": session.csrf,
                   "remember": session.remember,
                   "status": "expired" if entry is None else "approved" if entry.identity else "waiting",
                   "expires_in": max(0, math.ceil(STATE_TTL_SECONDS - (time.time() - entry.created))) if entry else 0,
                   "identities": [self._web_identity(item) for item in identities],
                   "account": self._web_identity(identities[0] if desktop_pending and identities else entry.identity) if entry and entry.identity else None,
-                  "desktop_pending": desktop_pending}
+                  "desktop_pending": desktop_pending,
+                  "can_continue": can_continue}
         return self._html(_authorize_page(config), status=200 if entry else 400)
 
     def _approve(self) -> None:
@@ -494,7 +510,9 @@ class _Handler(BaseHTTPRequestHandler):
         if action == "browser-login":
             user = auth.login(session, str(form.get("username") or "").strip(),
                               str(form.get("password") or ""), self.client_address[0])
+            token = auth.rotate_session(token, session)
             session.remember = form.get("remember", True) is True
+            session.desktop_handoff_until = time.time() + 120
             self._cookie = self._session_cookie(token, session)
             identity = self._browser_identities(user["uid"])[0]
             return self._json({"code": 0, "msg": "ok", "data": {
@@ -512,12 +530,15 @@ class _Handler(BaseHTTPRequestHandler):
             raise WebAuthError("此登录链接已完成授权，请在客户端重新发起登录。", status=409)
         if action == "register":
             user = auth.register(token, str(form.get("email") or "").strip(),
-                                 str(form.get("password") or ""), username=str(form.get("username") or ""))
+                                 str(form.get("password") or ""), username=str(form.get("username") or ""),
+                                 address=self.client_address[0])
             result = {"username": user["username"]}
         else:
             if action == "login":
                 auth.login(session, str(form.get("username") or "").strip(),
                            str(form.get("password") or ""), self.client_address[0])
+                token = auth.rotate_session(token, session)
+                session.desktop_handoff_until = 0.0
             if action in {"login"}:
                 session.remember = form.get("remember", True) is True
                 self._cookie = self._session_cookie(token, session)
@@ -534,6 +555,7 @@ class _Handler(BaseHTTPRequestHandler):
                     raise WebAuthError("无法使用这个登录身份。", status=403)
                 if not self.state.approve(state, identity):
                     raise WebAuthError("登录链接已失效或已被使用，请重新登录。", status=410)
+                session.desktop_handoff_until = 0.0
                 result = {"approved": True, "account": self._web_identity(identity)}
             result["csrf"] = session.csrf
         self._json({"code": 0, "msg": "ok", "data": result})

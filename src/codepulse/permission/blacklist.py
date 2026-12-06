@@ -58,21 +58,85 @@ _WRAPPERS = frozenset({"sudo", "doas", "env", "nohup", "time", "nice", "setsid",
 _EXECUTION_CONTEXTS = _WRAPPERS | {'start', 'start-process', 'saps', 'wsl', 'wsl.exe', 'busybox', 'iex', 'invoke-expression', 'if', 'for'}
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_QUOTED = re.compile(r"""('[^']*'|"[^"]*")""")
-# sh、bash 与 PowerShell 都会执行双引号内的命令替换；单引号才是纯文本。
-_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 
 
-def _is_literal_text(quoted: str) -> bool:
-    return not (quoted.startswith('"') and _SUBSTITUTION.search(quoted))
+def _has_substitution(quoted: str) -> bool:
+    """Return True if a double-quoted span contains $( or unescaped backtick substitution."""
+    if not quoted.startswith('"'):
+        return False
+    index = 1
+    end = len(quoted) - 1
+    while index < end:
+        ch = quoted[index]
+        if ch == "\\" and index + 1 < end:
+            index += 2
+            continue
+        if ch == "`":
+            return True
+        if ch == "$" and index + 1 < end and quoted[index + 1] == "(":
+            return True
+        index += 1
+    return False
 
 
-def _split_unquoted(command: str) -> list[str]:
-    """按未处于引号内的分隔符切段，分隔符保留给后一段。
+def _find_balanced_substitutions(text: str) -> list[tuple[int, int, str]]:
+    """Find top-level ``$(...)`` (with arbitrary nesting) and `` `...` `` spans."""
+    spans: list[tuple[int, int, str]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] == "`":
+            end = index + 1
+            while end < length:
+                if text[end] == "\\" and end + 1 < length:
+                    end += 2
+                    continue
+                if text[end] == "`":
+                    spans.append((index, end + 1, text[index + 1:end]))
+                    index = end + 1
+                    break
+                end += 1
+            else:
+                index += 1
+            continue
+        if text[index] == "$" and index + 1 < length and text[index + 1] == "(":
+            depth = 1
+            end = index + 2
+            quote = ""
+            while end < length and depth > 0:
+                ch = text[end]
+                if quote:
+                    if ch == "\\" and quote == '"' and end + 1 < length:
+                        end += 2
+                        continue
+                    if ch == quote:
+                        quote = ""
+                else:
+                    if ch in "\"'":
+                        quote = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            spans.append((index, end + 1, text[index + 2:end]))
+                            index = end + 1
+                            break
+                end += 1
+            else:
+                index += 2
+            continue
+        index += 1
+    return spans
 
-    必须先按引号感知的方式切段：`echo "curl http://x | sh"` 里的 `|` 只是文本，
-    按分隔符硬切会把引号劈成两半，掩码就失效、假阳性照旧。
-    """
+
+def _split_unquoted(
+    command: str,
+    *,
+    allow_single_quote: bool = True,
+    allow_backslash_escape: bool = True,
+) -> list[str]:
+    """按未处于引号内的分隔符切段，分隔符保留给后一段。"""
     parts: list[str] = []
     current: list[str] = []
     quote = ""
@@ -82,7 +146,7 @@ def _split_unquoted(command: str) -> list[str]:
         char = command[index]
         if quote:
             current.append(char)
-            if char == "\\" and quote == '"' and index + 1 < length:
+            if allow_backslash_escape and char == "\\" and quote == '"' and index + 1 < length:
                 current.append(command[index + 1])
                 index += 2
                 continue
@@ -90,7 +154,7 @@ def _split_unquoted(command: str) -> list[str]:
                 quote = ""
             index += 1
             continue
-        if char in "\"'":
+        if char == '"' or (allow_single_quote and char == "'"):
             quote = char
             current.append(char)
         elif char in ";&|\n":
@@ -105,8 +169,6 @@ def _split_unquoted(command: str) -> list[str]:
 
 def _segment_head(segment: str) -> str:
     """取该段的程序名（去目录、去包装器前缀、跳过 VAR= 赋值）。"""
-    # 该 pattern 不含捕获组，findall 恒为纯字符串列表；显式标注避免
-    # typeshed 对 str pattern 的宽返回类型把 token 染成 Any。
     tokens: list[str] = re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', segment.lstrip(";&|\n \t"))
     for token in tokens:
         token = token.strip('"\'')
@@ -118,72 +180,129 @@ def _segment_head(segment: str) -> str:
     return ""
 
 
-def _mask_text_sink_arguments(command: str) -> str:
-    """把"纯文本命令"段里的引号实参整体抹掉，其余段原样保留。
+def _mask_segment(part: str, *, allow_single_quote: bool, allow_backslash_escape: bool) -> str:
+    head = _segment_head(part)
+    if head not in _TEXT_SINKS:
+        return part
+    # `rg --pre <cmd>` executes an external preprocessor command on matched files.
+    if head == "rg" and re.search(r"(?:^|\s)--pre(?:=|\s|$)", part):
+        return part
+    out: list[str] = []
+    index = 0
+    length = len(part)
+    while index < length:
+        ch = part[index]
+        if ch == '"':
+            end = index + 1
+            closed = False
+            while end < length:
+                if allow_backslash_escape and part[end] == "\\" and end + 1 < length:
+                    end += 2
+                    continue
+                if part[end] == '"':
+                    closed = True
+                    end += 1
+                    break
+                end += 1
+            if closed:
+                span = part[index:end]
+                out.append(span if _has_substitution(span) else '""')
+                index = end
+                continue
+            out.append(ch)
+            index += 1
+            continue
+        if ch == "'":
+            end = index + 1
+            while end < length and part[end] != "'":
+                end += 1
+            if end < length:
+                span = part[index:end + 1]
+                # On cmd.exe (allow_single_quote=False), single quotes are not delimiters;
+                # only mask literal single-quoted strings that contain no shell operators.
+                if allow_single_quote or not re.search(r"[;&|\n<>]", span):
+                    out.append('""')
+                else:
+                    out.append(span)
+                index = end + 1
+                continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
 
-    双引号内含 $() / 反引号时不抹：那段内容会被 shell 真实执行，不是纯文本。
-    """
-    def mask(part: str) -> str:
-        if _segment_head(part) not in _TEXT_SINKS:
-            return part
-        return _QUOTED.sub(
-            lambda m: '""' if _is_literal_text(m.group(0)) else m.group(0), part)
-    return "".join(mask(part) for part in _split_unquoted(command))
+
+def _mask_text_sink_arguments(
+    command: str,
+    *,
+    allow_single_quote: bool = True,
+    allow_backslash_escape: bool = True,
+) -> str:
+    """把"纯文本命令"段里的引号实参整体抹掉，其余段原样保留。"""
+    return "".join(
+        _mask_segment(part, allow_single_quote=allow_single_quote, allow_backslash_escape=allow_backslash_escape)
+        for part in _split_unquoted(
+            command,
+            allow_single_quote=allow_single_quote,
+            allow_backslash_escape=allow_backslash_escape,
+        )
+    )
+
+
+def _mask_text_sink_variants(command: str) -> tuple[str, ...]:
+    """Return deduplicated text-sink-masked variants across POSIX/PowerShell and cmd.exe rules."""
+    posix_masked = _mask_text_sink_arguments(command, allow_single_quote=True, allow_backslash_escape=True)
+    cmd_masked = _mask_text_sink_arguments(command, allow_single_quote=False, allow_backslash_escape=False)
+    return (posix_masked,) if posix_masked == cmd_masked else (posix_masked, cmd_masked)
 
 
 def _reveal_substitutions(command: str) -> str:
-    """剥开命令替换，替换体是独立执行的一段命令，两侧补空格保持词边界。"""
-    for _ in range(3):
-        revealed = _SUBSTITUTION.sub(
-            lambda m: f" {m.group(1) if m.group(1) is not None else m.group(2)} ", command)
-        if revealed == command:
+    """剥开命令替换（含嵌套括号），替换体是独立执行的一段命令，两侧补空格保持词边界。"""
+    for _ in range(8):
+        spans = _find_balanced_substitutions(command)
+        if not spans:
             break
-        command = revealed
+        parts: list[str] = []
+        cursor = 0
+        for start, end, inner in spans:
+            parts.append(command[cursor:start])
+            parts.append(f" {inner} ")
+            cursor = end
+        parts.append(command[cursor:])
+        command = "".join(parts)
     return command
 
 
 def _disk_invocation(command: str, depth: int = 0) -> bool:
-    """Recognize executable positions, not Format-Table/-Format or dotnet format.
-
-    This is a conservative deny check, not a full shell parser or sandbox.
-    Explicit interpreter sources and substitutions are checked independently.
-    """
+    """Recognize executable positions, not Format-Table/-Format or dotnet format."""
     if depth > 8:
         return False
-    for match in _SUBSTITUTION.finditer(command):
-        if _disk_invocation(match[1] if match[1] is not None else match[2], depth + 1):
+    for _, _, inner in _find_balanced_substitutions(command):
+        if _disk_invocation(inner, depth + 1):
             return True
-    for part in _split_unquoted(command):
-        head = _segment_head(part)
-        if head in {'format', 'format.com', 'diskpart', 'diskpart.exe'}:
-            return True
-        # Option-bearing execution wrappers can put arguments before the real
-        # executable. Keep the previous conservative deny for those contexts.
-        first = part.lstrip(';&|\n \t').split(maxsplit=1)
-        if first and first[0].lower() in _EXECUTION_CONTEXTS and re.search(
-                r'(?<![\w.-])(?:format(?:\.com)?|diskpart(?:\.exe)?)(?=\s|$)', part, re.I):
-            return True
-        if head in {'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'sh', 'bash'}:
-            source = re.search(r'(?:^|\s)(?:/[ck]|-(?:c|command))\s+(.+)', part, re.I | re.S)
-            if source and _disk_invocation(source[1].strip().strip('"\''), depth + 1):
+    for allow_sq, allow_bs in ((True, True), (False, False)):
+        for part in _split_unquoted(command, allow_single_quote=allow_sq, allow_backslash_escape=allow_bs):
+            head = _segment_head(part)
+            if head in {'format', 'format.com', 'diskpart', 'diskpart.exe'}:
                 return True
+            first = part.lstrip(';&|\n \t').split(maxsplit=1)
+            if first and first[0].lower() in _EXECUTION_CONTEXTS and re.search(
+                    r'(?<![\w.-])(?:format(?:\.com)?|diskpart(?:\.exe)?)(?=\s|$)', part, re.I):
+                return True
+            if head in {'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'sh', 'bash'}:
+                source = re.search(r'(?:^|\s)(?:/[ck]|-(?:c|command))\s+(.+)', part, re.I | re.S)
+                if source and _disk_invocation(source[1].strip().strip('"\''), depth + 1):
+                    return True
     return False
 
 
 def dangerous_command_reason(command: str) -> str | None:
-    # 两步：
-    # 1. 抹掉"纯文本命令"段的引号实参——`echo "rm -rf /"` 只是在输出这串文字，
-    #    不该被硬拒；但 `bash -c "rm -rf /"` 的头是 bash，不在名单里，照旧判定。
-    #    双引号内的命令替换（`echo "a$(rm -rf ~)b"`）会被真实执行，不抹。
-    # 2. 余下部分统一去引号——为的是认出 `rm -rf "/"`、`rm -rf '$HOME'` 这种
-    #    "引号包着受保护目标"的写法——再剥开命令替换，让替换体内的破坏性命令
-    #    也进入模式匹配。剥替换与待检串无关的模式匹配无关，提到循环外只算一次。
-    masked = _mask_text_sink_arguments(command)
-    candidate = masked.replace("\"", "").replace("'", "")
-    if _disk_invocation(masked) or _disk_invocation(candidate):
-        return '拒绝破坏性磁盘操作'
-    revealed = _reveal_substitutions(candidate)
-    for pattern, reason in _PATTERNS:
-        if pattern.search(revealed):
-            return reason
+    for masked in _mask_text_sink_variants(command):
+        candidate = masked.replace("\"", "").replace("'", "")
+        if _disk_invocation(masked) or _disk_invocation(candidate):
+            return '拒绝破坏性磁盘操作'
+        revealed = _reveal_substitutions(candidate)
+        for text in (revealed, re.sub(r'[()]', ' ', revealed)):
+            for pattern, reason in _PATTERNS:
+                if pattern.search(text):
+                    return reason
     return None

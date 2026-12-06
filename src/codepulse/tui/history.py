@@ -71,7 +71,7 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
         with Vertical(id="history-shell"):
             with Horizontal(id="history-topbar"):
                 yield Static("会话历史", id="history-title")
-                yield Static(f"Group: {_short(self._project_dir, 60)}", id="history-project")
+                yield Static(f"Group: {_short(self._project_dir, 60)}", id="history-project", markup=False)
                 yield Static("Esc 返回", id="history-top-hint")
             search = Input(placeholder="输入关键词搜索会话 · ↓ 选择", id="history-search")
             # 关闭光标闪烁：与主输入框一致，光标常显不再一亮一灭。
@@ -83,7 +83,7 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
                 for meta in self._metas:
                     table.add_row(_short(meta.title), str(meta.message_count), time_ago(meta.updated_at), meta.model or "-", f"{meta.size_bytes / 1024:.1f} KB", key=meta.session_id)
                 yield table
-                yield Static("", id="history-detail")
+                yield Static("", id="history-detail", markup=False)
             with Horizontal(id="history-footer"):
                 hints = "输入搜索   ↑/↓ 移动   Enter 打开   Ctrl+D 删除   Esc 返回"
                 yield Static(hints, id="history-hints")

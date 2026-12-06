@@ -799,6 +799,27 @@ class _FileRemoveButton(QWidget):
             p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
 
 
+_UNSAFE_OPEN_SUFFIXES = frozenset({
+    ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe",
+    ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk",
+    ".hta", ".com", ".pif", ".reg", ".cpl", ".msc",
+})
+
+
+def _open_safe_attachment(widget, path: Path) -> None:
+    parent = widget
+    while parent is not None:
+        workspace = getattr(parent, "file_workspace", None)
+        if workspace is not None:
+            workspace.open_url(str(path))
+            return
+        parent = parent.parentWidget()
+    raw = str(path)
+    if raw.startswith("\\\\") or path.suffix.lower() in _UNSAFE_OPEN_SUFFIXES:
+        return
+    QDesktopServices.openUrl(QUrl.fromLocalFile(raw))
+
+
 class FileAttachmentCard(QWidget):
     """输入框与已发送消息共用的精雕文档附件卡片（44px 高）：类型徽章 + 清晰双行信息。"""
 
@@ -897,7 +918,7 @@ class FileAttachmentCard(QWidget):
                 and event.button() == Qt.MouseButton.LeftButton
                 and self.rect().contains(event.position().toPoint())
                 and self._path.exists()):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._path)))
+            _open_safe_attachment(self, self._path)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1091,7 +1112,7 @@ class SentFileChip(QWidget):
         if (event.button() == Qt.MouseButton.LeftButton
                 and self.rect().contains(event.position().toPoint())
                 and self._path.exists()):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._path)))
+            _open_safe_attachment(self, self._path)
             event.accept()
             return
         super().mouseReleaseEvent(event)

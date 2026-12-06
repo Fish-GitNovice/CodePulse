@@ -383,7 +383,16 @@ def test_mcp_test_connection_button_updates_badge_and_detail(window, monkeypatch
     row = mcp_row(page, "echo")
     row.set_expanded(True)
     test_btn = page.findChild(QPushButton, "mcpTest_echo")
-    assert test_btn is not None
+    assert test_btn is not None and not test_btn.isEnabled()
+    trust_btn = page.findChild(QPushButton, "mcpTrust_echo")
+    assert trust_btn is not None
+    reveal(page, trust_btn)
+    QTest.mouseClick(trust_btn, Qt.MouseButton.LeftButton)
+    settle()
+    row = mcp_row(page, "echo")
+    row.set_expanded(True)
+    test_btn = page.findChild(QPushButton, "mcpTest_echo")
+    assert test_btn is not None and test_btn.isEnabled()
     reveal(page, test_btn)
     QTest.mouseClick(test_btn, Qt.MouseButton.LeftButton)
 

@@ -18,6 +18,7 @@ Rich 自行剥离颜色后信息仍然完整。
 from __future__ import annotations
 
 import json
+import re
 from ..failure_visibility import is_visible_failure
 from datetime import datetime
 
@@ -197,13 +198,34 @@ def startup_block(cwd: str) -> Text:
     return Text(f"\n  工作目录 {cwd}\n\n", style=FAINT)
 
 
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"
+    r"|\x1b[@-_]"
+    r"|\x9b[0-9;?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"
+)
+
+
+def strip_terminal_escapes(text: str) -> str:
+    """Strip ANSI/OSC/CSI escape sequences and C0/C1 control chars (keeping \\n and \\t)."""
+    if not text:
+        return ""
+    cleaned = _TERMINAL_ESCAPE_RE.sub("", text)
+    return "".join(
+        ch for ch in cleaned
+        if ch in "\n\t" or (ord(ch) >= 32 and not (0x7F <= ord(ch) <= 0x9F))
+    )
+
+
 def user_block(text: str) -> Text:
     """用户消息：圆环标记 + 正文。
 
     标记用弱化灰（``◉``）而不是品牌蓝——蓝色是"系统正在做的事"的专属色
     （思考环、工具图标、标题），用户输入保持中性，视线自然落在内容上。
     """
-    return Text.assemble(("◉ ", DIM), (text + "\n", f"bold {TEXT}"))
+    return Text.assemble(("◉ ", DIM), (strip_terminal_escapes(text) + "\n", f"bold {TEXT}"))
 
 
 def assistant_block(text: str) -> Table:
@@ -216,7 +238,7 @@ def assistant_block(text: str) -> Table:
     block = Table.grid(padding=(0, 0))
     block.add_column(width=2, no_wrap=True)
     block.add_column(ratio=1, overflow="fold")
-    block.add_row(Text(""), CodePulseMarkdown(text, code_theme=CodePulseCodeStyle))
+    block.add_row(Text(""), CodePulseMarkdown(strip_terminal_escapes(text), code_theme=CodePulseCodeStyle))
     return block
 
 
@@ -262,10 +284,10 @@ def elapsed_block(total_seconds: int, *, first_seconds: float | None = None, rou
 def error_block(err: Exception | str) -> Text:
     """错误块：红色 ✗ 前缀；异常带类名（如 [NetworkError]），便于直接定位来源。"""
     if isinstance(err, Exception):
-        message = str(err).strip()
+        message = strip_terminal_escapes(str(err).strip())
         text = f"[{type(err).__name__}] {message}" if message else type(err).__name__
     else:
-        text = str(err)
+        text = strip_terminal_escapes(str(err))
     return Text.assemble(("✗ ", RED), (f"{text}\n", RED))
 
 
@@ -294,7 +316,7 @@ def hint_block(text: str) -> Text:
 
 def thinking_block(text: str) -> Text:
     """思考过程：弱化色 + ※ 前缀，缩进对齐正文列，安静不抢视线。"""
-    body = text.strip()
+    body = strip_terminal_escapes(text).strip()
     if not body:
         return Text("")
     indented = "\n".join(("  " + line) if line else line for line in body.splitlines())
@@ -618,7 +640,7 @@ def tool_summary(name: str, arguments: dict) -> str:
         value = arguments.get("pattern", "")
     else:
         value = arguments.get("path") or arguments.get("file_path") or ""
-    preview = " ".join(str(value).split())
+    preview = " ".join(strip_terminal_escapes(str(value)).split())
     if len(preview) > _SUMMARY_MAX:
         preview = preview[:_SUMMARY_MAX] + "…"
     return preview
@@ -736,6 +758,7 @@ def tool_result_summary(result: Result, duration: float | None = None,
     与耗时 / 退出码一起落在末尾的元信息行。
     """
     lines, exit_code = _tool_output(result)
+    lines = [strip_terminal_escapes(line) for line in lines]
     shown, hidden_note = _window_lines(lines or ["（无输出）"], error=result.is_error)
     clipped = any(len(line) > DISPLAY_LINE_MAX for line in shown)
     body = "\n".join("  ⎿ " + line[:DISPLAY_LINE_MAX] for line in shown)

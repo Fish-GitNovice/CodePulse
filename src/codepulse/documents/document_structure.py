@@ -1,7 +1,9 @@
 """Retain Office equations and chart references that plain paragraph text loses."""
 from pathlib import Path
 from zipfile import ZipFile
-from xml.etree import ElementTree as ET
+from lxml import etree as ET
+
+_SAFE_XML_PARSER = ET.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
 
 
 def _tag(node):
@@ -66,7 +68,8 @@ def paragraph_text(node):
 
 
 def office_figures(path, text, cancelled=None):
-    from .document_text import _check_cancel
+    from .document_text import _check_cancel, _check_package
+    _check_package(path)
     prefix = 'word/' if Path(path).suffix.lower() == '.docx' else 'xl/'
     with ZipFile(path) as archive:
         names = archive.namelist()
@@ -81,7 +84,7 @@ def office_figures(path, text, cancelled=None):
         charts = [name for name in names if name.startswith(prefix + 'charts/chart') and name.endswith('.xml')]
         for name in charts[:20]:
             _check_cancel(cancelled)
-            root = ET.fromstring(archive.read(name))
+            root = ET.fromstring(archive.read(name), parser=_SAFE_XML_PARSER)
             fields = [node.text for node in root.iter() if _tag(node) in {'t', 'f', 'v'} and node.text]
             types = sorted({_tag(node) for node in root.iter() if _tag(node).endswith('Chart')})
             if not text.add(f'## 图表 {Path(name).name}：{", ".join(types)}\n标题/数据区域/缓存值（不是已重算结果）：' + ' | '.join(fields[:100])):

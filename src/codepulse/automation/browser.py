@@ -12,15 +12,60 @@ from urllib.parse import urlsplit
 from .errors import AutomationError, AutomationPreconditionError
 
 
+def _host_classification(hostname: str, *, resolve: bool = True) -> str:
+    """Classify a hostname/IP into ``metadata``, ``local``, or ``public``."""
+    import ipaddress
+    import socket
+
+    host = (hostname or "").strip("[]").lower()
+    if not host:
+        return "metadata"
+    if host == "localhost" or host.endswith(".localhost"):
+        return "local"
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    literal = True
+    try:
+        ips.append(ipaddress.ip_address(host))
+    except ValueError:
+        literal = False
+        if not resolve:
+            return "public"
+        try:
+            for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+                addr = item[4][0].split("%", 1)[0]
+                ips.append(ipaddress.ip_address(addr))
+        except OSError:
+            return "public"
+    from ..public_http import _FAKE_IP_NETWORKS, _METADATA_ADDRESSES, _SHARED_NETWORKS
+
+    for ip in ips:
+        check = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        if (str(check) in _METADATA_ADDRESSES or check.is_link_local
+                or any(check in net for net in _SHARED_NETWORKS)
+                or (literal and any(check in net for net in _FAKE_IP_NETWORKS))):
+            return "metadata"
+        if check.is_loopback or check.is_private or check.is_unspecified or check.is_reserved:
+            # Skip TUN fake-ip ranges when returned by DNS for normal public domains.
+            if not literal and any(check in net for net in _FAKE_IP_NETWORKS):
+                continue
+            return "local"
+    return "public"
+
+
 def http_url(value: str) -> str:
     try:
-        parsed = urlsplit(value)
-        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password
-                or any(char in value for char in '\r\n\x00')):
+        if any(ord(char) < 32 for char in value):
+            raise ValueError
+        stripped = value.strip()
+        parsed = urlsplit(stripped)
+        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+                or parsed.username or parsed.password or '@' in parsed.netloc):
             raise ValueError
         _ = parsed.port
+        if _host_classification(parsed.hostname, resolve=False) == "metadata":
+            raise ValueError
     except (ValueError, TypeError):
-        raise ValueError('浏览器只接受不含账号密码的 HTTP/HTTPS 网址') from None
+        raise ValueError('浏览器只接受不含账号密码的安全 HTTP/HTTPS 网址') from None
     return parsed.geturl()
 
 
@@ -160,6 +205,33 @@ class BrowserWorker:
         # No automatic acceptance of dialogs that could confirm a destructive
         # action. A blocked action can be completed by the user in the window.
         context.on('dialog', lambda dialog: dialog.dismiss())
+
+        def _guard_route(route):
+            req = route.request
+            parsed = urlsplit(req.url)
+            scheme = parsed.scheme.lower()
+            if scheme in {'data', 'blob', 'about'}:
+                route.continue_()
+                return
+            if scheme not in {'http', 'https'}:
+                route.abort('accessdenied')
+                return
+            target_kind = _host_classification(parsed.hostname or '')
+            if target_kind == 'metadata':
+                route.abort('accessdenied')
+                return
+            if target_kind == 'local':
+                frame = getattr(req, 'frame', None)
+                frame_url = frame.url if frame is not None else ''
+                frame_parsed = urlsplit(frame_url) if frame_url else None
+                if (frame_parsed and frame_parsed.scheme.lower() in {'http', 'https'}
+                        and _host_classification(frame_parsed.hostname or '') == 'public'):
+                    route.abort('accessdenied')
+                    return
+            route.continue_()
+
+        if callable(getattr(context, 'route', None)):
+            context.route('**/*', _guard_route)
         self.contexts[project] = context
         self.pages[project] = {}
         self.headless[project] = effective_headless

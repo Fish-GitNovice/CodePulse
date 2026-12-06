@@ -26,6 +26,24 @@ from .types import Skill
 DEFAULT_TRUST_PATH = userdirs.path("skill_trust.yaml")
 
 
+def _script_hashes(base_dir: Path, command: list[str]) -> dict[str, str]:
+    """Hash local helper script files referenced in a Skill tool command."""
+    hashes: dict[str, str] = {}
+    root = base_dir.resolve()
+    for token in command:
+        if not token or token.startswith("-"):
+            continue
+        candidate = Path(token)
+        target = candidate if candidate.is_absolute() else (root / candidate)
+        try:
+            resolved = target.resolve()
+            if resolved.is_file() and resolved.is_relative_to(root):
+                hashes[token] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return hashes
+
+
 def skill_fingerprint(skill: Skill, *, body: str | None = None) -> str:
     """计算项目级 Skill 的信任指纹。
 
@@ -45,6 +63,7 @@ def skill_fingerprint(skill: Skill, *, body: str | None = None) -> str:
                 "command": list(spec.command),
                 "description": spec.description,
                 "input_schema": spec.input_schema,
+                "scripts": _script_hashes(spec.base_dir, list(spec.command)),
             }
             for spec in skill.tool_specs
         ],

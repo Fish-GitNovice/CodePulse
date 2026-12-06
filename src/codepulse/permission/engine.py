@@ -38,10 +38,16 @@ _SENSITIVE_CONFIG_FILES = {
     "config.yaml": "模型路由配置（决定请求与密钥发往哪里）",
     "hooks.yaml": "Hook 定义（内容会在本机执行）",
 }
-# 项目根下的 .codepulse.yaml 是 MCP 服务定义；SKILL.md / tool.json 是 Skill
-# 定义（指令直接进入系统提示词）。
+# 项目根下的 .codepulse.yaml 是 MCP 服务定义；SKILL.md / tool.json 及
+# .codepulse/skills|hooks|agents 下的定义与辅助脚本、项目指令文件也会直接
+# 影响提示词或本机执行行为。
 _MCP_DEFINITION = ".codepulse.yaml"
-_SKILL_FILES = {"skill.md", "tool.json"}
+_INSTRUCTION_FILES = {"codepulse.md", "agents.md"}
+_SENSITIVE_CODEPULSE_DIRS = {
+    "skills": "Skill 定义或辅助脚本（会影响系统提示词或在本机执行）",
+    "hooks": "Hook 辅助脚本（会在本机执行）",
+    "agents": "子 Agent 角色定义（会影响提示词与能力边界）",
+}
 
 
 def _clean_segment(segment: str) -> str:
@@ -71,8 +77,13 @@ def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
                 label = _SENSITIVE_CONFIG_FILES.get(rest[0])
                 if label:
                     return label
-                if rest[0] == "skills" and parts[-1] in _SKILL_FILES:
-                    return "Skill 定义（指令会直接进入系统提示词）"
+                dir_label = _SENSITIVE_CODEPULSE_DIRS.get(rest[0])
+                if dir_label and len(rest) > 1:
+                    return dir_label
+                if rest[0] in _INSTRUCTION_FILES:
+                    return "项目指令文件（内容会进入系统提示词）"
+        if parts and parts[-1] in _INSTRUCTION_FILES:
+            return "项目指令文件（内容会进入系统提示词）"
     return None
 
 
@@ -553,7 +564,7 @@ class PermissionEngine:
                 return PermissionDecision("deny", danger_reason, "dangerous_command")
             # A denied command cannot hide behind a different shell or a safe
             # first segment. All denies still precede mode and reusable grants.
-            for part in [args["command"], *parts]:
+            for part in dict.fromkeys([value, args["command"], *parts]):
                 part_rule = self.rules.evaluate(tool, part)
                 if part_rule and part_rule[0] == "deny":
                     return PermissionDecision("deny", part_rule[1], "rule")

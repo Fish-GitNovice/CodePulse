@@ -13,6 +13,7 @@ SHELL_NAMES = ("cmd", "powershell", "pwsh", "sh", "bash")
 # （2026-11-19 性能审计）。找不到的空串同样缓存——中途装 shell 重启生效，
 # 与"进程内 PATH 不变"一致。
 _shell_paths: dict[str, str] = {}
+_REAL_SHUTIL_WHICH = shutil.which
 
 
 def native_shell() -> str:
@@ -54,13 +55,50 @@ def command_identity(command: str, shell: str | None = None, *, env: dict | None
     return identity
 
 
+def which_without_cwd(command: str, path: str | None = None) -> str | None:
+    """Resolve an executable on PATH without implicitly searching the current working directory.
+
+    On Windows, Python's ``shutil.which`` prepends ``os.curdir`` unless
+    ``NoDefaultCurrentDirectoryInExePath`` is set, allowing an untrusted repo's
+    working directory to hijack bare command names like ``powershell``, ``npx``, or ``uvx``.
+    """
+    if not command:
+        return None
+    if shutil.which is not _REAL_SHUTIL_WHICH:
+        try:
+            return shutil.which(command, path=path)
+        except TypeError:
+            return shutil.which(command)
+    if os.path.dirname(command) or (os.name == "nt" and ":" in command):
+        return _REAL_SHUTIL_WHICH(command, path=path)
+    search_path = os.environ.get("PATH", "") if path is None else path
+    if not search_path:
+        return None
+    dirs = [entry for entry in search_path.split(os.pathsep) if entry and entry != "."]
+    if os.name == "nt":
+        pathext = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        _, has_ext = os.path.splitext(command)
+        candidates = [command] if has_ext else [command + ext for ext in pathext]
+        for directory in dirs:
+            for candidate in candidates:
+                full = os.path.join(directory, candidate)
+                if os.path.isfile(full):
+                    return full
+        return None
+    for directory in dirs:
+        full = os.path.join(directory, command)
+        if os.path.isfile(full) and os.access(full, os.X_OK):
+            return full
+    return None
+
+
 def shell_argv(command: str, shell: str | None = None) -> tuple[str, list[str]]:
     name = shell or native_shell()
     if name not in SHELL_NAMES:
         raise ValueError(f"未知 Shell：{name}")
     executable = _shell_paths.get(name)
     if executable is None:
-        executable = shutil.which(name) or ''
+        executable = which_without_cwd(name) or ''
         _shell_paths[name] = executable
     if not executable:
         raise FileNotFoundError(f"找不到 Shell：{name}；请使用运行环境中已提供的 Shell")

@@ -72,22 +72,29 @@ def read_paginated_preview(path, cancelled):
         from pypdf import PdfReader
         from codepulse.documents.document_text import TEXT_LIMIT, MAX_PAGES as TEXT_MAX_PAGES
         from codepulse.documents.pdf_probe import probe_pdf
-        # 用户提供的 PDF 可能带畸形 xref / 页树：先让子进程在硬超时下探明结构。
-        # 这一步不做的话，下面这次 PdfReader 就是唯一一道门，而它在纯 Python
-        # 循环里不理会 cancelled——预览面板会一直转，取消也停不下来。
-        probe_pdf(path)
-        reader = PdfReader(BytesIO(data))
-        if not reader.is_encrypted or reader.decrypt(''):
-            parts, remaining = [], TEXT_LIMIT
-            for page in reader.pages[:TEXT_MAX_PAGES]:
-                if cancelled.is_set():
-                    raise CancelledError()
-                text = page.extract_text() or ''
-                parts.append(text[:remaining])
-                remaining -= len(text)
-                if remaining <= 0:
-                    break
-            result.update(text='\n'.join(parts), truncated=remaining <= 0 or len(reader.pages) > TEXT_MAX_PAGES)
+        # 用户提供的 PDF 可能带畸形 xref / 页树或文本流：在硬超时保护的子进程内一并提取文本。
+        try:
+            info = probe_pdf(path, extract_text=True, max_pages=TEXT_MAX_PAGES, text_limit=TEXT_LIMIT)
+        except TypeError:
+            info = probe_pdf(path)
+        extracted = info.get('extracted')
+        if isinstance(extracted, list):
+            parts = [entry.get('text') or '' for entry in extracted]
+            total_chars = sum(len(part) for part in parts)
+            result.update(text='\n'.join(parts), truncated=total_chars >= TEXT_LIMIT or info.get('pages', 0) > TEXT_MAX_PAGES)
+        else:
+            reader = PdfReader(BytesIO(data))
+            if not reader.is_encrypted or reader.decrypt(''):
+                parts, remaining = [], TEXT_LIMIT
+                for page in reader.pages[:TEXT_MAX_PAGES]:
+                    if cancelled.is_set():
+                        raise CancelledError()
+                    text = page.extract_text() or ''
+                    parts.append(text[:remaining])
+                    remaining -= len(text)
+                    if remaining <= 0:
+                        break
+                result.update(text='\n'.join(parts), truncated=remaining <= 0 or len(reader.pages) > TEXT_MAX_PAGES)
         try:
             from codepulse.documents.document_images import pdf_page_sizes
             page_sizes = pdf_page_sizes(path, cancelled=cancelled)

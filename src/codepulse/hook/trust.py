@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 from pathlib import Path
 
 from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, Rule
@@ -30,6 +31,34 @@ GATED_ACTIONS = frozenset({ACTION_SHELL, ACTION_HTTP, ACTION_PROMPT, ACTION_SUBA
 
 def needs_trust(rule: Rule) -> bool:
     return rule.action.type in GATED_ACTIONS
+
+
+def _hook_script_hashes(rule: Rule) -> dict[str, str]:
+    """Hash local project script files referenced by a shell hook command."""
+    if rule.action.shell is None or not rule.source:
+        return {}
+    source_path = Path(rule.source)
+    if source_path.name != "hooks.yaml" or source_path.parent.name != ".codepulse":
+        return {}
+    project_root = source_path.parent.parent.resolve()
+    try:
+        tokens = shlex.split(rule.action.shell.command, posix=False)
+    except ValueError:
+        return {}
+    hashes: dict[str, str] = {}
+    for token in tokens:
+        clean = token.strip('"\'')
+        if not clean or clean.startswith("-"):
+            continue
+        candidate = Path(clean)
+        target = candidate if candidate.is_absolute() else (project_root / candidate)
+        try:
+            resolved = target.resolve()
+            if resolved.is_file() and resolved.is_relative_to(project_root):
+                hashes[clean] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return hashes
 
 
 def rule_fingerprint(rule: Rule) -> str:
@@ -54,6 +83,9 @@ def rule_fingerprint(rule: Rule) -> str:
     }
     if rule.action.shell is not None:
         payload["command"] = rule.action.shell.command
+        scripts = _hook_script_hashes(rule)
+        if scripts:
+            payload["scripts"] = scripts
     if rule.action.http is not None:
         http = rule.action.http
         # header 键值对都纳入指纹：键决定写什么头，值经常是静态 token，

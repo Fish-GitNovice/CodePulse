@@ -132,6 +132,9 @@ def _windows():
 
 
 async def _worker(request: Path) -> None:
+    from codepulse.git_safety import inspection_environment
+    from codepulse.permission.commands import command_kind
+    from codepulse.permission.sandbox import PathSandbox
     from codepulse.process_runtime import run_process
     from codepulse.python_runtime import command_environment
     from codepulse.shell_runtime import shell_argv
@@ -159,7 +162,11 @@ async def _worker(request: Path) -> None:
         shell, argv = shell_argv(args['command'], args.get('shell', 'cmd'))
         # 截屏里的终端同样是子进程：`set` 一敲就能把宿主密钥打进画面上，
         # 而画面会作为图片进入模型上下文。与 run 用同一套凭据过滤。
-        env = command_environment(args['cwd'], filtered_environment())
+        base_env = filtered_environment()
+        if command_kind(args['command'], PathSandbox(args['cwd'])) == 'read_only':
+            env = inspection_environment(base_env)
+        else:
+            env = command_environment(args['cwd'], base_env)
         env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
         decoders = {fd: codecs.getincrementaldecoder('utf-8')('replace') for fd in (1, 2)}
 

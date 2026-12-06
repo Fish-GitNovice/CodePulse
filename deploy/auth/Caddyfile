@@ -1,7 +1,7 @@
 {$AUTH_DOMAIN} {
     encode zstd gzip
     request_body {
-        max_size 720KB
+        max_size 4MB
     }
     reverse_proxy app:8000 {
         # Overwrite incoming forwarding headers; Django trusts only this proxy.

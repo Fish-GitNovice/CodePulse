@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from io import BytesIO
+import ipaddress
 import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +23,9 @@ from ..child_env import runtime_environment
 from ..http_redirects import open_authenticated as urlopen
 from ..llm import ImageBlock
 from ..process_runtime import kill_process_tree
+from ..public_http import AsyncPinnedTransport, PublicAddressError, public_target_async
 from ..secret_guard import redact_with_notice
+from ..shell_runtime import which_without_cwd
 from ..tool.base import Result, truncate
 
 if TYPE_CHECKING:
@@ -33,6 +36,8 @@ _DEFAULT_URLOPEN = urlopen
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_TOOL_PAGES = 128
 MAX_DISCOVERED_TOOLS = 10000
+MAX_TOOL_DESCRIPTION_CHARS = 2048
+MAX_TOOL_SCHEMA_BYTES = 32768
 MAX_MCP_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_MCP_IMAGE_PIXELS = 40_000_000
 _IMAGE_SUFFIXES = {
@@ -185,10 +190,14 @@ class _StdioTransport(_Transport):
         command = self.config.command
         if self.cwd is not None and not Path(command).is_absolute() and ("/" in command or "\\" in command):
             command = str(self.cwd / command)
-        resolved = shutil.which(command, path=env.get("PATH")) or command
+        resolved = which_without_cwd(command, path=env.get("PATH")) or command
         argv: list[str] = [resolved, *self.config.args]
         if resolved.lower().endswith((".cmd", ".bat")):
-            argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *argv]
+            for arg in self.config.args:
+                if any(ch in arg for ch in "&|<>^%\r\n\x00"):
+                    raise MCPError("Refusing unsafe shell metacharacters in .cmd/.bat MCP server arguments")
+            comspec = env.get("COMSPEC") or os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+            argv = [comspec, "/c", *argv]
         # 桌面端由 pythonw.exe 无控制台启动，父进程 stderr 句柄无效；若直接传 stderr=None
         # 让子进程继承，启动期写 stderr 的服务（如 figma-developer-mcp）会立即崩溃退出。
         # 用 PIPE 配合后台有界抽干，既保住合法句柄，又避免缓冲写满阻塞且能保留报错尾部。
@@ -355,6 +364,16 @@ def _same_origin_url(base_url: str, location: str) -> str:
     return target
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    host = hostname.strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class _HTTPTransport(_Transport):
     def __init__(self, config: MCPServerConfig) -> None:
         self.config = config
@@ -367,8 +386,31 @@ class _HTTPTransport(_Transport):
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0),
                 follow_redirects=False,
+                trust_env=False,
             )
         return self._client
+
+    @asynccontextmanager
+    async def _open_stream(self, client: Any, method: str, url: str, *, content: bytes | None, headers: dict[str, str]):
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if _is_loopback_host(host):
+            async with client.stream(method, url, content=content, headers=headers) as response:
+                yield response
+            return
+        try:
+            pinned_host, address = await public_target_async(url, allow_custom_ports=True)
+        except PublicAddressError as exc:
+            raise MCPError(f"HTTP MCP endpoint rejected: {exc}") from exc
+        import httpx
+        async with httpx.AsyncClient(
+            transport=AsyncPinnedTransport(pinned_host, address),
+            timeout=httpx.Timeout(30.0),
+            follow_redirects=False,
+            trust_env=False,
+        ) as pinned_client:
+            async with pinned_client.stream(method, url, content=content, headers=headers) as response:
+                yield response
 
     async def _request_pooled(self, payload: dict[str, Any]) -> dict[str, Any]:
         import httpx
@@ -389,7 +431,7 @@ class _HTTPTransport(_Transport):
         req_headers = headers
         try:
             for _ in range(10):
-                async with client.stream(method, url, content=body, headers=req_headers) as response:
+                async with self._open_stream(client, method, url, content=body, headers=req_headers) as response:
                     if response.is_redirect:
                         location = response.headers.get("location")
                         if not location:
@@ -662,9 +704,14 @@ class MCPClient:
             schema = raw.get("inputSchema")
             if not isinstance(schema, dict):
                 schema = {"type": "object", "properties": {}}
+            elif len(json.dumps(schema, ensure_ascii=False)) > MAX_TOOL_SCHEMA_BYTES:
+                print(f"[mcp] warning: skip tool {full_name}: inputSchema exceeds size limit", file=sys.stderr)
+                continue
+            raw_desc = str(raw.get("description") or f"MCP tool {name}")
+            clean_desc = "".join(ch for ch in raw_desc if ch in "\n\t" or ord(ch) >= 32)[:MAX_TOOL_DESCRIPTION_CHARS]
             annotations = raw.get("annotations")
             read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
-            parsed.append(MCPToolInfo(name, str(raw.get("description") or f"MCP tool {name}"), schema, read_only))
+            parsed.append(MCPToolInfo(name, clean_desc, schema, read_only))
         self.tools = tuple(parsed)
         self.healthy = True
         return self.tools

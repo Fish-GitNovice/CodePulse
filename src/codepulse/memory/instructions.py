@@ -4,7 +4,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from ..permission.rule import secret_file_name
 from ..prompt.budget import INSTRUCTION_BYTES, bounded_text
+from ..secret_guard import redact
 
 MAX_INCLUDE_DEPTH = 5
 MAX_INSTRUCTION_BYTES = INSTRUCTION_BYTES
@@ -55,6 +57,8 @@ def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = Non
             path = path.resolve()
             if not path.is_relative_to(boundary):
                 return f"<!-- @include 路径超出允许范围，已跳过: {path} -->"
+            if depth > 1 and secret_file_name(str(path)):
+                return f"<!-- @include 凭据文件已跳过: {path.name} -->"
             if path in visited:
                 return f"<!-- @include 检测到环路，已跳过: {path} -->"
             if remaining <= 0:
@@ -104,4 +108,5 @@ def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = Non
         content = expand(source.path, source.boundary, 1, set())
         if content.strip():
             parts.append(f"<!-- instruction source: {source.path} ({source.scope}) -->\n{content}")
-    return bounded_text("\n\n---\n\n".join(parts), budget_bytes, '项目指令')
+    joined, _ = redact("\n\n---\n\n".join(parts))
+    return bounded_text(joined, budget_bytes, '项目指令')

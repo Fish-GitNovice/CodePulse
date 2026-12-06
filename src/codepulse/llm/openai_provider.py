@@ -34,9 +34,11 @@ from . import (
     ToolCallDelta,
     ToolCallStart,
     client_options,
+    disable_redirects,
     generation_options,
     normalize_request,
     request_context,
+    safe_error_text,
     stream_client,
 )
 from .errors import (
@@ -63,9 +65,9 @@ if TYPE_CHECKING:
 class OpenAIProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
         # base_url 非空时覆盖官方端点——接中转站就靠它
-        self._client = AsyncOpenAI(
+        self._client = disable_redirects(AsyncOpenAI(
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
-        )
+        ))
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
@@ -128,7 +130,7 @@ class OpenAIProvider:
         # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "input": input_items,  # type: ignore[arg-type]
+            "input": input_items,
             "max_output_tokens": req.max_output_tokens or self._max_output_tokens,
             "stream": True,
         }
@@ -144,10 +146,10 @@ class OpenAIProvider:
             # 只要本轮真的会推理（思考开关或 effort 档位），就请求可读的推理摘要
             # （reasoning_summary_text.delta → ThinkingDelta → 界面"思考过程"区）。
             # 部分中转站不认识该参数，可在 config.yaml 里把 thinking 关掉。
-            reasoning = dict(kwargs.get('reasoning') or {})
-            if reasoning.get('effort') != 'none':
-                reasoning.setdefault('summary', 'auto')
-            kwargs['reasoning'] = reasoning
+            reasoning_opts = dict(kwargs.get('reasoning') or {})
+            if reasoning_opts.get('effort') != 'none':
+                reasoning_opts.setdefault('summary', 'auto')
+            kwargs['reasoning'] = reasoning_opts
 
         record_transport(req, kwargs, 'openai')
 
@@ -213,9 +215,9 @@ class OpenAIProvider:
                         usage_in = (usage.input_tokens if usage else 0) or 0
                         usage_out = (usage.output_tokens if usage else 0) or 0
                         output_details = getattr(usage, 'output_tokens_details', None)
-                        reasoning = getattr(output_details, 'reasoning_tokens', None)
-                        reasoning_tokens_available = reasoning is not None
-                        reasoning_tokens = reasoning or 0
+                        reasoning_val = getattr(output_details, 'reasoning_tokens', None)
+                        reasoning_tokens_available = reasoning_val is not None
+                        reasoning_tokens = int(reasoning_val or 0)
                         details = getattr(usage, "input_tokens_details", None) if usage else None
                         cache_read = getattr(details, "cached_tokens", 0) or 0
                         cache_read_available = getattr(details, "cached_tokens", None) is not None
@@ -274,19 +276,19 @@ class OpenAIProvider:
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务
         except _openai.AuthenticationError as e:
-            raise AuthenticationError(f"OpenAI 认证失败：{e}") from e
+            raise AuthenticationError(f"OpenAI 认证失败：{safe_error_text(e)}") from e
         except _openai.RateLimitError as e:
-            raise RateLimitError(f"OpenAI 限流：{e}", retry_after=parse_retry_after(e)) from e
+            raise RateLimitError(f"OpenAI 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
         except _openai.APIConnectionError as e:
             # 本机代理死亡、DNS 失败等都归这里
-            raise NetworkError(f"OpenAI 连接失败：{e}") from e
+            raise NetworkError(f"OpenAI 连接失败：{safe_error_text(e)}") from e
         except _openai.APIStatusError as e:
             if looks_like_prompt_too_long(e):
-                raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{e}") from e
+                raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{safe_error_text(e)}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:
                 # 500/502/503/504 这类上游故障是瞬时的：归 UpstreamError（NetworkError
                 # 的子类）让 Agent 自动重试，而不是当作终态失败。措辞只说清故障本身，
                 # 「会自动重试」由 Agent 在决定重试时补——重试耗尽后那句承诺就是假的。
                 raise UpstreamError(f"上游返回 {status}：服务暂时不可用。") from e
-            raise LLMError(f"OpenAI API 错误：{e}") from e
+            raise LLMError(f"OpenAI API 错误：{safe_error_text(e)}") from e

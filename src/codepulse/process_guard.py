@@ -88,26 +88,38 @@ _MESSAGE = ('已拦截可能结束 CodePulse 的进程终止命令。禁止按�
             '不能结束 CodePulse 自身或其父进程。端口异常时也可以改用空闲端口。')
 
 
-def check_process_command(command: str) -> None:
-    if not re.search(r'taskkill|stop-process|spps|kill|tskill|-(?:encodedcommand|enc|ec)\b', command, re.I):
-        return
-    from .permission.blacklist import _mask_text_sink_arguments
+_ENC_FLAG = r'-(?:en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?|ec)\b'
 
-    command = _mask_text_sink_arguments(command)
-    # Inspect nested PowerShell encoded commands too (the normal run wrapper is
-    # checked before encoding). Bound both nesting and payload size.
+
+def check_process_command(command: str) -> None:
+    if not re.search(rf'taskkill|stop-process|spps|kill|tskill|{_ENC_FLAG}', command, re.I):
+        return
+    from .permission.blacklist import _mask_text_sink_variants
+
+    for masked in _mask_text_sink_variants(command):
+        _check_process_command_source(masked)
+
+
+def _check_process_command_source(command: str) -> None:
+    from .permission.blacklist import _find_balanced_substitutions
+
+    # Inspect nested PowerShell encoded commands and command substitutions too
+    # (the normal run wrapper is checked before encoding). Bound nesting/size.
     sources = [command]
     for match in re.finditer(r'\b(?:powershell|pwsh|cmd|sh|bash)(?:\.exe)?\s+[^\r\n]*?(?:-command\b|-c\b|/c\b)\s*["\']?', command, re.I):
         sources.append(command[match.end():])
     for _ in range(4):
         extra = []
         for source in sources:
-            for match in re.finditer(r'-(?:encodedcommand|enc|ec)\s+["\']?([A-Za-z0-9+/=]+)', source, re.I):
+            for _, _, inner in _find_balanced_substitutions(source):
+                if len(inner) <= 100000 and inner not in sources and inner not in extra:
+                    extra.append(inner)
+            for match in re.finditer(rf'{_ENC_FLAG}\s+["\']?([A-Za-z0-9+/=]+)', source, re.I):
                 try:
                     decoded = base64.b64decode(match[1], validate=True).decode('utf-16-le')
                 except (ValueError, UnicodeError):
                     continue
-                if len(decoded) <= 100000 and decoded not in sources + extra:
+                if len(decoded) <= 100000 and decoded not in sources and decoded not in extra:
                     extra.append(decoded)
         if not extra:
             break

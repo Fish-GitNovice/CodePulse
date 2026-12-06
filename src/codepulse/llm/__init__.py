@@ -28,7 +28,7 @@ import inspect
 import logging
 import types
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Literal, Protocol, Union
+from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Literal, Protocol, Union, cast
 
 _LOG = logging.getLogger(__name__)
 
@@ -115,7 +115,7 @@ class Message:
     # Local failure details; never part of the assistant's generated prose.
     turn_error: str = field(default="", compare=False)
     # Local acceptance/delivery record; never included in provider payloads.
-    completion_report: dict = field(default_factory=dict, compare=False)
+    completion_report: dict[str, Any] = field(default_factory=dict, compare=False)
     steering_id: str = field(default='', compare=False)
 
 
@@ -306,16 +306,36 @@ def stream_request(
     记忆提取三处各写一遍，收敛到这里，避免再加调用点时又抄一遍、又抄错。
     `tools` 用于覆盖 request.tools（摘要 / 记忆提取这类请求要求空工具表）。
     """
-    stream = provider.stream
+    stream: Any = provider.stream
     if _is_legacy_stream(stream):
         from ..conversation import Conversation  # 局部导入：llm ↔ conversation 互相引用
 
         # Legacy providers only accept one system string. Preserve transient
         # application context there, without adding synthetic history turns.
         system = '\n\n'.join(part for part in (request.system.stable, request_context(request)) if part)
-        return stream(Conversation(request.messages), system=system,
-                      tools=request.tools if tools is None else tools)
-    return stream(request)
+        return cast(AsyncGenerator[StreamEvent, None], stream(
+            Conversation(request.messages), system=system,
+            tools=request.tools if tools is None else tools,
+        ))
+    return cast(AsyncGenerator[StreamEvent, None], provider.stream(request))
+
+
+def disable_redirects(sdk_client: Any) -> Any:
+    """Disable HTTP redirect following on SDK clients to prevent cross-origin key/body leaks."""
+    inner = getattr(sdk_client, "_client", None)
+    if inner is not None and hasattr(inner, "follow_redirects"):
+        inner.follow_redirects = False
+    return sdk_client
+
+
+def safe_error_text(exc: BaseException, limit: int = 500) -> str:
+    """Redact potential credentials and bound length in upstream SDK error strings."""
+    from ..secret_guard import redact
+
+    text, _ = redact(str(exc))
+    if len(text) > limit:
+        return text[:limit] + "..."
+    return text
 
 
 def client_options(cfg: ProviderConfig) -> dict[str, Any]:
@@ -335,7 +355,7 @@ def client_options(cfg: ProviderConfig) -> dict[str, Any]:
     return options
 
 
-def stream_client(client, request: Request, configured_retries: int | None):
+def stream_client(client: Any, request: Request, configured_retries: int | None) -> Any:
     """Use one retry layer, retaining explicit user settings and the HTTP pool.
 
     SDK with_options clones configuration while sharing the transport. Direct
@@ -358,7 +378,7 @@ def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = Non
     from ..reasoning import continuation_config, generation_parameters
     if routine:
         cfg = continuation_config(cfg)
-    options = generation_parameters(cfg, allow_sampling=allow_sampling)
+    options: dict[str, Any] = dict(generation_parameters(cfg, allow_sampling=allow_sampling))
     # SDKs merge extra_body after their typed arguments. A stale messages/input
     # override there could silently replace the image-bearing request even
     # though the adapter and its integrity check see the correct history.

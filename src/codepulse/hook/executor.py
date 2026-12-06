@@ -135,17 +135,19 @@ class Executor:
         if captured.timed_out:
             return ExecutionResult(error=f"timed out after {timeout:g}s")
         code = captured.exit_code
+        from ..secret_guard import redact
+
         out, err = captured.stdout.decode('utf-8', 'replace'), captured.stderr.decode('utf-8', 'replace')
         # 拦截信号：`exit 2`（stderr 作为原因）或 `reject: true`（动作输出作为原因）。
         if blocking and code == 2:
-            return ExecutionResult(blocked=True, reason=_tail(err or out) or 'blocked by hook exit 2')
+            return ExecutionResult(blocked=True, reason=redact(_tail(err or out))[0] or 'blocked by hook exit 2')
         if blocking and reject and code == 0:
             if not captured.output_complete or captured.stdout_truncated or captured.stderr_truncated:
                 return ExecutionResult(error='hook decision output incomplete; redirect background process output')
-            return ExecutionResult(blocked=True, reason=_tail(err or out))
+            return ExecutionResult(blocked=True, reason=redact(_tail(err or out))[0])
         if code == 0:
             return ExecutionResult()
-        return ExecutionResult(error=f"exit {code}: {_tail(err or out)}")
+        return ExecutionResult(error=f"exit {code}: {redact(_tail(err or out))[0]}")
 
     async def _run_http(self, action: HttpAction, timeout: float, payload: Payload, blocking: bool, reject: bool) -> ExecutionResult:
         try:

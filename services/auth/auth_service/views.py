@@ -1,7 +1,9 @@
+import hmac
 import json
 import math
 import re
 import secrets
+import time
 from datetime import timedelta
 from functools import wraps
 
@@ -75,7 +77,7 @@ def health(request):
     # （本地启动器拿 DPAPI 里的随机 instance ID 换完整确认字段，2026-11-18
     # 审计 L-4）。匿名探活拿到 200 即可满足负载均衡。
     if (settings.INSTANCE_ID
-            and request.GET.get("instance") == settings.INSTANCE_ID):
+            and hmac.compare_digest(request.GET.get("instance") or "", settings.INSTANCE_ID)):
         data.update({"storage": connection.vendor, "mode": settings.ENVIRONMENT,
                      "instance": settings.INSTANCE_ID})
     return result(data)
@@ -113,12 +115,15 @@ def authorization_context(request, state):
     approved = ticket and ticket.user_id and ticket.version == ticket.user.auth_version
     desktop_pending = bool(approved and user and (user.pk != ticket.user_id or
                            request.session.get("desktop_pending_state") == digest(state)))
+    can_continue = bool(user and not approved and ticket
+                        and float(request.session.get("desktop_handoff_until") or 0) > time.time())
     config = {"state": state, "csrf": get_token(request), "remember": request.session.get("remember", True),
               "status": "expired" if not ticket else "approved" if approved else "waiting",
               "expires_in": max(0, math.ceil((ticket.expires - timezone.now()).total_seconds())) if ticket else 0,
               "identities": [tokens.web_account(user)] if user else [],
               "account": tokens.web_account(user if desktop_pending else ticket.user) if approved else None,
-              "desktop_pending": desktop_pending}
+              "desktop_pending": desktop_pending,
+              "can_continue": can_continue}
     return config, ticket
 
 
@@ -166,6 +171,7 @@ def browser_api(request, action):
         # desktop ticket to another user; the app obtains a fresh PKCE ticket.
         user = browser.sign_in(request, form)
         request.session["desktop_pending_state"] = digest(state)
+        request.session["desktop_handoff_until"] = time.time() + 120
         return result({"approved": True, "desktop_pending": True,
                        "account": tokens.web_account(user), "csrf": get_token(request)})
     ticket = tokens.ticket_for(state)
@@ -187,6 +193,7 @@ def browser_api(request, action):
         raise AuthError("无法使用这个登录身份。", status=403)
     tokens.approve(state, user, request.session.get("version"))
     request.session.pop("desktop_pending_state", None)
+    request.session.pop("desktop_handoff_until", None)
     payload = {"approved": True, "account": tokens.web_account(user), "csrf": get_token(request)}
     return result(payload)
 
@@ -253,6 +260,6 @@ def switch_personal(request, enterprise_id=""):
     if enterprise_id:
         raise AuthError("账号没有该企业成员权限。", status=403)
     candidate = request.headers.get("X-Refresh-Token", "")
-    if digest(candidate) != grant.refresh_digest:
+    if not hmac.compare_digest(digest(candidate), grant.refresh_digest):
         raise AuthError("账号凭证不匹配。", status=403)
     return result(tokens.rotate(candidate))

@@ -72,10 +72,24 @@ def _check_cancel(cancelled):
         raise CancelledError()
 
 
+MAX_ZIP_ENTRIES = 10_000
+MAX_ZIP_UNCOMPRESSED_BYTES = 64_000_000
+
+
 def _check_package(path):
     with ZipFile(path) as archive:
-        if sum(info.file_size for info in archive.infolist()) > 64_000_000:
+        entries = archive.infolist()
+        if len(entries) > MAX_ZIP_ENTRIES:
+            raise ValueError('文档包含过多压缩条目，请拆分后添加')
+        if sum(info.file_size for info in entries) > MAX_ZIP_UNCOMPRESSED_BYTES:
             raise ValueError('文档解压后超过 64 MB，请拆分后添加')
+        total = 0
+        for info in entries:
+            with archive.open(info, 'r') as member:
+                while chunk := member.read(65536):
+                    total += len(chunk)
+                    if total > MAX_ZIP_UNCOMPRESSED_BYTES:
+                        raise ValueError('文档解压后超过 64 MB，请拆分后添加')
 
 
 def _pdf(path, text, cancelled):
@@ -83,50 +97,66 @@ def _pdf(path, text, cancelled):
     from .document_images import recognize_image, render_pdf_page
     from .pdf_probe import probe_pdf
 
-    # 结构解析先在受硬超时保护的子进程里跑完（pypdf 的 xref / 页树 / 加密字典
-    # 解析不检查取消标志，主线程的 cancelled 在那段循环里没有作用）。拿到页数
-    # 之后再进主进程，是为了复用已经加载的 OCR 模型——那部分每次重建要好几秒。
-    info = probe_pdf(path)
+    # 结构解析与文本提取先在受硬超时保护的子进程里跑完，避免主进程被畸形内容流卡死。
+    try:
+        info = probe_pdf(path, extract_text=True, max_pages=MAX_PAGES, text_limit=TEXT_LIMIT)
+    except TypeError:
+        info = probe_pdf(path)
     if info['pages'] > MAX_PAGES:
         text.truncated = True
 
     ocr_pages = 0
     deadline = monotonic() + OCR_SECONDS
-    with path.open('rb') as stream:
-        reader = PdfReader(stream)
-        if reader.is_encrypted and not reader.decrypt(''):
-            raise ValueError('PDF 已加密，请解密后再添加')
-        for index, page in enumerate(reader.pages, 1):
-            _check_cancel(cancelled)
-            if index > MAX_PAGES:
-                text.truncated = True
-                break
-            content = page.extract_text() or ''
-            resources = page.get('/Resources', {})
-            resources = resources.get_object() if hasattr(resources, 'get_object') else resources
-            objects = resources.get('/XObject', {}) if isinstance(resources, dict) else {}
-            objects = objects.get_object() if hasattr(objects, 'get_object') else objects
-            if isinstance(objects, dict):
-                has_image = any(
-                    isinstance(target := (obj.get_object() if hasattr(obj, 'get_object') else obj), dict)
-                    and target.get('/Subtype') == '/Image'
-                    for obj in objects.values()
-                )
-            else:
-                has_image = False
-            if not content.strip() or (len(content.strip()) < 80 and has_image):
-                if ocr_pages >= MAX_OCR_PAGES or monotonic() >= deadline:
-                    text.add(f'[OCR 已达识别预算，从第 {index} 页起尚未读取；可用 read_document_image 按页查看。]')
+    extracted = info.get('extracted')
+    if isinstance(extracted, list):
+        page_entries = extracted
+    else:
+        page_entries = None
+        with path.open('rb') as stream:
+            reader = PdfReader(stream)
+            if reader.is_encrypted and not reader.decrypt(''):
+                raise ValueError('PDF 已加密，请解密后再添加')
+            page_entries = []
+            for index, page in enumerate(reader.pages, 1):
+                _check_cancel(cancelled)
+                if index > MAX_PAGES:
                     text.truncated = True
                     break
-                ocr_pages += 1
-                recognized = recognize_image(render_pdf_page(path, index, cancelled), cancelled)
-                if recognized:
-                    content = content + '\n[本页由本地 OCR 补充识别，公式、手写和图表需核对原页]\n' + recognized
-                elif not content.strip():
-                    text.add(f'[第 {index} 页未识别到文字，可能为空白页或图像；未解读画面。]')
-            if content.strip() and not text.add(f'## 第 {index} 页\n{content}'):
+                content = page.extract_text() or ''
+                resources = page.get('/Resources', {})
+                resources = resources.get_object() if hasattr(resources, 'get_object') else resources
+                objects = resources.get('/XObject', {}) if isinstance(resources, dict) else {}
+                objects = objects.get_object() if hasattr(objects, 'get_object') else objects
+                if isinstance(objects, dict):
+                    has_image = any(
+                        isinstance(target := (obj.get_object() if hasattr(obj, 'get_object') else obj), dict)
+                        and target.get('/Subtype') == '/Image'
+                        for obj in objects.values()
+                    )
+                else:
+                    has_image = False
+                page_entries.append({'text': content, 'has_image': has_image})
+
+    for index, entry in enumerate(page_entries, 1):
+        _check_cancel(cancelled)
+        if index > MAX_PAGES:
+            text.truncated = True
+            break
+        content = entry.get('text') or ''
+        has_image = bool(entry.get('has_image'))
+        if not content.strip() or (len(content.strip()) < 80 and has_image):
+            if ocr_pages >= MAX_OCR_PAGES or monotonic() >= deadline:
+                text.add(f'[OCR 已达识别预算，从第 {index} 页起尚未读取；可用 read_document_image 按页查看。]')
+                text.truncated = True
                 break
+            ocr_pages += 1
+            recognized = recognize_image(render_pdf_page(path, index, cancelled), cancelled)
+            if recognized:
+                content = content + '\n[本页由本地 OCR 补充识别，公式、手写和图表需核对原页]\n' + recognized
+            elif not content.strip():
+                text.add(f'[第 {index} 页未识别到文字，可能为空白页或图像；未解读画面。]')
+        if content.strip() and not text.add(f'## 第 {index} 页\n{content}'):
+            break
     if not text.parts or all(part.startswith('[第 ') for part in text.parts):
         raise ValueError('PDF 经 OCR 后仍未识别到文字；请用 read_document_image 查看原页或添加清晰图片')
 

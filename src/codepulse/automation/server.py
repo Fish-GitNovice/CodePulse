@@ -9,7 +9,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
-import subprocess
+import subprocess  # noqa: F401 (re-exported for tests monkeypatching automation.server.subprocess)
 import threading
 import time
 import uuid
@@ -22,49 +22,13 @@ from sqlalchemy import URL
 
 from .browser import BrowserWorker
 from .errors import AutomationError
-from .paths import ensure_home
+from .paths import ensure_home, restrict_to_current_user
 from .runner import run_task
-from .spawn import windows_hidden_process_kwargs
 from .specs import validate
 from .store import Store
 from .triggers import build_trigger, normalize_spec
 
-
-def _restrict_to_current_user(path: Path) -> None:
-    """把令牌文件收紧到只有当前账户可访问。
-
-    POSIX 上 `chmod 600` 就够了。Windows 上 `chmod` 是空操作（`os.chmod` 只改
-    只读位），文件的可见性完全由继承的 ACL 决定——`%USERPROFILE%` 默认按用户
-    隔离，但"默认"不是承诺：漫游配置文件、宽松的父目录策略、或者干脆把
-    `.codepulse` 建在共享路径下，都会让别的账户读到这个 token 并操作调度器。
-
-    所以显式裁掉继承（`/inheritance:r`）再只授当前账户完全控制。失败不阻断
-    启动——调度服务能起来比 ACL 完美更重要，但要留一条日志。
-    """
-    if os.name != 'nt':
-        path.chmod(0o600)
-        return
-    account = os.environ.get('USERNAME') or ''
-    domain = os.environ.get('USERDOMAIN') or ''
-    if not account:
-        import getpass
-
-        try:
-            account = getpass.getuser() or ''
-        except Exception:
-            account = ''
-    if not account:
-        logging.getLogger(__name__).warning('无法确定当前用户名，跳过收紧 %s 的访问权限', path)
-        return
-    principal = f'{domain}\\{account}' if domain else account
-    try:
-        subprocess.run(
-            ['icacls', str(path), '/inheritance:r', '/grant:r', f'{principal}:F'],
-            capture_output=True, timeout=10, check=False,
-            **windows_hidden_process_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logging.getLogger(__name__).warning('无法收紧 %s 的访问权限：%s', path, exc)
+_restrict_to_current_user = restrict_to_current_user
 
 
 class AutomationService:
@@ -79,6 +43,11 @@ class AutomationService:
             timezone=timezone.utc,
         )
         self.scheduler.add_listener(self._missed, EVENT_JOB_MISSED)
+        for db_name in ('tasks.sqlite3', 'jobs.sqlite3'):
+            db_path = self.home / db_name
+            if not db_path.exists():
+                db_path.touch()
+            _restrict_to_current_user(db_path)
 
     def start(self):
         self.store.recover_interrupted()

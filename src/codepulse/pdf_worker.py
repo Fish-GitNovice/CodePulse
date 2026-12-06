@@ -18,12 +18,29 @@ import json
 import sys
 
 
+def _page_has_image(page) -> bool:
+    resources = page.get('/Resources', {})
+    resources = resources.get_object() if hasattr(resources, 'get_object') else resources
+    objects = resources.get('/XObject', {}) if isinstance(resources, dict) else {}
+    objects = objects.get_object() if hasattr(objects, 'get_object') else objects
+    if not isinstance(objects, dict):
+        return False
+    return any(
+        isinstance(target := (obj.get_object() if hasattr(obj, 'get_object') else obj), dict)
+        and target.get('/Subtype') == '/Image'
+        for obj in objects.values()
+    )
+
+
 def probe(payload: dict) -> dict:
     from pypdf import PdfReader
 
     path = payload.get('path')
     if not isinstance(path, str) or not path:
         return {'status': 'error', 'reason': '缺少路径'}
+    extract_text = bool(payload.get('extract_text', False))
+    max_pages = max(1, int(payload.get('max_pages', 500)))
+    text_limit = max(1024, int(payload.get('text_limit', 96_000)))
     with open(path, 'rb') as stream:
         reader = PdfReader(stream)
         encrypted = bool(reader.is_encrypted)
@@ -35,7 +52,21 @@ def probe(payload: dict) -> dict:
         # 解析成本也放进这个受超时保护的进程里。
         for page in reader.pages[:min(pages, 200)]:
             _ = page.get('/Contents')
-    return {'status': 'ok', 'pages': pages, 'encrypted': encrypted}
+        result: dict = {'status': 'ok', 'pages': pages, 'encrypted': encrypted}
+        if extract_text:
+            extracted: list[dict] = []
+            remaining = text_limit
+            for page in reader.pages[:max_pages]:
+                content = page.extract_text() or ''
+                if len(content) > remaining:
+                    content = content[:remaining]
+                remaining -= len(content)
+                has_image = _page_has_image(page) if len(content.strip()) < 80 else False
+                extracted.append({'text': content, 'has_image': has_image})
+                if remaining <= 0 and not has_image:
+                    break
+            result['extracted'] = extracted
+    return result
 
 
 if __name__ == '__main__':

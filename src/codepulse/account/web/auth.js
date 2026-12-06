@@ -408,7 +408,7 @@
   else {
     switchMode("login", true);
     if (config.identities && config.identities.length) {
-      if (new URLSearchParams(location.search).get("continue") === "1" && config.identities.length === 1) {
+      if (config.can_continue === true && new URLSearchParams(location.search).get("continue") === "1" && config.identities.length === 1) {
         busy = true;
         api("authorize", {identity_key: config.identities[0].key}).then(completeLogin).catch(report).finally(() => { busy = false; });
       } else chooseAccounts(config.identities);

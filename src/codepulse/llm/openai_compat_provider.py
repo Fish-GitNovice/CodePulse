@@ -29,9 +29,11 @@ from . import (
     ToolCallStart,
     ToolCallDelta,
     client_options,
+    disable_redirects,
     generation_options,
     normalize_request,
     request_context,
+    safe_error_text,
     stream_client,
 )
 from .errors import (
@@ -57,9 +59,9 @@ if TYPE_CHECKING:
 
 class OpenAICompatProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
-        self._client = AsyncOpenAI(
+        self._client = disable_redirects(AsyncOpenAI(
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
-        )
+        ))
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
@@ -133,7 +135,7 @@ class OpenAICompatProvider:
         # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": messages,  # type: ignore[arg-type]
+            "messages": messages,
             "max_tokens": req.max_output_tokens or self._max_output_tokens,
             "stream": True,
         }
@@ -270,16 +272,16 @@ class OpenAICompatProvider:
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务
         except _openai.AuthenticationError as e:
-            raise AuthenticationError(f"OpenAI 认证失败：{e}") from e
+            raise AuthenticationError(f"OpenAI 认证失败：{safe_error_text(e)}") from e
         except _openai.RateLimitError as e:
-            raise RateLimitError(f"OpenAI 限流：{e}", retry_after=parse_retry_after(e)) from e
+            raise RateLimitError(f"OpenAI 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
         except _openai.APIConnectionError as e:
-            raise NetworkError(f"OpenAI 连接失败：{e}") from e
+            raise NetworkError(f"OpenAI 连接失败：{safe_error_text(e)}") from e
         except _openai.APIStatusError as e:
             if looks_like_prompt_too_long(e):
-                raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{e}") from e
+                raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{safe_error_text(e)}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:
                 # 5xx 是上游故障而非本地网络问题；「会自动重试」由 Agent 补。
                 raise UpstreamError(f"上游返回 {status}：服务暂时不可用。") from e
-            raise LLMError(f"OpenAI API 错误：{e}") from e
+            raise LLMError(f"OpenAI API 错误：{safe_error_text(e)}") from e

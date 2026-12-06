@@ -655,7 +655,11 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         from codepulse.desktop.chat.desktop_markdown import (
             markdown_code_frames, markdown_selections, preserve_quote_lines, style_markdown,
         )
-        super().setMarkdown(preserve_quote_lines(source))
+        self.document().setMarkdown(
+            preserve_quote_lines(source),
+            QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+            | QTextDocument.MarkdownFeature.MarkdownNoHTML,
+        )
         self._markdown = True
         self._live_resize = False
         self._markdown_layout_width = None

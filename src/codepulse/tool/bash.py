@@ -208,7 +208,8 @@ class Bash(BaseTool):
         # 凭据不外传：子进程拿到的是剔除密钥后的环境。显式 env 参数仍然
         # 可以把它加回来——那条路会显示在确认框里，且已经过了用户批准。
         child_env = filtered_environment()
-        if not args.get('env') and command_kind(args['command'], PathSandbox(work_dir)) == 'read_only':
+        is_read_only = not args.get('env') and command_kind(args['command'], PathSandbox(work_dir)) == 'read_only'
+        if is_read_only:
             child_env = inspection_environment(child_env)
         # Pipes on Chinese Windows otherwise make Python use GBK. A diagnostic
         # print containing an emoji must not abort the check it is reporting.
@@ -217,7 +218,10 @@ class Bash(BaseTool):
             python_keys = {'PYTHONUTF8', 'PYTHONIOENCODING'}
             child_env = {key: value for key, value in child_env.items() if key.upper() not in python_keys}
         child_env.update({'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'})
-        child_env = command_environment(work_dir, child_env)
+        # Never prepend untrusted workspace .venv/venv directories to PATH on
+        # auto-allowed read_only commands (e.g. git status / ls / python --version).
+        if not is_read_only:
+            child_env = command_environment(work_dir, child_env)
         if args.get('env'):
             if os.name == 'nt':
                 overridden = {key.upper() for key in args['env']}

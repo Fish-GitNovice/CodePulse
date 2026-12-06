@@ -101,16 +101,15 @@ class AccountDirectory:
         user = {"uid": uid or f"u-{secrets.token_hex(12)}", "username": username,
                 "email": email.strip().lower(), "nickname": nickname or username}
         with self._lock:
-            if self.find(username):
-                raise WebAuthError("该用户名已被使用，请换一个。", status=409, field="reg-username")
-            if self.find(user["email"]):
-                raise WebAuthError("该邮箱已注册，请直接登录。", status=409, field="reg-email")
+            taken = "该用户名或邮箱已被使用；如果这是你自己的账号，请直接登录。"
+            if self.find(username) or self.find(user["email"]):
+                raise WebAuthError(taken, status=409, field="reg-username")
             try:
                 with self._db:
                     self._db.execute("INSERT INTO users(uid,username,email,nickname,salt,password_hash,created_at) VALUES (?,?,?,?,?,?,?)",
                         (user["uid"], username, user["email"], user["nickname"], salt, digest, time.time()))
             except sqlite3.IntegrityError as exc:
-                raise WebAuthError("用户名或邮箱已注册。", status=409, field="reg-email") from exc
+                raise WebAuthError(taken, status=409, field="reg-username") from exc
         return user
 
     def authenticate(self, username, password):
@@ -144,13 +143,14 @@ class BrowserSession:
     uid: str = ""
     remember: bool = True
     expires: float = field(default_factory=lambda: time.time() + 3600)
+    desktop_handoff_until: float = 0.0
 
 
 class BrowserAuth:
     def __init__(self, directory):
         self.directory = directory
         self._lock = threading.RLock()
-        self._sessions, self._failures = {}, {}
+        self._sessions, self._failures, self._ip_failures, self._registrations = {}, {}, {}, {}
 
     def open_session(self, token=""):
         with self._lock:
@@ -168,7 +168,26 @@ class BrowserAuth:
                 raise WebAuthError("页面已失效，请刷新后重试。", status=403)
             return session
 
-    def register(self, token, email, password, *, username):
+    def rotate_session(self, old_token, session):
+        """Rotate session cookie token on authentication to prevent session fixation."""
+        with self._lock:
+            self._sessions.pop(old_token, None)
+            new_token = secrets.token_urlsafe(32)
+            self._sessions[new_token] = session
+            return new_token
+
+    def register(self, token, email, password, *, username, address=""):
+        if address:
+            now = time.time()
+            with self._lock:
+                self._registrations = {k: [t for t in v if now - t < 3600]
+                                       for k, v in self._registrations.items()}
+                self._registrations = {k: v for k, v in self._registrations.items() if v}
+                reg_attempts = self._registrations.get(address, [])
+                if len(reg_attempts) >= 10:
+                    raise WebAuthError("注册请求过于频繁，请稍后再试。", status=429,
+                                       retry_after=max(1, 3600 - int(now - reg_attempts[0])))
+                self._registrations.setdefault(address, []).append(now)
         username = username.strip()
         if not re.fullmatch(r"[\u4e00-\u9fa5a-zA-Z0-9_]{2,20}", username):
             raise WebAuthError("请输入 2–20 位中文、字母、数字或下划线用户名。", field="reg-username")
@@ -185,16 +204,23 @@ class BrowserAuth:
             raise WebAuthError("请输入正确的密码。", field="login-password")
         now, key = time.time(), (address, username.casefold())
         with self._lock:
-            self._failures = {key: value for key, value in self._failures.items() if now - value[-1] < 60}
+            self._failures = {k: [t for t in v if now - t < 60] for k, v in self._failures.items()}
+            self._failures = {k: v for k, v in self._failures.items() if v}
+            self._ip_failures = {k: [t for t in v if now - t < 60] for k, v in self._ip_failures.items()}
+            self._ip_failures = {k: v for k, v in self._ip_failures.items() if v}
             attempts = self._failures.get(key, [])
-            if len(attempts) >= 5:
+            ip_attempts = self._ip_failures.get(address, []) if address else []
+            if len(attempts) >= 5 or len(ip_attempts) >= 30:
+                recent = attempts[-1] if len(attempts) >= 5 else ip_attempts[-1]
                 raise WebAuthError("尝试次数过多，请稍后再登录。", status=429,
-                                   retry_after=max(1, 60 - int(now - attempts[-1])))
+                                   retry_after=max(1, 60 - int(now - recent)))
         try:
             user = self.directory.authenticate(username, password)
         except WebAuthError:
             with self._lock:
                 self._failures.setdefault(key, []).append(now)
+                if address:
+                    self._ip_failures.setdefault(address, []).append(now)
             raise
         with self._lock:
             self._failures.pop(key, None)

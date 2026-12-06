@@ -495,16 +495,24 @@ class CodeCardMixin:
         scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
         scratch.setMarkdown(text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
                             | QTextDocument.MarkdownFeature.MarkdownNoHTML)
-        # Raw HTML is disabled; additionally strip executable link schemes.
+        # Raw HTML is disabled; additionally strip all link schemes outside http(s)
+        # (and strip Markdown image elements to prevent automatic SMB/local fetches).
         block = scratch.firstBlock()
         unsafe = []
+        unsafe_images = []
         while block.isValid():
             it = block.begin()
             while not it.atEnd():
                 fragment = it.fragment()
-                href = fragment.charFormat().anchorHref() if fragment.isValid() else ''
-                if re.match(r'\s*(?:javascript|vbscript|data):', href, re.I):
-                    unsafe.append((fragment.position(), fragment.length()))
+                if fragment.isValid():
+                    fmt = fragment.charFormat()
+                    href = fmt.anchorHref()
+                    scheme_match = re.match(r'\s*([a-z][a-z\d+.-]*):', href, re.I)
+                    if href and (href.lstrip().startswith(('//', '\\'))
+                                 or (scheme_match and scheme_match.group(1).lower() not in {'http', 'https'})):
+                        unsafe.append((fragment.position(), fragment.length()))
+                    if fmt.isImageFormat():
+                        unsafe_images.append((fragment.position(), fragment.length()))
                 it += 1
             block = block.next()
         cursor = QTextCursor(scratch)
@@ -515,6 +523,10 @@ class CodeCardMixin:
             fmt.setAnchor(False)
             fmt.setAnchorHref('')
             cursor.mergeCharFormat(fmt)
+        for position, length in reversed(unsafe_images):
+            cursor.setPosition(position)
+            cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
         # Everything per-run happens on this throwaway document: ink colour,
         # explicit font families and syntax colours. Merging formats run by run
         # into the *live* document makes Qt re-shape the text on each merge, and

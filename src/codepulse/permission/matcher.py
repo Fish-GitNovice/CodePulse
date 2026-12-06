@@ -30,8 +30,24 @@ class Matcher(Protocol):
     def __str__(self) -> str: ...
 
 
+_SHELL_PREFIX_RE = re.compile(r"^(\[(?:cmd|powershell|pwsh|sh|bash)\]\s+)(.*)$", re.DOTALL | re.IGNORECASE)
+
+
 def match_command(pattern: str, value: str) -> bool:
     """整串通配：命令串不区分目录层级，`*` 可以跨空格和斜杠。"""
+    prefix_match = _SHELL_PREFIX_RE.match(pattern)
+    if prefix_match:
+        value_match = _SHELL_PREFIX_RE.match(value)
+        if not value_match:
+            return False
+        lhs = prefix_match.group(1).split()[0]
+        rhs = value_match.group(1).split()[0]
+        if (lhs.lower() != rhs.lower()) if os.name == "nt" else (lhs != rhs):
+            return False
+        pattern = prefix_match.group(2)
+        value = value_match.group(2)
+    if os.name == "nt":
+        return fnmatch.fnmatch(value, pattern)
     return fnmatch.fnmatchcase(value, pattern)
 
 
@@ -74,9 +90,16 @@ def match_path(pattern: str, value: str) -> bool:
 @dataclass(frozen=True)
 class ExactMatcher:
     value: str
+    case_insensitive: bool = False
+    normalize_sep: bool = False
 
     def match(self, value: str) -> bool:
-        return value == self.value
+        left, right = value, self.value
+        if self.normalize_sep:
+            left, right = left.replace("\\", "/"), right.replace("\\", "/")
+        if self.case_insensitive:
+            return left.casefold() == right.casefold()
+        return left == right
 
     def __str__(self) -> str:
         return f"={self.value}"
@@ -117,20 +140,21 @@ class NotMatcher:
         return f"!{self.inner}"
 
 
-def compile_matcher(pattern: str, *, is_command: bool = False) -> Matcher:
+def compile_matcher(pattern: str, *, is_command: bool = False, is_path: bool = False) -> Matcher:
     """解析单条匹配描述串；非法写法抛 ValueError，由调用方报到 stderr。"""
     if not pattern:
         raise ValueError("empty matcher pattern")
     head, rest = pattern[0], pattern[1:]
     if head == "=":
-        return ExactMatcher(rest)
+        return ExactMatcher(rest, case_insensitive=(os.name == "nt" and is_path), normalize_sep=is_path)
     if head == "~":
         try:
-            return RegexMatcher(rest, re.compile(rest))
+            flags = re.I if (os.name == "nt" and is_path) else 0
+            return RegexMatcher(rest, re.compile(rest, flags))
         except re.error as exc:
             raise ValueError(f"invalid regex {rest!r}: {exc}") from exc
     if head == "!":
-        return NotMatcher(compile_matcher(rest, is_command=is_command))
+        return NotMatcher(compile_matcher(rest, is_command=is_command, is_path=is_path))
     return GlobMatcher(pattern, is_command)
 
 
