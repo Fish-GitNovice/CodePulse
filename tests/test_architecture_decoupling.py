@@ -194,3 +194,57 @@ def test_headless_protocol_server_concurrent_cancel_and_permission_rpc(tmp_path)
     assert any(f.get("type") == "event" and f["event"].get("text") == "decision:allow" for f in frames)
     assert any(f.get("type") == "response" and f.get("op") == "run_turn" and f.get("ok") is True for f in frames)
 
+
+def test_headless_subprocess_client_concurrent_cancel_mid_turn(tmp_path):
+    import sys
+    import threading
+    from codepulse.agent.contracts import HeadlessSubprocessClient
+
+    script = tmp_path / "slow_daemon.py"
+    script.write_text(
+        "import asyncio, sys\n"
+        "from pathlib import Path\n"
+        "from codepulse.agent.headless_runtime import CoreSessionService, serve_jsonl\n"
+        "from codepulse.agent.types import Event, PlanMode\n"
+        "from codepulse.conversation import Conversation\n"
+        "class SlowAgent:\n"
+        "    def __init__(self, cwd): self.cwd = str(cwd)\n"
+        "    async def run(self, conv, mode=PlanMode.NORMAL):\n"
+        "        yield Event(text='started')\n"
+        "        await asyncio.sleep(5.0)\n"
+        "        yield Event(done=True, outcome='answered', stop_reason='end_turn')\n"
+        "    def steer(self, text, **kw): raise AssertionError('unused')\n"
+        "    def unsteer(self, identity): return False\n"
+        "asyncio.run(serve_jsonl(CoreSessionService(SlowAgent(sys.argv[1]), Conversation()), sys.stdin, sys.stdout))\n",
+        encoding="utf-8",
+    )
+
+    client = HeadlessSubprocessClient(
+        tmp_path,
+        command=[sys.executable, str(script), str(tmp_path)],
+    )
+    started = threading.Event()
+    events = []
+    turn_result = {}
+
+    def on_event(ev):
+        events.append(ev)
+        if ev.get("text") == "started":
+            started.set()
+
+    def run_bg():
+        turn_result["resp"] = client.run_turn("go", on_event=on_event)
+
+    try:
+        t = threading.Thread(target=run_bg, daemon=True)
+        t.start()
+        assert started.wait(timeout=5.0), "daemon turn did not emit initial event"
+        cancel_resp = client.cancel()
+        assert cancel_resp["ok"] is True and cancel_resp["cancelled"] is True
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert turn_result["resp"]["ok"] is False
+        assert turn_result["resp"]["error"] == "cancelled"
+    finally:
+        assert client.close() == 0
+

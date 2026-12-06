@@ -382,16 +382,21 @@ class HeadlessSubprocessClient:
         *,
         python_executable: str | None = None,
         extra_args: Sequence[str] = (),
+        command: Sequence[str] | None = None,
     ) -> None:
         self.cwd = Path(cwd)
-        cmd = [
-            python_executable or sys.executable,
-            "-m",
-            "codepulse.agent.headless_runtime",
-            "--cwd",
-            str(self.cwd),
-            *extra_args,
-        ]
+        cmd = (
+            list(command)
+            if command is not None
+            else [
+                python_executable or sys.executable,
+                "-m",
+                "codepulse.agent.headless_runtime",
+                "--cwd",
+                str(self.cwd),
+                *extra_args,
+            ]
+        )
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(self.cwd),
@@ -447,18 +452,15 @@ class HeadlessSubprocessClient:
         """Send one command over JSONL stdio and read responses until completion."""
         req_id = self._send_frame(op, **params)
         with self._resp_cv:
-            if req_id in self._responses:
-                return dict(self._responses.pop(req_id))
-            if self._reader_active:
-                while req_id not in self._responses and self._reader_error is None:
-                    if not self._reader_active:
-                        break
-                    self._resp_cv.wait(timeout=0.5)
+            while True:
                 if req_id in self._responses:
                     return dict(self._responses.pop(req_id))
                 if self._reader_error is not None:
                     raise self._reader_error
-            self._reader_active = True
+                if not self._reader_active:
+                    self._reader_active = True
+                    break
+                self._resp_cv.wait(timeout=0.5)
 
         try:
             while True:
