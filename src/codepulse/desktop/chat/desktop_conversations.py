@@ -22,7 +22,7 @@ from PySide6.QtGui import QTextCursor
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse import sessions
-from codepulse.agent.contracts import ToolPhase
+from codepulse.agent.contracts import CANCELLED_NOTICE, ToolPhase
 from codepulse.desktop.chat.desktop_session_cache import (
     SessionPage, SessionPageCache, SessionState, archive_version, history_version, page_cost, session_key,
 )
@@ -986,7 +986,6 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.transcript.reasoning(event.thinking)
             w._stage("正在思考")
         if event.text:
-            from codepulse.agent import CANCELLED_NOTICE
             if not (getattr(event, "stop_reason", None) == "cancelled"
                     and event.text in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}):
                 w._append(event.text)
@@ -1078,6 +1077,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         overview = getattr(w, "overview_store", None)
         if overview is not None:
             overview.on_turn_finished()
+        w._turn_finished = None
         if w._settings_dialog is None:
             w.input.setFocus()
         if w._turn_outcome == 'needs_input' and not w._last_error and not w._stopped:
@@ -1096,7 +1096,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         needs_input = w._turn_outcome == 'needs_input'
         if tail is not None and tail.role == 'assistant':
             head = tail.turn_head or tail
-            elapsed = (max(0, time.monotonic() - w._turn_started)
+            end_time = getattr(w, '_turn_finished', None)
+            if end_time is None:
+                end_time = time.monotonic()
+            elapsed = (max(0, end_time - w._turn_started)
                        if getattr(w, '_turn_started', None) is not None else None)
             segments = [head, *head.turn_segments]
             for seg in segments:

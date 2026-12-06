@@ -10,7 +10,8 @@ import asyncio
 import json
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, Callable, Sequence
+import threading
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any, TextIO
@@ -200,7 +201,10 @@ class HeadlessProtocolServer:
         self.service = service
         self._write = writer
         self._turn_task: asyncio.Task[None] | None = None
+        self._active_req_id: Any = None
         self._running = True
+        self._pending_permissions: dict[str, asyncio.Future[str]] = {}
+        self._perm_seq = 0
 
     def _emit_response(self, req_id: Any, *, ok: bool, **extra: Any) -> None:
         payload: dict[str, Any] = {"type": "response", "ok": ok}
@@ -209,7 +213,36 @@ class HeadlessProtocolServer:
         payload.update(extra)
         self._write(payload)
 
+    def _resolve_all_permissions(self, decision: str) -> None:
+        for perm_id, fut in list(self._pending_permissions.items()):
+            self._pending_permissions.pop(perm_id, None)
+            if not fut.done():
+                fut.set_result(decision)
+
+    async def request_permission(self, req: Any) -> str:
+        """Emit a bidirectional permission_request frame and wait for ``permission_reply``."""
+        self._perm_seq += 1
+        perm_id = f"perm-{self._perm_seq}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        self._pending_permissions[perm_id] = fut
+        self._write({
+            "type": "permission_request",
+            "id": self._active_req_id,
+            "permission_id": perm_id,
+            "tool": str(getattr(req, "tool_name", getattr(req, "name", ""))),
+            "reason": str(getattr(req, "reason", "")),
+            "command": str(getattr(req, "command", "")),
+            "path": str(getattr(req, "path", "") or ""),
+            "options": list(getattr(req, "options", ("allow", "allow_session", "deny"))),
+        })
+        try:
+            return await fut
+        finally:
+            self._pending_permissions.pop(perm_id, None)
+
     async def _run_turn_task(self, req_id: Any, mode: PlanMode) -> None:
+        self._active_req_id = req_id
         try:
             async for item in self.service.stream_json_events(mode):
                 self._write({"type": "event", "id": req_id, "event": item})
@@ -218,8 +251,20 @@ class HeadlessProtocolServer:
             self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
         except Exception as exc:
             self._emit_response(req_id, ok=False, op="run_turn", error=f"{type(exc).__name__}: {exc}")
+        finally:
+            if self._active_req_id == req_id:
+                self._active_req_id = None
 
-    async def handle_line(self, raw_line: str) -> bool:
+    async def wait_pending_turn(self, *, cancel: bool = False) -> None:
+        """Await or cancel the background turn task cleanly on stream close."""
+        if cancel:
+            self._resolve_all_permissions("deny")
+            if self._turn_task is not None and not self._turn_task.done():
+                self._turn_task.cancel()
+        if self._turn_task is not None:
+            await asyncio.gather(self._turn_task, return_exceptions=True)
+
+    async def handle_line(self, raw_line: str, *, await_turn: bool = True) -> bool:
         """Process a single JSONL command; returns ``False`` on ``shutdown``."""
         line = raw_line.strip()
         if not line:
@@ -236,6 +281,24 @@ class HeadlessProtocolServer:
         op = str(msg.get("op") or "").strip()
         if op == "ping":
             self._emit_response(req_id, ok=True, op="ping", cwd=self.service.agent.cwd)
+        elif op == "status":
+            self._emit_response(
+                req_id,
+                ok=True,
+                op="status",
+                cwd=self.service.agent.cwd,
+                running=bool(self._turn_task is not None and not self._turn_task.done()),
+                history_len=len(self.service.conversation.history),
+                pending_permissions=len(self._pending_permissions),
+            )
+        elif op == "permission_reply":
+            perm_id = str(msg.get("permission_id") or "")
+            decision = str(msg.get("decision") or "deny")
+            fut = self._pending_permissions.pop(perm_id, None)
+            matched = fut is not None and not fut.done()
+            if fut is not None and not fut.done():
+                fut.set_result(decision)
+            self._emit_response(req_id, ok=matched, op="permission_reply", permission_id=perm_id)
         elif op == "steer":
             text = str(msg.get("text") or "")
             res = self.service.steer(text, attachment_context=str(msg.get("attachment_context") or ""))
@@ -250,6 +313,7 @@ class HeadlessProtocolServer:
             ok = self.service.unsteer(str(msg.get("identity") or ""))
             self._emit_response(req_id, ok=ok, op="unsteer")
         elif op == "cancel":
+            self._resolve_all_permissions("deny")
             cancelled = self.service.cancel()
             if self._turn_task is not None and not self._turn_task.done():
                 self._turn_task.cancel()
@@ -265,11 +329,10 @@ class HeadlessProtocolServer:
             raw_mode = str(msg.get("mode") or "normal").lower()
             mode = PlanMode.PLAN if raw_mode == "plan" else PlanMode.NORMAL
             self._turn_task = asyncio.create_task(self._run_turn_task(req_id, mode))
-            await self._turn_task
+            if await_turn:
+                await self._turn_task
         elif op == "shutdown":
-            if self._turn_task is not None and not self._turn_task.done():
-                self._turn_task.cancel()
-                await asyncio.gather(self._turn_task, return_exceptions=True)
+            await self.wait_pending_turn(cancel=True)
             self._running = False
             self._emit_response(req_id, ok=True, op="shutdown")
         else:
@@ -281,27 +344,36 @@ async def serve_jsonl(
     service: CoreSessionService,
     reader: TextIO,
     writer: TextIO,
+    *,
+    on_server: Callable[[HeadlessProtocolServer], None] | None = None,
 ) -> None:
-    """Run :class:`HeadlessProtocolServer` over blocking or pipe text streams."""
+    """Run :class:`HeadlessProtocolServer` concurrently over pipe text streams."""
 
     def _emit(payload: dict[str, Any]) -> None:
         writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
         writer.flush()
 
     server = HeadlessProtocolServer(service, _emit)
-    while True:
-        line = await asyncio.to_thread(reader.readline)
-        if not line:
-            break
-        if not await server.handle_line(line):
-            break
+    if on_server is not None:
+        on_server(server)
+    try:
+        while True:
+            line = await asyncio.to_thread(reader.readline)
+            if not line:
+                break
+            if not await server.handle_line(line, await_turn=False):
+                break
+    finally:
+        await server.wait_pending_turn(cancel=True)
 
 
 class HeadlessSubprocessClient:
     """Out-of-process JSONL protocol client spawning ``codepulse.agent.headless_runtime``.
 
     Allows thin frontends or external tools to isolate the Core Agent runtime
-    into a child OS process using filtered environment inheritance.
+    into a child OS process using filtered environment inheritance. Supports
+    concurrent control operations (``steer`` / ``cancel`` / ``status``) while a
+    turn is streaming and interactive ``permission_request`` callbacks.
     """
 
     def __init__(
@@ -332,9 +404,35 @@ class HeadlessSubprocessClient:
             bufsize=1,
         )
         self._next_id = 0
+        self._write_lock = threading.Lock()
+        self._resp_cv = threading.Condition()
+        self._reader_active = False
+        self._reader_error: RuntimeError | None = None
+        self._responses: dict[int, dict[str, Any]] = {}
+        self._ignored_ids: set[int] = set()
+
+    def __enter__(self) -> HeadlessSubprocessClient:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def _send_frame(self, op: str, *, track_ignored: bool = False, **params: Any) -> int:
+        with self._write_lock:
+            if self._proc.stdin is None or self._proc.stdout is None:
+                raise RuntimeError("Headless subprocess stdio pipes are unavailable")
+            self._next_id += 1
+            req_id = self._next_id
+            if track_ignored:
+                with self._resp_cv:
+                    self._ignored_ids.add(req_id)
+            payload = {"id": req_id, "op": op, **params}
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+            return req_id
 
     def request(self, op: str, **params: Any) -> dict[str, Any]:
-        """Send a non-streaming request (e.g. ``ping``, ``steer``, ``cancel``, ``shutdown``)."""
+        """Send a non-streaming request (e.g. ``ping``, ``status``, ``steer``, ``cancel``, ``shutdown``)."""
         events: list[dict[str, Any]] = []
         return self.call(op, on_event=events.append, **params)
 
@@ -343,27 +441,90 @@ class HeadlessSubprocessClient:
         op: str,
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_permission: Callable[[dict[str, Any]], str] | None = None,
         **params: Any,
     ) -> dict[str, Any]:
         """Send one command over JSONL stdio and read responses until completion."""
-        if self._proc.stdin is None or self._proc.stdout is None:
-            raise RuntimeError("Headless subprocess stdio pipes are unavailable")
-        self._next_id += 1
-        req_id = self._next_id
-        payload = {"id": req_id, "op": op, **params}
-        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
-        while True:
-            raw = self._proc.stdout.readline()
-            if not raw:
-                stderr = self._proc.stderr.read() if self._proc.stderr is not None else ""
-                raise RuntimeError(f"Headless daemon exited unexpectedly (rc={self._proc.poll()}): {stderr.strip()}")
-            frame = json.loads(raw)
-            if frame.get("type") == "event":
-                if on_event is not None:
-                    on_event(frame.get("event") or {})
-                continue
-            return dict(frame)
+        req_id = self._send_frame(op, **params)
+        with self._resp_cv:
+            if req_id in self._responses:
+                return dict(self._responses.pop(req_id))
+            if self._reader_active:
+                while req_id not in self._responses and self._reader_error is None:
+                    if not self._reader_active:
+                        break
+                    self._resp_cv.wait(timeout=0.5)
+                if req_id in self._responses:
+                    return dict(self._responses.pop(req_id))
+                if self._reader_error is not None:
+                    raise self._reader_error
+            self._reader_active = True
+
+        try:
+            while True:
+                if self._proc.stdout is None:
+                    raise RuntimeError("Headless subprocess stdout pipe unavailable")
+                raw = self._proc.stdout.readline()
+                if not raw:
+                    stderr = self._proc.stderr.read() if self._proc.stderr is not None else ""
+                    err = RuntimeError(
+                        f"Headless daemon exited unexpectedly (rc={self._proc.poll()}): {stderr.strip()}"
+                    )
+                    with self._resp_cv:
+                        self._reader_error = err
+                        self._resp_cv.notify_all()
+                    raise err
+                frame = json.loads(raw)
+                ftype = frame.get("type")
+                if ftype == "event":
+                    if on_event is not None:
+                        on_event(frame.get("event") or {})
+                    continue
+                if ftype == "permission_request":
+                    decision = str(on_permission(frame) if on_permission is not None else "deny")
+                    self._send_frame(
+                        "permission_reply",
+                        track_ignored=True,
+                        permission_id=frame.get("permission_id", ""),
+                        decision=decision,
+                    )
+                    continue
+                frame_id = frame.get("id")
+                if frame_id == req_id:
+                    return dict(frame)
+                with self._resp_cv:
+                    if isinstance(frame_id, int) and frame_id in self._ignored_ids:
+                        self._ignored_ids.discard(frame_id)
+                        continue
+                    if isinstance(frame_id, int):
+                        self._responses[frame_id] = dict(frame)
+                        self._resp_cv.notify_all()
+        finally:
+            with self._resp_cv:
+                self._reader_active = False
+                self._resp_cv.notify_all()
+
+    def run_turn(
+        self,
+        prompt: str,
+        *,
+        mode: str = "normal",
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_permission: Callable[[dict[str, Any]], str] | None = None,
+    ) -> dict[str, Any]:
+        return self.call("run_turn", prompt=prompt, mode=mode, on_event=on_event, on_permission=on_permission)
+
+    def steer(self, text: str, *, attachment_context: str = "") -> dict[str, Any]:
+        return self.request("steer", text=text, attachment_context=attachment_context)
+
+    def unsteer(self, identity: str) -> dict[str, Any]:
+        return self.request("unsteer", identity=identity)
+
+    def cancel(self) -> dict[str, Any]:
+        return self.request("cancel")
+
+    def status(self) -> dict[str, Any]:
+        return self.request("status")
 
     def ping(self) -> dict[str, Any]:
         return self.request("ping")
@@ -387,6 +548,7 @@ def _build_daemon_service(
     *,
     model: str = "",
     permission_mode: str = "default",
+    permission_prompt: Callable[[Any], Awaitable[str]] | None = None,
 ) -> tuple[CoreSessionService, Callable[[], Any]]:
     from typing import cast
 
@@ -422,7 +584,7 @@ def _build_daemon_service(
         registry,
         cwd=str(cwd),
         permission_engine=engine,
-        permission_prompt=_deny_prompt,
+        permission_prompt=permission_prompt or _deny_prompt,
     )
     service = CoreSessionService(agent, conv)
 
@@ -446,6 +608,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Start lightweight no-provider protocol daemon (for health checks/tests)",
     )
+    parser.add_argument(
+        "--interactive-permissions",
+        action="store_true",
+        help="Forward permission requests over stdio JSONL instead of auto-denying",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     cwd = Path(args.cwd).resolve()
 
@@ -468,11 +635,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         asyncio.run(serve_jsonl(service, sys.stdin, sys.stdout))
         return 0
 
-    service, cleanup = _build_daemon_service(cwd, model=args.model, permission_mode=args.permission_mode)
+    server_holder: list[HeadlessProtocolServer] = []
+
+    async def _rpc_permission(req: Any) -> str:
+        if not server_holder:
+            return "deny"
+        return await server_holder[0].request_permission(req)
+
+    service, cleanup = _build_daemon_service(
+        cwd,
+        model=args.model,
+        permission_mode=args.permission_mode,
+        permission_prompt=_rpc_permission if args.interactive_permissions else None,
+    )
 
     async def _serve() -> None:
         try:
-            await serve_jsonl(service, sys.stdin, sys.stdout)
+            await serve_jsonl(service, sys.stdin, sys.stdout, on_server=server_holder.append)
         finally:
             await cleanup()
 

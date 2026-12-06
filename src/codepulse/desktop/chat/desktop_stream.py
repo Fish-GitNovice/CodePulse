@@ -61,7 +61,7 @@ class StreamAdapter:
         return self.delta('text', self.decoder.feed(chunk))
 
     def tool(self, event):
-        from codepulse.agent import ToolPhase
+        from codepulse.agent.contracts import ToolPhase
         if self.stopped:
             return []
         events = self.start()+self.close('text')+self.close('thinking')
@@ -90,7 +90,7 @@ class StreamAdapter:
                                'output': result.content if result else '',
                                'status': 'failed' if result and result.is_error else 'completed'})
                 if event.name == 'update_plan' and result and not result.is_error:
-                    from codepulse.agent.plan import PlanDoc
+                    from codepulse.agent.contracts import PlanDoc
                     try:
                         events.append(PlanDoc.parse(json.loads(result.content)).to_event())
                     except (ValueError, TypeError, KeyError):
@@ -881,7 +881,7 @@ class StreamRenderer(QObject):
             self.finish_timer.start()
 
     def _canonical_tool(self, block, previous):
-        from codepulse.agent import ToolPhase, ToolEvent
+        from codepulse.agent.contracts import ToolEvent, ToolPhase
         from codepulse.tool import Result
         activity = self.row.add_activity()
         native = self.native_tools.get(block.id)
@@ -915,7 +915,7 @@ class StreamRenderer(QObject):
             record._set_content(record._format_arguments(), content)
 
     def _tool(self, block, previous):
-        from codepulse.agent import ToolPhase, ToolEvent
+        from codepulse.agent.contracts import ToolEvent, ToolPhase
         from codepulse.tool import Result
         key = block.id.removeprefix('tool:').rsplit(':', 1)[0]
         activity = self.row.add_activity()

@@ -104,3 +104,28 @@ def test_check_types_fails_loudly_when_mypy_is_missing(monkeypatch) -> None:
     monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw: fake)
     with pytest.raises(SystemExit, match="mypy 未正常执行"):
         module.collect()
+
+
+def test_desktop_only_imports_agent_through_contracts() -> None:
+    desktop_root = PACKAGE / "desktop"
+    # desktop_loop.py constructs the live Agent bridge; desktop_panels.py is excluded
+    # temporarily until its pending UI refactor migrates ToolLoading to contracts.
+    allowed_bridge_exceptions = {
+        Path("shell/desktop_loop.py"),
+        Path("shell/desktop_panels.py"),
+    }
+    offenders: list[str] = []
+    for file in sorted(desktop_root.rglob("*.py")):
+        rel = file.relative_to(desktop_root)
+        tree = ast.parse(file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "codepulse.agent" or node.module.startswith("codepulse.agent."):
+                    if node.module != "codepulse.agent.contracts" and rel not in allowed_bridge_exceptions:
+                        offenders.append(f"desktop/{rel}:{node.lineno} -> {node.module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "codepulse.agent" or alias.name.startswith("codepulse.agent."):
+                        if alias.name != "codepulse.agent.contracts" and rel not in allowed_bridge_exceptions:
+                            offenders.append(f"desktop/{rel}:{node.lineno} -> {alias.name}")
+    assert not offenders, f"Desktop UI must import core symbols via codepulse.agent.contracts: {offenders}"

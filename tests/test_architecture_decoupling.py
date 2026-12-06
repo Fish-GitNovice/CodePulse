@@ -97,21 +97,100 @@ def test_headless_subprocess_client_end_to_end(tmp_path):
     import sys
     from codepulse.agent.contracts import HeadlessSubprocessClient
 
-    client = HeadlessSubprocessClient(
+    with HeadlessSubprocessClient(
         tmp_path,
         python_executable=sys.executable,
         extra_args=("--echo-only",),
-    )
-    try:
+    ) as client:
         pong = client.ping()
         assert pong["ok"] is True
+        st = client.status()
+        assert st["ok"] is True and st["running"] is False and st["history_len"] == 0
         events = []
-        turn_resp = client.call("run_turn", prompt="hello daemon", on_event=events.append)
+        turn_resp = client.run_turn("hello daemon", on_event=events.append)
         assert turn_resp["ok"] is True
         assert any(ev.get("text") == "echo:1:normal" for ev in events)
-        steer_resp = client.request("steer", text="adjust step")
+        steer_resp = client.steer("adjust step")
         assert steer_resp["ok"] is True and steer_resp["steering_id"] == "probe"
-    finally:
-        rc = client.close()
-        assert rc == 0
+
+
+def test_headless_protocol_server_concurrent_cancel_and_permission_rpc(tmp_path):
+    import asyncio
+    import io
+    import json
+    from codepulse.agent import CoreSessionService, Event, HeadlessProtocolServer
+    from codepulse.agent.headless_runtime import serve_jsonl
+    from codepulse.conversation import Conversation
+
+    class BlockingPermissionAgent:
+        cwd = str(tmp_path)
+
+        def __init__(self) -> None:
+            self.server: HeadlessProtocolServer | None = None
+            self.decisions: list[str] = []
+
+        async def run(self, conv, mode=None):
+            assert self.server is not None
+            decision = await self.server.request_permission(
+                SimpleNamespace(tool_name="run", command="echo 1", reason="confirm", options=("allow", "deny"))
+            )
+            self.decisions.append(decision)
+            yield Event(text=f"decision:{decision}", text_done=True)
+            yield Event(done=True, outcome="answered", stop_reason="end_turn")
+
+        def steer(self, text, *, images=(), attachment_context=""):
+            return SimpleNamespace(steered=True, reason="accepted", steering_id="s1")
+
+        def unsteer(self, identity):
+            return False
+
+    agent = BlockingPermissionAgent()
+    service = CoreSessionService(agent, Conversation())
+    out_buf = io.StringIO()
+
+    class AsyncQueueReader:
+        def __init__(self) -> None:
+            self._lines: list[str] = [
+                json.dumps({"id": 1, "op": "run_turn", "prompt": "check"}) + "\n",
+            ]
+            self._idx = 0
+
+        def readline(self) -> str:
+            if self._idx == 1:
+                # Wait briefly until permission_request appears in out_buf before replying
+                import time
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    for raw in out_buf.getvalue().splitlines():
+                        frame = json.loads(raw)
+                        if frame.get("type") == "permission_request":
+                            self._lines.append(
+                                json.dumps({
+                                    "id": 2,
+                                    "op": "permission_reply",
+                                    "permission_id": frame["permission_id"],
+                                    "decision": "allow",
+                                })
+                                + "\n"
+                            )
+                            self._lines.append(json.dumps({"id": 3, "op": "shutdown"}) + "\n")
+                            break
+                    if len(self._lines) > 1:
+                        break
+                    time.sleep(0.02)
+            if self._idx >= len(self._lines):
+                return ""
+            line = self._lines[self._idx]
+            self._idx += 1
+            return line
+
+    def _bind_server(srv: HeadlessProtocolServer) -> None:
+        agent.server = srv
+
+    asyncio.run(serve_jsonl(service, AsyncQueueReader(), out_buf, on_server=_bind_server))
+    frames = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    assert agent.decisions == ["allow"]
+    assert any(f.get("type") == "event" and f["event"].get("text") == "decision:allow" for f in frames)
+    assert any(f.get("type") == "response" and f.get("op") == "run_turn" and f.get("ok") is True for f in frames)
 

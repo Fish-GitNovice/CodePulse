@@ -298,7 +298,7 @@ class _WorkspaceTabsMixin:
         右侧面板顶开。只有交付声明（deliver）和媒体生成这类“天生是成品”的
         输出才值得打断用户。
         """
-        from codepulse.agent import ToolPhase
+        from codepulse.agent.contracts import ToolPhase
         from codepulse.desktop.workspace.desktop_artifacts import artifact_path
         # Agent 自己提交/切换/推送后，及时失效提交菜单与变更缓存并刷新当前视图。
         if (event.phase == ToolPhase.END and event.name in GIT_MUTATING_TOOLS

@@ -22,7 +22,7 @@ __all__ = ['ARTIFACT_TOOLS', 'IMPLICIT_ARTIFACT_TOOLS', 'ArtifactCard', 'Artifac
 
 
 def event_artifact(event, root):
-    from codepulse.agent import ToolPhase
+    from codepulse.agent.contracts import ToolPhase
     if event.phase != ToolPhase.END or event.result is None:
         return None
     return artifact_path(event.name, event.arguments, event.result.content, event.result.is_error, root)
