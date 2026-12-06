@@ -137,6 +137,17 @@ def test_run_doctor_check_reports_config_logs_and_mcp_status(tmp_path):
         }),
         encoding="utf-8",
     )
+    from codepulse.config import load_mcp_servers
+    from codepulse.mcp import trust as mcp_trust
+
+    for server_name in ("ok", "missing"):
+        cfg = next(item for item in load_mcp_servers(project) if item.name == server_name)
+        mcp_trust.remember_trust(
+            mcp_trust.DEFAULT_TRUST_PATH,
+            str(project),
+            server_name,
+            mcp_trust.server_fingerprint(cfg),
+        )
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     (log_dir / "desktop.log").write_text("2026-11-25 [ERROR] demo: sample failure\n", encoding="utf-8")

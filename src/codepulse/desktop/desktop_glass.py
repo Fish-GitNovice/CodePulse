@@ -1265,7 +1265,12 @@ class SilverDesktopApp(
         return self._command_handlers.mcp_remove_command(rest)
 
     def _confirm(self, title, detail, accept_text="确认"):
-        return self._command_handlers.confirm(title, detail, accept_text)
+        handlers = getattr(self, "_command_handlers", None)
+        if handlers is None:
+            from codepulse.desktop.chat.desktop_command_handlers import DesktopCommandHandlers
+
+            handlers = DesktopCommandHandlers(self)
+        return handlers.confirm(title, detail, accept_text)
 
     # ── 用量与压缩 ────────────────────────────────────────────
     def _usage_text(self):

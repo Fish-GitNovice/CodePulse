@@ -12,8 +12,18 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "codepulse"
 DESKTOP = PACKAGE / "desktop"
 GROUPS = {"shell", "chat", "settings", "workspace", "theme", "automation"}
-# 组合根与跨包契约留在包顶，不归属任何一组。
-TOP_LEVEL = {"desktop_glass.py", "desktop_events.py", "desktop_tools.py"}
+# 组合根（含 desktop_glass 拆分后的顶层入口片段）与跨包契约留在包顶，不归属任何一组。
+TOP_LEVEL = {
+    "desktop_glass.py",
+    "desktop_glass_account.py",
+    "desktop_glass_appearance.py",
+    "desktop_glass_build.py",
+    "desktop_glass_startup.py",
+    "desktop_glass_turns.py",
+    "desktop_glass_window.py",
+    "desktop_events.py",
+    "desktop_tools.py",
+}
 
 
 def modules() -> list[Path]:

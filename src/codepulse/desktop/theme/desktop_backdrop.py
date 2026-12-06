@@ -51,8 +51,11 @@ def is_lightweight_mode(host: Any = None, settings: Any = None) -> bool:
 def has_wallpaper_pixmap(host: Any) -> bool:
     if host is None or is_lightweight_mode(host):
         return False
-    bg = getattr(host, "_background_pixmap", None)
-    return isinstance(bg, QPixmap) and not bg.isNull()
+    for attr in ("_background_pixmap", "_background_scaled"):
+        bg = getattr(host, attr, None)
+        if isinstance(bg, QPixmap) and not bg.isNull():
+            return True
+    return False
 
 
 def is_solid_backdrop(host: Any) -> bool:

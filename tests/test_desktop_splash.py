@@ -97,23 +97,26 @@ def test_main_creates_splash_after_single_instance_guard():
     """
     import inspect
 
-    from codepulse.desktop import desktop_glass
+    from codepulse.desktop import desktop_glass, desktop_glass_startup
     from codepulse.desktop.shell import desktop_launch
 
     launch_source = inspect.getsource(desktop_launch.main)
     guard = launch_source.find("instance.acquire()")
     gate = launch_source.find("startup_account(accounts)")
-    glass_call = launch_source.find("desktop_main(account_store=accounts)")
+    glass_call = launch_source.find("desktop_main(account_store=accounts")
     assert guard != -1, "launch.main() 里应保留单实例守卫"
     assert glass_call != -1, "launch.main() 里应调用桌面主入口"
     assert guard < gate < glass_call, "顺序必须是 守卫 → 登录门禁 → 桌面主入口"
 
-    source = inspect.getsource(desktop_glass.main)
-    splash = source.find("create_boot_splash(app_settings)")
-    window = source.find("SilverDesktopApp(PROJECT_ROOT, start_on_home=True")
+    glass_source = inspect.getsource(desktop_glass.main)
+    assert "launch_desktop_app(" in glass_source
 
-    assert splash != -1, "main() 里应通过工厂创建 splash（视频动画或极简启动卡）"
-    assert window != -1, "main() 里应构造主窗口"
+    source = inspect.getsource(desktop_glass_startup.launch_desktop_app)
+    splash = source.find("create_boot_splash(app_settings)")
+    window = source.find("app_cls(")
+
+    assert splash != -1, "launch_desktop_app 里应通过工厂创建 splash（视频动画或极简启动卡）"
+    assert window != -1, "launch_desktop_app 里应构造主窗口"
     assert splash < window, "顺序必须是 splash → 主窗口"
 
 

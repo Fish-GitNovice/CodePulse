@@ -29,8 +29,10 @@ from codepulse.desktop.chat.desktop_session_cache import (
 from codepulse.desktop.chat.desktop_session_loader import LatestSessionLoader
 from codepulse.desktop.theme.desktop_scaling import controller as scaling_controller
 from codepulse.history_window import (
+    ASSISTANT_PREVIEW_CHARS as ASSISTANT_PREVIEW_CHARS,
     HISTORY_PAGE_CHARS,
-    INITIAL_HISTORY_RECORDS,
+    HISTORY_PAGE_RECORDS as HISTORY_PAGE_RECORDS,
+    INITIAL_HISTORY_RECORDS as INITIAL_HISTORY_RECORDS,
     history_window_start,
 )
 from codepulse.sessions import (
@@ -362,7 +364,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                     break
                 if candidate_key == key:
                     continue
-                if not self.session_states[candidate_key].pending_messages and not w.runs.active(candidate_key):
+                runs = getattr(w, "session_runs", None)
+                active_run = runs.find(*candidate_key) if runs is not None else None
+                if not self.session_states[candidate_key].pending_messages and active_run is None:
                     self.session_states.pop(candidate_key, None)
 
     def _restore_session_state(self, state, *, rebuilt=False, layout=True):
