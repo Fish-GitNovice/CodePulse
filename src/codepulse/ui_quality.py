@@ -176,10 +176,11 @@ def figure_reminder():
             '同时定 5 个明度值（主体亮面/主体暗面/次级块面/深色端点/背景）。没有参照图就先找 1 张侧视参考'
             '（web_search / web_fetch 取原图并 read_image 看），按比例换算。\n'
             '② 三条硬判据，任一条不过就改骨架，不许只挪坐标：\n'
+            '   构造方式——严禁使用粗描边空心线段（fill="none" + stroke-width + stroke-linecap="round"）拼装躯干、四肢、颈喙等体积部件（线框/圆柱拼接会被 ui_metrics 直接拦截）；体积部件必须用闭合轮廓填充（<path fill="...">）配合明暗分层或渐变塑造，描边只用于 1~2px 细节线或轮廓收边；\n'
             '   体块比例——主体长宽比、头宽/体长、喙长/头宽是否接近参照；\n'
             '   部件衔接——顶线是否一条顺下来（禁"球上插一根管""一刀直切糊在球上"）、颈-头-喙有无台阶或断开间隙、手脚与车把/踏板/篮筐内道具是否实接；\n'
             '   明暗分界——相邻部件至少差一个明度台阶（喙与喉囊、翼与体、颈与胸），不能全白糊成一团。\n'
-            '③ 验收只看特写：ui_test 计划里用 screenshot_selectors 指定角色组（如 ["#pelican"]）。'
+            '③ 验收只看特写：ui_test 计划里传 "figure": true 并用 screenshot_selectors 指定角色组（如 ["#pelican"]）。'
             '整屏图 1 个坐标单位≈1 像素，看不出 3~5 像素的改动，会把"没生效"读成"到位"。\n'
             '④ 同一处连续 2 轮只改数字坐标而轮廓节点没变，判定"方案无效"，必须换构造方式'
             '（重定体块 / 换参照 / 换分层），再收尾。\n')
@@ -265,7 +266,7 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(kind=ui, tool_id=该 run ID) 并读取截图。'
             '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。'
             '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。'
-            + ('角色/插画任务例外：必须固定传 screenshot_selectors（指向角色组），验收只认这张特写——'
+            + ('角色/插画任务例外：plan.json 须传 "figure": true 与 screenshot_selectors（指向角色组），验收只认这张特写——'
                '整屏图分辨不出造型改动，等于没验收。' if figure else ''))
 
 
@@ -700,7 +701,7 @@ class UIQuality:
                 missing.append('画面指标未测：重跑 ui_test 并保留 kind=visual 断言'
                                '（饱和度、亮度分布、canvas 后备缓冲），没有数字不算验收')
             elif self.figure and not self.region_screenshots:
-                missing.append('角色/插画缺局部特写：ui_test 计划里加 screenshot_selectors（指向角色组）。'
+                missing.append('角色/插画缺局部特写：ui_test 计划里加 "figure": true 与 screenshot_selectors（指向角色组）。'
                                '整屏图分辨不出 3~5px 的造型改动，造型判据必须在特写上核对')
             elif not (self.metrics_ready and self.visual_tools == set()) and (
                     not self.screenshots

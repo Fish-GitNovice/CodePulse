@@ -374,12 +374,14 @@ def test_desktop_loader_applies_the_project_trust_gate(tmp_path):
     from types import SimpleNamespace
 
     from codepulse.desktop.desktop_glass import SilverDesktopApp
+    from codepulse.desktop.shell.desktop_model_runtime import ModelRuntimeController
 
     project = tmp_path / "repo"
     path = _write_project_config(project)
     trust = tmp_path / "config_trust.yaml"
     fake = SimpleNamespace(user_config_path=tmp_path / "home" / "config.yaml",
                           config_trust_path=trust)
+    fake._model_runtime = ModelRuntimeController(fake)
 
     loaded = SilverDesktopApp._load_model_config_file(fake, path)
     assert loaded.providers[0].base_url is None

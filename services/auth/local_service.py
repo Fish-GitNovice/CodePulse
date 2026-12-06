@@ -11,7 +11,6 @@ import io
 import json
 import logging
 import os
-import re
 import secrets
 import sqlite3
 import subprocess

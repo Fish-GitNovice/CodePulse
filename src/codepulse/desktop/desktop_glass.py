@@ -20,11 +20,10 @@ from pathlib import Path
 
 _DEFAULT_THREAD_CLASS = threading.Thread
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSettings, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QDialog, QFileDialog, QHBoxLayout, QListWidget, QPushButton as QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.shell import desktop_panels
@@ -48,7 +47,7 @@ from codepulse.desktop.chat.desktop_attachments import (
 )
 from codepulse.documents.document_text import DOCUMENT_SUFFIXES
 from codepulse import history as prompt_history
-from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection
+from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, editors_with_selection
 from codepulse.desktop.chat.desktop_commands import (
     DesktopCommandUI,
     completion_candidates,
@@ -61,36 +60,24 @@ from codepulse.desktop.settings.desktop_appearance import AppearanceCoordinator,
 from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
-from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, load_user_fonts, set_ui_height, text_font, ui_px
+from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, load_user_fonts, text_font, ui_px
 from codepulse.desktop.theme import desktop_wallpaper_host as wallpaper_host
 from codepulse.desktop.theme.desktop_wallpaper import compose_background
 from codepulse.desktop.theme.desktop_wallpaper_host import BACKGROUND_FADE_MS as BACKGROUND_FADE_MS
 from codepulse.desktop.shell.desktop_shell_frames import (
-    MainPanelFrame,
-    MainPanelShell,
-    SessionTitle,
     _QueueWake,
 )
-from codepulse.desktop.shell.desktop_window_shape import (
-    MAIN_PANEL_MARGIN,
-    MAIN_PANEL_RADIUS,
-    WINDOW_RADIUS,
-    snap_frame,
-)
 from codepulse.desktop.theme.desktop_tooltip import configure_tooltips
-from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
-from codepulse.desktop.chat.desktop_permissions import (PERMISSION_CHOICES, PERMISSION_SHORT_TITLES, PermissionSelector,
-                                  desktop_permission_mode, legacy_permission_notice)
+from codepulse.desktop.chat.desktop_permissions import (PERMISSION_CHOICES, PERMISSION_SHORT_TITLES, desktop_permission_mode, legacy_permission_notice)
 from codepulse.desktop.shell.desktop_navigation import SidebarNavigation
 from codepulse.desktop.shell.desktop_reference import ReferenceChrome
-from codepulse.desktop.workspace.desktop_workspace import FileWorkspace, WorkspaceSplitter
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.memory.instructions import load_instructions
 from codepulse.memory.manager import MemoryManager
 from codepulse.config import ConfigError, load as load, save_providers as save_providers
 from codepulse.conversation import Conversation
 from codepulse.desktop.shell.desktop_loop import TurnRunner
-from codepulse.desktop.chat.desktop_model_selection import model_index, model_key
+from codepulse.desktop.chat.desktop_model_selection import model_key
 from codepulse.provider_catalog import model_display_name
 from codepulse.sessions import list_sessions as list_sessions, record_session_model
 from codepulse.session.controller import SessionController, SessionHost
@@ -111,29 +98,31 @@ from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
 # desktop_glass.load / SilverDesktopApp 类属性 / load_user_fonts 的 monkeypatch
 # 依赖这里的模块全局名；控件层只按类名使用，可以安全下沉。
 from codepulse.glass import (
-    EditNoticeBar,
     GlassAddPopup as GlassAddPopup,
     GlassChoicePopup as GlassChoicePopup,
     GlassDialog,
-    GlassSelector,
+    GlassSelector as GlassSelector,
     GlassSessionPopup,
-    LiquidButton,
+    LiquidButton as LiquidButton,
     LiquidPanel,
-    OutlineLabel,
+    OutlineLabel as OutlineLabel,
     PromptEdit,
-    SessionList,
     STYLE,
-    TopBar,
+    TopBar as TopBar,
     _diff_counts as _diff_counts,
     acrylic_tint as acrylic_tint,
     apply_acrylic,
     belongs_to,
     button,
     clip_native_glass,
-    flat_button,
     label,
     permission_icon as permission_icon,
     visible_dialog_area as visible_dialog_area,
+)
+from codepulse.desktop.shell.desktop_window_shape import (
+    MAIN_PANEL_MARGIN as MAIN_PANEL_MARGIN,
+    WINDOW_RADIUS,
+    snap_frame,
 )
 
 # 任务执行期间刷新用时与阶段；空间开合使用自己的动画时钟。
@@ -151,66 +140,30 @@ _ACTIVITY_EVENTS = frozenset({
 _WINDOW_FILTER_EVENTS = _ACTIVITY_EVENTS | frozenset({QEvent.Type.WindowActivate})
 CHAT_FONT = FONT_FAMILY
 
-# 能力模式三档：控制各类任务的处理深度与篇幅。
-# data 值作为持久化键；description 是下拉展开时每档的说明；prompt 是注入系统提示词、
-# 作用于问答、创作、研究、文件处理与开发任务的行为约束。
-CAPABILITY_MODES = (
-    ("快速", "fast", "简短直接", "力求精炼：直接交付任务所需的答案或成果，减少无关展开；保留必要的事实核验、权限检查与结果验证。"),
-    ("均匀", "balanced", "默认档位", "默认档位：完成用户目标，给出必要依据、成果与验证说明，篇幅适中。"),
-    ("极致", "thorough", "深入细致", "深入处理：充分检查材料、证据、替代方案和关键边界，完整交付并验证成果；根据任务选择解释深度，不添加无关内容。"),
-)
-# data → 提示词，供 TurnRunner 注入生成流程时快速查找。
-CAPABILITY_PROMPTS = {mode: prompt for _title, mode, _desc, prompt in CAPABILITY_MODES}
-CAPABILITY_TITLES = {mode: title for title, mode, _desc, _prompt in CAPABILITY_MODES}
-CAPABILITY_DEFAULT = "balanced"
-
-# 能力模式 → 顶栏状态线的脉动周期（毫秒）。一档一个节奏，让"快/均匀/极致"
-# 在视觉上也能被感觉到：快速档心跳更急促（周期短），极致档更沉稳（周期长）。
-# 键与 CAPABILITY_PROMPTS 一致；查不到时用 CAPABILITY_DEFAULT 的档位。
-CAPABILITY_PULSE_MS = {
-    "fast": 1500,
-    "balanced": 2600,
-    "thorough": 4000,
-}
-CAPABILITY_PULSE_FALLBACK = CAPABILITY_PULSE_MS[CAPABILITY_DEFAULT]
-
 # 队员邮箱的轮询间隔，与终端版一致。
 TEAM_POLL_SECONDS = 0.5
 # 停止队员是一次取消操作，不该让界面等太久。
 TEAM_STOP_TIMEOUT = 15.0
-# Share a centered reading lane, with breathing room in windowed layouts.
-# 普通对话在宽屏封顶 900；缩窗时按聊天区比例收窄，保持参考截图中的留白。
-COMPOSER_WIDTH = 900
-# 普通对话按参考截图占聊天区约 78%，缩窗时仍保留两侧留白。
-COMPOSER_CHAT_WIDTH_RATIO = .78
-# 空会话（欢迎页）的输入卡封顶保持旧观感：用户 2026-11-01 反馈 900 在没有
-# 对话时"也很大"，要求空会话保持原来的样子。分状态封顶：对话中 900，
-# 空会话 780（今天上午之前的长期值）。所有档位都**始终居中**。
-COMPOSER_EMPTY_WIDTH = 780
-# 右侧面板**展开**时的封顶。同一支参考录屏（2026-11-01，屏幕 DPR=1.5）里，
-# 面板收起时聊天列 2198 物理、卡片 1356 物理（两侧留白 422/420）；面板展开后
-# 同一条列收到 1662 / 1366 物理，卡片始终 1174 物理（≈783 逻辑），留白仍是
-# 245/97 这种**左右相等**的形状。也就是"面板一开，卡片比正文窄一档、但依旧
-# 在可见车道里居中"。只居中不降档的话，宽窗口下面板展开后卡片宽度纹丝不动，
-# 与录屏里"看得见地收窄一截"不符。
-COMPOSER_PANEL_WIDTH = 780
-# 右侧工作区展开时，输入卡与车道边缘的固定间距。挤压时的行为是"先吃留白、后收宽度"：车道变窄
-# 时卡片宽度不变，两侧留白同步收缩，收到这个值以后才开始收卡片宽度。
-# 录屏里挤压到极限时左留白 38 物理像素（÷1.5 ≈ 25 逻辑像素），与左面板保持
-# 的就是这段距离；卡片随后一直贴着这条线上继续变窄。
-COMPOSER_COMPACT_SIDE_MARGIN = 25
 
+from codepulse.desktop.desktop_glass_build import (
+    CAPABILITY_DEFAULT as CAPABILITY_DEFAULT,
+    CAPABILITY_MODES as CAPABILITY_MODES,
+    CAPABILITY_PROMPTS as CAPABILITY_PROMPTS,
+    CAPABILITY_PULSE_FALLBACK as CAPABILITY_PULSE_FALLBACK,
+    CAPABILITY_PULSE_MS as CAPABILITY_PULSE_MS,
+    CAPABILITY_TITLES as CAPABILITY_TITLES,
+    CHAT_FONT as CHAT_FONT,
+    COMPOSER_CHAT_WIDTH_RATIO as COMPOSER_CHAT_WIDTH_RATIO,
+    COMPOSER_COMPACT_SIDE_MARGIN as COMPOSER_COMPACT_SIDE_MARGIN,
+    COMPOSER_EMPTY_WIDTH as COMPOSER_EMPTY_WIDTH,
+    COMPOSER_PANEL_WIDTH as COMPOSER_PANEL_WIDTH,
+    COMPOSER_WIDTH as COMPOSER_WIDTH,
+    EMPTY_COMPOSER_CENTER_RATIO as EMPTY_COMPOSER_CENTER_RATIO,
+    _GlassBuildMixin,
+    composer_gutter as composer_gutter,
+)
+from codepulse.desktop.desktop_glass_appearance import _GlassAppearanceMixin
 
-def composer_gutter(scrollbar_width, *, scroll_gap=0):
-    """输入卡与可见车道左右边缘的留白。
-
-    欢迎页保留 25px 的紧凑留白。对话中输入卡与正文共用边界，因此还要为
-    消息列与滚动条之间的净空让位；宽滚动条下也不能把正文挤进滚动槽。
-    """
-    return max(COMPOSER_COMPACT_SIDE_MARGIN, scrollbar_width + scroll_gap)
-# 空会话的输入卡不再贴底：卡面中心放在舞台高度的这个比例处，
-# 与参考界面里"问候语 + 输入框"位于窗口中部的构图一致。
-EMPTY_COMPOSER_CENTER_RATIO = .55
 
 
 # 「最近」列表是跨项目的：条目的 UserRole 仍放 session_id（老测试与别的消费方都
@@ -219,7 +172,7 @@ EMPTY_COMPOSER_CENTER_RATIO = .55
 # 已下沉至 `codepulse.desktop.shell.desktop_shell_frames` 并在本模块保持导入兼容。
 
 
-class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
+class SilverDesktopApp(_GlassBuildMixin, _GlassAppearanceMixin, SessionHost, TurnRunner, QWidget):
     """玻璃桌面客户端。
 
     请求生命周期（worker 线程 / 共享事件循环 / 落盘）来自 `TurnRunner` —— 它是
@@ -360,6 +313,24 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 没有启动画面（测试、TUI 入口）时是空操作。
         self._startup_progress = progress
         self._startup_stage(0.31, "正在读取设置…")
+        self._init_controllers_and_settings(project, account_store=account_store)
+        self._init_runtime_paths_and_theme()
+        self._init_conversation_and_queues()
+        self._setup_skills()
+        self._startup_stage(0.55, "正在加载技能…")
+        # Worktree 必须在子 Agent 之前：AgentTool 要拿到 worktree 管理器才能支持
+        # isolation=worktree 的队员；团队又要拿到 AgentTool 才能起队员。
+        self._setup_worktree()
+        self._startup_stage(0.62, "正在探测工作树…")
+        self._setup_subagents()
+        self._startup_stage(0.67, "正在装载子代理…")
+        self._init_turn_and_edit_state()
+        self._init_window_chrome()
+        self._init_post_build_services()
+        self._init_launch_view(start_on_home=start_on_home)
+
+    def _init_controllers_and_settings(self, project: Path, *, account_store=None) -> None:
+        """初始化核心控制器、项目配置、背景壁纸与命令框架。"""
         # 账号表由 `desktop_launch.main()` 注入；测试和旧入口不传时界面按「未登录」
         # 呈现，其余功能照旧（这一层不能成为构造窗口的硬依赖）。
         self._account_store = account_store
@@ -422,6 +393,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._command_handlers = DesktopCommandHandlers(self)
         self._pending_queue = DesktopPendingQueue(self)
         self._startup_stage(0.41, "正在装配命令框架…")
+
+    def _init_runtime_paths_and_theme(self) -> None:
+        """初始化用量统计、信任路径、附件管线与主题/动效协调器。"""
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.cache_read_tokens = 0
@@ -486,6 +460,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._system_scheme_signal = theme.system_scheme_changed()
         if self._system_scheme_signal is not None:
             self._system_scheme_signal.connect(self._on_system_scheme_changed)
+
+    def _init_conversation_and_queues(self) -> None:
+        """初始化会话对象、事件队列、待发队列与弹层句柄。"""
         self.permission_mode = "default"
         self.capability_mode = CAPABILITY_DEFAULT
         self.conversation = Conversation()
@@ -523,14 +500,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._settings_builder = None
         self.teams_dialog = None
         self._input_locked = False
-        self._setup_skills()
-        self._startup_stage(0.55, "正在加载技能…")
-        # Worktree 必须在子 Agent 之前：AgentTool 要拿到 worktree 管理器才能支持
-        # isolation=worktree 的队员；团队又要拿到 AgentTool 才能起队员。
-        self._setup_worktree()
-        self._startup_stage(0.62, "正在探测工作树…")
-        self._setup_subagents()
-        self._startup_stage(0.67, "正在装载子代理…")
+
+    def _init_turn_and_edit_state(self) -> None:
+        """初始化回合运行态、插话分段映射与消息编辑/撤回状态。"""
         # 连续两条授权请求会有两个对话框同时挂着：用集合追踪，stop() 时全部拒绝，
         # 否则被覆盖引用的旧对话框不再受关闭/停止逻辑管辖。
         self._permission_dialogs: set = set()
@@ -563,6 +535,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 本轮还在跑时点了撤回/编辑：先停下，等 `Finished` 落账再执行。
         # (message, 'recall' | 'edit')，同一次只挂一个，后点的顶掉先点的。
         self._deferred_message_action = None
+
+    def _init_window_chrome(self) -> None:
+        """配置无边框窗口属性、合成诊断开关并执行主体控件装配。"""
         self.acrylic_enabled = False
         self.setWindowTitle("CodePulse")
         from codepulse.desktop.shell.desktop_launch import apply_app_icon
@@ -598,6 +573,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if scaling is not None:
                 scaling.release(self, fonts=True)
         self._startup_stage(0.84, "正在搭建界面…")
+
+    def _init_post_build_services(self) -> None:
+        """装配侧栏导航、窗口调节句柄、账号事件与全局快捷键/定时器。"""
         self.status_toast = ui.StatusToast(self)
         # 启动即可输入：焦点落在输入框，而不是侧栏的「新任务」按钮。
         QTimer.singleShot(0, self.input, self.input.setFocus)
@@ -636,6 +614,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._app_filter_holds = 0
         self._app_filter_installed = True
         QApplication.instance().installEventFilter(self)
+
+    def _init_launch_view(self, *, start_on_home: bool) -> None:
+        """决定启动首屏（首页或恢复上次项目视图）并挂接配置监听与边框。"""
         if start_on_home:
             # A launch is not a request to resume a saved conversation. Keep its
             # pointer intact until the user explicitly opens or creates a chat.
@@ -664,354 +645,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._model_config_watch = ModelConfigWatch(self)
         from codepulse.desktop.shell.desktop_window_border import WindowBorder
         self._window_border = WindowBorder(self)
-
-    def _build(self):
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        shell = QHBoxLayout()
-        shell.setContentsMargins(0, 0, 0, 0)
-        shell.setSpacing(0)
-        outer.addLayout(shell, 1)
-        from codepulse.desktop.shell.desktop_shell import WINDOW_BAR_HEIGHT, WORKSPACE_HEADER_HEIGHT
-        from codepulse.desktop.shell.desktop_aether import NavigationSidebar
-        from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
-
-        self.navigation_sidebar = NavigationSidebar()
-        self.navigation_sidebar.setObjectName("aetherSidebar")
-        self.navigation_sidebar.setFixedWidth(NavigationResizeHandle.DEFAULT_WIDTH)
-        shell.addWidget(self.navigation_sidebar)
-        self.right_column = QWidget()
-        right = QVBoxLayout(self.right_column)
-        right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(0)
-        shell.addWidget(self.right_column, 1)
-        self.topbar = TopBar(self)
-        set_ui_height(self.topbar, WORKSPACE_HEADER_HEIGHT)
-        right.addWidget(self.topbar)
-        self._apply_pulse_speed()
-        top = QHBoxLayout(self.topbar)
-        top.setContentsMargins(16, 0, 8, 0)
-        top.setSpacing(10)
-        self.side_toggle = QPushButton()
-        self.side_toggle.setObjectName('shellDestination')
-        self.side_toggle.setCheckable(True)
-        self.side_toggle.setFixedSize(28, 28)
-        self.side_toggle.clicked.connect(self._toggle_sidebar)
-        self.side_toggle.setToolTip("导航栏 · Ctrl+\\")
-        self.side_toggle.setAccessibleName('展开 / 收起项目与会话栏')
-        top.addWidget(self.side_toggle)
-        top.addStretch()
-        self.window_controls = QWidget()
-        controls = QHBoxLayout(self.window_controls)
-        controls.setContentsMargins(0, 0, 0, 0)
-        controls.setSpacing(0)
-        self.min_button = flat_button("−", self.showMinimized, "windowButton")
-        self.max_button = flat_button("□", self.toggle_maximized, "windowButton")
-        self.close_button = flat_button("×", self.close, "closeButton")
-        for item, description in ((self.min_button, "最小化"), (self.max_button, "最大化 / 还原"), (self.close_button, "关闭")):
-            item.setFixedSize(46, WINDOW_BAR_HEIGHT)
-            item.setToolTip(description)
-            item.setAccessibleName(description)
-            controls.addWidget(item)
-        top.addWidget(self.window_controls)
-        # 侧栏空间树（`project_tree_scroll` / `project_tree_layout`）建在
-        # desktop_aether.build_navigation 里；这里只留标签与数据容器。
-        # 「空间 (N)」的计数直接写进这个标题（N 是空间数量），原来右侧那枚
-        # 报会话数的 `sessions_heading` 胶囊已删除。
-        # 「空间 (N)」标题是一枚可点按的折叠开关（箭头随状态旋转）：收起整棵
-        # 空间树，状态记进设置。实际文本由 `SidebarNavigation._rebuild_projects` 写入。
-        from codepulse.desktop.theme.desktop_ui import SectionHeading
-        self.projects_heading = SectionHeading()
-        self.projects_heading.setObjectName("sideSectionHeading")
-        self.projects_heading.setChecked(self._settings.value("navigation/spacesExpanded", True, type=bool))
-        self.projects_heading.setAccessibleName("空间列表")
-        self.project_buttons = {}
-        self.new_button = button("新会话", self.new_chat, "sidebarNewChat")
-        self.new_button.setFixedHeight(36)
-        self.new_button.setMinimumWidth(112)
-        self.sessions_box = SessionList()
-        self.sessions_box.setObjectName("sessionList")
-        self.sessions_box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.sessions_box.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.sessions_box.itemClicked.connect(self._queue_selected_session)
-        self.sessions_box.itemActivated.connect(self._queue_selected_session)
-        self.sessions_box.menuRequested.connect(self._show_session_menu)
-        self.main_panel = LiquidPanel(radius=MAIN_PANEL_RADIUS)
-        self.main_panel.setObjectName("mainGlass")
-        self.main_panel_shell = MainPanelShell(self)
-        self.main_panel_shell.setObjectName("mainPanelShell")
-        right.addWidget(self.main_panel_shell, 1)
-        shell_layout = QVBoxLayout(self.main_panel_shell)
-        shell_layout.setContentsMargins(0, 0, MAIN_PANEL_MARGIN, MAIN_PANEL_MARGIN)
-        shell_layout.setSpacing(0)
-        self.main_card = QWidget(self.main_panel_shell)
-        self.main_card.setObjectName("mainCard")
-        shell_layout.addWidget(self.main_card, 1)
-        content_columns = QHBoxLayout(self.main_card)
-        content_columns.setContentsMargins(0, 0, 0, 0)
-        content_columns.setSpacing(0)
-        self.workspace_column = QWidget()
-        self.workspace_column.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        workspace_layout = QVBoxLayout(self.workspace_column)
-        workspace_layout.setContentsMargins(0, 0, 0, 0)
-        workspace_layout.setSpacing(0)
-        self.workspace_splitter = WorkspaceSplitter(self)
-        content_columns.addWidget(self.workspace_splitter, 1)
-        self.workspace_splitter.addWidget(self.workspace_column)
-        # Each pane owns its header: conversation and file tabs share one row.
-        right.removeWidget(self.topbar)
-        workspace_layout.addWidget(self.topbar)
-        workspace_layout.addWidget(self.main_panel, 1)
-        panel_layout = QHBoxLayout(self.main_panel)
-        panel_layout.setContentsMargins(0, 0, 0, 0)
-        panel_layout.setSpacing(0)
-        self.main_stack = QStackedWidget()
-        def _on_main_stack_changed(_index):
-            self.topbar.update()
-            ctrl = self.overview_controller
-            if ctrl is not None and self.main_stack.currentWidget() is not self.chat_panel:
-                ctrl.hide_floating()
-        self.main_stack.currentChanged.connect(_on_main_stack_changed)
-        panel_layout.addWidget(self.main_stack, 1)
-        self.main_panel_frame = MainPanelFrame(self.main_card)
-        self.main_panel_shell.bind_sidebar(self.navigation_sidebar)
-        self.chat_panel = QWidget()
-        self.main_stack.addWidget(self.chat_panel)
-        main = QHBoxLayout(self.chat_panel)
-        # 对话舞台铺到主面板右缘，右侧留出可钉住停靠的概览槽位（未钉住时隐藏零占位），
-        # 不修改 WorkspaceSplitter 的双栏假设。
-        main.setContentsMargins(0, 0, 0, 0)
-        main.setSpacing(0)
-        self._chat_panel_layout = main
-        self.conversation_header = QWidget()
-        self.conversation_header.setObjectName("conversationHeader")
-        heading = QHBoxLayout(self.conversation_header)
-        heading.setContentsMargins(0, 0, 0, 0)
-        heading.setSpacing(10)
-        self.chat_title = SessionTitle("新会话")
-        self.chat_title.setObjectName("crumbTitle")
-        self.chat_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        self.chat_title.setMinimumWidth(0)
-        self.chat_title.setMaximumWidth(380)
-        self.chat_title.hide()
-        heading.addWidget(self.chat_title)
-        heading.addStretch(1)
-        top.insertWidget(1, self.conversation_header, 1)
-        self.destination_title = label("", "crumbTitle")
-        self.destination_title.hide()
-        # 拉伸给 1：定时任务/设置页藏掉会话头部后，由它把月亮和面板开关推到右侧。
-        top.insertWidget(2, self.destination_title, 1)
-        self.stage = TranscriptStage()
-        main.addWidget(self.stage, 1)
-        self._startup_stage(0.74, "正在搭建界面…")
-        self.transcript = ChatTranscript(self.stage)
-        self.stage.transcript = self.transcript
-        self.message_navigator = MessageNavigator(self.chat_panel, self.transcript)
-        self._floating_transcript_bar = None
-        self.transcript.editRequested.connect(self._edit_message)
-        self.transcript.recallRequested.connect(self._recall_message)
-        self.transcript.undoRequested.connect(self._undo_turn_changes)
-        self.transcript.diffRequested.connect(self._show_turn_diff)
-        self.transcript.retryRequested.connect(self._retry_failed_reply)
-        # 会话页按这个标记去重：`_activate_page` 会给每张新建/复用的页接线。
-        self.transcript.setProperty("sessionActionsConnected", True)
-        self.transcript.hide()
-        self.compose_group = QWidget(self.stage)
-        self.compose_layout = QVBoxLayout(self.compose_group)
-        self.compose_layout.setContentsMargins(0, 0, 0, 0)
-        self.compose_layout.setSpacing(6)
-        self.welcome = QWidget(self.stage)
-        self.welcome.setObjectName("welcomeSheet")
-        hero = QVBoxLayout(self.welcome)
-        # 空会话使用固定欢迎语，由 `_layout_stage` 绝对定位在输入卡正上方，
-        # 与 `welcome` 一起只在还没开始对话时显示。
-        hero.setContentsMargins(0, 0, 0, 0)
-        hero.setSpacing(0)
-        self.greeting = OutlineLabel("")
-        self.greeting.setObjectName("hero")
-        self.greeting.setTextFormat(Qt.TextFormat.PlainText)
-        self.greeting.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hero.addWidget(self.greeting)
-        # 新会话开始前，输入卡上方显示一枚空间选择胶囊；发出第一条消息后隐藏。
-        # 它刻意不放进 `compose_layout`：隐藏时输入卡不应上下跳，位置由
-        # `_layout_stage` 贴着问候语上沿算。
-        from codepulse.desktop.shell.desktop_aether import WorkspacePicker
-        self.workspace_picker = WorkspacePicker(self.stage)
-        self.workspace_picker.clicked.connect(self._choose_workspace)
-        self.workspace_picker.cleared.connect(self._clear_workspace)
-        self._sync_workspace_picker()
-        self.attachment_strip = QWidget(self.compose_group)
-        self.attachment_layout = QHBoxLayout(self.attachment_strip)
-        self.attachment_layout.setContentsMargins(0, 0, 0, 0)
-        self.attachment_layout.setSpacing(7)
-        # 这里原来有个「当前工作文件夹」胶囊（`▱ 项目名 ×`），选中项目后出现在输入框里。
-        # 输入框是"会被发给 agent 的内容"，而这个胶囊回显的是**系统已知**的信息，
-        # 语义上像一份会被一起发出去的附件——用户报过这个问题。
-        # 项目本来就已经显示在侧栏「项目」区和顶栏 crumb 上；换 / 取消项目在侧栏也有
-        # 入口（「＋ 打开项目文件夹」、项目菜单里的「取消项目选择」）。**别再自动加回来。**
-        self.file_chip_buttons = []
-        self._popped_image_keys = set()   # 已播过生长动画的图片附件：重建芯片时不重播
-        self.attachment_layout.addStretch()
-        self.composer = LiquidPanel(radius=24, strength=.8)
-        self.composer.setObjectName("composer")
-        self.stage.composer = self.composer
-        self.compose_layout.addWidget(self.composer)
-        self.pending_messages = QScrollArea(self.compose_group)
-        self.pending_messages.setObjectName('pendingMessages')
-        self.pending_messages.setWidgetResizable(True)
-        self.pending_messages.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.pending_messages.setFrameShape(QFrame.Shape.NoFrame)
-        self.pending_messages_content = QWidget()
-        self.pending_messages.setWidget(self.pending_messages_content)
-        theme.style_widget(self.pending_messages, 'QScrollArea, QScrollArea > QWidget > QWidget {background:transparent; border:none;}')
-        self.pending_messages_layout = QVBoxLayout(self.pending_messages_content)
-        self.pending_messages_layout.setContentsMargins(0, 0, 0, 0)
-        self.pending_messages_layout.setSpacing(ui_px(6))
-        self.compose_layout.insertWidget(0, self.pending_messages)
-        self.pending_messages.hide()
-        # 统一任务概览面板（取代原单一后台任务浮层，底层 100% 复用 BackgroundTaskBoard）。
-        from codepulse.desktop.shell.desktop_background_tasks import BackgroundTaskBoard
-        from codepulse.desktop.shell.desktop_overview_state import OverviewStore
-        from codepulse.desktop.shell.desktop_overview_panel import OverviewController
-        self.background_board = BackgroundTaskBoard(self)
-        self.overview_store = OverviewStore(self)
-        self.overview_controller = OverviewController(self, self.overview_store, self.chat_panel, self.stage)
-        self._chat_panel_layout.addWidget(self.overview_controller.dock_frame, 0)
-        self.overview_capsule = self.overview_controller.capsule
-        self.edit_notice = EditNoticeBar(on_cancel=lambda: self._cancel_message_edit(), parent=self.compose_group)
-        self.cancel_edit_button = self.edit_notice.cancel_button
-        self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer), self.edit_notice)
-        self.edit_notice.hide()
-        compose = QVBoxLayout(self.composer)
-        compose.setContentsMargins(18, 14, 16, 11)
-        compose.setSpacing(8)
-        compose.addWidget(self.attachment_strip)
-        self.attachment_strip.hide()
-        self.input = PromptEdit()
-        self.input.setObjectName("promptInput")
-        self.input.setFont(self._text_font())
-        self._apply_input_palette()
-        self.input.setPlaceholderText("有什么我可以帮你的吗？")
-        # 高度由 PromptEdit 按内容自己算（单行 43，最多 8 行后转滚动条），
-        # 长高时通过 heightChanged 触发重排，把 composer 顶上去、对话区让位。
-        self._compose_relayout = QTimer(self)
-        self._compose_relayout.setSingleShot(True)
-        self._compose_relayout.setInterval(0)
-        self._compose_relayout.timeout.connect(self._layout_stage)
-        self.input.heightChanged.connect(self._commit_compose_height)
-        self.input.setTabChangesFocus(True)
-        self.input.submitted.connect(self.send)
-        self.input.filesAttached.connect(self._add_files)
-        self.input.imageAttached.connect(self._paste_image)
-        self.input.attachments_enabled = lambda: not self._input_locked
-        self.input.set_attachment_drop_surface(self.composer)
-        self.input.textChanged.connect(self._input_changed)
-        self.input.completion_provider = self._command_completions
-        self.prompt_history = prompt_history.load(self.project / ".codepulse")
-        compose.addWidget(self.input)
-        self.composer_rule = QFrame()
-        self.composer_rule.setObjectName("composerRule")
-        self.composer_rule.setFixedHeight(1)
-        theme.style_widget(self.composer_rule, "background:@hairline; border:none;")
-        compose.addWidget(self.composer_rule)
-        self.composer_rule.hide()
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(5)
-        self.toolbar = toolbar
-        self.add_button = button("+", self._show_add_menu, "addAttachment", 34)
-        from codepulse.desktop.chat.desktop_composer_menus import ComposerMenuController
-        self.composer_menus = ComposerMenuController(self)
-        self.add_button.popup_toggle = PopupToggle.attach(
-            self.add_button, lambda: popup_open(self._add_menu), self._dismiss_add_menu)
-        self.add_button.setFixedHeight(34)
-        self.add_button.setToolTip("添加")
-        self.add_button.setAccessibleName("添加")
-        toolbar.addWidget(self.add_button)
-        self.permission_menu = PermissionSelector()
-        self.permission_menu.setProperty("composerFlat", True)
-        self.permission_menu.setFont(typography.control_font(15))
-        self.permission_menu.currentIndexChanged.connect(self._permission_changed)
-        toolbar.addWidget(self.permission_menu)
-        self.plan_badge = label("计划模式", "badge")
-        toolbar.addWidget(self.plan_badge)
-        self.plan_badge.hide()
-        toolbar.addStretch()
-        self.context_ring = desktop_panels.ContextRing(self)
-        self.context_ring.setProperty("composerCompact", True)
-        # 空会话（欢迎页）没有上下文可报，圆环整枚收起；第一句发出去后由
-        # `_set_chat_mode` 重新挂回来（见 `_sync_context_ring`）。
-        self.context_ring.hide()
-        toolbar.addWidget(self.context_ring, alignment=Qt.AlignmentFlag.AlignVCenter)
-        from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
-        self.provider_menu = ModelReasoningSelector()
-        self.provider_menu.setProperty("composerFlat", True)
-        self.provider_menu.setFont(typography.control_font(15))
-        for provider in self.providers:
-            # 只显示模型名：provider 名（如 liwang）属于配置层标识，不该出现在选择模型里。
-            self.provider_menu.add_provider(provider)
-        self.provider_menu.currentIndexChanged.connect(self._provider_changed)
-        self.provider_menu.activated.connect(self._provider_activated)
-        toolbar.addWidget(self.provider_menu)
-        # 圆心要跟模型名「中心对中心」，而不是跟行盒居中。
-        self.context_ring.align_with(self.provider_menu)
-        self.capability_menu = GlassSelector("能力模式")
-        # Legacy verbosity commands/settings retain their data contract; only
-        # model + real reasoning effort are exposed by the composer picker.
-        self.capability_menu.setParent(self.composer)
-        self.capability_menu.hide()
-        self.capability_menu.setFont(typography.control_font(15))
-        for title, mode, description, _prompt in CAPABILITY_MODES:
-            self.capability_menu.addItem(title, mode, description)
-        self.capability_menu.currentIndexChanged.connect(self._capability_changed)
-        self.reasoning_menu = GlassSelector("推理等级")
-        self.reasoning_menu.setParent(self.composer)
-        self.reasoning_menu.hide()
-        self.reasoning_menu.currentIndexChanged.connect(self._reasoning_changed)
-        self.provider_menu.bind_reasoning(self.reasoning_menu)
-        self._sync_reasoning_picker()
-        toolbar.addSpacing(6)
-        self.stop_button = button("停止", self.stop, "stop", 34)
-        self.stop_button.setFixedHeight(34)
-        self.stop_button.setAccessibleName("停止回复")
-        self.stop_button.setToolTip("停止回复")
-        self.stop_button.hide()
-        self.send_button = button("↑", self.send, "send", 34)
-        self.send_button.setFixedHeight(34)
-        self.send_button.setToolTip("发送 · Enter")
-        self.send_button.setEnabled(False)
-        self.send_controls = QStackedWidget()
-        self.send_controls.setFrameShape(QFrame.Shape.NoFrame)
-        self.send_controls.setFixedSize(34, 34)
-        self.send_controls.addWidget(self.send_button)
-        self.send_controls.addWidget(self.stop_button)
-        toolbar.addWidget(self.send_controls)
-        compose.addLayout(toolbar)
-        self.status = label("", "muted")
-        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        theme.style_widget(self.status, "font-size:12px; color: @muted;")
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        # A compact, stable notification lane leaves about half the previous
-        # bottom gap (18px instead of 24px plus the outer 8px margin).
-        # Notifications can change without shifting the composer or its controls.
-        self.status.setParent(self.compose_group)
-        self.status.hide()
-        self._status_timer = QTimer(self)
-        self._status_timer.setSingleShot(True)
-        self._status_timer.timeout.connect(lambda: self._set_status(""))
-
-        # Register theme-aware styles for the composer and its children.
-        self._style_composer_surface()
-        self._startup_stage(0.79, "正在搭建工作区…")
-        self.file_workspace = FileWorkspace(self)
-        self.workspace_splitter.addWidget(self.file_workspace)
-        self.workspace_splitter.setStretchFactor(0, 1)
-        self.workspace_splitter.setStretchFactor(1, 0)
-        self.file_workspace.sync_visibility()
-        self.rail_files = self.file_workspace.toggle_button
-        self.rail_files.setChecked(self.file_workspace.toggle_button.isChecked())
-        self.file_workspace.toggle_button.toggled.connect(self.rail_files.setChecked)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1358,227 +991,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self.file_workspace.isVisible():
             return COMPOSER_PANEL_WIDTH
         return COMPOSER_WIDTH
-
-    def _layout_stage(self):
-        # Synchronous callers also consume any already scheduled relayout.
-        self._compose_relayout.stop()
-        overview_ctrl = self.overview_controller
-        if overview_ctrl is not None:
-            # 先按当前 chat_panel 宽度决定停靠概览是否让位/恢复，再读取 stage.width()，
-            # 避免跨临界点时先按旧宽度排一遍、末尾 relayout 切换后再二次重排的抖动。
-            overview_ctrl.sync_dock_visibility(reflow_stage=False)
-        resize = self.navigation_resize
-        # Navigation width and visibility belong to explicit user gestures and
-        # the toolbar toggle. Responsive layout must never fold or resize it.
-        # 拿导航对象供本方法末尾的 fit_projects() 使用。
-        navigation = self.sidebar_navigation
-        # 普通对话保留参考截图中的左右留白；右侧工作区展开时沿用
-        # 面板拖动的紧凑布局，空会话沿用欢迎页宽度。
-        lane = max(1, self.stage.width())
-        self._sync_transcript_scrollbar_mount()
-        vbar = self.transcript.verticalScrollBar()
-        bar_extent = vbar.overlay_extent() if hasattr(vbar, "overlay_extent") else vbar.sizeHint().width()
-        scrollbar_slot = 0 if getattr(vbar, "_overlay", False) else vbar.sizeHint().width()
-        gutter = composer_gutter(bar_extent,
-                                 scroll_gap=self.transcript.SCROLL_GAP if self.showing_chat else 0)
-        # 封顶值**不随字号缩放**：阅读列宽度是字体无关的（代码卡宽度在字号切换
-        # 期间必须保持不变，见 test_code_card_layout）。大字号下工具条展开标签
-        # 放不下时由下面的 compact 判定退成图标，那是响应式该干的事。
-        # 封顶值**分状态**：面板收起时 900、面板展开时 780（参考录屏实测），
-        # 空会话保持旧值 780。三种状态都**居中**，见下面的 `x` 计算。
-        cap = self._composer_cap()
-        width = min(cap, max(1, lane-round(2*gutter)))
-        overview_ctrl = self.overview_controller
-        right_panel_open = self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible())
-        if self.showing_chat and not right_panel_open:
-            width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
-        # 「需要你的输入」不参与这一层的排版：它挂在 stage 上、和输入卡同宽，
-        # 等下面 `compose_group` 定位好后由末尾的 `relayout()` 贴上去。
-        if self.plan_badge.isHidden() == bool(self.plan_mode):
-            self.plan_badge.setVisible(self.plan_mode)
-        live_workspace_drag = bool(getattr(getattr(self, "workspace_splitter", None), "_live_drag", False))
-        # 输入卡的高度只由这四项驱动：待发列表/附件条/编辑行的显隐 + 输入框高度。
-        # 拖动分隔条跳过 compact 重测时，签名不变才允许沿用缓存高度——拖动中途
-        # 打字、挂附件、进编辑模式都会改签名，于是自动退回完整测量，不会把
-        # 拖拽开始时的旧高度一路钉到松手。
-        input_box = getattr(self, "input", None)
-        compose_shape = (self.pending_messages.isVisible(), self.attachment_strip.isVisible(),
-                         self.edit_notice.isVisible(), input_box.height() if input_box is not None else 0)
-        # 拖动分隔条且输入卡宽度未变时跳过工具栏 compact 重测与 sizeHint 链作废。
-        if not (live_workspace_drag and width == getattr(self, "_live_drag_compose_width", None)
-                and compose_shape == getattr(self, "_live_drag_compose_shape", None)
-                and self.compose_group.height() > 0):
-            visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
-            visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
-            # Keep one row. Switch both selectors to icons before their labels
-            # become fragments; measure expanded hints so resizing cannot oscillate.
-            margins = self.composer.layout().contentsMargins()
-            reserved = margins.left() + margins.right() + 6 + (len(visible_controls)-1)*self.toolbar.spacing()
-            reserved += sum(min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
-                            for widget in visible_controls
-                            if widget not in (self.provider_menu, self.permission_menu))
-            available = max(0, width-reserved)
-            permission_hint = self.permission_menu.expanded_size_hint().width()
-            model_hint = self.provider_menu.expanded_size_hint().width()
-            compact = available < permission_hint + min(typography.ui_px(160), model_hint)
-            if compact != self.provider_menu.compact:
-                self.context_ring.update()
-            self.permission_menu.set_compact(compact)
-            self.provider_menu.set_compact(compact)
-            if compact:
-                self.permission_menu.setMaximumWidth(self.permission_menu.sizeHint().width())
-                self.provider_menu.setMaximumWidth(self.provider_menu.sizeHint().width())
-            else:
-                permission_width = min(permission_hint, available-85)
-                self.permission_menu.setMaximumWidth(permission_width)
-                self.provider_menu.setMaximumWidth(min(320, available-permission_width))
-            # 读 sizeHint 前先作废三层缓存：附件条显隐/输入框增矮发生在任何路径上
-            # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
-            self._invalidate_compose_chain()
-            height = self.compose_layout.sizeHint().height()
-            self._live_drag_compose_width = width if live_workspace_drag else None
-            self._live_drag_compose_shape = compose_shape
-            self._live_drag_compose_height = height
-        else:
-            height = self._live_drag_compose_height
-        # 横向落位：**恒居中**。见 _composer_cap 的说明——参考录屏里不论面板
-        # 开还是关，卡片左右留白都相等（收起 422/420 物理，展开 95/97 物理）。
-        # 曾经在面板开着时把左缘钉在 gutter（"再往左靠点"），但封顶后多出来的
-        # 空间全留在面板一侧，宽窗口下就变成左 43 / 右 137 的明显偏心——用户
-        # 拿新录屏否掉了。封顶值本身已经随面板状态降一档，卡片仍然居中。
-        x = max(0, round((lane-width)/2))
-        bottom_margin = 24
-        empty = not self.showing_chat
-        self.welcome.setVisible(empty)
-        if empty:
-            # 空会话时输入卡位于窗口中部的参考位置（卡面中心约 55%），
-            # 而不是贴着窗口底部。新会话发出第一条消息后会切回底部停靠。
-            desired_y = round(self.stage.height()*EMPTY_COMPOSER_CENTER_RATIO - height/2)
-        else:
-            desired_y = self.stage.height()-height-bottom_margin
-        y = min(max(0, desired_y), max(0, self.stage.height()-height-bottom_margin))
-        if self.compose_group.geometry().getRect() != (x, y, width, height):
-            self.compose_group.setGeometry(x, y, width, height)
-            self.compose_layout.activate()
-        picker = self.workspace_picker
-        if empty:
-            self._sync_greeting()
-            greeting_height = max(1, self.greeting.sizeHint().height())
-            picker_height = picker.height() + 12 if picker is not None and not picker.isHidden() else 0
-            welcome_y = max(0, y - greeting_height - picker_height - 18)
-            self.welcome.setGeometry(x, welcome_y, width, greeting_height)
-            self.welcome.layout().activate()
-            if picker is not None and not picker.isHidden():
-                # 宽度就是 sizeHint：胶囊按内容收身，名称短时箭头紧跟文字。
-                picker_width = min(picker.sizeHint().width(), max(1, width - 16))
-                picker.setGeometry(x + 12,
-                                   max(0, y - picker.height() - 4),
-                                   picker_width, picker.height())
-        # Use the final composer bounds for the reading column, including
-        # when the workspace opens or its divider changes the stage width.
-        # The scroll area reaches the stage's right edge so its scrollbar sits
-        # against the window edge like the reference; viewport margins keep the
-        # messages themselves inside the centered reading column.
-        transcript_width = max(1, self.stage.width())
-        previous = self.transcript.geometry()
-        # Finish the fade at the input area's upper edge, without an empty gap.
-        # Both calls synchronously resize the viewport. Publish their final
-        # reading width together; reflowing at the intermediate width doubles
-        # the main-thread work on every divider movement.
-        geometry = (0, 0, transcript_width, max(1, y))
-        inset = (max(0, x), max(0, transcript_width - x - width - scrollbar_slot))
-        if previous.getRect() != geometry or self.transcript._reading_inset != inset:
-            with self.transcript.relayout_batch(changed=(), defer_offscreen=True):
-                self.transcript.setGeometry(*geometry)
-                self.transcript.set_reading_inset(*inset)
-        if self.transcript.geometry() != previous:
-            # 阅读栏薄纱由舞台画，尺寸一变就得跟着重画一次。
-            self.stage.update()
-        self._sync_transcript_right_chrome()
-        reference = self.reference_chrome
-        if reference:
-            reference.sync()
-        if navigation and not live_workspace_drag:
-            navigation.fit_projects()
-        if resize is not None:
-            resize.sync_geometry()
-        window_resize = getattr(self, 'window_resize', None)
-        if window_resize is not None:
-            window_resize.sync_geometry()
-        overview_ctrl = self.overview_controller
-        if overview_ctrl is not None:
-            overview_ctrl.relayout()
-        approvals = self._approvals
-        if approvals is not None:
-            approvals.relayout()
-        # 提问卡浮在输入卡上方：等输入卡位置定下来再贴一次（同宽、同上沿间距），
-        # 顺便把它抬回最上层——别被后来 raise 的导航条盖住。
-        question = self._clarification_card
-        if question is not None:
-            question.relayout()
-
-    def _restore_transcript_scrollbar(self, transcript=None) -> None:
-        """将外浮在 chat_panel 右缘的滚动条还原回原 ChatTranscript 容器。"""
-        target = self._floating_transcript_bar if transcript is None else transcript.verticalScrollBar()
-        if target is None or target is not self._floating_transcript_bar:
-            return
-        target._overlay = False
-        container = getattr(target, "_native_container", None)
-        if container is not None:
-            target.setParent(container)
-            lay = container.layout()
-            if lay is not None and lay.indexOf(target) == -1:
-                lay.addWidget(target)
-            target.updateGeometry()
-            target.setVisible(container.isVisible())
-        self._floating_transcript_bar = None
-
-    def _sync_transcript_scrollbar_mount(self) -> None:
-        """概览面板停靠右侧时，把聊天滚动条挪到 chat_panel 最右缘（概览右侧），否则留在舞台内。"""
-        overview_ctrl = self.overview_controller
-        docked = bool(overview_ctrl is not None and overview_ctrl.is_docked_visible())
-        transcript = self.transcript
-        if transcript is None:
-            return
-        bar = transcript.verticalScrollBar()
-        if self._floating_transcript_bar is not None and (
-                self._floating_transcript_bar is not bar or not docked or not self.showing_chat or not transcript.isVisible()):
-            self._restore_transcript_scrollbar()
-        if docked and self.showing_chat and transcript.isVisible():
-            if not hasattr(bar, "_native_container"):
-                bar._native_container = bar.parentWidget()
-            if bar.parentWidget() is not self.chat_panel or not getattr(bar, "_overlay", False):
-                bar._overlay = True
-                bar.setParent(self.chat_panel)
-            self._floating_transcript_bar = bar
-
-    def _sync_transcript_right_chrome(self) -> None:
-        """对齐最右缘的滚动条与消息纲要条（概览停靠时在概览右侧，未停靠时贴舞台右缘）。"""
-        self._sync_transcript_scrollbar_mount()
-        transcript = self.transcript
-        if transcript is None:
-            return
-        bar = self._floating_transcript_bar
-        if bar is not None and bar is transcript.verticalScrollBar():
-            bar_w = max(1, bar.overlay_extent() if hasattr(bar, "overlay_extent") else bar.sizeHint().width())
-            bar.setGeometry(max(0, self.chat_panel.width() - bar_w), 0, bar_w, max(1, transcript.height()))
-            bar.setVisible(True)
-            bar.raise_()
-        navigator = getattr(self, "message_navigator", None)
-        if navigator is not None:
-            navigator.bind(transcript)
-            nav_parent = navigator.parentWidget() or self.chat_panel
-            # The rail follows the visible scrollbar handle (5px wide with a
-            # 2px right gap), not the full grab width: at large scrollbar
-            # settings the slot is mostly transparent, and anchoring to it
-            # left the rail floating far from the window edge.
-            rail_right = (nav_parent.width() - ChatTranscript.HANDLE_RIGHT_GAP
-                          - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
-            navigator.place(transcript.height(), rail_right)
-            nav_visible = bool(self.showing_chat and transcript.isVisible() and navigator.has_entries)
-            navigator.setVisible(nav_visible)
-            if nav_visible:
-                navigator.raise_()
 
     def _sync_context_ring(self) -> None:
         """上下文圆环只在真正有对话时出现。
@@ -2579,380 +1991,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _rebuild_provider_menu(self):
         self._model_runtime.rebuild_provider_menu()
-
-    def _restore_preferences(self, changed_fields=None, *, refresh_appearance=True, refresh_ring: bool = True):
-        """Apply runtime choices and the latest shared appearance to this window.
-
-        `changed_fields` 是本次真正改动的字段：设置页改成"即改即存"之后，
-        每动一下控件都会走到这里；不把字段透传给 `_apply_appearance`，调一次
-        玻璃层不透明度也会把每条消息的富文本重排一遍（O(消息数 × 文档长度)）。
-        """
-        controller = self._appearance_controller
-        if controller is not None:
-            if refresh_appearance:
-                controller.refresh()
-            self.preferences = merge_appearance(self.preferences, controller.committed)
-        preferences = self.preferences
-        # 旧档位（acceptEdits）安全降级到「默认」，但只说一次实话——每次设置
-        # 落账都重复一遍就成了噪音。
-        stored_mode = preferences.permission_mode
-        preferences.permission_mode = desktop_permission_mode(stored_mode)
-        notice = legacy_permission_notice(stored_mode)
-        if notice and not getattr(self, '_legacy_permission_notice_shown', False):
-            self._legacy_permission_notice_shown = True
-            # 启动期不往会话里塞消息（会把首页变成"已经开过一段对话"），
-            # 走浮动提示 + 状态文本；文案里的「不可用」让它算一条真通知。
-            self._set_status(notice, timeout_ms=8000)
-        preferences.provider_index = model_index(self.providers, preferences)
-        # Restoring selectors must not trigger autosave with a partly restored
-        # snapshot, especially while a theme is being previewed.
-        with QSignalBlocker(self.provider_menu), QSignalBlocker(self.permission_menu), QSignalBlocker(self.capability_menu):
-            if 0 <= preferences.provider_index < self.provider_menu.count():
-                self.provider_menu.setCurrentIndex(preferences.provider_index)
-            for row in range(self.permission_menu.count()):
-                if self.permission_menu.itemData(row) == preferences.permission_mode:
-                    self.permission_menu.setCurrentIndex(row)
-                    break
-            for row in range(self.capability_menu.count()):
-                if self.capability_menu.itemData(row) == preferences.capability_mode:
-                    self.capability_menu.setCurrentIndex(row)
-                    break
-        self.provider_index = min(max(preferences.provider_index, 0), max(0, len(self.providers) - 1))
-        if self.providers and not preferences.provider_key:
-            # Upgrade old index-only profiles once, after controls exist so a
-            # write failure can be reported without breaking window startup.
-            self._persist_preferences(provider_index=self.provider_index)
-        self.permission_mode = preferences.permission_mode
-        self.capability_mode = preferences.capability_mode
-        self._sync_provider_runtime(refresh_ring=refresh_ring)
-        self._apply_pulse_speed()
-        self.enabled_tools = set(preferences.enabled_tools)
-        self.max_iterations = MAX_ITERATIONS
-        self.show_usage = preferences.show_usage
-        self.show_elapsed = preferences.show_elapsed
-        self.show_thinking = preferences.show_thinking
-        self.stream_animation = preferences.stream_animation
-        appearance = controller.effective if controller is not None else preferences
-        from codepulse.desktop.shell import desktop_visual_shell as visual_shell
-        theme.set_animation_theme(
-            False if visual_shell.is_lightweight_shell(host=self)
-            else appearance.wallpaper_effects_enabled
-        )
-        if refresh_appearance or changed_fields is None or not set(changed_fields).issubset({'theme'}):
-            self.apply_theme(appearance.theme)
-            self._apply_appearance(appearance, fields=changed_fields)
-        else:
-            if self._rendered_theme is None:
-                self._rendered_theme = theme.current()
-                self._rendered_animation_theme = theme.animation_enabled()
-            transcript = self.transcript
-            if (self._appearance_preferences is None
-                    or (transcript is not None and getattr(transcript, "appearance", None) is None)):
-                self._apply_appearance(appearance, fields=None)
-        visual_shell.sync_visual_effects(self)
-
-    def _apply_input_palette(self):
-        """Keep the placeholder readable in the current theme."""
-        input_box = getattr(self, "input", None)
-        if input_box is None:
-            return
-        palette = input_box.palette()
-        palette.setColor(QPalette.ColorRole.PlaceholderText, theme.token_color("faint"))
-        input_box.setPalette(palette)
-
-    def _apply_input_surface_style(self, font_size=None):
-        """Apply the user font and semantic colors together so theme refreshes preserve both."""
-        input_box = getattr(self, "input", None)
-        if input_box is None:
-            return
-        if font_size is None:
-            prefs = self._appearance_preferences
-            # 输入框跟随正文字号：主题刷新等无参调用必须回到用户设置的字号，
-            # 不能回落固定 BODY_SIZE，否则调过字号后一刷主题就被打回默认。
-            font_size = prefs.chat_font_size if prefs is not None else typography.BODY_SIZE
-        prefs = self._appearance_preferences
-        family = prefs.chat_font_family if prefs is not None else FONT_FAMILY
-        theme.style_widget(
-            input_box,
-            "QPlainTextEdit { background: transparent; border: none; color: @ink;"
-            " selection-background-color: @text_selection; selection-color: @text_selection_ink;"
-            f" font-family: {typography.font_css(family)};"
-            f" font-weight: {typography.font_weight(family)}; font-size: {font_size}px; }}")
-
-    def _style_composer_surface(self):
-        """Refresh composer controls and attachments in the current theme."""
-        if getattr(self, "composer", None) is None:
-            return
-        def style(widget, sheet):
-            if widget is not None:
-                theme.style_widget(widget, sheet)
-
-        if getattr(self, "edit_notice", None) is not None and hasattr(self.edit_notice, "sync_theme"):
-            self.edit_notice.sync_theme()
-        self._apply_input_surface_style()
-        style(self.plan_badge,
-              "QLabel { color: @warning; background: @warning_soft;"
-              " border: none; border-radius: 12px;"
-              " padding: 2px 8px 5px 8px; font-size: 12px; }")
-        for item in (self.add_button, self.send_button, self.stop_button,
-                     self.cancel_edit_button):
-            item.setProperty("lightIsland", False)
-        self._style_attachment_surface()
-        # 上面的 setStyleSheet 会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，
-        # 所以占位符要在所有样式表落定之后重写一遍。
-        self._apply_input_palette()
-
-    def _style_attachment_surface(self):
-        """Keep file and image attachment labels readable across theme changes."""
-        if not hasattr(self, "file_chip_buttons"):
-            return
-        widgets = []
-        for chip in self.file_chip_buttons:
-            widgets.append(chip)
-            widgets.extend(chip.findChildren(QWidget))
-        for item in widgets:
-            if isinstance(item, (LiquidButton, LiquidPanel)):
-                item.setProperty("lightIsland", False)
-            elif isinstance(item, QLabel):
-                if item.objectName() == "fileAttachmentName":
-                    theme.style_widget(
-                        item,
-                        'QLabel { color: @ink; background: transparent; border: none; padding: 0; margin: 0;'
-                        ' font-family: "Google Sans", "Segoe UI", "Microsoft YaHei UI"; font-size: 12px; font-weight: 500; }',
-                    )
-                else:
-                    theme.style_widget(item, "QLabel { color: @ink; border: none; }")
-            elif isinstance(item, FileAttachmentCard):
-                item.update()
-            elif isinstance(item, QPushButton):
-                # 图片芯片的缩略图按钮（自绘图片 + 悬停叉号，底色只当透明图片的衬底）。
-                theme.style_widget(item, "border:none; border-radius:9px; background:@field;")
-
-    def _theme_smooth_requested(self):
-        """整树重贴是否应切片：切换期标记，或本轮还有自己会动的画面。
-
-        `toggle_theme` 在重贴期间置起 `_theme_smooth_restyle`；系统配色、设置页
-        落账这些不经过按钮的路径没有标记，靠 `turn_animating` 兜底——对话进行中
-        的流光圆环、顶部忙线同样不能被一次同步重贴堵住。
-        """
-        from codepulse.desktop.theme.desktop_theme_transition import turn_animating
-
-        return bool(getattr(self, '_theme_smooth_restyle', False)) or turn_animating(self)
-
-    def apply_theme(self, name, *, smooth=None):
-        """切换浅色 / 深色：改调色板 → 重算样式表 → 重塞亚克力着色 → 整窗重绘。
-
-        取色不是全局状态就万事大吉：绘制代码每次 paint 都会重新问
-        ``theme.color()``，但样式表字符串是"一次性算好塞给 Qt"的，所以必须
-        靠 ``style_widget()`` 存下的模板重算一遍，否则滚动条、列表、按钮
-        会留在旧档位。返回真正生效的档位（"跟随系统"会被解析成 light / dark）。
-
-        **本窗口档位没变就整体跳过**：主题改变时需要重设本窗口控件树的样式表。
-        长会话下实测 **120 条消息 / 1701 个控件 ≈ 280ms**。而设置窗
-        每次「保存」都会经 `_restore_preferences` 走到这里——白跑一趟就是一次明显卡顿。
-        新控件在构造时就已经按当前档位取过色，跳过不会留下没上色的控件。
-
-        `smooth` 只在屏幕上有东西自己动的时候为真（视频播放 / 网页预览由
-        `_theme_smooth_restyle` 标记，见 `toggle_theme`；对话进行中的流光圆环、
-        顶部忙线由 `turn_animating` 兜底，见 `turn_animating`）：整树重贴被切成
-        ~8ms 的小片并还给事件循环，视频帧和动画定时器因此不会被整队堵在事件
-        队列里。后者不依赖标记，是为了让系统配色变化、设置页落账这些不经过
-        `toggle_theme` 的路径在同一轮进行中也拿到同样的待遇。
-        """
-        application = QApplication.instance()
-        chosen = theme.resolve(name, app=application)
-        if smooth is None:
-            smooth = self._theme_smooth_requested()
-        if (chosen == theme.current() and self._rendered_theme == chosen
-                and getattr(self, '_rendered_animation_theme', None) == theme.animation_enabled()):
-            reference = self.reference_chrome
-            if reference and reference.active != theme.is_dark():
-                reference.apply()
-            return chosen
-        if getattr(self, '_applying_theme', False):
-            return chosen
-        self._applying_theme = True
-        theme.set_theme(chosen, app=application)
-        # 主题只换颜色、不换字号档：挂起逐控件的字号重算，把一次切换里上万条
-        # Polish/StyleChange 的级联收成一次收尾扫描（见 `desktop_scaling.render_for`）。
-        # 面板打开时实测 1947ms → 852ms，这是"切主题明显卡一下"的主因。
-        scaling = desktop_scaling.controller(application)
-        if scaling is not None:
-            scaling.hold()
-        # 切片阀贯穿整条重贴链：refresh_widgets、composer/图标/transcript 落账/
-        # automation/亚克力/scaling 收尾之间的接缝也不许把事件循环堵死。
-        slicer = theme.ThemeSlicer(4 if smooth else None)
-        try:
-            # 揭示圆从右上角（正是右侧面板那一角）张开，所以面板必须**第一个**
-            # 换好：反过来时圆已经扫过面板，面板却还是旧色/旧白底，
-            # 用户看到的就是"主题还没生效，右侧面板周边先变色了"。
-            workspace = self.file_workspace
-            if workspace is not None:
-                workspace.sync_theme(
-                    yield_ms=4 if smooth else None,
-                    update_widgets=self._theme_reveal is None,
-                )
-            slicer.tick()
-            theme.refresh_widgets(
-                self,
-                yield_ms=4 if smooth else None,
-                update_widgets=self._theme_reveal is None,
-            )
-            slicer.tick()
-            self._style_composer_surface()
-            self._refresh_topbar_icons()
-            slicer.tick()
-            overview_ctrl = self.overview_controller
-            if overview_ctrl is not None:
-                # 图标与自绘组件按当前主题色渲染，换主题时整批重绘。
-                overview_ctrl.refresh_theme()
-            reference = self.reference_chrome
-            if reference:
-                reference.apply()
-            slicer.tick()
-            from codepulse.desktop.shell import desktop_visual_shell as visual_shell
-            if visual_shell.should_apply_acrylic(self):
-                # 亚克力 tint 是塞给 DWM 的一次性值，重绘不会重设它；档位换了要重新塞。
-                # 只看"上次申请成功过"这个标志，免得对着本来就没开的窗口白调一次 DWM。
-                apply_acrylic(self)
-            # 揭示遮罩在场时整窗 update 是白跑：遮罩下的重绘被过滤器吃掉，窗口级
-            # 的补画由揭示环逐帧驱动（`ThemeReveal._expose_delta`）。留着这条
-            # 整窗 update，每次切片 yield 都会攒出一次全窗壁纸重刷。
-            if self._theme_reveal is None:
-                self.update()
-            # 已渲染的富文本片段带着显式前景色，主题切换必须逐段重上色。
-            # `apply_theme` 可能被独立调用（系统配色、外部窗口同步、测试），不能
-            # 只依赖 `_on_appearance_changed` 之后那一次 `_apply_appearance`。
-            preferences = self._appearance_preferences or self.preferences
-            transcript = self.transcript
-            if transcript is not None and getattr(transcript, "messages", None):
-                transcript.apply_appearance(preferences, {"theme"}, smooth=smooth, slicer=slicer)
-            slicer.tick()
-            automation = self._automation_page
-            if automation is not None:
-                automation.detail.apply_appearance(preferences, {'theme'}, smooth=smooth)
-            # 占位符必须**最后**写：上面任何 setStyleSheet（refresh_widgets、reference
-            # 的重磨）都会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，先写会被冲掉。
-            self._apply_input_palette()
-        finally:
-            self._applying_theme = False
-            if scaling is not None:
-                # 只补样式表：字号档没变，`_font()` 那 2000+ 次 QFont 复制是白跑。
-                scaling.release(self, fonts=False, slicer=slicer)
-            slicer.tick()
-        self._rendered_theme = chosen
-        self._rendered_animation_theme = theme.animation_enabled()
-        return chosen
-
-    def _on_system_scheme_changed(self, *_):
-        """系统配色变了：只有「跟随系统」档位才跟着动。
-
-        显式选了浅色 / 深色的用户，意图优先于系统——这正是两个档位存在的意义，
-        不能因为系统换了深色就把人硬拽过去。档位没变时 `apply_theme` 自己会短路，
-        所以这里不必再比一次解析结果。
-        """
-        self._appearance_controller.system_changed()
-
-    def _sync_appearance(self, *, force=False):
-        controller = getattr(self, "_appearance_controller", None)
-        if controller is not None:
-            controller.refresh(force=force)
-
-    def _on_appearance_changed(self, appearance):
-        controller = self._appearance_controller
-        self.preferences = merge_appearance(self.preferences, controller.committed)
-        self._appearance_preview = controller.preview_preferences
-        self._appearance_preferences = replace(
-            appearance,
-            show_elapsed=self.show_elapsed,
-            show_usage=self.show_usage,
-            show_thinking=self.show_thinking,
-            stream_animation=getattr(self, 'stream_animation', True),
-        )
-        if getattr(controller, "_forcing", False):
-            self._rendered_theme = None
-        self.apply_theme(appearance.theme)
-        self._apply_appearance(appearance, fields=controller.preview_fields,
-                               live=controller.live_preview)
-        builder = self._settings_builder
-        sync = getattr(builder, "sync_saved_appearance", None)
-        if callable(sync):
-            sync(controller.committed)
-        # 拖动中的中间态不必再核一遍壁纸：它读 QSettings，还会对壁纸文件做一次
-        # stat——外观调节期间壁纸不可能被别的窗口换掉，逐帧核纯属白读。
-        if not controller.live_preview:
-            from codepulse.desktop.theme.desktop_background_state import apply_saved_background
-            apply_saved_background(self)
-
-    def _preview_appearance(self, preferences, changed_fields=None, *, live=False):
-        """Keep the settings draft separate from committed preferences.
-
-        `live=True` 是"用户正按着滑动条 / 步进按钮"的中间态。窗口据此走轻量档：
-        只做看得见的那部分（面板重绘、气泡、滚动条），把对话区那棵长文本树留到
-        松手后的一次完整落账——拖动时设置页正盖在它上面，重排它纯属白烧帧。
-        """
-        self._appearance_controller.preview(self, preferences, changed_fields, live=live)
-
-    def _apply_appearance(self, preferences, fields=None, *, live=False):
-        """把一份外观落到窗口上。
-
-        `fields` 是"本次真正改动的字段"（`None` = 整份重来，空集 = 这次没变）。以前不管
-        改哪一项都走完整路径，于是**拖玻璃不透明度**也会把每条消息的富文本重排一遍
-        ——这才是滑动卡顿的根。现在只有字体类改动才碰文本，其余各走各的便宜分支。
-        """
-        # 传进来的多半是 `controller.effective`——一份只由 `APPEARANCE_FIELDS` 拼出来
-        # 的"外观快照"。`show_elapsed` / `show_usage` / `show_thinking` 属于"怎么显示"
-        # 而非"长什么样"，不在 `APPEARANCE_FIELDS` 里，快照里带的是控制器**构造时**的
-        # 旧值（`refresh()` 也从不刷新它们）。消息只在 `ChatMessage.apply_appearance`
-        # 里读 `show_elapsed`，不把窗口自己的真实值盖回去，"关掉显示耗时"就永远落不到
-        # 任何一条消息上——这正是 `test_ui_audit_fixes` 里那条用例在断的东西。
-        preferences = replace(preferences, show_elapsed=self.show_elapsed,
-                              show_usage=self.show_usage,
-                              show_thinking=self.show_thinking,
-                              # `stream_animation` 同样不在 APPEARANCE_FIELDS 里：
-                              # 外观快照带的是控制器构造时的旧值，不盖回去的话
-                              # "关掉流式动效"永远落不到流式渲染上。
-                              stream_animation=getattr(self, 'stream_animation', True))
-        self._appearance_preferences = replace(preferences)
-        # 只有 `None` 才等于"整份外观重来"。空集是明确的"这次一个外观字段都没变"
-        # ——`controller.preview_fields` 现在按上一次通知求差，落盘和关页都会走到
-        # 这里；把空集当完整路径，等于每次关设置页都把所有消息重排一遍。
-        if fields is not None and not fields:
-            return
-        full = fields is None or "theme" in fields
-        fonts_changed = fields is None or bool(fields & {"chat_font_size", "chat_font_family"})
-        if fonts_changed:
-            from codepulse.desktop.theme.desktop_scaling import apply_font_size
-            apply_font_size(self, preferences.chat_font_size)
-        # 容器部分（滚动条、边距）永远当场生效；逐条重排消息由 `live` 决定。
-        # smooth 与 apply_theme 同一份判断：对话进行中时逐条重贴也切片，别把
-        # 圆环/忙线堵在事件队列里。
-        self.transcript.apply_appearance(
-            self._appearance_preferences, None if full else fields,
-            live=live, smooth=self._theme_smooth_requested())
-        if full or 'scrollbar_width' in fields:
-            self.file_workspace.sync_scrollbars(preferences.scrollbar_width)
-            self._sync_transcript_right_chrome()
-        automation = self._automation_page
-        if automation is not None:
-            automation.detail.apply_appearance(
-                self._appearance_preferences, None if full else fields, live=live)
-        # 拖动中的中间态若输入框不可见（设置页嵌在 main_stack 里就是这种情况），
-        # 就不必为它重贴一次样式表——setStyleSheet 会触发整棵子树的样式重抛光。
-        if (fonts_changed or full) and not (live and not self.input.isVisible()):
-            if fonts_changed:
-                self.input.setProperty("codepulseAbsoluteTypography", True)
-                font = text_font(preferences.chat_font_size, family=preferences.chat_font_family, scaled=False)
-                self.input.setFont(font)
-            # 字号和白卡墨色必须同一条 setStyleSheet 路径（见 _apply_input_surface_style）。
-            self._apply_input_surface_style(preferences.chat_font_size)
-            if fonts_changed:
-                # 字号变了行高就变了，单行基准高度和最大行数都要重新折算。
-                self.input.sync_height()
-        if self._theme_reveal is None:
-            self.main_panel.update()
-            self.stage.update()
-            self.file_workspace.update()
 
     # ── 账号 ────────────────────────────────────────────────────────────
     def account_store(self):
@@ -4397,6 +3435,93 @@ def freeze_startup_gc():
     gc.freeze()
 
 
+def _show_startup_config_error(exc: Exception) -> None:
+    """在配置损坏或不可读时展示阻塞式错误说明对话框。"""
+    dialog = GlassDialog()
+    dialog.setWindowTitle("CodePulse 配置错误")
+    dialog.set_responsive_width(480, scale_ui_px=False, min_floor=280)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(24, 22, 24, 22)
+    layout.setSpacing(16)
+    layout.addWidget(label("CodePulse 配置错误", font_size=20))
+    detail = label(str(exc), "muted")
+    detail.setWordWrap(True)
+    layout.addWidget(detail)
+    row = QHBoxLayout()
+    row.addStretch()
+    row.addWidget(button("关闭", dialog.accept))
+    layout.addLayout(row)
+    dialog.exec()
+
+
+def _schedule_post_startup_warmup(window: SilverDesktopApp, splash, app_settings, *, animated_startup: bool) -> None:
+    """安排启动完成后的后台模型预热、按需终端/WebEngine 预热与外观遥测记录。"""
+    workspace_panel = getattr(window, "file_workspace", None)
+
+    def _prewarm_llm_async() -> None:
+        providers = getattr(window, "providers", None) or []
+        index = int(getattr(window, "provider_index", 0) or 0)
+        protocol = (
+            str(getattr(providers[index], "protocol", "") or "")
+            if 0 <= index < len(providers) else ""
+        )
+
+        def _warm() -> None:
+            if protocol:
+                from codepulse.llm import prewarm_protocol
+                prewarm_protocol(protocol)
+            from codepulse.desktop.shell.desktop_loop import prewarm_desktop_runtime
+            prewarm_desktop_runtime()
+
+        threading.Thread(target=_warm, name="codepulse-llm-prewarm", daemon=True).start()
+
+    if animated_startup:
+        def deferred_prewarm() -> None:
+            # finish() starts an asynchronous handoff; wait for it to end.
+            if splash.isVisible():
+                QTimer.singleShot(100, window, deferred_prewarm)
+                return
+            from codepulse.desktop.shell import desktop_visual_shell as visual_shell
+            if visual_shell.should_prewarm_webengine(app_settings):
+                from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
+                prewarm_web_engine()
+            if workspace_panel is not None:
+                workspace_panel.warm_terminal()
+            warm_chat = getattr(window, "warm_chat_surface", None)
+            if callable(warm_chat):
+                warm_chat()
+            _prewarm_llm_async()
+            freeze_startup_gc()
+
+        QTimer.singleShot(250, window, deferred_prewarm)
+    else:
+        def _post_startup_warm() -> None:
+            _prewarm_llm_async()
+            freeze_startup_gc()
+
+        QTimer.singleShot(250, window, _post_startup_warm)
+
+    from codepulse.desktop.settings.desktop_appearance_audit import record_appearance_event
+
+    def record_startup() -> None:
+        if getattr(window, "_closing", False) or window._appearance_controller is None:
+            return
+        appearance = window._appearance_controller.effective
+        record_appearance_event(
+            window._settings, "desktop-started", source=str(Path(__file__).resolve()),
+            entrypoint=sys.argv[0],
+            project=str(window.project), saved_theme=appearance.theme,
+            rendered_theme=window._rendered_theme, runtime_theme=theme.current(),
+            reference_components=window.reference_chrome.active,
+            font_size=appearance.chat_font_size, background=window.background_image_path,
+            composer_width=window.composer.width(),
+            composer_x=window.composer.mapTo(window.stage, QPoint()).x(),
+            window_size=[window.width(), window.height()],
+        )
+
+    QTimer.singleShot(1200, window, record_startup)
+
+
 def main(*, account_store=None, startup_splash=None):
     """跑起桌面窗口。账号门禁与单实例守卫在 ``desktop_launch.main()`` 里。"""
     from codepulse.desktop.shell.desktop_launch import apply_app_icon, configure_windows_app_id
@@ -4408,33 +3533,14 @@ def main(*, account_store=None, startup_splash=None):
     app.setApplicationName("CodePulse")
     app.setStyle("Fusion")
     apply_app_icon(app)
-    # 会话作用域要在启动画面之前定下来：splash 之后的窗口构造会立刻建会话控制器。
     from codepulse import sessions as session_store
     session_store.set_client(session_store.CLIENT_DESKTOP)
-    # 用户字体目录（~/.codepulse/fonts/）里的字要先注册再设 app 字体，
-    # 否则 FONT_STACK 里的主字体还不存在、这一轮会回退到雅黑。
     load_user_fonts()
     app.setFont(typography.control_font(15))
 
-    # 单实例守卫与账号目录选择都在 `desktop_launch.main()`：守卫先于窗口，
-    # 目录选择先于 `desktop_glass` 的导入（信任库路径是导入期算出来的）。
-    #
-    # 主窗口构造与 WebEngine 预热合计 2~3 s，这段时间先前是"点了没反应"。
-    # 启动画面的交棒顺序不同（详见 desktop_boot_animation 的模块 docstring）：
-    #   · 极简启动卡：先构造，构造完淡出切窗口；
-    #   · 直接揭幕：独立渲染进程播放线稿、扫描和上色，主进程同时加载界面；
-    #     主窗口完成绘制并对齐视频时钟后，原生启动窗口渐隐露出界面；
-    #   · 影片模式：**先播满影片，片尾才构造**——两者同步阻塞同一个 GUI 线程，
-    #     同时干只会互相拖累（早先版本因此黑屏 3 s、影片开头整段没画出来）。
-    #
-    # 主题也要在 splash 之前定下来：splash 的 paintEvent 按 typography 的当前
-    # 档位取色，而全局默认是浅色。若等 SilverDesktopApp 构造到中途才设置，
-    # splash 会先画成白卡、主题切到深色后再重绘一次，用户看到"白 → 深蓝"的
-    # 突跳。这里先把已提交的主题读出来应用，第一帧就是正确档位。
     from codepulse.desktop.shell.desktop_panels import committed_theme
     from codepulse.desktop.settings.desktop_settings import open_desktop_settings
 
-    # settings 实例留给启动画面工厂复用：视频动画的开关也存在同一份 INI 里。
     app_settings = None
     try:
         app_settings = open_desktop_settings()
@@ -4454,47 +3560,27 @@ def main(*, account_store=None, startup_splash=None):
     splash.show()
     splash.bump(0.15)
     app.processEvents()
+
     def build_window(*, inside_loop: bool = False):
         """加载界面；独立揭幕进程在此期间继续播放。"""
-        # Leave Chromium work until after the animated handoff. The minimal
-        # splash retains prewarming before the translucent window shows.
         animated_startup = hasattr(splash, "when_ready")
         if not animated_startup and visual_shell.should_prewarm_webengine(app_settings):
             splash.bump(0.20, "正在预热渲染引擎…")
             from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
             prewarm_web_engine()
-
         try:
             splash.bump(0.30, "正在读取设置…")
             app.processEvents()
-            # 进度条要跟着真实阶段走：构造期每过一个阶段就 bump 一次（见
-            # SilverDesktopApp._startup_stage）。没有这一层，主窗口构造的十几秒
-            # 里进度条就是一条死线。
             window = SilverDesktopApp(PROJECT_ROOT, start_on_home=True,
                                       account_store=account_store,
                                       progress=splash.bump)
         except (ConfigError, OSError) as exc:
             splash.close()
-            dialog = GlassDialog()
-            dialog.setWindowTitle("CodePulse 配置错误")
-            dialog.set_responsive_width(480, scale_ui_px=False, min_floor=280)
-            layout = QVBoxLayout(dialog)
-            layout.setContentsMargins(24, 22, 24, 22)
-            layout.setSpacing(16)
-            layout.addWidget(label("CodePulse 配置错误", font_size=20))
-            detail = label(str(exc), "muted")
-            detail.setWordWrap(True)
-            layout.addWidget(detail)
-            row = QHBoxLayout()
-            row.addStretch()
-            row.addWidget(button("关闭", dialog.accept))
-            layout.addLayout(row)
-            dialog.exec()
+            _show_startup_config_error(exc)
             if inside_loop:
                 app.quit()
             return None
         app.processEvents()
-        # With animated startup the terminal renders on its first actual use.
         workspace_panel = getattr(window, "file_workspace", None)
         if not animated_startup:
             splash.bump(0.97, "正在预热终端…")
@@ -4514,72 +3600,11 @@ def main(*, account_store=None, startup_splash=None):
         from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
         prepare_startup_geometry(window, window._settings, screen=splash.screen())
         window._remember_geometry = True
-        # 先不 show：交给 splash 把窗口垫在启动层下面再淡出。
         splash.finish(window)
-        def _prewarm_llm_async():
-            providers = getattr(window, "providers", None) or []
-            index = int(getattr(window, "provider_index", 0) or 0)
-            protocol = (
-                str(getattr(providers[index], "protocol", "") or "")
-                if 0 <= index < len(providers) else ""
-            )
-
-            def _warm():
-                if protocol:
-                    from codepulse.llm import prewarm_protocol
-                    prewarm_protocol(protocol)
-                from codepulse.desktop.shell.desktop_loop import prewarm_desktop_runtime
-                prewarm_desktop_runtime()
-
-            threading.Thread(
-                target=_warm,
-                name="codepulse-llm-prewarm", daemon=True,
-            ).start()
-
-        if animated_startup:
-            def deferred_prewarm():
-                # finish() starts an asynchronous handoff; wait for it to end.
-                if splash.isVisible():
-                    QTimer.singleShot(100, window, deferred_prewarm)
-                    return
-                if visual_shell.should_prewarm_webengine(app_settings):
-                    from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
-                    prewarm_web_engine()
-                if workspace_panel is not None:
-                    workspace_panel.warm_terminal()
-                warm_chat = getattr(window, "warm_chat_surface", None)
-                if callable(warm_chat):
-                    warm_chat()
-                _prewarm_llm_async()
-                freeze_startup_gc()
-            QTimer.singleShot(250, window, deferred_prewarm)
-        else:
-            def _post_startup_warm():
-                _prewarm_llm_async()
-                freeze_startup_gc()
-            QTimer.singleShot(250, window, _post_startup_warm)
-        from codepulse.desktop.settings.desktop_appearance_audit import record_appearance_event
-
-        def record_startup():
-            if getattr(window, "_closing", False) or window._appearance_controller is None:
-                return
-            appearance = window._appearance_controller.effective
-            record_appearance_event(
-                window._settings, "desktop-started", source=str(Path(__file__).resolve()),
-                entrypoint=sys.argv[0],
-                project=str(window.project), saved_theme=appearance.theme,
-                rendered_theme=window._rendered_theme, runtime_theme=theme.current(),
-                reference_components=window.reference_chrome.active,
-                font_size=appearance.chat_font_size, background=window.background_image_path,
-                composer_width=window.composer.width(),
-                composer_x=window.composer.mapTo(window.stage, QPoint()).x(),
-                window_size=[window.width(), window.height()],
-            )
-        QTimer.singleShot(1200, window, record_startup)
+        _schedule_post_startup_warmup(window, splash, app_settings, animated_startup=animated_startup)
         return window
 
     if hasattr(splash, "when_ready"):
-        # 独立揭幕首帧出现就开始加载；旧影片仍在片尾通知。finish() 负责交棒。
         splash.when_ready(lambda: build_window(inside_loop=True))
     elif build_window() is None:
         return

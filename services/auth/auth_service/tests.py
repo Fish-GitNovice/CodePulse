@@ -12,7 +12,6 @@ from datetime import timedelta
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from django.core.management import call_command
 from django.db import close_old_connections, connection, connections
@@ -321,7 +320,6 @@ class HealthAndLimitKeyTests(TestCase):
     """2026-11-18 审计 L-4 / L-5：/health 指纹减信息与限流键的代理信任链。"""
 
     def test_health_hides_fingerprints_without_instance_id(self):
-        from django.conf import settings
         with override_settings(INSTANCE_ID="probe-id"):
             anonymous = self.client.get("/health")
             data = anonymous.json()["data"]

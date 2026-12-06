@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from ..sessions import SessionMeta, list_sessions as _list
 
 @dataclass(frozen=True)
@@ -26,7 +27,7 @@ def project_of(sessions_root: Path) -> Path:
     return Path(sessions_root)
 
 
-def list_sessions(sessions_dir, **kwargs):
+def list_sessions(sessions_dir: str | Path, **kwargs: Any) -> list[SessionInfo]:
     """列出会话；`sessions_dir` 必须是**当前客户端**的存储根（见 `cleanup.clean_expired`）。"""
     root = Path(sessions_dir)
     return [SessionInfo(m.session_id, m.title, m.updated_at, m.model, m.size_bytes, str(root / m.session_id), m.session_id) for m in _list(str(project_of(root)), **kwargs) if (root / m.session_id / "conversation.jsonl").exists()]

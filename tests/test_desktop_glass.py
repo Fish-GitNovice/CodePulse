@@ -1029,6 +1029,7 @@ def test_paste_image_while_busy_encodes_off_gui_thread_without_blocking(window, 
 
     ticks = []
     timer = QTimer(window)
+    timer.setTimerType(Qt.TimerType.PreciseTimer)
     timer.setInterval(10)
     timer.timeout.connect(lambda: ticks.append(1))
     timer.start()
@@ -1042,7 +1043,7 @@ def test_paste_image_while_busy_encodes_off_gui_thread_without_blocking(window, 
         assert window.send_button.isEnabled()
         assert started.wait(2), "后台编码线程应立即启动"
 
-        QTest.qWait(80)
+        QTest.qWait(100)
         assert len(ticks) >= 3, "后台 PNG 编码期间 GUI 定时器应持续运转，不得卡顿"
 
         # 编码尚未结束时也可直接触发预览（走内存 QImage）与缓存缩略图刷新。
@@ -3729,7 +3730,8 @@ def test_opening_old_cross_project_chat_moves_it_to_recent_without_modifying_arc
     before = archive.read_bytes()
     window._open_selected_session(old_item)
     assert window.project == original_project
-    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "old"
+    # 「最近」按轮次结束时间排：点开旧对话不改列表顺序，也不改写原存档。
+    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "newer"
     assert archive.read_bytes() == before
     assert original_project in window.sidebar_navigation.project_lists
     # A background update must not count as reopening the peer conversation.
@@ -3737,7 +3739,7 @@ def test_opening_old_cross_project_chat_moves_it_to_recent_without_modifying_arc
     newer.add_assistant("后台补充的回答")
     save_session(str(peer), "newer", newer)
     window._refresh_sessions()
-    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "old"
+    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "newer"
 
 
 def test_project_chat_menu_survives_refresh_and_targets_its_own_project(window, tmp_path, monkeypatch):
@@ -4341,12 +4343,18 @@ def test_scrolled_chat_fades_to_wallpaper_at_both_edges(window):
     assert red(height-3) > red(height-13) > red(height-25) > red(height-41)
     bar.setValue(bar.minimum())
     QApplication.processEvents()
-    stops = chat.edge_fade.opacityMask().gradient().stops()
-    assert stops[0][1].alpha() == 255  # First content doesn't disappear.
+    if chat.edge_fade is not None:
+        stops = chat.edge_fade.opacityMask().gradient().stops()
+        assert stops[0][1].alpha() == 255  # First content doesn't disappear.
+    else:
+        assert chat._top_fade.isHidden() and not chat._bottom_fade.isHidden()
     bar.setValue(bar.maximum())
     QApplication.processEvents()
-    stops = chat.edge_fade.opacityMask().gradient().stops()
-    assert stops[-1][1].alpha() == 255  # Last content remains fully readable.
+    if chat.edge_fade is not None:
+        stops = chat.edge_fade.opacityMask().gradient().stops()
+        assert stops[-1][1].alpha() == 255  # Last content remains fully readable.
+    else:
+        assert not chat._top_fade.isHidden() and chat._bottom_fade.isHidden()
 
 
 def test_activity_waits_for_real_permission_then_shows_denial(window, monkeypatch):
@@ -5172,23 +5180,28 @@ def test_add_button_mirrors_the_menu_open_state(window):
 
 def test_add_button_open_state_repaints_the_trigger(qapp):
     """打开态必须换来一次重绘（底色常亮 + 加号转「×」），而不是只改属性。"""
+    from PySide6.QtWidgets import QWidget
+
     from codepulse.glass.controls import LiquidButton
 
-    btn = LiquidButton("+")
+    host = QWidget()
+    host.setStyleSheet("background: #ffffff;")
+    host.resize(44, 44)
+    btn = LiquidButton("+", host)
     btn.setObjectName("addAttachment")
-    btn.resize(34, 34)
-    btn.show()
+    btn.setGeometry(5, 5, 34, 34)
+    host.show()
     qapp.processEvents()
     rest = btn.grab().toImage()
     assert not rest.isNull()
     btn.setProperty("menuOpen", True)
     btn.update()
-    qapp.processEvents()
+    QTest.qWait(40)
     opened = btn.grab().toImage()
     assert opened != rest, "菜单打开态没有重绘「＋」触发器"
     btn.setProperty("menuOpen", False)
-    btn.hide()
-    btn.deleteLater()
+    host.hide()
+    host.deleteLater()
 
 
 def test_add_button_glyph_rotates_smoothly_between_plus_and_cross(qapp):

@@ -184,3 +184,52 @@ def test_rounded_paint_surface_keeps_all_four_edges_on_clipped_odd_widget_at_150
     assert image.pixelColor(x_end, my) == BORDER
     assert image.pixelColor(mx, 1) == FILL
     assert image.pixelColor(mx, y_end - 1) == FILL
+
+
+def test_image_card_corner_has_no_light_seam_inside_the_hairline(qapp, monkeypatch):
+    """图片卡四角：发丝边和图片裁切不许各留一条半透明的边叠成灰圈。
+
+    150%/200% 下描边只有 1 物理像素。若描边画在图片之后、图片又裁在同一条
+    半径上，两条抗锯齿边会互相透出页面底色——直边是一格干净的线，四角却是
+    一圈发亮的接缝（用户截图里的"四角很模糊"）。修法是描边先铺、图片裁进
+    边内一格：圆弧上只剩"页面→描边→图片"这一条单调过渡。
+    """
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QPixmap
+
+    from codepulse.desktop.chat.desktop_chat_widgets import ImageThumbnail
+
+    ratio = 1.5
+    # `QWidget.render()` 在离屏环境里给画笔的是 1.0 的设备比，只有变换是 1.5；
+    # 这里把主题取的比例钉成 1.5，让几何和真实 150% 屏一致。
+    monkeypatch.setattr(theme, "_device_ratio", lambda painter: ratio)
+
+    ink = QColor("#101010")
+    pixmap = QPixmap(160, 160)
+    pixmap.fill(ink)
+    thumb = ImageThumbnail(pixmap)
+    thumb.resize(ImageThumbnail.SIZE, ImageThumbnail.SIZE)
+
+    image = QImage(int(ImageThumbnail.SIZE * ratio), int(ImageThumbnail.SIZE * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(QColor("#ffffff"))     # 与浅色档对话区同色，接缝漏底时最显眼
+    with QPainter(image) as painter:
+        thumb.render(painter, QPoint(0, 0))
+
+    border = theme.token_color("border")
+    middle = image.height() // 2
+    assert image.pixelColor(0, middle) == border, "直边最外一格必须是整格边线"
+    assert image.pixelColor(1, middle) == ink, "线内侧紧接着就是图片，不许夹一条灰缝"
+
+    # 沿角上第一行往里扫：亮带只能是一整段，紧接着就是图片。旧写法里描边环和
+    # 裁切边各自半透明，接缝处会凹下去一格再弹回来——那就是肉眼看到的灰圈。
+    def luminance(x):
+        color = image.pixelColor(x, 1)
+        return (color.red() + color.green() + color.blue()) // 3
+
+    lit = [x for x in range(image.width() // 2) if luminance(x) >= 210]
+    assert lit, "角上必须能扫到描边"
+    assert lit == list(range(lit[0], lit[-1] + 1)), (
+        f"四角描边与图片之间出现了第二段亮带：{[(x, luminance(x)) for x in range(lit[0], lit[-1] + 1)]}"
+    )

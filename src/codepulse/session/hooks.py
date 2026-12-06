@@ -4,20 +4,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from typing import Any, Iterable
 
 from ..hook import DispatchResult
 
 
 @dataclass(frozen=True)
 class HookBinding:
-    engine: object
-    runtime: object
+    engine: Any
+    runtime: Any
 
-    async def dispatch(self, event, payload):
+    async def dispatch(self, event: Any, payload: dict[str, Any]) -> DispatchResult:
         if self.engine is None:
             return DispatchResult()
         try:
-            result = await self.engine.dispatch(event, payload)
+            result: DispatchResult = await self.engine.dispatch(event, payload)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -27,6 +28,6 @@ class HookBinding:
             self.runtime.append_reminders(result.injected_prompts)
         return result
 
-    async def chain(self, steps):
+    async def chain(self, steps: Iterable[tuple[Any, dict[str, Any]]]) -> None:
         for event, payload in steps:
             await self.dispatch(event, payload)

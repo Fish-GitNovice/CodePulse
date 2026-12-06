@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import logging
+from typing import Any, Awaitable, Callable
 
 _LOG = logging.getLogger(__name__)
 
@@ -12,21 +13,21 @@ _LOG = logging.getLogger(__name__)
 class ResourceLease:
     kind: str
     key: str
-    resource: object
+    resource: Any
     users: int = 0
     retired: bool = False
     closed: bool = False
 
 
 class ConnectionPool:
-    def __init__(self):
-        self._entries = []
-        self._current = {}
-        self._creation_locks = {}
+    def __init__(self) -> None:
+        self._entries: list[ResourceLease] = []
+        self._current: dict[str, ResourceLease] = {}
+        self._creation_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._lock = asyncio.Lock()
         self._closed = False
 
-    def _creation_lock(self, kind, key):
+    def _creation_lock(self, kind: str, key: str) -> asyncio.Lock:
         slot = (kind, key)
         lock = self._creation_locks.get(slot)
         if lock is None:
@@ -34,7 +35,14 @@ class ConnectionPool:
             self._creation_locks[slot] = lock
         return lock
 
-    async def acquire(self, kind, key, factory, *, reusable=None):
+    async def acquire(
+        self,
+        kind: str,
+        key: str,
+        factory: Callable[[], Awaitable[Any]],
+        *,
+        reusable: Callable[[Any], bool] | None = None,
+    ) -> ResourceLease:
         async with self._lock:
             if self._closed:
                 raise RuntimeError('Project connection pool is closed')
@@ -73,8 +81,8 @@ class ConnectionPool:
                     _LOG.debug("关闭已拒收连接池资源失败", exc_info=True)
                 raise RuntimeError('Project connection pool is closed')
 
-    async def release(self, leases, *, background_active=False):
-        obsolete = []
+    async def release(self, leases: list[ResourceLease] | tuple[ResourceLease, ...], *, background_active: bool = False) -> None:
+        obsolete: list[ResourceLease] = []
         async with self._lock:
             for entry in leases:
                 entry.users = max(0, entry.users - 1)
@@ -88,12 +96,12 @@ class ConnectionPool:
             await asyncio.gather(*(entry.resource.close() for entry in obsolete), return_exceptions=True)
 
     @staticmethod
-    async def _close(entry):
+    async def _close(entry: ResourceLease) -> None:
         if not entry.closed:
             entry.closed = True
             await entry.resource.close()
 
-    async def close(self):
+    async def close(self) -> None:
         async with self._lock:
             self._closed = True
             entries = [entry for entry in self._entries if not entry.closed]

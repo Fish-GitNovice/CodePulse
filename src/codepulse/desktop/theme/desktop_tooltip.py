@@ -39,6 +39,11 @@ Qt 默认把提示摆在**光标**附近，并且在"这一侧没地方了"时�
 * 没声明就按**锚点在窗口里的位置**推：下半部弹上方、上半部弹下方。判据是控件的
   位置而不是光标位置，所以同一组件每次都在同一侧。
 
+**气泡永远不许探出窗口。** 两个地方一起保证：宽度上限跟着窗口宽度走（窗口比
+`TIP_MAX_WIDTH` 还窄时按窗口收），位置再按窗口矩形夹一次。锚点认不出来时也一样
+——条目视图的提示事件落在 `viewport()` 上，早先没认这一层，锚点一空，Qt 就按光标
+摆、宽度也不收，长路径直接顶出窗口右边（用户截图里那条 `…\\spaces\\1\\plan.json`）。
+
 本模块只管**原生提示**（`QToolTip`）。需要富内容（图标、多行布局）的悬停卡走
 `desktop_popup.HoverCard`，两者共用同一个 `anchored_position()` 定位规则——这就是
 "其他组件也采用同样的固定定位方式"。
@@ -48,7 +53,7 @@ import weakref
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QPainter, QPalette, QTextLayout, QTextOption
-from PySide6.QtWidgets import QApplication, QLabel, QTabBar, QToolTip, QWidget
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QLabel, QTabBar, QToolTip, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
@@ -348,6 +353,21 @@ def _custom_anchor_rect(anchor: QWidget, pos: QPoint | None) -> QRect | None:
     return content()
 
 
+def _item_view_of(widget: QWidget | None) -> QAbstractItemView | None:
+    """`widget` 若是某个条目视图的 viewport，返回那个视图。
+
+    QListWidget / QTreeView / QTableView 把**条目的**提示事件发给 `viewport()`，
+    不是发给视图自己（`QAbstractItemView::viewportEvent` 才认识 `indexAt`）。早先
+    只认 `itemAt` 这层，viewport 上既没有 `itemAt` 也没有 `toolTip()`，于是被当成
+    "没有提示"直接丢弃：锚点丢了 → 气泡既没按行定位、也没按窗口宽度收窄，Qt 按
+    光标一摆，长路径就顶出窗口右边（用户截图里那条 `…\\spaces\\1\\plan.json`）。
+    """
+    parent = widget.parentWidget() if widget is not None else None
+    if isinstance(parent, QAbstractItemView) and widget is parent.viewport():
+        return parent
+    return None
+
+
 def _web_engine_view(widget: QWidget | None) -> QWidget | None:
     """Return the enclosing `QWebEngineView` for `widget` or its render host."""
     current = widget
@@ -378,6 +398,16 @@ def anchor_rect(anchor: QWidget, pos: QPoint | None = None) -> QRect:
     rect = _custom_anchor_rect(anchor, pos)
     if rect is not None and not rect.isEmpty():
         return QRect(anchor.mapToGlobal(rect.topLeft()), rect.size())
+    if isinstance(anchor, QAbstractItemView) and pos is not None:
+        # 条目视图：锚到**鼠标下那一行**，而不是整块列表。行只露一半时裁到
+        # viewport 内，避免气泡被半行推到列表外面去。
+        index = anchor.indexAt(pos)
+        if index.isValid():
+            viewport = anchor.viewport()
+            visible = QRect(0, 0, viewport.width(), viewport.height())
+            row = anchor.visualRect(index).intersected(visible)
+            if not row.isEmpty():
+                return QRect(viewport.mapToGlobal(row.topLeft()), row.size())
     if isinstance(anchor, QTabBar) and pos is not None:
         index = anchor.tabAt(pos)
         if 0 <= index < anchor.count():
@@ -418,6 +448,36 @@ def window_bounds(anchor: QWidget) -> QRect | None:
     return bounds
 
 
+def _tip_bounds(anchor: QWidget | None, window_ref=None) -> QRect | None:
+    """提示气泡允许摆在哪：锚点所在窗口 → 触发提示的窗口 → 光标所在屏幕。
+
+    **一定要有一条能兜住的退路**：锚点没认出来时（Qt 自己弹的提示、条目视图的
+    viewport、触发控件在提示弹出前被换掉），`window_bounds` 无从算起，早先这里
+    直接返回 None，宽度上限就只剩 `TIP_MAX_WIDTH`——窗口比它窄时气泡必然顶出
+    右边界。用户截图里那条长路径就是这么越界的。
+    """
+    if anchor is not None:
+        try:
+            bounds = window_bounds(anchor)
+        except RuntimeError:
+            bounds = None
+        if bounds is not None:
+            return bounds
+    window = window_ref() if window_ref is not None else None
+    if window is None:
+        # 程序化 `QToolTip.showText()`（没有经过 ToolTip 事件）时连触发窗口都
+        # 没有；退到当前活动窗口，总比直接落到屏幕上宽。
+        window = QApplication.activeWindow()
+    if window is not None:
+        try:
+            if window.isVisible() and window.width() > 0 and window.height() > 0:
+                return QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
+        except RuntimeError:
+            pass
+    screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+    return screen.availableGeometry() if screen is not None else None
+
+
 def preferred_side(anchor: QWidget, pos: QPoint | None = None) -> str:
     """这个控件的提示固定在哪一侧。
 
@@ -447,6 +507,15 @@ def preferred_side(anchor: QWidget, pos: QPoint | None = None) -> str:
         local_pos = _web_engine_local_pos(anchor, pos)
         cursor_y = anchor.mapTo(view, local_pos).y()
         return "above" if cursor_y > view.height() / 2 else "below"
+    if isinstance(anchor, QAbstractItemView) and pos is not None:
+        # 条目视图按**悬停那一行**判上下：整块列表可能横跨窗口中线，用列表
+        # 自己的中心判会让上半部的行也弹到上方去。
+        index = anchor.indexAt(pos)
+        if index.isValid():
+            row = anchor.visualRect(index)
+            if not row.isEmpty():
+                middle = anchor.viewport().mapTo(window, row.center()).y()
+                return "above" if middle > window.height() / 2 else "below"
     # 竖长条：宽不到高的三分之一。分隔条把手是最典型的一个（宽 4、高等于整窗）。
     if anchor.height() >= anchor.width() * 3:
         middle_x = anchor.mapTo(window, QPoint(anchor.width() // 2, 0)).x()
@@ -476,6 +545,9 @@ class _TooltipStyle(QObject):
         # 这里已经记好了。局部坐标用于 `QTabBar` 这类一控件多子项的锚点细分。
         self._anchor = None
         self._anchor_pos = None
+        # 触发提示的窗口：锚点认不出来时用它兜住气泡的摆放范围。弱引用，
+        # 提示窗比窗口活得久也不会把旧窗口钉在内存里。
+        self._tip_window = None
         self._active_tip = None
         self._fitting = False
         self._hooked_tips = weakref.WeakSet()
@@ -492,6 +564,33 @@ class _TooltipStyle(QObject):
         if kind not in _TIP_WATCH_EVENTS or not isinstance(watched, QWidget):
             return False
         if kind == QEvent.Type.ToolTip:
+            try:
+                self._tip_window = weakref.ref(watched.window())
+            except RuntimeError:
+                self._tip_window = None
+            view = _item_view_of(watched)
+            if view is None and isinstance(watched, QAbstractItemView):
+                # 视图自己挂了 tooltip（而不是条目）时也会走到这里。
+                view = watched
+            if view is not None:
+                # 条目视图把条目的提示事件发给 viewport。认下这一层，锚点才是
+                # "鼠标下那一行"；否则 Qt 会按光标摆，长路径直接顶出窗口。
+                # 坐标统一换成 viewport 系：`indexAt` / `visualRect` 都按它算。
+                pos = QPoint(event.pos()) if hasattr(event, "pos") else None
+                local = view.viewport().mapFrom(watched, pos) if pos is not None else None
+                index = view.indexAt(local) if local is not None else None
+                has_tip = bool(watched.toolTip())
+                if not has_tip and index is not None and index.isValid():
+                    has_tip = bool(view.model().data(index, Qt.ItemDataRole.ToolTipRole))
+                if has_tip:
+                    self._anchor = view
+                    self._anchor_pos = local
+                    if self._active_tip is not None or QToolTip.isVisible():
+                        QTimer.singleShot(0, self, self._reposition_active_tip)
+                    return False
+                # 条目没有提示：把上一条收掉，别让它挂在空处。
+                self.hide_active()
+                return False
             if not watched.toolTip() and not hasattr(watched, "tabToolTip") and not hasattr(watched, "itemAt"):
                 self.hide_active()
                 return False
@@ -581,11 +680,14 @@ class _TooltipStyle(QObject):
                 tip.setProperty("_codepulseTipSource", source)
             limit = ui_px(TIP_MAX_WIDTH)
             try:
-                bounds = window_bounds(self._anchor) if self._anchor is not None else None
+                bounds = _tip_bounds(self._anchor, self._tip_window)
             except RuntimeError:
                 bounds = None
             if bounds is not None:
-                limit = min(limit, max(32, bounds.width() - 2 * TIP_GAP))
+                # 窗口比 TIP_MAX_WIDTH 还窄时，上限必须跟着窗口走——否则气泡
+                # 再"摆得对"也会从右边探出去。至少留 1px，不设下限：
+                # 窗口真窄到 20px 时，宁可竖排也不越界。
+                limit = min(limit, max(1, bounds.width() - 2 * TIP_GAP))
             margins = tip.contentsMargins()
             inner_width = max(1, limit - margins.left() - margins.right() - 4)
             display = wrap_tip_text(source, tip.font(), inner_width, max_lines=TIP_MAX_LINES)
@@ -620,16 +722,33 @@ class _TooltipStyle(QObject):
             return
         self._place(tip)
 
+    @staticmethod
+    def _clamp_into(tip: QWidget, bounds: QRect) -> None:
+        """把气泡整体收进 *bounds*；已经在内就一个像素都不动。
+
+        没有锚点可算时（Qt 自己弹的提示、触发控件已被换掉），这是最后一道
+        保险：宁可位置不完美，也不许探到窗口外面去。
+        """
+        x = max(bounds.left(), min(tip.x(), bounds.left() + max(0, bounds.width() - tip.width())))
+        y = max(bounds.top(), min(tip.y(), bounds.top() + max(0, bounds.height() - tip.height())))
+        target = QPoint(int(x), int(y))
+        if tip.pos() != target:
+            tip.move(target)
+
     def _place(self, tip: QWidget) -> None:
-        """按锚点把提示摆到固定的一侧。锚点已销毁/不可见时什么都不做。"""
+        """按锚点把提示摆到固定的一侧；锚点不可用时至少收进窗口内。"""
         anchor = self._anchor
+        try:
+            bounds = _tip_bounds(anchor, self._tip_window)
+        except RuntimeError:
+            bounds = None
+        if bounds is None:
+            return
         if anchor is None:
+            self._clamp_into(tip, bounds)
             return
         try:
             if not anchor.isVisible():
-                return
-            bounds = window_bounds(anchor)
-            if bounds is None:
                 return
             position = anchored_position(tip.size(), anchor_rect(anchor, self._anchor_pos),
                                          preferred_side(anchor, self._anchor_pos),
@@ -638,6 +757,7 @@ class _TooltipStyle(QObject):
             # 锚点或提示窗的 C++ 对象已经析构（列表刷新把行换掉了是常见原因）。
             self._anchor = None
             self._anchor_pos = None
+            self._clamp_into(tip, bounds)
             return
         if tip.pos() != position:
             tip.move(position)

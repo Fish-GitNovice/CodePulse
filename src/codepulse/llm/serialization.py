@@ -12,6 +12,7 @@ import json
 import hashlib
 from collections import Counter
 from dataclasses import replace
+from typing import Any
 
 from . import ImageBlock, Message, ToolResultBlock
 
@@ -126,7 +127,7 @@ def _user_text(message: Message) -> str:
     return text
 
 
-def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinking: bool = False) -> list[dict]:
+def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinking: bool = False) -> list[dict[str, Any]]:
     """Anthropic Messages API 格式。
 
     - assistant 按 thinking → text → tool_use 顺序组装（协议规定的块顺序），
@@ -138,14 +139,14 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
     合并示例：[user "a", user "b"] → [{"role": "user", "content": "a\\nb"}]
     （API 本来也能自动合并相邻同角色，但客户端主动合并省 token、好调试。）
     """
-    result: list[dict] = []
+    result: list[dict[str, Any]] = []
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant":
             has_text = bool(m.content and m.content.strip())
             if not has_text and not m.tool_uses:
                 continue
-            blocks: list[dict] = []
+            blocks: list[dict[str, Any]] = []
             for tb in m.thinking_blocks:
                 # Other providers' reasoning has no Anthropic signature. A
                 # model switch must not send unverifiable thinking to Claude.
@@ -182,28 +183,28 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
         has_user_text = bool(text and text.strip())
         if m.tool_results:
             # 带 tool_result 的 user 消息：content 必须是 block 列表
-            content: list[dict] | str = []
+            result_blocks: list[dict[str, Any]] = []
             for tr in m.tool_results:
-                payload: str | list[dict] = tr.content
+                payload: str | list[dict[str, Any]] = tr.content
                 if tr.image is not None:
                     payload = [
                         {"type": "text", "text": tr.content},
                         {"type": "image", "source": {"type": "base64", "media_type": tr.image.media_type, "data": tr.image.data}},
                     ]
-                content.append({"type": "tool_result", "tool_use_id": tr.tool_use_id, "content": payload, "is_error": tr.is_error})
+                result_blocks.append({"type": "tool_result", "tool_use_id": tr.tool_use_id, "content": payload, "is_error": tr.is_error})
             if has_user_text:
-                content.append({"type": "text", "text": text})
-            content.extend(
+                result_blocks.append({"type": "text", "text": text})
+            result_blocks.extend(
                 {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
                 for image in m.images
             )
-            result.append({"role": "user", "content": content})
+            result.append({"role": "user", "content": result_blocks})
         elif m.images:
-            content = ([{"type": "text", "text": text}] if has_user_text else []) + [
+            img_blocks: list[dict[str, Any]] = ([{"type": "text", "text": text}] if has_user_text else []) + [
                 {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
                 for image in m.images
             ]
-            result.append({"role": "user", "content": content})
+            result.append({"role": "user", "content": img_blocks})
         elif not has_user_text:
             continue
         elif (
@@ -218,14 +219,14 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
     return result
 
 
-def build_openai_input(messages: list[Message]) -> list[dict]:
+def build_openai_input(messages: list[Message]) -> list[dict[str, Any]]:
     """OpenAI Responses API 的扁平 input 结构。
 
     与 Chat Completions 的嵌套式不同，Responses 里 function_call 与
     function_call_output 是**独立 item**，不嵌套在消息里；
     工具参数序列化为 JSON 字符串（协议要求）。thinking 块不发给 Responses API。
     """
-    result: list[dict] = []
+    result: list[dict[str, Any]] = []
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant" and m.response_items:
@@ -238,7 +239,7 @@ def build_openai_input(messages: list[Message]) -> list[dict]:
         if m.role == "user":
             # 先吐工具结果，再吐文本——顺序与执行时间线一致
             for tr in m.tool_results:
-                output: str | list[dict] = tr.content
+                output: str | list[dict[str, Any]] = tr.content
                 if tr.image is not None:
                     output = [
                         {"type": "input_text", "text": tr.content},
@@ -269,7 +270,7 @@ def build_openai_input(messages: list[Message]) -> list[dict]:
     return result
 
 
-def build_chat_completion_messages(messages: list[Message], *, include_reasoning: bool = False) -> list[dict]:
+def build_chat_completion_messages(messages: list[Message], *, include_reasoning: bool = False) -> list[dict[str, Any]]:
     """OpenAI Chat Completions 格式（各类兼容端点的通用方言）。
 
     - 工具调用嵌在 assistant 消息的 tool_calls 列表里，参数为 JSON 字符串；
@@ -277,7 +278,7 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
     - thinking 默认跳过；DeepSeek 工具请求可显式回传 reasoning_content；
     - 不需要合并连续同角色消息（该协议不要求严格交替）。
     """
-    result: list[dict] = []
+    result: list[dict[str, Any]] = []
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant":
@@ -285,7 +286,7 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
             if not has_text and not m.tool_uses:
                 continue
             # content 允许为 None：只有 tool_calls 的消息某些端点拒绝空串
-            msg: dict = {"role": "assistant", "content": m.content if has_text else None}
+            msg: dict[str, Any] = {"role": "assistant", "content": m.content if has_text else None}
             if include_reasoning:
                 msg["reasoning_content"] = "".join(block.thinking for block in m.thinking_blocks)
             if m.tool_uses:
@@ -313,7 +314,7 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
             # All tool call IDs must be answered before introducing a new user image.
             # Group parallel tool images into one labeled user message with filenames so
             # vision models (e.g. DeepSeek/DashScope) never confuse desktop/mobile/reference shots.
-            tool_image_parts: list[dict] = []
+            tool_image_parts: list[dict[str, Any]] = []
             for tr in m.tool_results:
                 if tr.image is not None:
                     label = (
@@ -325,22 +326,22 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
             if tool_image_parts:
                 result.append({"role": "user", "content": tool_image_parts})
             if m.images:
-                content = ([{"type": "text", "text": text}] if has_user_text else []) + [
+                img_content: list[dict[str, Any]] = ([{"type": "text", "text": text}] if has_user_text else []) + [
                     {"type": "image_url", "image_url": {"url": _data_url(image)}} for image in m.images
                 ]
-                result.append({"role": "user", "content": content})
+                result.append({"role": "user", "content": img_content})
             elif has_user_text:
                 result.append({"role": "user", "content": text})
         else:
             has_user_text = bool(text and text.strip())
             if not has_user_text and not m.images:
                 continue
-            content = text
+            user_content: str | list[dict[str, Any]] = text
             if m.images:
-                content = ([{"type": "text", "text": text}] if has_user_text else []) + [
+                user_content = ([{"type": "text", "text": text}] if has_user_text else []) + [
                     {"type": "image_url", "image_url": {"url": _data_url(image)}} for image in m.images
                 ]
-            result.append({"role": "user", "content": content})
+            result.append({"role": "user", "content": user_content})
     return result
 
 

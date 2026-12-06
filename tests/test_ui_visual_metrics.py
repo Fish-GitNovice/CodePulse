@@ -909,3 +909,162 @@ def test_ui_test_passes_responsive_fullscreen_svg_with_resize_listener(tmp_path)
         report = run_plan(url, _default_smoke_plan(), tmp_path / 'out-good')
     mobile_checks = report['viewports'][1]['checks']
     assert any(c['name'] == '动态拉高视口后主画布仍完整铺满' and c['passed'] for c in mobile_checks)
+
+
+def test_vector_structure_gate_catches_cylinder_splicing_without_false_positives():
+    from codepulse.ui_metrics import vector_failure
+
+    base_vec = {'has_viewbox': True, 'content_fill': 0.6}
+    # 1. Cylinder/wire-spliced figure fails even if it sneaks in a blur filter and 2 gradients.
+    cylinder = {
+        **base_vec, 'primitive_count': 24, 'rendered_primitives': 24, 'in_viewbox_primitives': 24,
+        'stroke_only': 18, 'thick_stroke_only': 18, 'filled_shapes': 4,
+        'gradient_count': 2, 'texture_layers': 1, 'text_count': 0,
+    }
+    err = vector_failure(cylinder)
+    assert err and '线框/圆柱拼接' in err
+
+    # 2. Explicit figure mode, capsule round-cap strokes, or flat primitive-stacking trigger the gate.
+    borderline_figure = {
+        **base_vec, 'figure': True, 'primitive_count': 20, 'rendered_primitives': 20,
+        'in_viewbox_primitives': 20, 'stroke_only': 8, 'thick_stroke_only': 6,
+        'filled_shapes': 14, 'text_count': 0,
+    }
+    assert vector_failure(borderline_figure)
+    round_cap_scene = {
+        **base_vec, 'primitive_count': 28, 'rendered_primitives': 28,
+        'in_viewbox_primitives': 28, 'stroke_only': 6, 'thick_stroke_only': 6,
+        'round_cap_strokes': 6, 'filled_shapes': 20, 'text_count': 0,
+    }
+    assert vector_failure(round_cap_scene)
+    primitive_stack = {
+        **base_vec, 'figure': True, 'primitive_count': 14, 'rendered_primitives': 14,
+        'in_viewbox_primitives': 14, 'stroke_only': 0, 'thick_stroke_only': 0,
+        'filled_shapes': 12, 'curved_paths': 0, 'simple_primitives': 12,
+        'gradient_count': 0, 'texture_layers': 0, 'text_count': 0,
+    }
+    stack_err = vector_failure(primitive_stack)
+    assert stack_err and '基础几何' in stack_err
+
+    # 3. Closed-contour illustration with thin 1.5px detail lines and a few thick bike tubes passes.
+    good_illustration = {
+        **base_vec, 'figure': True, 'primitive_count': 46, 'rendered_primitives': 46,
+        'in_viewbox_primitives': 46, 'stroke_only': 18, 'thick_stroke_only': 4,
+        'filled_shapes': 28, 'curved_paths': 12, 'simple_primitives': 6,
+        'unique_fills': 6, 'gradient_count': 3, 'texture_layers': 0, 'text_count': 0,
+    }
+    assert vector_failure(good_illustration) is None
+
+    # 4. Clean flat-shaded illustration (0 gradients, 0 filters) passes without warnings.
+    flat_verdict = judge({
+        'contrast': 0.5, 'saturation': 0.3, 'dark_ratio': 0.0, 'bright_ratio': 0.0,
+        'luma_p5': 0.2, 'luma_p95': 0.8, 'sharpness': 0.1,
+        'vector': {
+            **base_vec, 'figure': True, 'primitive_count': 18, 'rendered_primitives': 18,
+            'in_viewbox_primitives': 18, 'stroke_only': 3, 'thick_stroke_only': 1,
+            'filled_shapes': 15, 'curved_paths': 8, 'simple_primitives': 4,
+            'unique_fills': 5, 'gradient_count': 0, 'texture_layers': 0, 'text_count': 0,
+        },
+    })
+    assert flat_verdict['passed'] and not flat_verdict['warnings']
+
+    # 5. Labeled charts / diagrams are not misclassified as cylinder illustrations.
+    chart = {
+        **base_vec, 'primitive_count': 22, 'rendered_primitives': 22, 'in_viewbox_primitives': 22,
+        'stroke_only': 18, 'thick_stroke_only': 10, 'filled_shapes': 4, 'text_count': 10,
+    }
+    assert vector_failure(chart) is None
+
+
+def test_ui_test_browser_blocks_cylinder_svg_and_passes_closed_contour_and_chart(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    # 1. Cylinder-spliced SVG (12 thick round-cap stroke limbs + dummy blur filter) must fail.
+    cylinder_html = tmp_path / 'cylinder.html'
+    limbs = ''.join(
+        f'<path d="M{180 + i * 35} 180 L{210 + i * 35} 420" fill="none" stroke="#264653" stroke-width="14" stroke-linecap="round"/>'
+        for i in range(12)
+    )
+    cylinder_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<defs><filter id="blur"><feGaussianBlur stdDeviation="2"/></filter></defs>'
+        '<rect x="0" y="0" width="800" height="600" fill="#e9f1f7"/>'
+        '<ellipse cx="400" cy="480" rx="180" ry="20" fill="#99aab5" filter="url(#blur)"/>'
+        + limbs + '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(cylinder_html) as url:
+        with pytest.raises(AssertionError, match='线框/圆柱拼接'):
+            run_plan(url, _default_smoke_plan(), tmp_path / 'out-cylinder')
+
+    # 2. Proper closed-contour illustration with gradients, shading layers, and thin detail lines passes.
+    good_html = tmp_path / 'closed_figure.html'
+    details = ''.join(
+        f'<line x1="{280 + i * 16}" y1="280" x2="{295 + i * 16}" y2="305" stroke="#1d3557" stroke-width="1.5"/>'
+        for i in range(10)
+    )
+    good_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<defs><linearGradient id="bodyG" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="#fff8ef"/><stop offset="100%" stop-color="#d8cbb8"/></linearGradient></defs>'
+        '<rect x="0" y="0" width="800" height="420" fill="#8ecae6"/>'
+        '<rect x="0" y="420" width="800" height="180" fill="#457b9d"/>'
+        '<path d="M240,340 C260,210 420,200 460,320 C420,390 290,395 240,340 Z" fill="url(#bodyG)"/>'
+        '<path d="M270,320 C310,255 395,255 430,325 C390,355 305,355 270,320 Z" fill="#b8a99a"/>'
+        '<path d="M430,245 C470,220 515,245 505,295 C470,305 440,285 430,245 Z" fill="#f4a261"/>'
+        '<path d="M500,260 L610,285 C580,320 520,325 495,295 Z" fill="#e76f51"/>'
+        '<circle cx="290" cy="420" r="48" fill="none" stroke="#1d3557" stroke-width="8"/>'
+        '<circle cx="490" cy="420" r="48" fill="none" stroke="#1d3557" stroke-width="8"/>'
+        + details + '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(good_html) as url:
+        report = run_plan(url, {**_default_smoke_plan(), 'figure': True}, tmp_path / 'out-good-fig')
+    vec = next(c for c in report['viewports'][0]['checks'] if c['kind'] == 'visual')['metrics']['vector']
+    assert vec['figure'] is True
+    assert vec['thick_stroke_only'] == 2
+    assert vec['filled_shapes'] >= 4
+    assert vec['curved_paths'] >= 4
+    assert vec['gradient_count'] == 1
+
+    # 2b. Solid primitive-stacking (12 ellipses/rects with 0 Bezier curves and 0 gradients) fails in figure mode.
+    capsule_html = tmp_path / 'capsule_figure.html'
+    capsules = ''.join(
+        f'<rect x="{180 + (i % 4) * 90}" y="{140 + (i // 4) * 100}" width="44" height="86" rx="22" fill="#e76f51"/>'
+        for i in range(12)
+    )
+    capsule_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<rect x="0" y="0" width="800" height="600" fill="#f1faee"/>'
+        + capsules + '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(capsule_html) as url:
+        with pytest.raises(AssertionError, match='基础几何'):
+            run_plan(url, {**_default_smoke_plan(), 'figure': True}, tmp_path / 'out-capsule')
+
+    # 3. Labeled line chart with strokes and text labels passes without false failure.
+    chart_html = tmp_path / 'chart.html'
+    grid_and_labels = ''.join(
+        f'<line x1="80" y1="{140 + i * 60}" x2="720" y2="{140 + i * 60}" stroke="#334155" stroke-width="2"/>'
+        f'<text x="32" y="{145 + i * 60}" font-size="14" fill="#e2e8f0">{100 - i * 15}</text>'
+        for i in range(6)
+    )
+    series = ''.join(
+        f'<path d="M80 {420 - i * 35} L240 {330 - i * 24} L420 {280 + i * 12} L720 {170 + i * 14}" fill="none" stroke="#38bdf8" stroke-width="6"/>'
+        for i in range(6)
+    )
+    chart_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<rect x="0" y="0" width="800" height="600" fill="#0f172a"/>'
+        '<rect x="64" y="108" width="672" height="392" fill="#f8fafc" rx="12"/>'
+        + grid_and_labels + series + '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(chart_html) as url:
+        chart_report = run_plan(url, _default_smoke_plan(), tmp_path / 'out-chart')
+    assert all(c['passed'] for c in chart_report['viewports'][0]['checks'])

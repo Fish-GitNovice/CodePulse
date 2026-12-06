@@ -107,7 +107,7 @@ _CANVAS_FACTS = '''() => {
 }'''
 
 
-_VECTOR_FACTS = '''() => {
+_VECTOR_FACTS = r'''() => {
     const NON_RENDERED = 'defs,clipPath,mask,pattern,symbol,marker';
     const LEAF_SELECTOR = 'path,circle,ellipse,rect,polygon,polyline,line';
     const SHAPE_SELECTOR = LEAF_SELECTOR + ',use';
@@ -191,6 +191,43 @@ _VECTOR_FACTS = '''() => {
         if (rootCtm) rootCtmInv = rootCtm.inverse();
     } catch (e) {}
     let collapsed = 0, collapsedExpanded = 0, renderedCount = 0, inViewboxCount = 0, expandedRendered = 0;
+    let strokeOnly = 0, thickStrokeOnly = 0, roundCapThick = 0, filledShapes = 0;
+    let curvedPaths = 0, simplePrimitives = 0;
+    const fillColors = new Set();
+    const ctmScale = (hasVb && rect.width > 0 && rect.height > 0)
+        ? Math.min(rect.width / vb.width, rect.height / vb.height) : 1;
+    const vbMinSide = hasVb ? Math.min(vb.width, vb.height) : 0;
+    const isVisiblePaint = (paint, opacityStr) => (
+        Boolean(paint) && paint !== 'none' && paint !== 'transparent'
+        && !/^rgba\([^)]+,\s*0(?:\.0+)?\)$/.test(paint)
+        && parseFloat(opacityStr || '1') > 0
+    );
+    const resolveStyleLeaves = (node, depth, seen) => {
+        if (!node || depth > 4) return [];
+        const tag = (node.tagName || '').toLowerCase();
+        if (tag === 'use') {
+            const href = node.getAttribute('href') || node.getAttribute('xlink:href') || '';
+            if (href.startsWith('#') && !seen.has(href)) {
+                const ref = best.ownerDocument.getElementById(href.slice(1));
+                if (ref) {
+                    const nextSeen = new Set(seen);
+                    nextSeen.add(href);
+                    return resolveStyleLeaves(ref, depth + 1, nextSeen).map(item => ({
+                        el: item.el,
+                        host: item.host || node,
+                    }));
+                }
+            }
+            return [];
+        }
+        if (node.matches && node.matches(LEAF_SELECTOR)) return [{el: node, host: null}];
+        const leaves = [];
+        for (const child of node.children || []) {
+            if (child.matches && child.matches(NON_RENDERED)) continue;
+            leaves.push(...resolveStyleLeaves(child, depth + 1, seen));
+        }
+        return leaves;
+    };
     const severeClips = [];
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const node of shapes) {
@@ -225,10 +262,11 @@ _VECTOR_FACTS = '''() => {
                     if (q.y > y1) y1 = q.y;
                 }
             }
+            let intersects = false;
             if (hasVb) {
                 const ix0 = Math.max(x0, vb.x), iy0 = Math.max(y0, vb.y);
                 const ix1 = Math.min(x1, vb.x + vb.width), iy1 = Math.min(y1, vb.y + vb.height);
-                const intersects = (ix1 > ix0 || (x1 === x0 && ix1 >= ix0)) && (iy1 > iy0 || (y1 === y0 && iy1 >= iy0));
+                intersects = (ix1 > ix0 || (x1 === x0 && ix1 >= ix0)) && (iy1 > iy0 || (y1 === y0 && iy1 >= iy0));
                 if (intersects) {
                     inViewboxCount++;
                     if (ix0 < minX) minX = ix0;
@@ -236,23 +274,70 @@ _VECTOR_FACTS = '''() => {
                     if (ix1 > maxX) maxX = ix1;
                     if (iy1 > maxY) maxY = iy1;
                 }
-                const isBackdrop = intersects && ((x1 - x0) >= vb.width * 0.85 || (y1 - y0) >= vb.height * 0.85);
-                if (!isBackdrop) {
-                    const tolX = vb.width * 0.12, tolY = vb.height * 0.12;
-                    const label = `${describeNode(node)}[${Math.round(x0)},${Math.round(y0)}..${Math.round(x1)},${Math.round(y1)}]`;
-                    if (x1 < vb.x - tolX || x0 > vb.x + vb.width + tolX
-                            || y1 < vb.y - tolY || y0 > vb.y + vb.height + tolY) {
-                        severeClips.push(`${label} 完全落出 viewBox`);
-                    } else if (x0 < vb.x - tolX || x1 > vb.x + vb.width + tolX
-                            || y0 < vb.y - tolY || y1 > vb.y + vb.height + tolY) {
-                        severeClips.push(`${label} 越出 viewBox 边界`);
-                    }
-                }
             } else {
                 if (x0 < minX) minX = x0;
                 if (y0 < minY) minY = y0;
                 if (x1 > maxX) maxX = x1;
                 if (y1 > maxY) maxY = y1;
+            }
+            const isBackdrop = hasVb && intersects && ((x1 - x0) >= vb.width * 0.85 || (y1 - y0) >= vb.height * 0.85);
+            for (const {el, host} of resolveStyleLeaves(node, 0, new Set())) {
+                const st = getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                let leafBackdrop = isBackdrop;
+                if (host && hasVb && intersects) {
+                    try {
+                        const lb = el.getBBox();
+                        leafBackdrop = lb.width >= vb.width * 0.85 || lb.height >= vb.height * 0.85;
+                    } catch (e) {}
+                }
+                const hst = host ? getComputedStyle(host) : null;
+                const fillPaint = (hst && !el.hasAttribute('fill') && hst.fill !== 'rgb(0, 0, 0)') ? hst.fill : st.fill;
+                const strokePaint = (hst && !el.hasAttribute('stroke') && hst.stroke !== 'none') ? hst.stroke : st.stroke;
+                const fillOpacity = (hst && !el.hasAttribute('fill-opacity') && st.fillOpacity === '1') ? hst.fillOpacity : st.fillOpacity;
+                const strokeOpacity = (hst && !el.hasAttribute('stroke-opacity') && st.strokeOpacity === '1') ? hst.strokeOpacity : st.strokeOpacity;
+                const strokeWidthRaw = (hst && !el.hasAttribute('stroke-width') && parseFloat(hst.strokeWidth) > 0)
+                    ? hst.strokeWidth : st.strokeWidth;
+                const strokeCap = (hst && !el.hasAttribute('stroke-linecap') && hst.strokeLinecap !== 'butt')
+                    ? hst.strokeLinecap : st.strokeLinecap;
+                const hasFill = isVisiblePaint(fillPaint, fillOpacity);
+                const hasStroke = isVisiblePaint(strokePaint, strokeOpacity);
+                const nonScaling = st.vectorEffect === 'non-scaling-stroke';
+                const strokeScale = nonScaling ? 1 : (ctmScale > 0 && isFinite(ctmScale) ? ctmScale : 1);
+                const swRaw = parseFloat(strokeWidthRaw) || 0;
+                const swPx = swRaw * strokeScale;
+                const isThickStroke = swPx >= 3 && (
+                    (hasVb && !nonScaling && vbMinSide > 0)
+                        ? (swRaw / vbMinSide >= 0.008)
+                        : (swPx >= 6)
+                );
+                if (hasStroke && swPx > 0 && !hasFill) {
+                    strokeOnly++;
+                    if (isThickStroke) {
+                        thickStrokeOnly++;
+                        if (strokeCap === 'round') roundCapThick++;
+                    }
+                } else if (hasFill && !leafBackdrop) {
+                    filledShapes++;
+                    fillColors.add(fillPaint);
+                    const leafTag = (el.tagName || '').toLowerCase();
+                    if (leafTag === 'path') {
+                        if (/[CcSsQqTtAa]/.test(el.getAttribute('d') || '')) curvedPaths++;
+                    } else if (leafTag === 'circle' || leafTag === 'ellipse' || leafTag === 'rect') {
+                        simplePrimitives++;
+                    }
+                }
+            }
+            if (hasVb && !isBackdrop) {
+                const tolX = vb.width * 0.12, tolY = vb.height * 0.12;
+                const label = `${describeNode(node)}[${Math.round(x0)},${Math.round(y0)}..${Math.round(x1)},${Math.round(y1)}]`;
+                if (x1 < vb.x - tolX || x0 > vb.x + vb.width + tolX
+                        || y1 < vb.y - tolY || y0 > vb.y + vb.height + tolY) {
+                    severeClips.push(`${label} 完全落出 viewBox`);
+                } else if (x0 < vb.x - tolX || x1 > vb.x + vb.width + tolX
+                        || y0 < vb.y - tolY || y1 > vb.y + vb.height + tolY) {
+                    severeClips.push(`${label} 越出 viewBox 边界`);
+                }
             }
         } catch (e) {}
     }
@@ -273,6 +358,8 @@ _VECTOR_FACTS = '''() => {
             if (ox > 4 && oy > 4) overlaps++;
         }
     }
+    const gradientCount = best.querySelectorAll('linearGradient, radialGradient').length;
+    const textureLayers = best.querySelectorAll('filter, mask').length;
     return {
         selector: uniqueSelector(best),
         has_viewbox: Boolean(hasVb),
@@ -285,6 +372,16 @@ _VECTOR_FACTS = '''() => {
         in_viewbox_primitives: hasVb ? inViewboxCount : renderedCount,
         collapsed_primitives: collapsedExpanded,
         collapsed_instances: collapsed,
+        stroke_only: strokeOnly,
+        thick_stroke_only: thickStrokeOnly,
+        round_cap_strokes: roundCapThick,
+        filled_shapes: filledShapes,
+        curved_paths: curvedPaths,
+        simple_primitives: simplePrimitives,
+        unique_fills: fillColors.size,
+        gradient_count: gradientCount,
+        texture_layers: textureLayers,
+        text_count: texts.length,
         content_fill: contentFill,
         severe_clips: severeClips.slice(0, 6),
         text_overlaps: overlaps,
@@ -397,6 +494,9 @@ def run_plan(url, plan, output):
     resize_check = plan.get('resize_check', True)
     if not isinstance(resize_check, bool):
         raise ValueError('resize_check 必须是布尔值')
+    figure_mode = plan.get('figure', False)
+    if not isinstance(figure_mode, bool):
+        raise ValueError('figure 必须是布尔值')
     ready_expr = plan.get('ready_expression')
     if ready_expr is not None and (not isinstance(ready_expr, str) or not ready_expr.strip()):
         raise ValueError('ready_expression 必须是非空 JS 表达式字符串')
@@ -602,6 +702,8 @@ def run_plan(url, plan, output):
                         if facts:
                             metrics['canvas'] = facts
                         if v_facts:
+                            if figure_mode:
+                                v_facts['figure'] = True
                             metrics['vector'] = v_facts
                         artwork_cap = next(
                             (c for c in captures if c.get('name') == '主图形区域'

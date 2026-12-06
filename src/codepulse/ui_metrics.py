@@ -3,13 +3,18 @@
 `ui_quality` 原有的断言只覆盖交互与布局——「点得开、没被裁切」。画面本身
 （灰平、白屏、糊）过去只能靠视觉模型主观判断，没有读图通道的环境因此静默免检。
 
-本模块只用 Pillow，给出一条与分辨率无关的判定链：
+本模块只用 Pillow 与浏览器 DOM 事实，给出分层、与分辨率无关的判定链（不参与主观审美评分）：
 
+**第一层（渲染存活与几何完整性）**：
 1. **空画面**：近黑/近白像素占比 ≥ 98.5% → 白屏、黑屏、还在加载。
 2. **灰平**：亮度 p95 - p5 < 0.18 → 渲染出来了但没有层次（低多边形场景最常见的失败）。
 3. **糊**：不靠像素统计猜，靠 ``canvas`` 后备缓冲与 CSS 尺寸的比例判
    （见 :func:`canvas_failure`）。这是「画布没跟设备像素比」的直接证据，
    比任何模糊度指标都准。
+4. **SVG 几何失效**：不可见、图元全坍缩 0×0、全落出 viewBox、占比 < 2.5%（见 :func:`vector_failure`）。
+
+**第二层（造型构造结构）**：
+- 在 :func:`vector_failure` 中统计 SVG 实际渲染图元的构造方式，拦截「用大量粗描边空心线段代替闭合轮廓体积」的线框/圆柱拼接草稿，同时避开折线图/星图等带文本标注的线条图与正常扁平风闭合矢量图。
 
 饱和度与高频能量只作参考项（:func:`judge` 的 warnings）：扁平设计本来就低饱和、
 低高频，用它们做硬闸门会误伤。
@@ -110,7 +115,7 @@ def canvas_failure(canvas) -> str | None:
 
 
 def vector_failure(vector) -> str | None:
-    """Detect broken SVG/vector illustration geometry from DOM bounding-box facts."""
+    """Detect broken SVG geometry and wire/cylinder-spliced illustration structure."""
     if not isinstance(vector, dict):
         return None
     if vector.get('invisible'):
@@ -129,6 +134,30 @@ def vector_failure(vector) -> str | None:
     fill = vector.get('content_fill')
     if isinstance(fill, (int, float)) and rendered >= 4 and 0 < fill < 0.025:
         return f'SVG 图形内容仅占据 viewBox 面积的 {fill:.1%}，坐标系与 viewBox 比例严重失调'
+    thick_strokes = vector.get('thick_stroke_only') or 0
+    round_caps = vector.get('round_cap_strokes') or 0
+    filled_shapes = vector.get('filled_shapes') or 0
+    texts = vector.get('text_count') or 0
+    figure_mode = bool(vector.get('figure'))
+    denom = max(1, rendered or total)
+    min_thick = 6 if figure_mode else 8
+    ratio_limit = 0.25 if figure_mode else 0.35
+    if (figure_mode or texts < 6) and (
+        (thick_strokes >= min_thick and (thick_strokes / denom >= ratio_limit or thick_strokes > filled_shapes))
+        or (round_caps >= 6 and round_caps / denom >= 0.20)
+    ):
+        return (f'SVG 主体大量使用粗描边空心线段（{thick_strokes}/{denom} 个，圆角胶囊 {round_caps} 个）拼装结构，'
+                '判定为线框/圆柱拼接；躯干、四肢、颈喙等体积部件应改用闭合轮廓填充（<path fill="...">）'
+                '配合明暗分层或渐变塑造，描边仅保留 1~2px 细节线或轮廓收边')
+    curved = vector.get('curved_paths')
+    simple = vector.get('simple_primitives') or 0
+    grads = vector.get('gradient_count') or 0
+    tex = vector.get('texture_layers') or 0
+    if (figure_mode and curved is not None and curved == 0 and simple >= 10
+            and filled_shapes > 0 and simple / filled_shapes >= 0.80
+            and grads == 0 and tex == 0):
+        return (f'角色/插画主体仅由 {simple} 个基础几何（circle/ellipse/rect）无曲线无渐变堆砌而成，'
+                '缺少有机轮廓与明暗层次；请改用带贝塞尔曲线的闭合 <path> 塑造体块轮廓并补充渐变或分层阴影')
     return None
 
 
@@ -175,6 +204,29 @@ def judge(metrics: dict) -> dict:
         total = vector.get('primitive_count') or 0
         if isinstance(fill, (int, float)) and total >= 4 and 0.025 <= fill < 0.12:
             warnings.append(f'SVG 图形在 viewBox 中偏小（仅占 {fill:.1%}），请确认构图占比')
+        if not vec_err:
+            thick_strokes = vector.get('thick_stroke_only') or 0
+            filled_shapes = vector.get('filled_shapes') or 0
+            grads = vector.get('gradient_count') or 0
+            tex = vector.get('texture_layers') or 0
+            texts = vector.get('text_count') or 0
+            denom = max(1, vector.get('rendered_primitives') or total)
+            if thick_strokes >= 6 and texts < 6:
+                warnings.append(
+                    f'SVG 结构偏粗描边（粗描边空心 {thick_strokes}/{denom}、闭合填充 {filled_shapes}、'
+                    f'渐变 {grads}、滤镜/遮罩 {tex}），确认肢体与体块未退化为管线拼接'
+                )
+            elif vector.get('figure') and filled_shapes >= 6 and grads == 0 and tex == 0 and (vector.get('unique_fills') or 0) < 3:
+                warnings.append(
+                    f'角色/插画填充色阶较少（{vector.get("unique_fills") or 0} 色、渐变 0 个），'
+                    '确认亮暗面明度分界清楚'
+                )
+            elif (vector.get('figure') and vector.get('curved_paths') == 0
+                  and (vector.get('simple_primitives') or 0) >= 8 and filled_shapes > 0):
+                warnings.append(
+                    f'角色/插画未检测到贝塞尔曲线 <path>（基础几何 {vector.get("simple_primitives")}/{filled_shapes}），'
+                    '确认主体轮廓并非简单几何堆砌'
+                )
     if metrics['saturation'] < 0.10:
         warnings.append(f"平均饱和度很低（{metrics['saturation']:.2f}），确认是有意的单色调设计")
     if metrics['sharpness'] < 0.01 and metrics['contrast'] >= 0.30:

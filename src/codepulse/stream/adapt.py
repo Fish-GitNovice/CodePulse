@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from .canonical import (
     CanonicalEvent,
+    Diff,
     DisplayPhase,
     Error as ErrorEvent,
     PhaseEvent,
@@ -109,7 +110,7 @@ def adapt(notification: dict[str, Any], state: Any = None, *, decoded_output: st
             if output:
                 patch['output'] = output[len(prior):] if output.startswith(prior) else ('\n'+output if prior else output)
             changes = item.get('changes') or []
-            diffs = [{'path': str(c.get('path') or ''), 'diff': str(c.get('diff') or '')} for c in changes if isinstance(c, dict)]
+            diffs: list[Diff] = [{'path': str(c.get('path') or ''), 'diff': str(c.get('diff') or '')} for c in changes if isinstance(c, dict)]
             if previous:
                 diffs = [d for d in diffs if (d['path'], d['diff']) not in previous.diff]
             if diffs:
@@ -159,15 +160,17 @@ def adapt(notification: dict[str, Any], state: Any = None, *, decoded_output: st
     if method == 'turn/started':
         return [PhaseEvent(t='phase', phase='preparing')]
     if method == 'thread/status/changed':
-        status = p.get('status', {}).get('type') if isinstance(p.get('status'), dict) else None
-        if status == 'active':
+        thread_status = p.get('status', {}).get('type') if isinstance(p.get('status'), dict) else None
+        if thread_status == 'active':
             # Do not regress streaming to preparing on approval flag updates.
-            raw_phase = state.agent_phase if state and state.agent_phase != 'idle' else 'preparing'
-            phase_val: DisplayPhase = raw_phase if raw_phase in (
-                'preparing', 'model_requesting', 'model_streaming', 'model_done', 'idle'
-            ) else 'preparing'
+            phase_map: dict[str, DisplayPhase] = {
+                'preparing': 'preparing', 'model_requesting': 'model_requesting',
+                'model_streaming': 'model_streaming', 'model_done': 'model_done', 'idle': 'idle',
+            }
+            raw_phase = str(state.agent_phase) if state and state.agent_phase != 'idle' else 'preparing'
+            phase_val: DisplayPhase = phase_map.get(raw_phase, 'preparing')
             return [PhaseEvent(t='phase', phase=phase_val)]
-        if status == 'systemError':
+        if thread_status == 'systemError':
             return [ErrorEvent(t='error', message='Codex 会话发生系统错误'), TurnEnd(t='turn.end', reason='error')]
         return [PhaseEvent(t='phase', phase='idle')]
     if method == 'thread/tokenUsage/updated':

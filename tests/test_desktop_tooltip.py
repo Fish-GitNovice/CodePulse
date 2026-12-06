@@ -759,4 +759,86 @@ def test_real_web_engine_tooltip_stays_near_hovered_button(qapp):
         window.deleteLater()
 
 
+# ── 条目视图：提示必须钉在鼠标下那一行，且不许探出窗口 ────────────────
+#
+# 用户截图：悬停「变更」列表里的 `plan.json`，完整路径的提示条从窗口右边探出去，
+# 一直盖到桌面壁纸上。根因不在换行（路径确实换行了），而在**锚点丢了**：
+# `QListWidget` 把条目的提示事件发给 `viewport()`，而守卫只认 `itemAt` 这一层，
+# viewport 上既没有 `itemAt` 也没有 `toolTip()`，于是被当成"没有提示"丢弃。
+# 锚点一空，Qt 就按光标摆，宽度上限也只剩 `TIP_MAX_WIDTH`，窗口一窄必然越界。
+
+
+def test_item_view_anchor_rect_targets_the_hovered_row(qapp):
+    """`anchor_rect` 对条目视图要返回**那一行**的矩形，不是整块列表。"""
+    from PySide6.QtWidgets import QListWidget, QListWidgetItem
+    from codepulse.desktop.theme.desktop_tooltip import anchor_rect
+
+    window = QWidget()
+    window.resize(420, 300)
+    view = QListWidget(window)
+    view.setGeometry(16, 40, 388, 160)
+    rows = [QListWidgetItem(f"file-{i}.json") for i in range(4)]
+    for row in rows:
+        view.addItem(row)
+    window.show()
+    QApplication.processEvents()
+    try:
+        first = view.visualItemRect(rows[0]).center()
+        second = view.visualItemRect(rows[1]).center()
+        r0 = anchor_rect(view, first)
+        r1 = anchor_rect(view, second)
+        assert r0 != r1, "不同行的锚点算成了同一个矩形"
+        assert r0.height() == view.visualItemRect(rows[0]).height()
+        assert view.viewport().mapToGlobal(QPoint(0, 0)).x() == r0.left()
+        assert abs(r0.center().y() - view.viewport().mapToGlobal(first).y()) <= 1
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+@pytest.mark.parametrize("window_width", [460, 240])
+def test_item_view_tip_stays_inside_the_window(qapp, window_width):
+    """长路径的条目提示：钉在行上、整条收在窗口里——窗口再窄也不许探出去。
+
+    `window_width=240` 时 `TIP_MAX_WIDTH` 比窗口还宽，宽度上限必须跟着窗口走；
+    只把位置夹回来是不够的（气泡比窗口宽时，夹左边就露右边）。
+    """
+    from PySide6.QtWidgets import QListWidget, QListWidgetItem
+    from codepulse.desktop.theme.desktop_tooltip import anchor_rect
+
+    configure_tooltips()
+    window = QWidget()
+    window.resize(window_width, 360)
+    view = QListWidget(window)
+    view.setGeometry(12, 200, window_width - 24, 80)
+    item = QListWidgetItem("plan.json")
+    item.setToolTip(r"C:\Users\admin\.codepulse\users\0db0f91525639196\spaces\1\plan.json")
+    view.addItem(item)
+    window.show()
+    QApplication.processEvents()
+    try:
+        local = view.visualItemRect(item).center()
+        QApplication.sendEvent(view.viewport(), QHelpEvent(QEvent.Type.ToolTip, local,
+                                                          view.viewport().mapToGlobal(local)))
+        QTest.qWait(250)
+        tip = _the_tip()
+        assert tip is not None, "条目提示没弹出来"
+
+        bounds = QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
+        geometry = tip.geometry()
+        assert bounds.contains(geometry), (
+            f"提示条探出了窗口：tip={geometry} 窗口={bounds}")
+        assert geometry.width() <= bounds.width(), (
+            f"提示条比窗口还宽：tip_w={geometry.width()} 窗口_w={bounds.width()}")
+
+        row = anchor_rect(view, local)
+        assert abs(geometry.center().x() - row.center().x()) <= 2, (
+            f"提示没有钉在悬停那一行上：tip_cx={geometry.center().x()} row_cx={row.center().x()}")
+    finally:
+        QToolTip.hideText()
+        window.close()
+        window.deleteLater()
+
+
 

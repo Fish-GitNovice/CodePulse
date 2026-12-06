@@ -22,7 +22,7 @@ import os
 import time
 from collections import deque
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, TypeVar, cast
@@ -130,6 +130,49 @@ def _pkg_symbol(name: str, fallback: _T) -> _T:
     if pkg is not None and name in pkg.__dict__:
         return cast(_T, pkg.__dict__[name])
     return fallback
+
+
+@dataclass
+class _TurnRunState:
+    """Turn-scoped mutable state shared across Agent._run() phase helpers."""
+
+    conv: Conversation
+    mode: PlanMode
+    budget: TurnBudget
+    completion: Any
+    turn_contract: OutputContract | None
+    progress: ToolProgress
+    turn_started: float
+    unknown_rounds: int = 0
+    rejected_clarifications: int = 0
+    stalled: bool = False
+    termination_reason: str = ''
+    outcome: str = 'failed'
+    total_retries: int = 0
+    auto_compaction_failed: bool = False
+    skip_emergency_compaction: bool = False
+    auto_compaction_transient: bool = False
+    active_response: _Response | None = None
+    response_saved: bool = False
+    pending_calls: list[ToolCallComplete] = field(default_factory=list)
+    completed_results: list[ToolResultBlock] = field(default_factory=list)
+    cached_image_key: tuple[tuple[tuple[int, int], ...], Path] | None = None
+    cached_attached_images: list[dict[str, str]] = field(default_factory=list)
+    environment: Any = None
+    journal_started: bool = False
+    lease: Any = None
+    image_gen_ready_cache: bool | None = None
+    request: Request | None = None
+    tool_defs: list[dict[str, Any]] = field(default_factory=list)
+    active_block: str = ''
+    full_input: int = 0
+    output_budget: int = 0
+    safety: int = 0
+    pending_tools: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    compact_messages: list[Message] = field(default_factory=list)
+    reuse_budget: bool = True
+    continue_loop: bool = False
+    finished: bool = False
 
 
 class Agent:
@@ -2118,21 +2161,597 @@ class Agent:
             if self.registry.get(name) is not None:
                 self.permission_engine.register_agent_tool(name, self.registry.is_read_only(name))
 
+    def _image_gen_ready_cached(self, state: _TurnRunState) -> bool:
+        if state.image_gen_ready_cache is None:
+            state.image_gen_ready_cache = self._image_generation_ready()
+        return state.image_gen_ready_cache
+
+    async def _setup_turn_plan_and_journal(self, state: _TurnRunState) -> AsyncGenerator[Event, None]:
+        """Load persisted plan, claim execution journal lease, and seed UI completion goals."""
+        try:
+            self.plan = await asyncio.to_thread(self.plan_store.load)
+        except (OSError, ValueError, UnicodeError):
+            self.plan = None
+            yield Event(notice='已保存的计划无法读取，原文件已保留；本轮继续依据对话处理。', notice_kind='plan')
+        if self.plan is not None:
+            yield Event(plan=self.plan)
+        if self.execution_journal is not None:
+            from ..execution import policy_for
+            from uuid import uuid4
+            self.execution_id = getattr(self, 'requested_execution_id', '') or uuid4().hex
+            state.lease = await asyncio.to_thread(self.execution_journal.claim, self.execution_id)
+            await asyncio.to_thread(state.lease.__enter__)
+            policy = policy_for(self, include_runtime=True)
+            if self.resume_execution_id:
+                original = await asyncio.to_thread(self.execution_journal.get, self.resume_execution_id)
+                self._task_goal = original['policy'].get('task_goal') or self._task_goal
+                self._task_updates = original['report'].get('goal', {}).get('updates', [])[-8:]
+                self._repair_guard = RepairGuard(self._task_goal + '。' + '。'.join(self._task_updates), self.cwd)
+                state.completion = await asyncio.to_thread(
+                    self.execution_journal.restore_completion, self.resume_execution_id)
+                self._recovered_results = await asyncio.to_thread(
+                    self.execution_journal.completed_mutations, self.resume_execution_id)
+                policy['resumed_from'] = self.resume_execution_id
+            policy['task_goal'] = self._task_goal
+            await asyncio.to_thread(self.execution_journal.begin, state.conv.messages(), policy, self.execution_id)
+            state.journal_started = True
+        self._seed_completion_goal(state.conv, state.completion)
+        if state.completion.ui.active and state.completion.ui.recreate and self._tool_loading is not None:
+            # 复刻/还原类 UI 与游戏任务默认预载联网查图工具，不必等用户主动提醒才去 discover_tools。
+            self._tool_loading.loaded.update({'web_search', 'web_fetch'})
+            for defn in self.registry.definitions():
+                tname = str(defn.get('name') or '')
+                if 'search' in tname.lower() and tname.startswith('mcp__'):
+                    self._tool_loading.loaded.add(tname)
+
+    async def _consume_iteration_steering(self, state: _TurnRunState, iteration: int) -> AsyncGenerator[Event, None]:
+        """Consume buffered steering messages and immediately refresh UI/contract state."""
+        for update in await self._consume_steering(state.conv, injected=iteration > 1):
+            if update.user_message:
+                state.turn_contract = infer_output_contract(update.user_message) or state.turn_contract
+                state.completion.ui.request(update.user_message)
+                base_a, base_g, base_game = getattr(self, '_turn_ui_guides', (False, False, False))
+                self._turn_ui_guides = (
+                    base_a or state.completion.ui.active,
+                    base_g or state.completion.ui.graphics,
+                    base_game or state.completion.ui.game,
+                )
+            yield update
+
+    async def _maybe_auto_compact(
+        self,
+        state: _TurnRunState,
+        messages: list[Message],
+        budget_request: Request,
+        tool_defs: list[dict[str, Any]],
+        full_input: int,
+        input_limit: int,
+    ) -> AsyncGenerator[Event, None]:
+        """Run proactive or threshold-based auto-compaction; store compacted messages on state."""
+        manager = self.context_manager
+        assert manager is not None
+        proactive = not manager.runtime.auto_compact.tripped() and full_input >= input_limit
+        state.compact_messages = messages
+        state.reuse_budget = True
+        if state.auto_compaction_failed or not (
+            manager.should_auto_compact(state.conv, budget_request.messages)
+            or (proactive and keep_start(messages) > 0)
+        ):
+            return
+        state.reuse_budget = False
+        before = state.conv.estimate_tokens(messages)
+        compact_started = time.perf_counter()
+        yield Event(compact=CompactEvent("auto", "before", before))
+        await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="auto")
+        try:
+            if await manager.acompact(state.conv, tool_defs, reason="auto", messages=messages):
+                state.compact_messages = state.conv.messages()
+                self._project_rules.reset_exposure()
+                self._clear_read_cache()
+                after = state.conv.estimate_tokens()
+                yield Event(compact=CompactEvent("auto", "after", before, after))
+            else:
+                state.auto_compaction_failed = True
+                state.skip_emergency_compaction = True
+                state.auto_compaction_transient = False
+                after = before
+                yield Event(compact=CompactEvent(
+                    "auto", "failed", before,
+                    error=manager.last_error or "未产生更小的上下文，已保留原对话"))
+        except ContextCompactionError as exc:
+            state.auto_compaction_failed = True
+            state.skip_emergency_compaction = True
+            state.auto_compaction_transient = not manager.runtime.auto_compact.tripped()
+            after = before
+            suffix = ("；连续失败三次，已暂停自动压缩，可用 /compact 手动重试"
+                      if manager.runtime.auto_compact.tripped() else "；保留原上下文继续请求")
+            yield Event(compact=CompactEvent("auto", "failed", before, error=str(exc) + suffix))
+        # PostCompact 与 PreCompact 成对：没压缩成功也要收尾，否则依赖配对的 Hook 会一直悬着。
+        await self._dispatch_hook(HookEvent.POST_COMPACT, trigger="auto", before_tokens=before, after_tokens=after)
+        self._trace.write('compaction', reason='auto', before_tokens=before, after_tokens=after,
+                          duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
+
+    async def _prepare_iteration_request(
+        self,
+        state: _TurnRunState,
+        iteration: int,
+        final_round: bool,
+        prepare_started: float,
+    ) -> AsyncGenerator[Event, None]:
+        """Gather context, materialize attachments, compact if needed, and build Request."""
+        conv, mode, completion = state.conv, state.mode, state.completion
+        if iteration == 1:
+            await self._dispatch_hook(HookEvent.PRE_USER_MESSAGE, prompt=self._last_user_text(conv))
+        if self.notification_fn is not None:
+            notifications = self.notification_fn()
+            if notifications and self.origin == "team":
+                conv.add_user("\n".join(notifications))
+            else:
+                self.context_manager.runtime.append_reminders(notifications)
+        reminder = self._build_iteration_reminder(
+            mode, iteration, budget=state.budget, deadline_closing=state.budget.closing,
+            turn_contract=state.turn_contract, progress=state.progress, stalled=state.stalled, completion=completion,
+        )
+        if completion.ui.changed and self._tool_loading is not None and not final_round:
+            preloads = {'start_preview', 'open_preview', 'deliver'}
+            if 'read_image' not in {d['name'] for d in self._available_tool_definitions(mode)}:
+                preloads.update({'review_ui', 'verify_task'})
+            self._tool_loading.loaded.update(preloads)
+        available_defs, tool_defs, tool_directory = self._select_iteration_tools(mode)
+        available_names = {d['name'] for d in available_defs}
+        exposed = {d['name'] for d in tool_defs}
+        env_task: asyncio.Task[Any] | None = None
+        prepare_task: asyncio.Task[tuple[list[Message], int]] | None = None
+        attached_images: list[dict[str, str]] = []
+        active_block = ''
+        try:
+            if state.environment is None:
+                env_task = asyncio.create_task(self._gather_environment(exposed))
+            if self.context_manager is not None and any(
+                message.role == 'user' and message.images for message in conv.history
+            ):
+                runtime = self.context_manager.runtime
+                attach_dir = runtime.session_dir / 'attachments'
+                sandbox = getattr(self.registry, 'sandbox', None)
+                if sandbox is not None and not sandbox.contains(attach_dir):
+                    attach_dir = Path(self.cwd) / '.codepulse' / 'sessions' / runtime.session_id / 'attachments'
+                image_key = (
+                    tuple((idx, id(m)) for idx, m in enumerate(conv.history) if m.role == 'user' and m.images),
+                    attach_dir,
+                )
+                if image_key == state.cached_image_key:
+                    attached_images = list(state.cached_attached_images)
+                else:
+                    attached_images = await asyncio.to_thread(
+                        materialize_user_images, conv.messages(), runtime, directory=attach_dir,
+                    )
+                    state.cached_image_key = image_key
+                    state.cached_attached_images = list(attached_images)
+            if not final_round:
+                completion.ui.set_visual_tools(
+                    available_names,
+                    has_generate_image=(completion.ui.game and 'generate_image' in available_names
+                                        and self._image_gen_ready_cached(state)),
+                )
+            completion.ui.set_reference_images(attached_images)
+            ui_reminder = completion.ui.reminder()
+            if completion.ui.figure:
+                criteria = [c.text for c in self._spec_constraints() if c.kind == 'criterion']
+                if criteria:
+                    ui_reminder += '\n' + system_reminder(
+                        '用户本轮提出的质量判据，逐条对照后才能收尾（JSON 为用户消息数据）：'
+                        + json.dumps(criteria[-4:], ensure_ascii=False))
+            if ui_reminder and mode is PlanMode.NORMAL:
+                reminder += '\n' + system_reminder(ui_reminder)
+            base_frontend, base_graphics, base_game = getattr(
+                self, '_turn_ui_guides',
+                (completion.ui.active, completion.ui.graphics, completion.ui.game),
+            )
+            active_block = self._active_skill_block(
+                frontend=base_frontend or (completion.ui.changed and completion.ui.active),
+                graphics=base_graphics or (completion.ui.changed and completion.ui.graphics),
+                game=base_game or (completion.ui.changed and completion.ui.game),
+                exposed=exposed,
+            )
+            visual = completion.ui.visual_status()
+            self._trace.context['ui_workflow'] = {
+                'active': completion.ui.active, 'game': completion.ui.game,
+                'graphics': completion.ui.graphics,
+                'visual_channel': visual['channel'], 'screenshots': visual['total'],
+                'pending_screenshots': visual['pending_count'],
+            }
+            if self.context_manager is not None:
+                prepare_task = asyncio.create_task(self.context_manager.aprepare_messages(conv))
+            if env_task is not None:
+                state.environment = await env_task
+                env_task = None
+            state.environment, stable_system, env_text = await self._build_system_and_trace(
+                mode=mode, final_round=final_round, available_names=available_names,
+                exposed=exposed, tool_directory=tool_directory, environment=state.environment,
+                attached_images=attached_images,
+            )
+            if active_block:
+                env_text = f"{env_text}\n\n{active_block}" if env_text else active_block
+            if prepare_task is not None:
+                messages, spilled = await prepare_task
+                prepare_task = None
+        finally:
+            for pending_task in (env_task, prepare_task):
+                if pending_task is not None and not pending_task.done():
+                    pending_task.cancel()
+                    await asyncio.gather(pending_task, return_exceptions=True)
+
+        budget_request: Request | None = None
+        reuse_budget = False
+        full_input = 0
+        if self.context_manager is not None:
+            manager = self.context_manager
+            if spilled:
+                spilled_paths = [b.archive_path for m in messages for b in m.tool_results if b.archive_path]
+                self._trace.write('spill', count=spilled, paths=spilled_paths[:16])
+                yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
+            projected_messages = sanitize_request_messages(self._project_steering_input(messages))
+            budget_request = Request(
+                messages=_pkg_symbol('deduplicate_results', deduplicate_results)(projected_messages),
+                tools=[] if final_round else tool_defs,
+                system=System(stable=stable_system, environment=env_text), reminder=reminder,
+                output_contract=state.turn_contract,
+            )
+            tokenizer = manager._tokenizer()
+            non_tool_overhead = request_overhead(Request(
+                system=budget_request.system, reminder=budget_request.reminder,
+                output_contract=budget_request.output_contract,
+            ), tokenizer=tokenizer)
+            dir_overhead = math.ceil(len(tool_directory.encode('utf-8')) / 3) if (tool_directory and not final_round) else 0
+            self._base_request_overhead = max(0, non_tool_overhead - dir_overhead)
+            budget_overhead = request_overhead(budget_request, tokenizer=tokenizer) if budget_request.tools else non_tool_overhead
+            est_fn = _pkg_symbol('estimate_request', estimate_request)
+            full_input = est_fn(
+                budget_request, conv, overhead_tokens=budget_overhead,
+            ) if est_fn is _DEFAULT_ESTIMATE_REQUEST else est_fn(budget_request, conv)
+            output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
+            safety = safety_margin(manager.context_window)
+            input_limit = manager.input_limit(output_budget)
+            if budget_overhead + output_budget + safety >= manager.context_window:
+                raise ContextCompactionError(
+                    "系统提示、工具定义和输出预留已超过上下文安全预算；"
+                    "压缩对话无法解决，请减少工具或输出上限，或选择更大窗口的模型")
+            async for ev in self._maybe_auto_compact(state, messages, budget_request, tool_defs, full_input, input_limit):
+                yield ev
+            messages = state.compact_messages
+            reuse_budget = state.reuse_budget
+        else:
+            messages = conv.messages()
+
+        if final_round:
+            tool_defs = []
+        if reuse_budget and budget_request is not None:
+            request = budget_request
+            request.managed_retries = True
+        else:
+            projected_messages = sanitize_request_messages(self._project_steering_input(messages))
+            request = Request(
+                messages=_pkg_symbol('deduplicate_results', deduplicate_results)(projected_messages),
+                tools=tool_defs,
+                system=System(stable=stable_system, environment=env_text),
+                reminder=reminder,
+                managed_retries=True,
+                output_contract=state.turn_contract,
+            )
+            full_input = _pkg_symbol('estimate_request', estimate_request)(request, conv)
+        request.routine_continuation = (
+            iteration > 1 and state.progress.routine_success
+            and not final_round and mode is PlanMode.NORMAL
+            and state.turn_contract is None and not completion.ui.active
+        )
+        safety = safety_margin(self.context_manager.context_window)
+        current_budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
+        reserve = raise_output_budget(
+            current_budget, completion.ui.output_floor(),
+            available=self.context_manager.context_window - full_input - safety,
+        )
+        if reserve > current_budget:
+            request.max_output_tokens = reserve
+        output_budget = max(current_budget, reserve)
+        if full_input + output_budget + safety >= self.context_manager.context_window:
+            raise ContextCompactionError(
+                f"完整请求预计需要 {full_input:,} 输入 tokens 和 {output_budget:,} 输出 tokens，"
+                "超过上下文安全预算；请减少工具、附件或输出上限，或选择更大窗口的模型")
+        self._trace.write('prepare', iteration=iteration,
+                          duration_ms=round((time.perf_counter() - prepare_started) * 1000, 3),
+                          estimated_input_tokens=full_input, output_reserve=output_budget)
+        request.usage_by_category = usage_categories(
+            request, conv, skill_message=bool(active_block), estimated_total=full_input,
+        )
+        state.request = request
+        state.tool_defs = tool_defs
+        state.active_block = active_block
+        state.full_input = full_input
+        state.output_budget = output_budget
+        state.safety = safety
+        yield Event(usage_by_category=request.usage_by_category,
+                    context_used=sum(request.usage_by_category.values()),
+                    context_size=self.context_manager.context_window)
+
+    async def _stream_iteration_with_retries(
+        self,
+        state: _TurnRunState,
+        final_round: bool,
+    ) -> AsyncGenerator[Event, None]:
+        """Stream model response, handling prompt-length emergency compaction, truncation growth, and transient retries."""
+        assert state.request is not None and state.active_response is not None
+        request = state.request
+        truncated = 0
+        consecutive_retries = 0
+        emergency_compacted = False
+        state.pending_tools = {}
+        while True:
+            emitted = False
+            try:
+                async for event in self._stream_until_steering(
+                    state.conv, state.active_response, request,
+                    cuttable=not final_round and state.turn_contract is None,
+                ):
+                    emitted = True
+                    if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
+                        state.pending_tools[event.tool.tool_id] = (event.tool.name, event.tool.arguments)
+                    yield event
+                break
+            except PromptTooLongError as exc:
+                if emergency_compacted:
+                    raise
+                emergency_compacted = True
+                state.active_response = _Response()
+                state.pending_tools.clear()
+                async for ev in self._prepare_emergency_compaction(
+                    state.conv, request, state.tool_defs, state.active_block,
+                    state.output_budget, state.safety, exc, state.skip_emergency_compaction,
+                ):
+                    yield ev
+                state.full_input = _pkg_symbol('estimate_request', estimate_request)(request, state.conv)
+            except ResponseIncompleteError as exc:
+                truncated += 1
+                grown = grow_output_budget(
+                    state.output_budget,
+                    available=(self.context_manager.context_window - state.full_input - state.safety),
+                )
+                if truncated > TRUNCATION_MAX_RETRIES or not grown:
+                    raise _truncation_exhausted(
+                        exc, state.output_budget,
+                        code=bool(state.pending_tools) or state.completion.ui.active,
+                    ) from exc
+                for tool_id, (name, arguments) in state.pending_tools.items():
+                    yield Event(tool=ToolEvent(
+                        tool_id, name, arguments, ToolPhase.END,
+                        Result('输出被截断，此步骤未执行。', True, 'output_truncated'),
+                        'not_applied'))
+                state.pending_tools.clear()
+                yield Event(reset_text=True)
+                state.active_response = _Response()
+                yield Event(notice=(
+                    f"输出达到单轮上限（{state.output_budget:,} tokens），"
+                    f"已把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"),
+                    notice_kind="retry")
+                state.output_budget = grown
+                request.max_output_tokens = grown
+            except (RateLimitError, NetworkError) as exc:
+                if emitted:
+                    raise
+                consecutive_retries += 1
+                state.total_retries += 1
+                if consecutive_retries > STREAM_MAX_RETRIES:
+                    raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
+                turn_retry_limit = _pkg_symbol('STREAM_TURN_MAX_RETRIES', STREAM_TURN_MAX_RETRIES)
+                if state.total_retries > turn_retry_limit:
+                    raise _retries_exhausted(exc, turn_retry_limit, turn_total=True) from exc
+                retry_max_delay = _pkg_symbol('STREAM_RETRY_MAX_DELAY', STREAM_RETRY_MAX_DELAY)
+                default_delay = min(2.0 ** consecutive_retries, retry_max_delay)
+                delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
+                if delay > retry_max_delay:
+                    raise _retry_too_long(exc, delay, retry_max_delay) from exc
+                state.active_response = _Response()
+                retry = RetryStatus(_retry_reason(exc), consecutive_retries, STREAM_MAX_RETRIES, time.monotonic() + delay)
+                yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
+                await asyncio.sleep(delay)
+                yield Event(retry=replace(retry, retry_at=None))
+
+    async def _handle_no_tool_response(
+        self,
+        state: _TurnRunState,
+        iteration: int,
+        final_round: bool,
+    ) -> AsyncGenerator[Event, None]:
+        """Handle a text-only response: premature-stop recovery, UI/spec repair, review, and turn finalization."""
+        assert state.active_response is not None and state.request is not None
+        active_response, request, conv = state.active_response, state.request, state.conv
+        completion = state.completion
+        state.continue_loop = False
+        state.finished = False
+        premature = (
+            None
+            if (final_round or state.turn_contract is not None or state.mode is not PlanMode.NORMAL
+                or iteration >= self.max_iterations
+                or self._continuation_recoveries >= MAX_PREMATURE_STOP_RECOVERIES
+                or (not self.is_subagent and pending_choice(active_response.text) is not None))
+            else detect_premature_stop(
+                active_response.text,
+                had_tools=state.progress.completed > 0,
+                user_continued=self._user_continued,
+                has_unfinished_plan=bool(
+                    self.plan is not None and any(step.status != 'completed' for step in self.plan.steps)
+                ),
+                is_blocked=completion.assessment()['status'] == 'needs_attention',
+                has_missing_target=bool(self._repair_guard.missing),
+            )
+        )
+        if premature is not None:
+            self._continuation_recoveries += 1
+            self._continuation_note = continuation_nudge_reminder(premature)
+            self._trace.write('premature_stop_recovered', iteration=iteration,
+                              reason=premature.reason, attempt=self._continuation_recoveries)
+            state.response_saved = True
+            for ev in self._reset_for_repair_retry(conv, active_response, request, '正在继续完成剩余步骤。'):
+                yield ev
+            state.continue_loop = True
+            return
+        missing_ui = completion.ui.assessment()['missing']
+        if (completion.ui.can_trigger_recovery()
+                and state.turn_contract is None
+                and state.mode is PlanMode.NORMAL and iteration < self.max_iterations):
+            completion.ui.mark_recovery_triggered()
+            state.response_saved = True
+            for ev in self._reset_for_repair_retry(
+                conv, active_response, request, '正在补充交互成品验收：' + '；'.join(missing_ui) + '。',
+            ):
+                yield ev
+            state.continue_loop = True
+            return
+        artifacts = list((completion.assessment().get('delivery') or {}).get('artifacts') or [])
+        violations = [] if state.turn_contract is not None else await asyncio.to_thread(
+            self._spec_audit, active_response.text, artifacts)
+        self.spec_violations = violations
+        if (violations and not self._spec_repair_used and not final_round and state.turn_contract is None
+                and state.mode is PlanMode.NORMAL and iteration < self.max_iterations):
+            self._spec_repair_used = True
+            self._spec_note = (checklist_reminder(self._spec_constraints())
+                               + '\n已核对出未满足项（本地实测，不是推测）：'
+                               + json.dumps(violations, ensure_ascii=False)
+                               + '\n按限制修正成品或正文后重新交付；不要解释核对过程本身。')
+            state.response_saved = True
+            for ev in self._reset_for_repair_retry(conv, active_response, request, '正在按交付前的规格核对补齐。'):
+                yield ev
+            state.continue_loop = True
+            return
+        if self._reply_review_active() and state.turn_contract is None:
+            async for ev in self._run_reply_review(request, active_response, iteration):
+                yield ev
+        if missing_ui and state.turn_contract is None:
+            suffix = '\n\n尚未完成验收：' + '；'.join(missing_ui) + '。'
+            active_response.text += suffix
+            if active_response.end is not None:
+                active_response.end = replace(active_response.end, response_items=[])
+            yield Event(text=suffix)
+        if violations:
+            remaining = self._spec_audit(active_response.text, artifacts)
+            self.spec_violations = remaining
+            if remaining:
+                suffix = '\n\n规格核对：' + '；'.join(remaining) + '。'
+                active_response.text += suffix
+                if active_response.end is not None:
+                    active_response.end = replace(active_response.end, response_items=[])
+                yield Event(text=suffix)
+                yield Event(notice='本次交付有 ' + str(len(remaining)) + ' 条规格未满足，已在回答中标明。',
+                            notice_kind='verification')
+        if not active_response.text:
+            active_response.text = "模型没有返回可显示的文本。"
+            yield Event(text=active_response.text)
+        if not final_round and not self.steering.finish_if_empty():
+            self._save(conv, active_response)
+            self._usage(conv, active_response, request)
+            state.response_saved = True
+            yield Event(commit=True)
+            state.continue_loop = True
+            return
+        self.completion_report = completion.assessment()
+        self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
+        self.completion_report['pending_steering'] = 0
+        waited = None if self.is_subagent else pending_choice(active_response.text)
+        saved_report = self.completion_report if self.completion_report.get('delivery') or self._task_updates else None
+        self._save(conv, active_response, turn_status='needs_input' if waited else 'answered',
+                   completion_report=saved_report)
+        self._usage(conv, active_response, request)
+        state.response_saved = True
+        if self.on_loop_complete is not None and active_response.end and active_response.end.stop_reason in {"stop", "end_turn"}:
+            try:
+                self.on_loop_complete(conv)
+            except Exception:
+                logging.getLogger(__name__).debug("loop complete callback failed", exc_info=True)
+        if waited is not None:
+            state.outcome = 'needs_input'
+            self.pending_clarification = waited
+            await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome=state.outcome)
+            yield Event(done=True, outcome=state.outcome, stop_reason='needs_input')
+            state.finished = True
+            return
+        await self._dispatch_hook(HookEvent.STOP, iter=iteration)
+        state.outcome = 'answered'
+        from ..verification import completion_notice
+        delivery = completion_notice(self.completion_report)
+        if delivery:
+            yield Event(notice=delivery, notice_kind='verification')
+        scoped = self._scope_notice()
+        if scoped:
+            yield Event(notice=scoped, notice_kind='task_scope')
+        yield Event(done=True, outcome=state.outcome,
+                    stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
+        state.finished = True
+
+    async def _run_tool_round_tail(self, state: _TurnRunState, iteration: int) -> AsyncGenerator[Event, None]:
+        """Persist assistant tool calls, execute tool batch, and update loop-progress guards."""
+        assert state.active_response is not None and state.request is not None
+        conv, active_response, request = state.conv, state.active_response, state.request
+        self._save(conv, active_response)
+        self._usage(conv, active_response, request)
+        state.response_saved = True
+        state.pending_calls = list(active_response.calls)
+        journal = self.execution_journal
+        if state.journal_started and journal is not None:
+            await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages())
+        yield Event(commit=True)
+        results = state.completed_results
+        async with aclosing(self._execute_tool_batch(
+            conv, state.mode, request, active_response, iteration, state.completion, results, state.journal_started,
+        )) as batch_events:
+            async for tool_event in batch_events:
+                yield tool_event
+        state.pending_calls = []
+        rejected = next((code for code in (self._result_code(item.content) for item in results)
+                         if code in CLARIFICATION_REJECTIONS), '')
+        state.rejected_clarifications = state.rejected_clarifications + 1 if rejected else 0
+        if state.rejected_clarifications >= 2:
+            text = CLARIFICATION_REJECTIONS[rejected]
+            conv.add_assistant(text, turn_status='blocked')
+            state.outcome = 'blocked'
+            yield Event(text='\n\n' + text, done=True, outcome='blocked', stop_reason='clarification_limit')
+            await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='blocked')
+            state.finished = True
+            return
+        if self.pending_clarification is not None:
+            conv.add_assistant('', turn_status='needs_input')
+            state.outcome = 'needs_input'
+            yield Event(done=True, outcome='needs_input', stop_reason='needs_input')
+            await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='needs_input')
+            state.finished = True
+            return
+        all_unknown = bool(results) and all(item.is_error and self._result_code(item.content) == "unknown_tool" for item in results)
+        state.unknown_rounds = state.unknown_rounds + 1 if all_unknown else 0
+        if state.unknown_rounds >= self.max_unknown_tool_rounds:
+            conv.add_assistant(UNKNOWN_TOOL_NOTICE)
+            await self._dispatch_hook(HookEvent.STOP, iter=iteration)
+            state.outcome = 'blocked'
+            yield Event(text=UNKNOWN_TOOL_NOTICE, done=True, outcome=state.outcome, stop_reason="unknown_tool_limit")
+            state.finished = True
+            return
+        state.progress.observe(active_response.calls, results)
+        if state.progress.stalled:
+            state.stalled = True
+            yield Event(notice=NO_PROGRESS_NOTICE)
+        elif state.progress.warning_due:
+            self.context_manager.runtime.append_reminders([
+                "连续多轮工具调用返回相同结果或相同报错，任务没有推进。不要只改命令写法重试同一错误；"
+                "读取具体错误，核实 shell、环境变量作用域与启动方式后再修正。不要再重复相同目录/文件检查，"
+                "利用已有结果实施下一步；如确实无法推进，说明具体阻碍。不要再次问好或重复承诺。"])
+            yield Event(notice="检测到重复检查，正在要求模型调整执行步骤。")
+
     async def _run(self, conv: Conversation, mode: PlanMode, budget: TurnBudget) -> AsyncGenerator[Event, None]:
         self._sync_permission_tools()
         self._reset_turn_state(conv)
         self._turn_tool_ids = {call.tool_use_id for message in conv.history for call in message.tool_uses if call.tool_use_id}
         if self.permission_engine.mode == "plan":
             mode = PlanMode.PLAN
-        unknown_rounds = 0
-        rejected_clarifications = 0
-        progress = ToolProgress(self.stall_policy)
-        stalled = False
-        termination_reason = ''
         self._trace_iteration = 0
         self.pending_clarification = None
         turn_contract = self.output_contract or infer_output_contract(self._last_user_text(conv))
-        # 规格回查只在交付点生效：每轮重置，修补机会也每轮重置一次。
         self.spec_violations = []
         self._spec_note = ''
         self._spec_repair_used = False
@@ -2142,673 +2761,125 @@ class Agent:
                                if any(c.kind == 'forbid_ext' for c in self._spec_constraints())
                                else None)
         self._trace = self._init_turn_trace()
-        outcome = 'failed'
-        turn_started = time.perf_counter()
-        # 整轮累计重试计数，与单步连续重试上限配合使用。
-        total_retries = 0
-        auto_compaction_failed = False
-        skip_emergency_compaction = False
-        auto_compaction_transient = False
-        active_response: _Response | None = None
-        response_saved = False
-        pending_calls: list[ToolCallComplete] = []
-        completed_results: list[ToolResultBlock] = []
-        cached_image_key: tuple[tuple[tuple[int, int], ...], Path] | None = None
-        cached_attached_images: list[dict[str, str]] = []
-        # 环境上下文整轮采集一次；先按实际可用工具判断是否需要 Git 探针。
-        environment = None
-        from ..verification import CompletionTracker
-        completion = CompletionTracker(self.cwd)
         self.completion_report = {}
-        lease = None
-        journal_started = False
+        from ..verification import CompletionTracker
+        state = _TurnRunState(
+            conv=conv, mode=mode, budget=budget,
+            completion=CompletionTracker(self.cwd),
+            turn_contract=turn_contract,
+            progress=ToolProgress(self.stall_policy),
+            turn_started=time.perf_counter(),
+        )
         try:
-            try:
-                self.plan = await asyncio.to_thread(self.plan_store.load)
-            except (OSError, ValueError, UnicodeError):
-                self.plan = None
-                yield Event(notice='已保存的计划无法读取，原文件已保留；本轮继续依据对话处理。', notice_kind='plan')
-            if self.plan is not None:
-                yield Event(plan=self.plan)
-            if self.execution_journal is not None:
-                from ..execution import policy_for
-                from uuid import uuid4
-                self.execution_id = getattr(self, 'requested_execution_id', '') or uuid4().hex
-                lease = await asyncio.to_thread(self.execution_journal.claim, self.execution_id)
-                await asyncio.to_thread(lease.__enter__)
-                policy = policy_for(self, include_runtime=True)
-                if self.resume_execution_id:
-                    original = await asyncio.to_thread(self.execution_journal.get, self.resume_execution_id)
-                    self._task_goal = original['policy'].get('task_goal') or self._task_goal
-                    self._task_updates = original['report'].get('goal', {}).get('updates', [])[-8:]
-                    self._repair_guard = RepairGuard(self._task_goal + '。' + '。'.join(self._task_updates), self.cwd)
-                    completion = await asyncio.to_thread(
-                        self.execution_journal.restore_completion, self.resume_execution_id)
-                    self._recovered_results = await asyncio.to_thread(
-                        self.execution_journal.completed_mutations, self.resume_execution_id)
-                    policy['resumed_from'] = self.resume_execution_id
-                policy['task_goal'] = self._task_goal
-                await asyncio.to_thread(self.execution_journal.begin, conv.messages(), policy, self.execution_id)
-                journal_started = True
-            self._seed_completion_goal(conv, completion)
-            image_gen_ready_cache: bool | None = None
-
-            def image_gen_ready() -> bool:
-                nonlocal image_gen_ready_cache
-                if image_gen_ready_cache is None:
-                    image_gen_ready_cache = self._image_generation_ready()
-                return image_gen_ready_cache
-
-            if completion.ui.active and completion.ui.recreate and self._tool_loading is not None:
-                # 复刻/还原类 UI 与游戏任务默认预载联网查图工具，不必等用户主动提醒才去 discover_tools。
-                self._tool_loading.loaded.update({'web_search', 'web_fetch'})
-                for defn in self.registry.definitions():
-                    tname = str(defn.get('name') or '')
-                    if 'search' in tname.lower() and tname.startswith('mcp__'):
-                        self._tool_loading.loaded.add(tname)
-            # 循环范围比轮次上限多一轮：最后那一轮是「收尾轮」，不再下发工具，
-            # 只让模型把上一轮的工具结果读进去并给出结论（见下面的 final_round
-            # 分支）。max_iterations 限制的是「能调工具的轮数」，不是总请求数。
+            async for ev in self._setup_turn_plan_and_journal(state):
+                yield ev
             for iteration in range(1, self.max_iterations + 2):
-                for update in await self._consume_steering(conv, injected=iteration > 1):
-                    if update.user_message:
-                        turn_contract = infer_output_contract(update.user_message) or turn_contract
-                    yield update
+                async for ev in self._consume_iteration_steering(state, iteration):
+                    yield ev
                 prepare_started = time.perf_counter()
                 self._trace_iteration = iteration
                 yield Event(iteration=iteration)
-                active_response = _Response()
-                response_saved = False
-                pending_calls = []
-                completed_results = []
+                state.active_response = _Response()
+                state.response_saved = False
+                state.pending_calls = []
+                state.completed_results = []
                 deadline_closing = budget.closing
                 if deadline_closing:
                     yield Event(notice='本轮接近时间上限，正在依据已有结果收尾。', notice_kind='execution_limit')
                 elif not budget.warned and budget.elapsed >= budget.limits.soft_seconds:
                     budget.warned = True
                     yield Event(notice='本轮已接近时间预算，正在优先收敛已有工作。', notice_kind='execution_limit')
-                final_round = stalled or deadline_closing or iteration > self.max_iterations
-                # Skill 正文单独作为临时参考消息发送，
-                # 不进入系统规则、持久历史或压缩摘要。
-                active_block = ''
-                budget_request = None
-                reuse_budget = False
-                # One real user message per turn; tool continuations must not
-                # rerun user-message hooks or re-inject their opening context.
-                if iteration == 1:
-                    await self._dispatch_hook(HookEvent.PRE_USER_MESSAGE, prompt=self._last_user_text(conv))
-                if self.notification_fn is not None:
-                    notifications = self.notification_fn()
-                    if notifications and self.origin == "team":
-                        # Persist incoming collaboration messages with the teammate's
-                        # conversation so recovery retains the actual instructions.
-                        conv.add_user("\n".join(notifications))
-                    else:
-                        self.context_manager.runtime.append_reminders(notifications)
-                reminder = self._build_iteration_reminder(
-                    mode, iteration, budget=budget, deadline_closing=deadline_closing,
-                    turn_contract=turn_contract, progress=progress, stalled=stalled, completion=completion,
-                )
-                if completion.ui.changed and self._tool_loading is not None and not final_round:
-                    preloads = {'start_preview', 'open_preview', 'deliver'}
-                    if 'read_image' not in {d['name'] for d in self._available_tool_definitions(mode)}:
-                        preloads.update({'review_ui', 'verify_task'})
-                    self._tool_loading.loaded.update(preloads)
-                available_defs, tool_defs, tool_directory = self._select_iteration_tools(mode)
-                available_names = {d['name'] for d in available_defs}
-                exposed = {d['name'] for d in tool_defs}
-                env_task: asyncio.Task[Any] | None = None
-                prepare_task: asyncio.Task[tuple[list[Message], int]] | None = None
-                attached_images: list[dict[str, str]] = []
-                try:
-                    # 环境探测（git status 子进程）与附件落盘/消息预处理相互独立，首轮并发折叠耗时。
-                    if environment is None:
-                        env_task = asyncio.create_task(self._gather_environment(exposed))
-                    if self.context_manager is not None and any(
-                        message.role == 'user' and message.images for message in conv.history
-                    ):
-                        runtime = self.context_manager.runtime
-                        attach_dir = runtime.session_dir / 'attachments'
-                        sandbox = getattr(self.registry, 'sandbox', None)
-                        if sandbox is not None and not sandbox.contains(attach_dir):
-                            attach_dir = Path(self.cwd) / '.codepulse' / 'sessions' / runtime.session_id / 'attachments'
-                        image_key = (
-                            tuple((idx, id(m)) for idx, m in enumerate(conv.history) if m.role == 'user' and m.images),
-                            attach_dir,
-                        )
-                        if image_key == cached_image_key:
-                            attached_images = list(cached_attached_images)
-                        else:
-                            attached_images = await asyncio.to_thread(
-                                materialize_user_images, conv.messages(), runtime, directory=attach_dir,
-                            )
-                            cached_image_key = image_key
-                            cached_attached_images = list(attached_images)
-                    if not final_round:
-                        completion.ui.set_visual_tools(
-                            available_names,
-                            has_generate_image=(completion.ui.game and 'generate_image' in available_names and image_gen_ready()),
-                        )
-                    completion.ui.set_reference_images(attached_images)
-                    ui_reminder = completion.ui.reminder()
-                    if completion.ui.figure:
-                        # 判据型补充（"造型不对""比例失调"）抽不出可数条目，机械核对不了，
-                        # 但必须每轮点名：它沉在历史里，模型就会用"改过了"代替"判据过了"。
-                        criteria = [c.text for c in self._spec_constraints() if c.kind == 'criterion']
-                        if criteria:
-                            ui_reminder += '\n' + system_reminder(
-                                '用户本轮提出的质量判据，逐条对照后才能收尾（JSON 为用户消息数据）：'
-                                + json.dumps(criteria[-4:], ensure_ascii=False))
-                    if ui_reminder and mode is PlanMode.NORMAL:
-                        reminder += '\n' + system_reminder(ui_reminder)
-                    base_frontend, base_graphics, base_game = getattr(
-                        self, '_turn_ui_guides',
-                        (completion.ui.active, completion.ui.graphics, completion.ui.game),
-                    )
-                    guide_frontend = base_frontend or (completion.ui.changed and completion.ui.active)
-                    guide_graphics = base_graphics or (completion.ui.changed and completion.ui.graphics)
-                    guide_game = base_game or (completion.ui.changed and completion.ui.game)
-                    active_block = self._active_skill_block(frontend=guide_frontend,
-                                                            graphics=guide_graphics,
-                                                            game=guide_game, exposed=exposed)
-                    visual = completion.ui.visual_status()
-                    self._trace.context['ui_workflow'] = {
-                        'active': completion.ui.active, 'game': completion.ui.game,
-                        'graphics': completion.ui.graphics,
-                        'visual_channel': visual['channel'], 'screenshots': visual['total'],
-                        'pending_screenshots': visual['pending_count']}
-                    if self.context_manager is not None:
-                        prepare_task = asyncio.create_task(self.context_manager.aprepare_messages(conv))
-                    if env_task is not None:
-                        environment = await env_task
-                        env_task = None
-                    environment, stable_system, env_text = await self._build_system_and_trace(
-                        mode=mode, final_round=final_round, available_names=available_names,
-                        exposed=exposed, tool_directory=tool_directory, environment=environment,
-                        attached_images=attached_images,
-                    )
-                    if active_block:
-                        # 放在 System.environment（前缀缓存断点之后），避免任务切换时
-                        # 改动 messages[0] 导致整段历史前缀缓存从 0 失效。
-                        env_text = f"{env_text}\n\n{active_block}" if env_text else active_block
-                    if prepare_task is not None:
-                        messages, spilled = await prepare_task
-                        prepare_task = None
-                finally:
-                    for pending_task in (env_task, prepare_task):
-                        if pending_task is not None and not pending_task.done():
-                            pending_task.cancel()
-                            await asyncio.gather(pending_task, return_exceptions=True)
-                if self.context_manager is not None:
-                    manager = self.context_manager
-                    if spilled:
-                        spilled_paths = [
-                            b.archive_path for m in messages for b in m.tool_results if b.archive_path
-                        ]
-                        self._trace.write('spill', count=spilled, paths=spilled_paths[:16])
-                        yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
-                    # 引导投影只进请求不进历史：随后的压缩判定与估算仍用未投影
-                    # 的 messages，压缩成功重建历史后会在 Request 组装处再投影。
-                    projected_messages = sanitize_request_messages(self._project_steering_input(messages))
-                    budget_request = Request(messages=_pkg_symbol('deduplicate_results', deduplicate_results)(projected_messages), tools=[] if final_round else tool_defs,
-                                             system=System(stable=stable_system, environment=env_text), reminder=reminder,
-                                             output_contract=turn_contract)
-                    tokenizer = manager._tokenizer()
-                    non_tool_overhead = request_overhead(Request(
-                        system=budget_request.system, reminder=budget_request.reminder,
-                        output_contract=budget_request.output_contract,
-                    ), tokenizer=tokenizer)
-                    dir_overhead = math.ceil(len(tool_directory.encode('utf-8')) / 3) if (tool_directory and not final_round) else 0
-                    self._base_request_overhead = max(0, non_tool_overhead - dir_overhead)
-                    budget_overhead = request_overhead(budget_request, tokenizer=tokenizer) if budget_request.tools else non_tool_overhead
-                    est_fn = _pkg_symbol('estimate_request', estimate_request)
-                    full_input = est_fn(
-                        budget_request, conv, overhead_tokens=budget_overhead,
-                    ) if est_fn is _DEFAULT_ESTIMATE_REQUEST else est_fn(budget_request, conv)
-                    reuse_budget = True
-                    output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
-                    safety = safety_margin(manager.context_window)
-                    input_limit = manager.input_limit(output_budget)
-                    if budget_overhead + output_budget + safety >= manager.context_window:
-                        raise ContextCompactionError(
-                            "系统提示、工具定义和输出预留已超过上下文安全预算；"
-                            "压缩对话无法解决，请减少工具或输出上限，或选择更大窗口的模型")
-                    # 主动压缩必须以「有历史可压」为前提。固定开销（系统提示 +
-                    # 工具 schema）占满预算时，摘要最多只能换掉历史，压不动开销：
-                    # keep_start == 0 表示全部历史都落在保留窗口内，压缩结果恒为
-                    # 「原历史 + 摘要」，只会白跑一次最贵的请求并给自动压缩熔断器
-                    # 记一次失败（小窗口模型上会每轮重试，直到整个会话被熔断）。
-                    proactive = (not manager.runtime.auto_compact.tripped()
-                                 and full_input >= input_limit)
-                    if not auto_compaction_failed and (manager.should_auto_compact(conv, budget_request.messages) or
-                            (proactive and keep_start(messages) > 0)):
-                        # Compaction hooks and history replacement can change
-                        # the projection. Rebuild even if the attempt fails.
-                        reuse_budget = False
-                        before = conv.estimate_tokens(messages)
-                        compact_started = time.perf_counter()
-                        yield Event(compact=CompactEvent("auto", "before", before))
-                        await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="auto")
-                        try:
-                            if await manager.acompact(conv, tool_defs, reason="auto", messages=messages):
-                                messages = conv.messages()
-                                self._project_rules.reset_exposure()
-                                self._clear_read_cache()
-                                after = conv.estimate_tokens()
-                                yield Event(compact=CompactEvent("auto", "after", before, after))
-                            else:
-                                auto_compaction_failed = True
-                                skip_emergency_compaction = True
-                                auto_compaction_transient = False
-                                after = before
-                                yield Event(compact=CompactEvent(
-                                    "auto", "failed", before,
-                                    error=manager.last_error or "未产生更小的上下文，已保留原对话"))
-                        except ContextCompactionError as exc:
-                            auto_compaction_failed = True
-                            skip_emergency_compaction = True
-                            auto_compaction_transient = not manager.runtime.auto_compact.tripped()
-                            after = before
-                            suffix = "；连续失败三次，已暂停自动压缩，可用 /compact 手动重试" if manager.runtime.auto_compact.tripped() else "；保留原上下文继续请求"
-                            yield Event(compact=CompactEvent("auto", "failed", before, error=str(exc) + suffix))
-                        # PostCompact 与 PreCompact 成对：没压缩成功也要收尾，
-                        # 否则「开始了但没结束」会让依赖配对的 Hook 一直悬着。
-                        await self._dispatch_hook(HookEvent.POST_COMPACT, trigger="auto", before_tokens=before, after_tokens=after)
-                        self._trace.write('compaction', reason='auto', before_tokens=before, after_tokens=after,
-                                          duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
-                else:
-                    messages = conv.messages()
-                if final_round:
-                    # 收尾轮刻意不带工具。放在组装 Request 之前、压缩之后：压缩要用
-                    # 完整工具表生成恢复附件，不能用空表。
-                    tool_defs = []
-                if reuse_budget:
-                    request = budget_request
-                    request.managed_retries = True
-                else:
-                    projected_messages = sanitize_request_messages(self._project_steering_input(messages))
-                    request = Request(
-                        messages=_pkg_symbol('deduplicate_results', deduplicate_results)(projected_messages),
-                        tools=tool_defs,
-                        system=System(stable=stable_system, environment=env_text),
-                        reminder=reminder,
-                        managed_retries=True,
-                        output_contract=turn_contract,
-                    )
-                    full_input = _pkg_symbol('estimate_request', estimate_request)(request, conv)
-                request.routine_continuation = (iteration > 1 and progress.routine_success
-                                                and not final_round and mode is PlanMode.NORMAL
-                                                and turn_contract is None and not completion.ui.active)
-                # Reserve the effective output budget too. Test/third-party
-                # providers without a declared budget retain the safety margin.
-                safety = safety_margin(self.context_manager.context_window)
-                current_budget = int(request.max_output_tokens
-                                     or getattr(self.provider, '_max_output_tokens', 0) or 0)
-                # 交付物（3D/可视化/交互页面）的体量由内容决定，不由档位决定。
-                # 只抬**这一次请求**的上限、不动 provider 实例：否则下一轮、甚至
-                # 另一个会话都会继承这次抬高的额度。档位指令照旧控制篇幅，这里
-                # 只消除"写到一半被 cap 砍断"。
-                reserve = raise_output_budget(
-                    current_budget, completion.ui.output_floor(),
-                    available=self.context_manager.context_window - full_input - safety)
-                if reserve > current_budget:
-                    request.max_output_tokens = reserve
-                output_budget = max(current_budget, reserve)
-                if full_input + output_budget + safety >= self.context_manager.context_window:
-                    raise ContextCompactionError(
-                        f"完整请求预计需要 {full_input:,} 输入 tokens 和 {output_budget:,} 输出 tokens，"
-                        "超过上下文安全预算；请减少工具、附件或输出上限，或选择更大窗口的模型")
-                self._trace.write('prepare', iteration=iteration,
-                                  duration_ms=round((time.perf_counter() - prepare_started) * 1000, 3),
-                                  estimated_input_tokens=full_input, output_reserve=output_budget)
-                request.usage_by_category = usage_categories(request, conv, skill_message=bool(active_block),
-                                                            estimated_total=full_input)
-                yield Event(usage_by_category=request.usage_by_category,
-                            context_used=sum(request.usage_by_category.values()),
-                            context_size=self.context_manager.context_window)
-                truncated = 0
-                consecutive_retries = 0
-                emergency_compacted = False
-                pending_tools: dict[str, tuple[str, dict[str, Any]]] = {}
-                while True:
-                    emitted = False
-                    try:
-                        async for event in self._stream_until_steering(
-                                conv, active_response, request,
-                                cuttable=not final_round and turn_contract is None):
-                            emitted = True
-                            # 记下"只发出、没提交"的工具卡：截断后要把它收尾成
-                            # 未执行，否则重试会多出一张永远停在请求中的幽灵卡。
-                            if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
-                                pending_tools[event.tool.tool_id] = (event.tool.name,
-                                                                     event.tool.arguments)
-                            yield event
-                        break
-                    except PromptTooLongError as exc:
-                        if emergency_compacted:
-                            raise
-                        emergency_compacted = True
-                        active_response = _Response()
-                        pending_tools.clear()
-                        async for ev in self._prepare_emergency_compaction(
-                                conv, request, tool_defs, active_block, output_budget, safety, exc, skip_emergency_compaction):
-                            yield ev
-                        full_input = _pkg_symbol('estimate_request', estimate_request)(request, conv)
-                    except ResponseIncompleteError as exc:
-                        # 输出被单轮上限截断。同样的输入按同样的上限重跑，
-                        # 只会得到同样长的废稿——唯一有效的动作是把这一轮的
-                        # 上限抬上去，而不是像网络抖动那样原样重试。
-                        truncated += 1
-                        grown = grow_output_budget(
-                            output_budget,
-                            available=(self.context_manager.context_window
-                                       - full_input - safety))
-                        # 工具尚未执行（执行发生在这一轮流结束之后），所以
-                        # 作废半截响应重来不会产生副作用；预算也加不上去时，
-                        # 只能如实收尾并给出改法。
-                        if truncated > TRUNCATION_MAX_RETRIES or not grown:
-                            raise _truncation_exhausted(
-                                exc, output_budget,
-                                code=bool(pending_tools) or completion.ui.active) from exc
-                        for tool_id, (name, arguments) in pending_tools.items():
-                            yield Event(tool=ToolEvent(
-                                tool_id, name, arguments, ToolPhase.END,
-                                Result('输出被截断，此步骤未执行。', True, 'output_truncated'),
-                                'not_applied'))
-                        pending_tools.clear()
-                        # 半截正文与半截调用一起作废，界面从头重放这一轮。
-                        yield Event(reset_text=True)
-                        active_response = _Response()
-                        yield Event(notice=(
-                            f"输出达到单轮上限（{output_budget:,} tokens），"
-                            f"已把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"),
-                            notice_kind="retry")
-                        output_budget = grown
-                        request.max_output_tokens = grown
-                    except (RateLimitError, NetworkError) as exc:
-                        if emitted:
-                            raise
-                        consecutive_retries += 1
-                        total_retries += 1
-                        if consecutive_retries > STREAM_MAX_RETRIES:
-                            # 到这里才是真的放弃了：错误文案要跟着改，
-                            # 不能还留着 provider 那边「将自动重试」的口气。
-                            raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
-                        turn_retry_limit = _pkg_symbol('STREAM_TURN_MAX_RETRIES', STREAM_TURN_MAX_RETRIES)
-                        if total_retries > turn_retry_limit:
-                            raise _retries_exhausted(exc, turn_retry_limit, turn_total=True) from exc
-                        retry_max_delay = _pkg_symbol('STREAM_RETRY_MAX_DELAY', STREAM_RETRY_MAX_DELAY)
-                        default_delay = min(2.0 ** consecutive_retries, retry_max_delay)
-                        delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
-                        # 上游让我们等的时间超过自己愿意等的时间：不再傻等，
-                        # 也不提前去撞（提前重试只会再吃一个 429）。
-                        if delay > retry_max_delay:
-                            raise _retry_too_long(exc, delay, retry_max_delay) from exc
-                        # _stream_once 已向 response 累积部分状态（如 thinking），
-                        # 重试必须从干净的 _Response 开始，避免内容重复。
-                        active_response = _Response()
-                        retry = RetryStatus(_retry_reason(exc), consecutive_retries, STREAM_MAX_RETRIES, time.monotonic() + delay)
-                        yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
-                        await asyncio.sleep(delay)
-                        yield Event(retry=replace(retry, retry_at=None))
-                if auto_compaction_transient and self.context_manager is not None and not self.context_manager.runtime.auto_compact.tripped():
-                    # 本轮模型请求正常完成，说明早先一次自动压缩超时/限流只是瞬时故障；
-                    # 后续若真的撞上上下文超限仍允许触发紧急压缩（主动自动压缩本轮仍不重复打扰）。
-                    skip_emergency_compaction = False
-                    auto_compaction_transient = False
+                final_round = state.stalled or deadline_closing or iteration > self.max_iterations
+                async with aclosing(self._prepare_iteration_request(state, iteration, final_round, prepare_started)) as prep_events:
+                    async for ev in prep_events:
+                        yield ev
+                async with aclosing(self._stream_iteration_with_retries(state, final_round)) as stream_events:
+                    async for ev in stream_events:
+                        yield ev
+                if state.auto_compaction_transient and self.context_manager is not None and not self.context_manager.runtime.auto_compact.tripped():
+                    state.skip_emergency_compaction = False
+                    state.auto_compaction_transient = False
                 if self._steering_cut_stream:
-                    # 生成中途被补充叫停：已经流给用户的正文不能收回去，把它定格成
-                    # 这一段的回复；没执行的工具卡逐个收尾成「未执行」，历史里不留
-                    # 悬空 tool_use。下一次循环开头 `_consume_steering` 就把补充交给
-                    # 模型——这就是「插入消息马上生效」在生成期的落点。
                     self._steering_cut_stream = False
-                    flushed, response_saved = self._flush_interrupted_response(
-                        conv, active_response, request, iteration, with_trace=True, pending_tools=pending_tools)
-                    for ev in flushed:
-                        yield ev
-                    continue
-                # 续跑闸（对应 WorkBuddy 的 codebuddyShouldKeepTurnAlive）：模型已经
-                # 写完本轮产出，但缓冲里有插话时本轮不许结束——强制再跑一轮而不是
-                # final_output，于是这条插话天然成为下一次模型请求的最新输入。
-                # 顺位：steer 缓冲 > 通知（notification_fn 只作 reminder，不续跑）。
-                if self.steering.pending and not final_round:
-                    flushed, response_saved = self._flush_interrupted_response(
-                        conv, active_response, request, iteration, with_trace=False)
-                    for ev in flushed:
-                        yield ev
-                    continue
-                verified_final = (not stalled and not active_response.calls
-                                  and completion.assessment()['status'] == 'completed')
-                if final_round and not verified_final:
-                    termination_reason, done_event = self._apply_final_round_block(
-                        conv, active_response, request, deadline_closing=deadline_closing, stalled=stalled,
+                    assert state.request is not None and state.active_response is not None
+                    flushed, state.response_saved = self._flush_interrupted_response(
+                        conv, state.active_response, state.request, iteration,
+                        with_trace=True, pending_tools=state.pending_tools,
                     )
-                    response_saved = True
+                    for ev in flushed:
+                        yield ev
+                    continue
+                if self.steering.pending and not final_round:
+                    assert state.request is not None and state.active_response is not None
+                    flushed, state.response_saved = self._flush_interrupted_response(
+                        conv, state.active_response, state.request, iteration, with_trace=False,
+                    )
+                    for ev in flushed:
+                        yield ev
+                    continue
+                verified_final = (not state.stalled and not state.active_response.calls
+                                  and state.completion.assessment()['status'] == 'completed')
+                if final_round and not verified_final:
+                    assert state.request is not None
+                    state.termination_reason, done_event = self._apply_final_round_block(
+                        conv, state.active_response, state.request,
+                        deadline_closing=deadline_closing, stalled=state.stalled,
+                    )
+                    state.response_saved = True
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration)
-                    # 轮次上限照旧报给界面：给出结论不代表这轮没被截断。
-                    outcome = 'blocked'
+                    state.outcome = 'blocked'
                     yield done_event
                     return
-                if not active_response.calls:
-                    premature = (
-                        None
-                        if (final_round or turn_contract is not None or mode is not PlanMode.NORMAL
-                            or iteration >= self.max_iterations
-                            or self._continuation_recoveries >= MAX_PREMATURE_STOP_RECOVERIES
-                            or (not self.is_subagent and pending_choice(active_response.text) is not None))
-                        else detect_premature_stop(
-                            active_response.text,
-                            had_tools=progress.completed > 0,
-                            user_continued=self._user_continued,
-                            has_unfinished_plan=bool(
-                                self.plan is not None
-                                and any(step.status != 'completed' for step in self.plan.steps)
-                            ),
-                            is_blocked=completion.assessment()['status'] == 'needs_attention',
-                            has_missing_target=bool(self._repair_guard.missing),
-                        )
-                    )
-                    if premature is not None:
-                        self._continuation_recoveries += 1
-                        self._continuation_note = continuation_nudge_reminder(premature)
-                        self._trace.write(
-                            'premature_stop_recovered',
-                            iteration=iteration,
-                            reason=premature.reason,
-                            attempt=self._continuation_recoveries,
-                        )
-                        response_saved = True
-                        for ev in self._reset_for_repair_retry(
-                                conv, active_response, request, '正在继续完成剩余步骤。'):
+                if not state.active_response.calls:
+                    async with aclosing(self._handle_no_tool_response(state, iteration, final_round)) as reply_events:
+                        async for ev in reply_events:
                             yield ev
+                    if state.continue_loop:
                         continue
-                    missing_ui = completion.ui.assessment()['missing']
-                    if (completion.ui.can_trigger_recovery()
-                            and turn_contract is None
-                            and mode is PlanMode.NORMAL and iteration < self.max_iterations):
-                        # Bounded repair opportunities only when the model actually makes
-                        # tool progress after a nudge; zero-tool stalls stop after 1 nudge.
-                        completion.ui.mark_recovery_triggered()
-                        response_saved = True
-                        for ev in self._reset_for_repair_retry(
-                                conv, active_response, request, '正在补充交互成品验收：' + '；'.join(missing_ui) + '。'):
-                            yield ev
-                        continue
-                    # 规格回查：交付前把用户原话里的限制型条目逐条核对一次。
-                    # 机械可测（列表条数、必须出现的字面量、成品文件名）才判，
-                    # 判出问题给一次修补机会，仍不满足就如实写进回答而不是假装通过。
-                    # 结构化输出（JSON 契约）不走这条：往契约正文追加一句话会破坏格式。
-                    artifacts = list((completion.assessment().get('delivery') or {}).get('artifacts') or [])
-                    violations = [] if turn_contract is not None else await asyncio.to_thread(
-                        self._spec_audit, active_response.text, artifacts)
-                    self.spec_violations = violations
-                    if (violations and not self._spec_repair_used and not final_round and turn_contract is None
-                            and mode is PlanMode.NORMAL and iteration < self.max_iterations):
-                        self._spec_repair_used = True
-                        self._spec_note = (checklist_reminder(self._spec_constraints())
-                                           + '\n已核对出未满足项（本地实测，不是推测）：'
-                                           + json.dumps(violations, ensure_ascii=False)
-                                           + '\n按限制修正成品或正文后重新交付；不要解释核对过程本身。')
-                        response_saved = True
-                        for ev in self._reset_for_repair_retry(
-                                conv, active_response, request, '正在按交付前的规格核对补齐。'):
-                            yield ev
-                        continue
-                    if self._reply_review_active() and turn_contract is None:
-                        async for ev in self._run_reply_review(request, active_response, iteration):
-                            yield ev
-                    if missing_ui and turn_contract is None:
-                        suffix = '\n\n尚未完成验收：' + '；'.join(missing_ui) + '。'
-                        active_response.text += suffix
-                        if active_response.end is not None:
-                            active_response.end = replace(active_response.end, response_items=[])
-                        yield Event(text=suffix)
-                    if violations:
-                        # 审校可能删过尾巴，交付文本变了就重新核对一遍再下结论。
-                        remaining = self._spec_audit(active_response.text, artifacts)
-                        self.spec_violations = remaining
-                        if remaining:
-                            suffix = '\n\n规格核对：' + '；'.join(remaining) + '。'
-                            active_response.text += suffix
-                            if active_response.end is not None:
-                                active_response.end = replace(active_response.end, response_items=[])
-                            yield Event(text=suffix)
-                            yield Event(notice='本次交付有 ' + str(len(remaining)) + ' 条规格未满足，已在回答中标明。',
-                                        notice_kind='verification')
-                    if not active_response.text:
-                        active_response.text = "模型没有返回可显示的文本。"
-                        yield Event(text=active_response.text)
-                    if not final_round and not self.steering.finish_if_empty():
-                        self._save(conv, active_response)
-                        self._usage(conv, active_response, request)
-                        response_saved = True
-                        yield Event(commit=True)
-                        continue
-                    self.completion_report = completion.assessment()
-                    self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
-                    self.completion_report['pending_steering'] = 0
-                    # 正文里把候选摆给用户看，就是"停在这里等回答"：这一轮不能记成
-                    # answered。记成 answered 的后果是界面收尾成「已完成」、也没有
-                    # 任何等待态的入口，用户还没答，这次对话就已经结束了。
-                    # 子 Agent 的读者是主 Agent 不是用户，问题交不回用户手上，不算。
-                    waited = None if self.is_subagent else pending_choice(active_response.text)
-                    saved_report = self.completion_report if self.completion_report.get('delivery') or self._task_updates else None
-                    self._save(conv, active_response, turn_status='needs_input' if waited else 'answered',
-                               completion_report=saved_report)
-                    self._usage(conv, active_response, request)
-                    response_saved = True
-                    if self.on_loop_complete is not None and active_response.end and active_response.end.stop_reason in {"stop", "end_turn"}:
-                        try:
-                            self.on_loop_complete(conv)
-                        except Exception:
-                            logging.getLogger(__name__).debug("loop complete callback failed", exc_info=True)
-                    if waited is not None:
-                        # 具体问了什么由界面按正文还原（同一个判定），这里只把状态交出去。
-                        outcome = 'needs_input'
-                        self.pending_clarification = waited
-                        await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome=outcome)
-                        yield Event(done=True, outcome=outcome, stop_reason='needs_input')
+                    if state.finished:
                         return
-                    # Stop 只在自然停止前触发：取消与出错路径不触发。
-                    await self._dispatch_hook(HookEvent.STOP, iter=iteration)
-                    outcome = 'answered'
-                    from ..verification import completion_notice
-                    delivery = completion_notice(self.completion_report)
-                    if delivery:
-                        yield Event(notice=delivery, notice_kind='verification')
-                    scoped = self._scope_notice()
-                    if scoped:
-                        yield Event(notice=scoped, notice_kind='task_scope')
-                    yield Event(done=True, outcome=outcome, stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
+                async with aclosing(self._run_tool_round_tail(state, iteration)) as tail_events:
+                    async for ev in tail_events:
+                        yield ev
+                if state.finished:
                     return
-                self._save(conv, active_response)
-                self._usage(conv, active_response, request)
-                response_saved = True
-                pending_calls = list(active_response.calls)
-                journal = self.execution_journal
-                if journal_started and journal is not None:
-                    await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages())
-                yield Event(commit=True)
-                results = completed_results
-                async with aclosing(self._execute_tool_batch(
-                        conv, mode, request, active_response, iteration, completion, results, journal_started)) as batch_events:
-                    async for tool_event in batch_events:
-                        yield tool_event
-                pending_calls = []
-                # 追问被打回（重复确认 / 同一问题再问 / 追问超预算）说明模型不肯自己决定。
-                # 连着两轮都在追问上打转就收尾；中间干过活（这轮没有打回）就重新计数，
-                # 免得"问一次、干一段活、再问一次"也被判成死循环。
-                rejected = next((code for code in (self._result_code(item.content) for item in results)
-                                 if code in CLARIFICATION_REJECTIONS), '')
-                rejected_clarifications = rejected_clarifications + 1 if rejected else 0
-                if rejected_clarifications >= 2:
-                    text = CLARIFICATION_REJECTIONS[rejected]
-                    conv.add_assistant(text, turn_status='blocked')
-                    outcome = 'blocked'
-                    yield Event(text='\n\n'+text, done=True, outcome='blocked', stop_reason='clarification_limit')
-                    await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='blocked')
-                    return
-                if self.pending_clarification is not None:
-                    # 提问卡已经完整展示问题与选项，不在对话正文重复渲染。
-                    conv.add_assistant('', turn_status='needs_input')
-                    outcome = 'needs_input'
-                    yield Event(done=True, outcome='needs_input', stop_reason='needs_input')
-                    await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='needs_input')
-                    return
-                all_unknown = bool(results) and all(item.is_error and self._result_code(item.content) == "unknown_tool" for item in results)
-                unknown_rounds = unknown_rounds + 1 if all_unknown else 0
-                if unknown_rounds >= self.max_unknown_tool_rounds:
-                    conv.add_assistant(UNKNOWN_TOOL_NOTICE)
-                    await self._dispatch_hook(HookEvent.STOP, iter=iteration)
-                    outcome = 'blocked'
-                    yield Event(text=UNKNOWN_TOOL_NOTICE, done=True, outcome=outcome, stop_reason="unknown_tool_limit")
-                    return
-                progress.observe(active_response.calls, results)
-                if progress.stalled:
-                    stalled = True
-                    yield Event(notice=NO_PROGRESS_NOTICE)
-                elif progress.warning_due:
-                    self.context_manager.runtime.append_reminders([
-                        "连续多轮工具调用返回相同结果或相同报错，任务没有推进。不要只改命令写法重试同一错误；"
-                        "读取具体错误，核实 shell、环境变量作用域与启动方式后再修正。不要再重复相同目录/文件检查，"
-                        "利用已有结果实施下一步；如确实无法推进，说明具体阻碍。不要再次问好或重复承诺。"])
-                    yield Event(notice="检测到重复检查，正在要求模型调整执行步骤。")
-                # 轮次上限不再在这里截断：上面最后那一轮工具的结果刚写进历史，还没
-                # 有任何请求读过它们。让循环再跑一圈（final_round 收尾轮）把它们
-                # 交给模型，产出才算落地；直接返回等于把这一轮的输出静默丢掉。
         except asyncio.CancelledError:
             deadline = budget.timed_out
             budget.exhausted = deadline
-            outcome = 'blocked' if deadline else 'interrupted'
-            termination_reason = 'turn_deadline' if deadline else 'cancelled'
-            if active_response is not None and not response_saved and turn_contract is None:
-                yield Event(text=active_response.text[active_response.visible_chars:])
+            state.outcome = 'blocked' if deadline else 'interrupted'
+            state.termination_reason = 'turn_deadline' if deadline else 'cancelled'
+            if state.active_response is not None and not state.response_saved and state.turn_contract is None:
+                yield Event(text=state.active_response.text[state.active_response.visible_chars:])
             notice = TURN_LIMIT_NOTICE if deadline else CANCELLED_NOTICE
             replaced = self._repair_cancelled_history(
-                conv, active_response, response_saved, pending_calls, completed_results,
+                conv, state.active_response, state.response_saved, state.pending_calls, state.completed_results,
                 notice=notice, code='turn_deadline' if deadline else 'cancelled',
                 status='blocked' if deadline else 'cancelled', defer_replace=True,
             )
             if replaced is not None:
                 await asyncio.to_thread(conv.replace_messages, replaced)
-            yield Event(text=notice, done=True, outcome=outcome,
+            yield Event(text=notice, done=True, outcome=state.outcome,
                         stop_reason='turn_deadline' if deadline else 'cancelled',
                         notice_kind='execution_limit' if deadline else '')
         except GeneratorExit:
-            outcome = 'interrupted'
-            termination_reason = 'cancelled'
-            self._repair_cancelled_history(conv, active_response, response_saved, pending_calls, completed_results)
+            state.outcome = 'interrupted'
+            state.termination_reason = 'cancelled'
+            self._repair_cancelled_history(
+                conv, state.active_response, state.response_saved, state.pending_calls, state.completed_results,
+            )
             raise
         except Exception as exc:
             for ev in await self._record_turn_error(
-                    conv, exc, active_response, response_saved, pending_calls, completed_results, turn_contract):
+                conv, exc, state.active_response, state.response_saved,
+                state.pending_calls, state.completed_results, state.turn_contract,
+            ):
                 yield ev
             await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=f"{type(exc).__name__}: {exc}")
             yield Event(err=exc, outcome='failed')
         finally:
             await self._finalize_turn_epilogue(
-                conv, completion, outcome, termination_reason,
-                turn_started, total_retries, journal_started, lease,
+                conv, state.completion, state.outcome, state.termination_reason,
+                state.turn_started, state.total_retries, state.journal_started, state.lease,
             )
 
     @staticmethod

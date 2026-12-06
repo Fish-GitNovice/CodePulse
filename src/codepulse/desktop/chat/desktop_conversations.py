@@ -47,6 +47,21 @@ from codepulse.hook import Event as HookEvent
 from codepulse.sessions import delete_session, export_session, get_session_file_path, list_sessions, load_session, rename_session
 from codepulse.tool import Result
 
+_LOG = logging.getLogger(__name__)
+
+_TURN_WINDOW_FLAGS: tuple[str, ...] = (
+    "_turn_stage", "_last_error", "_stopped", "_input_locked",
+    "_session_hooks_started", "_session_ended", "_turn_attachment_context",
+    "_overview_tool_calls", "_overview_plan", "_overview_last_elapsed_sec",
+)
+_TURN_RESET_DEFAULTS: tuple[tuple[str, object], ...] = (
+    ("_turn_stage", ""), ("_last_error", ""), ("_stopped", False),
+    ("_input_locked", False), ("_turn_attachment_context", ""),
+)
+_SKILL_WINDOW_ATTRS: tuple[str, ...] = (
+    "active_skills", "skills_catalog", "skills_registry", "skill_tools", "skill_executor",
+)
+
 SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
 # What one synchronous open may cost the GUI thread, in two measured terms.
 #
@@ -327,18 +342,14 @@ class DesktopConversationView:
             try:
                 checkpoint = (weakref.ref(history), sessions._file_fingerprint(history.directory / "checkpoints.json"))
             except (OSError, TypeError):
-                pass
+                _LOG.debug("读取检查点指纹失败", exc_info=True)
         self.session_states[key] = SessionState(
             key, version, controller.runtime, self._history_start,
             w.transcript.verticalScrollBar().value(), w.transcript.follow_bottom,
             w.input.toPlainText(), dict(w._attached_files), dict(w._attached_images),
             (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens),
-            {name: getattr(w, name) for name in (
-                "_turn_stage", "_last_error", "_stopped", "_input_locked",
-                "_session_hooks_started", "_session_ended", "_turn_attachment_context",
-                "_overview_tool_calls", "_overview_plan", "_overview_last_elapsed_sec") if hasattr(w, name)},
-            {name: getattr(w, name) for name in (
-                "active_skills", "skills_catalog", "skills_registry", "skill_tools", "skill_executor") if hasattr(w, name)},
+            {name: getattr(w, name) for name in _TURN_WINDOW_FLAGS if hasattr(w, name)},
+            {name: getattr(w, name) for name in _SKILL_WINDOW_ATTRS if hasattr(w, name)},
             tuple(expanded), signature,
             ring.used if ring is not None and getattr(ring, "conversation_signature", None) == signature else None,
             (conversation._anchor_input_tokens, conversation._anchor_units),
@@ -416,8 +427,7 @@ class DesktopConversationView:
             for name, value in state.flags.items():
                 setattr(w, name, value)
         else:
-            for name, value in (("_turn_stage", ""), ("_last_error", ""), ("_stopped", False),
-                                ("_input_locked", False), ("_turn_attachment_context", "")):
+            for name, value in _TURN_RESET_DEFAULTS:
                 setattr(w, name, value)
             if w.conversation.history:
                 from codepulse.agent import CANCELLED_NOTICE, ERROR_NOTICE
@@ -736,350 +746,349 @@ class DesktopConversationView:
                     item.reject('preview_scope_changed')
                 continue
             foreground_count += 1
-            if isinstance(item, events.PreviewRequested):
-                if not item.future.done():
-                    try:
-                        w.file_workspace.open_preview(item)
-                    except Exception as exc:
-                        item.reject('preview_unavailable', f'无法打开右侧预览：{exc}')
-            elif isinstance(item, events.CommandOutput):
-                w._command_output(item.text, item.is_error)
-            elif isinstance(item, events.CommandIntent) and item.action is events.Action.MODE:
-                w._apply_permission_mode(item.value)
-            elif isinstance(item, events.CommandIntent) and item.action is events.Action.CLEAR:
-                w.new_chat()
-                w._command_output("已开始新会话；旧会话仍保留在左侧空间。")
-            elif isinstance(item, events.CommandIntent) and item.action is events.Action.QUIT:
-                w.close()
-            elif isinstance(item, events.CommandIntent) and item.action is events.Action.RESUME:
-                w._resume_from_command(item.value)
-            elif isinstance(item, events.CommandIntent) and item.action is events.Action.SEND:
-                w._submit(item.extra)
-            elif isinstance(item, events.PromptGateDone):
-                # 会话级 Hook 的判定结果（None = 放行）。
-                w._finish_prompt_gate(item.decision)
-            elif isinstance(item, events.CommandIntent) and item.action is events.Action.EXTENSION:
-                w._command_extension(item.value, item.extra)
-            elif isinstance(item, events.Usage):
-                w.total_input_tokens += item.input_tokens
-                w.total_output_tokens += item.output_tokens
-                w._refresh_usage()
-            elif isinstance(item, events.InputLock):
-                w._input_locked = bool(item.locked)
-                w._input_changed()
-            elif isinstance(item, events.AssistantMessage):
-                w.conversation.add_assistant(item.text)
-                active = w.transcript.current if w.busy else None
-                # 外挂说明行：它不接管本轮输出（下面会把 current 还回去），所以
-                # 不能走"接替上一段"的收口逻辑，否则会把还在跑的回合腰斩。
-                row = w.transcript.start_message("assistant", supersede=False,
-                                                 created_at=w.conversation.history[-1].created_at)
-                row.append(item.text)
-                row.set_generating(False)
-                row.stream.finish()
-                if active is not None and not active.literal:
-                    w.transcript.current = active
-                w.transcript.set_busy(w.busy)
-                if w.session_id is not None:
-                    expected_conv = w.conversation
-                    controller = w.session_controller
+            self._dispatch_drained_item(item, runs)
 
-                    def _save_message_turn():
-                        if controller.conversation is not expected_conv:
-                            return
-                        try:
-                            controller.save()
-                        except (OSError, ValueError):
-                            pass
-
-                    w._enqueue_persist(_save_message_turn)
-                w._refresh_sessions()
-            elif isinstance(item, events.TaskNotice):
-                label = f"（{item.name}）" if item.name else ""
-                w._notice(f"后台任务 {item.task_id}{label} 已完成，结果会在下一轮请求中带给你。")
-            elif isinstance(item, events.TeamReport):
-                w._queue_team_message(item.text)
-            elif isinstance(item, events.CommandIntent) and item.action is events.Action.COMPACT:
-                w._start_compact()
-            elif isinstance(item, events.Stage):
-                w._stage_status(item.text)
-            elif isinstance(item, events.TurnStateSync):
-                w.tool_count = item.tool_count
-                w.mcp_summary = list(item.mcp_summary)
-                if item.context_window:
-                    w.context_window = item.context_window
-                    ring = getattr(w, "context_ring", None)
-                    if ring is not None and getattr(ring, "window_tokens", None) != item.context_window:
-                        ring.refresh()
-                w.live_provider = item.live_provider
-                w.live_registry = item.live_registry
-                w.live_permission = item.live_permission
-                overview = getattr(w, "overview_store", None)
-                if overview is not None:
-                    overview.on_turn_state_sync()
-            elif isinstance(item, events.ModelEvent):
-                event = item.event
-                if getattr(event, 'user_message', ''):
-                    # 同一条补充只切一次段。事件被重放（重连、队列回放）时再切一次，
-                    # 会把刚起的那一段也封掉，对话里就多出一条空消息。
-                    _steering = getattr(event, 'steering_id', '')
-                    if not (_steering and _steering in w._steering_segments):
-                        if _steering:
-                            w._steering_segments.add(_steering)
-                        # 提交那一刻切好的段（工具还在跑时就是这么做的）：它正接着
-                        # 这条补充的工具行，这里只认领，不能再切一刀——否则那次搬
-                        # 过来的进度行会连着它的结果一起被撇在上面。
-                        _cut_early = _steering in w._steering_cut
-                        w._steering_cut.discard(_steering)
-                        _live = w.transcript.current
-                        _segment = w._steering_rows.pop(_steering, None) if _steering else None
-                        if _segment is not None and _segment not in w.transcript.messages:
-                            _segment = None
-                        _head = ((_live.turn_head or _live)
-                                 if (_live is not None and _live.role == 'assistant') else None)
-                        if not _cut_early and _live is not None and _live.role == 'assistant':
-                            _live.suppress_footer = True
-                            _live.stream.feed(_live.stream.adapter.close('text'), immediate=True)
-                            _live.stream.flush()
-                            _live.set_generating(False)
-                            _live._refresh_footer()
-                            if _live.activity is not None:
-                                _live.activity.phase_label.setVisible(False)
-                        # 注入确认：这条补充提交时就已经作为普通用户消息排在对话末尾，
-                        # 这里只把它从「未读」交回历史（同一行，不另起一行）。
-                        history = w.conversation.history
-                        _index = event.user_history_index
-                        _staged, _row = w._take_pending_steering(_steering)
-                        if _row is None and _index >= 0:
-                            # 历史里那一行已经画过就复用，别插第二张一样的用户气泡。
-                            _row = next((row for row in w.transcript.messages
-                                         if row.role == 'user'
-                                         and getattr(row, 'history_index', None) == _index), None)
-                        record = history[_index] if 0 <= _index < len(history) else None
-                        if _row is None:
-                            _row = w._start_message(
-                                'user',
-                                event.user_message,
-                                created_at=record.created_at if record is not None else None,
-                                history_index=event.user_history_index,
-                                suppress_footer=True,
-                            )
-                            if record is not None:
-                                from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
-                                _row.set_images(record.images)
-                                _row.set_files(extract_attached_file_paths(record.attachment_context))
-                        else:
-                            _row.history_index = _index
-                            _row.suppress_footer = True
-                            if record is not None and record.created_at is not None:
-                                _row.set_timestamp(record.created_at)
-                            else:
-                                _row._refresh_footer()
-                            w.transcript.current = _row
-                        if _segment is not None and _segment is _live:
-                            # 这一段的工具行刚好收完，阶段行切回「等待模型响应」，
-                            # 接下来这次请求就把补充读进去。
-                            w.transcript.current = _segment
-                            if _segment.activity is not None:
-                                _segment.activity.begin_waiting()
-                            else:
-                                w.transcript.start_activity(w._turn_started, continuation=_head is not None)
-                        elif _cut_early:
-                            # 后来那句补充已经把页面切到更下面了（这一段只剩认领
-                            # 气泡的份）：把当前段还回去，别把还在跑的那段再切一刀。
-                            w.transcript.current = _live
-                        else:
-                            # 还有没读到的补充时，本段回复要插在它上面，保持提交顺序。
-                            _anchor = None
-                            for _pending in w._pending_prompt_queue:
-                                _candidate = getattr(_pending, 'row', None)
-                                if _pending.kind == 'pending' and _candidate in w.transcript.messages:
-                                    _anchor = _candidate
-                                    break
-                            _cont = _head is not None
-                            if _anchor is None:
-                                w._start_message('assistant', supersede=False, continuation=_cont, turn_head=_head)
-                            else:
-                                w.transcript.start_message_before(
-                                    _anchor, 'assistant', supersede=False, continuation=_cont, turn_head=_head)
-                            w.transcript.start_activity(w._turn_started, continuation=_cont)
-                if getattr(event, 'outcome', ''):
-                    w._turn_outcome = event.outcome
-                if getattr(event, 'plan', None) is not None:
-                    if w.transcript.current is not None:
-                        w.transcript.current.stream.feed([event.plan.to_event()], immediate=True)
-                    overview = getattr(w, "overview_store", None)
-                    if overview is not None:
-                        overview.on_plan_updated(event.plan)
-                has_input = bool(getattr(event, "input_tokens", 0)
-                                 or getattr(event, "cache_read", 0)
-                                 or getattr(event, "cache_write", 0))
-                if getattr(event, "input_tokens", 0):
-                    w.total_input_tokens += event.input_tokens
-                if getattr(event, "output_tokens", 0):
-                    w.total_output_tokens += event.output_tokens
-                if has_input:
-                    step_cache_read = max(0, int(getattr(event, "cache_read", 0) or 0))
-                    step_cache_write = max(0, int(getattr(event, "cache_write", 0) or 0))
-                    step_in = max(0, int(getattr(event, "input_tokens", 0) or 0))
-                    if getattr(event, "input_includes_cache", False):
-                        step_uncached = max(0, step_in - step_cache_read)
-                    else:
-                        step_uncached = max(0, step_in + step_cache_write)
-                    w.cache_read_tokens = step_cache_read
-                    w.cache_write_tokens = step_cache_write
-                    w.last_input_tokens = step_uncached
-                if has_input or getattr(event, "output_tokens", 0):
-                    w._refresh_usage()
-                if getattr(event, "compact", None) is not None:
-                    w._show_compact(event.compact)
-                if getattr(event, "iteration", 0):
-                    w._stage("等待模型响应")
-                    activity = w.transcript.activity()
-                    if activity is not None:
-                        activity.begin_waiting(event.iteration)
-                if getattr(event, "reset_text", False) and w.transcript.current is not None:
-                    w.transcript.current.reset_body()
-                    w.transcript.current.body.hide()
-                    # 重试会重放本轮的思考流；不清掉已渲染的推理就会显示两份。
-                    activity = w.transcript.activity()
-                    if activity is not None:
-                        activity.reset_reasoning()
-                        activity.begin_waiting()
-                        w._stage("正在重新连接模型")
-                if getattr(event, "thinking", "") and w.show_thinking:
-                    w.transcript.reasoning(event.thinking)
-                    w._stage("正在思考")
-                if event.text:
-                    from codepulse.agent import CANCELLED_NOTICE
-                    if not (getattr(event, "stop_reason", None) == "cancelled"
-                            and event.text in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}):
-                        w._append(event.text)
-                        w._stage("正在回复")
-                if getattr(event, 'text_done', False):
-                    activity = w.transcript.activity()
-                    if activity is not None:
-                        activity.response_text_done()
-                    w._stage('等待模型结束确认')
-                if event.tool:
-                    w.transcript.tool_event(event.tool)
-                    w.file_workspace.present_tool_output(event.tool)
-                    w._stage("正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果")
-                    if event.tool.approval_status:
-                        w._stage({'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status])
-                    overview = getattr(w, "overview_store", None)
-                    if overview is not None:
-                        overview.on_tool_event(event.tool)
-                if event.notice and getattr(event, 'retry', None) is None:
-                    if getattr(event, 'notice_kind', '') == 'steering':
-                        # 插话被策略拦截：核销对应的乐观引导行。
-                        w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
-                    w._append("\n"+event.notice+"\n", "meta")
-                    w._stage_status(event.notice)
-                if getattr(event, 'retry', None) is not None:
-                    activity = w.transcript.activity()
-                    if activity is not None:
-                        activity.phase_label.set_retry(event.retry)
-                if event.err:
-                    w._last_error = str(event.err)
-                    if w.transcript.current is None:
-                        w.transcript.start_message('assistant')
-                    w.transcript.current.stream.finish('error', {
-                        'code': type(event.err).__name__, 'message': str(event.err)})
-                if getattr(event, "stop_reason", None) == "cancelled":
-                    w._stopped = True
-                if getattr(event, 'done', False):
-                    # Agent 完成与连接/会话清理分开。保留 busy 防止新轮抢用资源，
-                    # 但不要把后台清理时间算成模型还在打字。
-                    self._finish_reply()
-                    w._stage('正在收尾')
-                    w._set_status('回复已结束，正在收尾')
-            elif isinstance(item, events.PermissionNeeded):
-                # 与工具事件带 approval_status='awaiting_approval' 时同一句话：
-                # 授权等待只有一个状态，不该因为消息从哪个入口进来而换说法。
-                w._stage("等待你的授权")
-                if w.transcript.current is not None:
-                    w.transcript.current.stream.flush()
-                activity = w.transcript.activity()
-                if activity is not None:
-                    activity.waiting(item.request.tool_name)
-                w._show_permission(item.request, item.future, item.loop)
-            elif isinstance(item, (events.Failure, events.Cancelled)):
-                if isinstance(item, events.Failure):
-                    w._last_error = item.text
-                else:
-                    w._stopped = True
-                if w.transcript.current is None:
-                    w.transcript.start_message('assistant')
-                stream = w.transcript.current.stream
-                if isinstance(item, events.Failure) and stream.adapter.stopped:
-                    stream.transport_error(item.text)
-                else:
-                    stream.finish('error' if isinstance(item, events.Failure) else 'cancel',
-                        {'code': 'request_error', 'message': item.text} if isinstance(item, events.Failure) else None)
-            elif isinstance(item, events.Finished):
+    def _dispatch_drained_item(self, item, runs):
+        w = self.window
+        if isinstance(item, events.PreviewRequested):
+            if not item.future.done():
                 try:
-                    self._finish_reply()
-                finally:
-                    # 收尾渲染是"画"，运行态是"记账"：画失败也要把账结清。
-                    # 否则 `run.running` 与 `busy` 会一直停在"跑步中"——侧栏那条
-                    # 会话行尾的脉冲点永远转下去，用户也没法再发下一条。异常本身
-                    # 照旧抛出去（不吞），只是把记账放进 finally。
-                    if runs is not None:
-                        run = runs.current()
-                        staged = run.gate.get('staged_message') if run is not None and run.gate else None
-                        if staged is not None and staged not in w._pending_prompt_queue:
-                            staged.kind = 'held'
-                            w._pending_prompt_queue.appendleft(staged)
-                            w._pending_prompt = None
-                            w._sync_pending_messages()
-                        runs.finished()
-                        # 「最近」按轮次结束时间排：本轮收尾这一刻盖时间戳，失败/停止
-                        # 也走到这里（`Finished` 是唯一的轮次终点事件），随后的
-                        # `_refresh_sessions` 把这条会话搬到最前。
-                        if w.session_id is not None:
-                            w.project_registry.touch_activity(w.project, w.session_id)
-                    # 轮次终点补记一次累计用量：第一轮的 usage 事件到达时档案
-                    # 还没建（writer 为 None，`save_usage` 会静默跳过），只挂
-                    # 在事件会上永久漏掉这一轮——用户重开会话就看不到缓存区。
-                    w._persist_usage(async_write=True)
-                    w.busy = False
-                    w.transcript.set_busy(False)
-                w.provider_menu.setEnabled(True)
-                w.permission_menu.setEnabled(not w.plan_mode)
-                # 运行中换过的模型现在才落地：本轮跑完，把 skill 执行器、上下文
-                # 窗口这些运行时对象对齐到用户最后选中的那个。弹层保持原样，
-                # 不打断可能正开着挑模型的用户。
-                w._turn_provider_config = None
-                if getattr(w, "_provider_sync_pending", False):
-                    w._provider_sync_pending = False
-                    w._sync_provider_runtime(close_popup=False)
-                w.send_controls.setCurrentWidget(w.send_button)
-                w._input_changed()
-                w._set_status("请求失败" if w._last_error else "已停止" if w._stopped else w._usage_text())
-                w._refresh_sessions()
-                ring = getattr(w, "context_ring", None)
-                if ring is not None:
-                    ring.refresh()
-                overview = getattr(w, "overview_store", None)
-                if overview is not None:
-                    overview.on_turn_finished()
-                # A reply can finish while the user edits settings. Preserve
-                # that editor's focus instead of moving it to hidden chat input.
-                if w._settings_dialog is None:
-                    w.input.setFocus()
-                if w._turn_outcome == 'needs_input' and not w._last_error and not w._stopped:
-                    from codepulse.desktop.chat.desktop_clarification import show_question
-                    w._set_status('等待你补充信息，提交后继续执行')
-                    show_question(w)
-                # Reconcile accepted input before dispatching any new turn; persisted
-                # unread supplements resume without appending a duplicate user message.
-                w._continue_pending_guidance()
-                # 本轮结束后才处理攒下的队员消息：运行中开新轮会把正在跑的回合截断。
-                if w._turn_outcome != 'needs_input':
-                    w._flush_team_messages()
-                # Dispatch complete staged messages, including clarification supplements.
-                w._flush_queued_prompts()
+                    w.file_workspace.open_preview(item)
+                except Exception as exc:
+                    item.reject('preview_unavailable', f'无法打开右侧预览：{exc}')
+        elif isinstance(item, events.CommandOutput):
+            w._command_output(item.text, item.is_error)
+        elif isinstance(item, events.CommandIntent):
+            self._dispatch_command_intent(item)
+        elif isinstance(item, events.PromptGateDone):
+            w._finish_prompt_gate(item.decision)
+        elif isinstance(item, events.Usage):
+            w.total_input_tokens += item.input_tokens
+            w.total_output_tokens += item.output_tokens
+            w._refresh_usage()
+        elif isinstance(item, events.InputLock):
+            w._input_locked = bool(item.locked)
+            w._input_changed()
+        elif isinstance(item, events.AssistantMessage):
+            self._handle_assistant_message_item(item)
+        elif isinstance(item, events.TaskNotice):
+            label = f"（{item.name}）" if item.name else ""
+            w._notice(f"后台任务 {item.task_id}{label} 已完成，结果会在下一轮请求中带给你。")
+        elif isinstance(item, events.TeamReport):
+            w._queue_team_message(item.text)
+        elif isinstance(item, events.Stage):
+            w._stage_status(item.text)
+        elif isinstance(item, events.TurnStateSync):
+            self._handle_turn_state_sync(item)
+        elif isinstance(item, events.ModelEvent):
+            self._handle_model_event(item.event)
+        elif isinstance(item, events.PermissionNeeded):
+            w._stage("等待你的授权")
+            if w.transcript.current is not None:
+                w.transcript.current.stream.flush()
+            activity = w.transcript.activity()
+            if activity is not None:
+                activity.waiting(item.request.tool_name)
+            w._show_permission(item.request, item.future, item.loop)
+        elif isinstance(item, (events.Failure, events.Cancelled)):
+            self._handle_terminal_error_or_cancel(item)
+        elif isinstance(item, events.Finished):
+            self._handle_finished_item(runs)
+
+    def _dispatch_command_intent(self, item):
+        w = self.window
+        if item.action is events.Action.MODE:
+            w._apply_permission_mode(item.value)
+        elif item.action is events.Action.CLEAR:
+            w.new_chat()
+            w._command_output("已开始新会话；旧会话仍保留在左侧空间。")
+        elif item.action is events.Action.QUIT:
+            w.close()
+        elif item.action is events.Action.RESUME:
+            w._resume_from_command(item.value)
+        elif item.action is events.Action.SEND:
+            w._submit(item.extra)
+        elif item.action is events.Action.EXTENSION:
+            w._command_extension(item.value, item.extra)
+        elif item.action is events.Action.COMPACT:
+            w._start_compact()
+
+    def _handle_assistant_message_item(self, item):
+        w = self.window
+        w.conversation.add_assistant(item.text)
+        active = w.transcript.current if w.busy else None
+        # 外挂说明行：它不接管本轮输出（下面会把 current 还回去），所以
+        # 不能走"接替上一段"的收口逻辑，否则会把还在跑的回合腰斩。
+        row = w.transcript.start_message("assistant", supersede=False,
+                                         created_at=w.conversation.history[-1].created_at)
+        row.append(item.text)
+        row.set_generating(False)
+        row.stream.finish()
+        if active is not None and not active.literal:
+            w.transcript.current = active
+        w.transcript.set_busy(w.busy)
+        if w.session_id is not None:
+            expected_conv = w.conversation
+            controller = w.session_controller
+
+            def _save_message_turn():
+                if controller.conversation is not expected_conv:
+                    return
+                try:
+                    controller.save()
+                except (OSError, ValueError):
+                    _LOG.warning("后台保存外挂助手消息失败", exc_info=True)
+
+            w._enqueue_persist(_save_message_turn)
+        w._refresh_sessions()
+
+    def _handle_turn_state_sync(self, item):
+        w = self.window
+        w.tool_count = item.tool_count
+        w.mcp_summary = list(item.mcp_summary)
+        if item.context_window:
+            w.context_window = item.context_window
+            ring = getattr(w, "context_ring", None)
+            if ring is not None and getattr(ring, "window_tokens", None) != item.context_window:
+                ring.refresh()
+        w.live_provider = item.live_provider
+        w.live_registry = item.live_registry
+        w.live_permission = item.live_permission
+        overview = getattr(w, "overview_store", None)
+        if overview is not None:
+            overview.on_turn_state_sync()
+
+    def _handle_steered_user_message(self, event):
+        w = self.window
+        # 同一条补充只切一次段。事件被重放（重连、队列回放）时再切一次，
+        # 会把刚起的那一段也封掉，对话里就多出一条空消息。
+        _steering = getattr(event, 'steering_id', '')
+        if _steering and _steering in w._steering_segments:
+            return
+        if _steering:
+            w._steering_segments.add(_steering)
+        # 提交那一刻切好的段（工具还在跑时就是这么做的）：它正接着
+        # 这条补充的工具行，这里只认领，不能再切一刀——否则那次搬
+        # 过来的进度行会连着它的结果一起被撇在上面。
+        _cut_early = _steering in w._steering_cut
+        w._steering_cut.discard(_steering)
+        _live = w.transcript.current
+        _segment = w._steering_rows.pop(_steering, None) if _steering else None
+        if _segment is not None and _segment not in w.transcript.messages:
+            _segment = None
+        _head = ((_live.turn_head or _live)
+                 if (_live is not None and _live.role == 'assistant') else None)
+        if not _cut_early and _live is not None and _live.role == 'assistant':
+            _live.suppress_footer = True
+            _live.stream.feed(_live.stream.adapter.close('text'), immediate=True)
+            _live.stream.flush()
+            _live.set_generating(False)
+            _live._refresh_footer()
+            if _live.activity is not None:
+                _live.activity.phase_label.setVisible(False)
+        # 注入确认：这条补充提交时就已经作为普通用户消息排在对话末尾，
+        # 这里只把它从「未读」交回历史（同一行，不另起一行）。
+        history = w.conversation.history
+        _index = event.user_history_index
+        _staged, _row = w._take_pending_steering(_steering)
+        if _row is None and _index >= 0:
+            _row = next((row for row in w.transcript.messages
+                         if row.role == 'user' and getattr(row, 'history_index', None) == _index), None)
+        record = history[_index] if 0 <= _index < len(history) else None
+        if _row is None:
+            _row = w._start_message(
+                'user',
+                event.user_message,
+                created_at=record.created_at if record is not None else None,
+                history_index=event.user_history_index,
+                suppress_footer=True,
+            )
+            if record is not None:
+                from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
+                _row.set_images(record.images)
+                _row.set_files(extract_attached_file_paths(record.attachment_context))
+        else:
+            _row.history_index = _index
+            _row.suppress_footer = True
+            if record is not None and record.created_at is not None:
+                _row.set_timestamp(record.created_at)
+            else:
+                _row._refresh_footer()
+            w.transcript.current = _row
+        if _segment is not None and _segment is _live:
+            w.transcript.current = _segment
+            if _segment.activity is not None:
+                _segment.activity.begin_waiting()
+            else:
+                w.transcript.start_activity(w._turn_started, continuation=_head is not None)
+        elif _cut_early:
+            w.transcript.current = _live
+        else:
+            _anchor = None
+            for _pending in w._pending_prompt_queue:
+                _candidate = getattr(_pending, 'row', None)
+                if _pending.kind == 'pending' and _candidate in w.transcript.messages:
+                    _anchor = _candidate
+                    break
+            _cont = _head is not None
+            if _anchor is None:
+                w._start_message('assistant', supersede=False, continuation=_cont, turn_head=_head)
+            else:
+                w.transcript.start_message_before(_anchor, 'assistant', supersede=False, continuation=_cont, turn_head=_head)
+            w.transcript.start_activity(w._turn_started, continuation=_cont)
+
+    def _handle_model_event(self, event):
+        w = self.window
+        if getattr(event, 'user_message', ''):
+            self._handle_steered_user_message(event)
+        if getattr(event, 'outcome', ''):
+            w._turn_outcome = event.outcome
+        if getattr(event, 'plan', None) is not None:
+            if w.transcript.current is not None:
+                w.transcript.current.stream.feed([event.plan.to_event()], immediate=True)
+            overview = getattr(w, "overview_store", None)
+            if overview is not None:
+                overview.on_plan_updated(event.plan)
+        has_input = bool(getattr(event, "input_tokens", 0)
+                         or getattr(event, "cache_read", 0)
+                         or getattr(event, "cache_write", 0))
+        if getattr(event, "input_tokens", 0):
+            w.total_input_tokens += event.input_tokens
+        if getattr(event, "output_tokens", 0):
+            w.total_output_tokens += event.output_tokens
+        if has_input:
+            step_cache_read = max(0, int(getattr(event, "cache_read", 0) or 0))
+            step_cache_write = max(0, int(getattr(event, "cache_write", 0) or 0))
+            step_in = max(0, int(getattr(event, "input_tokens", 0) or 0))
+            step_uncached = (max(0, step_in - step_cache_read)
+                             if getattr(event, "input_includes_cache", False)
+                             else max(0, step_in + step_cache_write))
+            w.cache_read_tokens = step_cache_read
+            w.cache_write_tokens = step_cache_write
+            w.last_input_tokens = step_uncached
+        if has_input or getattr(event, "output_tokens", 0):
+            w._refresh_usage()
+        if getattr(event, "compact", None) is not None:
+            w._show_compact(event.compact)
+        if getattr(event, "iteration", 0):
+            w._stage("等待模型响应")
+            activity = w.transcript.activity()
+            if activity is not None:
+                activity.begin_waiting(event.iteration)
+        if getattr(event, "reset_text", False) and w.transcript.current is not None:
+            w.transcript.current.reset_body()
+            w.transcript.current.body.hide()
+            activity = w.transcript.activity()
+            if activity is not None:
+                activity.reset_reasoning()
+                activity.begin_waiting()
+                w._stage("正在重新连接模型")
+        if getattr(event, "thinking", "") and w.show_thinking:
+            w.transcript.reasoning(event.thinking)
+            w._stage("正在思考")
+        if event.text:
+            from codepulse.agent import CANCELLED_NOTICE
+            if not (getattr(event, "stop_reason", None) == "cancelled"
+                    and event.text in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}):
+                w._append(event.text)
+                w._stage("正在回复")
+        if getattr(event, 'text_done', False):
+            activity = w.transcript.activity()
+            if activity is not None:
+                activity.response_text_done()
+            w._stage('等待模型结束确认')
+        if event.tool:
+            w.transcript.tool_event(event.tool)
+            w.file_workspace.present_tool_output(event.tool)
+            w._stage("正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果")
+            if event.tool.approval_status:
+                w._stage({'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status])
+            overview = getattr(w, "overview_store", None)
+            if overview is not None:
+                overview.on_tool_event(event.tool)
+        if event.notice and getattr(event, 'retry', None) is None:
+            if getattr(event, 'notice_kind', '') == 'steering':
+                w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
+            w._append("\n" + event.notice + "\n", "meta")
+            w._stage_status(event.notice)
+        if getattr(event, 'retry', None) is not None:
+            activity = w.transcript.activity()
+            if activity is not None:
+                activity.phase_label.set_retry(event.retry)
+        if event.err:
+            w._last_error = str(event.err)
+            if w.transcript.current is None:
+                w.transcript.start_message('assistant')
+            w.transcript.current.stream.finish('error', {
+                'code': type(event.err).__name__, 'message': str(event.err)})
+        if getattr(event, "stop_reason", None) == "cancelled":
+            w._stopped = True
+        if getattr(event, 'done', False):
+            self._finish_reply()
+            w._stage('正在收尾')
+            w._set_status('回复已结束，正在收尾')
+
+    def _handle_terminal_error_or_cancel(self, item):
+        w = self.window
+        is_failure = isinstance(item, events.Failure)
+        if is_failure:
+            w._last_error = item.text
+        else:
+            w._stopped = True
+        if w.transcript.current is None:
+            w.transcript.start_message('assistant')
+        stream = w.transcript.current.stream
+        if is_failure and stream.adapter.stopped:
+            stream.transport_error(item.text)
+        else:
+            stream.finish('error' if is_failure else 'cancel',
+                          {'code': 'request_error', 'message': item.text} if is_failure else None)
+
+    def _handle_finished_item(self, runs):
+        w = self.window
+        try:
+            self._finish_reply()
+        finally:
+            if runs is not None:
+                run = runs.current()
+                staged = run.gate.get('staged_message') if run is not None and run.gate else None
+                if staged is not None and staged not in w._pending_prompt_queue:
+                    staged.kind = 'held'
+                    w._pending_prompt_queue.appendleft(staged)
+                    w._pending_prompt = None
+                    w._sync_pending_messages()
+                runs.finished()
+                if w.session_id is not None:
+                    w.project_registry.touch_activity(w.project, w.session_id)
+            w._persist_usage(async_write=True)
+            w.busy = False
+            w.transcript.set_busy(False)
+        w.provider_menu.setEnabled(True)
+        w.permission_menu.setEnabled(not w.plan_mode)
+        w._turn_provider_config = None
+        if getattr(w, "_provider_sync_pending", False):
+            w._provider_sync_pending = False
+            w._sync_provider_runtime(close_popup=False)
+        w.send_controls.setCurrentWidget(w.send_button)
+        w._input_changed()
+        w._set_status("请求失败" if w._last_error else "已停止" if w._stopped else w._usage_text())
+        w._refresh_sessions()
+        ring = getattr(w, "context_ring", None)
+        if ring is not None:
+            ring.refresh()
+        overview = getattr(w, "overview_store", None)
+        if overview is not None:
+            overview.on_turn_finished()
+        if w._settings_dialog is None:
+            w.input.setFocus()
+        if w._turn_outcome == 'needs_input' and not w._last_error and not w._stopped:
+            from codepulse.desktop.chat.desktop_clarification import show_question
+            w._set_status('等待你补充信息，提交后继续执行')
+            show_question(w)
+        w._continue_pending_guidance()
+        if w._turn_outcome != 'needs_input':
+            w._flush_team_messages()
+        w._flush_queued_prompts()
 
     def _finish_reply(self):
         w = self.window

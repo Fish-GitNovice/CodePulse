@@ -19,7 +19,7 @@
 import re
 
 # (匹配器, 窗口)。匹配器要么是子串，要么是带边界的正则——`1m` / `512k` 必须走后者。
-_MODEL_CONTEXT_WINDOWS = [
+_MODEL_CONTEXT_WINDOWS: list[tuple[str | re.Pattern[str], int]] = [
     # Model Studio lists these models' input tiers through 1M tokens:
     # https://help.aliyun.com/zh/model-studio/model-pricing
     (re.compile(r"(?:^|/)qwen3\.[67]-flash(?:-\d{4}-\d{2}-\d{2})?(?:-us)?$"), 1_000_000),

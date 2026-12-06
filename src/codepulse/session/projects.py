@@ -7,8 +7,9 @@ import hashlib
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Callable
 
-from ..config import load, user_config_path
+from ..config import Config, load, user_config_path
 from ..conversation import Conversation
 from ..model_scope import catalogue_path, same_path
 
@@ -25,7 +26,7 @@ _RESOLVED_LIMIT = 512
 _resolved_cache: OrderedDict[str, Path] = OrderedDict()
 
 
-def resolved_path(project) -> Path:
+def resolved_path(project: str | Path) -> Path:
     """Memoised ``Path(project).resolve()``; see the cache note above."""
     path = project if isinstance(project, Path) else Path(project)
     if not path.is_absolute():
@@ -48,17 +49,17 @@ class ProjectView:
     session_id: str | None
     title: str
     draft: str = ""
-    files: dict = field(default_factory=dict)
-    images: dict = field(default_factory=dict)
+    files: dict[str, Any] = field(default_factory=dict)
+    images: dict[str, Any] = field(default_factory=dict)
     usage: tuple[int, int, int, int] = (0, 0, 0, 0)
     last_input: int | None = None
 
 
 class ProjectRegistry:
-    def __init__(self, settings, initial: Path, *, general_project: Path | None = None):
+    def __init__(self, settings: Any, initial: Path, *, general_project: Path | None = None) -> None:
         self.settings = settings
         self.general_project = general_project.resolve() if general_project is not None else None
-        self.paths = []
+        self.paths: list[Path] = []
         self.views: dict[Path, ProjectView] = {}
         removed = settings.value("projects/removed", [])
         removed = removed if isinstance(removed, (list, tuple)) else [removed] if removed else []
@@ -78,7 +79,7 @@ class ProjectRegistry:
         if not self.is_removed(initial):
             self.add(initial)
 
-    def add(self, project):
+    def add(self, project: str | Path) -> None:
         project = resolved_path(project)
         if self.is_removed(project):
             self.removed = {item for item in self.removed if item.casefold() != str(project).casefold()}
@@ -86,11 +87,11 @@ class ProjectRegistry:
         if project != self.general_project and project not in self.paths:
             self.paths.append(project)
 
-    def is_removed(self, project):
+    def is_removed(self, project: str | Path) -> bool:
         name = str(resolved_path(project)).casefold()
         return any(item.casefold() == name for item in self.removed)
 
-    def remove(self, project):
+    def remove(self, project: str | Path) -> None:
         project = resolved_path(project)
         self.paths[:] = [path for path in self.paths if path != project]
         self.removed.add(str(project))
@@ -107,23 +108,23 @@ class ProjectRegistry:
         self.persist()
 
     @staticmethod
-    def metadata_key(project):
+    def metadata_key(project: str | Path) -> str:
         return "projects/metadata/" + ProjectRegistry.session_key(resolved_path(project)).rsplit("/", 1)[1]
 
-    def display_name(self, project):
+    def display_name(self, project: str | Path) -> str:
         project = resolved_path(project)
         if project == self.general_project:
             return "默认工作区"
         return str(self.settings.value(self.metadata_key(project) + "/name", "")) or project.name or str(project)
 
-    def rename(self, project, name):
+    def rename(self, project: str | Path, name: str) -> None:
         name = " ".join(name.split())[:80]
         if not name:
             raise ValueError("项目名称不能为空")
         self.settings.setValue(self.metadata_key(project) + "/name", name)
         self.settings.sync()
 
-    def ordered_projects(self):
+    def ordered_projects(self) -> list[Path]:
         """侧栏里的先后＝加入的先后。
 
         这里以前按「置顶 → 分区顺序 → 加入顺序」排，但那两档状态只有工作区右键
@@ -133,14 +134,14 @@ class ProjectRegistry:
         return list(self.paths)
 
     @property
-    def session_paths(self):
+    def session_paths(self) -> list[Path]:
         """普通聊天也参与最近列表，但不作为用户项目显示。"""
         paths = list(self.paths)
         if self.general_project is not None and self.general_project.is_dir():
             paths.append(self.general_project)
         return paths
 
-    def persist(self, *, sync: bool = True):
+    def persist(self, *, sync: bool = True) -> bool:
         paths = [str(path) for path in self.paths]
         if self.settings.value("projects/paths", []) == paths:
             return False
@@ -156,10 +157,10 @@ class ProjectRegistry:
         return f"projects/session/{identity}"
 
     @staticmethod
-    def session_key(project):
+    def session_key(project: str | Path) -> str:
         return ProjectRegistry._session_key_for_casefold(str(project).casefold())
 
-    def remember(self, project, view: ProjectView, *, sync: bool = True):
+    def remember(self, project: Path, view: ProjectView, *, sync: bool = True) -> None:
         self.views[project] = view
         key = self.session_key(project)
         if view.session_id:
@@ -169,7 +170,7 @@ class ProjectRegistry:
         if sync:
             self.settings.sync()
 
-    def touch_activity(self, project, session_id):
+    def touch_activity(self, project: str | Path, session_id: str) -> None:
         """记下这条会话**最近一轮对话结束**的时刻——「最近」列表按它排序。
 
         只在轮次终结（完成/失败/停止）时调用：点开会话不改变列表顺序，
@@ -179,14 +180,14 @@ class ProjectRegistry:
         key = "activity/"+self.session_key(project)+"/"+session_id
         self.settings.setValue(key, time.time())
 
-    def last_activity(self, project, session_id):
+    def last_activity(self, project: str | Path, session_id: str) -> float:
         key = "activity/"+self.session_key(project)+"/"+session_id
         try:
             return float(self.settings.value(key, 0))
         except (TypeError, ValueError, OverflowError):
             return 0.
 
-    def forget_session(self, project, session_id):
+    def forget_session(self, project: str | Path, session_id: str) -> None:
         """会话被删除后清掉它的索引项：最近活动时间（含旧版访问时间），以及指向它的「上次停留」。"""
         key = self.session_key(project)
         self.settings.remove("activity/" + key + "/" + session_id)
@@ -196,7 +197,14 @@ class ProjectRegistry:
             self.settings.sync()
 
     @staticmethod
-    def prepare(project, current_config, user_config=None, *, loader=load, scope=None):
+    def prepare(
+        project: str | Path,
+        current_config: Config,
+        user_config: str | Path | None = None,
+        *,
+        loader: Callable[[Path], Config] = load,
+        scope: str | None = None,
+    ) -> tuple[Path, Config, str]:
         """Validate everything before the UI changes the active project.
 
         ``scope`` 是模型清单范围（见 :mod:`codepulse.model_scope`）：``global``

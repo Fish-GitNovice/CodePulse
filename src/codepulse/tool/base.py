@@ -65,7 +65,8 @@ class Result:
 
 class Tool(Protocol):
     name: str
-    description: str
+    @property
+    def description(self) -> str: ...
     parameters: dict[str, Any]
     requires_permission: bool
     read_only: bool

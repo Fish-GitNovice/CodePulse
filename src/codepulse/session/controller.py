@@ -7,11 +7,16 @@ import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from ..compact import SessionRuntime
 from ..conversation import Conversation
 from ..filehistory import FileHistory
 from .. import sessions
+
+if TYPE_CHECKING:
+    from ..execution import ExecutionJournal
+    from ..llm import ImageBlock, Message
 
 
 @dataclass(frozen=True)
@@ -28,25 +33,29 @@ class SessionController:
     Each binding has a generation even when the same session is reopened. This
     lets adapters reject delayed events from an earlier binding or turn.
     """
-    def __init__(self, project: str | Path):
+    def __init__(self, project: str | Path) -> None:
         self.project = Path(project).resolve()
-        self.writer = None
+        self.writer: sessions.Writer | None = None
         self.running = False
         self.turn_id = ""
         self._turn_prepared = False
         self._synced_with_archive = False
-        self.persistence_error = None
+        self.persistence_error: Exception | None = None
         self._file_history_lock = threading.Lock()
-        self._journals = {}
+        self._journals: dict[str, ExecutionJournal] = {}
+        self._file_history: FileHistory | None = None
+        self.permission_grants: set[tuple[str, str]] = set()
+        self.mcp_session_grants: set[Any] = set()
+        self._pending_checkpoints: list[tuple[list[Message], str]] = []
         self._conversation = Conversation()
         self.bind(self.project, self._conversation)
 
     @property
-    def conversation(self):
+    def conversation(self) -> Conversation:
         return self._conversation
 
     @conversation.setter
-    def conversation(self, conversation):
+    def conversation(self, conversation: Conversation) -> None:
         if self.running:
             raise RuntimeError("不能在回复生成期间替换会话")
         old = getattr(self, "_conversation", None)
@@ -57,11 +66,11 @@ class SessionController:
         conversation.on_replace = self.replace
 
     @property
-    def identity(self):
+    def identity(self) -> SessionIdentity:
         return SessionIdentity(self.project, self.runtime.session_id, self.generation, self.turn_id)
 
     @property
-    def file_history(self):
+    def file_history(self) -> FileHistory:
         # Checkpoints contain a copy of the conversation at every turn. Opening
         # a chat should not parse that potentially large file until a turn or
         # rewind actually needs it.
@@ -71,12 +80,20 @@ class SessionController:
             return self._file_history
 
     @file_history.setter
-    def file_history(self, value):
+    def file_history(self, value: FileHistory | None) -> None:
         with self._file_history_lock:
             self._file_history = value
 
-    def bind(self, project, conversation=None, session_id=None, *, active_skills=None, hook_engine=None,
-             synced: bool = False):
+    def bind(
+        self,
+        project: str | Path,
+        conversation: Conversation | None = None,
+        session_id: str | None = None,
+        *,
+        active_skills: Any = None,
+        hook_engine: Any = None,
+        synced: bool = False,
+    ) -> None:
         if self.running:
             raise RuntimeError("不能在回复生成期间切换项目或会话")
         self.close()
@@ -98,7 +115,7 @@ class SessionController:
         self.conversation = conversation if conversation is not None else Conversation()
         self.persistence_error = None
 
-    def restore_runtime(self, runtime):
+    def restore_runtime(self, runtime: SessionRuntime) -> None:
         """Resume session context without reviving a previous event generation."""
         if self.running:
             raise RuntimeError("不能在回复生成期间恢复会话状态")
@@ -106,7 +123,7 @@ class SessionController:
             raise ValueError("运行状态不属于当前项目和会话")
         self.runtime = runtime
 
-    def ensure_writer(self, *, model="", provider=""):
+    def ensure_writer(self, *, model: str = "", provider: str = "") -> sessions.Writer:
         if self.writer is None:
             self.session_id = self.session_id or self.runtime.session_id
             self.writer = sessions.Writer(self.project, self.session_id, model=model, provider=provider)
@@ -130,14 +147,14 @@ class SessionController:
             self.writer.save_metadata()
         return self.writer
 
-    def append(self, message):
+    def append(self, message: Message) -> None:
         try:
             self.ensure_writer().append(message)
         except Exception as exc:
             self.persistence_error = exc
             raise
 
-    def create_empty(self):
+    def create_empty(self) -> str:
         """Materialize an explicit new chat using this binding's unique identity."""
         if self.running or self.conversation.history:
             raise RuntimeError("只能为未开始的新任务创建空会话")
@@ -151,16 +168,17 @@ class SessionController:
                           active_skills=self.runtime.active_skills, hook_engine=self.runtime.hook_engine)
         writer = self.ensure_writer()
         writer.mark_created()
+        assert self.session_id is not None
         return self.session_id
 
-    def replace(self, messages):
+    def replace(self, messages: list[Message]) -> None:
         try:
             self.ensure_writer().replace_all(messages)
         except Exception as exc:
             self.persistence_error = exc
             raise
 
-    def save(self, *, model="", provider="", title=None):
+    def save(self, *, model: str = "", provider: str = "", title: str | None = None) -> None:
         if not self.conversation.history and self.session_id is None:
             return
         writer = self.ensure_writer(model=model, provider=provider)
@@ -169,7 +187,7 @@ class SessionController:
             self.persistence_error = None
         writer.flush()
 
-    def save_usage(self, usage):
+    def save_usage(self, usage: Any) -> None:
         """记下本会话累计用量；失败不升级为持久化错误。
 
         只在档案已经在写的时候顺手记一笔：绝不为了统计去 `ensure_writer`
@@ -184,7 +202,7 @@ class SessionController:
         except Exception:
             logging.getLogger(__name__).debug("累计用量写入失败", exc_info=True)
 
-    def save_compactions(self, count):
+    def save_compactions(self, count: int) -> None:
         """记下本会话的压缩次数；口径与 `save_usage` 完全一致（失败不升级）。
 
         压缩发生在轮次中间，那时 writer 通常已经存在。真没有 writer 时，
@@ -198,7 +216,13 @@ class SessionController:
         except Exception:
             logging.getLogger(__name__).debug("压缩次数写入失败", exc_info=True)
 
-    def save_stats(self, *, usage=None, compactions=None, last_input=None):
+    def save_stats(
+        self,
+        *,
+        usage: Any = None,
+        compactions: int | None = None,
+        last_input: int | None = None,
+    ) -> None:
         """合并落盘用量、单步非缓存输入与压缩次数，避免同一时刻写两次 usage.json。"""
         writer = self.writer
         if writer is None or self.session_id is None:
@@ -208,7 +232,15 @@ class SessionController:
         except Exception:
             logging.getLogger(__name__).debug("会话统计写入失败", exc_info=True)
 
-    def submit_user(self, text, *, images=None, attachment_context="", checkpoint_text=None, defer_checkpoint=False):
+    def submit_user(
+        self,
+        text: str,
+        *,
+        images: list[ImageBlock] | None = None,
+        attachment_context: str = "",
+        checkpoint_text: str | None = None,
+        defer_checkpoint: bool = False,
+    ) -> None:
         if self.running:
             raise RuntimeError("当前回复尚未结束")
         messages, label = self.conversation.messages(), checkpoint_text or text
@@ -218,17 +250,17 @@ class SessionController:
             self._make_checkpoint(messages, label)
         self.conversation.add_user(text, images=images, attachment_context=attachment_context)
 
-    def _make_checkpoint(self, messages, label):
+    def _make_checkpoint(self, messages: list[Message], label: str) -> None:
         try:
             self.file_history.make_snapshot(messages, label)
         except (OSError, ValueError):
             logging.getLogger(__name__).warning("无法保存检查点", exc_info=True)
 
-    async def flush_checkpoints(self):
+    async def flush_checkpoints(self) -> None:
         pending, self._pending_checkpoints = self._pending_checkpoints, []
         if not pending:
             return
-        def save():
+        def save() -> None:
             for messages, label in pending:
                 self._make_checkpoint(messages, label)
         work = asyncio.create_task(asyncio.to_thread(save))
@@ -242,12 +274,12 @@ class SessionController:
         if cancelled:
             raise asyncio.CancelledError()
 
-    async def checkpoint(self, label):
+    async def checkpoint(self, label: str) -> None:
         """Capture command-driven work before a Skill can change project files."""
         self._pending_checkpoints.append((self.conversation.messages(), label))
         await self.flush_checkpoints()
 
-    async def run(self, agent, *, mode=None):
+    async def run(self, agent: Any, *, mode: Any = None) -> AsyncIterator[Any]:
         """Both clients consume this stream; persistence is always finalized."""
         if self.running:
             raise RuntimeError("当前回复尚未结束")
@@ -287,13 +319,21 @@ class SessionController:
                 finally:
                     self.running = False
 
-    def prepare_turn(self):
+    def prepare_turn(self) -> None:
         if self.running:
             raise RuntimeError("当前回复尚未结束")
         self.turn_id = uuid.uuid4().hex
         self._turn_prepared = True
 
-    def create_agent(self, provider, registry, system, *, agent_factory=None, **options):
+    def create_agent(
+        self,
+        provider: Any,
+        registry: Any,
+        system: Any,
+        *,
+        agent_factory: Any = None,
+        **options: Any,
+    ) -> Any:
         from ..agent import Agent
         permission = options.get('permission_engine')
         if permission is not None:
@@ -310,7 +350,7 @@ class SessionController:
         agent.execution_journal = journal
         return agent
 
-    def close(self, *, close_journals: bool = False):
+    def close(self, *, close_journals: bool = False) -> None:
         if self.writer is not None:
             self.writer.close()
             self.writer = None
@@ -325,42 +365,44 @@ class SessionController:
 
 class SessionHost:
     """Compatibility surface for UI adapters; all session state has one owner."""
+    session_controller: SessionController
+
     @property
-    def conversation(self):
+    def conversation(self) -> Conversation:
         return self.session_controller.conversation
 
     @conversation.setter
-    def conversation(self, value):
+    def conversation(self, value: Conversation) -> None:
         self.session_controller.conversation = value
 
     @property
-    def session_id(self):
+    def session_id(self) -> str | None:
         return self.session_controller.session_id
 
     @session_id.setter
-    def session_id(self, value):
+    def session_id(self, value: str | None) -> None:
         self.session_controller.session_id = value
 
     @property
-    def context_runtime(self):
+    def context_runtime(self) -> SessionRuntime:
         return self.session_controller.runtime
 
     @context_runtime.setter
-    def context_runtime(self, value):
+    def context_runtime(self, value: SessionRuntime) -> None:
         self.session_controller.runtime = value
 
     @property
-    def file_history(self):
+    def file_history(self) -> FileHistory:
         return self.session_controller.file_history
 
     @file_history.setter
-    def file_history(self, value):
+    def file_history(self, value: FileHistory | None) -> None:
         self.session_controller.file_history = value
 
     @property
-    def writer(self):
+    def writer(self) -> sessions.Writer | None:
         return self.session_controller.writer
 
     @writer.setter
-    def writer(self, value):
+    def writer(self, value: sessions.Writer | None) -> None:
         self.session_controller.writer = value
