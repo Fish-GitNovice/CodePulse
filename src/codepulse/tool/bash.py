@@ -40,6 +40,7 @@ from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_
 from ..git_safety import inspection_environment
 from ..child_env import filtered_environment
 from ..permission.commands import command_kind
+from ..permission.os_sandbox import wrap_posix_command
 from ..permission.sandbox import PathSandbox
 from ..python_runtime import command_environment
 from ..secret_guard import redact
@@ -229,6 +230,8 @@ class Bash(BaseTool):
             child_env.update(args['env'])
         if args.get('run_in_background') is True:
             return self._start_background(args, shell, argv, work_dir, child_env)
+        if os.name != 'nt' and shell != 'cmd':
+            argv = wrap_posix_command(argv, sandbox=self.sandbox, cwd=work_dir, read_only=is_read_only)
         try:
             captured = await run_process(
                 command=args['command'] if shell == 'cmd' else None,

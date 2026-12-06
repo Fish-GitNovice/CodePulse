@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 
 from .child_env import runtime_environment
+from .permission.os_sandbox import create_run_job
 from .process_guard import check_process_command
 
 OUTPUT_DRAIN_SECONDS = 0.25
@@ -261,7 +262,8 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
                       executable: str | None = None, cwd: str | None = None,
                       env: dict[str, str] | None = None, stdin: bytes | None = None,
                       timeout: float, output_limit: int,
-                      on_output: Callable[[int, bytes], None] | None = None) -> ProcessResult:
+                      on_output: Callable[[int, bytes], None] | None = None,
+                      sandbox_job: bool = True) -> ProcessResult:
     """Run one shell or argv invocation; timeout includes process creation.
 
     A completed launcher is never killed just because its descendants hold pipes.
@@ -282,6 +284,7 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
         loop.subprocess_shell(lambda: protocol, command, executable=executable, **options)
         if command is not None else loop.subprocess_exec(lambda: protocol, *argv, **options))
     transport = None
+    run_job = create_run_job() if (sandbox_job and os.name == 'nt') else None
     timed_out = False
     cleanup_complete = True
     output_complete = False
@@ -289,15 +292,10 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
         try:
             async with asyncio.timeout(timeout):
                 transport, _ = await asyncio.shield(spawn)
+                if run_job is not None:
+                    run_job.assign_pid(transport.get_pid())
                 await asyncio.shield(protocol.exited)
         except TimeoutError:
-            # The exit callback and deadline can become ready in the same loop
-            # turn. A captured exit code outranks the deadline: `process_exited`
-            # can run before `spawn` hands back the transport, so a missing
-            # transport (or a not-yet-reaped returncode) is not proof of a hang.
-            # Declaring a timeout here would ship a result that says "exit_code
-            # 0" and "timed out" at once, and callers report that as a failed
-            # command with a scary kill notice.
             exited = protocol.exited.done() and protocol.exited.result() is not None
             if exited:
                 if transport is None:
@@ -308,6 +306,8 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
                         pass
             elif transport is None or transport.get_returncode() is None:
                 timed_out = True
+                if run_job is not None and run_job.assigned:
+                    run_job.terminate(1)
                 cleanup_complete = await _stop_spawn(spawn)
         if not timed_out:
             try:
@@ -318,6 +318,8 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
         else:
             output_complete = protocol.drained.done() and not protocol.pipe_error
     except asyncio.CancelledError:
+        if run_job is not None and run_job.assigned:
+            run_job.terminate(1)
         cleanup = _own_cleanup(asyncio.create_task(_stop_spawn(spawn)))
         # Repeated user cancellation must not cancel the tree cleanup itself.
         while not cleanup.done():
@@ -328,6 +330,8 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
         cleanup.result()
         raise
     finally:
+        if run_job is not None:
+            run_job.close()
         if transport is not None:
             _close(transport)
     return ProcessResult(bytes(protocol.buffers[1]), bytes(protocol.buffers[2]),
