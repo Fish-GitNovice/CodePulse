@@ -38,7 +38,7 @@ from ..compact.budget import safety_margin
 from ..compact.token import estimate_request, request_overhead, usage_categories
 _DEFAULT_ESTIMATE_REQUEST = estimate_request
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
-from ..llm import ImageBlock, Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
+from ..llm import ImageBlock, Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
 from ..llm.output import OutputContract, OutputFormatError, infer_output_contract
 from ..llm.serialization import sanitize_request_messages
@@ -70,6 +70,16 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..verification import CompletionTracker
 from .events import Phase as Phase, ToolEvent, ToolPhase
 from .progress import StallPolicy, ToolProgress
+from .runner_helpers import (
+    cancel_tool_results,
+    collect_outside_grants,
+    extract_final_text,
+    forward_subagent_event,
+    is_synthetic_text,
+    record_turn_usage,
+    result_code_from_content,
+    save_assistant_turn,
+)
 from .budget import TurnBudget, TurnLimits
 from .tool_loading import DISCOVERY_DEFINITION, DISCOVERY_NAME, ToolLoading
 from .repair_guard import RepairGuard
@@ -87,7 +97,6 @@ from .types import (
     CLARIFICATION_REJECTIONS,
     ERROR_NOTICE,
     MAX_ITERATIONS,
-    MAX_ITERATIONS_NOTICE,
     MAX_PARALLEL_TOOLS,
     MAX_UNKNOWN_TOOL_ROUNDS,
     META_TOOL_NAMES,
@@ -113,7 +122,6 @@ from .types import (
     _CAPABILITY_TOOLS,
     _DIRECTIVE_SPOOF,
     _Response,
-    _SYNTHETIC_TEXTS,
     _TEAM_SIBLING_TOOLS,
     _retries_exhausted,
     _retry_reason,
@@ -854,17 +862,11 @@ class Agent:
     @staticmethod
     def _save(conv: Conversation, response: _Response, *, turn_status: str = '', turn_error: str = '',
               completion_report: dict[str, object] | None = None) -> None:
-        conv.add_assistant(response.text, tool_uses=[ToolUseBlock(call.tool_id, call.tool_name, call.arguments, call.raw_arguments) for call in response.calls], thinking_blocks=response.thinking, response_items=response.end.response_items if response.end else [], turn_status=turn_status, turn_error=turn_error, completion_report=completion_report)
+        save_assistant_turn(conv, response, turn_status=turn_status, turn_error=turn_error, completion_report=completion_report)
 
     @staticmethod
     def _usage(conv: Conversation, response: _Response, request: Request) -> None:
-        end = response.end
-        if end is not None and (end.usage_available or end.input_tokens or end.cache_read or end.cache_creation or end.cache_write):
-            # Anchor to exactly the sent copy plus its saved reply, not the raw
-            # history whose large outputs may have been replaced in layer 1.
-            conv.update_usage(end.input_tokens, end.output_tokens, end.cache_read, end.cache_creation or end.cache_write,
-                              input_includes_cache=end.input_includes_cache, messages=request.messages + [conv.history[-1]],
-                              request_overhead_tokens=request_overhead(request))
+        record_turn_usage(conv, response, request)
 
     def _clear_read_cache(self) -> None:
         reader = self.registry.get("read")
@@ -879,21 +881,7 @@ class Agent:
 
     def _outside_grants(self, tool_name: str, arguments: dict[str, Any]) -> frozenset[str]:
         """引擎批准的项目外路径，作为一次性授权下发给工具层沙箱。"""
-        engine = self.permission_engine
-        if engine is None or tool_name not in FILE_TOOLS | {'browser'}:
-            return frozenset()
-        targets = [arguments.get('path')]
-        if tool_name == 'review_ui':
-            targets.extend((arguments.get('reference_path'), arguments.get('previous_path')))
-        grants = set()
-        for target in targets:
-            if not isinstance(target, str) or not target.strip() or engine.sandbox.contains(target):
-                continue
-            try:
-                grants.add(str(engine.sandbox.resolve(target)))
-            except (OSError, ValueError, RuntimeError):
-                continue
-        return frozenset(grants)
+        return collect_outside_grants(self.permission_engine, tool_name, arguments)
 
     def _active_skill_block(self, *, frontend: bool = False, exposed: Collection[str] = (),
                             graphics: bool = False, game: bool = False) -> str:
@@ -1514,8 +1502,7 @@ class Agent:
 
     @staticmethod
     def _cancel_results(calls: list[ToolCallComplete], notice: str = CANCELLED_NOTICE, code: str = "cancelled") -> list[ToolResultBlock]:
-        result = Result(notice, True, code)
-        return [ToolResultBlock(call.tool_id, result.to_content(), True) for call in calls]
+        return cancel_tool_results(calls, notice, code)
 
     def _repair_cancelled_history(self, conv: Conversation, response: _Response | None, saved: bool, pending_calls: list[ToolCallComplete], completed: list[ToolResultBlock] | None = None, *, notice: str = CANCELLED_NOTICE, code: str = "cancelled", status: str = "cancelled", defer_replace: bool = False) -> list[Message] | None:
         """取消时补齐 assistant/tool-result 配对，避免下一轮请求失效。"""
@@ -2884,10 +2871,7 @@ class Agent:
 
     @staticmethod
     def _result_code(content: str) -> str:
-        try:
-            return str(json.loads(content).get("code", ""))
-        except (TypeError, ValueError, AttributeError):
-            return ""
+        return result_code_from_content(content)
 
     # ── SubAgent 支持───────────────────────────────────
 
@@ -2925,57 +2909,17 @@ class Agent:
     @staticmethod
     def _is_synthetic(text: str) -> bool:
         """循环自己写的提示语（含带上限轮数的变体）不算模型产出的结果。"""
-        return text in _SYNTHETIC_TEXTS or text.startswith(MAX_ITERATIONS_NOTICE)
+        return is_synthetic_text(text)
 
     @staticmethod
     def _final_text(conv: Conversation) -> str:
         """取最后一条「真实」assistant 文本；循环自己写的提示语不算结果。"""
-        for message in reversed(conv.history):
-            if message.role == "assistant" and message.content and not Agent._is_synthetic(message.content):
-                return message.content
-        return ""
+        return extract_final_text(conv)
 
     @staticmethod
     def _forward_event(event: Event, queue: asyncio.Queue[Event]) -> None:
-        """转发聚合与概览所需的事件：工具开始/结束、token 用量与实时上下文占用。
-
-        队列是给 TaskManager / 界面看的，丢了不影响子 Agent 的执行，所以满员
-        时直接丢弃而不是阻塞子 Agent。
-        """
-        tool = (
-            event.tool
-            if event.tool is not None and event.tool.phase in (ToolPhase.START, ToolPhase.END)
-            else None
-        )
-        has_usage = bool(event.input_tokens or event.output_tokens or event.cache_read or event.cache_write)
-        has_context = bool(event.context_used or event.context_size)
-        if tool is None and not has_usage and not has_context:
-            return
-        payload = Event(tool=tool, iteration=event.iteration,
-                        input_tokens=event.input_tokens, output_tokens=event.output_tokens,
-                        cache_read=event.cache_read, cache_write=event.cache_write,
-                        input_includes_cache=event.input_includes_cache,
-                        context_used=event.context_used, context_size=event.context_size)
-        if tool is not None:
-            # TaskManager 在队列对象上挂的动态标记（跨模块协议），绕过静态属性检查。
-            setattr(queue, "codepulse_last_activity", tool.name)
-        if event.context_used:
-            setattr(queue, "codepulse_context_used", int(event.context_used))
-        if event.context_size:
-            setattr(queue, "codepulse_context_size", int(event.context_size))
-        try:
-            queue.put_nowait(payload)
-        except asyncio.QueueFull:
-            # UI detail may be dropped; counters must remain lossless when an
-            # inline task runs before the background consumer is attached.
-            pending: dict[str, Any] = getattr(queue, "codepulse_overflow", {})
-            if payload.tool is not None and payload.tool.phase is ToolPhase.END:
-                pending['tool_count'] = pending.get('tool_count', 0) + 1
-                pending['last_activity'] = payload.tool.name
-            for source, target in (('input_tokens', 'input'), ('output_tokens', 'output'),
-                                   ('cache_read', 'cache_read'), ('cache_write', 'cache_write')):
-                pending[target] = pending.get(target, 0) + getattr(payload, source)
-            setattr(queue, "codepulse_overflow", pending)
+        """转发聚合与概览所需的事件：工具开始/结束、token 用量与实时上下文占用。"""
+        forward_subagent_event(event, queue)
 
     async def run_to_completion(self, conv: Conversation, task: str = "", events: asyncio.Queue[Event] | None = None) -> str:
         """子 Agent 的「跑到底」执行：任务注入 → 循环 → 返回最终文本。

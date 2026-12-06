@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 from urllib.parse import urlsplit
 
@@ -41,6 +42,56 @@ def is_public_address(value: str) -> bool:
         return not _address_reason(value)
     except ValueError:
         return False
+
+
+_LINK_SCHEME_RE = re.compile(r"\s*([a-z][a-z\d+.-]*):", re.I)
+
+
+def is_safe_markdown_href(href: str) -> bool:
+    """Allow only http(s) URLs or local relative/fragment anchors in rendered Markdown."""
+    if not href:
+        return True
+    stripped = href.lstrip()
+    if stripped.startswith(("//", "\\")):
+        return False
+    scheme = _LINK_SCHEME_RE.match(href)
+    if scheme and scheme.group(1).lower() not in {"http", "https"}:
+        return False
+    return True
+
+
+def classify_browser_host(hostname: str, *, resolve: bool = True, empty_kind: str = "metadata") -> str:
+    """Classify a browser target hostname/IP into ``metadata``, ``local``, or ``public``."""
+    host = (hostname or "").strip("[]").lower()
+    if not host:
+        return empty_kind
+    if host == "localhost" or host.endswith(".localhost"):
+        return "local"
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    literal = True
+    try:
+        ips.append(ipaddress.ip_address(host))
+    except ValueError:
+        literal = False
+        if not resolve:
+            return "public"
+        try:
+            for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+                addr = item[4][0].split("%", 1)[0]
+                ips.append(ipaddress.ip_address(addr))
+        except OSError:
+            return "public"
+    for ip in ips:
+        check = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        if (str(check) in _METADATA_ADDRESSES or check.is_link_local
+                or any(check in net for net in _SHARED_NETWORKS)
+                or (literal and any(check in net for net in _FAKE_IP_NETWORKS))):
+            return "metadata"
+        if check.is_loopback or check.is_private or check.is_unspecified or check.is_reserved:
+            if not literal and any(check in net for net in _FAKE_IP_NETWORKS):
+                continue
+            return "local"
+    return "public"
 
 
 # 本机 TUN 代理（Clash / Surge / sing-box 等）把域名解析成这个段的虚拟地址，

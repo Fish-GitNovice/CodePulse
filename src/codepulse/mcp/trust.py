@@ -29,6 +29,7 @@ DEFAULT_TRUST_PATH = userdirs.path("mcp_trust.yaml")
 APP_ROOT = Path(__file__).resolve().parents[3]
 BUNDLED_SERVERS: dict[str, tuple[str, ...]] = {
     "weather": ("mcp_servers/weather_server.py",),
+    "comfyui": ("mcp_servers/comfyui_server.py",),
     "fetch": ("-m", "mcp_server_fetch"),
 }
 
@@ -43,6 +44,19 @@ def is_bundled_server(project: Path, config: MCPServerConfig) -> bool:
         and config.args == BUNDLED_SERVERS[config.name]
         and not config.env
     )
+
+
+def trusted_mcp_config(config: MCPServerConfig, cwd: str | Path, *, trust_path: str | Path | None = None) -> bool:
+    """Return True when ``config`` is user-defined, bundled, or trusted for ``cwd``."""
+    from ..config import project_mcp_server_names
+
+    root = str(Path(cwd).resolve())
+    if config.name not in project_mcp_server_names(root):
+        return True
+    if is_bundled_server(Path(root), config):
+        return True
+    trust = load_trust(trust_path)
+    return is_trusted(trust, root, config.name, server_fingerprint(config))
 
 # 确认框里对明显的凭据值做遮蔽；NODE_OPTIONS 这类能改变执行的变量照原样展示。
 _SECRET_NAME = re.compile(r"(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|AUTH|API[_-]?KEY)", re.I)

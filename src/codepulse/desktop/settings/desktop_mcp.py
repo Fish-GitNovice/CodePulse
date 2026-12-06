@@ -309,16 +309,7 @@ def clear_mcp_summary(host, name: str) -> None:
 
 def trusted_mcp_config(config, cwd, *, trust_path=None) -> bool:
     """Return True when ``config`` is user-defined, bundled, or trusted for ``cwd``."""
-    from codepulse.config import project_mcp_server_names
-
-    root = str(Path(cwd).resolve())
-    project_names = project_mcp_server_names(root)
-    if config.name not in project_names:
-        return True
-    if mcp_trust.is_bundled_server(Path(root), config):
-        return True
-    trust = mcp_trust.load_trust(trust_path)
-    return mcp_trust.is_trusted(trust, root, config.name, mcp_trust.server_fingerprint(config))
+    return mcp_trust.trusted_mcp_config(config, cwd, trust_path=trust_path)
 
 
 async def probe_mcp_server(config, cwd, *, trust_path=None, allow_untrusted: bool = False) -> tuple[bool, str, str]:

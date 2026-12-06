@@ -14,42 +14,9 @@ from .errors import AutomationError, AutomationPreconditionError
 
 def _host_classification(hostname: str, *, resolve: bool = True) -> str:
     """Classify a hostname/IP into ``metadata``, ``local``, or ``public``."""
-    import ipaddress
-    import socket
+    from ..public_http import classify_browser_host
 
-    host = (hostname or "").strip("[]").lower()
-    if not host:
-        return "metadata"
-    if host == "localhost" or host.endswith(".localhost"):
-        return "local"
-    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-    literal = True
-    try:
-        ips.append(ipaddress.ip_address(host))
-    except ValueError:
-        literal = False
-        if not resolve:
-            return "public"
-        try:
-            for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
-                addr = item[4][0].split("%", 1)[0]
-                ips.append(ipaddress.ip_address(addr))
-        except OSError:
-            return "public"
-    from ..public_http import _FAKE_IP_NETWORKS, _METADATA_ADDRESSES, _SHARED_NETWORKS
-
-    for ip in ips:
-        check = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
-        if (str(check) in _METADATA_ADDRESSES or check.is_link_local
-                or any(check in net for net in _SHARED_NETWORKS)
-                or (literal and any(check in net for net in _FAKE_IP_NETWORKS))):
-            return "metadata"
-        if check.is_loopback or check.is_private or check.is_unspecified or check.is_reserved:
-            # Skip TUN fake-ip ranges when returned by DNS for normal public domains.
-            if not literal and any(check in net for net in _FAKE_IP_NETWORKS):
-                continue
-            return "local"
-    return "public"
+    return classify_browser_host(hostname, resolve=resolve, empty_kind="metadata")
 
 
 def http_url(value: str) -> str:

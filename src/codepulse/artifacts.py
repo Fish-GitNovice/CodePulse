@@ -14,7 +14,12 @@ import json
 from .toolnames import canonical_tool_name
 
 # 媒体生成工具的输出就是用户要的东西，不需要再显式声明。
-IMPLICIT_ARTIFACT_TOOLS = frozenset({'generate_image', 'generate_video'})
+IMPLICIT_ARTIFACT_TOOLS = frozenset({
+    'generate_image',
+    'generate_video',
+    'mcp__comfyui__generate_image',
+    'mcp__comfyui__generate_video',
+})
 ARTIFACT_TOOLS = frozenset({'deliver'}) | IMPLICIT_ARTIFACT_TOOLS
 
 

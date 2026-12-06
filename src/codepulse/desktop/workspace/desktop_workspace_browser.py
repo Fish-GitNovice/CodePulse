@@ -387,39 +387,9 @@ _GUARDED_PAGE_CLS = None
 
 def _browser_host_kind(hostname: str) -> str:
     """Classify host as ``metadata``, ``local``, or ``public``."""
-    import ipaddress
-    import socket
+    from codepulse.public_http import classify_browser_host
 
-    host = (hostname or "").strip("[]").lower()
-    if not host:
-        return "public"
-    if host == "localhost" or host.endswith(".localhost"):
-        return "local"
-    ips = []
-    literal = True
-    try:
-        ips.append(ipaddress.ip_address(host))
-    except ValueError:
-        literal = False
-        try:
-            for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
-                addr = item[4][0].split("%", 1)[0]
-                ips.append(ipaddress.ip_address(addr))
-        except OSError:
-            return "public"
-    from codepulse.public_http import _FAKE_IP_NETWORKS, _METADATA_ADDRESSES, _SHARED_NETWORKS
-
-    for ip in ips:
-        check = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
-        if (str(check) in _METADATA_ADDRESSES or check.is_link_local
-                or any(check in net for net in _SHARED_NETWORKS)
-                or (literal and any(check in net for net in _FAKE_IP_NETWORKS))):
-            return "metadata"
-        if check.is_loopback or check.is_private or check.is_unspecified or check.is_reserved:
-            if not literal and any(check in net for net in _FAKE_IP_NETWORKS):
-                continue
-            return "local"
-    return "public"
+    return classify_browser_host(hostname, resolve=True, empty_kind="public")
 
 
 def _guarded_web_page_cls():

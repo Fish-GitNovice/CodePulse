@@ -799,14 +799,9 @@ class _FileRemoveButton(QWidget):
             p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
 
 
-_UNSAFE_OPEN_SUFFIXES = frozenset({
-    ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe",
-    ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk",
-    ".hta", ".com", ".pif", ".reg", ".cpl", ".msc",
-})
-
-
 def _open_safe_attachment(widget, path: Path) -> None:
+    from codepulse.permission.rule import is_safe_local_open_target
+
     parent = widget
     while parent is not None:
         workspace = getattr(parent, "file_workspace", None)
@@ -814,10 +809,9 @@ def _open_safe_attachment(widget, path: Path) -> None:
             workspace.open_url(str(path))
             return
         parent = parent.parentWidget()
-    raw = str(path)
-    if raw.startswith("\\\\") or path.suffix.lower() in _UNSAFE_OPEN_SUFFIXES:
+    if not is_safe_local_open_target(path):
         return
-    QDesktopServices.openUrl(QUrl.fromLocalFile(raw))
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
 class FileAttachmentCard(QWidget):

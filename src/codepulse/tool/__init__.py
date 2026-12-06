@@ -255,24 +255,33 @@ class Registry:
             return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
 
 
-def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | None = None, bash_timeout: float | None = None) -> Registry:
+def new_default_registry(
+    cwd: Path | str | None = None,
+    sandbox: PathSandbox | None = None,
+    bash_timeout: float | None = None,
+    *,
+    include_vertical_tools: bool | None = None,
+) -> Registry:
     """内置工具注册中心。
 
     ``bash_timeout`` 覆盖单条 shell 命令的默认预算（秒）；不传时由
     ``CODEPULSE_BASH_TIMEOUT`` 或内置默认值决定，见 :mod:`codepulse.tool.bash`。
+    设置 ``include_vertical_tools=False`` 或 ``CODEPULSE_CORE_TOOLS_ONLY=1``
+    可仅挂载核心正交工具，将 ``get_weather`` / ComfyUI 交给外部 MCP Server。
     """
+    import os
+
     root = Path(cwd or Path.cwd()).resolve()
     registry = Registry(root, sandbox)
+    if include_vertical_tools is None:
+        include_vertical_tools = os.environ.get("CODEPULSE_CORE_TOOLS_ONLY", "").strip().lower() not in {"1", "true", "yes", "on"}
     # 注册中心也会在桌面启动时构建；工具模块保持轻量，网络、图片和文档
     # 依赖在执行时才加载，避免阻塞启动动画。
     from .automation import Browser, BrowserSnapshot, Schedule, ScheduleList
     from .documents import ReadDocumentImage, ValidateFile
-    from .generate_image import GenerateImage
-    from .generate_video import GenerateVideo
     from .images import ReadImage
     from .ui_review import ReviewUI
     from .web import WebFetch, WebSearch
-    from .weather import GetWeather
     from .terminal import TerminalScreenshot
     from .git import git_tools
 
@@ -282,8 +291,11 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     registry.register(StartPreview(root, sandbox=registry.sandbox))
     for task_cls in (VerifyTask, TaskExecutions, ContinueTask):
         registry.register(task_cls(root, sandbox=registry.sandbox))
-    registry.register(GenerateImage(root, sandbox=registry.sandbox))
-    registry.register(GenerateVideo(root, sandbox=registry.sandbox))
+    if include_vertical_tools:
+        from .generate_image import GenerateImage
+        from .generate_video import GenerateVideo
+        registry.register(GenerateImage(root, sandbox=registry.sandbox))
+        registry.register(GenerateVideo(root, sandbox=registry.sandbox))
     registry.register(Bash(root, sandbox=registry.sandbox, timeout=bash_timeout))
     registry.register(TerminalScreenshot(root, sandbox=registry.sandbox))
     for tool in git_tools(root, registry.sandbox):
@@ -292,8 +304,11 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
         registry.register(search_cls(root, sandbox=registry.sandbox))
     registry.register(AskUser())
     registry.register(UpdatePlan())
-    for network_cls in (WebSearch, WebFetch, GetWeather):
+    for network_cls in (WebSearch, WebFetch):
         registry.register(network_cls(root, sandbox=registry.sandbox))
+    if include_vertical_tools:
+        from .weather import GetWeather
+        registry.register(GetWeather(root, sandbox=registry.sandbox))
     for automation_cls in (Browser, BrowserSnapshot, Schedule, ScheduleList):
         registry.register(automation_cls(root, sandbox=registry.sandbox))
     return registry

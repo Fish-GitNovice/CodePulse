@@ -10,6 +10,7 @@ from ..compact.token import estimate_request
 from ..llm import Message, ToolCallComplete
 from ..prompt import gather_environment
 from .events import Phase, ToolEvent, ToolPhase
+from .protocol import CoreAgentProtocol, HostStatusSink, TurnEventSink
 from .runner import Agent
 from .types import (
     CANCELLED_NOTICE,
@@ -55,8 +56,10 @@ __all__ = [
     "ApprovalUpgrader",
     "CANCELLED_NOTICE",
     "CLARIFICATION_REJECTIONS",
+    "CoreAgentProtocol",
     "ERROR_NOTICE",
     "Event",
+    "HostStatusSink",
     "LIMIT_NOTICE",
     "MAX_ITERATIONS",
     "MAX_ITERATIONS_NOTICE",
@@ -83,6 +86,7 @@ __all__ = [
     "ToolCallComplete",
     "ToolEvent",
     "ToolPhase",
+    "TurnEventSink",
     "UNKNOWN_TOOL_NOTICE",
     "_retries_exhausted",
     "_retry_reason",

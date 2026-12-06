@@ -497,6 +497,8 @@ class CodeCardMixin:
                             | QTextDocument.MarkdownFeature.MarkdownNoHTML)
         # Raw HTML is disabled; additionally strip all link schemes outside http(s)
         # (and strip Markdown image elements to prevent automatic SMB/local fetches).
+        from codepulse.public_http import is_safe_markdown_href
+
         block = scratch.firstBlock()
         unsafe = []
         unsafe_images = []
@@ -507,9 +509,7 @@ class CodeCardMixin:
                 if fragment.isValid():
                     fmt = fragment.charFormat()
                     href = fmt.anchorHref()
-                    scheme_match = re.match(r'\s*([a-z][a-z\d+.-]*):', href, re.I)
-                    if href and (href.lstrip().startswith(('//', '\\'))
-                                 or (scheme_match and scheme_match.group(1).lower() not in {'http', 'https'})):
+                    if href and not is_safe_markdown_href(href):
                         unsafe.append((fragment.position(), fragment.length()))
                     if fmt.isImageFormat():
                         unsafe_images.append((fragment.position(), fragment.length()))

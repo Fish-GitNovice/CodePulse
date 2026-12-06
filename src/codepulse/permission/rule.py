@@ -83,6 +83,21 @@ def _file_name(value: str) -> tuple[str, str]:
     return name, parent
 
 
+UNSAFE_LOCAL_OPEN_SUFFIXES = frozenset({
+    ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe",
+    ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk",
+    ".hta", ".com", ".pif", ".reg", ".cpl", ".msc",
+})
+
+
+def is_safe_local_open_target(target: str | Path) -> bool:
+    """Reject UNC network shares and executable suffixes when opening local attachments externally."""
+    raw = str(target)
+    if raw.startswith(("\\\\", "//")):
+        return False
+    return Path(raw).suffix.lower() not in UNSAFE_LOCAL_OPEN_SUFFIXES
+
+
 def secret_file_name(value: str) -> str | None:
     """按"最终落到的文件名"判定凭据文件，与具体工具无关。
 
