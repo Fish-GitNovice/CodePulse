@@ -7,6 +7,7 @@ import would be circular.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import weakref
@@ -15,52 +16,41 @@ from pathlib import Path
 
 from codepulse.desktop import ASSETS
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
-    QFont,
     QFontMetricsF,
     QPainter,
     QPainterPath,
     QPen,
-    QPolygonF,
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
+    QComboBox as QComboBox,
     QDialog,
-    QFileDialog,
+    QFileDialog as QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QListView,
-    QListWidget,
-    QListWidgetItem,
-    QScrollArea,
     QSlider,
-    QSpinBox,
-    QStackedWidget,
-    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from codepulse.compact.budget import compaction_threshold
-from codepulse.config import effective_config_path
-from codepulse.desktop.desktop_tools import BUILTIN_TOOLS, tool_label
+from codepulse.desktop.desktop_tools import BUILTIN_TOOLS, tool_label as tool_label
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme.desktop_theme_prefs import (  # noqa: F401
+    THEME_COMMIT_KEY,
+    committed_theme,
+)
 from codepulse.desktop.theme.desktop_typography import text_font
-from codepulse.desktop.theme.desktop_popup import style_combo_popup
-from codepulse.desktop.theme.desktop_tooltip import TOOLTIP_BG, TOOLTIP_FG
 from codepulse.desktop.settings.desktop_settings_window import FloatingSettingsWindow
-from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas, compose_background
+from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas
 from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW, resolve_context_window
 from codepulse.preferences import (
     APPEARANCE_FIELDS,
-    CHAT_FONT_CHOICES,
     PREFERENCE_FIELDS,
     Preferences,
     load_preferences,
@@ -412,25 +402,57 @@ def _select_effective_tools(
     return loader.select(all_defs)
 
 
+def _lru_window_cache_get(window, attr: str, key):
+    from collections import OrderedDict
+
+    cache = getattr(window, attr, None)
+    if isinstance(cache, OrderedDict):
+        sentinel = _LRU_MISS
+        value = cache.get(key, sentinel)
+        if value is not sentinel:
+            cache.move_to_end(key)
+            return value
+    return _LRU_MISS
+
+
+def _lru_window_cache_put(window, attr: str, key, value, *, maxsize: int = 8):
+    from collections import OrderedDict
+
+    try:
+        cache = getattr(window, attr, None)
+        if not isinstance(cache, OrderedDict):
+            cache = OrderedDict()
+            setattr(window, attr, cache)
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+    except Exception:
+        logging.getLogger(__name__).debug("写入窗口 LRU 缓存 %s 失败", attr, exc_info=True)
+
+
+_LRU_MISS = object()
+
+
 def _history_tool_names(window, conversation) -> frozenset[str]:
     """按历史标识缓存已调用过的工具名集合，供自适应工具加载口径一致计算。"""
     if conversation is None or not getattr(conversation, "history", None):
         return frozenset()
     history = conversation.history
-    sig = (id(history), len(history), id(history[-1]))
-    cached = getattr(window, "_context_history_tools_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
-        return cached[1]
-    names = frozenset(
-        tu.name
-        for msg in history
-        for tu in getattr(msg, "tool_uses", ()) or ()
-        if getattr(tu, "name", "")
-    )
-    try:
-        window._context_history_tools_cache = (sig, names)
-    except Exception:
-        pass
+    sig = (id(conversation), id(history), len(history), id(history[-1]))
+    cached = _lru_window_cache_get(window, "_context_history_tools_cache", sig)
+    if cached is not _LRU_MISS:
+        return cached
+    if hasattr(conversation, "_history_features"):
+        names = frozenset(conversation._history_features()[0])
+    else:
+        names = frozenset(
+            tu.name
+            for msg in history
+            for tu in getattr(msg, "tool_uses", ()) or ()
+            if getattr(tu, "name", "")
+        )
+    _lru_window_cache_put(window, "_context_history_tools_cache", sig, names)
     return names
 
 
@@ -447,21 +469,21 @@ def _effective_history(window, conversation) -> list | None:
         rep_map = dict(ledger.replacements)
         elide_mutations = bool(getattr(ledger, "mutations_elided", False))
 
-    sig = (id(history), len(history), id(history[-1]), len(rep_map), elide_mutations)
-    cached = getattr(window, "_effective_history_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
-        return cached[1]
+    sig = (id(conversation), id(history), len(history), id(history[-1]), len(rep_map), elide_mutations)
+    cached = _lru_window_cache_get(window, "_effective_history_cache", sig)
+    if cached is not _LRU_MISS:
+        return cached
 
-    has_tool_img = any(
-        getattr(tr, "image", None) is not None
-        for msg in history
-        for tr in getattr(msg, "tool_results", ()) or ()
-    )
+    if hasattr(conversation, "_history_features"):
+        has_tool_img = conversation._history_features()[1]
+    else:
+        has_tool_img = any(
+            getattr(tr, "image", None) is not None
+            for msg in history
+            for tr in getattr(msg, "tool_results", ()) or ()
+        )
     if not rep_map and not elide_mutations and not has_tool_img:
-        try:
-            window._effective_history_cache = (sig, None)
-        except Exception:
-            pass
+        _lru_window_cache_put(window, "_effective_history_cache", sig, None)
         return None
 
     from dataclasses import replace as dc_replace
@@ -492,10 +514,7 @@ def _effective_history(window, conversation) -> list | None:
     if has_tool_img:
         projected = _elide_stale_tool_images(projected)
 
-    try:
-        window._effective_history_cache = (sig, projected)
-    except Exception:
-        pass
+    _lru_window_cache_put(window, "_effective_history_cache", sig, projected)
     return projected
 
 
@@ -592,9 +611,9 @@ def _estimate_overhead_parts(
         os.getenv("CODEPULSE_TOOL_LOADING", "adaptive"),
         history_tools,
     )
-    cached = getattr(window, "_context_overhead_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
-        return dict(cached[1])
+    cached = _lru_window_cache_get(window, "_context_overhead_cache", cache_key)
+    if cached is not _LRU_MISS:
+        return dict(cached)
 
     from codepulse import __version__
     from codepulse.capability import CAPABILITY_DIRECTIVES
@@ -670,11 +689,8 @@ def _estimate_overhead_parts(
         "builtin_tools": _json_tools_tokens(builtin_defs) + _utf8_tokens(tool_directory),
         "mcp_tools": _json_tools_tokens(mcp_defs),
     }
-    try:
-        window._context_overhead_cache = (cache_key, result)
-    except Exception:
-        pass
-    return result
+    _lru_window_cache_put(window, "_context_overhead_cache", cache_key, result)
+    return dict(result)
 
 
 def _allocate_largest_remainder(total: int, weights: list[int]) -> list[int]:
@@ -1032,7 +1048,7 @@ class ContextPopup(QWidget):
             f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:500; font-family:{font_css};"
         )
         self.usage.setStyleSheet(
-            f"background:transparent; border:none; color:{ink}; font-size:13px; font-weight:600; font-family:{font_css};"
+            f"background:transparent; border:none; color:{ink}; font-size:13px; font-weight:500; font-family:{font_css};"
         )
         self._fraction.setStyleSheet(
             f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:400; font-family:{font_css};"
@@ -1073,23 +1089,6 @@ class ContextPopup(QWidget):
                 )
                 return
             theme.paint_surface(painter, rect, self.RADIUS, fill=theme.token_color("sheet"), border="border")
-
-
-def _card_label(size: int, colour: str) -> QLabel:
-    """Keep the bundled rounded family on floating cards.
-
-    Window chrome uses the UI font; this small reading surface keeps the
-    conversation family explicitly instead of inheriting that chrome font.
-    """
-    label = QLabel("")
-    theme.style_widget(
-        label,
-        "background: transparent; border: none;"
-        f" color: {colour}; font-size: {size}px; font-weight: 500;"
-        f" font-family: {typography.font_css()};"
-    )
-    label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-    return label
 
 
 class ContextRing(QWidget):
@@ -1157,30 +1156,54 @@ class ContextRing(QWidget):
         self._compact_offset_cache = (cache_key, offset)
         return offset
 
-    def _numbers(self, used=None):
+    def _numbers(self, used=None, *, defer_overhead: bool = False):
         conversation = self.app_window.conversation
+        deferred_pending = False
         if used is None:
             projected = _effective_history(self.app_window, conversation)
             if (
                 getattr(conversation, "_anchor_input_tokens", None) is None
                 and getattr(conversation, "history", None)
             ):
-                est_overhead = sum(
-                    _estimate_overhead_parts(self.app_window, conversation, include_history_tools=True).values()
-                )
-                used = conversation.estimate_tokens(
-                    projected,
-                    overhead_tokens=est_overhead if est_overhead > 0 else None,
-                )
+                if defer_overhead:
+                    used = conversation.estimate_tokens(projected)
+                    deferred_pending = True
+                else:
+                    est_overhead = sum(
+                        _estimate_overhead_parts(self.app_window, conversation, include_history_tools=True).values()
+                    )
+                    used = conversation.estimate_tokens(
+                        projected,
+                        overhead_tokens=est_overhead if est_overhead > 0 else None,
+                    )
             else:
                 used = conversation.estimate_tokens(projected)
         total = int(getattr(self.app_window, "context_window", DEFAULT_CONTEXT_WINDOW))
+        live_provider = getattr(self.app_window, "live_provider", None)
+        live_out = getattr(live_provider, "_max_output_tokens", None) if live_provider is not None else None
+        output_tokens: int | None = int(live_out) if isinstance(live_out, int) and live_out > 0 else None
+        if output_tokens is None:
+            providers = getattr(self.app_window, "providers", None) or ()
+            p_idx = int(getattr(self.app_window, "provider_index", 0) or 0)
+            provider_cfg = providers[p_idx] if 0 <= p_idx < len(providers) else None
+            if provider_cfg is not None:
+                from codepulse.reasoning import output_budget
+                raw_out = output_budget(provider_cfg)
+                if isinstance(raw_out, int) and raw_out > 0:
+                    output_tokens = raw_out
         cache, incoming = _step_cache_numbers(self.app_window, used, total)
         hit = round(cache / (incoming + cache) * 100) if (incoming + cache) else 0
-        return used, total, compaction_threshold(total), hit
+        return used, total, compaction_threshold(total, output_tokens), hit, deferred_pending
 
-    def refresh(self, *, used=None, repaint=True):
-        self.used, self.window_tokens, self.threshold, self.hit = self._numbers(used)
+    def _refresh_deferred_overhead(self):
+        ref = getattr(self, "_conversation_ref", None)
+        if ref is not None and ref() is self.app_window.conversation:
+            self.refresh()
+
+    def refresh(self, *, used=None, repaint=True, defer_overhead: bool = False):
+        self.used, self.window_tokens, self.threshold, self.hit, deferred_pending = self._numbers(
+            used, defer_overhead=defer_overhead
+        )
         conversation = self.app_window.conversation
         self._conversation_ref = weakref.ref(conversation)
         history = getattr(conversation, "history", None)
@@ -1199,6 +1222,8 @@ class ContextRing(QWidget):
         self._sync_capsule_width()
         if repaint:
             self.update()
+        if deferred_pending:
+            QTimer.singleShot(0, self, self._refresh_deferred_overhead)
 
     def _percent_text(self) -> str:
         if self.used <= 0 or not self.window_tokens:
@@ -1888,20 +1913,8 @@ def _preference_key(name: str) -> str:
     return "preferences/" + name
 
 
-THEME_COMMIT_KEY = "preferences/theme_committed"
-
-
-def committed_theme(settings):
-    """The last explicit theme commit wins over a legacy theme-only writer.
-
-    Older desktop processes know only ``preferences/theme``. If one saves an
-    obsolete snapshot later, it must not silently undo a newer explicit
-    choice. New processes update both keys in the same QSettings sync.
-    """
-    value = settings.value(THEME_COMMIT_KEY, None)
-    if isinstance(value, str) and value in {theme.LIGHT, theme.DARK, theme.SYSTEM}:
-        return value
-    return settings.value(_preference_key("theme"), None)
+# 主题提交键与 `committed_theme` 的唯一实现在 `desktop_theme_prefs`（启动路径
+# 要在导入本模块之前读到已提交的主题），文件头只再导出，键名与语义不分叉。
 
 
 def _sync_settings(settings) -> None:

@@ -44,7 +44,6 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from codepulse.desktop import ASSETS
 

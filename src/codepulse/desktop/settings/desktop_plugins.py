@@ -5,7 +5,7 @@ from PySide6.QtCore import QSignalBlocker, QTimer
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from codepulse.desktop.settings.desktop_plugin_catalog import PluginCatalog
-from codepulse.desktop.theme.desktop_scaling import mark_deferred_typography, sync_deferred_typography_on_show
+from codepulse.desktop.theme.desktop_scaling import hold_typography, mark_deferred_typography, sync_deferred_typography_on_show
 
 
 @dataclass(frozen=True)
@@ -27,26 +27,32 @@ class PluginsPage(QWidget):
         super().__init__(window)
         self.host = window
         self.setObjectName('pluginsPage')
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        self.catalog = PluginCatalog(BUILTIN_PLUGINS, self.configure, self.toggle, self)
-        outer.addWidget(self.catalog)
-        self.controls = self.catalog.controls
-        self.error = self.catalog.error
-        self.timer = QTimer(self)
-        self.timer.setInterval(1000)
-        self.timer.timeout.connect(self.refresh)
-        self.refresh()
+        self._skip_next_show_refresh = True
+        with hold_typography(self, fonts=False):
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            self.catalog = PluginCatalog(BUILTIN_PLUGINS, self.configure, self.toggle, self)
+            outer.addWidget(self.catalog)
+            self.controls = self.catalog.controls
+            self.error = self.catalog.error
+            self.timer = QTimer(self)
+            self.timer.setInterval(1000)
+            self.timer.timeout.connect(self.refresh)
+            self.refresh()
         mark_deferred_typography(self)
 
     def showEvent(self, event):
         super().showEvent(event)
         sync_deferred_typography_on_show(self)
-        self.refresh()
+        if self._skip_next_show_refresh:
+            self._skip_next_show_refresh = False
+        else:
+            self.refresh()
         self.timer.start()
 
     def hideEvent(self, event):
         self.timer.stop()
+        self._skip_next_show_refresh = False
         super().hideEvent(event)
 
     def refresh(self):
@@ -87,13 +93,16 @@ def open_plugins(window):
     from codepulse.desktop.automation.desktop_automation import close_automation
     close_automation(window)
     page = getattr(window, '_plugins_page', None)
-    if page is None:
-        page = PluginsPage(window)
-        window._plugins_page = page
-        window.main_stack.addWidget(page)
+    newly_created = page is None
+    if newly_created:
+        with hold_typography():
+            page = PluginsPage(window)
+            window._plugins_page = page
+            window.main_stack.addWidget(page)
     window._plugins_active = True
     window.main_stack.setCurrentWidget(page)
-    page.refresh()
+    if not newly_created:
+        page.refresh()
     window.file_workspace.sync_visibility()
     window.reference_chrome.sync()
 

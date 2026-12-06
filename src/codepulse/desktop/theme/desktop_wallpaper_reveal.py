@@ -17,9 +17,12 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import QWidget
 
 from codepulse.desktop.theme.desktop_wallpaper import background_rect
-from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
-from codepulse.desktop.shell.desktop_window_shape import (
-    ANIMATION_BORDER_COLOR, WINDOW_RADIUS, paint_window_edge, paint_window_frame,
+from codepulse.desktop.theme.desktop_window_geometry import (
+    ANIMATION_BORDER_COLOR,
+    WINDOW_RADIUS,
+    paint_window_edge,
+    paint_window_frame,
+    prepare_startup_geometry,
 )
 
 REVEAL_VIDEO = ASSETS / "wallpapers" / "whale-fantasy-continuous.mp4"

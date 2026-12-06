@@ -55,7 +55,6 @@ from ..capability import (
     capability_title,
     cycle_capability,
     normalize_capability,
-    token_budget,
 )
 from ..editstat import EDIT_TOOLS, edit_stats
 from ..agent.agent_tool import AgentTool, SubAgentHost
@@ -75,14 +74,15 @@ from ..command.builtin_skill import _describe as describe_skill
 from ..conversation import Conversation
 from ..session.controller import SessionController, SessionHost
 from ..session.hooks import HookBinding
-from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
+from ..compact import ContextCompactionError, ContextManager, new_session_runtime
+from ..compact.budget import compaction_threshold
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent
 from ..hook.loader import load_with_pending as load_hooks_with_pending
 from ..hook.trust import remember_trust as remember_hook_trust, rule_fingerprint as hook_rule_fingerprint
 from ..skills.trust import remember_trust as remember_skill_trust, skill_fingerprint, warn_pending as warn_pending_skills
 from ..history_window import INITIAL_HISTORY_RECORDS, HISTORY_PAGE_RECORDS, history_window_start
-from ..preferences import Preferences, load_preferences, save_preferences
-from ..llm import Provider, StreamEnd, ThinkingBlock, new_provider, summary_provider_for
+from ..preferences import load_preferences, save_preferences
+from ..llm import Provider, ThinkingBlock, new_provider, summary_provider_for
 from ..skills import ActiveSkills, load_catalog_with_pending
 from ..skills.executor import Executor
 from ..subagent import Catalog as SubAgentCatalog
@@ -98,7 +98,6 @@ from ..mcp import MCPManager
 from .. import history as prompt_history
 from ..memory import MemoryManager, MemoryExtractor, load_instructions
 from ..filehistory import FileHistory
-from .rewind import RewindScreen
 from .history import SessionScreen
 from .clipboard_image import (
     ClipboardImageError,
@@ -674,6 +673,11 @@ class CodePulseApp(SessionHost, App):
         # Conversation 里按需上翻。打开一个会话的耗时因此不再取决于历史多长。
         self._history_start = 0
         self._history_conversation: Conversation | None = None
+        self._history_eval_cache: tuple[int, int, dict, set, dict] | None = None
+        self._last_statusbar_key: tuple | None = None
+        self._last_stream_sig: tuple | None = None
+        self._tool_render_sigs: dict[str, tuple] = {}
+        self._opening_history = False
         self.mcp_servers = list(mcp_servers or [])
         self.mcp_manager: MCPManager | None = MCPManager(self.mcp_servers) if self.mcp_servers else None
         self.instruction_text = load_instructions(self.cwd)
@@ -684,6 +688,9 @@ class CodePulseApp(SessionHost, App):
         self.memory_tasks: set[asyncio.Task] = set()
         self.turn_count = 0
         self._background_tasks: set[asyncio.Task] = set()
+        # 后台异步落盘任务：顺序串联并仅在退出前 flush，不与清理任务一起取消。
+        self._pending_save_tasks: set[asyncio.Task] = set()
+        self._save_task_tail: asyncio.Task | None = None
         # 会话事件链单独记账：退出前要给它们收尾窗口（见 _drain_hook_tasks）。
         self._hook_tasks: set[asyncio.Task] = set()
 
@@ -749,7 +756,7 @@ class CodePulseApp(SessionHost, App):
                 self.query_one("#team-status", Static).update(f"● {len(members)} teammate(s) · {sum(m.active for m in members)} running" if members else "")
                 if self.stream_task is not None or self.compacting or self._session_closing or self.provider is None:
                     continue  # leave messages unread until the lead can safely resume
-                messages = self.team_mgr.drain_leads()
+                messages = await asyncio.to_thread(self.team_mgr.drain_leads)
                 if not messages:
                     continue
                 self.conversation.add_user("\n".join(messages))
@@ -1288,10 +1295,17 @@ class CodePulseApp(SessionHost, App):
                 input_area.focus()
                 return
         input_area.remember_submission(text)
-        try:
-            prompt_history.append(Path(self.cwd) / ".codepulse", text)
-        except OSError:
-            logging.getLogger(__name__).debug("输入历史保存失败", exc_info=True)
+        history_dir = Path(self.cwd) / ".codepulse"
+
+        async def _append_prompt_history() -> None:
+            try:
+                await asyncio.to_thread(prompt_history.append, history_dir, text)
+            except OSError:
+                logging.getLogger(__name__).debug("输入历史保存失败", exc_info=True)
+
+        history_task = asyncio.create_task(_append_prompt_history())
+        self._pending_save_tasks.add(history_task)
+        history_task.add_done_callback(self._pending_save_tasks.discard)
         if text.startswith("/"):
             input_area.clear()
             self.completion.hide()
@@ -1385,27 +1399,54 @@ class CodePulseApp(SessionHost, App):
         log = self.query_one("#log", Transcript)
         thinking = log.typing_thinking if self.preferences.show_thinking else ""
         reply = log.typing_reply if self.cur_reply and log.typing_reply is not None else self.cur_reply
-        # 工具行的状态由工具行自己原地更新（见 _refresh_running_tools），动态区
-        # 只交代"整体在做什么"：有工具在跑就是执行中，否则是思考 / 输出。
-        log.update_stream(streaming_view(reply, elapsed, frame, thinking, meta,
-                                         working=bool(self.current_tools)))
+        working = bool(self.current_tools)
+        typing_active = bool(reply and not isinstance(reply, str) and getattr(reply, "pending", False))
+        # When 30fps typewriter already redraws #streaming, skip redundant 10fps spinner updates
+        # until integer elapsed seconds, working state, meta, or reply/thinking object changes.
+        stream_sig = (
+            id(reply) if reply and not isinstance(reply, str) else reply,
+            id(thinking) if thinking and not isinstance(thinking, str) else thinking,
+            elapsed,
+            "" if (typing_active and not working) else frame,
+            meta,
+            working,
+        )
+        if stream_sig != getattr(self, "_last_stream_sig", None):
+            self._last_stream_sig = stream_sig
+            # 工具行的状态由工具行自己原地更新（见 _refresh_running_tools），动态区
+            # 只交代"整体在做什么"：有工具在跑就是执行中，否则是思考 / 输出。
+            log.update_stream(streaming_view(reply, elapsed, frame, thinking, meta, working=working))
         self._refresh_running_tools(frame)
         if self.provider is not None:
             self._refresh_statusbar()
 
     def _refresh_running_tools(self, frame: str) -> None:
         """把仍在执行的工具行刷成当前动画帧与已耗时——原地更新，不新增行。"""
+        if not self.current_tools:
+            if getattr(self, "_tool_render_sigs", None):
+                self._tool_render_sigs.clear()
+            return
         now = time.monotonic()
+        sigs = getattr(self, "_tool_render_sigs", None)
+        if sigs is None:
+            sigs = self._tool_render_sigs = {}
+        width = self.size.width
         for tool_id, tool in self.current_tools.items():
             widget = self._tool_widgets.get(tool_id)
             if widget is None:
                 continue
             started = self._tool_started_at.get(tool_id)
+            elapsed = (now - started) if started is not None else None
+            bucket = round(elapsed, 1) if elapsed is not None else None
             status = {'awaiting_approval': 'waiting', 'denied': 'denied'}.get(tool.approval_status, 'running')
+            sig = (tool.name, status, frame, bucket, width)
+            if sigs.get(tool_id) == sig:
+                continue
+            sigs[tool_id] = sig
             widget.update(tool_line(
                 tool.name, tool.arguments, status=status, frame=frame,
-                duration=(now - started) if started is not None else None,
-                width=self.size.width,
+                duration=elapsed,
+                width=width,
             ))
 
     def commit_reply(self, *, animate: bool = True) -> None:
@@ -1414,6 +1455,7 @@ class CodePulseApp(SessionHost, App):
             self.cur_reply = ""
 
     def show_tool(self, tool: ToolEvent) -> None:
+        should_refresh = True
         if tool.phase == ToolPhase.REQUESTED:
             status = {'awaiting_approval': 'waiting', 'approved': 'running', 'denied': 'denied'}.get(tool.approval_status, 'pending')
             if tool.approval_status:
@@ -1427,6 +1469,9 @@ class CodePulseApp(SessionHost, App):
                 )
             elif tool.arguments:
                 widget.update(tool_line(tool.name, tool.arguments, status=status, width=self.size.width))
+                should_refresh = bool(tool.approval_status)
+            else:
+                should_refresh = bool(tool.approval_status)
         elif tool.phase == ToolPhase.START:
             self.commit_thinking()
             self.current_tools[tool.tool_id] = tool
@@ -1442,7 +1487,8 @@ class CodePulseApp(SessionHost, App):
             else:
                 widget.update(tool_line(tool.name, tool.arguments, status="running",
                                         width=self.size.width))
-        self.refresh_streaming_view()
+        if should_refresh:
+            self.refresh_streaming_view()
 
     def finish_tool(self, tool: ToolEvent) -> None:
         from ..failure_visibility import failure_state, recovered_tool_failures
@@ -1807,14 +1853,47 @@ class CodePulseApp(SessionHost, App):
 
     # ── 会话历史（落盘 / 列表 / 恢复）─────────────────────────
 
-    def _save_session(self) -> None:
+    def _save_session(self, *, sync: bool = False) -> None:
         """Messages have already been appended; flush without rewriting history."""
         if not self.conversation.history or self.provider is None:
             return
+        model = self.provider.model
+        provider = self.provider.name
+        if not sync and not self._session_closing:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                prev = self._save_task_tail
+                controller = self.session_controller
+                expected_conv = self.conversation
+
+                async def _save_async() -> None:
+                    if prev is not None and not prev.done():
+                        await asyncio.gather(prev, return_exceptions=True)
+                    if controller.conversation is not expected_conv:
+                        return
+                    try:
+                        await asyncio.to_thread(controller.save, model=model, provider=provider)
+                    except OSError:
+                        logging.getLogger(__name__).warning("会话保存失败", exc_info=True)
+
+                task = asyncio.create_task(_save_async())
+                self._save_task_tail = task
+                self._pending_save_tasks.add(task)
+                task.add_done_callback(self._pending_save_tasks.discard)
+                return
         try:
-            self.session_controller.save(model=self.provider.model, provider=self.provider.name)
+            self.session_controller.save(model=model, provider=provider)
         except OSError:
             logging.getLogger(__name__).warning("会话保存失败", exc_info=True)
+
+    async def _flush_save_tasks(self) -> None:
+        pending = list(self._pending_save_tasks)
+        self._save_task_tail = None
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _ensure_writer(self) -> sessions.Writer:
         return self.session_controller.ensure_writer(model=self.provider.model if self.provider else "",
@@ -1843,12 +1922,29 @@ class CodePulseApp(SessionHost, App):
         self.total_input_tokens = self.total_output_tokens = 0
 
     def action_open_history(self) -> None:
-        if self.stream_task is not None:
+        if self.stream_task is not None or self._opening_history:
             return
-        self.push_screen(
-            SessionScreen(sessions.list_sessions(self.cwd), self.cwd),
-            self._handle_session_open,
-        )
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self.push_screen(
+                SessionScreen(sessions.list_sessions(self.cwd), self.cwd),
+                self._handle_session_open,
+            )
+            return
+
+        self._opening_history = True
+        cwd = self.cwd
+
+        async def _open_async() -> None:
+            try:
+                found = await asyncio.to_thread(sessions.list_sessions, cwd)
+                if not self._session_closing and self.stream_task is None:
+                    self.push_screen(SessionScreen(found, cwd), self._handle_session_open)
+            finally:
+                self._opening_history = False
+
+        asyncio.create_task(_open_async())
 
     def _handle_session_open(self, result: tuple[str, str | None]) -> None:
         action, session_id = result
@@ -1938,33 +2034,40 @@ class CodePulseApp(SessionHost, App):
         from ..execution import result_status
         blocks = []
         history = self.conversation.history
-        results = {}
-        for message in history:
-            for result in message.tool_results:
-                content, code = result.content, 'ok'
-                try:
-                    payload = json.loads(content) if result.is_error else None
-                except (ValueError, TypeError):
-                    payload = None
-                if isinstance(payload, dict) and 'content' in payload:
-                    content, code = str(payload['content']), payload.get('code', 'ok')
-                results[result.tool_use_id] = (Result(content, result.is_error, code), result.execution_status)
-        hidden_tools, outcomes, turn = set(), {}, []
-        for message in history:
-            if message.role == 'user' and not message.tool_results:
-                hidden_tools.update(recovered_tool_failures(turn))
-                turn = []
-            for use in message.tool_uses:
-                result, status = results.get(use.tool_use_id, (None, ''))
-                if result is not None and not status and result.code != 'ok':
-                    # 旧会话里的 `read_file` / `bash` 要按现名判只读，否则老记录
-                    # 会把一次读文件的失败当成"结果不确定"。
-                    status = result_status(result, read_only=self.registry.is_read_only(
-                        canonical_tool_name(use.name)) and not use.name.startswith('mcp__'))
-                event = ToolEvent(use.tool_use_id, use.name, use.input, ToolPhase.END, result, status)
-                outcomes[use.tool_use_id] = event
-                turn.append(event)
-        hidden_tools.update(recovered_tool_failures(turn))
+        cache = getattr(self, "_history_eval_cache", None)
+        hist_id = id(history)
+        hist_len = len(history)
+        if cache is not None and cache[0] == hist_id and cache[1] == hist_len:
+            results, hidden_tools, outcomes = cache[2], cache[3], cache[4]
+        else:
+            results = {}
+            for message in history:
+                for result in message.tool_results:
+                    content, code = result.content, 'ok'
+                    try:
+                        payload = json.loads(content) if result.is_error else None
+                    except (ValueError, TypeError):
+                        payload = None
+                    if isinstance(payload, dict) and 'content' in payload:
+                        content, code = str(payload['content']), payload.get('code', 'ok')
+                    results[result.tool_use_id] = (Result(content, result.is_error, code), result.execution_status)
+            hidden_tools, outcomes, turn = set(), {}, []
+            for message in history:
+                if message.role == 'user' and not message.tool_results:
+                    hidden_tools.update(recovered_tool_failures(turn))
+                    turn = []
+                for use in message.tool_uses:
+                    result, status = results.get(use.tool_use_id, (None, ''))
+                    if result is not None and not status and result.code != 'ok':
+                        # 旧会话里的 `read_file` / `bash` 要按现名判只读，否则老记录
+                        # 会把一次读文件的失败当成"结果不确定"。
+                        status = result_status(result, read_only=self.registry.is_read_only(
+                            canonical_tool_name(use.name)) and not use.name.startswith('mcp__'))
+                    event = ToolEvent(use.tool_use_id, use.name, use.input, ToolPhase.END, result, status)
+                    outcomes[use.tool_use_id] = event
+                    turn.append(event)
+            hidden_tools.update(recovered_tool_failures(turn))
+            self._history_eval_cache = (hist_id, hist_len, results, hidden_tools, outcomes)
         for m in history[max(0, start):end]:
             if m.role == "user" and m.content:
                 if m.content.startswith("<context-summary>"):
@@ -2029,8 +2132,7 @@ class CodePulseApp(SessionHost, App):
         existing = log.query(".transcript-block")
         if existing:
             head = existing.first()
-        for block in self._history_blocks(start, previous):
-            log.mount(Static(block, classes="transcript-block", markup=False), before=head)
+        log.prepend_many(self._history_blocks(start, previous), before=head)
         self._history_start = start
         log.set_earlier_count(start)
 
@@ -2056,8 +2158,10 @@ class CodePulseApp(SessionHost, App):
             await self.team_runtime.close()
         await self._close_task_manager()
         # 后台 run_in_background 起的是真实子进程：退出 TUI 不能把它们留成孤儿。
-        from ..background import background_hub, scope_key
-        background_hub().kill_scope(scope_key(self.cwd, getattr(self, "session_id", "")))
+        from ..background import background_hub
+        # 全量清理而不是只清当前会话：切过项目 / 会话之后，别的会话的后台进程
+        # 仍登记在同一个 hub 里，退出时它们不该活下来（与桌面端同一口径）。
+        background_hub().kill_all(budget=2.0)
         await self._close_memory_resources()
         await self._close_provider_clients(getattr(self, "provider", None), getattr(self, "summary_provider", None))
         if self.mcp_manager is not None:
@@ -2094,19 +2198,23 @@ class CodePulseApp(SessionHost, App):
         if self.team_runtime is not None:
             await self.team_runtime.close()
         await self._close_task_manager()
-        from ..background import background_hub, scope_key
-        background_hub().kill_scope(scope_key(self.cwd, getattr(self, "session_id", "")))
+        from ..background import background_hub
+        # 全量清理而不是只清当前会话：切过项目 / 会话之后，别的会话的后台进程
+        # 仍登记在同一个 hub 里，退出时它们不该活下来（与桌面端同一口径）。
+        background_hub().kill_all(budget=2.0)
         await self._close_memory_resources()
         await self._close_provider_clients(getattr(self, "provider", None), getattr(self, "summary_provider", None))
         if self.mcp_manager is not None:
             await self.mcp_manager.close()
 
     async def _close_memory_resources(self) -> None:
+        await self._flush_save_tasks()
         tasks = [*self.memory_tasks, *self._background_tasks, *self._hook_tasks]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self.session_controller.close(close_journals=True)
         if self.writer is not None:
             self.writer.close()
             self.writer = None
@@ -2675,6 +2783,15 @@ class CodePulseApp(SessionHost, App):
         """
         model = self.provider.model if self.provider is not None else "未连接"
         provider = self.provider.name if self.provider is not None else "-"
+        key = (
+            model, provider, self.input_tokens, self.output_tokens,
+            self.cache_read, self.cache_write, self.preferences.show_usage,
+            self.preferences.permission_mode, self._context_tokens,
+            self._context_window, self._context_threshold,
+            self.capability_mode, self.size.width,
+        )
+        if key == self._last_statusbar_key:
+            return
         try:
             self.query_one("#statusbar", Static).update(
                 status_bar(
@@ -2688,6 +2805,7 @@ class CodePulseApp(SessionHost, App):
                     width=self.size.width,
                 )
             )
+            self._last_statusbar_key = key
         except Exception:
             return
 
@@ -2711,19 +2829,16 @@ class CodePulseApp(SessionHost, App):
         self._render_model_menu()
 
     def _update_context_meter(self) -> None:
-        """重算上下文窗口占用（较贵：遍历历史），只在 token 事件与回合边界调用。"""
+        """重算上下文窗口占用，只在 token 事件与回合边界调用。"""
         provider = self.provider
         if provider is None:
             self._context_tokens = self._context_window = self._context_threshold = 0
             return
         window = int(getattr(provider, "context_window", 0) or 0)
+        output_budget = int(getattr(provider, "_max_output_tokens", 0) or 0)
         self._context_window = window
         self._context_tokens = self.conversation.estimate_tokens() if window else 0
-        if window:
-            manager = ContextManager(provider, self.context_runtime, summary_provider=getattr(self, 'summary_provider', None))
-            self._context_threshold = int(getattr(manager, "auto_threshold", 0) or 0)
-        else:
-            self._context_threshold = 0
+        self._context_threshold = int(compaction_threshold(window, output_budget if output_budget > 0 else None)) if window else 0
 
     async def permission_prompt(self, request: PermissionRequest) -> str:
         """内联权限确认：挂在对话流当前工具行下方，答完即移除，不在会话中留痕。"""

@@ -19,14 +19,58 @@
 
 from __future__ import annotations
 
+import logging
 import os
+from pathlib import Path
 import sys
+import threading
+import time
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 
 APP_USER_MODEL_ID = "CodePulse.Desktop"
+_APP_ID_REGISTRY_KEY = rf"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}"
+_NATIVE_HICONS: dict[tuple[str, int, int, int, int], tuple[int, int]] = {}
+
+
+def _app_icon_path() -> Path | None:
+    from codepulse.desktop import ASSETS
+
+    ico = ASSETS / "codepulse.ico"
+    return ico if ico.is_file() else None
+
+
+def _register_windows_app_user_model() -> None:
+    """在 HKCU 为独立 AppUserModelID 登记名称与图标，避免任务栏回退到 pythonw 空图标。"""
+    if os.name != "nt":
+        return
+    ico = _app_icon_path()
+    if ico is None:
+        return
+    try:
+        import winreg
+
+        values = {
+            "DisplayName": "CodePulse",
+            "IconUri": str(ico),
+        }
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            _APP_ID_REGISTRY_KEY,
+            0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE,
+        ) as key:
+            for name, value in values.items():
+                try:
+                    current = winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    current = None
+                if current != (value, winreg.REG_SZ):
+                    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+    except OSError:
+        pass
 
 
 def configure_windows_app_id() -> None:
@@ -39,14 +83,134 @@ def configure_windows_app_id() -> None:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     except Exception:  # noqa: BLE001
         pass
+    _register_windows_app_user_model()
+
+
+def _load_native_hicons(ico: Path) -> tuple[int, int]:
+    """按系统大/小图标尺寸直接加载 .ico 原生 HICON，并缓存在进程生命周期内。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    cx_big = max(32, int(user32.GetSystemMetrics(11) or 32))
+    cy_big = max(32, int(user32.GetSystemMetrics(12) or 32))
+    cx_small = max(16, int(user32.GetSystemMetrics(49) or 16))
+    cy_small = max(16, int(user32.GetSystemMetrics(50) or 16))
+    key = (str(ico), cx_big, cy_big, cx_small, cy_small)
+    cached = _NATIVE_HICONS.get(key)
+    if cached is not None:
+        return cached
+
+    load_image = user32.LoadImageW
+    load_image.argtypes = (
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    )
+    load_image.restype = wintypes.HANDLE
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x0010
+    hbig = int(load_image(None, str(ico), IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE) or 0)
+    hsmall = int(load_image(None, str(ico), IMAGE_ICON, cx_small, cy_small, LR_LOADFROMFILE) or 0)
+    if hbig or hsmall:
+        _NATIVE_HICONS[key] = (hbig, hsmall)
+    return hbig, hsmall
+
+
+def _relaunch_command() -> str | None:
+    from codepulse.desktop import PROJECT_ROOT
+
+    launcher = PROJECT_ROOT / "scripts" / "launch_desktop.py"
+    if not launcher.is_file():
+        return None
+    executable = Path(sys.executable)
+    if executable.name.casefold() == "python.exe":
+        windowless = executable.with_name("pythonw.exe")
+        if windowless.is_file():
+            executable = windowless
+    if not executable.is_file():
+        return None
+    return f'"{executable}" "{launcher}"'
+
+
+def apply_windows_window_icon(window) -> None:
+    """在原生 HWND 就绪后补齐 WM_SETICON、窗口类 GCLP_HICON 与任务栏属性存储。"""
+    if os.name != "nt" or window is None:
+        return
+    internal = getattr(window, "internalWinId", None)
+    hwnd = int(internal()) if callable(internal) else 0
+    if not hwnd or getattr(window, "_codepulse_native_icon_hwnd", None) == hwnd:
+        return
+    ico = _app_icon_path()
+    if ico is None:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hbig, hsmall = _load_native_hicons(ico)
+        user32 = ctypes.windll.user32
+        send_message = user32.SendMessageW
+        send_message.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        send_message.restype = ctypes.c_ssize_t
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        if hbig:
+            send_message(hwnd, WM_SETICON, ICON_BIG, hbig)
+        if hsmall or hbig:
+            send_message(hwnd, WM_SETICON, ICON_SMALL, hsmall or hbig)
+
+        # Qt 的窗口类默认带着 IDI_APPLICATION（系统空白窗图标）；任务栏首次抓取或
+        # 主线程繁忙超时会直接回落到 GCLP_HICON，这里一并替换成 CodePulse 图标。
+        set_class_long = getattr(user32, "SetClassLongPtrW", None) or user32.SetClassLongW
+        set_class_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_void_p)
+        set_class_long.restype = ctypes.c_void_p
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+        if hbig:
+            set_class_long(hwnd, GCLP_HICON, ctypes.c_void_p(hbig))
+        if hsmall or hbig:
+            set_class_long(hwnd, GCLP_HICONSM, ctypes.c_void_p(hsmall or hbig))
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+
+        store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+        store.SetValue(
+            pscon.PKEY_AppUserModel_ID,
+            propsys.PROPVARIANTType(APP_USER_MODEL_ID, pythoncom.VT_LPWSTR),
+        )
+        store.SetValue(
+            pscon.PKEY_AppUserModel_RelaunchIconResource,
+            propsys.PROPVARIANTType(f"{ico},0", pythoncom.VT_LPWSTR),
+        )
+        store.SetValue(
+            pscon.PKEY_AppUserModel_RelaunchDisplayNameResource,
+            propsys.PROPVARIANTType("CodePulse", pythoncom.VT_LPWSTR),
+        )
+        relaunch = _relaunch_command()
+        if relaunch:
+            store.SetValue(
+                pscon.PKEY_AppUserModel_RelaunchCommand,
+                propsys.PROPVARIANTType(relaunch, pythoncom.VT_LPWSTR),
+            )
+        store.Commit()
+    except Exception:  # noqa: BLE001
+        pass
+    window._codepulse_native_icon_hwnd = hwnd
 
 
 def load_app_icon() -> QIcon:
     """加载多尺寸应用图标（16–256px），供任务栏、Alt+Tab 与窗口标题栏使用。"""
-    from codepulse.desktop import ASSETS
-
-    ico = ASSETS / "codepulse.ico"
-    if ico.exists():
+    ico = _app_icon_path()
+    if ico is not None:
         icon = QIcon(str(ico))
         if not icon.isNull():
             return icon
@@ -62,6 +226,7 @@ def apply_app_icon(app: QApplication | None, window=None) -> QIcon:
         app.setWindowIcon(icon)
     if window is not None:
         window.setWindowIcon(icon)
+        apply_windows_window_icon(window)
     return icon
 
 
@@ -84,11 +249,85 @@ def startup_account(accounts):
     return account
 
 
+def _release_background_tasks() -> None:
+    """退出前把**所有会话**的后台任务一起收掉。
+
+    `closeEvent` 里的面板只清当前会话；`app.quit()`、托盘退出、账号重登等路径
+    根本不走窗口关闭。这里再兜一次，只按注册表全量清理，不碰 Qt 对象。
+    """
+    try:
+        from codepulse.background import background_hub
+
+        background_hub().kill_all()
+    except Exception:  # noqa: BLE001 - 退出路径不许再抛
+        pass
+
+
+def _report_job_status() -> None:
+    """日志就绪后补报 Job Object 的降级情况（绑定发生在配置日志之前）。"""
+    try:
+        from codepulse.desktop.shell.desktop_process_job import job_status
+
+        status = job_status()
+    except Exception:  # noqa: BLE001 - 诊断信息不许影响启动
+        return
+    logger = logging.getLogger(__name__)
+    if status.get("platform") != "nt":
+        return
+    if not status.get("bound"):
+        logger.warning("进程未加入作业对象，强杀后子进程只能靠启动对账回收：%s",
+                       status.get("error") or "未知原因")
+    elif status.get("nested"):
+        logger.warning(
+            "当前进程已在宿主作业对象内，常驻服务可能无法脱离；关闭窗口后定时任务可能暂停"
+            "（可在设置里启用自动化登录自启动）"
+        )
+
+
+def _reconcile_background_orphans() -> None:
+    """启动对账：回收上次运行遗留的后台子进程。
+
+    上次如果是崩溃 / 被强杀结束的，内存登记表随进程消失了，Job Object 也可能
+    因为绑定失败或 breakaway 没兜住。磁盘上的 pid 记录是最后一层线索。任何
+    失败都只记日志——对账不能成为启动的新故障点。
+    """
+    logger = logging.getLogger(__name__)
+    try:
+        from codepulse.background_registry import reconcile
+
+        killed = reconcile()
+    except Exception:  # noqa: BLE001 - 启动路径不许因对账失败而中断
+        # 用 warning 而不是 debug：这条线失效时用户只会看到"孤儿又回来了"，
+        # 没有任何线索可查，等于白做。
+        logger.warning("启动对账失败，遗留后台进程未能回收", exc_info=True)
+        return
+    if killed:
+        logger.info("启动对账：回收了 %d 个遗留后台进程", killed)
+
+
+def _start_orphan_reconcile() -> None:
+    """把对账丢到后台线程。
+
+    两个约束一起决定它必须晚、而且必须异步：
+
+    * **晚**：``run/`` 目录跟着 ``CODEPULSE_HOME`` 走，账号目录定档之前读的是
+      游客目录，登录状态下崩溃留下的记录根本看不到。
+    * **异步**：对账会 ``taskkill``，遗留多时能耗掉整个预算（3 s）。它是兜底，
+      不该排在启动卡的临界路径上——用户最初抱怨的就是"双击之后很久没反应"。
+    """
+    threading.Thread(target=_reconcile_background_orphans, daemon=True,
+                     name="bg-orphan-reconcile").start()
+
 def main() -> None:
     from codepulse.desktop.theme import desktop_typography as typography
     from codepulse.desktop.theme import desktop_theme as theme
 
     configure_windows_app_id()
+    # 必须早于任何子进程：主进程崩溃 / 被任务管理器强杀时，Windows 内核按
+    # KILL_ON_JOB_CLOSE 回收整棵树，不需要 Python 侧再有机会执行。
+    from codepulse.desktop.shell.desktop_process_job import bind_process_job
+
+    bind_process_job()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")
@@ -99,50 +338,109 @@ def main() -> None:
 
     instance = SingleInstance()
     if not instance.acquire():
-        activate_existing_window()
-        notify_already_running()
-        return
+        if activate_existing_window():
+            notify_already_running()
+            return
+        # 上一实例可能仍在 closeEvent/收尾释放锁，或正在启动建窗；短暂等待后再判定。
+        deadline = time.monotonic() + 3.0
+        acquired = False
+        while time.monotonic() < deadline:
+            time.sleep(0.15)
+            if instance.acquire():
+                acquired = True
+                break
+            if activate_existing_window():
+                notify_already_running()
+                return
+        if not acquired:
+            notify_already_running()
+            return
+    # 先收后台任务、再放单实例锁。反过来（先放锁）的话，新实例可能在旧实例
+    # 还在杀进程时就拿到锁开始跑，两次清理互相看不见对方的状态。
+    app.aboutToQuit.connect(_release_background_tasks)
     app.aboutToQuit.connect(instance.release)
 
+    # 对账不能放在这里：`run/` 跟着 CODEPULSE_HOME 走，此刻账号目录还没定档，
+    # 只会在游客目录里空跑一遍——登录状态下崩溃留下的孤儿永远轮不到。挪到
+    # `startup_account` 之后，见 `_start_orphan_reconcile`。
+
+    # 启动卡决定「双击之后有没有反应」，所以它上屏之前只做三件事：单实例守卫、
+    # 账号目录、主题定档。日志配置、界面层导入（≈2 s）、主窗口构造（≈5~10 s）
+    # 全部推到启动卡上屏之后——旧顺序里它们排在启动卡前面，白白多等 0.3 s。
     from codepulse.account import AccountStore
 
     accounts = AccountStore()
     app.aboutToQuit.connect(accounts.close)
-    from codepulse.desktop.shell.desktop_logging import configure_desktop_logging
+    startup_account(accounts)
 
-    configure_desktop_logging(accounts.root / "logs", capture_qt=True)
+    # 目录定下来之后再读主题：启动画面和客户端要用同一档位。
+    from codepulse.desktop.settings.desktop_settings import open_desktop_settings
+    # 轻量入口：desktop_panels 的 `committed_theme` 只是两行读取，但导入它要 0.3 s，
+    # 而这一步正处在启动卡上屏的临界路径上（实现在 desktop_theme_prefs，只有一份）。
+    from codepulse.desktop.theme.desktop_theme_prefs import committed_theme
+
+    try:
+        app_settings = open_desktop_settings()
+        startup_theme = committed_theme(app_settings)
+    except (OSError, RuntimeError):
+        app_settings = None
+        startup_theme = None
+    if isinstance(startup_theme, str):
+        theme.set_theme(startup_theme, app=app)
+
     # Start the independent renderer before importing the full UI. Importing
     # desktop_glass and warming Chromium can block this event loop for seconds.
     from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
-    from codepulse.desktop.settings.desktop_settings import open_desktop_settings
+    from codepulse.desktop.shell.desktop_splash import SplashScreen
     from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
 
     startup_splash = None
     try:
-        candidate = create_boot_splash(open_desktop_settings())
+        candidate = create_boot_splash(app_settings)
     except (OSError, RuntimeError):
         candidate = None
+    # 只构造一次：旧实现先建一个再删掉、重建一个，白白多付一次底板/线框预计算。
     if isinstance(candidate, IndependentWallpaperReveal):
         startup_splash = candidate
         startup_splash.show()
         app.processEvents()
+    elif isinstance(candidate, SplashScreen):
+        candidate.enable_isolated_renderer()
+        candidate.show()
+        candidate.bump(0.15)
+        app.processEvents()
+        startup_splash = candidate
     elif candidate is not None:
         candidate.deleteLater()
-    startup_account(accounts)
-    # 目录定下来之后再读主题：启动画面和客户端要用同一档位。
-    _apply_theme(app, theme)
+
+    from codepulse.desktop.shell.desktop_logging import configure_desktop_logging
+
+    configure_desktop_logging(accounts.root / "logs", capture_qt=True)
+
+    # 绑定发生在日志就绪之前，嵌套告警只能在现在补报。嵌套 job 下
+    # CREATE_BREAKAWAY_FROM_JOB 不保证生效（宿主先把进程放进 job 时，子进程
+    # 仍留在本 job 里），自动化后台服务因此可能随窗口关闭而停止——定时任务在
+    # 应用关着的时候不会跑。这条 warning 让降级可见，而不是悄悄发生。
+    _report_job_status()
+
+    # 账号目录已定档、启动卡已上屏：现在才对账（上一实例崩溃留下的孤儿）。
+    # 放这里既能看到正确的 `run/` 目录，也不会把 taskkill 挡在启动卡前面。
+    _start_orphan_reconcile()
 
     from codepulse.desktop.desktop_glass import main as desktop_main
 
-    if startup_splash is not None:
-        desktop_main(account_store=accounts, startup_splash=startup_splash)
-    else:
-        desktop_main(account_store=accounts)
+    try:
+        if startup_splash is not None:
+            desktop_main(account_store=accounts, startup_splash=startup_splash)
+        else:
+            desktop_main(account_store=accounts)
+    finally:
+        instance.release()
 
 
 def _apply_theme(app, theme) -> None:
     """按已提交的设置先定一次档位，只用于启动画面。"""
-    from codepulse.desktop.shell.desktop_panels import committed_theme
+    from codepulse.desktop.theme.desktop_theme_prefs import committed_theme
     from codepulse.desktop.settings.desktop_settings import open_desktop_settings
 
     try:

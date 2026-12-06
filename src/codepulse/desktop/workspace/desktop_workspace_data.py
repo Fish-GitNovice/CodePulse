@@ -9,7 +9,7 @@ import threading
 from PySide6.QtCore import QObject, QRunnable, Signal
 from PySide6.QtGui import QImageReader
 from shiboken6 import isValid
-from codepulse.document_text import DOCUMENT_SUFFIXES, read_document
+from codepulse.documents.document_text import DOCUMENT_SUFFIXES, read_document
 from codepulse.tool.search import IGNORED_DIRS
 from codepulse.tool.search_cache import FileListCache
 
@@ -143,6 +143,7 @@ def search_files(root, query, cancelled):
         lambda r: _walk_workspace_files(r, cancelled, state),
         ignored=SEARCH_SKIP,
         limit=50_000,
+        should_store=lambda: not (state["aborted"] or cancelled.is_set()),
     ):
         if cancelled.is_set() or state["aborted"]:
             return [], False

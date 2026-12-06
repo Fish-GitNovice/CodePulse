@@ -227,12 +227,10 @@ class BackgroundTaskBoard(QObject):
         self._coalesce.setSingleShot(True)
         self._coalesce.setInterval(40)
         self._coalesce.timeout.connect(self.refresh)
-        # 轮询兜底：切会话、切项目都不会有注册表通知，运行中的耗时也需要每秒
-        # 动一次。快照只是字典查找，700ms 一次的代价可以忽略。
+        # 轮询兜底：仅在存在运行中任务时开启 700ms 刷新计时器；空闲时停止轮询。
         self._poller = QTimer(self)
         self._poller.setInterval(700)
         self._poller.timeout.connect(self.refresh)
-        self._poller.start()
 
     # ── 订阅 ──────────────────────────────────────────────────────
     def add_listener(self, callback) -> None:
@@ -293,6 +291,11 @@ class BackgroundTaskBoard(QObject):
             )
         tasks = list(hub_tasks) + list(preview_tasks) + list(self._hist_cache_tasks)
         active = sum(1 for task in tasks if task.running)
+        if active > 0:
+            if not self._poller.isActive():
+                self._poller.start()
+        elif self._poller.isActive():
+            self._poller.stop()
         sig = (
             scope,
             tuple((task.terminal_id, task.status, bool(task.running), getattr(task, "ended_at", None)) for task in tasks),
@@ -358,7 +361,7 @@ class BackgroundTaskBoard(QObject):
                 try:
                     unsub()
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("取消后台任务/预览监听失败", exc_info=True)
         self._listeners.clear()
         self._hub.kill_scope(self.scope())
 
@@ -914,7 +917,7 @@ class BackgroundTaskDetail(QWidget):
         self.status.setFont(control_font(12))
         theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
         header.addWidget(self.status, 0)
-        self.copy_button = flat_button("", self.copy_output, "backgroundTaskCopy", size=24)
+        self.copy_button = flat_button("", self.copy_output, "backgroundTaskCopy", size=24, radius=12)
         self.copy_button.setToolTip("复制输出")
         self.copy_button.setAccessibleName("复制后台任务输出")
         header.addWidget(self.copy_button, 0)
@@ -936,6 +939,8 @@ class BackgroundTaskDetail(QWidget):
         self.output = RevealPlainTextEdit()
         self.output.setObjectName("backgroundTaskOutput")
         self.output.setReadOnly(True)
+        from codepulse.desktop.workspace.desktop_workspace import _make_viewport_transparent
+        _make_viewport_transparent(self.output)
         self.output.setFont(workspace_mono_font(13))
         self.output.setLineWrapMode(RevealPlainTextEdit.LineWrapMode.NoWrap)
         self.output.setPlaceholderText("命令还没有产生输出…")

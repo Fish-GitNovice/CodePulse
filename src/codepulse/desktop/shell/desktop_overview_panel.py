@@ -17,11 +17,17 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import logging
 import math
+
+_LOG = logging.getLogger(__name__)
+import re
+import sys
 import time
 from typing import Any
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from shiboken6 import isValid
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,6 +35,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -51,12 +58,19 @@ from codepulse.desktop.shell.desktop_overview_state import (
     format_tool_duration,
 )
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_menu import PLAIN_MENU_ITEMS, RoundedMenu, menu_style
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, WhitePopup, paint_popup_shadow, popup_open
+from codepulse.desktop.theme.desktop_scaling import hold_typography
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPINNER_PERIOD, paint_spinner
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
-from codepulse.desktop.theme.desktop_typography import TEXT_STRATEGY, draw_text_centred, load_bundled_fonts, set_ui_height, set_ui_size, ui_px
+from codepulse.desktop.theme.desktop_typography import (
+    TEXT_STRATEGY,
+    draw_text_centred,
+    load_bundled_fonts,
+    remember_font,
+    set_ui_height,
+    ui_px,
+)
 from codepulse.desktop.theme.svg_icon import render_svg
 from codepulse.font_catalog import UI_FONT_STACK, UI_FONT_STACK_CSS
 from codepulse.glass.controls import flat_button
@@ -88,7 +102,7 @@ def _ov_font(size: int = 13, *, weight: int = 400) -> QFont:
     font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
     font.setStyleStrategy(TEXT_STRATEGY)
     font.setKerning(True)
-    return font
+    return remember_font(font, size)
 
 
 _PIN_BODY_PATH = (
@@ -195,6 +209,9 @@ def _svg_icon(name: str, color: str, dpr: float, size: int = 16, *, stroke: floa
 # ── 自绘视觉微件 ──────────────────────────────────────────────────────
 
 
+_INK_ALPHA_RE = re.compile(b"[\x61-\xff]+")
+
+
 @lru_cache(maxsize=256)
 def _pill_ink_metrics(pixel_size: int, weight: int, text: str, dpr_key: float) -> tuple[float, float, float]:
     """Measure rasterized glyph ink center (relative to baseline origin) and ink width."""
@@ -227,20 +244,37 @@ def _pill_ink_metrics(pixel_size: int, weight: int, text: str, dpr_key: float) -
         p.setFont(font)
         p.setPen(QColor(255, 255, 255, 255))
         p.drawText(QPointF(ox, oy), text)
-    xs: list[int] = []
-    ys: list[int] = []
     w_px, h_px = img.width(), img.height()
+    stride = img.bytesPerLine()
+    raw = memoryview(img.constBits())
+    alpha_offset = 3 if sys.byteorder == "little" else 0
+    min_x = w_px
+    max_x = -1
+    min_y = h_px
+    max_y = -1
+    row_bytes = w_px * 4
     for y in range(h_px):
-        for x in range(w_px):
-            if img.pixelColor(x, y).alpha() > 96:
-                xs.append(x)
-                ys.append(y)
-    if not xs:
+        start = y * stride
+        alpha_row = bytes(raw[start + alpha_offset : start + row_bytes : 4])
+        first = _INK_ALPHA_RE.search(alpha_row)
+        if first is None:
+            continue
+        if y < min_y:
+            min_y = y
+        max_y = y
+        if first.start() < min_x:
+            min_x = first.start()
+        last_end = first.end()
+        for m in _INK_ALPHA_RE.finditer(alpha_row, last_end):
+            last_end = m.end()
+        if last_end - 1 > max_x:
+            max_x = last_end - 1
+    if max_x < 0:
         tb = fm.tightBoundingRect(text)
         return tb.center().x(), tb.center().y(), tb.width()
-    ink_cx = (min(xs) + max(xs) + 1) / 2.0 / dpr - ox
-    ink_cy = (min(ys) + max(ys) + 1) / 2.0 / dpr - oy
-    ink_w = (max(xs) - min(xs) + 1) / dpr
+    ink_cx = (min_x + max_x + 1) / 2.0 / dpr - ox
+    ink_cy = (min_y + max_y + 1) / 2.0 / dpr - oy
+    ink_w = (max_x - min_x + 1) / dpr
     return ink_cx, ink_cy, ink_w
 
 
@@ -333,9 +367,15 @@ class _PillBadge(QWidget):
             p.setFont(self._font)
             p.setPen(fg)
             if self._text:
-                dpr = max(1.0, float(p.device().devicePixelRatioF() or 1.0))
+                dpr = max(
+                    1.0,
+                    float(p.device().devicePixelRatioF() or 1.0),
+                    float(p.combinedTransform().m11() or 1.0),
+                )
                 ink_cx, ink_cy, _ = self._ink_metrics(dpr)
-                p.drawText(QPointF(self.width() / 2.0 - ink_cx, self.height() / 2.0 - ink_cy), self._text)
+                draw_x = round((self.width() / 2.0 - ink_cx) * dpr) / dpr
+                draw_y = round((self.height() / 2.0 - ink_cy) * dpr) / dpr
+                p.drawText(QPointF(draw_x, draw_y), self._text)
 
 
 class _MiniContextRing(QWidget):
@@ -1164,6 +1204,7 @@ class _PlanStepRow(QFrame):
 
 class _ToolCallRow(QWidget):
     """底部可折叠工具调用时间线单行。"""
+    _font_metrics_cache: tuple[str, QFontMetrics] | None = None
 
     def __init__(self, item: ToolCallItem, parent=None):
         super().__init__(parent)
@@ -1179,21 +1220,15 @@ class _ToolCallRow(QWidget):
         layout.addWidget(self.rail, 0)
 
         self.name_label = centered_label("", "overviewToolName")
+        self.name_label.setObjectName("overviewToolName")
         self.name_label.set_selectable(True)
         self.name_label.setFont(_ov_font(13, weight=400))
         self.name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        theme.style_widget(
-            self.name_label,
-            f"color:@ink; font-family:{_OVERVIEW_FONT_CSS}; font-size:13px; font-weight:400; background:transparent;",
-        )
         layout.addWidget(self.name_label, 1)
 
         self.dur_label = centered_label("", "overviewToolDur")
+        self.dur_label.setObjectName("overviewToolDur")
         self.dur_label.setFont(_ov_font(12, weight=400))
-        theme.style_widget(
-            self.dur_label,
-            f"color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; background:transparent;",
-        )
         layout.addWidget(self.dur_label, 0)
 
     def update_item(self, item: ToolCallItem, *, has_prev: bool, has_next: bool, now: float) -> None:
@@ -1222,6 +1257,16 @@ class _ToolCallRow(QWidget):
         "agent",
     })
 
+    @classmethod
+    def _metrics_for(cls, font: QFont) -> QFontMetrics:
+        key = font.key()
+        cached = cls._font_metrics_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        fm = QFontMetrics(font)
+        cls._font_metrics_cache = (key, fm)
+        return fm
+
     def _sync_elide(self) -> None:
         if self._summary_raw and self._name_raw in self._SUMMARY_ONLY_TOOLS:
             text = self._summary_raw
@@ -1231,7 +1276,7 @@ class _ToolCallRow(QWidget):
             text = self._name_raw
         self.name_label.set_copy_source(text)
         w = self.name_label.width() or ui_px(180)
-        fm = QFontMetrics(self.name_label.font())
+        fm = self._metrics_for(self.name_label.font())
         self.name_label.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, max(60, w)))
 
     def resizeEvent(self, event):
@@ -1452,46 +1497,47 @@ class _CustomizeSectionsPopup(WhitePopup):
         self.trigger = owner.more_button
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(POPUP_MARGIN, POPUP_MARGIN, POPUP_MARGIN, POPUP_MARGIN)
-        outer.setSpacing(0)
+        with hold_typography(self):
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(POPUP_MARGIN, POPUP_MARGIN, POPUP_MARGIN, POPUP_MARGIN)
+            outer.setSpacing(0)
 
-        card = QFrame(self)
-        theme.style_widget(card, "background:transparent; border:none;")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(5, 6, 5, 6)
-        layout.setSpacing(1)
+            card = QFrame(self)
+            theme.style_widget(card, "background:transparent; border:none;")
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(5, 6, 5, 6)
+            layout.setSpacing(1)
 
-        heading = centered_label("自定义显示项", "overviewCustomizeHeading")
-        heading.setFont(_ov_font(11, weight=500))
-        theme.style_widget(
-            heading,
-            f"color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:11px; font-weight:500;"
-            " padding:2px 8px 4px 8px; background:transparent;",
-        )
-        layout.addWidget(heading)
-
-        for key, title in (
-            ("review", "审查"),
-            ("files", "文件"),
-            ("terminal", "终端"),
-            ("subagents", "子智能体"),
-            ("bg", "后台任务"),
-            ("artifacts", "产物"),
-            ("plan", "任务进度"),
-        ):
-            row = _CustomizeOptionRow(
-                title,
-                owner.is_section_enabled(key),
-                lambda checked, k=key: owner.set_section_enabled(k, checked),
-                card,
+            heading = centered_label("自定义显示项", "overviewCustomizeHeading")
+            heading.setFont(_ov_font(11, weight=500))
+            theme.style_widget(
+                heading,
+                f"color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:11px; font-weight:500;"
+                " padding:2px 8px 4px 8px; background:transparent;",
             )
-            layout.addWidget(row)
+            layout.addWidget(heading)
 
-        outer.addWidget(card)
-        card_w = ui_px(164)
-        self.setFixedWidth(card_w + POPUP_MARGIN * 2)
-        self.adjustSize()
+            for key, title in (
+                ("review", "审查"),
+                ("files", "文件"),
+                ("terminal", "终端"),
+                ("subagents", "子智能体"),
+                ("bg", "后台任务"),
+                ("artifacts", "产物"),
+                ("plan", "任务进度"),
+            ):
+                row = _CustomizeOptionRow(
+                    title,
+                    owner.is_section_enabled(key),
+                    lambda checked, k=key: owner.set_section_enabled(k, checked),
+                    card,
+                )
+                layout.addWidget(row)
+
+            outer.addWidget(card)
+            card_w = ui_px(164)
+            self.setFixedWidth(card_w + POPUP_MARGIN * 2)
+            self.adjustSize()
 
     def show_anchored(self, anchor_btn: QWidget, host_window: QWidget) -> None:
         anchor = QRect(anchor_btn.mapToGlobal(QPoint(0, 0)), anchor_btn.size())
@@ -1509,6 +1555,39 @@ class _CustomizeSectionsPopup(WhitePopup):
         self.move(pos)
         self.show()
         self.raise_()
+
+
+def _activate_layouts_bottom_up(root: QWidget) -> None:
+    """自底向上同步激活可见嵌套布局，避免折叠/展开首帧读取到旧 sizeHint 或旧几何。"""
+    layouts: list[QLayout] = []
+
+    def _collect(widget: QWidget) -> None:
+        if widget.isHidden():
+            return
+        if widget is not root and isinstance(widget, RevealScrollArea):
+            return
+        for child in widget.children():
+            if child.isWidgetType() and not child.isHidden():
+                _collect(child)
+        lay = widget.layout()
+        if lay is not None:
+            layouts.append(lay)
+
+    _collect(root)
+    for lay in layouts:
+        lay.activate()
+
+
+def _sync_scroll_child(area: RevealScrollArea, content_widget: QWidget) -> None:
+    """将 widgetResizable 滚动容器内页立即对齐视口宽度与最新自然高度，消除延迟 LayoutRequest 裁切。"""
+    _activate_layouts_bottom_up(content_widget)
+    vp = area.viewport()
+    if vp is not None and vp.width() > 0:
+        target_w = vp.width()
+        target_h = max(vp.height(), max(0, content_widget.sizeHint().height()))
+        if content_widget.width() != target_w or content_widget.height() != target_h:
+            content_widget.resize(target_w, target_h)
+        _activate_layouts_bottom_up(content_widget)
 
 
 class _CenteredTextButton(QPushButton):
@@ -1546,7 +1625,8 @@ class OverviewPanelContent(QWidget):
         # 用户自定义隐藏的显示项（持久化到 QSettings）
         self._hidden_sections: set[str] = self._load_hidden_sections()
         self._customize_popup: _CustomizeSectionsPopup | None = None
-        # 手风琴互斥态：同一时间仅展开一个分区；无结构化步骤时默认收起保持紧凑单行（有步骤时自动展开）
+        # 各可折叠分区（子智能体 / 后台任务 / 产物 / 任务进度）支持独立展开与收起；
+        # 任务进度在无结构化步骤时默认收起保持紧凑单行，有步骤时自动展开。
         self._active_section: str | None = None
         self._user_picked_section = False
         self._subagents_expanded = False
@@ -1554,6 +1634,7 @@ class OverviewPanelContent(QWidget):
         self._bg_user_toggled = False
         self._artifacts_expanded = False
         self._plan_expanded = False
+        self._plan_user_toggled = False
         self._tools_expanded = False
         self._tools_user_toggled = False
         self._subagent_rows: dict[str, _SubagentRow] = {}
@@ -1561,6 +1642,8 @@ class OverviewPanelContent(QWidget):
         self._artifact_rows: dict[str, _ArtifactItemRow] = {}
         self._plan_rows: list[_PlanStepRow] = []
         self._tool_rows: list[_ToolCallRow] = []
+        self._tool_rows_generation = 0
+        self._tool_rows_pending: tuple[ToolCallItem, ...] = ()
         self._anim_started = time.monotonic()
 
         self.setObjectName("overviewContent")
@@ -1582,14 +1665,14 @@ class OverviewPanelContent(QWidget):
         header.addWidget(self.title_label, 1)
 
         self._pin_hovered = False
-        self.pin_button = flat_button("", self.controller.toggle_pinned, "overviewPinButton", size=ui_px(26), radius=7)
+        self.pin_button = flat_button("", self.controller.toggle_pinned, "overviewPinButton", size=28, radius=14)
         self.pin_button.setToolTip("固定到右侧")
         self.pin_button.setAccessibleName("钉住概览面板")
         self.pin_button.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.pin_button.installEventFilter(self)
         header.addWidget(self.pin_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.more_button = flat_button("", self._open_more_menu, "overviewMoreButton", size=ui_px(26), radius=7)
+        self.more_button = flat_button("", self._open_more_menu, "overviewMoreButton", size=28, radius=14)
         self.more_button.setToolTip("显示项")
         self.more_button.setAccessibleName("自定义概览显示项")
         PopupToggle.attach(
@@ -1803,7 +1886,12 @@ class OverviewPanelContent(QWidget):
         theme.style_widget(self.tools_scroll, "QScrollArea#overviewToolsScroll { background:transparent; border:none; }")
 
         self.tools_list_widget = QWidget(self.tools_scroll)
-        theme.style_widget(self.tools_list_widget, "background:transparent;")
+        theme.style_widget(
+            self.tools_list_widget,
+            "QWidget { background:transparent; }"
+            f"QLabel#overviewToolName {{ color:@ink; font-family:{_OVERVIEW_FONT_CSS}; font-size:13px; font-weight:400; background:transparent; }}"
+            f"QLabel#overviewToolDur {{ color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; background:transparent; }}",
+        )
         self.tools_list = QVBoxLayout(self.tools_list_widget)
         self.tools_list.setContentsMargins(0, 0, 7, 0)
         self.tools_list.setSpacing(0)
@@ -1971,7 +2059,6 @@ class OverviewPanelContent(QWidget):
         self.terminal_row.setVisible(show_term)
         self.quick_section.setVisible(show_review or show_files or show_term)
         self.review_row.set_diff_stats(snap.diff.added, snap.diff.removed, visible=snap.diff.available)
-        scope_label = "Git" if snap.diff.scope == "git" else "本会话"
         if snap.diff.available and snap.diff.file_count > 0:
             self.review_row.setToolTip(f"{snap.diff.file_count} 文件 +{snap.diff.added} -{snap.diff.removed}")
         else:
@@ -1992,10 +2079,11 @@ class OverviewPanelContent(QWidget):
         self.bg_section.setVisible(show_bg)
         if show_bg:
             self.bg_header.set_badge(str(bg_count))
-            # 当用户还没手动挑过分区、没有计划且无运行中轮次、仅有运行中后台任务时自动聚焦后台任务
-            if (not self._user_picked_section and snap.running_background > 0
+            # 当用户还没手动切换过后台任务、没有计划且无运行中轮次、仅有运行中后台任务时自动展开后台任务
+            if (not self._bg_user_toggled and not self._user_picked_section
+                    and snap.running_background > 0
                     and not snap.is_busy and not snap.plan.has_steps):
-                self._apply_accordion("bg")
+                self._set_section_expanded("bg", True)
             self._sync_bg_rows(snap.background_tasks)
             self._bg_empty.setVisible(False)
 
@@ -2008,14 +2096,14 @@ class OverviewPanelContent(QWidget):
             self._sync_artifact_rows(snap.artifacts)
             self._artifact_empty.setVisible(False)
 
-        # 4. 任务进度区（有结构化步骤且用户未手动点选过其它分区时自动展开；无步骤时保持单行状态胶囊）
+        # 4. 任务进度区（有结构化步骤且用户未手动切换过任务进度时自动展开；无步骤时保持单行状态胶囊）
         show_plan = self.is_section_enabled("plan")
         self.plan_section.setVisible(show_plan)
-        if not self._user_picked_section:
+        if not self._plan_user_toggled:
             if snap.plan.has_steps and not self._plan_expanded:
-                self._apply_accordion("plan")
-            elif not snap.plan.has_steps and self._active_section == "plan":
-                self._apply_accordion(None)
+                self._set_section_expanded("plan", True)
+            elif not snap.plan.has_steps and self._plan_expanded:
+                self._set_section_expanded("plan", False)
 
         # 仅在前面存在可见区块时才显示顶部分隔线，避免隐藏全部快捷项时顶栏下多出横线
         has_above = show_review or show_files or show_term
@@ -2101,9 +2189,13 @@ class OverviewPanelContent(QWidget):
         self.tools_chevron.setVisible(want_top_bar)
 
         tool_count = len(snap.tool_calls)
-        self._sync_tool_rows(snap.tool_calls)
         auto_expand_tools = (not self._tools_user_toggled) and (not snap.plan.has_steps) and tool_count > 0
         show_tools = (self._tools_expanded or auto_expand_tools) and tool_count > 0
+        if show_tools or tool_count <= 16:
+            self._sync_tool_rows(snap.tool_calls)
+        else:
+            self._tool_rows_generation += 1
+            self._tool_rows_pending = snap.tool_calls
         show_tools_bar = snap.plan.has_steps and (tool_count > 0 or snap.has_active_work or snap.turn_elapsed_sec > 0)
         self.tools_bar_widget.setVisible(show_tools_bar)
         self.tools_section.setVisible(show_tools or show_tools_bar)
@@ -2196,39 +2288,123 @@ class OverviewPanelContent(QWidget):
                 self._plan_rows.append(row)
                 self.plan_steps_layout.addWidget(row)
 
-    def _sync_tool_rows(self, calls: tuple[ToolCallItem, ...]) -> None:
-        while len(self._tool_rows) > len(calls):
-            row = self._tool_rows.pop()
-            self.tools_list.removeWidget(row)
-            row.deleteLater()
-        now = time.monotonic()
-        total = len(calls)
-        for idx, item in enumerate(calls):
-            if idx < len(self._tool_rows):
-                row = self._tool_rows[idx]
-            else:
-                row = _ToolCallRow(item, self.tools_list_widget)
-                self._tool_rows.append(row)
-                self.tools_list.addWidget(row)
-            row.update_item(item, has_prev=(idx > 0), has_next=(idx < total - 1), now=now)
+    _INITIAL_TOOL_ROW_BATCH = 16
+    _TOOL_ROW_SLICE = 12
 
-    # ── 手风琴折叠与快捷跳转 ──────────────────────────────────────
+    def _sync_tool_rows(self, calls: tuple[ToolCallItem, ...]) -> None:
+        self._tool_rows_generation += 1
+        generation = self._tool_rows_generation
+        self._tool_rows_pending = ()
+        total = len(calls)
+        immediate = total if total <= self._INITIAL_TOOL_ROW_BATCH else self._INITIAL_TOOL_ROW_BATCH
+        now = time.monotonic()
+        updates = self.tools_list_widget.updatesEnabled()
+        if updates:
+            self.tools_list_widget.setUpdatesEnabled(False)
+        try:
+            while len(self._tool_rows) > total:
+                row = self._tool_rows.pop()
+                self.tools_list.removeWidget(row)
+                row.deleteLater()
+            for idx in range(immediate):
+                item = calls[idx]
+                if idx < len(self._tool_rows):
+                    row = self._tool_rows[idx]
+                else:
+                    row = _ToolCallRow(item, self.tools_list_widget)
+                    self._tool_rows.append(row)
+                    self.tools_list.addWidget(row)
+                row.update_item(item, has_prev=(idx > 0), has_next=(idx < total - 1), now=now)
+        finally:
+            if updates:
+                self.tools_list_widget.setUpdatesEnabled(True)
+        if immediate < total:
+            self._tool_rows_pending = calls
+            QTimer.singleShot(0, self, lambda g=generation, start=immediate: self._append_tool_row_slice(g, start))
+
+    def _append_tool_row_slice(self, generation: int, start: int) -> None:
+        if generation != self._tool_rows_generation or not isValid(self.tools_list_widget):
+            return
+        calls = self._tool_rows_pending
+        total = len(calls)
+        if start >= total:
+            self._tool_rows_pending = ()
+            return
+        stop = min(total, start + self._TOOL_ROW_SLICE)
+        now = time.monotonic()
+        updates = self.tools_list_widget.updatesEnabled()
+        if updates:
+            self.tools_list_widget.setUpdatesEnabled(False)
+        try:
+            for idx in range(start, stop):
+                item = calls[idx]
+                if idx < len(self._tool_rows):
+                    row = self._tool_rows[idx]
+                else:
+                    row = _ToolCallRow(item, self.tools_list_widget)
+                    self._tool_rows.append(row)
+                    self.tools_list.addWidget(row)
+                row.update_item(item, has_prev=(idx > 0), has_next=(idx < total - 1), now=now)
+        finally:
+            if updates:
+                self.tools_list_widget.setUpdatesEnabled(True)
+        if stop < total:
+            QTimer.singleShot(0, self, lambda g=generation, nxt=stop: self._append_tool_row_slice(g, nxt))
+        else:
+            self._tool_rows_pending = ()
+
+    # ── 分区独立折叠与快捷跳转 ──────────────────────────────────────
+
+    def _section_widgets(self, section: str) -> tuple[str, _SectionHeader, QWidget]:
+        if section == "subagents":
+            return "_subagents_expanded", self.subagent_header, self.subagent_list_widget
+        if section == "bg":
+            return "_bg_expanded", self.bg_header, self.bg_list_widget
+        if section == "artifacts":
+            return "_artifacts_expanded", self.artifact_header, self.artifact_list_widget
+        if section == "plan":
+            return "_plan_expanded", self.plan_header, self.plan_body_widget
+        raise ValueError(f"Unknown overview section: {section}")
+
+    def _is_section_expanded(self, section: str) -> bool:
+        attr, _header, _body = self._section_widgets(section)
+        return bool(getattr(self, attr))
+
+    def _set_section_expanded(self, section: str, expanded: bool) -> None:
+        attr, header, body = self._section_widgets(section)
+        flag = bool(expanded)
+        setattr(self, attr, flag)
+        header.set_expanded(flag)
+        body.setVisible(flag)
+        if flag:
+            self._active_section = section
+        elif self._active_section == section:
+            self._active_section = next(
+                (key for key in ("plan", "artifacts", "bg", "subagents") if self._is_section_expanded(key)),
+                None,
+            )
 
     def _apply_accordion(self, active: str | None) -> None:
         self._active_section = active
-        self._subagents_expanded = (active == "subagents")
-        self._bg_expanded = (active == "bg")
-        self._artifacts_expanded = (active == "artifacts")
-        self._plan_expanded = (active == "plan")
+        for key in ("subagents", "bg", "artifacts", "plan"):
+            attr, header, body = self._section_widgets(key)
+            flag = (active == key)
+            setattr(self, attr, flag)
+            header.set_expanded(flag)
+            body.setVisible(flag)
 
-        self.subagent_header.set_expanded(self._subagents_expanded)
-        self.subagent_list_widget.setVisible(self._subagents_expanded)
-        self.bg_header.set_expanded(self._bg_expanded)
-        self.bg_list_widget.setVisible(self._bg_expanded)
-        self.artifact_header.set_expanded(self._artifacts_expanded)
-        self.artifact_list_widget.setVisible(self._artifacts_expanded)
-        self.plan_header.set_expanded(self._plan_expanded)
-        self.plan_body_widget.setVisible(self._plan_expanded)
+    def sync_inner_layouts(self) -> None:
+        if self.tools_scroll.isVisible():
+            _activate_layouts_bottom_up(self.tools_list_widget)
+        _activate_layouts_bottom_up(self.body)
+
+    def sync_layout_now(self) -> None:
+        self.sync_inner_layouts()
+        if self.layout() is not None:
+            self.layout().activate()
+        _sync_scroll_child(self.scroll, self.body)
+        if self.tools_scroll.isVisible():
+            _sync_scroll_child(self.tools_scroll, self.tools_list_widget)
 
     def _run_toggle_redraw(self, action) -> None:
         host = (
@@ -2240,36 +2416,37 @@ class OverviewPanelContent(QWidget):
             host.setUpdatesEnabled(False)
         try:
             action()
-            for lay in (self.body.layout(), self.layout()):
-                if lay is not None:
-                    lay.activate()
+            # 先把嵌套分组的 sizeHint 压实，再由 controller 缩放外框，最后同步滚动内页与视口几何。
+            self.sync_inner_layouts()
             self.controller.relayout()
+            self.sync_layout_now()
         finally:
             if host is not None:
                 host.setUpdatesEnabled(True)
                 host.update()
 
-    def _toggle_accordion(self, section: str) -> None:
+    def _toggle_section(self, section: str) -> None:
         self._user_picked_section = True
 
         def _do() -> None:
-            self._apply_accordion(None if self._active_section == section else section)
+            self._set_section_expanded(section, not self._is_section_expanded(section))
             self.render(self.store.snapshot)
 
         self._run_toggle_redraw(_do)
 
     def _toggle_subagents(self) -> None:
-        self._toggle_accordion("subagents")
+        self._toggle_section("subagents")
 
     def _toggle_bg(self) -> None:
         self._bg_user_toggled = True
-        self._toggle_accordion("bg")
+        self._toggle_section("bg")
 
     def _toggle_artifacts(self) -> None:
-        self._toggle_accordion("artifacts")
+        self._toggle_section("artifacts")
 
     def _toggle_plan(self) -> None:
-        self._toggle_accordion("plan")
+        self._plan_user_toggled = True
+        self._toggle_section("plan")
 
     def _open_artifact(self, path_str: str) -> None:
         from pathlib import Path
@@ -2289,6 +2466,8 @@ class OverviewPanelContent(QWidget):
             self._tools_expanded = not self._tools_expanded
             tool_count = len(self.store.snapshot.tool_calls)
             show_tools = self._tools_expanded and tool_count > 0
+            if show_tools:
+                self._sync_tool_rows(self.store.snapshot.tool_calls)
             self.tools_scroll.setVisible(show_tools)
             if show_tools:
                 self.tools_scroll.setFixedHeight(min(ui_px(136), tool_count * ui_px(26) + ui_px(2)))
@@ -2305,7 +2484,7 @@ class OverviewPanelContent(QWidget):
                 try:
                     fw.set_change_scope(scope)
                 except Exception:
-                    pass
+                    _LOG.debug("切换工作区变更视图失败", exc_info=True)
         if not self._pinned:
             self.controller.hide_floating()
 
@@ -2322,44 +2501,6 @@ class OverviewPanelContent(QWidget):
             fw.open_terminal()
         if not self._pinned:
             self.controller.hide_floating()
-
-    def _open_extensions_menu(self) -> None:
-        snap = self.store.snapshot.extensions
-        menu = RoundedMenu(self)
-        theme.style_widget(menu, menu_style(PLAIN_MENU_ITEMS))
-        act_mcp = menu.addAction(f"MCP 连接器（{snap.mcp_connected}/{snap.mcp_total}）")
-        act_mcp.triggered.connect(self._open_mcp)
-        act_skills = menu.addAction(f"技能 Skills（{snap.active_skills} 已启用）")
-        act_skills.triggered.connect(self._open_skills)
-        act_plugins = menu.addAction(f"内置插件（{snap.enabled_plugins}/{snap.total_plugins}）")
-        act_plugins.triggered.connect(self._open_plugins)
-        pos = self.ext_row.mapToGlobal(QPoint(self.ext_row.width() - ui_px(12), self.ext_row.height()))
-        menu.exec(pos)
-
-    def _open_mcp(self) -> None:
-        if not self._pinned:
-            self.controller.hide_floating()
-        opener = getattr(self.window, "_show_connector_panel", None) or getattr(self.window, "_open_connector_settings", None)
-        if callable(opener):
-            opener()
-        elif hasattr(self.window, "open_settings"):
-            self.window.open_settings("tools")
-
-    def _open_skills(self) -> None:
-        if not self._pinned:
-            self.controller.hide_floating()
-        if self.store.snapshot.extensions.total_skills <= 0:
-            setter = getattr(self.window, "_set_status", None)
-            if callable(setter):
-                setter("当前项目尚未安装技能（可在 .codepulse/skills 或工具设置中配置）", timeout_ms=3200)
-            if hasattr(self.window, "open_settings"):
-                self.window.open_settings("tools")
-            return
-        opener = getattr(self.window, "_show_skill_menu", None)
-        if callable(opener):
-            opener()
-        elif hasattr(self.window, "open_settings"):
-            self.window.open_settings("tools")
 
     def _open_plugins(self) -> None:
         if not self._pinned:
@@ -2398,7 +2539,7 @@ class OverviewPanelContent(QWidget):
         try:
             settings.setValue("overview/hidden_sections", ",".join(sorted(self._hidden_sections)))
         except Exception:
-            pass
+            _LOG.debug("保存概览折叠区域配置失败", exc_info=True)
 
     def is_section_enabled(self, key: str) -> bool:
         return key not in self._hidden_sections
@@ -2408,11 +2549,10 @@ class OverviewPanelContent(QWidget):
             self._hidden_sections.discard(key)
         else:
             self._hidden_sections.add(key)
-            if self._active_section == key:
-                self._apply_accordion(None)
+            if key in ("subagents", "bg", "artifacts", "plan"):
+                self._set_section_expanded(key, False)
         self._save_hidden_sections()
-        self.render(self.store.snapshot)
-        self.controller.relayout()
+        self._run_toggle_redraw(lambda: self.render(self.store.snapshot))
 
     def _close_more_menu(self) -> None:
         if popup_open(self._customize_popup):
@@ -2454,7 +2594,8 @@ class OverviewFloatingCard(QWidget):
 
     def set_content(self, content: QWidget) -> None:
         if self._layout.indexOf(content) == -1:
-            self._layout.addWidget(content)
+            with hold_typography():
+                self._layout.addWidget(content)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -2482,7 +2623,8 @@ class _DockCardHost(QWidget):
 
     def set_content(self, content: QWidget) -> None:
         if self._layout.indexOf(content) == -1:
-            self._layout.addWidget(content)
+            with hold_typography():
+                self._layout.addWidget(content)
 
     def paintEvent(self, event):
         surface = QRectF(self.rect()).adjusted(
@@ -2545,6 +2687,8 @@ class OverviewDockFrame(QWidget):
             self.card.setFixedHeight(h)
             if self._layout is not None:
                 self._layout.activate()
+            if self.card.layout() is not None:
+                self.card.layout().activate()
             new_rect = self.card.geometry()
             self.card.update()
             if old_rect.isValid() and new_rect.height() < old_rect.height():
@@ -2556,6 +2700,146 @@ class OverviewDockFrame(QWidget):
     def refresh_surface(self) -> None:
         self.card.update()
         self.update()
+
+
+class _OverviewPill(QPushButton):
+    """抗锯齿渐变发丝描边 + 内高光微胶囊按钮，保持精细窄小轮廓。"""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__("", parent)
+        self.setObjectName("overviewPill")
+        self._hovered = False
+        self._pressed = False
+        self._compact = False
+        self._state = "idle"  # "running" | "done" | "idle"
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        # 显式锁定微胶囊自身字号与字重，与概览行「审查 / 文件 / 终端」保持一致（13px / weight 400），
+        # 并防止主窗口/舞台样式表在 Polish 时将其字体覆写为 15px。
+        theme.style_widget(
+            self,
+            f"QPushButton#overviewPill {{ background:transparent; border:none; padding:0;"
+            f" font-family:{_OVERVIEW_FONT_CSS}; font-size:13px; font-weight:400; }}",
+        )
+
+    def set_compact(self, compact: bool) -> None:
+        if self._compact != compact:
+            self._compact = compact
+            self.setProperty("compact", compact)
+            self.update()
+
+    def set_state(self, state: str) -> None:
+        if self._state != state:
+            self._state = state
+            self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 2.0 or h <= 2.0:
+            return
+        dark = theme.is_dark()
+        radius = float(ui_px(7)) if self._compact else (h - 1.0) * 0.5
+        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        # 1) 克制融于画布的微半透胶囊底色，不生硬抢眼
+        if dark:
+            if self._pressed:
+                fill_col = QColor(44, 44, 48, 210)
+            elif self._hovered:
+                fill_col = QColor(36, 36, 40, 195)
+            else:
+                fill_col = QColor(28, 28, 32, 150)
+            rim_col = QColor(255, 255, 255, 36 if self._hovered else 19)
+        else:
+            if self._pressed:
+                fill_col = QColor(238, 238, 240, 235)
+            elif self._hovered:
+                fill_col = QColor(245, 245, 247, 230)
+            else:
+                fill_col = QColor(255, 255, 255, 195)
+            rim_col = QColor(0, 0, 0, 28 if self._hovered else 15)
+
+        p.setPen(QPen(rim_col, 1.0))
+        p.setBrush(fill_col)
+        p.drawRoundedRect(rect, radius, radius)
+
+        # 2) 极简状态标识 + 视觉居中文本（静息态用 muted 低调呈现，悬停提亮）
+        text = self.text()
+        ink = theme.token_color("ink" if self._hovered else "muted")
+        if not self._hovered and dark:
+            ink = QColor(ink)
+            ink.setAlpha(220)
+        font = QFont(self.font())
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        p.setFont(font)
+        p.setPen(ink)
+
+        if self._compact:
+            draw_text_centred(p, QRectF(0.0, 0.0, w, h), text, Qt.AlignmentFlag.AlignCenter)
+            p.end()
+            return
+
+        pad_l = float(ui_px(8))
+        icon_d = float(ui_px(8))
+        gap = float(ui_px(5))
+        pad_r = float(ui_px(9))
+        cx = pad_l + icon_d * 0.5
+        cy = h * 0.5
+
+        dot_tokens = {
+            "running": "running",
+            "waiting": "warning",
+            "failed": "danger_ink",
+            "done": "positive",
+            "plan": "accent_strong" if dark else "accent",
+            "idle": "muted",
+        }
+        dot_col = QColor(theme.token_color(dot_tokens.get(self._state, "muted")))
+        p.setPen(Qt.PenStyle.NoPen)
+        if self._state == "running":
+            halo = QColor(dot_col)
+            halo.setAlpha(42)
+            p.setBrush(halo)
+            p.drawEllipse(QPointF(cx, cy), icon_d * 0.54, icon_d * 0.54)
+            p.setBrush(dot_col)
+            p.drawEllipse(QPointF(cx, cy), icon_d * 0.28, icon_d * 0.28)
+        else:
+            if not self._hovered:
+                dot_col.setAlpha(215 if self._state != "idle" else 160)
+            p.setBrush(dot_col)
+            p.drawEllipse(QPointF(cx, cy), icon_d * 0.26, icon_d * 0.26)
+
+        text_x = pad_l + icon_d + gap
+        text_rect = QRectF(text_x, 0.0, max(1.0, w - text_x - pad_r), h)
+        p.setPen(ink)
+        draw_text_centred(p, text_rect, text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        p.end()
 
 
 class OverviewCapsule(QWidget):
@@ -2573,51 +2857,69 @@ class OverviewCapsule(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        self.pill = QPushButton("", self)
+        self.pill = _OverviewPill(self)
         self.pill.setObjectName("overviewPill")
         self.pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pill.setAccessibleName("任务概览")
-        set_ui_height(self.pill, 34)
+        set_ui_height(self.pill, 24)
         self.pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.pill.setFont(_ov_font(13, weight=500))
-        theme.style_widget(
-            self.pill,
-            f"QPushButton#overviewPill {{ background:@sheet; border:1px solid @line; border-radius:17px;"
-            f" padding-left:12px; padding-right:14px; color:@ink_soft; font-family:{_OVERVIEW_FONT_CSS}; font-size:13px; font-weight:500; text-align:left; }}"
-            "QPushButton#overviewPill:hover { border-color:@line_strong; color:@ink; background:@hover; }"
-            "QPushButton#overviewPill[compact=\"true\"] { padding-left:0px; padding-right:0px; border-radius:9px; text-align:center; }",
-        )
+        self.pill.setFont(self._pill_font())
         self.pill.clicked.connect(self.controller.toggle_floating)
         outer.addWidget(self.pill)
         self.hide()
         self.sync_theme()
 
+    @staticmethod
+    def _pill_font() -> QFont:
+        font = _ov_font(13, weight=400)
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        return font
+
+    @staticmethod
+    def _resolve_state(snap: OverviewSnapshot) -> str:
+        if snap.status_kind == "waiting":
+            return "waiting"
+        if snap.has_active_work:
+            return "running"
+        if snap.status_kind == "failed":
+            return "failed"
+        if len(snap.background_tasks) > 0:
+            statuses = {str(getattr(t, "status", "")) for t in snap.background_tasks}
+            if "failed" in statuses:
+                return "failed"
+            if statuses & {"completed", "historical"}:
+                return "done"
+            return "idle"
+        if snap.plan.has_steps:
+            return "done" if snap.plan.done_count >= snap.plan.total_count else "plan"
+        if len(snap.subagents) > 0:
+            statuses = {str(getattr(s, "status", "")) for s in snap.subagents}
+            if "failed" in statuses:
+                return "failed"
+            if "completed" in statuses:
+                return "done"
+            return "idle"
+        return "done" if snap.status_kind == "done" else "idle"
+
     def sync_theme(self) -> None:
-        dpr = self.devicePixelRatioF()
-        active = self.store.snapshot.has_active_work
-        # 胶囊不再重复顶栏的“概览方框”图标，改为精致小状态圆点
-        if self.compact:
-            self.pill.setIcon(QIcon())
-        else:
-            dot_color = theme.token("running" if active else "muted")
-            svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><circle cx="6" cy="6" r="3.2" fill="{dot_color}"/></svg>'
-            pm = render_svg(svg, dpr=max(1.0, float(dpr or 1.0)), width=10, height=10)
-            self.pill.setIcon(QIcon(pm))
-            self.pill.setIconSize(QSize(10, 10))
+        state = self._resolve_state(self.store.snapshot)
+        self.pill.set_state(state)
+        self.pill.set_compact(self.compact)
+        self.pill.update()
 
     def _compose_text(self, snap: OverviewSnapshot) -> tuple[str, str]:
         if snap.running_subagents > 0 and snap.running_background > 0:
-            full = f"{snap.running_subagents} 子智能体 / {snap.running_background} 后台任务"
+            full = f"{snap.running_subagents} 子智能体 · {snap.running_background} 后台"
             short = f"概览 {snap.running_subagents + snap.running_background}"
             return full, short
         if snap.running_subagents > 0:
             return f"{snap.running_subagents} 个子智能体运行中", f"子智能体 {snap.running_subagents}"
         if snap.running_background > 0:
-            return f"{snap.running_background} 个后台任务运行中", f"后台任务 {snap.running_background}"
+            return f"{snap.running_background} 个后台任务运行中", f"后台 {snap.running_background}"
         if snap.is_busy:
             return f"运行中 {snap.turn_elapsed_text}", snap.turn_elapsed_text
         if snap.plan.has_steps:
-            return f"任务进度 {snap.plan.done_count}/{snap.plan.total_count}", f"{snap.plan.done_count}/{snap.plan.total_count}"
+            return f"进度 {snap.plan.done_count}/{snap.plan.total_count}", f"{snap.plan.done_count}/{snap.plan.total_count}"
         if len(snap.background_tasks) > 0:
             return f"{len(snap.background_tasks)} 个后台任务已完成", f"后台 {len(snap.background_tasks)}"
         if len(snap.subagents) > 0:
@@ -2661,25 +2963,26 @@ class OverviewCapsule(QWidget):
         gutter = max(0, parent.width() - viewport_right)
         fw = getattr(window, "file_workspace", None)
 
-        expanded_w = self.pill.fontMetrics().horizontalAdvance(self._full_text) + ui_px(52)
+        extra_w = ui_px(31)
+        fm = QFontMetricsF(self.pill.font())
+        expanded_w = math.ceil(fm.horizontalAdvance(self._full_text)) + extra_w
         short_text = getattr(self, "_short_text", "概览")
-        short_w = self.pill.fontMetrics().horizontalAdvance(short_text) + ui_px(46)
+        short_w = math.ceil(fm.horizontalAdvance(short_text)) + extra_w
         available = max(0, gutter - ui_px(12))
         compact = bool((fw is not None and fw.isVisible()) or short_w > available)
 
         if compact != self.compact:
             self.compact = compact
-            self.pill.setProperty("compact", compact)
-            self.pill.style().unpolish(self.pill)
-            self.pill.style().polish(self.pill)
-            set_ui_height(self.pill, 28 if compact else 34)
+            self.pill.set_compact(compact)
+            set_ui_height(self.pill, 22 if compact else 24)
+            self.pill.setFont(self._pill_font())
             self.sync_theme()
 
         if self.compact:
             snap = self.store.snapshot
             badge_n = snap.running_subagents + snap.running_background or len(snap.subagents) + len(snap.background_tasks)
             text = str(badge_n) if badge_n > 0 else "概"
-            width = ui_px(max(28, 14 + 8 * len(text)))
+            width = ui_px(max(24, 12 + 7 * len(text)))
         elif expanded_w <= available:
             text = self._full_text
             width = expanded_w
@@ -2687,7 +2990,7 @@ class OverviewCapsule(QWidget):
             text = short_text
             width = short_w
 
-        width = min(width, max(ui_px(28), parent.width() - ui_px(20)))
+        width = min(width, max(ui_px(24), parent.width() - ui_px(20)))
         self.pill.setText(text)
         self.pill.setToolTip(self._full_text)
         self.pill.setFixedWidth(width)
@@ -2698,12 +3001,12 @@ class OverviewCapsule(QWidget):
             bar = transcript.verticalScrollBar() if hasattr(transcript, "verticalScrollBar") else None
             if bar is not None and bar.isVisible():
                 right_edge = min(right_edge, bar.mapTo(parent, QPoint(0, 0)).x() - ui_px(8))
-        self.move(max(0, right_edge - width), ui_px(6))
+        self.move(max(0, right_edge - width), ui_px(8))
         self.raise_()
 
 
 class OverviewTopbarButton(QPushButton):
-    """顶栏常驻「概览」按钮，空闲态亦可一键打开，运行中右上角带状态点。"""
+    """顶栏常驻「概览」按钮，空闲态亦可一键打开。"""
 
     def __init__(self, store: OverviewStore, controller: "OverviewController", parent=None):
         super().__init__("", parent)
@@ -2713,35 +3016,20 @@ class OverviewTopbarButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("任务概览")
         self.setAccessibleName("打开任务概览")
-        set_ui_size(self, 28)
-        self._circle_radius = -1
-        self._sync_circle_style()
-        self.clicked.connect(self.controller.toggle)
-        self.sync_theme()
-
-    def _sync_circle_style(self) -> None:
-        side = max(self.width(), self.height(), ui_px(28))
-        radius = max(1, side // 2)
-        if radius == getattr(self, "_circle_radius", -1):
-            return
-        self._circle_radius = radius
+        self.setFixedSize(28, 28)
         theme.style_widget(
             self,
-            f"QPushButton#overviewTopbarButton {{ background:transparent; border:0; border-radius:{radius}px; padding:0; }}"
+            "QPushButton#overviewTopbarButton { background:transparent; border:0; border-radius:14px; padding:0; }"
             "QPushButton#overviewTopbarButton:hover { background:@hover; }"
             "QPushButton#overviewTopbarButton:pressed, QPushButton#overviewTopbarButton[open=\"true\"] { background:@selected; }",
         )
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._sync_circle_style()
+        self.clicked.connect(self.controller.toggle)
+        self.sync_theme()
 
     def sync_theme(self) -> None:
-        self._sync_circle_style()
         dpr = round(float(self.devicePixelRatioF() or 1.0), 3)
         opened = self.controller.is_open()
         color = theme.token("ink")
-        active = bool(self.store.snapshot.has_active_work)
         key = (color, dpr, opened)
         if getattr(self, "_last_theme_key", None) != key:
             self._last_theme_key = key
@@ -2751,24 +3039,11 @@ class OverviewTopbarButton(QPushButton):
             self.style().unpolish(self)
             self.style().polish(self)
             self.update()
-        elif getattr(self, "_last_active_dot", None) != active:
-            self.update()
-        self._last_active_dot = active
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() in (QEvent.Type.DevicePixelRatioChange, QEvent.Type.ParentChange):
             self.sync_theme()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if self.store.snapshot.has_active_work:
-            with QPainter(self) as p:
-                p.setRenderHint(QPainter.RenderHint.Antialiasing)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(theme.token_color("running"))
-                r = 3.0
-                p.drawEllipse(QPointF(self.width() - 5.5, 5.5), r, r)
 
 
 class OverviewController(QObject):
@@ -2789,16 +3064,22 @@ class OverviewController(QObject):
         self._in_dock_sync = False
         self._last_float_geo: tuple[int, int, int, int] | None = None
         self._filter_installed = False
+        self._content_dirty = True
 
         self.content = OverviewPanelContent(store, self, chat_panel)
         self.dock_frame = OverviewDockFrame(chat_panel)
         self.floating_card = OverviewFloatingCard(chat_panel)
-        self.floating_card.set_content(self.content)
+        # 默认偏好钉住停靠时直接挂在 dock_frame 下，避免首次点击概览按钮时再跨容器重挂引发 QSS 全树重抛光。
+        if self._prefer_pinned:
+            self.dock_frame.set_content(self.content)
+        else:
+            self.floating_card.set_content(self.content)
 
         self.capsule = OverviewCapsule(store, self, stage)
         self.topbar_button = OverviewTopbarButton(store, self)
         self.topbar_button.hide()
 
+        self.store._is_panel_open = self.is_open
         self.store.add_listener(self._on_store_changed)
         self._on_store_changed()
 
@@ -2878,6 +3159,10 @@ class OverviewController(QObject):
             self.store.refresh()
             self.store.request_diff_refresh()
             self.content.render(self.store.snapshot)
+            self._content_dirty = False
+        elif self._content_dirty:
+            self.content.render(self.store.snapshot)
+            self._content_dirty = False
         self.place_floating(force=True)
         self.floating_card.show()
         self.floating_card.raise_()
@@ -2885,6 +3170,8 @@ class OverviewController(QObject):
         self._sync_chrome()
 
     def show_floating(self) -> None:
+        self._prefer_pinned = False
+        self._dock_suspended = False
         self._deactivate_dock()
         self._show_floating_card(pinned_visual=False)
 
@@ -2952,6 +3239,7 @@ class OverviewController(QObject):
         self.store.refresh()
         self.store.request_diff_refresh()
         self.content.render(self.store.snapshot)
+        self._content_dirty = False
         if reflow:
             self._reflow_stage_now()
         else:
@@ -3049,7 +3337,12 @@ class OverviewController(QObject):
         root = self.content.layout()
         rm = root.contentsMargins()
         hm = self.content._header_layout.contentsMargins()
-        header_h = max(ui_px(26), self.content.title_label.sizeHint().height()) + hm.top() + hm.bottom()
+        header_h = max(
+            ui_px(26),
+            self.content.title_label.sizeHint().height(),
+            self.content.pin_button.height(),
+            self.content.more_button.height(),
+        ) + hm.top() + hm.bottom()
         visible_body_h = self._measure_layout_height(self.content.body.layout())
         return min(
             max_h,
@@ -3059,12 +3352,15 @@ class OverviewController(QObject):
     def place_docked(self) -> None:
         if not self._docked_active or not self.dock_frame.isVisible():
             return
+        self.content.sync_inner_layouts()
         self.dock_frame.set_card_height(self._compute_card_height(self.dock_frame.max_card_height()))
+        self.content.sync_layout_now()
 
     def place_floating(self, *, force: bool = False) -> None:
         parent = self.chat_panel
         if parent is None:
             return
+        self.content.sync_inner_layouts()
         card_w = min(ui_px(PANEL_WIDTH), max(ui_px(252), parent.width() - ui_px(24)))
         max_h = max(ui_px(220), parent.height() - ui_px(18))
 
@@ -3115,11 +3411,15 @@ class OverviewController(QObject):
         y = max(-POPUP_MARGIN + ui_px(6), card_top - POPUP_MARGIN)
         geo = (int(x), int(y), int(total_w), int(total_h))
         if not force and geo == self._last_float_geo:
+            self.content.sync_layout_now()
             return
         self._last_float_geo = geo
         old_rect = self.floating_card.geometry()
         new_rect = QRect(*geo)
         self.floating_card.setGeometry(new_rect)
+        if self.floating_card.layout() is not None:
+            self.floating_card.layout().activate()
+        self.content.sync_layout_now()
         self.floating_card.raise_()
         self.floating_card.update()
         if old_rect.isValid() and (new_rect.height() < old_rect.height() or new_rect.width() < old_rect.width()):
@@ -3134,12 +3434,20 @@ class OverviewController(QObject):
 
     def _on_store_changed(self) -> None:
         snap = self.store.snapshot
-        self.content.render(snap)
+        docked = self._docked_active and self.dock_frame.isVisible()
+        floating = self._floating_open and self.floating_card.isVisible()
+        tick_only = bool(getattr(self.store, "_last_change_tick_only", False))
+        session_switch = bool(getattr(self.store, "_last_change_session_switch", False))
+        if docked or floating or (not tick_only and not session_switch):
+            self.content.render(snap)
+            self._content_dirty = False
+        else:
+            self._content_dirty = True
         self.capsule.sync()
         self.topbar_button.sync_theme()
-        if self._docked_active and self.dock_frame.isVisible():
+        if docked:
             self.place_docked()
-        if self._floating_open and self.floating_card.isVisible():
+        if floating:
             self.place_floating()
 
     def _sync_chrome(self) -> None:

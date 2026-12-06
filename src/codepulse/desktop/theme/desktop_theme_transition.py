@@ -11,14 +11,29 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 from shiboken6 import isValid
 
-from codepulse.desktop.shell.desktop_window_shape import snap_frame
+from codepulse.desktop.theme.desktop_backdrop import is_lightweight_mode
+from codepulse.desktop.theme.desktop_window_geometry import snap_frame
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.svg_icon import svg_pixmap
 
 # 自己会动的画面（视频、网页预览）用这个鸭子类型的钩子自报家门。
 LIVE_SURFACE_PROBE = 'theme_live_surface'
 # 可选：声明"真正在动的是哪个子控件"。宿主控件（浏览器、HTML 预览）外面还有
 # 地址栏、工具栏和留白，整块挖洞会把它们一起露给新主题。
 LIVE_RECT_PROBE = 'theme_live_rect'
+
+
+def _iter_theme_widgets(root):
+    """Yield descendant QWidgets while skipping deferred chat/panel subtrees."""
+    pending = [child for child in root.children() if child.isWidgetType()]
+    while pending:
+        widget = pending.pop()
+        yield widget
+        if widget.property('_codepulseDeferredTheme'):
+            continue
+        for child in widget.children():
+            if child.isWidgetType():
+                pending.append(child)
 
 
 def live_media_rects(window):
@@ -36,7 +51,7 @@ def live_media_rects(window):
     整条挖掉会把标题、开关一起提前翻色），这里统一换算成窗口坐标。
     """
     rects = []
-    for widget in window.findChildren(QWidget):
+    for widget in _iter_theme_widgets(window):
         probe = getattr(widget, LIVE_SURFACE_PROBE, None)
         if not callable(probe):
             continue
@@ -76,11 +91,13 @@ def _has_running_sidebar_spinner(window):
     sidebar = getattr(window, 'navigation_sidebar', None)
     if sidebar is None or not sidebar.isVisible():
         return False
-    from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
-    for delegate in sidebar.findChildren(ConversationDelegate):
-        listing = delegate.parent()
-        if (listing is not None and listing.isVisible()
-                and listing.property('runningIndicator') and delegate._running_rows):
+    from PySide6.QtWidgets import QListWidget
+    for listing in sidebar.findChildren(QListWidget):
+        if not listing.isVisible() or not listing.property('runningIndicator'):
+            continue
+        delegate = listing.itemDelegate()
+        probe = getattr(delegate, 'theme_has_running_rows', None)
+        if callable(probe) and probe():
             return True
     return False
 
@@ -151,8 +168,6 @@ class ThemeToggleButton(QPushButton):
                 # 以前用 `QPainterPath.subtracted` 做两个圆的布尔差，Qt 内部会折线化，
                 # 14px 尺度下尖角发钝、弧线发毛。改为走与其他顶栏图标同口径的矢量
                 # 缓存光栅（18px、1.6 线宽、按物理像素对齐），线条匀称锐利。
-                from codepulse.desktop.workspace.desktop_workspace import svg_pixmap
-
                 ratio = painter.device().devicePixelRatioF() or 1.0
                 pixmap = svg_pixmap(_MOON_SVG, theme.token(token), dpr=ratio, width=18, height=18)
                 width, height = pixmap.width() / ratio, pixmap.height() / ratio
@@ -254,7 +269,7 @@ class ThemeReveal(QWidget):
             self._opaque_children = []
             return
         self._opaque_children = [
-            child for child in window.findChildren(QWidget)
+            child for child in _iter_theme_widgets(window)
             if child is not self and not child.isWindow()
             and child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         ]
@@ -388,13 +403,21 @@ class ThemeReveal(QWidget):
             self._cached_delegates = ()
             self._indicator_targets_ready = False
             return
-        from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
-        from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
+        from PySide6.QtWidgets import QListWidget
 
         transcript = getattr(window, 'transcript', None)
-        self._cached_labels = tuple(transcript.findChildren(ThinkingLabel)) if transcript is not None else ()
+        self._cached_labels = tuple(
+            widget for widget in transcript.findChildren(QWidget)
+            if callable(getattr(widget, 'theme_shimmer_active', None))
+        ) if transcript is not None else ()
         sidebar = getattr(window, 'navigation_sidebar', None)
-        self._cached_delegates = tuple(sidebar.findChildren(ConversationDelegate)) if sidebar is not None else ()
+        delegates = []
+        if sidebar is not None:
+            for listing in sidebar.findChildren(QListWidget):
+                delegate = listing.itemDelegate()
+                if delegate is not None and callable(getattr(delegate, 'theme_has_running_rows', None)):
+                    delegates.append(delegate)
+        self._cached_delegates = tuple(delegates)
         self._indicator_targets_ready = True
 
     def _sidebar_spinner_entries(self, window):
@@ -485,7 +508,7 @@ class ThemeReveal(QWidget):
                 if not isValid(label):
                     stale = True
                     continue
-                if not label.isVisible() or not label._shimmer:
+                if not label.isVisible() or not label.theme_shimmer_active():
                     continue
                 rect = QRect(label.mapTo(window, QPoint(0, 0)), label.size()).intersected(clip_rect)
                 if not rect.isEmpty() and self.covered.intersects(rect):
@@ -570,11 +593,10 @@ class ThemeReveal(QWidget):
             painter.save()
             painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
             painter.translate(label.mapTo(window, QPoint(0, 0)))
-            label._paint_contents(painter, muted=old_muted, ink=old_ink)
+            label.theme_paint_shimmer(painter, muted=old_muted, ink=old_ink)
             painter.restore()
 
         if spinners:
-            from codepulse.desktop.shell.desktop_navigation import SPIN_PERIOD
             from codepulse.desktop.theme.desktop_spinner import paint_spinner
             now = time.monotonic()
             for delegate, spin_win, cell, win_area_right in spinners:
@@ -598,7 +620,7 @@ class ThemeReveal(QWidget):
                     painter,
                     spin_win,
                     old_ink,
-                    (now - delegate._spin_started) / SPIN_PERIOD % 1.0,
+                    delegate.theme_spin_phase(now),
                     thickness=1.3,
                 )
                 painter.restore()
@@ -758,6 +780,10 @@ def toggle_theme(window):
         return False
     target = theme.LIGHT if theme.is_dark() else theme.DARK
     window._dismiss_topbar_menu()
+    if is_lightweight_mode(window):
+        saved = window._apply_settings(replace(window.preferences, theme=target),
+                                       changed_fields={'theme'}, announce=False)
+        return bool(saved)
     # Active turns reveal the live tree so streaming and progress keep painting.
     # 一轮进行中，流光圆环（`PhaseBar`）和顶部忙线（`TopBar`）自己就是会动的
     # 画面：它们和播放中的视频一样算"活着"，重贴也必须切片（见下）。

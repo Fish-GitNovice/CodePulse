@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QDialog
 
 from codepulse.desktop.theme.desktop_menu import MENU_RULE_MARGIN, RoundedMenu, menu_style

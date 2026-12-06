@@ -132,6 +132,12 @@ class AppearanceCoordinator(QObject):
     def _slow_poll(self):
         """兜底轮询：顺带补挂首次写入后才出现的设置文件。"""
         self._watch_settings_file()
+        # ThemeSlicer runs processEvents mid-apply_theme before _rendered_theme is
+        # finalized; polling inside an active restyle would see stale window state
+        # and re-enter apply_theme a second time.
+        if (self._notifying or theme.is_restyle_active()
+                or any(getattr(window, "_applying_theme", False) for window in self._windows)):
+            return
         self.refresh()
 
     def detach(self, window):

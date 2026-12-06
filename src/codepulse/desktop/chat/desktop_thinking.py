@@ -96,6 +96,12 @@ class ThinkingLabel(QLabel):
         with QPainter(self) as painter:
             self._paint_contents(painter)
 
+    def theme_shimmer_active(self) -> bool:
+        return bool(self._shimmer)
+
+    def theme_paint_shimmer(self, painter, *, muted, ink) -> None:
+        self._paint_contents(painter, muted=muted, ink=ink)
+
     def _shaped_text(self, raw_text: str, avail_width: int) -> tuple[str, float]:
         font = self.font()
         key = (raw_text, avail_width, font.key())

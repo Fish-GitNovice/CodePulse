@@ -1,9 +1,9 @@
 """Native controls for the settings workspace."""
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QHBoxLayout, QLabel, QBoxLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QLinearGradient, QPainter
+from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QBoxLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
 from codepulse.desktop.settings.desktop_settings_style import palette
-from codepulse.desktop.theme.desktop_ui import draw_text_centred, mono_font, ui_font
+from codepulse.desktop.theme.desktop_ui import draw_text_centred, ui_font
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron
 from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
 from codepulse.desktop.theme import desktop_theme as theme
@@ -258,6 +258,7 @@ class SettingRow(QFrame):
             self.row.setDirection(QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight)
             self.row.setSpacing(10 if stacked else 16)
             self.row.setAlignment(self.control, Qt.AlignmentFlag.AlignLeft if stacked else Qt.AlignmentFlag.AlignVCenter)
+            self.updateGeometry()
 
     def showEvent(self, event):
         super().showEvent(event)

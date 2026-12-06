@@ -5,6 +5,7 @@ documents keep their absolute user-selected size, so they are never scaled twice
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import lru_cache
 import re
 
@@ -108,6 +109,20 @@ def controller(app=None):
     """
     application = app if app is not None else QApplication.instance()
     return getattr(application, "_codepulse_typography", None) if application is not None else None
+
+
+@contextmanager
+def hold_typography(root=None, *, fonts: bool = True):
+    """批量构建控件树期间暂挂全局排版监听器，退出时一次性收口。"""
+    ctrl = controller()
+    if ctrl is not None:
+        ctrl.hold()
+    try:
+        yield
+    finally:
+        if ctrl is not None:
+            target = root() if callable(root) else root
+            ctrl.release(target, fonts=fonts)
 
 
 def render_for(widget, text: str) -> str:
@@ -215,7 +230,9 @@ class TypographyController(QObject):
         if self.busy:
             return False
         kind = event.type()
-        if kind not in _TYPOGRAPHY_EVENTS or not isinstance(widget, QWidget):
+        if kind not in _TYPOGRAPHY_EVENTS or not widget.isWidgetType():
+            return False
+        if widget.property(ABSOLUTE_TEXT):
             return False
         self.busy = True
         try:
@@ -321,7 +338,7 @@ class TypographyController(QObject):
                 if slicer is not None:
                     slicer.tick()
         finally:
-            self.busy = False
+            self.busy = bool(self._holds)
 
     def _apply_to_widgets(self, widgets, old_scale, *, set_font_size=None):
         from codepulse.desktop.theme.desktop_popup import WhitePopup

@@ -190,6 +190,12 @@ class RevealScrollBar(QScrollBar):
         self._thumb_length_scale = thumb_length_scale
         self._thumb_base_style = ''
         self._syncing_thumb = False
+        self._applied_thumb_length = None
+        self._thumb_pending = False
+        self._thumb_sync_timer = QTimer(self)
+        self._thumb_sync_timer.setSingleShot(True)
+        self._thumb_sync_timer.setInterval(120)
+        self._thumb_sync_timer.timeout.connect(lambda: self._sync_thumb_length(_force=True))
         self._overlay = False
         self._hovered = False
         self._handle_hovered = False
@@ -232,18 +238,27 @@ class RevealScrollBar(QScrollBar):
 
     def setStyleSheet(self, style):
         self._thumb_base_style = style
+        self._applied_thumb_length = None
+        self._thumb_pending = False
         self._syncing_thumb = True
         try:
             super().setStyleSheet(style)
         finally:
             self._syncing_thumb = False
-        self._sync_thumb_length()
+        self._sync_thumb_length(_force=True)
 
-    def _sync_thumb_length(self):
+    def _sync_thumb_length(self, *, _force: bool = False):
         if (getattr(self, '_syncing_thumb', False)
                 or getattr(self, '_thumb_length_scale', 1.) == 1.
                 or self.orientation() != Qt.Orientation.Vertical
                 or not getattr(self, '_thumb_base_style', '')):
+            return
+        if not _force and (
+            getattr(self, '_reveal_alpha', 0.0) <= 0.01
+            and not getattr(self, '_hovered', False)
+            and not self.isSliderDown()
+        ):
+            self._thumb_pending = True
             return
         option = QStyleOptionSlider()
         self.initStyleOption(option)
@@ -257,10 +272,23 @@ class RevealScrollBar(QScrollBar):
         # A scrollable document still needs travel when it almost fits.
         maximum = max(0, available - (self.maximum() > self.minimum()))
         length = min(maximum, round(natural * self._thumb_length_scale))
+        applied = getattr(self, '_applied_thumb_length', None)
+        if applied == length:
+            self._thumb_pending = False
+            return
+        if not _force and applied is not None and abs(length - applied) < 4:
+            self._thumb_pending = True
+            if not self._thumb_sync_timer.isActive():
+                self._thumb_sync_timer.start()
+            return
+        self._thumb_pending = False
+        if self._thumb_sync_timer.isActive():
+            self._thumb_sync_timer.stop()
         # Let Qt own the enlarged slider's painting, hit regions and value
         # mapping. pageStep/range remain the actual viewport/document sizes.
         style = (self._thumb_base_style
                  + f'QScrollBar::handle:vertical {{ min-height:{length}px; }}')
+        self._applied_thumb_length = length
         if self.styleSheet() == style:
             return
         self._syncing_thumb = True
@@ -268,6 +296,10 @@ class RevealScrollBar(QScrollBar):
             super().setStyleSheet(style)
         finally:
             self._syncing_thumb = False
+
+    def _flush_pending_thumb_length(self):
+        if getattr(self, '_thumb_pending', False):
+            self._sync_thumb_length(_force=True)
 
     def sliderChange(self, change):
         super().sliderChange(change)
@@ -300,6 +332,7 @@ class RevealScrollBar(QScrollBar):
 
     def handle_rect(self) -> QRect:
         """把手在滚动条坐标系里的矩形（横向自算，纵向取样式给出的滑块几何）。"""
+        self._flush_pending_thumb_length()
         option = QStyleOptionSlider()
         self.initStyleOption(option)
         slider = self.style().subControlRect(
@@ -376,6 +409,8 @@ class RevealScrollBar(QScrollBar):
     def _on_fade(self, value):
         previous = self._reveal_alpha
         self._reveal = float(value)
+        if self._reveal_alpha > 0.01:
+            self._flush_pending_thumb_length()
         if self._reveal_alpha > 0.01 or previous > 0.01:
             if not self.updatesEnabled():
                 self.setUpdatesEnabled(True)
@@ -387,6 +422,7 @@ class RevealScrollBar(QScrollBar):
 
     def enterEvent(self, event):
         self._hovered = True
+        self._flush_pending_thumb_length()
         if not self.updatesEnabled():
             self.setUpdatesEnabled(True)
         self.sync_handle_hover(event.position().toPoint())
@@ -594,7 +630,7 @@ class RevealScrollAreaMixin:
         if isinstance(self, QAbstractItemView):
             self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         if not isinstance(self, QPlainTextEdit):
-            from codepulse.desktop.chat.desktop_chat_scroll import SmoothWheelScroll
+            from codepulse.desktop.theme.desktop_smooth_scroll import SmoothWheelScroll
             self._wheel_scroll = SmoothWheelScroll(self, immediate_first_step=True)
 
     def wheelEvent(self, event):

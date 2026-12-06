@@ -15,16 +15,17 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEd
                                QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.config import (load_mcp_servers, mcp_server_names, remove_mcp_server,
+from codepulse.config import (mcp_server_names, remove_mcp_server,
                               set_mcp_server_enabled, upsert_mcp_server)
 from codepulse.desktop.settings.desktop_mcp import (
     MCP_ORIGIN_LABELS, clear_mcp_summary, mcp_config_layer,
     mcp_definition_from_form as _definition_from_form,
     mcp_server_rows, mcp_transport_summary as _transport_summary,
-    parse_kv_lines as _parse_kv, probe_mcp_server)
+    parse_kv_lines as _parse_kv,  # noqa: F401 - 测试通过该历史别名复用解析逻辑
+    probe_mcp_server)
 from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, StatusBadge
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
-from codepulse.mcp.trust import remember_trust, server_fingerprint
+from codepulse.mcp.trust import remember_trust
 
 # 分组展示顺序：自带 → 项目级 → 用户级；每组只在实际有成员时渲染。
 _ORIGIN_ORDER = ("bundled", "project", "user")

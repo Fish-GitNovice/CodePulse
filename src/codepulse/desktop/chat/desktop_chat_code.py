@@ -14,10 +14,11 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QEvent, QPointF, QRectF, QRunnable, QThreadPool, Qt, QUrl
 from PySide6.QtGui import (
     QBrush, QCursor, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
     QTextListFormat,
@@ -28,7 +29,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.chat.desktop_stream import MarkdownStream
 from codepulse.desktop.workspace.desktop_tables import reflow_tables, style_tables
-from codepulse.desktop.theme.desktop_typography import BODY_SIZE, FONT_STACK, text_font
+from codepulse.desktop.theme.desktop_typography import BODY_SIZE, text_font
 from codepulse.stream_markdown import PlainLabelStream, fence_blocks
 
 
@@ -246,12 +247,17 @@ def link_matches(text, resolve=None):
     相对路径要 ``resolve`` 确认项目里真有这个文件（见 `relative_file_href`）。
     """
     found = []
-    for pattern, openable in ((LINK_URL_RE, None), (LINK_PATH_RE, path_is_file)):
-        for match in pattern.finditer(text):
+    if '://' in text:
+        for match in LINK_URL_RE.finditer(text):
             token = match.group(0).rstrip(LINK_TRAILERS)
-            if token and (openable is None or openable(token)):
+            if token:
                 found.append((match.start(), match.start() + len(token)))
-    if resolve is not None:
+    if ':' in text and ('/' in text or '\\' in text):
+        for match in LINK_PATH_RE.finditer(text):
+            token = match.group(0).rstrip(LINK_TRAILERS)
+            if token and path_is_file(token):
+                found.append((match.start(), match.start() + len(token)))
+    if resolve is not None and ('.' in text or '/' in text or '\\' in text):
         for match in LINK_RELATIVE_RE.finditer(text):
             token = match.group(0).rstrip(LINK_TRAILERS)
             if token and resolve(token):
@@ -307,6 +313,52 @@ def chat_font(size=BODY_SIZE, mono=False, *, family=None):
     return font
 
 
+_ORIG_CHAT_FONT = chat_font
+_NORMALIZED_FORMAT_CACHE: dict[tuple, QTextCharFormat] = {}
+
+
+def _normalized_char_format(size: int, code: bool, preserve_bold: bool, inline_code: bool, family) -> QTextCharFormat:
+    key = (
+        id(typography._USER_FONTS_LOADED),
+        id(typography._BUNDLED_FONTS_LOADED),
+        family,
+        size,
+        code,
+        preserve_bold,
+        inline_code,
+        chat_font is _ORIG_CHAT_FONT,
+    )
+    cached = _NORMALIZED_FORMAT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    style = QTextCharFormat()
+    style.setFontFamilies(typography.font_families(family, mono=code))
+    style.setFontFixedPitch(code)
+    # 导入器可能给芯片留了相对字号（FontSizeAdjustment / 点字号），
+    # 它们会盖掉这里写的像素字号——标题那边已经踩过同一个坑。
+    style.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+    style.clearProperty(QTextFormat.Property.FontPointSize)
+    style.setProperty(QTextFormat.Property.FontPixelSize, size)
+    font = chat_font(size, mono=code, family=family)
+    if preserve_bold:
+        font = typography.emphasis_font(size, family=family, scaled=False)
+    style.setFontStyleName(font.styleName())
+    style.setFontLetterSpacingType(font.letterSpacingType())
+    style.setFontLetterSpacing(font.letterSpacing())
+    if inline_code:
+        # 行内代码与正文拉丁字形共用 Google Sans Code，沿用正文字重，
+        # 避免带底框的行内英文比同句普通英文更细。
+        style.setFontWeight(typography.font_weight(family, mono=False))
+    elif code or not preserve_bold:
+        style.setFontWeight(font.weight())
+    style.setFontHintingPreference(font.hintingPreference())
+    style.setFontStyleStrategy(font.styleStrategy())
+    if len(_NORMALIZED_FORMAT_CACHE) > 256:
+        _NORMALIZED_FORMAT_CACHE.clear()
+    _NORMALIZED_FORMAT_CACHE[key] = style
+    return style
+
+
 def _copy_action(parent):
     """Late-bound MessageAction.
 
@@ -318,6 +370,32 @@ def _copy_action(parent):
     from codepulse.desktop.chat.desktop_chat import MessageAction
 
     return MessageAction("copy", parent, ink="muted")
+
+
+_PROBE_LOCK = threading.Lock()
+_ASYNC_RELATIVE_CACHE: dict[tuple[str, str], tuple[str | None, float]] = {}
+_INFLIGHT_RELATIVE_PROBES: set[tuple[str, str]] = set()
+
+
+class _RelativeProbeTask(QRunnable):
+    def __init__(self, root, token: str):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._root = root
+        self._token = token
+
+    def run(self):
+        key = (str(self._root), self._token)
+        try:
+            href = relative_file_href(self._root, self._token)
+            now = time.monotonic()
+            with _PROBE_LOCK:
+                if len(_ASYNC_RELATIVE_CACHE) > 2048:
+                    _ASYNC_RELATIVE_CACHE.clear()
+                _ASYNC_RELATIVE_CACHE[key] = (href, now)
+        finally:
+            with _PROBE_LOCK:
+                _INFLIGHT_RELATIVE_PROBES.discard(key)
 
 
 class CodeCardMixin:
@@ -429,8 +507,8 @@ class CodeCardMixin:
                     unsafe.append((fragment.position(), fragment.length()))
                 it += 1
             block = block.next()
+        cursor = QTextCursor(scratch)
         for position, length in unsafe:
-            cursor = QTextCursor(scratch)
             cursor.setPosition(position)
             cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
             fmt = QTextCharFormat()
@@ -445,19 +523,20 @@ class CodeCardMixin:
         # 905 colour merges at 0.6 ms each; the same merges cost ~4 ms here,
         # because this document is never laid out).
         end = max(0, scratch.characterCount()-1)
-        cursor = QTextCursor(scratch)
         cursor.setPosition(0)
         cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         ink = QTextCharFormat()
         ink.setForeground(theme.color(typography.INK))
         cursor.mergeCharFormat(ink)
         self._normalize_text_fonts(0, end, document=scratch)
-        self._format_markdown_blocks(scratch, 0, end, at_start=at_start)
-        if highlight:
-            self._highlight_code_blocks(self._code_block_ranges(document=scratch), document=scratch)
-        important_code = {match[1].strip() for match in re.findall(
-            r'(?:\*\*|__)(`+)([^\n]+?)\1(?:\*\*|__)', text)}
-        self._style_inline_code(scratch, important=important_code)
+        code_ranges = self._code_block_ranges(document=scratch)
+        self._format_markdown_blocks(scratch, 0, end, at_start=at_start, code_ranges=code_ranges)
+        if highlight and code_ranges:
+            self._highlight_code_blocks(code_ranges, document=scratch)
+        if '`' in text:
+            important_code = {match[1].strip() for match in re.findall(
+                r'(?:\*\*|__)(`+)([^\n]+?)\1(?:\*\*|__)', text)}
+            self._style_inline_code(scratch, important=important_code)
         # 链接最后收口：行内代码芯片会重写前景色，先上链接色就会被压回代码色。
         self._annotate_links(scratch)
         source = QTextCursor(scratch)
@@ -494,7 +573,7 @@ class CodeCardMixin:
         if not getattr(self, "_in_md_append", False):
             self._refresh_code_overlays()
 
-    def _format_markdown_blocks(self, document, start, end, *, at_start=True):
+    def _format_markdown_blocks(self, document, start, end, *, at_start=True, code_ranges=None):
         """A shared reading rhythm for paragraphs, headings and native lists.
 
         Run on the scratch document during streaming, before it is laid out;
@@ -506,8 +585,10 @@ class CodeCardMixin:
         """
         document.setIndentWidth(typography.list_indent_width(self.font_size))
         seen_lists = set()
+        seen_table = False
         number_gutters = {}
-        code_ranges = self._code_block_ranges(document=document)
+        if code_ranges is None:
+            code_ranges = self._code_block_ranges(document=document)
         block = document.findBlock(start)
         while block.isValid() and block.position() <= end:
             cursor = QTextCursor(block)
@@ -515,7 +596,10 @@ class CodeCardMixin:
             # Hidden thematic breaks and their empty separator blocks must not
             # retain body-height lines. Keep blank lines inside fences intact.
             in_code = any(begin <= block.position() < finish for begin, finish in code_ranges)
-            separator = (not block.text() and cursor.currentTable() is None
+            in_table = cursor.currentTable() is not None
+            if in_table:
+                seen_table = True
+            separator = (not block.text() and not in_table
                          and block.textList() is None and not in_code)
             layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
             layout.clearProperty(PRIORITY_TIER_PROP)
@@ -532,7 +616,8 @@ class CodeCardMixin:
             quote_level = layout.intProperty(QTextFormat.Property.BlockQuoteLevel)
             # `**小节标题**`（整行加粗）按三级标题排：字号本来就是正文号，只加字重
             # 在中文黑体上读不出层级。见 `_standalone_bold`。
-            if not level and listing is None and not in_code and not quote_level and _standalone_bold(block):
+            if (not level and listing is None and not in_code and not quote_level
+                    and not in_table and _standalone_bold(block)):
                 level = 3
             if cursor.currentTable() is None:
                 layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -671,7 +756,8 @@ class CodeCardMixin:
             cursor.setBlockFormat(layout)
             block = block.next()
 
-        style_tables(document, self._body_font())
+        if seen_table:
+            style_tables(document, self._body_font())
 
     def _style_inline_code(self, document, *, important=()):
         """Give a few reference points blue emphasis; keep ordinary code neutral."""
@@ -697,6 +783,8 @@ class CodeCardMixin:
                         spans.append((fragment.position(), fragment.length(), text, weight, block.position()))
                     iterator += 1
             block = block.next()
+        if not spans:
+            return
         # Limit emphasis to a quarter of code spans, one per paragraph and one
         # occurrence per identifier. Explicit emphasis takes priority over paths.
         highlighted, seen, paragraphs = set(), set(), set()
@@ -750,14 +838,17 @@ class CodeCardMixin:
                 paragraphs.add(paragraph)
                 if len(highlighted) >= budget:
                     break
+        accent_style = QTextCharFormat()
+        accent_style.setForeground(theme.token_color("inline_code_accent"))
+        accent_style.setBackground(QBrush(Qt.BrushStyle.NoBrush))
+        normal_style = QTextCharFormat()
+        normal_style.setForeground(theme.token_color("inline_code"))
+        normal_style.setBackground(QBrush(Qt.BrushStyle.NoBrush))
+        cursor = QTextCursor(document)
         for position, length, _, _, _ in spans:
-            style = QTextCharFormat()
-            style.setForeground(theme.token_color("inline_code_accent" if position in highlighted else "inline_code"))
-            style.setBackground(QBrush(Qt.BrushStyle.NoBrush))
-            cursor = QTextCursor(document)
             cursor.setPosition(position)
             cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
-            cursor.mergeCharFormat(style)
+            cursor.mergeCharFormat(accent_style if position in highlighted else normal_style)
 
     def _relative_link(self, token):
         """相对路径在这个项目里落在哪：命中过就照抄，否掉的过一会儿重问。
@@ -775,13 +866,71 @@ class CodeCardMixin:
             self._link_cache_root = root
         now = time.monotonic()
         entry = cache.get(token)
-        if entry is not None and now - entry[1] < RELATIVE_LINK_TTL:
-            return entry[0]
+        if entry is not None:
+            ttl = RELATIVE_LINK_TTL if entry[0] is not None else RELATIVE_LINK_TTL * 4.0
+            if now - entry[1] < ttl:
+                return entry[0]
+        if root is None:
+            return None
+        probe_key = (str(root), token)
+        with _PROBE_LOCK:
+            probed = _ASYNC_RELATIVE_CACHE.get(probe_key)
+        if probed is not None and now - probed[1] < RELATIVE_LINK_TTL:
+            if len(cache) > 512:
+                cache.clear()
+            cache[token] = probed
+            return probed[0]
+        if getattr(self, '_generating', False):
+            deferred = getattr(self, '_deferred_relative_tokens', None)
+            if deferred is None:
+                deferred = self._deferred_relative_tokens = set()
+            deferred.add(token)
+            with _PROBE_LOCK:
+                should_start = probe_key not in _INFLIGHT_RELATIVE_PROBES
+                if should_start:
+                    _INFLIGHT_RELATIVE_PROBES.add(probe_key)
+            if should_start:
+                QThreadPool.globalInstance().start(_RelativeProbeTask(root, token))
+            return None
         href = relative_file_href(root, token)
         if len(cache) > 512:
             cache.clear()
         cache[token] = (href, now)
         return href
+
+    def _flush_deferred_links(self):
+        """Resolve any relative file links deferred during active streaming and re-annotate if valid."""
+        deferred = getattr(self, '_deferred_relative_tokens', None)
+        if not deferred:
+            return
+        tokens = list(deferred)
+        deferred.clear()
+        root = getattr(self, 'artifact_root', None)
+        cache = getattr(self, '_link_cache', None)
+        if cache is None:
+            cache = self._link_cache = {}
+        found_any = False
+        now = time.monotonic()
+        for token in tokens:
+            entry = cache.get(token)
+            if entry is not None and now - entry[1] < RELATIVE_LINK_TTL:
+                if entry[0] is not None:
+                    found_any = True
+                continue
+            probe_key = (str(root), token) if root is not None else None
+            probed = None
+            if probe_key is not None:
+                with _PROBE_LOCK:
+                    probed = _ASYNC_RELATIVE_CACHE.get(probe_key)
+            if probed is not None and now - probed[1] < RELATIVE_LINK_TTL:
+                href = probed[0]
+            else:
+                href = relative_file_href(root, token)
+            cache[token] = (href, now)
+            if href is not None:
+                found_any = True
+        if found_any and hasattr(self, 'body'):
+            self._annotate_links(self.body.document())
 
     def _annotate_links(self, document):
         """正文里的网址与文件路径变成能点的链接，并统一锚点字色。
@@ -849,16 +998,20 @@ class CodeCardMixin:
         if not spans:
             return
         color = theme.token_color('link')
+        plain_link = QTextCharFormat()
+        plain_link.setForeground(color)
+        cursor = QTextCursor(document)
         for position, length, href in spans:
-            cursor = QTextCursor(document)
             cursor.setPosition(position)
             cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
-            link_style = QTextCharFormat()
-            if href is not None:
+            if href is None:
+                cursor.mergeCharFormat(plain_link)
+            else:
+                link_style = QTextCharFormat()
                 link_style.setAnchor(True)
                 link_style.setAnchorHref(href)
-            link_style.setForeground(color)
-            cursor.mergeCharFormat(link_style)
+                link_style.setForeground(color)
+                cursor.mergeCharFormat(link_style)
 
     def _normalize_text_fonts(self, start, end, *, document=None):
         """Give every imported run explicit families, including after code.
@@ -895,37 +1048,27 @@ class CodeCardMixin:
                                    code, weight, fenced))
                 iterator += 1
             block = block.next()
+        inline_size = max(1, round(self.font_size * typography.INLINE_CODE_SCALE))
+        family = self.font_family
+        merged: list[tuple[int, int, QTextCharFormat]] = []
         for begin, finish, code, weight, fenced in ranges:
             if finish <= begin:
                 continue
             inline_code = code and not fenced
-            size = (self.font_size if not inline_code
-                    else max(1, round(self.font_size * typography.INLINE_CODE_SCALE)))
-            cursor = QTextCursor(document)
+            size = inline_size if inline_code else self.font_size
+            preserve_bold = not code and weight >= 600
+            style = _normalized_char_format(size, code, preserve_bold, inline_code, family)
+            if merged and merged[-1][1] == begin and merged[-1][2] is style:
+                prev_b, _, prev_s = merged[-1]
+                merged[-1] = (prev_b, finish, prev_s)
+            else:
+                merged.append((begin, finish, style))
+        if not merged:
+            return
+        cursor = QTextCursor(document)
+        for begin, finish, style in merged:
             cursor.setPosition(begin)
             cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
-            style = QTextCharFormat()
-            style.setFontFamilies(typography.font_families(self.font_family, mono=code))
-            style.setFontFixedPitch(code)
-            # 导入器可能给芯片留了相对字号（FontSizeAdjustment / 点字号），
-            # 它们会盖掉这里写的像素字号——标题那边已经踩过同一个坑。
-            style.clearProperty(QTextFormat.Property.FontSizeAdjustment)
-            style.clearProperty(QTextFormat.Property.FontPointSize)
-            style.setProperty(QTextFormat.Property.FontPixelSize, size)
-            font = chat_font(size, mono=code, family=self.font_family)
-            if not code and weight >= 600:
-                font = typography.emphasis_font(size, family=self.font_family, scaled=False)
-            style.setFontStyleName(font.styleName())
-            style.setFontLetterSpacingType(font.letterSpacingType())
-            style.setFontLetterSpacing(font.letterSpacing())
-            if inline_code:
-                # 行内代码与正文拉丁字形共用 Google Sans Code，沿用正文字重，
-                # 避免带底框的行内英文比同句普通英文更细。
-                style.setFontWeight(typography.font_weight(self.font_family, mono=False))
-            elif code or weight < 600:
-                style.setFontWeight(font.weight())
-            style.setFontHintingPreference(font.hintingPreference())
-            style.setFontStyleStrategy(font.styleStrategy())
             cursor.mergeCharFormat(style)
 
     def _code_block_ranges(self, *, document=None):
@@ -1279,50 +1422,52 @@ class CodeCardMixin:
 
     def _highlight_code_blocks(self, ranges, *, document=None):
         """轻量语法高亮：关键字/类型/方法/数字/字符串/键/注释，按块逐行上色。"""
+        if not ranges:
+            return
         if document is None:
             document = self.body.document()
         # 每次绘制都重新取色：主题可能在两次渲染之间被切换过。
-        palette = {kind: theme.token_color("code_" + kind)
-                   for kind in ("comment", "key", "string", "number", "keyword", "method", "type")}
+        formats = {}
+        for kind in ("comment", "key", "string", "number", "keyword", "method", "type"):
+            fmt = QTextCharFormat()
+            fmt.setForeground(theme.token_color("code_" + kind))
+            formats[kind] = fmt
+        ink = QTextCharFormat()
+        ink.setForeground(theme.token_color("code_ink"))
+        cursor = QTextCursor(document)
         for begin, finish in ranges:
-            base = QTextCursor(document)
-            base.setPosition(begin)
-            base.setPosition(finish-1, QTextCursor.MoveMode.KeepAnchor)
-            ink = QTextCharFormat()
-            ink.setForeground(theme.token_color("code_ink"))
-            base.mergeCharFormat(ink)
+            cursor.setPosition(begin)
+            cursor.setPosition(finish-1, QTextCursor.MoveMode.KeepAnchor)
+            cursor.mergeCharFormat(ink)
             block = document.findBlock(begin)
             while block.isValid() and block.position() < finish:
                 text = block.text()
                 offset = block.position()
                 for match in CODE_TOKEN_RE.finditer(text):
                     kind = match.lastgroup
-                    color = None
+                    style = None
                     if kind == "comment":
-                        color = palette["comment"]
+                        style = formats["comment"]
                     elif kind == "string":
                         # A quoted token followed by ':' is a JSON / dict key;
                         # keep values green and keys rose, as in the reference.
                         rest = text[match.end():].lstrip()
-                        color = palette["key"] if rest.startswith(":") else palette["string"]
+                        style = formats["key"] if rest.startswith(":") else formats["string"]
                     elif kind == "number":
-                        color = palette["number"]
+                        style = formats["number"]
                     else:
                         word = match.group("word")
                         rest = text[match.end():].lstrip()
                         if word in CODE_KEYWORDS:
-                            color = palette["keyword"]
+                            style = formats["keyword"]
                         elif rest.startswith("("):
-                            color = palette["method"]
+                            style = formats["method"]
                         elif word[0].isupper():
-                            color = palette["type"]
-                    if color is None:
+                            style = formats["type"]
+                    if style is None:
                         continue
-                    cursor = QTextCursor(document)
                     cursor.setPosition(offset + match.start())
                     cursor.setPosition(offset + match.end(), QTextCursor.MoveMode.KeepAnchor)
-                    style = QTextCharFormat()
-                    style.setForeground(color)
                     cursor.mergeCharFormat(style)
                 block = block.next()
 
@@ -1346,10 +1491,16 @@ class CodeCardMixin:
         self._set_hovered_code(hovered)
 
     def _sync_code_hover_from_cursor(self):
-        self._sync_code_hover(self.body.viewport().mapFromGlobal(QCursor.pos()))
+        body = getattr(self, "_body", None)
+        if body is None:
+            return
+        self._sync_code_hover(body.viewport().mapFromGlobal(QCursor.pos()))
 
     def eventFilter(self, obj, event):
-        if obj is self.body.viewport():
+        body = getattr(self, "_body", None)
+        if body is None:
+            return super().eventFilter(obj, event)
+        if obj is body.viewport():
             if event.type() == QEvent.Type.MouseMove:
                 self._sync_code_hover(event.position().toPoint())
             elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):

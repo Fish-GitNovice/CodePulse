@@ -508,7 +508,7 @@ class CreateProjectDialog(GlassDialog):
         submit_fg = '#141416' if dark else '#ffffff'
         muted = theme.token('muted')
         theme.apply_stylesheet(self, f'QDialog#createProjectDialog {{ background:{sheet}; border:1px solid {border}; border-radius:18px; }}')
-        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:16px; font-weight:600; }}')
+        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:16px; font-weight:500; }}')
         theme.apply_stylesheet(self.subtitle_label, f'QLabel {{ background:transparent; color:{muted}; font-size:12px; font-weight:400; }}')
         field_label_css = f'QLabel {{ background:transparent; color:{ink_soft}; font-size:12.5px; font-weight:500; }}'
         theme.apply_stylesheet(self.name_label, field_label_css)
@@ -535,7 +535,7 @@ class CreateProjectDialog(GlassDialog):
         theme.apply_stylesheet(self.create_button, f'''
             QPushButton {{
                 background:{submit_bg}; color:{submit_fg}; border:0; border-radius:10px;
-                padding:0 20px; font-weight:600;
+                padding:0 20px; font-weight:500;
             }}
             QPushButton:hover {{ background:{submit_hover}; }}
             QPushButton:pressed {{ background:{submit_pressed}; }}

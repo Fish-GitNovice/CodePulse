@@ -59,7 +59,7 @@ class SubagentDetail(QWidget):
         theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
         header.addWidget(self.status, 0)
 
-        self.copy_button = flat_button("", self.copy_output, "subagentDetailCopy", size=24)
+        self.copy_button = flat_button("", self.copy_output, "subagentDetailCopy", size=24, radius=12)
         self.copy_button.setToolTip("复制内容")
         self.copy_button.setAccessibleName("复制子智能体详情")
         header.addWidget(self.copy_button, 0)
@@ -92,6 +92,8 @@ class SubagentDetail(QWidget):
         self.output = RevealPlainTextEdit()
         self.output.setObjectName("subagentDetailOutput")
         self.output.setReadOnly(True)
+        from codepulse.desktop.workspace.desktop_workspace import _make_viewport_transparent
+        _make_viewport_transparent(self.output)
         self.output.setFont(workspace_mono_font(13))
         self.output.setPlaceholderText("子智能体正在执行，产出将在此显示…")
         theme.style_widget(

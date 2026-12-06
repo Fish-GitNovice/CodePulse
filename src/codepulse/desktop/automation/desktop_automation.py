@@ -16,7 +16,7 @@ from codepulse.desktop.automation.desktop_automation_ui import (
     TaskForm, TaskHub, scroll_page, style_workspace, suspend_updates,
 )
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_scaling import mark_deferred_typography, sync_deferred_typography_on_show
+from codepulse.desktop.theme.desktop_scaling import hold_typography, mark_deferred_typography, sync_deferred_typography_on_show
 from codepulse.desktop.theme.desktop_typography import control_font
 from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
 from codepulse.glass import label
@@ -73,64 +73,65 @@ class AutomationPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self.status = label('', 'taskError', font_size=13)
-        self.status.setWordWrap(True)
-        self.status.setContentsMargins(28, 12, 28, 6)
-        self.status.hide()
-        root.addWidget(self.status)
+        with hold_typography(self, fonts=False):
+            self.status = label('', 'taskError', font_size=13)
+            self.status.setWordWrap(True)
+            self.status.setContentsMargins(28, 12, 28, 6)
+            self.status.hide()
+            root.addWidget(self.status)
 
-        self.content = QStackedWidget(objectName='taskContent')
-        self.content.setMinimumWidth(0)
-        root.addWidget(self.content, 1)
+            self.content = QStackedWidget(objectName='taskContent')
+            self.content.setMinimumWidth(0)
+            root.addWidget(self.content, 1)
 
-        # View 0: Single-canvas Automation Hub
-        self.hub_scroll, _hub_body = scroll_page()
-        self.hub_scroll.setObjectName('taskHubScroll')
-        self.hub = self.gallery = TaskHub(
-            on_new=self.new_task,
-            on_choose_template=self.choose_template,
-            on_open=self.open_task,
-            on_toggle=self.toggle_task,
-            on_run_now=self.run_task_now,
-            on_edit=self.edit_task,
-            on_continue=self.continue_task,
-            on_delete=self.delete_task,
-            defer_empty=_project_has_saved_tasks(self.project),
-        )
-        self.hub_scroll.setWidget(self.hub)
-        self.new_button = self.hub.new_button
-        self.tasks_heading = self.hub.tasks_heading
-        self.content.addWidget(self.hub_scroll)
+            # View 0: Single-canvas Automation Hub
+            self.hub_scroll, _hub_body = scroll_page()
+            self.hub_scroll.setObjectName('taskHubScroll')
+            self.hub = self.gallery = TaskHub(
+                on_new=self.new_task,
+                on_choose_template=self.choose_template,
+                on_open=self.open_task,
+                on_toggle=self.toggle_task,
+                on_run_now=self.run_task_now,
+                on_edit=self.edit_task,
+                on_continue=self.continue_task,
+                on_delete=self.delete_task,
+                defer_empty=_project_has_saved_tasks(self.project),
+            )
+            self.hub_scroll.setWidget(self.hub)
+            self.new_button = self.hub.new_button
+            self.tasks_heading = self.hub.tasks_heading
+            self.content.addWidget(self.hub_scroll)
 
-        # View 1: Task Detail & Execution Conversation
-        self.detail = TaskConversation(
-            self.edit_task,
-            self.mutate,
-            self.save_followup,
-            self.host,
-            back=self.back_to_hub,
-        )
-        self.detail.permission_requested.connect(self.change_permission)
-        self.detail_title = self.detail.title
-        self.next_run = self.detail.next_run
-        self.results = self.detail.results
-        self.action_controls = self.detail.action_controls
-        self.controls = list(self.action_controls.values())
-        self.content.addWidget(self.detail)
+            # View 1: Task Detail & Execution Conversation
+            self.detail = TaskConversation(
+                self.edit_task,
+                self.mutate,
+                self.save_followup,
+                self.host,
+                back=self.back_to_hub,
+            )
+            self.detail.permission_requested.connect(self.change_permission)
+            self.detail_title = self.detail.title
+            self.next_run = self.detail.next_run
+            self.results = self.detail.results
+            self.action_controls = self.detail.action_controls
+            self.controls = list(self.action_controls.values())
+            self.content.addWidget(self.detail)
 
-        # View 2: Task Create / Edit Form
-        self.form_scroll, form_body = scroll_page()
-        self.form_scroll.setObjectName('taskFormScroll')
-        self.form_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        form_layout = QHBoxLayout(form_body)
-        form_layout.setContentsMargins(0, 0, 0, 0)
-        self.form = TaskForm(self.create_task, self.cancel_create)
-        form_layout.addStretch(1)
-        form_layout.addWidget(self.form, 100)
-        form_layout.addStretch(1)
-        self.content.addWidget(self.form_scroll)
+            # View 2: Task Create / Edit Form
+            self.form_scroll, form_body = scroll_page()
+            self.form_scroll.setObjectName('taskFormScroll')
+            self.form_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+            form_layout = QHBoxLayout(form_body)
+            form_layout.setContentsMargins(0, 0, 0, 0)
+            self.form = TaskForm(self.create_task, self.cancel_create)
+            form_layout.addStretch(1)
+            form_layout.addWidget(self.form, 100)
+            form_layout.addStretch(1)
+            self.content.addWidget(self.form_scroll)
 
-        style_workspace(self)
+            style_workspace(self)
         mark_deferred_typography(self)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -455,9 +456,10 @@ def open_automation(window):
             if page is not None:
                 window.main_stack.removeWidget(page)
                 page.deleteLater()
-            page = AutomationPage(window)
-            window._automation_page = page
-            window.main_stack.addWidget(page)
+            with hold_typography():
+                page = AutomationPage(window)
+                window._automation_page = page
+                window.main_stack.addWidget(page)
         window._automation_active = True
         window.schedules_button.setChecked(True)
         window.file_workspace.sync_visibility()

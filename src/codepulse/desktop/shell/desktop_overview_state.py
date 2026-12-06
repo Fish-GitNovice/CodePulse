@@ -309,13 +309,25 @@ class OverviewStore(QObject):
         self._session_changes_cache: dict = {}
         self._artifact_sig: Any = None
         self._artifact_cache: tuple[ArtifactItem, ...] = ()
+        self._artifact_lru: OrderedDict[Any, tuple[ArtifactItem, ...]] = OrderedDict()
         self._hist_tools_sig: Any = None
         self._hist_tools_cache: tuple[ToolCallItem, ...] = ()
+        self._hist_tools_lru: OrderedDict[Any, tuple[ToolCallItem, ...]] = OrderedDict()
         self._hist_subagent_sig: Any = None
         self._hist_subagent_cache: tuple[SubagentItem, ...] = ()
         self._hist_subagent_snaps: dict[str, Any] = {}
+        self._hist_subagent_lru: OrderedDict[Any, tuple[tuple[SubagentItem, ...], dict[str, Any]]] = OrderedDict()
         self._hist_turn_sig: Any = None
         self._hist_turn_cache: tuple[bool, float, str] = (False, 0.0, "")
+        self._hist_turn_lru: OrderedDict[Any, tuple[bool, float, str]] = OrderedDict()
+        self._ext_mcp_lru: OrderedDict[Any, tuple[int, int]] = OrderedDict()
+        self._ext_summary_key: Any = None
+        self._ext_summary_at: float = 0.0
+        self._ext_summary_cache: ExtensionSummary | None = None
+        self._last_non_tick_sig: Any = None
+        self._last_change_tick_only: bool = False
+        self._last_change_session_switch: bool = False
+        self._is_panel_open: Callable[[], bool] | None = None
         self._busy_fallback_started: float | None = None
         self._stage_text: str = ""
         self._stage_started_at: float = 0.0
@@ -385,7 +397,7 @@ class OverviewStore(QObject):
             try:
                 self._task_manager_unsub()
             except Exception:
-                pass
+                log.debug("取消订阅后台任务状态失败", exc_info=True)
             self._task_manager_unsub = None
         self._bound_task_manager = manager
         if manager is not None and hasattr(manager, "subscribe_change"):
@@ -506,10 +518,12 @@ class OverviewStore(QObject):
         turn_started = getattr(self.window, "_turn_started", None)
         if isinstance(turn_started, (int, float)) and turn_started > 0:
             self.window._overview_last_elapsed_sec = max(0.0, time.monotonic() - float(turn_started))
-        self.request_diff_refresh()
+        if self._is_panel_open is None or self._is_panel_open():
+            self.request_diff_refresh()
         self.refresh(force=True)
 
     def on_extensions_changed(self) -> None:
+        self._ext_summary_cache = None
         self._schedule_coalesce()
 
     def on_session_changed(self, *, refresh_diff: bool = True) -> None:
@@ -523,14 +537,14 @@ class OverviewStore(QObject):
             try:
                 bg_board.refresh()
             except Exception:
-                pass
+                log.debug("刷新后台任务面板失败", exc_info=True)
         key = self._current_key()
         self._sync_scope_from_workspace()
         if getattr(self.window, "_overview_plan", None) is None and self._plan_loaded_for != key:
             self._load_plan_async(*key)
-        if refresh_diff:
+        if refresh_diff and (self._is_panel_open is None or self._is_panel_open()):
             self.request_diff_refresh()
-        self.refresh(force=True)
+        self.refresh(force=True, session_switch=True)
 
     def ingest_workspace_changes(self, scope: str, rows: list[tuple] | tuple[tuple, ...]) -> None:
         """复用 FileWorkspace 已经算好的变更行，避免重复跑 git diff。"""
@@ -573,7 +587,7 @@ class OverviewStore(QObject):
             try:
                 fw.set_change_scope(scope)
             except Exception:
-                pass
+                log.debug("同步工作区变更范围失败", exc_info=True)
         self.request_diff_refresh(immediate=True)
         self.refresh(force=True)
 
@@ -731,7 +745,7 @@ class OverviewStore(QObject):
         session_id = str(getattr(self.window, "session_id", "") or "")
         return project, session_id
 
-    def _collect_extensions(self, project: str) -> ExtensionSummary:
+    def _collect_extensions(self, project: str, *, from_tick: bool = False, use_cache: bool = False) -> ExtensionSummary:
         from pathlib import Path
         from codepulse.config import user_config_path
         from codepulse.mcp import trust as mcp_trust
@@ -744,26 +758,7 @@ class OverviewStore(QObject):
             if active_obj is not None and hasattr(active_obj, "names"):
                 active_skills = len(active_obj.names())
         except Exception:
-            pass
-        catalog_obj = getattr(self.window, "skills_catalog", None)
-        total_skills = 0
-        try:
-            if catalog_obj is not None and hasattr(catalog_obj, "names"):
-                total_skills = len(catalog_obj.names())
-        except Exception:
-            pass
-
-        enabled_plugins = 0
-        total_plugins = 0
-        try:
-            from codepulse.desktop.settings.desktop_plugins import BUILTIN_PLUGINS
-            total_plugins = len(BUILTIN_PLUGINS)
-            prefs = getattr(self.window, "preferences", None)
-            if prefs is not None and getattr(prefs, "wallpaper_effects_enabled", False):
-                enabled_plugins = 1
-        except Exception:
-            pass
-
+            log.debug("统计已激活 Skill 数失败", exc_info=True)
         user_cfg = getattr(self.window, "user_config_path", None)
         trust_cfg = getattr(self.window, "mcp_trust_path", None)
         stamps = []
@@ -781,17 +776,57 @@ class OverviewStore(QObject):
                 stamps.append((st.st_mtime_ns, st.st_size))
             except OSError:
                 stamps.append(None)
+        stamps_key = tuple(stamps)
+        catalog_obj = getattr(self.window, "skills_catalog", None)
+        total_skills = 0
+        try:
+            if catalog_obj is not None and hasattr(catalog_obj, "names"):
+                total_skills = len(catalog_obj.names())
+        except Exception:
+            log.debug("统计 Skill 目录总数失败", exc_info=True)
+
+        enabled_plugins = 0
+        total_plugins = 0
+        try:
+            from codepulse.desktop.settings.desktop_plugins import BUILTIN_PLUGINS
+            total_plugins = len(BUILTIN_PLUGINS)
+            prefs = getattr(self.window, "preferences", None)
+            if prefs is not None and getattr(prefs, "wallpaper_effects_enabled", False):
+                enabled_plugins = 1
+        except Exception:
+            log.debug("统计内置插件数失败", exc_info=True)
+
+        tick_key = (
+            project,
+            str(user_cfg) if user_cfg is not None else None,
+            str(trust_cfg) if trust_cfg is not None else None,
+            live_sig,
+            active_skills,
+            total_skills,
+            enabled_plugins,
+            total_plugins,
+            stamps_key,
+        )
+        now_mono = time.monotonic()
+        if (
+            (from_tick or use_cache)
+            and self._ext_summary_cache is not None
+            and self._ext_summary_key == tick_key
+            and (now_mono - self._ext_summary_at) < 5.0
+        ):
+            return self._ext_summary_cache
 
         ext_key = (
             project,
             str(user_cfg) if user_cfg is not None else None,
             str(trust_cfg) if trust_cfg is not None else None,
-            tuple(stamps),
+            stamps_key,
             live_sig,
         )
-        cached_ext = getattr(self, "_ext_mcp_cache", None)
-        if cached_ext is not None and cached_ext[0] == ext_key:
-            mcp_connected, mcp_total = cached_ext[1]
+        cached_ext = self._ext_mcp_lru.get(ext_key)
+        if cached_ext is not None:
+            self._ext_mcp_lru.move_to_end(ext_key)
+            mcp_connected, mcp_total = cached_ext
         else:
             mcp_connected = 0
             mcp_total = 0
@@ -810,10 +845,13 @@ class OverviewStore(QObject):
                     if row.get("enabled") and (row.get("tone") == "positive" or row.get("name") in live)
                 )
             except Exception:
-                pass
-            self._ext_mcp_cache = (ext_key, (mcp_connected, mcp_total))
+                log.debug("统计 MCP 连接状态失败", exc_info=True)
+            self._ext_mcp_lru[ext_key] = (mcp_connected, mcp_total)
+            self._ext_mcp_lru.move_to_end(ext_key)
+            while len(self._ext_mcp_lru) > 8:
+                self._ext_mcp_lru.popitem(last=False)
 
-        return ExtensionSummary(
+        summary = ExtensionSummary(
             mcp_connected=mcp_connected,
             mcp_total=mcp_total,
             active_skills=active_skills,
@@ -821,6 +859,10 @@ class OverviewStore(QObject):
             enabled_plugins=enabled_plugins,
             total_plugins=total_plugins,
         )
+        self._ext_summary_key = tick_key
+        self._ext_summary_at = now_mono
+        self._ext_summary_cache = summary
+        return summary
 
     def _collect_history_subagents(
         self,
@@ -842,6 +884,7 @@ class OverviewStore(QObject):
         norm_existing_keys = tuple(sorted(existing_keys or ()))
         sig = (
             session_id,
+            id(conv),
             id(history),
             len(history),
             id(last_msg),
@@ -851,6 +894,13 @@ class OverviewStore(QObject):
             norm_existing_keys,
         )
         if sig == self._hist_subagent_sig:
+            return self._hist_subagent_cache
+        if self._hist_subagent_sig is not None and sig in self._hist_subagent_lru:
+            cached_items, cached_snaps = self._hist_subagent_lru[sig]
+            self._hist_subagent_lru.move_to_end(sig)
+            self._hist_subagent_sig = sig
+            self._hist_subagent_cache = cached_items
+            self._hist_subagent_snaps = cached_snaps
             return self._hist_subagent_cache
 
         start = 0
@@ -968,6 +1018,10 @@ class OverviewStore(QObject):
         self._hist_subagent_sig = sig
         self._hist_subagent_cache = tuple(items)
         self._hist_subagent_snaps = snaps
+        self._hist_subagent_lru[sig] = (self._hist_subagent_cache, self._hist_subagent_snaps)
+        self._hist_subagent_lru.move_to_end(sig)
+        while len(self._hist_subagent_lru) > 8:
+            self._hist_subagent_lru.popitem(last=False)
         return self._hist_subagent_cache
 
     def _collect_subagents(self, session_id: str, now: float) -> tuple[tuple[SubagentItem, ...], int]:
@@ -1025,8 +1079,13 @@ class OverviewStore(QObject):
             self._artifact_cache = ()
             return ()
         tail_count = sum(len(getattr(m, "tool_results", ()) or ()) for m in history[-2:])
-        sig = (project, id(history), len(history), tail_count)
+        sig = (project, id(conv), id(history), len(history), tail_count)
         if sig == self._artifact_sig:
+            return self._artifact_cache
+        if self._artifact_sig is not None and sig in self._artifact_lru:
+            self._artifact_lru.move_to_end(sig)
+            self._artifact_sig = sig
+            self._artifact_cache = self._artifact_lru[sig]
             return self._artifact_cache
         try:
             from pathlib import Path
@@ -1043,6 +1102,10 @@ class OverviewStore(QObject):
                 items.append(ArtifactItem(path=str(path_obj), name=path_obj.name, rel_path=rel))
             self._artifact_sig = sig
             self._artifact_cache = tuple(items)
+            self._artifact_lru[sig] = self._artifact_cache
+            self._artifact_lru.move_to_end(sig)
+            while len(self._artifact_lru) > 8:
+                self._artifact_lru.popitem(last=False)
         except Exception:
             self._artifact_sig = sig
             self._artifact_cache = ()
@@ -1056,8 +1119,13 @@ class OverviewStore(QObject):
             self._hist_tools_sig = None
             self._hist_tools_cache = ()
             return ()
-        sig = (id(history), len(history), id(history[-1]))
+        sig = (id(conv), id(history), len(history), id(history[-1]))
         if sig == self._hist_tools_sig:
+            return self._hist_tools_cache
+        if self._hist_tools_sig is not None and sig in self._hist_tools_lru:
+            self._hist_tools_lru.move_to_end(sig)
+            self._hist_tools_sig = sig
+            self._hist_tools_cache = self._hist_tools_lru[sig]
             return self._hist_tools_cache
         # 找到最后一条真实用户消息之后的全部工具调用
         start = 0
@@ -1132,6 +1200,10 @@ class OverviewStore(QObject):
             ))
         self._hist_tools_sig = sig
         self._hist_tools_cache = tuple(items)
+        self._hist_tools_lru[sig] = self._hist_tools_cache
+        self._hist_tools_lru.move_to_end(sig)
+        while len(self._hist_tools_lru) > 8:
+            self._hist_tools_lru.popitem(last=False)
         return self._hist_tools_cache
 
     def _collect_history_turn_meta(self) -> tuple[bool, float, str]:
@@ -1143,8 +1215,13 @@ class OverviewStore(QObject):
             self._hist_turn_cache = (False, 0.0, "")
             return self._hist_turn_cache
         last_msg = history[-1]
-        sig = (id(history), len(history), getattr(last_msg, "turn_status", ""), getattr(last_msg, "created_at", None))
+        sig = (id(conv), id(history), len(history), id(last_msg), getattr(last_msg, "turn_status", ""), getattr(last_msg, "created_at", None))
         if sig == self._hist_turn_sig:
+            return self._hist_turn_cache
+        if self._hist_turn_sig is not None and sig in self._hist_turn_lru:
+            self._hist_turn_lru.move_to_end(sig)
+            self._hist_turn_sig = sig
+            self._hist_turn_cache = self._hist_turn_lru[sig]
             return self._hist_turn_cache
 
         turn_started: float | None = None
@@ -1177,6 +1254,10 @@ class OverviewStore(QObject):
         )
         self._hist_turn_sig = sig
         self._hist_turn_cache = (has_assistant, elapsed, last_status)
+        self._hist_turn_lru[sig] = self._hist_turn_cache
+        self._hist_turn_lru.move_to_end(sig)
+        while len(self._hist_turn_lru) > 8:
+            self._hist_turn_lru.popitem(last=False)
         return self._hist_turn_cache
 
     def _collect_plan(self) -> PlanSnapshot:
@@ -1220,7 +1301,7 @@ class OverviewStore(QObject):
                             source="team",
                         )
             except Exception:
-                pass
+                log.debug("读取团队任务进度快照失败", exc_info=True)
         return PlanSnapshot()
 
     def _compute_headline(
@@ -1272,9 +1353,9 @@ class OverviewStore(QObject):
         if not self.snapshot.has_active_work:
             self._ticker.stop()
             return
-        self.refresh(force=True)
+        self.refresh(force=False, from_tick=True)
 
-    def refresh(self, *, force: bool = False) -> None:
+    def refresh(self, *, force: bool = False, from_tick: bool = False, session_switch: bool = False) -> None:
         if self._closed:
             return
         now = time.monotonic()
@@ -1284,7 +1365,7 @@ class OverviewStore(QObject):
             (project, session_id, self._diff_scope),
             DiffSummary(scope=self._diff_scope, loading=False, available=False),
         )
-        extensions = self._collect_extensions(project)
+        extensions = self._collect_extensions(project, from_tick=from_tick, use_cache=from_tick or session_switch)
         subagents, running_subagents = self._collect_subagents(session_id, now)
 
         bg_board = getattr(self.window, "background_board", None)
@@ -1373,16 +1454,25 @@ class OverviewStore(QObject):
         elif self._ticker.isActive():
             self._ticker.stop()
 
-        sig = (
+        non_tick_sig = (
             project, session_id, diff, extensions,
-            tuple((s.id, s.status, s.context_pct, s.tool_count, s.last_activity, int(s.elapsed_sec)) for s in subagents),
-            tuple((t.terminal_id, t.status, int(t.ended_at or 0) if not t.running else int(now)) for t in bg_tasks),
+            tuple((s.id, s.status, s.context_pct, s.tool_count, s.last_activity) for s in subagents),
+            tuple((t.terminal_id, t.status, int(t.ended_at or 0) if not t.running else -1) for t in bg_tasks),
             artifacts,
-            plan, headline, status_kind, is_busy, snap.turn_elapsed_text, has_completed_turn, hist_status, tool_calls,
+            plan, headline, status_kind, is_busy, has_completed_turn, hist_status, tool_calls,
             self._show_all_subagents,
+        )
+        sig = (
+            non_tick_sig,
+            tuple(int(s.elapsed_sec) for s in subagents),
+            tuple(int(now) for t in bg_tasks if t.running),
+            snap.turn_elapsed_text,
         )
         if not force and sig == self._last_sig:
             return
+        self._last_change_tick_only = bool(from_tick and non_tick_sig == self._last_non_tick_sig)
+        self._last_change_session_switch = bool(session_switch)
+        self._last_non_tick_sig = non_tick_sig
         self._last_sig = sig
         self.snapshot = snap
         self.changed.emit()
@@ -1407,14 +1497,14 @@ class OverviewStore(QObject):
             try:
                 self._task_manager_unsub()
             except Exception:
-                pass
+                log.debug("取消订阅后台任务状态失败", exc_info=True)
             self._task_manager_unsub = None
         bg_board = getattr(self.window, "background_board", None)
         if bg_board is not None:
             try:
                 bg_board.remove_listener(self._schedule_coalesce)
             except Exception:
-                pass
+                log.debug("移除后台任务监听器失败", exc_info=True)
         self._listeners.clear()
 
 

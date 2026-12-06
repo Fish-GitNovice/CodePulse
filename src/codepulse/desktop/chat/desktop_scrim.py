@@ -35,6 +35,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QImage, QLinearGradient, QPixmap
 
+from codepulse.desktop.theme import desktop_backdrop
 from codepulse.desktop.theme import desktop_theme as theme
 
 # 正文底色的亮度目标（相对亮度，0 = 黑、1 = 白）。
@@ -173,7 +174,7 @@ def reading_lane_stops(transcript) -> list[tuple[float, QColor]] | None:
     """
     view = transcript.viewport()
     host = transcript.window()
-    if view is None or host is None:
+    if view is None or host is None or desktop_backdrop.is_solid_backdrop(host):
         return None
     pixmap: QPixmap | None = getattr(host, "_background_scaled", None)
     if pixmap is None or pixmap.isNull() or view.width() < 8 or view.height() < 8:
@@ -208,7 +209,10 @@ def paint_reading_lane(transcript, painter) -> bool:
     （实测 `ChatTranscript.paintEvent` 一次都不会被调用）。父级先画底板，
     子级再把消息与滚动条画上去，壁纸在两侧照常透出。
     """
-    if getattr(transcript.window(), "_wallpaper_effects_active", False) and theme.is_dark():
+    host = transcript.window()
+    if desktop_backdrop.is_solid_backdrop(host):
+        return False
+    if getattr(host, "_wallpaper_effects_active", False) and theme.is_dark():
         return False
     stops = reading_lane_stops(transcript)
     if not stops:

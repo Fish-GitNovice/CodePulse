@@ -6,8 +6,8 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QCursor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QFrame, QLayout
+from PySide6.QtGui import QCursor, QFontMetricsF, QKeySequence, QPainter, QShortcut
+from PySide6.QtWidgets import QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QLayout
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -16,7 +16,6 @@ from codepulse.desktop.theme.desktop_popup import HoverCard
 from codepulse.desktop.shell.desktop_project_menu import ProjectActions
 from codepulse.desktop.chat.desktop_session_cache import session_key
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPIN_PERIOD, paint_spinner
-from codepulse.desktop.theme.desktop_typography import text_font
 from codepulse.desktop.theme.desktop_ui import navigation_font, ui_font
 from codepulse.font_catalog import NAVIGATION_FONT_STACK
 from codepulse.glass.chrome import SessionList
@@ -139,6 +138,12 @@ class ConversationDelegate(QStyledItemDelegate):
     def _shows_running(self, index):
         listing = self.parent()
         return bool(listing is not None and listing.property('runningIndicator') and index.data(RUNNING_ROLE))
+
+    def theme_has_running_rows(self) -> bool:
+        return bool(self._running_rows)
+
+    def theme_spin_phase(self, now: float) -> float:
+        return (now - self._spin_started) / SPIN_PERIOD % 1.0
 
     def menu_rect(self, rect, index):
         """Share the painted menu position with SessionList's hit testing."""
@@ -307,7 +312,7 @@ class SidebarNavigation:
     RECENT_VISIBLE = 30
     SPACES_VISIBLE = 5
 
-    def __init__(self, window):
+    def __init__(self, window, *, refresh_entries: bool = True):
         self.w = w = window
         self.project_actions = ProjectActions(self)
         self.expanded = set()
@@ -368,8 +373,9 @@ class SidebarNavigation:
         build_navigation(self)
         self.project_shortcut = QShortcut(QKeySequence("Ctrl+Alt+Shift+O"), w, activated=self.select_project_menu)
         self.apply()
-        self.refresh(w._iter_recent_sessions())
-        self.mark_active_session()
+        if refresh_entries:
+            self.refresh(w._iter_recent_sessions())
+            self.mark_active_session()
         self._stamp_timer.start()
 
     @staticmethod
@@ -673,7 +679,7 @@ class SidebarNavigation:
     def forget_session(self, session_id, project) -> None:
         """会话被删除：顺手抹掉它的置顶开关，别让同名 ID 继承旧状态。"""
         self.w._settings.remove(self.pin_key(session_id, project))
-        self.w._settings.sync()
+        QTimer.singleShot(0, self.w._settings.sync)
 
     def toggle_pin(self, session_id, project) -> None:
         """切换置顶并立刻重排列表——顺序真的变了才算生效。
@@ -683,9 +689,9 @@ class SidebarNavigation:
         """
         pinned = not self.is_pinned(session_id, project)
         self.w._settings.setValue(self.pin_key(session_id, project), pinned)
-        self.w._settings.sync()
         self.w._refresh_sessions()
         self.w._set_status("已置顶，列表已移到最前" if pinned else "已取消置顶", timeout_ms=2400)
+        QTimer.singleShot(0, self.w._settings.sync)
 
     def refresh(self, entries):
         self.entries = entries
@@ -736,7 +742,8 @@ class SidebarNavigation:
                       if project != w.project_registry.general_project])
         w.projects_heading.setText(f"空间 ({spaces})" if spaces else "空间")
         w.project_label = w.project_buttons.get(w.selected_project)
-        w.project_registry.persist()
+        if w.project_registry.persist(sync=False):
+            QTimer.singleShot(0, w._settings.sync)
 
     def _project_transitions_running(self):
         reveals = [self.w.spaces_reveal, self.w.recent_reveal]

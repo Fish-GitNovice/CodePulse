@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QThreadPool, Slot
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout,
 )
 from shiboken6 import isValid
 

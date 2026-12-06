@@ -28,9 +28,18 @@ class Transcript(VerticalScroll):
         self._playback_only = False
         self._playback_frame = -1
         self._completion_widgets: list[Static] = []
+        self._streaming_widget: Static | None = None
+
+    def _streaming(self) -> Static:
+        widget = self._streaming_widget
+        if widget is None or not widget.is_attached:
+            widget = self.query_one("#streaming", Static)
+            self._streaming_widget = widget
+        return widget
 
     def on_mount(self) -> None:
         # One render clock, independent of provider throughput and turn status.
+        self._streaming_widget = self.query_one("#streaming", Static)
         self._typing_timer = self.set_interval(FRAME_INTERVAL, self._animate_reply, pause=True)
 
     def append_reply(self, text: str) -> None:
@@ -38,7 +47,7 @@ class Transcript(VerticalScroll):
             return
         if self.typing_reply is None or self.typing_reply.sealed:
             self.typing_reply = TypingReply(instant=self.instant)
-            self._typing_widget = self.query_one("#streaming", Static)
+            self._typing_widget = self._streaming()
             self._track(self.typing_reply, self._typing_widget)
         self.typing_reply.append(text)
 
@@ -53,7 +62,7 @@ class Transcript(VerticalScroll):
             return
         if self.typing_thinking is None:
             self.typing_thinking = TypingText(thinking=True, instant=self.instant)
-            self._track(self.typing_thinking, self.query_one("#streaming", Static))
+            self._track(self.typing_thinking, self._streaming())
         self.typing_thinking.append(text)
 
     def commit_thinking(self) -> None:
@@ -258,7 +267,7 @@ class Transcript(VerticalScroll):
         widget = Static(renderable, classes="transcript-block", markup=False)
         self.mount(
             widget,
-            before=self.query_one("#streaming", Static),
+            before=self._streaming(),
         )
         self._follow(was_at_end)
         return widget
@@ -273,21 +282,27 @@ class Transcript(VerticalScroll):
         dozens of redundant scroll callbacks that each re-run after the next
         layout pass.
         """
+        widgets = [Static(renderable, classes="transcript-block", markup=False) for renderable in renderables]
+        if not widgets:
+            return
         was_at_end = self.is_vertical_scroll_end
-        streaming = self.query_one("#streaming", Static)
-        for renderable in renderables:
-            self.mount(Static(renderable, classes="transcript-block", markup=False), before=streaming)
+        self.mount_all(widgets, before=self._streaming())
         self._follow(was_at_end)
+
+    def prepend_many(self, renderables, *, before) -> None:
+        widgets = [Static(renderable, classes="transcript-block", markup=False) for renderable in renderables]
+        if widgets:
+            self.mount_all(widgets, before=before)
 
     def mount_prompt(self, widget) -> None:
         """把交互组件（如权限确认条）挂到流式区上方，同样跟随滚动。"""
         was_at_end = self.is_vertical_scroll_end
-        self.mount(widget, before=self.query_one("#streaming", Static))
+        self.mount(widget, before=self._streaming())
         self._follow(was_at_end)
 
     def update_stream(self, renderable=None) -> None:
         was_at_end = self.is_vertical_scroll_end
-        active = self.query_one("#streaming", Static)
+        active = self._streaming()
         active.display = renderable is not None
         active.update(renderable if renderable is not None else "")
         self._follow(was_at_end)

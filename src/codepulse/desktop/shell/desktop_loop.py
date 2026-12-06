@@ -31,7 +31,10 @@ from codepulse.desktop import desktop_events as events
 import asyncio
 import concurrent.futures
 from dataclasses import dataclass
+import inspect
+import json
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -41,7 +44,11 @@ from codepulse import __version__
 from codepulse.agent import MAX_ITERATIONS, Agent, Event
 # 能力模式（性能挡位）的档位定义、提示词约束与 token 预算收敛在 codepulse.capability，
 # 终端版与桌面端共用同一份，避免两端漂移。这里保留同名导出，历史导入路径继续可用。
-from codepulse.capability import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET, apply_output_budget
+from codepulse.capability import (
+    CAPABILITY_DIRECTIVES,
+    CAPABILITY_TOKEN_BUDGET as CAPABILITY_TOKEN_BUDGET,
+    apply_output_budget,
+)
 from codepulse.background import background_scope
 from codepulse.compact import ContextManager
 from codepulse.compact.manager import CompactEvent
@@ -54,20 +61,73 @@ from codepulse.sessions import save_session
 from codepulse.tool import new_default_registry, with_cwd
 
 _LOG = logging.getLogger(__name__)
+_DEFAULT_SUMMARY_PROVIDER_FOR = summary_provider_for
+_FULL_TOOL_SCHEMA_LIMIT_BYTES = 48_000
+_FULL_TOOL_MIN_WINDOW = 64_000
+
+
+def _desktop_tool_loading(registry: Any, provider: Any) -> str:
+    """窗口与工具定义体积允许时直接暴露完整工具表，避免首轮浪费 discover_tools 与打断 KV 缓存。"""
+    explicit = os.getenv("CODEPULSE_TOOL_LOADING")
+    if explicit in {"full", "adaptive"}:
+        return explicit
+    window = int(getattr(provider, "context_window", 0) or 0)
+    if window and window < _FULL_TOOL_MIN_WINDOW:
+        return "adaptive"
+    if not window:
+        return "adaptive"
+    defs = registry.definitions()
+    total_bytes = sum(len(json.dumps(defn, ensure_ascii=False)) for defn in defs)
+    return "full" if total_bytes <= _FULL_TOOL_SCHEMA_LIMIT_BYTES else "adaptive"
+
+
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def prewarm_desktop_runtime() -> None:
+    """后台预导入桌面首轮所需模块，消除首轮点击发送后的冷导入停顿。"""
+    try:
+        from codepulse.permission import PermissionEngine as _PermissionEngine  # noqa: F401
+        from codepulse.prompt import build_system_prompt as _build_system_prompt  # noqa: F401
+        from codepulse.tool import new_default_registry as _new_default_registry  # noqa: F401
+    except Exception:
+        pass
+
+
+def _transport_signature(cfg: Any) -> str:
+    from codepulse.request_trace import digest
+
+    return digest({
+        name: getattr(cfg, name, None)
+        for name in ("protocol", "api_key", "base_url", "headers", "timeout", "max_retries")
+    })
 
 
 class _LazyReviewProvider:
     """按需初始化尾部审校 provider，避免未触发审校的轮次白付客户端与根证书加载开销。"""
 
-    def __init__(self, review_config, pool, leases) -> None:
+    def __init__(self, review_config, pool, leases, *, enabled: bool = True, shared_client: Any = None) -> None:
         self._config = review_config
         self._pool = pool
         self._leases = leases
         self._provider = None
         self._pooled = False
+        self._shared_client = shared_client
+        self.enabled = enabled
         self._max_output_tokens = int(getattr(review_config, "max_output_tokens", 1024) or 1024)
         self.name = getattr(review_config, "name", "")
         self.model = getattr(review_config, "model", "")
+
+    @property
+    def _client(self):
+        if self._provider is not None:
+            return getattr(self._provider, "_client", None)
+        return self._shared_client
 
     async def _ensure(self):
         if self._provider is None:
@@ -85,6 +145,73 @@ class _LazyReviewProvider:
     async def close(self) -> None:
         if self._provider is not None and not self._pooled:
             await _close_quietly(self._provider, "reply_review_provider")
+
+    aclose = close
+
+
+class _LazySummaryProvider:
+    """按需初始化摘要 provider，避免未触发压缩的轮次白建连接和根证书校验。"""
+
+    def __init__(self, transport_cfg, provider_cfg, pool, leases, *, shared_client: Any = None) -> None:
+        from codepulse.llm.validator import resolve_context_window
+        from codepulse.reasoning import background_config, reasoning_reserve
+
+        self._transport_cfg = transport_cfg
+        self._provider_cfg = provider_cfg
+        self._pool = pool
+        self._leases = leases
+        self._shared_client = shared_client
+        self._provider = None
+        self._pooled = False
+        self.name = getattr(transport_cfg, "name", "")
+        summary_model = str(getattr(transport_cfg, "summary_model", "") or "").strip()
+        self.model = summary_model or str(getattr(transport_cfg, "model", "") or "")
+        protocol = getattr(transport_cfg, "protocol", None)
+        self.context_window = resolve_context_window(
+            getattr(transport_cfg, "context_window", None),
+            self.model,
+            protocol,
+        )
+        bg_cfg = background_config(
+            transport_cfg.for_background_model(self.model)
+            if summary_model and summary_model != getattr(transport_cfg, "model", "") and hasattr(transport_cfg, "for_background_model")
+            else transport_cfg,
+            reset_reasoning=bool(summary_model and summary_model != getattr(transport_cfg, "model", "")),
+        )
+        self._reasoning_reserve = reasoning_reserve(bg_cfg)
+        self.reasoning_label = ""
+        self.capabilities = getattr(transport_cfg, "capabilities", frozenset())
+
+    @property
+    def _client(self):
+        if self._provider is not None:
+            return getattr(self._provider, "_client", None)
+        return self._shared_client
+
+    async def _ensure(self):
+        if self._provider is None:
+            summary_raw = await asyncio.to_thread(summary_provider_for, self._transport_cfg)
+            if summary_raw is None:
+                return None
+            self._pooled = await pool_provider_client(summary_raw, self._transport_cfg, self._pool, self._leases)
+            self._provider = DesktopProvider(summary_raw, self._provider_cfg)
+        return self._provider
+
+    def __getattr__(self, name):
+        if self._provider is not None:
+            return getattr(self._provider, name)
+        raise AttributeError(name)
+
+    async def stream(self, request):
+        provider = await self._ensure()
+        if provider is None:
+            return
+        async for event in provider.stream(request):
+            yield event
+
+    async def close(self) -> None:
+        if self._provider is not None and not self._pooled:
+            await _close_quietly(self._provider, "summary_provider")
 
     aclose = close
 
@@ -127,6 +254,9 @@ class _TurnHostOptions:
 
 
 def _read_host_options(host: Any) -> _TurnHostOptions:
+    reader = getattr(type(host), "turn_host_options", None)
+    if callable(reader):
+        return reader(host)
     controller = getattr(host, "session_controller", None)
     backend = getattr(host, "project_backend", None)
     config_path_fn = getattr(host, "_model_config_path", None)
@@ -345,7 +475,7 @@ class TurnRunner:
                     await controller.flush_checkpoints()
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError
-                registry = new_default_registry(self.project)
+                registry = await asyncio.to_thread(new_default_registry, self.project)
                 reviewer = registry.get('review_ui')
                 reviewer.config_path = opts.model_config_path
                 reviewer.user_config = opts.user_config_path
@@ -394,26 +524,103 @@ class TurnRunner:
                                  user_config=opts.user_config_path)
                 if mcp.manager.servers:
                     messages.put(events.Stage("正在连接工具服务"))
-                connect_started = time.perf_counter()
-                if pool is not None:
-                    candidate = mcp
-                    async def connect_mcp():
-                        try:
-                            await candidate.connect()
-                            return candidate
-                        except BaseException:
-                            await candidate.close()
-                            raise
-                    lease = await pool.acquire('mcp', mcp.connection_key(), connect_mcp, reusable=mcp.can_reuse)
-                    leases.append(lease)
-                    pooled_mcp = True
-                    startup['mcp_reused'] = lease.resource is not mcp
-                    if lease.resource is not mcp:
-                        mcp.reuse(lease.resource)
-                else:
-                    await mcp.connect()
-                    startup['mcp_reused'] = False
-                startup['mcp_connect_ms'] = round((time.perf_counter() - connect_started) * 1000, 3)
+
+                async def _connect_mcp_phase() -> None:
+                    nonlocal pooled_mcp
+                    connect_started = time.perf_counter()
+                    if pool is not None:
+                        candidate = mcp
+
+                        async def connect_mcp():
+                            try:
+                                await candidate.connect()
+                                return candidate
+                            except BaseException:
+                                await candidate.close()
+                                raise
+
+                        lease = await pool.acquire('mcp', mcp.connection_key(), connect_mcp, reusable=mcp.can_reuse)
+                        leases.append(lease)
+                        pooled_mcp = True
+                        startup['mcp_reused'] = lease.resource is not mcp
+                        if lease.resource is not mcp:
+                            mcp.reuse(lease.resource)
+                    else:
+                        await mcp.connect()
+                        startup['mcp_reused'] = False
+                    startup['mcp_connect_ms'] = round((time.perf_counter() - connect_started) * 1000, 3)
+
+                async def _prepare_providers_phase() -> None:
+                    nonlocal provider, summary_provider, reply_review_provider, pooled_provider, pooled_summary
+                    provider_started = time.perf_counter()
+                    transport_cfg = desktop_transport_config(provider_cfg)
+                    # SDK client init synchronously loads OS root CA certificates (~25-30 ms per client
+                    # on Windows); build candidate providers off the shared worker event loop while MCP connects.
+                    raw_provider = await asyncio.to_thread(new_provider, transport_cfg)
+                    try:
+                        client = getattr(raw_provider, '_client', None)
+                        pooled_provider = await pool_provider_client(raw_provider, transport_cfg, pool, leases)
+                        startup['http_reused'] = pooled_provider and raw_provider._client is not client
+                        provider = DesktopProvider(raw_provider, provider_cfg,
+                                                   attachment_context=opts.attachment_context)
+                    except BaseException:
+                        if provider is None:
+                            await _close_quietly(raw_provider, "raw_provider")
+                        raise
+                    from codepulse.config import ProviderConfig
+                    main_sig = _transport_signature(transport_cfg)
+                    main_client = getattr(raw_provider, "_client", None)
+                    review_enabled = os.getenv("CODEPULSE_REPLY_REVIEW", "1") != "0"
+                    if isinstance(provider_cfg, ProviderConfig):
+                        from codepulse.reasoning import background_config, reasoning_active
+
+                        review_config = background_config(provider_cfg, max_output_tokens=1024)
+                        review_transport = desktop_transport_config(review_config)
+                        shared_review_client = (
+                            main_client if _transport_signature(review_transport) == main_sig else None
+                        )
+                        reply_review_provider = _LazyReviewProvider(
+                            review_config,
+                            pool,
+                            leases,
+                            enabled=review_enabled,
+                            shared_client=shared_review_client,
+                        )
+                        needs_summary = (
+                            summary_provider_for is not _DEFAULT_SUMMARY_PROVIDER_FOR
+                            or bool(str(getattr(transport_cfg, "summary_model", "") or "").strip())
+                            or reasoning_active(transport_cfg)
+                        )
+                        if needs_summary:
+                            summary_provider = _LazySummaryProvider(
+                                transport_cfg,
+                                provider_cfg,
+                                pool,
+                                leases,
+                                shared_client=main_client,
+                            )
+                    else:
+                        summary_raw = await asyncio.to_thread(summary_provider_for, transport_cfg)
+                        if summary_raw is not None:
+                            try:
+                                pooled_summary = await pool_provider_client(summary_raw, transport_cfg, pool, leases)
+                                summary_provider = DesktopProvider(summary_raw, provider_cfg)
+                            except BaseException:
+                                if summary_provider is None:
+                                    await _close_quietly(summary_raw, "summary_provider")
+                                raise
+                    startup['provider_prepare_ms'] = round((time.perf_counter() - provider_started) * 1000, 3)
+
+                mcp_task = asyncio.create_task(_connect_mcp_phase())
+                prov_task = asyncio.create_task(_prepare_providers_phase())
+                try:
+                    await asyncio.gather(mcp_task, prov_task)
+                except BaseException:
+                    for pending in (mcp_task, prov_task):
+                        if not pending.done():
+                            pending.cancel()
+                    await asyncio.gather(mcp_task, prov_task, return_exceptions=True)
+                    raise
                 tool_count = registry.count()
                 self.tool_count = tool_count
                 summary = [
@@ -421,32 +628,14 @@ class TurnRunner:
                     for name in mcp.manager.clients
                 ]
                 summary += [
+                    (name, f"就绪（按需启动） · {len(mcp.manager.tools_of(name))} 个工具")
+                    for name in getattr(mcp.manager, "lazy_servers", {})
+                    if name not in mcp.manager.clients
+                ]
+                summary += [
                     (name, f"连接失败 · {error}") for name, error in mcp.manager.errors.items()
                 ]
                 self.mcp_summary = summary
-                provider_started = time.perf_counter()
-                transport_cfg = desktop_transport_config(provider_cfg)
-                # SDK client init synchronously loads OS root CA certificates (~25-30 ms per client
-                # on Windows); build candidate providers off the shared worker event loop so other
-                # active sessions keep streaming without jitter.
-                raw_provider = await asyncio.to_thread(new_provider, transport_cfg)
-                client = getattr(raw_provider, '_client', None)
-                pooled_provider = await pool_provider_client(raw_provider, transport_cfg, pool, leases)
-                startup['http_reused'] = pooled_provider and raw_provider._client is not client
-                provider = DesktopProvider(raw_provider, provider_cfg,
-                                           attachment_context=opts.attachment_context)
-                from codepulse.config import ProviderConfig
-                if isinstance(provider_cfg, ProviderConfig):
-                    from codepulse.reasoning import background_config
-                    review_config = background_config(provider_cfg, max_output_tokens=1024)
-                    reply_review_provider = _LazyReviewProvider(review_config, pool, leases)
-                # Model roles keep separate request options and borrow the same
-                # project-owned connection when their transport settings match.
-                summary_raw = await asyncio.to_thread(summary_provider_for, transport_cfg)
-                if summary_raw is not None:
-                    pooled_summary = await pool_provider_client(summary_raw, transport_cfg, pool, leases)
-                    summary_provider = DesktopProvider(summary_raw, provider_cfg)
-                startup['provider_prepare_ms'] = round((time.perf_counter() - provider_started) * 1000, 3)
                 # 能力模式的底层生效：按档位改写单轮 token 预算（硬约束）。快速档压到
                 # 1024，极致档放大到 8192；均匀档不覆盖、沿用 config 原值。三个 provider
                 # 都读 self._max_output_tokens，直接改底层 provider 实例即可。
@@ -484,9 +673,11 @@ class TurnRunner:
                 # 用同一个值，否则会出现"环境说是 A、文件写进 B"的分叉。
                 active_cwd = opts.active_cwd
                 factory = controller.create_agent if controller is not None else Agent
-                options = {"agent_factory": Agent} if controller is not None else {
+                options: dict[str, Any] = {"agent_factory": Agent} if controller is not None else {
                     "context_runtime": opts.context_runtime,
                     "file_history": opts.file_history}
+                if _accepts_kwarg(Agent, "tool_loading"):
+                    options["tool_loading"] = _desktop_tool_loading(registry, provider)
                 self.agent = factory(provider, registry, system_prompt,
                                    cwd=active_cwd or str(self.project),
                                    version=__version__, permission_engine=permission,
@@ -502,7 +693,7 @@ class TurnRunner:
                 if memory_manager is not None:
                     from codepulse.memory.automatic import AutomaticMemory
                     services = getattr(self, '_automatic_memory_services', None)
-                    if services is None:
+                    if not isinstance(services, list):
                         services = self._automatic_memory_services = []
                     services[:] = [item for item in services if item.manager is memory_manager
                                    or (item.task is not None and not item.task.done())]
@@ -514,6 +705,7 @@ class TurnRunner:
                     self.agent.on_loop_complete = service.submit
                 self.agent.trace_context = {'mcp_connections': {
                     **{name: 'connected' for name in mcp.manager.clients},
+                    **{name: 'lazy' for name in getattr(mcp.manager, "lazy_servers", {}) if name not in mcp.manager.clients},
                     **{name: 'failed' for name in mcp.manager.errors}}, 'startup': {
                         **startup, 'duration_ms': round((time.perf_counter() - startup_started) * 1000, 3)}}
                 _bg_session_id = (

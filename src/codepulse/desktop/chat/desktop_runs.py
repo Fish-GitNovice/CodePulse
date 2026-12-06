@@ -82,17 +82,21 @@ class SessionTurn(SessionHost, TurnRunner):
         self.loop = self.task = self.agent = None
         self._cancel_requested = threading.Event()
         for name in (*SESSION_FIELDS, "providers", "provider_index", "project_backend",
-                     "agent_tools", "team_tools", "team_manager", "active_cwd",
+                     "agent_tools", "team_tools", "team_manager", "agent_tool",
+                     "worktree_manager", "file_history", "active_cwd",
                      "permission_mode", "plan_mode", "capability_mode", "max_iterations",
                      "enabled_tools", "user_config_path", "mcp_trust_path", "model_scope"):
             if hasattr(window, name):
                 value = getattr(window, name)
                 setattr(self, name, value.copy() if isinstance(value, (list, dict, set)) else value)
-        if not hasattr(window, "_automatic_memory_services"):
-            window._automatic_memory_services = []
-        self._automatic_memory_services = window._automatic_memory_services
+        services = getattr(window, "_automatic_memory_services", None)
+        if not isinstance(services, list):
+            services = window._automatic_memory_services = []
+        self._automatic_memory_services = services
         self._config_path = window._model_config_path()
+        from codepulse.desktop.shell.desktop_runtime_setup import RuntimeSetupController
         from codepulse.reasoning import with_reasoning_level
+        self._runtime_setup = RuntimeSetupController(self)
         # Freeze future subagent configurations as well as the main provider.
         self._reasoning_level = getattr(window.preferences, "reasoning_level", "")
         self._apply_reasoning_level = with_reasoning_level
@@ -299,7 +303,15 @@ class DesktopRuns:
                     page, controller.conversation,
                     on_ready=lambda: self._launch_accepted_turn(
                         run, controller, page, gate, prompt, context))
-        prompt_history.append(controller.project / ".codepulse", prompt)
+        host = getattr(self, "window", None)
+        if hasattr(host, "_enqueue_persist") and hasattr(host, "prompt_history"):
+            host.prompt_history, changed = prompt_history.append_memory(host.prompt_history, prompt)
+            if getattr(host, "input", None) is not None:
+                host.input.history = host.prompt_history
+            if changed:
+                host._enqueue_persist(prompt_history.save, controller.project / ".codepulse", list(host.prompt_history))
+        else:
+            prompt_history.append(controller.project / ".codepulse", prompt)
         controller.submit_user(prompt, images=gate["images"], attachment_context=context, defer_checkpoint=True)
         if sum(m.role == "user" for m in controller.conversation.history) == 1:
             run.title = prompt

@@ -6,6 +6,7 @@ The public desktop has two choices; legacy `system` values can still be read.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from functools import lru_cache
@@ -211,8 +212,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'sheet_alt': '#19191b',
           'field': '#1a1a1c',
           'artifact_bg': '#19191b',
-          'artifact_border': '#2e2e32',
-          'artifact_border_hover': '#3d3d43',
+          'artifact_border': '#29292d',
+          'artifact_border_hover': '#34343a',
           'artifact_pill_bg': '#27272b',
           'artifact_pill_hover': '#343439',
           'shell_bg': '#202022',
@@ -617,14 +618,18 @@ def _snapped_surface_rect(painter: QPainter | None, rect) -> tuple[QRectF, float
     ratio = _device_ratio(painter)
     if painter is None:
         return frame, ratio
-    xform = painter.combinedTransform()
+    xform = painter.deviceTransform()
+    if xform.isRotating() or xform.m11() <= 0 or xform.m22() <= 0:
+        return frame, ratio
+    sx = float(xform.m11())
+    sy = float(xform.m22())
     tl = xform.map(frame.topLeft())
     br = xform.map(frame.bottomRight())
     eps = 1e-4
-    left = frame.left() + (math.ceil(tl.x() - eps) - tl.x()) / ratio
-    top = frame.top() + (math.ceil(tl.y() - eps) - tl.y()) / ratio
-    right = frame.right() - (br.x() - math.floor(br.x() + eps)) / ratio
-    bottom = frame.bottom() - (br.y() - math.floor(br.y() + eps)) / ratio
+    left = frame.left() + (math.ceil(tl.x() - eps) - tl.x()) / sx
+    top = frame.top() + (math.ceil(tl.y() - eps) - tl.y()) / sy
+    right = frame.right() - (br.x() - math.floor(br.x() + eps)) / sx
+    bottom = frame.bottom() - (br.y() - math.floor(br.y() + eps)) / sy
     return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top)), ratio
 
 
@@ -1071,7 +1076,7 @@ def resolve(name: str, *, app=None) -> str:
             if scheme == Qt.ColorScheme.Light:
                 return LIGHT
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("读取系统配色方案失败", exc_info=True)
     return current()
 
 

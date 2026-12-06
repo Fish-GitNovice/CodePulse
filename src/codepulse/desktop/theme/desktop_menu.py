@@ -36,7 +36,7 @@ from PySide6.QtWidgets import QMenu
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow, popup_card_border
-from codepulse.desktop.theme.desktop_typography import BODY_SIZE, control_font
+from codepulse.desktop.theme.desktop_typography import control_font
 
 # 与 `GlassSessionPopup` 的 12 对齐：参考稿（2026-11-02）里菜单卡片的圆角明显比
 # 行内的 hover 块钝，10 和 8px 的行内圆角放在一起几乎分不出来。

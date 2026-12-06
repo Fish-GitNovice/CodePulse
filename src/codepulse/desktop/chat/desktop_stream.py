@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QTimer, Qt
+from PySide6.QtCore import QObject, QTimer
 from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtGui import QTextDocument, QTextFormat
 
@@ -432,6 +432,14 @@ class StreamRenderer(QObject):
         self.requesting.setSingleShot(True)
         self.requesting.setInterval(600)
         self.requesting.timeout.connect(lambda: self.apply({'t': 'phase', 'phase': 'model_requesting'}))
+        self._hydrate_timer = QTimer(self)
+        self._hydrate_timer.setSingleShot(True)
+        self._hydrate_timer.setInterval(0)
+        self._hydrate_timer.timeout.connect(self._hydrate_next_batch)
+        self._hydrate_state = None
+        self._hydrating = False
+        self._pending_events = []
+        self._pending_ids = set()
 
     def _settled(self):
         self.settling = False
@@ -448,20 +456,50 @@ class StreamRenderer(QObject):
         return getattr(self.row, 'stream_animation', True)
 
     def pending(self):
-        return any(self.rendered.get(b.id) != b for b in self.state.blocks)
+        return bool(self._pending_events) or any(self.rendered.get(b.id) != b for b in self.state.blocks)
+
+    def _drain_pending(self, *, track_deliveries: bool = True):
+        if not self._pending_events:
+            return
+        events = self._pending_events
+        self._pending_events = []
+        self._pending_ids.clear()
+        state = self.state
+        i = 0
+        n = len(events)
+        while i < n:
+            event = events[i]
+            t = event.get('t')
+            if t in {'text.delta', 'thought.delta'}:
+                item_id = event.get('itemId')
+                j = i + 1
+                if j < n and events[j].get('t') == t and events[j].get('itemId') == item_id:
+                    parts = [event.get('text') or '']
+                    while j < n and events[j].get('t') == t and events[j].get('itemId') == item_id:
+                        parts.append(events[j].get('text') or '')
+                        j += 1
+                    merged = dict(event)
+                    merged['text'] = ''.join(parts)
+                    state = reduce(state, merged, track_delivery=track_deliveries)
+                    i = j
+                    continue
+            state = reduce(state, event, track_delivery=track_deliveries)
+            i += 1
+        self.state = state
 
     def apply(self, event):
-        state = reduce(self.state, event)
-        if state is not self.state:
-            self.state = state
-            if self.replaying_history:
-                return
-            if event['t'] == 'phase' and event['phase'] == 'preparing':
-                self.requesting.start()
-            elif event['t'] in {'text.delta', 'thought.delta', 'tool.start', 'tool.update', 'turn.end'}:
-                self.requesting.stop()
-            if not self.timer.isActive():
-                self.timer.start()
+        if id(event) in self._pending_ids or id(event) in self.state.deliveries:
+            return
+        self._pending_events.append(event)
+        self._pending_ids.add(id(event))
+        if self.replaying_history:
+            return
+        if event['t'] == 'phase' and event['phase'] == 'preparing':
+            self.requesting.start()
+        elif event['t'] in {'text.delta', 'thought.delta', 'tool.start', 'tool.update', 'turn.end'}:
+            self.requesting.stop()
+        if not self.timer.isActive():
+            self.timer.start()
 
     def feed(self, events, *, immediate=False):
         for event in events:
@@ -474,6 +512,8 @@ class StreamRenderer(QObject):
 
     def begin_history(self):
         """Accumulate one archived turn before projecting its visible answer."""
+        if self.row._body is None and getattr(self.row, "_dehydrated", False):
+            self.row.ensure_hydrated()
         self.replaying_history = self.defer_history_details = True
 
     def text(self, text):
@@ -515,6 +555,7 @@ class StreamRenderer(QObject):
                         self.apply({'t': 'tool.update', 'id': key[0], 'output': tail})
                     del self.decoders[key]
         self.animated = True
+        self._drain_pending()
         events = adapt(notification, self.state, decoded_output=decoded)
         self.feed(events)
         if terminal:
@@ -538,6 +579,10 @@ class StreamRenderer(QObject):
             self.finish('error', {'code': 'transport', 'message': message})
 
     def finish(self, reason='end', error=None):
+        if self.row._body is None and getattr(self.row, "_dehydrated", False):
+            if reason == 'end' and not error:
+                return
+            self.row.ensure_hydrated()
         if self.adapter.stopped:
             return
         self._finish_decoders()
@@ -546,6 +591,8 @@ class StreamRenderer(QObject):
         self.finishing = reason == 'end' and self.animated and self.animation
         self.requesting.stop()
         self.feed(self.adapter.stop(reason, error))
+        if not self.replaying_history:
+            self._drain_pending(track_deliveries=not self.defer_history_details)
         if error:
             self.state = replace(self.state, error=error)
         if self.finishing and revealed:
@@ -563,6 +610,12 @@ class StreamRenderer(QObject):
         self.decoders.clear()
 
     def reset(self):
+        self._hydrate_timer.stop()
+        self._hydrate_state = None
+        self._hydrating = False
+        self._pending_events = []
+        self._pending_ids = set()
+        self._hydrating = False
         self.timer.stop()
         self.adapter = StreamAdapter()
         self.state = initialState
@@ -576,47 +629,97 @@ class StreamRenderer(QObject):
         self.finish_timer.stop()
         self.animated = self.finishing = self.settling = False
         self.replaying_history = self.defer_history_details = False
+        self._pending_events.clear()
+        self._pending_ids.clear()
         if self.row.activity is not None:
             self.row.activity._deferred_stream = None
 
-    def materialize_history(self):
+    def _finish_history_hydration(self, state):
+        outcome, elapsed, paused, saved_error, full_text = state
+        activity = self.row.activity
+        self._hydrate_state = None
+        error_message = (
+            (saved_error.get('message') if isinstance(saved_error, dict) else '')
+            or '请求失败'
+        ) if outcome == '请求失败' else ''
+        if activity is not None:
+            activity.finish(error=error_message,
+                            stopped=outcome == '已停止', needs_input=paused or outcome == '等待你回答',
+                            elapsed_seconds=elapsed)
+            activity._deferred_stream = None
+            activity._sync_turn_resolutions()
+            activity._refresh_summary(not activity.process_content.isHidden())
+        if full_text is not None:
+            self.row.set_body_preview(full_text)
+
+    def _hydrate_next_batch(self):
+        if self._hydrate_state is None or self._hydrating:
+            return
+        self._hydrating = True
+        try:
+            self.flush(max_blocks=4)
+        except Exception:
+            self._hydrate_state = None
+            if self.row.activity is not None:
+                self.row.activity._deferred_stream = None
+            raise
+        finally:
+            self._hydrating = False
+        if self._has_unrendered_blocks():
+            self._hydrate_timer.start()
+            return
+        self._finish_history_hydration(self._hydrate_state)
+
+    def _has_unrendered_blocks(self):
+        return any(self.rendered.get(b.id) != b for b in self.state.blocks)
+
+    def materialize_history(self, *, batch_limit=None):
         """Replay hidden process widgets only when their disclosure is opened."""
-        if not self.defer_history_details:
+        if self._hydrating:
+            return
+        self._hydrate_timer.stop()
+        if not self.defer_history_details and self._hydrate_state is None:
             return
         row = self.row
         activity = row.activity
-        # Disable deferred replay first so callbacks through records/width/footer
-        # cannot re-enter hydration; keep its metadata pointer until completion.
-        self.defer_history_details = False
-        full_text = row._full_body_text
-        outcome, elapsed = activity._outcome, activity.elapsed
-        paused = getattr(activity, '_paused_for_input', False)
-        saved_error = self.state.error
-        try:
-            # Keep archived metadata available during replay: synchronous row
-            # signals query has_details()/footer/records before all children
-            # exist. Clearing it early can hide the expanded parent midway.
+        if self._hydrate_state is None:
+            # Disable deferred replay first so callbacks through records/width/footer
+            # cannot re-enter hydration; keep its metadata pointer until completion.
+            self.defer_history_details = False
+            self._hydrate_state = (
+                activity._outcome,
+                activity.elapsed,
+                getattr(activity, '_paused_for_input', False),
+                self.state.error,
+                row._full_body_text,
+            )
             self.rendered.clear()
             self.active_text = None
             self.marker = False
             self.presented = None
             row.reset_body(keep_stream=True)
-            self.flush()
-            error_message = (
-                (saved_error.get('message') if isinstance(saved_error, dict) else '')
-                or '请求失败'
-            ) if outcome == '请求失败' else ''
-            activity.finish(error=error_message,
-                            stopped=outcome == '已停止', needs_input=paused or outcome == '等待你回答',
-                            elapsed_seconds=elapsed)
-            if full_text is not None:
-                row.set_body_preview(full_text)
-        finally:
+        self._hydrating = True
+        try:
+            use_batch = batch_limit is not None and len(self.state.blocks) > batch_limit
+            if use_batch:
+                self.flush(max_blocks=batch_limit)
+                if self._has_unrendered_blocks():
+                    self._hydrate_timer.start()
+                    return
+            else:
+                self.flush()
+            self._finish_history_hydration(self._hydrate_state)
+        except Exception:
+            self._hydrate_state = None
             activity._deferred_stream = None
+            raise
+        finally:
+            self._hydrating = False
 
-    def flush(self, *, animate=False):
+    def flush(self, *, animate=False, max_blocks=None):
         if self.replaying_history:
             return
+        self._drain_pending(track_deliveries=not self.defer_history_details)
         self.timer.stop()
         row = self.row
         hidden = set()
@@ -631,6 +734,19 @@ class StreamRenderer(QObject):
         dirty = [(b, self.rendered.get(b.id)) for b in self.state.blocks
                  if self.rendered.get(b.id) != b]
         presentation = self.state.agent_phase, self.state.plan, self.state.usage, self.state.title, self.state.error
+        if (
+            not animate
+            and self.defer_history_details
+            and presentation == self.presented
+            and self.state.phase not in {'cancelled', 'error'}
+            and (not dirty or all(b.id in hidden for b, _ in dirty))
+        ):
+            for block, _ in dirty:
+                self.rendered[block.id] = block
+            if self.finishing and not self.settling and not self.finish_timer.isActive():
+                self.settling = True
+                self.finish_timer.start()
+            return
         if not dirty and presentation == self.presented and (self.state.phase not in {'cancelled', 'error'} or self.marker):
             # Finishing an already revealed answer still needs the settle tick.
             if self.finishing and not self.settling and not self.finish_timer.isActive():
@@ -638,6 +754,16 @@ class StreamRenderer(QObject):
                 self.finish_timer.start()
             return
         self.flushes += 1
+        if (animate and not self.finishing and self.flushes > 1
+                and max_blocks is None and time.monotonic() - getattr(self, '_last_scroll_flush', 0.0) < 0.065):
+            transcript = row.parentWidget()
+            while transcript is not None and not hasattr(transcript, 'is_scrolling'):
+                transcript = transcript.parentWidget()
+            if (transcript is not None and transcript.is_scrolling()
+                    and not getattr(transcript, 'follow_bottom', True)):
+                self.timer.schedule()
+                return
+        self._last_scroll_flush = time.monotonic()
         deadline = time.monotonic() + .006 if animate else None
         if animate:
             block_index = {b.id: i for i, b in enumerate(self.state.blocks)}
@@ -651,6 +777,8 @@ class StreamRenderer(QObject):
             unrevealed = ()
         with row._stream_frame(), row._render_batch():
             for index, (block, previous) in enumerate(dirty):
+                if max_blocks is not None and index >= max_blocks:
+                    break
                 # One large tool batch must not hold up clicks until every row
                 # is built. Keep prose/thinking moving in the first frame, and
                 # let explicit final/history flushes drain it all.

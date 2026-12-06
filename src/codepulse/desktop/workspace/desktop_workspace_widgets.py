@@ -1,14 +1,13 @@
 """Project workbench primitives shared by file and change views."""
 import difflib
 from math import ceil
-from pathlib import Path, PurePosixPath
 import re
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextDocumentLayout,
-    QPlainTextEdit, QPushButton, QSizePolicy, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout,
+    QPlainTextEdit, QPushButton, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout,
     QWidget,
 )
 
@@ -18,9 +17,8 @@ from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, SectionHeadin
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
 from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 from codepulse.desktop.theme.desktop_typography import (
-    apply_font_weight, draw_sidebar_text, draw_text_centred, text_font, ui_px, ui_scale, workspace_mono_font,
+    apply_font_weight, draw_sidebar_text, draw_text_centred, text_font, workspace_mono_font,
 )
-from codepulse.desktop.workspace.desktop_workspace_data import VIDEO_SUFFIXES
 from codepulse.desktop.theme import desktop_theme as theme
 
 
@@ -1393,5 +1391,7 @@ class ChangeScopeSegmentBar(QFrame):
         self.update()
 
 
-from codepulse.desktop.workspace.desktop_workspace_browser import WorkspaceBrowser
-from codepulse.desktop.workspace.desktop_workspace_terminal import WorkspaceTerminal
+from codepulse.desktop.workspace.desktop_workspace_browser import WorkspaceBrowser as WorkspaceBrowser
+from codepulse.desktop.workspace.desktop_workspace_terminal import WorkspaceTerminal as WorkspaceTerminal
+
+

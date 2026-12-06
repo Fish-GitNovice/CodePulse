@@ -8,6 +8,8 @@ from pathlib import Path
 
 from codepulse.config import (load_mcp_servers, project_mcp_server_names, user_config_path)
 from codepulse.mcp import MCPManager
+from codepulse.mcp import trust as mcp_trust
+from codepulse.mcp.catalog_cache import load_cached_tools, resolve_catalog_path
 
 _LOG = logging.getLogger(__name__)
 from codepulse.mcp.trust import (
@@ -162,7 +164,7 @@ def mcp_server_rows(project, *, user_config=None, trust_path=None, live=None) ->
             status, tone = "已停用 · 不参与连接", "muted"
         elif state.startswith("连接失败"):
             status, tone = state, "danger"
-        elif state.startswith("已连接"):
+        elif state.startswith(("已连接", "就绪")):
             status, tone = state, "positive"
         elif origin == "bundled":
             status, tone = "随应用自带 · 无需确认", "muted"
@@ -188,7 +190,7 @@ def mcp_server_rows(project, *, user_config=None, trust_path=None, live=None) ->
 
 
 class DesktopMCP:
-    def __init__(self, project, registry, ask_permission, notify, *, trust_path=None, session_grants=None, user_config=None):
+    def __init__(self, project, registry, ask_permission, notify, *, trust_path=None, session_grants=None, user_config=None, catalog_path=None):
         self.project = Path(project).resolve()
         self.registry = registry
         self.ask_permission = ask_permission
@@ -196,32 +198,47 @@ class DesktopMCP:
         self.trust_path = trust_path
         self.user_config = user_config
         self.session_grants = session_grants if session_grants is not None else set()
+        self.catalog_path = resolve_catalog_path(trust_path or mcp_trust.DEFAULT_TRUST_PATH, catalog_path)
         servers = (load_mcp_servers(self.project, user_config=user_config)
                    if user_config is not None else load_mcp_servers(self.project))
-        self.manager = MCPManager(servers, cwd=self.project)
+        self.manager = MCPManager(servers, cwd=self.project, catalog_path=self.catalog_path)
 
     def connection_key(self):
         return digest([(config.name, server_fingerprint(config)) for config in self.manager.servers])
 
     def can_reuse(self, existing):
         """Recheck trust and process health before lending an existing session."""
-        if existing.manager.errors:
-            return False
+        if not self.manager.servers:
+            return not existing.manager.errors
         project_names = project_mcp_server_names(self.project)
         trust = load_trust(self.trust_path)
+        healthy_count = 0
+        lazy_servers = getattr(existing.manager, "lazy_servers", {})
         for config in self.manager.servers:
+            fingerprint = server_fingerprint(config)
             if (config.name in project_names and not is_bundled_server(self.project, config) and
-                    (str(self.project), config.name, server_fingerprint(config)) not in self.session_grants and
-                    not is_trusted(trust, str(self.project), config.name, server_fingerprint(config))):
+                    (str(self.project), config.name, fingerprint) not in self.session_grants and
+                    not is_trusted(trust, str(self.project), config.name, fingerprint)):
                 return False
             client = existing.manager.clients.get(config.name)
-            if client is None or client.transport is None or not getattr(client, 'healthy', True):
+            if client is None:
+                lazy_cfg = lazy_servers.get(config.name)
+                if lazy_cfg is not None and server_fingerprint(lazy_cfg) == fingerprint:
+                    healthy_count += 1
+                    continue
+                # 单个服务连接失败时仍保留其余健康连接，避免每轮全部推倒重连；
+                # 但如果没有任何健康或就绪服务存活，下一轮仍应重新尝试。
+                if config.name not in existing.manager.errors:
+                    return False
+                continue
+            if client.transport is None or not getattr(client, 'healthy', True):
                 return False
             if config.type == 'stdio':
                 process = getattr(client.transport, 'process', None)
                 if process is None or process.returncode is not None:
                     return False
-        return True
+            healthy_count += 1
+        return healthy_count > 0
 
     def reuse(self, existing):
         self.manager = existing.manager
@@ -234,10 +251,13 @@ class DesktopMCP:
         allowed = []
         for config in self.manager.servers:
             fingerprint = server_fingerprint(config)
-            if (config.name in project_names
-                    and not is_bundled_server(self.project, config)
-                    and (str(self.project), config.name, fingerprint) not in self.session_grants
-                    and not is_trusted(trust, str(self.project), config.name, fingerprint)):
+            requires_prompt = (
+                config.name in project_names
+                and not is_bundled_server(self.project, config)
+                and (str(self.project), config.name, fingerprint) not in self.session_grants
+                and not is_trusted(trust, str(self.project), config.name, fingerprint)
+            )
+            if requires_prompt:
                 target = (subprocess.list2cmdline([config.command, *config.args])
                           if config.type == "stdio" else config.url)
                 request = PermissionRequest(
@@ -255,10 +275,14 @@ class DesktopMCP:
                     remember_trust(self.trust_path, str(self.project), config.name, fingerprint)
                 elif decision == "allow_session":
                     self.session_grants.add((str(self.project), config.name, fingerprint))
+            else:
+                cached = load_cached_tools(self.project, config, fingerprint, path=self.catalog_path)
+                if cached:
+                    self.manager.register_lazy(config, cached)
             allowed.append(config)
         self.manager.servers = allowed
-        tools = await self.manager.connect_all()
-        for tool in tools:
+        await self.manager.connect_all()
+        for tool in self.manager.tools:
             self.registry.register(tool)
         for name, error in self.manager.errors.items():
             _LOG.warning("MCP server %s failed to connect: %s", name, error)
@@ -267,7 +291,7 @@ class DesktopMCP:
             if not self.manager.tools_of(name):
                 _LOG.warning("MCP server %s connected with no tools", name)
                 self.notify(f"工具服务 {name} 已连接，但没有提供可用工具。")
-        return tools
+        return list(self.manager.tools)
 
     async def close(self):
         await self.manager.close()
@@ -285,9 +309,9 @@ def clear_mcp_summary(host, name: str) -> None:
 
 async def probe_mcp_server(config, cwd) -> tuple[bool, str, str]:
     """Connect one MCP server temporarily and return ``(ok, badge_summary, detail)``."""
-    manager = MCPManager([config], cwd=cwd)
+    manager = MCPManager([config], cwd=cwd, catalog_path=resolve_catalog_path(mcp_trust.DEFAULT_TRUST_PATH))
     try:
-        tools = await manager.connect_one(config)
+        tools = await manager.connect_one(config, force=True)
         if tools:
             names = "、".join(tool.name for tool in tools)
             return (

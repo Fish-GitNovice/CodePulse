@@ -1,19 +1,22 @@
 """Lazy embedded browser, with navigation and a quiet new-page surface."""
 import json
+import logging
 from pathlib import Path
 import re
 
+_LOG = logging.getLogger(__name__)
+
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_icon_spin import spinner_for
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_typography import set_ui_height, text_font, ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_height
 
 PREVIEW_HTTP_CACHE_MAX_BYTES = 16 * 1024 * 1024
 PREVIEW_PERF_GUARD_NAME = "codepulse_preview_perf_guard"
@@ -378,6 +381,33 @@ def install_preview_perf_guard(profile, *, max_pixels: int = PREVIEW_MAX_WEBGL_P
     return True
 
 
+_SHARED_WEB_PROFILES = {}
+
+
+def _clear_shared_web_profiles():
+    _SHARED_WEB_PROFILES.clear()
+
+
+def shared_web_profile(*, loopback_only: bool = False):
+    """Reuse one off-the-record QWebEngineProfile per security tier across preview/browser views."""
+    from PySide6.QtWebEngineCore import QWebEngineProfile
+    from PySide6.QtWidgets import QApplication
+    from shiboken6 import isValid
+
+    profile = _SHARED_WEB_PROFILES.get(loopback_only)
+    if profile is not None and isValid(profile):
+        return profile
+    app = QApplication.instance()
+    profile = QWebEngineProfile(app) if app is not None else QWebEngineProfile()
+    if app is not None and not getattr(shared_web_profile, "_quit_hooked", False):
+        app.aboutToQuit.connect(_clear_shared_web_profiles)
+        shared_web_profile._quit_hooked = True
+    configure_preview_profile(profile)
+    install_preview_perf_guard(profile, loopback_only=loopback_only)
+    _SHARED_WEB_PROFILES[loopback_only] = profile
+    return profile
+
+
 def prewarm_web_engine():
     """预建 Chromium 视图；动画启动在交棒后调用，极简启动卡期间同步调用。
 
@@ -390,11 +420,11 @@ def prewarm_web_engine():
         return
     try:
         from PySide6.QtWebEngineWidgets import QWebEngineView
-        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+        from PySide6.QtWebEngineCore import QWebEnginePage
     except ImportError:
         return
     view = QWebEngineView()
-    profile = QWebEngineProfile()
+    profile = shared_web_profile(loopback_only=True)
     page = QWebEnginePage(profile, view)
     apply_page_security(page)
     view.setPage(page)
@@ -415,11 +445,8 @@ def discard_prewarmed_view():
     global _prewarmed
     if _prewarmed is not None:
         view, _prewarmed = _prewarmed, None
-        profile = getattr(view, '_owned_profile', None)
         if hasattr(view, '_owned_profile'):
             del view._owned_profile
-        if profile is not None:
-            view.destroyed.connect(lambda *_a, p=profile: p.deleteLater())
         view.deleteLater()
 
 
@@ -610,7 +637,7 @@ def _set_page_lifecycle(view, *, active: bool):
                 f"window.__codepulseSetHostPaused && window.__codepulseSetHostPaused({str(not active).lower()});"
             )
     except Exception:
-        pass
+        _LOG.debug("通知预览页暂停状态失败", exc_info=True)
     try:
         from PySide6.QtWebEngineCore import QWebEnginePage
         state_enum = getattr(QWebEnginePage, 'LifecycleState', None)
@@ -620,7 +647,7 @@ def _set_page_lifecycle(view, *, active: bool):
         if page.lifecycleState() != target:
             page.setLifecycleState(target)
     except Exception:
-        pass
+        _LOG.debug("切换预览页生命周期状态失败", exc_info=True)
     _notify_live_media_changed(view)
 
 
@@ -1327,8 +1354,29 @@ img, video, canvas {
 svg {
     max-width: 100% !important;
 }
-svg[viewBox] {
+/* 正文页里的插图按宽高比缩小；画面页（整页一张图）由下面的
+   `.cp-viewport-media` 接管，必须排除，否则 16:9 的插画会被钉在
+   窄高面板的上半屏（页面自己的 height:100% 也压不过 !important）。 */
+svg[viewBox]:not(.cp-viewport-media) {
     height: auto !important;
+}
+/* 画面页：让 SVG 占满视口，留白交给 preserveAspectRatio 居中，
+   而不是按宽度算出一个固定高度贴在顶上。 */
+html.codepulse-viewport-page,
+html.codepulse-viewport-page body {
+    height: 100% !important;
+    min-height: 100% !important;
+}
+.cp-fit-chain {
+    height: 100% !important;
+    min-height: 100% !important;
+}
+svg[viewBox].cp-viewport-media {
+    display: block !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-width: 100% !important;
+    max-height: 100% !important;
 }
 pre, pre code {
     max-width: 100% !important;
@@ -1363,25 +1411,60 @@ def _inject_responsive_fit(page):
     js = f"""
     (() => {{
         if (!document || !document.documentElement || !document.body) return;
+        const html = document.documentElement;
+        const body = document.body;
+        const MEDIA = 'cp-viewport-media';
+        const CHAIN = 'cp-fit-chain';
+        const PAGE = 'codepulse-viewport-page';
         const canvases = Array.from(document.querySelectorAll('canvas'));
         const w = Math.max(window.innerWidth || 0, 1);
         const h = Math.max(window.innerHeight || 0, 1);
         const hasViewportCanvas = canvases.some((c) => {{
             const r = c.getBoundingClientRect();
             return (r.width >= w * 0.5 && r.height >= h * 0.45)
-                || (r.width >= 300 && r.height >= 240 && document.body.children.length <= 6);
+                || (r.width >= 300 && r.height >= 240 && body.children.length <= 6);
         }});
-        const docStyle = getComputedStyle(document.documentElement);
-        const bodyStyle = getComputedStyle(document.body);
+        const docStyle = getComputedStyle(html);
+        const bodyStyle = getComputedStyle(body);
         const lockedViewport = docStyle.overflow === 'hidden'
             || bodyStyle.overflow === 'hidden'
             || bodyStyle.overflowY === 'hidden';
         if (hasViewportCanvas || (canvases.length > 0 && lockedViewport)) return;
+
+        // 画面页 vs 文章页：正文少于一句半话的页面，那张 SVG 就是整页内容，
+        // 该铺满视口；有实质正文的页面里，插图继续按宽高比缩放。
+        const textLength = (body.innerText || '').replace(/\\s+/g, '').length;
+        const svgs = Array.from(document.querySelectorAll('svg[viewBox]'));
+        for (const el of document.querySelectorAll('.' + MEDIA)) el.classList.remove(MEDIA);
+        for (const el of document.querySelectorAll('.' + CHAIN)) el.classList.remove(CHAIN);
+        html.classList.remove(PAGE);
+        let target = null;
+        if (textLength < 240 && svgs.length) {{
+            let best = 0;
+            for (const el of svgs) {{
+                const r = el.getBoundingClientRect();
+                const area = r.width * r.height;
+                if (area > best) {{ best = area; target = el; }}
+            }}
+            if (!target) target = svgs[0];
+        }}
+        if (target) {{
+            target.classList.add(MEDIA);
+            html.classList.add(PAGE);
+            // 只给"没有显式高度"的祖先补 100%，页面自己定过高度的容器不碰。
+            let node = target.parentElement;
+            while (node && node !== body) {{
+                if (getComputedStyle(node).height === 'auto') node.classList.add(CHAIN);
+                node = node.parentElement;
+            }}
+            if (getComputedStyle(body).height === 'auto') body.classList.add(CHAIN);
+        }}
+
         let style = document.getElementById('codepulse-responsive-fit');
         if (!style) {{
             style = document.createElement('style');
             style.id = 'codepulse-responsive-fit';
-            (document.head || document.documentElement).appendChild(style);
+            (document.head || html).appendChild(style);
         }}
         style.textContent = {json.dumps(_RESPONSIVE_HTML_FIT_CSS)};
     }})();
@@ -1391,6 +1474,95 @@ def _inject_responsive_fit(page):
         page.runJavaScript(js, QWebEngineScript.ScriptWorldId.ApplicationWorld)
     except Exception:
         page.runJavaScript(js)
+
+
+_WEB_ZOOM_MIN = 0.25
+_WEB_ZOOM_MAX = 3.0
+_WEB_ZOOM_STEP = 0.1
+
+
+def _set_web_zoom(view, factor: float) -> float:
+    """Clamp and apply a Chromium view zoom factor."""
+    if view is None:
+        return 1.0
+    target = round(max(_WEB_ZOOM_MIN, min(_WEB_ZOOM_MAX, float(factor))), 2)
+    view.setZoomFactor(target)
+    return float(view.zoomFactor())
+
+
+def _step_web_zoom(view, delta: float) -> float:
+    """Adjust a Chromium view zoom factor relative to its current level."""
+    if view is None:
+        return 1.0
+    return _set_web_zoom(view, view.zoomFactor() + delta)
+
+
+def _install_web_zoom_shortcuts(widget, zoom_in, zoom_out, reset_zoom):
+    """Bind standard Ctrl+0 / Ctrl+= / Ctrl+- zoom shortcuts scoped to *widget*."""
+    for sequence, callback in (
+        ('Ctrl+0', reset_zoom),
+        ('Ctrl+=', zoom_in),
+        ('Ctrl++', zoom_in),
+        ('Ctrl+-', zoom_out),
+    ):
+        shortcut = QShortcut(QKeySequence(sequence), widget, activated=callback)
+        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+
+
+class _PinnedWebZoom(QObject):
+    """把 Chromium 的倍率钉在"显式设定"的值上，滚轮改不动它。
+
+    Chromium 内建 Ctrl+滚轮缩放：它按页面 CSS 像素整体放大，于是撑满容器的
+    媒体（`<video>`、`width:100%` 的画面）尺寸基本不变，只有按钮、滑块、文字
+    这些固定像素的部件变大——看到的就是"只有组件被放大"。它还没有倍率读数也
+    没有复位入口，换个文件还停在那个倍率上。缩放只保留 zoom_in / zoom_out /
+    reset_zoom 三个显式入口，其它来源的倍率变化一律收回。
+
+    `page.zoomFactorChanged` 是唯一可靠的判据：视图级和页面级缩放都会触发它，
+    而真实的滚轮事件在 QtWebEngine 里落到渲染委托上，事件过滤器未必收得到。
+    """
+
+    def __init__(self, view, parent=None):
+        super().__init__(parent)
+        self.view = view
+        self.target = 1.0
+        self._applying = False
+        page = view.page() if view is not None else None
+        if page is not None:
+            page.zoomFactorChanged.connect(self._on_changed)
+
+    def set(self, factor) -> float:
+        """显式设定倍率（夹在允许区间内，两位小数）。"""
+        self.target = round(max(_WEB_ZOOM_MIN, min(_WEB_ZOOM_MAX, float(factor))), 2)
+        self._apply()
+        return self.target
+
+    def step(self, delta) -> float:
+        return self.set(self.target + float(delta))
+
+    def reset(self) -> float:
+        return self.set(1.0)
+
+    def sync(self) -> float:
+        """页面提交后把倍率收回 target：Chromium 可能恢复按来源缓存的旧倍率。"""
+        self._apply()
+        return self.target
+
+    def _apply(self):
+        if self.view is None or self._applying:
+            return
+        self._applying = True
+        try:
+            if abs(float(self.view.zoomFactor()) - self.target) > 1e-6:
+                self.view.setZoomFactor(self.target)
+        finally:
+            self._applying = False
+
+    def _on_changed(self, factor):
+        if self._applying or abs(float(factor) - self.target) <= 1e-6:
+            return
+        # 不是显式入口设的倍率：滚轮缩放或按来源缓存的旧值，立刻收回。
+        self._apply()
 
 
 class HtmlPreview(QWidget):
@@ -1413,6 +1585,13 @@ class HtmlPreview(QWidget):
         self.path = None
         self._requested = QUrl()
         self._unloaded = False
+        self._zoom = None
+        self._wheel_guest = None
+        self._loading_cover = LiveResizeFrame(self)
+        self._loading_cover_timer = QTimer(self)
+        self._loading_cover_timer.setSingleShot(True)
+        self._loading_cover_timer.setInterval(500)
+        self._loading_cover_timer.timeout.connect(self._hide_loading_cover)
         self.freeze = ChromiumFreeze(self, lambda: self.view)
         self._web_resize = _DeferredWebResize(
             self,
@@ -1434,46 +1613,117 @@ class HtmlPreview(QWidget):
                                        ' padding:24px; font-size:13px; }')
         self.hint.hide()
         layout.addWidget(self.hint, 1)
+        _install_web_zoom_shortcuts(self, self.zoom_in, self.zoom_out, self.reset_zoom)
 
     def _sync_view_geometry(self):
+        target = self.rect()
         if self.view is not None and not self._web_resize.holding:
-            target = self.rect()
             if self.view.geometry() != target:
                 self.view.setGeometry(target)
+        if self._loading_cover.isVisible() and self._loading_cover.geometry() != target:
+            self._loading_cover.setGeometry(target)
+            self._loading_cover.raise_()
+
+    def _show_loading_cover(self):
+        self._loading_cover.setGeometry(self.rect())
+        self._loading_cover.show()
+        self._loading_cover.raise_()
+        self._loading_cover_timer.start()
+
+    def _hide_loading_cover(self):
+        self._loading_cover_timer.stop()
+        if self._loading_cover.isVisible():
+            self._loading_cover.hide()
 
     def _ensure_view(self):
         if self.view is not None:
             return self.view
         try:
             from PySide6.QtWebEngineWidgets import QWebEngineView
-            from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+            from PySide6.QtWebEngineCore import QWebEnginePage
         except ImportError:
             self._message('浏览器组件未安装，无法渲染此页面；可切到「代码」查看源码。')
             return None
         view = QWebEngineView(self)
-        self.profile = QWebEngineProfile(self)
-        configure_preview_profile(self.profile)
-        install_preview_perf_guard(self.profile)
+        self.profile = shared_web_profile(loopback_only=False)
         page = QWebEnginePage(self.profile, view)
         apply_page_security(page)
         configure_preview_page_settings(page)
         view.setPage(page)
+        view.setZoomFactor(1.0)
         # 必须先撤掉委托的不透明声明并锁定清屏底色，否则父控件铺底或 RHI 重建会漏出桌面。
         release_opaque_backdrop(view, theme.token_color('canvas'))
         view.loadFinished.connect(self._load_finished)
+        view.installEventFilter(self)
+        self._zoom = _PinnedWebZoom(view, self)
         self.view = view
         self._sync_view_geometry()
         self.sync_theme()
         self._sync_backdrop()
         return view
 
+    def zoom_factor(self) -> float:
+        """Return the active Chromium view zoom factor (1.0 when uninitialized)."""
+        if self._zoom is not None:
+            return float(self._zoom.target)
+        return float(self.view.zoomFactor()) if self.view is not None else 1.0
+
+    def set_zoom_factor(self, factor: float) -> float:
+        """Set a clamped zoom factor on the Chromium HTML preview."""
+        if self._zoom is not None:
+            return self._zoom.set(factor)
+        return _set_web_zoom(self.view, factor)
+
+    def zoom_in(self) -> float:
+        """Zoom the HTML preview in by one step."""
+        if self._zoom is not None:
+            return self._zoom.step(_WEB_ZOOM_STEP)
+        return _step_web_zoom(self.view, _WEB_ZOOM_STEP)
+
+    def zoom_out(self) -> float:
+        """Zoom the HTML preview out by one step."""
+        if self._zoom is not None:
+            return self._zoom.step(-_WEB_ZOOM_STEP)
+        return _step_web_zoom(self.view, -_WEB_ZOOM_STEP)
+
+    def reset_zoom(self) -> float:
+        """Reset the HTML preview zoom factor to 100%."""
+        if self._zoom is not None:
+            return self._zoom.reset()
+        return _set_web_zoom(self.view, 1.0)
+
     def load(self, path):
         """把文件交给 Chromium；同一视图复用，切文件只是换地址。"""
-        self.path = Path(path)
+        target_path = Path(path)
+        prev_path = self.path
+        was_unloaded = self._unloaded
+        self.path = target_path
         self._unloaded = False
         view = self._ensure_view()
         if view is None:
             return False
+        if (not was_unloaded and prev_path == target_path
+                and self._requested.isValid() and view.url() == self._requested):
+            self.hint.hide()
+            self._sync_view_geometry()
+            view.show()
+            _set_page_lifecycle(view, active=True)
+            self._sync_backdrop()
+            _notify_live_media_changed(self)
+            return True
+        if was_unloaded or prev_path != target_path:
+            # Shared QWebEngineProfile caches per-origin zoom across local previews;
+            # reset to 100% when opening or switching files so prior Ctrl+wheel zooms do not stick.
+            if self._zoom is not None:
+                self._zoom.reset()
+            else:
+                view.setZoomFactor(1.0)
+        if (not was_unloaded and prev_path is not None and prev_path != target_path
+                and view.isVisible()):
+            # 切换不同 HTML 文件时先用画布底色盖住上一页，防止新页提交首帧前闪出旧页面。
+            self._show_loading_cover()
+        else:
+            self._hide_loading_cover()
         self._requested = self.page_url(self.path, root=getattr(self, 'root', None))
         # 静态服务起不来时才走 file://：这类页面不给脚本执行权，避免它读本机
         # 其它文件再拼进 `<img src=https://…>` 外发。纯 HTML/CSS 照旧可见。
@@ -1547,6 +1797,7 @@ class HtmlPreview(QWidget):
     def stop(self, *, freeze: bool = False):
         """离开标签页时停掉页面里的动画循环，别让它在后台继续烧 CPU。"""
         self._web_resize.cancel()
+        self._hide_loading_cover()
         if self.view is not None:
             self.view.stop()
             if freeze or not self.isVisible():
@@ -1555,6 +1806,7 @@ class HtmlPreview(QWidget):
     def unload(self):
         """Release active WebGL/DOM GPU buffers and renderer heap when HTML tab closes."""
         self._web_resize.cancel()
+        self._hide_loading_cover()
         self.path = None
         self._requested = QUrl()
         self._unloaded = True
@@ -1564,7 +1816,7 @@ class HtmlPreview(QWidget):
                 if self.profile is not None and hasattr(self.profile, 'clearAllVisitedLinks'):
                     self.profile.clearAllVisitedLinks()
             except Exception:
-                pass
+                _LOG.debug("清理预览浏览器历史链接失败", exc_info=True)
             if self.view.url() != QUrl('about:blank'):
                 self.view.setUrl(QUrl('about:blank'))
             _set_page_lifecycle(self.view, active=False)
@@ -1606,6 +1858,7 @@ class HtmlPreview(QWidget):
 
     def hideEvent(self, event):
         self._web_resize.cancel()
+        self._hide_loading_cover()
         if self.view is not None:
             _set_page_lifecycle(self.view, active=False)
         super().hideEvent(event)
@@ -1636,12 +1889,15 @@ class HtmlPreview(QWidget):
         return self.view
 
     def sync_theme(self):
+        if self._loading_cover.isVisible():
+            self._loading_cover.update()
         if self.view is not None:
             canvas = theme.token_color('canvas')
             self.view.page().setBackgroundColor(canvas)
             sync_backdrop_color(self.view, canvas)
 
     def _message(self, text):
+        self._hide_loading_cover()
         self.hint.setText(text)
         self.hint.show()
         if self.view is not None:
@@ -1649,13 +1905,41 @@ class HtmlPreview(QWidget):
         # 提示页要保持工作台的壁纸玻璃：撤掉实心底。
         self._sync_backdrop()
 
+    def eventFilter(self, watched, event):
+        view = self.view
+        if (view is not None
+                and (watched is view or watched is view.focusProxy())
+                and event.type() == QEvent.Type.Wheel
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            # 预览是成品视图：尺寸只由面板宽度决定，缩放只走 zoom_in / zoom_out /
+            # reset_zoom 三个显式入口（菜单与 Ctrl+= / Ctrl+- / Ctrl+0）。
+            # Chromium 内建 Ctrl+滚轮是整页缩放：撑满容器的媒体尺寸不变、只有控件
+            # 变大，也没有倍率读数与复位入口。真正的滚轮落在 view 的 focusProxy
+            # （渲染委托）上，两个都要接住；接不住时由 _PinnedWebZoom 按
+            # page.zoomFactorChanged 收回倍率。不要往页面里注入 wheel 监听器：
+            # 那会把页面自己的 Ctrl+滚轮手势一并吞掉，页面行为不该由预览框架改写。
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
+
     def _load_finished(self, ok):
         if ok:
             if (self.view is not None and not getattr(self, '_unloaded', False)
                     and self.view.url().toString() != 'about:blank'):
+                # 渲染委托是在加载过程中才建出来的，滚轮事件直接落在它上面。
+                proxy = self.view.focusProxy()
+                if proxy is not None and proxy is not getattr(self, '_wheel_guest', None):
+                    self._wheel_guest = proxy
+                    proxy.installEventFilter(self)
                 _inject_responsive_fit(self.view.page())
+                # 页面提交后 Chromium 可能恢复按来源缓存的倍率：收回显式设定值。
+                if self._zoom is not None:
+                    self._zoom.sync()
+                if self._loading_cover.isVisible():
+                    QTimer.singleShot(16, self, self._hide_loading_cover)
             return
         if self.view is None or not self.isVisible():
+            self._hide_loading_cover()
             return
         # 被新的 load() 顶掉时 Chromium 也会发一次失败；此时地址已经是新页面、
         # 或者新页面正在加载，都不是"渲染失败"，别弹假的错误。
@@ -1712,6 +1996,7 @@ class WorkspaceBrowser(QWidget):
         self.owner = owner
         self.root = Path(owner.host.project)
         self.view = None
+        self._zoom = None
         self._loading = False
         self._load_failed = False
         self._entry_url = None
@@ -1801,6 +2086,12 @@ class WorkspaceBrowser(QWidget):
                                    ('Alt+Right', self.forward), ('Ctrl+R', self.reload)]:
             shortcut = QShortcut(QKeySequence(sequence), self, activated=callback)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        _install_web_zoom_shortcuts(
+            self,
+            lambda: self.zoom_web(_WEB_ZOOM_STEP),
+            lambda: self.zoom_web(-_WEB_ZOOM_STEP),
+            lambda: self.zoom_web(None),
+        )
         self.sync_theme()
         # Adopt the startup view while its final top-level window is still
         # hidden. Reparenting it on the first click can rebuild its compositor
@@ -1811,6 +2102,17 @@ class WorkspaceBrowser(QWidget):
     def _sync_backdrop(self, *_):
         """网页页在前面时把 pages 变成实心底；空状态页保持工作台的壁纸玻璃。"""
         self.pages.set_solid(self.view is not None and self.pages.currentWidget() is self.view)
+
+    def zoom_web(self, delta):
+        """显式缩放网页页：delta 为步进，None 表示回到 100%。
+
+        滚轮不改倍率（见 `_PinnedWebZoom`），只留 Ctrl+= / Ctrl+- / Ctrl+0。
+        """
+        if self._zoom is not None:
+            return self._zoom.reset() if delta is None else self._zoom.step(delta)
+        if self.view is None:
+            return 1.0
+        return _set_web_zoom(self.view, 1.0) if delta is None else _step_web_zoom(self.view, delta)
 
     def begin_live_resize(self):
         """分隔条拖动开始：冻住网页画面并延后每帧 RHI 纹理重建。"""
@@ -1886,18 +2188,17 @@ class WorkspaceBrowser(QWidget):
             if hasattr(view, '_owned_profile'):
                 del view._owned_profile
             view.setParent(self)
-            self.profile.setParent(self)
         else:
             try:
                 from PySide6.QtWebEngineWidgets import QWebEngineView
-                from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+                from PySide6.QtWebEngineCore import QWebEnginePage
             except ImportError:
                 self.hint.setText('浏览器组件未安装，请安装项目依赖后重启。')
                 self.hint.show()
                 return False
             self.view = QWebEngineView(self)
-            # A private profile isolates conversation browsing from system cookies.
-            self.profile = QWebEngineProfile(self)
+            # Reuse the shared off-the-record loopback browser profile cleanly across tabs.
+            self.profile = shared_web_profile(loopback_only=True)
             page = QWebEnginePage(self.profile, self.view)
             apply_page_security(page)
             self.view.setPage(page)
@@ -1918,6 +2219,7 @@ class WorkspaceBrowser(QWidget):
         self.view.loadProgress.connect(self.progress.setValue)
         self.view.loadFinished.connect(self._load_finished)
         self.view.page().loadingChanged.connect(self._preview_loading_changed)
+        self._zoom = _PinnedWebZoom(self.view, self)
         self.pages.addWidget(self.view)
         self.sync_theme()
         self._sync_backdrop()
@@ -2165,6 +2467,9 @@ class WorkspaceBrowser(QWidget):
             spinner.start(lambda: not self._loading)
 
     def _download(self, download):
+        page = download.page() if hasattr(download, 'page') else None
+        if page is not None and (self.view is None or page is not self.view.page()):
+            return
         target, _ = QFileDialog.getSaveFileName(self, '保存下载文件', download.suggestedFileName())
         if target:
             download.setDownloadDirectory(str(Path(target).parent))
@@ -2190,9 +2495,9 @@ class WorkspaceBrowser(QWidget):
         menu.addSeparator()
         menu.addAction('打开本地文件…', self.choose_file)
         if self.view is not None:
-            menu.addAction('放大', lambda: self.view.setZoomFactor(min(3, self.view.zoomFactor() + .1)))
-            menu.addAction('缩小', lambda: self.view.setZoomFactor(max(.25, self.view.zoomFactor() - .1)))
-            menu.addAction('重置缩放', lambda: self.view.setZoomFactor(1))
+            menu.addAction('放大', lambda: _step_web_zoom(self.view, _WEB_ZOOM_STEP))
+            menu.addAction('缩小', lambda: _step_web_zoom(self.view, -_WEB_ZOOM_STEP))
+            menu.addAction('重置缩放', lambda: _set_web_zoom(self.view, 1.0))
         menu.exec(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
 
     def choose_file(self):

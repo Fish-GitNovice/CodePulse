@@ -6,7 +6,7 @@ import threading
 
 from PySide6.QtCore import QObject, QRectF, Qt, Signal, QTimer
 from PySide6.QtGui import QFontMetrics, QPainter
-from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout
+from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.account import describe_error, masked_phone
@@ -59,15 +59,15 @@ class ProfileRequests(QObject):
         self.completed.emit()
 
 
-class ProfileAvatar(QPushButton):
-    def __init__(self, value="", *, size=40, parent=None, editable=False):
-        super().__init__(parent)
+class _AvatarSurfaceMixin:
+    """Shared avatar rendering surface for display badges and clickable avatar pickers."""
+
+    def _init_avatar(self, value="", *, size=40, editable=False):
         self.value, self.editable = value, editable
         self.setFixedSize(ui_px(size), ui_px(size))
         self.setAccessibleName("修改头像" if editable else "头像")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if editable else Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor if editable else Qt.CursorShape.ArrowCursor)
-        self.setAutoDefault(False)
 
     def set_value(self, value):
         self.value = value
@@ -93,6 +93,21 @@ class ProfileAvatar(QPushButton):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(theme.border_pen("focus"))
                 painter.drawEllipse(theme.inside_stroke_rect(painter, rect))
+
+
+class ProfileBadge(_AvatarSurfaceMixin, QWidget):
+    """Display-only circular avatar used on summary account cards."""
+
+    def __init__(self, value="", *, size=40, parent=None):
+        super().__init__(parent)
+        self._init_avatar(value, size=size, editable=False)
+
+
+class ProfileAvatar(_AvatarSurfaceMixin, QPushButton):
+    def __init__(self, value="", *, size=40, parent=None, editable=False):
+        super().__init__(parent)
+        self._init_avatar(value, size=size, editable=editable)
+        self.setAutoDefault(False)
 
 
 class ElidedLabel(QLabel):
@@ -132,7 +147,7 @@ class ProfileCard(QFrame):
         row = QHBoxLayout(self)
         row.setContentsMargins(ui_px(18), ui_px(16), ui_px(18), ui_px(16))
         row.setSpacing(ui_px(12))
-        self.avatar = ProfileAvatar(account.avatar_url, parent=self)
+        self.avatar = ProfileBadge(account.avatar_url, parent=self)
         row.addWidget(self.avatar)
         identity = QVBoxLayout()
         identity.setSpacing(ui_px(4))
@@ -346,7 +361,7 @@ def build_profile_page(page, window, *, section, option, note, actions=None):
         row = QHBoxLayout(card)
         row.setContentsMargins(ui_px(18), ui_px(16), ui_px(18), ui_px(16))
         row.setSpacing(ui_px(12))
-        row.addWidget(ProfileAvatar("", parent=card))
+        row.addWidget(ProfileBadge("", parent=card))
         identity = QVBoxLayout()
         identity.setSpacing(ui_px(4))
         title = _label("未登录", "color:@ink; font-size:14px; font-weight:500;", card, elide=True)

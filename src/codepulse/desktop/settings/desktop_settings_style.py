@@ -459,7 +459,6 @@ def stylesheet(p):
     QPushButton#mcpAddSave:hover { background:@sub; border-color:@sub; }
     QPushButton#mcpAddSave:pressed { background:@muted; border-color:@muted; }
     """
-    from pathlib import Path
     from codepulse.font_catalog import UI_FONT_STACK_CSS
     from codepulse.desktop import ASSETS
     assets = ASSETS

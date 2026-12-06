@@ -1,21 +1,21 @@
-"""Explicit acknowledgement before enabling full access from the composer."""
+"""Compact confirmation dialog before enabling full access from the composer."""
+from __future__ import annotations
+
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
 from codepulse.glass.dialog import GlassDialog, ModalScrim, responsive_dialog_width, visible_dialog_area
 from codepulse.glass.surface import ASSETS_DIR, permission_icon
 
+DIALOG_WIDTH = 460
+
 
 class FullAccessDialog(GlassDialog):
-    """「确认允许完全访问」弹窗：勾选免责声明后才放行。
+    """「确认允许完全访问？」极简紧凑确认窗。"""
 
-    面与边不自己画，交给 `GlassDialog.paintEvent`（走 `theme.paint_surface`）：
-    线宽恒为 1 个物理像素、整格压在形状内侧，缩放下不会被抗锯齿摊成 1.5 根。
-    """
-
-    corner_radius = 24
+    corner_radius = 20
     native_border = False
 
     def __init__(self, parent):
@@ -28,15 +28,21 @@ class FullAccessDialog(GlassDialog):
         self.finished.connect(self._release_scrim)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(16)
-        heading = QHBoxLayout()
-        heading.setSpacing(12)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(0)
+
+        # ── Header ────────────────────────────────────────────────────
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(12)
+
         warning_badge = QFrame()
+        warning_badge.setObjectName("fullAccessWarningBadge")
         warning_badge.setFixedSize(36, 36)
         theme.style_widget(
             warning_badge,
-            "QFrame { background:rgba(223, 52, 75, 0.14); border:1px solid rgba(223, 52, 75, 0.25); border-radius:10px; }",
+            "QFrame#fullAccessWarningBadge { background:rgba(223, 52, 75, 0.14);"
+            " border:1px solid rgba(223, 52, 75, 0.25); border-radius:10px; }",
         )
         badge_layout = QHBoxLayout(warning_badge)
         badge_layout.setContentsMargins(0, 0, 0, 0)
@@ -44,114 +50,96 @@ class FullAccessDialog(GlassDialog):
         warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
         warning.setPixmap(permission_icon("permission-warning", "#e5485d", 20, self.devicePixelRatioF()))
         badge_layout.addWidget(warning)
-        heading.addWidget(warning_badge)
-        title = self._label("确认允许完全访问？", 17)
-        theme.style_widget(title,
-            "color:@ink; font-size:17px; font-weight:700; background:transparent; border:none;")
-        heading.addWidget(title)
-        heading.addStretch()
+        header.addWidget(warning_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        title = self._label("确认允许完全访问？", 17, "ink", weight=700)
+        header.addWidget(title, 1, Qt.AlignmentFlag.AlignVCenter)
+
         self.close_button = QPushButton("×")
         self.close_button.setAccessibleName("关闭")
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_button.setFixedSize(ui_px(28), ui_px(28))
-        theme.style_widget(self.close_button,
-            "QPushButton { background:transparent; border:none; border-radius:8px; color:@muted; font-size:20px; padding:0; }"
-            "QPushButton:hover { background:@hover; color:@ink; }")
-        self.close_button.clicked.connect(self.reject)
-        heading.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(heading)
-
-        body = QVBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(16)
-        body.addWidget(self._label(
-            "开启完全访问后，将减少确认步骤并直接操作您的电脑；获准的命令以当前系统账号运行，不是系统级隔离。"
-            "请谨慎操作，包括以下内容：", 13, "ink_soft"))
-        capabilities = QFrame()
-        capabilities.setObjectName("fullAccessCapabilities")
-        theme.style_widget(capabilities,
-            "QFrame#fullAccessCapabilities { background:@field; border:1px solid @border; border-radius:14px; }")
-        rows = QVBoxLayout(capabilities)
-        rows.setContentsMargins(16, 14, 16, 14)
-        rows.setSpacing(12)
-        from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
-        items = (
-            ("folder", "文件操作", "读取、创建、修改、上传或删除此计算机任意位置的文件"),
-            ("terminal", "终端命令", "运行命令、安装软件和更改系统设置"),
-            ("browser", "访问互联网", "访问网站、发送数据并使用已启用的连接器"),
+        self.close_button.setFixedSize(ui_px(26), ui_px(26))
+        theme.style_widget(
+            self.close_button,
+            "QPushButton { background:transparent; border:none; border-radius:8px;"
+            " color:@muted; font-size:19px; padding:0; }"
+            "QPushButton:hover { background:@hover; color:@ink; }",
         )
-        for idx, (kind, name, description) in enumerate(items):
-            if idx > 0:
-                divider = QFrame()
-                divider.setFixedHeight(1)
-                theme.style_widget(divider, "background:@border; border:none;")
-                rows.addWidget(divider)
-            row = QHBoxLayout()
-            row.setSpacing(12)
-            icon_box = QFrame()
-            icon_box.setFixedSize(32, 32)
-            theme.style_widget(
-                icon_box,
-                "QFrame { background:@sheet; border:1px solid @border; border-radius:8px; }",
-            )
-            icon_box_layout = QHBoxLayout(icon_box)
-            icon_box_layout.setContentsMargins(0, 0, 0, 0)
-            icon = QLabel()
-            icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            icon.setPixmap(icon_pixmap(kind, theme.token("ink_soft"), self.devicePixelRatioF(), 16))
-            icon_box_layout.addWidget(icon)
-            row.addWidget(icon_box, 0, Qt.AlignmentFlag.AlignVCenter)
-            text = QVBoxLayout()
-            text.setSpacing(3)
-            name_label = self._label(name, 14)
-            theme.style_widget(name_label, "color:@ink; font-size:14px; font-weight:600; background:transparent; border:none;")
-            text.addWidget(name_label)
-            text.addWidget(self._label(description, 12, "muted"))
-            row.addLayout(text, 1)
-            rows.addLayout(row)
-        body.addWidget(capabilities)
+        self.close_button.clicked.connect(self.reject)
+        header.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(header)
+        layout.addSpacing(14)
 
-        self.acknowledgement = QCheckBox("我已了解风险，并对自己的数据安全负责")
+        # ── Concise Body Copy ─────────────────────────────────────────
+        body = self._label(
+            "开启完全访问后，将减少确认步骤并直接在本机读写文件、执行终端命令及访问互联网；"
+            "命令以当前系统账号运行，非系统级隔离。仅建议在信任当前任务时开启。",
+            13,
+            "ink_soft",
+        )
+        layout.addWidget(body)
+        layout.addSpacing(16)
+
+        divider = QFrame(self)
+        divider.setFixedHeight(1)
+        theme.style_widget(divider, "background:@divider; border:none;")
+        layout.addWidget(divider)
+        layout.addSpacing(14)
+
+        # ── Consent Checkbox ──────────────────────────────────────────
+        self.acknowledgement = QCheckBox("我已了解风险，并愿意继续")
         self.acknowledgement.setCursor(Qt.CursorShape.PointingHandCursor)
         self.acknowledgement.setFont(control_font(13))
-        theme.style_widget(self.acknowledgement,
-            "QCheckBox { color:@ink; font-size:13px; font-weight:400; spacing:10px; background:transparent; padding:2px 0; }"
-            "QCheckBox::indicator { width:17px; height:17px; background:@sheet; border:1.5px solid @border_strong; border-radius:5px; }"
-            "QCheckBox::indicator:hover { border-color:#e5485d; }"
+        theme.style_widget(
+            self.acknowledgement,
+            "QCheckBox { color:@ink; font-size:13px; font-weight:500; spacing:9px; background:transparent; padding:2px 0; }"
+            "QCheckBox::indicator { width:16px; height:16px; background:@sheet; border:1.5px solid @border_strong; border-radius:4px; }"
+            "QCheckBox::indicator:hover { border-color:#df4052; }"
             "QCheckBox::indicator:checked { background:#df4052; border:1.5px solid #df4052;"
-            f' image:url("{(ASSETS_DIR / "field-check.svg").as_posix()}"); }}')
-        body.addWidget(self.acknowledgement)
+            f' image:url("{(ASSETS_DIR / "field-check.svg").as_posix()}"); }}',
+        )
+        layout.addWidget(self.acknowledgement, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addSpacing(18)
+
+        # ── Footer Actions ────────────────────────────────────────────
         actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(10)
-        actions.addStretch()
+        actions.addStretch(1)
+
         self.cancel_button = QPushButton("取消")
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_button.setMinimumSize(76, 36)
-        theme.style_widget(self.cancel_button,
-            "QPushButton { background:transparent; color:@ink; font-size:13px; font-weight:500; border:1px solid @border; border-radius:10px; padding:0 16px; }"
-            "QPushButton:hover { background:@hover; }")
+        self.cancel_button.setMinimumSize(78, 36)
+        theme.style_widget(
+            self.cancel_button,
+            "QPushButton { background:transparent; color:@ink; font-size:13px; font-weight:500;"
+            " border:1px solid @border_strong; border-radius:10px; padding:0 18px; }"
+            "QPushButton:hover { background:@hover; }",
+        )
         self.cancel_button.clicked.connect(self.reject)
         actions.addWidget(self.cancel_button)
+
         self.allow_button = QPushButton("允许完全访问")
         self.allow_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.allow_button.setMinimumHeight(36)
         self.allow_button.setEnabled(False)
-        theme.style_widget(self.allow_button,
-            "QPushButton { background:#df4052; color:#ffffff; font-size:13px; font-weight:500; border:none; border-radius:10px; padding:0 18px; }"
+        theme.style_widget(
+            self.allow_button,
+            "QPushButton { background:#df4052; color:#ffffff; font-size:13px; font-weight:500;"
+            " border:none; border-radius:10px; padding:0 20px; }"
             "QPushButton:hover { background:#e84c5e; }"
-            "QPushButton:disabled { background:rgba(223, 64, 82, 0.35); color:rgba(255, 255, 255, 0.55); }")
+            "QPushButton:disabled { background:rgba(223, 64, 82, 0.35); color:rgba(255, 255, 255, 0.55); }",
+        )
         self.allow_button.clicked.connect(self.accept)
         self.acknowledgement.toggled.connect(self.allow_button.setEnabled)
         actions.addWidget(self.allow_button)
-        body.addLayout(actions)
-        layout.addLayout(body)
+        layout.addLayout(actions)
+
         self.refresh_typography()
 
     def refresh_typography(self):
         self.close_button.setFixedSize(ui_px(26), ui_px(26))
         self._fit_typography()
-        # Qt commits stylesheet size hints on the next layout request. Refit
-        # once after that commit so shrinking also removes the previous height.
         QTimer.singleShot(0, self, self._fit_typography)
 
     def _apply_responsive_geometry(self, *, center: bool = False):
@@ -162,20 +150,21 @@ class FullAccessDialog(GlassDialog):
                 self.move(area.center() - self.rect().center())
 
     def _fit_typography(self):
-        width = responsive_dialog_width(self, ui_px(520), min_floor=ui_px(260))
+        width = responsive_dialog_width(self, ui_px(DIALOG_WIDTH), min_floor=ui_px(280))
         self.layout().invalidate()
         self.layout().activate()
         self.setFixedWidth(width)
-        # Wrapped labels need a height measured at the final width. adjustSize()
-        # can retain the previous wider size hint when the live scale shrinks.
         self.resize(width, self.layout().totalHeightForWidth(width))
 
-    def _label(self, text, size, color="ink"):
+    def _label(self, text: str, size: int, color: str = "ink", *, weight: int = 400) -> QLabel:
         label = QLabel(text)
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
         label.setFont(control_font(size))
-        theme.style_widget(label, f"color:@{color}; font-size:{size}px; font-weight:400; background:transparent; border:none;")
+        theme.style_widget(
+            label,
+            f"color:@{color}; font-size:{size}px; font-weight:{weight}; background:transparent; border:none;",
+        )
         return label
 
     def accept(self):
@@ -189,7 +178,7 @@ class FullAccessDialog(GlassDialog):
         super().showEvent(event)
         area = visible_dialog_area(self)
         if area is not None:
-            self.move(area.center()-self.rect().center())
+            self.move(area.center() - self.rect().center())
         self.cancel_button.setFocus(Qt.FocusReason.PopupFocusReason)
 
     def _release_scrim(self, *_):

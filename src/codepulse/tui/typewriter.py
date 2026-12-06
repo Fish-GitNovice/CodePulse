@@ -63,6 +63,11 @@ class TypingReply:
         self._last_at = time.monotonic()
         self._credit = 0.0
         self._final = None
+        self._cached_key: tuple[int, bool, bool] | None = None
+        self._cached_renderable = None
+        self._cached_text_vis = 0
+        self._cached_body: Text | None = None
+        self._grid_table = None
         # instant：关闭流式动画。文本仍然完整保存在 ``text`` 里，只是不再逐字
         # 揭示——收到多少就显示多少，行为与"关掉打字机效果"的预期一致。
         self.characters_per_second = (
@@ -119,16 +124,33 @@ class TypingReply:
                 self._final = assistant_block(self.text)
             yield self._final
             return
+        key = (self.visible, self.cursor, self.finished)
+        if self._cached_key == key and self._cached_renderable is not None:
+            yield self._cached_renderable
+            return
         # Same two-column geometry as assistant_block. The cursor is styled
         # separately and never enters the received text or saved conversation.
         from rich.table import Table
 
-        body = Text(self.text[:self.visible])
+        if self._cached_body is None or self.visible < self._cached_text_vis:
+            self._cached_body = Text(self.text[:self.visible])
+            self._cached_text_vis = self.visible
+        elif self.visible > self._cached_text_vis:
+            self._cached_body.append(self.text[self._cached_text_vis:self.visible])
+            self._cached_text_vis = self.visible
+        body = self._cached_body.copy()
         body.append("▍" if self.cursor else " ", style=DIM)
-        block = Table.grid(padding=(0, 0))
-        block.add_column(width=2, no_wrap=True)
-        block.add_column(ratio=1, overflow="fold")
-        block.add_row(Text(""), body)
+        block = self._grid_table
+        if block is None:
+            block = Table.grid(padding=(0, 0))
+            block.add_column(width=2, no_wrap=True)
+            block.add_column(ratio=1, overflow="fold")
+            block.add_row(Text(""), body)
+            self._grid_table = block
+        else:
+            block.columns[1]._cells[0] = body
+        self._cached_key = key
+        self._cached_renderable = block
         yield block
 
 
@@ -150,8 +172,31 @@ class TypingText(TypingReply):
             self.append(content.plain)
 
     def __rich_console__(self, console, options):
+        key = (self.visible, self.cursor, self.finished)
+        if self._cached_key == key and self._cached_renderable is not None:
+            yield self._cached_renderable
+            return
         if self.thinking:
-            body = thinking_block(self.text[:self.visible])
+            if (self._cached_body is None or self.visible < self._cached_text_vis
+                    or self._cached_text_vis == 0 or not self.text[:self._cached_text_vis].strip()):
+                self._cached_body = thinking_block(self.text[:self.visible])
+                self._cached_text_vis = self.visible
+            elif self.visible > self._cached_text_vis:
+                delta = self.text[self._cached_text_vis:self.visible]
+                if not delta.strip() or delta.endswith(("\r", "\n", " ", "\t")):
+                    self._cached_body = thinking_block(self.text[:self.visible])
+                else:
+                    body_text = self._cached_body
+                    if body_text.plain.endswith("\n"):
+                        body_text = body_text[:-1]
+                    indented = delta.replace("\n", "\n  ")
+                    if indented.startswith("\n"):
+                        body_text.append(indented + "\n", style=DIM)
+                    else:
+                        body_text.append(indented + "\n", style=DIM)
+                    self._cached_body = body_text
+                self._cached_text_vis = self.visible
+            body = self._cached_body.copy()
             if not self.finished:
                 body = body[:-1] if body.plain.endswith("\n") else Text("  ※ 思考过程\n  ", style=DIM)
                 body.append("▍" if self.cursor else " ", style=DIM)
@@ -160,4 +205,6 @@ class TypingText(TypingReply):
             body = self.content[:self.visible]
             if not self.finished:
                 body.append("▍" if self.cursor else " ", style=DIM)
+        self._cached_key = key
+        self._cached_renderable = body
         yield body

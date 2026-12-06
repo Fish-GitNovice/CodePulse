@@ -1,5 +1,5 @@
 """Mouse resize borders for the translucent, frameless desktop window."""
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt
+from PySide6.QtCore import QEvent, QRect, Qt
 from PySide6.QtGui import QRegion
 from PySide6.QtWidgets import QWidget
 

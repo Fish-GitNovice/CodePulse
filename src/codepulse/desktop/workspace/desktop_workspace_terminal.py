@@ -10,7 +10,7 @@ import threading
 import time
 
 import pyte
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPalette, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
@@ -591,6 +591,11 @@ class WorkspaceTerminal(QWidget):
         self._metadata = ''
         self._rendered_lines = []
         self._rendered_dark = None
+        self._rendered_first = 0
+        self._screen_row_cache = {}
+        self._last_render_sig = None
+        self._last_cursor_row = -1
+        self._last_cursor_sig = None
         self.screen = TerminalScreen(80, 24, self.write)
         self.stream = pyte.Stream(self.screen)
         layout = QVBoxLayout(self)
@@ -764,22 +769,56 @@ class WorkspaceTerminal(QWidget):
         self._render()
 
     def _render(self):
+        is_dark = theme.is_dark()
+        cursor = self.screen.cursor
+        history_top = list(self.screen.history.top)
+        history_len = len(history_top)
+        hist_tail_id = id(history_top[-1]) if history_top else None
+        dirty_rows = set(self.screen.dirty)
+        render_sig = (
+            history_len,
+            hist_tail_id,
+            cursor.x,
+            cursor.y,
+            is_dark,
+            self.screen.lines,
+            self.screen.columns,
+            self.process is not None,
+            cursor.hidden,
+        )
+        if (not dirty_rows
+                and render_sig == getattr(self, '_last_render_sig', None)
+                and self._rendered_lines is not None):
+            self._paint_cursor(getattr(self, '_rendered_first', 0))
+            return
+
         scroll = self.output.verticalScrollBar()
         at_bottom, value = scroll.value() >= scroll.maximum() - 2, scroll.value()
         old_cursor = self.output.textCursor()
         selection = (old_cursor.anchor(), old_cursor.position()) if old_cursor.hasSelection() else None
-        history_top = list(self.screen.history.top)
-        history_len = len(history_top)
         rows = history_top + [self.screen.buffer[y] for y in range(self.screen.lines)]
-        cursor_row = history_len + self.screen.cursor.y
+        cursor_row = history_len + cursor.y
         old_cache = getattr(self, '_history_row_cache', {})
+        old_screen_cache = getattr(self, '_screen_row_cache', {})
+        prev_cursor_row = getattr(self, '_last_cursor_row', -1)
         new_cache = {}
+        new_screen_cache = {}
         row_nonempty = []
         for idx, row in enumerate(rows):
             if idx < history_len and id(row) in old_cache and old_cache[id(row)][0] is row:
                 cached = old_cache[id(row)]
                 new_cache[id(row)] = cached
                 row_nonempty.append(cached[1])
+            elif idx >= history_len:
+                sy = idx - history_len
+                cached_screen = old_screen_cache.get(sy)
+                if (cached_screen is not None and cached_screen[0] is row
+                        and sy not in dirty_rows and idx != cursor_row and idx != prev_cursor_row):
+                    new_screen_cache[sy] = cached_screen
+                    row_nonempty.append(cached_screen[1])
+                else:
+                    nonempty = any(c.data.strip() for c in row.values())
+                    row_nonempty.append(nonempty)
             else:
                 nonempty = any(c.data.strip() for c in row.values())
                 row_nonempty.append(nonempty)
@@ -798,9 +837,15 @@ class WorkspaceTerminal(QWidget):
                 if cached is not None and cached[0] is row and cached[2] is not None:
                     new_lines.append(cached[2])
                     continue
+            elif y >= history_len and y != cursor_row:
+                sy = y - history_len
+                cached_screen = new_screen_cache.get(sy)
+                if cached_screen is not None and cached_screen[2] is not None:
+                    new_lines.append(cached_screen[2])
+                    continue
             end = max((x for x, char in row.items() if char.data != ' ' or char.bg != 'default'), default=-1) + 1
             if y == cursor_row:
-                end = max(end, self.screen.cursor.x + 1)
+                end = max(end, cursor.x + 1)
             runs = []
             run, previous = '', None
             for x in range(end):
@@ -816,10 +861,16 @@ class WorkspaceTerminal(QWidget):
             packed = tuple(runs)
             if y < history_len and y != cursor_row:
                 new_cache[id(row)] = (row, row_nonempty[y], packed)
+            elif y >= history_len and y != cursor_row:
+                new_screen_cache[y - history_len] = (row, row_nonempty[y], packed)
             new_lines.append(packed)
         self._history_row_cache = new_cache
+        self._screen_row_cache = new_screen_cache
+        self._last_cursor_row = cursor_row
+        self._rendered_first = first
+        self._last_render_sig = render_sig
+        self.screen.dirty.clear()
 
-        is_dark = theme.is_dark()
         doc = self.output.document()
         if is_dark == getattr(self, '_rendered_dark', None) and new_lines == getattr(self, '_rendered_lines', None):
             self._paint_cursor(first)
@@ -944,6 +995,18 @@ class WorkspaceTerminal(QWidget):
         return fmt
 
     def _paint_cursor(self, first=0):
+        cursor_sig = (
+            first,
+            self.screen.cursor.y,
+            self.screen.cursor.x,
+            self.screen.cursor.hidden,
+            self.process is not None,
+            theme.is_dark(),
+            self.output.document().blockCount(),
+        )
+        if cursor_sig == getattr(self, '_last_cursor_sig', None):
+            return
+        self._last_cursor_sig = cursor_sig
         selections = []
         if not self.screen.cursor.hidden and self.process is not None:
             row_number = len(self.screen.history.top) + self.screen.cursor.y - first
@@ -985,6 +1048,9 @@ class WorkspaceTerminal(QWidget):
             except (OSError, EOFError):
                 pass
         if changed:
+            self._screen_row_cache.clear()
+            self._last_render_sig = None
+            self._last_cursor_sig = None
             self._render()
 
     def clear(self):
@@ -992,6 +1058,9 @@ class WorkspaceTerminal(QWidget):
         self.screen.history.bottom.clear()
         self.screen.erase_in_display(2)
         self.screen.cursor_position()
+        self._screen_row_cache.clear()
+        self._last_render_sig = None
+        self._last_cursor_sig = None
         self._render()
 
     def restart(self):

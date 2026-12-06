@@ -8,10 +8,9 @@ import gc
 import hashlib
 import json
 import logging
-import math
-import os
+import os as _os
+import queue
 import re
-import shutil
 import sys
 import threading
 import time
@@ -19,15 +18,15 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl, QThreadPool, Slot
-from PySide6.QtGui import QColor, QDesktopServices, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
+_DEFAULT_THREAD_CLASS = threading.Thread
+
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from codepulse import __version__
 from codepulse.desktop.shell import desktop_panels
 from codepulse import model_scope
 from codepulse.runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
@@ -38,27 +37,22 @@ from codepulse.desktop.chat.desktop_attachments import (
     FileAttachmentCard,
     ImageAttachmentThumb,
     ImageEncodeRelay,
-    encode_image,
     encode_image_async,
     extract_attached_file_paths,
-    image_pixmap,
     image_thumb_pixmap,
     prepare_clipboard_image,
     preview_image,
-    read_image,
     read_image_async,
     resolve_image_block,
     transfer_thumb_cache,
 )
-from codepulse.desktop.chat.desktop_document_attachments import DocumentAttachments
-from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
-from codepulse.document_text import DOCUMENT_SUFFIXES
+from codepulse.documents.document_text import DOCUMENT_SUFFIXES
 from codepulse import history as prompt_history
 from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection
 from codepulse.desktop.chat.desktop_commands import (
     DesktopCommandUI,
     completion_candidates,
-    configured_mcp_servers,
+    configured_mcp_servers as configured_mcp_servers,
     new_desktop_registry,
     run_command,
 )
@@ -67,15 +61,14 @@ from codepulse.desktop.settings.desktop_appearance import AppearanceCoordinator,
 from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
-from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font, ui_px
+from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, load_user_fonts, set_ui_height, text_font, ui_px
 from codepulse.desktop.theme import desktop_wallpaper_host as wallpaper_host
-from codepulse.desktop.theme.desktop_wallpaper import bounded_number, compose_background
-from codepulse.desktop.theme.desktop_wallpaper_host import BACKGROUND_FADE_MS, BACKGROUND_FADE_TICK_MS
+from codepulse.desktop.theme.desktop_wallpaper import compose_background
+from codepulse.desktop.theme.desktop_wallpaper_host import BACKGROUND_FADE_MS as BACKGROUND_FADE_MS
 from codepulse.desktop.shell.desktop_shell_frames import (
     MainPanelFrame,
     MainPanelShell,
     SessionTitle,
-    _AddCascadeClickGuard,
     _QueueWake,
 )
 from codepulse.desktop.shell.desktop_window_shape import (
@@ -92,37 +85,25 @@ from codepulse.desktop.shell.desktop_navigation import SidebarNavigation
 from codepulse.desktop.shell.desktop_reference import ReferenceChrome
 from codepulse.desktop.workspace.desktop_workspace import FileWorkspace, WorkspaceSplitter
 from codepulse.hook import DispatchResult, Event as HookEvent
-from codepulse.hook.loader import load_with_pending as load_hooks_with_pending
-from codepulse.hook.trust import remember_trust as remember_hook_trust, rule_fingerprint
 from codepulse.memory.instructions import load_instructions
 from codepulse.memory.manager import MemoryManager
-from codepulse.permission import PermissionEngine
-from codepulse.skills.active import ActiveSkills
-from codepulse.skills.catalog import load_catalog_with_pending
-from codepulse.skills.executor import Executor
-from codepulse.skills.trust import remember_trust as remember_skill_trust, skill_fingerprint
-from codepulse.tool import LoadSkillTool, SkillTool, new_default_registry
-from codepulse.config import ConfigChangedError, ConfigError, load, load_mcp_servers, project_config_path, remove_mcp_server, save_providers, set_mcp_server_enabled, upsert_mcp_server, user_config_path
+from codepulse.config import ConfigError, load as load, save_providers as save_providers
 from codepulse.conversation import Conversation
-from codepulse.mcp import MCPManager
-from codepulse.mcp.trust import remember_trust as remember_mcp_trust, server_fingerprint
-from codepulse.worktree_adapter import WorktreeAdapter, open_manager
 from codepulse.desktop.shell.desktop_loop import TurnRunner
 from codepulse.desktop.chat.desktop_model_selection import model_index, model_key
 from codepulse.provider_catalog import model_display_name
-from codepulse.sessions import delete_session, export_session, list_sessions, record_session_model, rename_session
+from codepulse.sessions import list_sessions as list_sessions, record_session_model
 from codepulse.session.controller import SessionController, SessionHost
-from codepulse.session.projects import ProjectRegistry, ProjectView
-from codepulse.session.hooks import HookBinding
-from codepulse.session.backends import ProjectBackend
+from codepulse.session.projects import ProjectRegistry
 from codepulse.desktop.chat.desktop_command_handlers import (
     DesktopCommandHandlers,
-    MCP_COMMAND_USAGE,
-    MCP_PROBE_TIMEOUT,
     split_mcp_definition,
 )
-from codepulse.desktop.chat.desktop_pending_queue import DesktopPendingQueue, PROMPT_QUEUE_LIMIT
-from codepulse.desktop.chat.desktop_conversations import DesktopConversationView, SESSION_PROJECT_ROLE
+from codepulse.desktop.chat.desktop_pending_queue import DesktopPendingQueue
+from codepulse.desktop.chat.desktop_edit_rewind import EditRewindController
+from codepulse.desktop.shell.desktop_project_switch import ProjectSwitchController
+from codepulse.desktop.shell.desktop_runtime_setup import RuntimeSetupController
+from codepulse.desktop.chat.desktop_conversations import DesktopConversationView, SESSION_PROJECT_ROLE as SESSION_PROJECT_ROLE
 
 
 # ── 玻璃控件层（已拆到 glass 子包，这里 re-export 保持旧 import 路径与
@@ -131,8 +112,8 @@ from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
 # 依赖这里的模块全局名；控件层只按类名使用，可以安全下沉。
 from codepulse.glass import (
     EditNoticeBar,
-    GlassAddPopup,
-    GlassChoicePopup,
+    GlassAddPopup as GlassAddPopup,
+    GlassChoicePopup as GlassChoicePopup,
     GlassDialog,
     GlassSelector,
     GlassSessionPopup,
@@ -143,19 +124,16 @@ from codepulse.glass import (
     SessionList,
     STYLE,
     TopBar,
-    _diff_counts,
-    acrylic_tint,
+    _diff_counts as _diff_counts,
+    acrylic_tint as acrylic_tint,
     apply_acrylic,
     belongs_to,
     button,
-    centered_label,
     clip_native_glass,
     flat_button,
     label,
-    paint_lens,
-    paint_panel_surface,
-    permission_icon,
-    visible_dialog_area,
+    permission_icon as permission_icon,
+    visible_dialog_area as visible_dialog_area,
 )
 
 # 任务执行期间刷新用时与阶段；空间开合使用自己的动画时钟。
@@ -251,6 +229,75 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     """
 
     _handles_prompt_focus_dismiss = True
+    _worktree_ready = Signal(int, object, object)
+
+    # 显式声明由 `_build` / 弹窗 / 延时初始化填充的实例属性默认值，避免运行期
+    # 依赖 `getattr(self, ...)` 隐式兜底，并兼容测试用 `__new__` 跳过 `__init__`。
+    # 注：`input` 与 `overview_store` 仍保留在构造期赋值，以兼容外部 `hasattr` 探测。
+    _closing = False
+    _automation_active = False
+    _plugins_active = False
+    _app_filter_holds = 0
+    _app_filter_installed = False
+    _shape_sync_pending = False
+    _compose_commit_depth = 0
+    _live_drag_compose_width = None
+    _turn_attachment_context = ""
+    _settings_dialog = None
+    _settings_builder = None
+    _automation_page = None
+    _plugins_page = None
+    _browser_login = None
+    _login_switch_timer = None
+    _theme_reveal = None
+    _wallpaper_motion = None
+    _compose_relayout = None
+    _approvals = None
+    _clarification_card = None
+    _model_config_watch = None
+    _appearance_preferences = None
+    stage = None
+    main_panel = None
+    theme_toggle = None
+    workspace_splitter = None
+    overview_controller = None
+    sidebar_navigation = None
+    user_config_path = None
+    config_trust_path = None
+    mcp_trust_path = None
+    context_ring = None
+    file_workspace = None
+    transcript = None
+    topbar = None
+    navigation_resize = None
+    skills_registry = None
+    active_skills = None
+    skills_catalog = None
+    skill_tools = None
+    workspace_picker = None
+    reference_chrome = None
+    live_permission = None
+    worktree_manager = None
+    hook_engine = None
+    window_bar = None
+    session_runs = None
+    project_backend = None
+    memory_manager = None
+    register_extra_tools = None
+    enabled_tools = None
+    permission_mode = None
+    plan_mode = False
+    capability_mode = None
+    active_cwd = ""
+    team_tool_filter = None
+    _consumer_task = None
+    _team_consumer_task = None
+    _automatic_memory_services = ()
+    _session_ended = False
+    _create_project_dialog = None
+    max_iterations = MAX_ITERATIONS
+    # 启动阶段上报回调；__init__ 里赋值，测试用 __new__ 跳过构造时保持 None。
+    _startup_progress = None
 
     @staticmethod
     def _general_chat_project():
@@ -263,11 +310,66 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def selected_project(self):
         return None if self.project == self._general_project else self.project
 
-    def __init__(self, project: Path, *, start_on_home: bool = True, account_store=None):
+    def turn_host_options(self):
+        """Return typed host runtime options for a turn without getattr probing."""
+        from codepulse.desktop.shell.desktop_loop import _TurnHostOptions
+
+        backend = self.project_backend
+        return _TurnHostOptions(
+            controller=self.session_controller,
+            backend=backend,
+            pool=backend.connections if backend is not None else None,
+            memory_manager=self.memory_manager,
+            user_config_path=self.user_config_path,
+            config_trust_path=self.config_trust_path,
+            mcp_trust_path=self.mcp_trust_path,
+            model_config_path=self._model_config_path(),
+            register_extra_tools=self.register_extra_tools,
+            enabled_tools=self.enabled_tools,
+            permission_mode=self.permission_mode,
+            plan_mode=bool(self.plan_mode),
+            capability_mode=self.capability_mode,
+            attachment_context=str(self._turn_attachment_context or ""),
+            active_cwd=str(self.active_cwd or ""),
+            context_runtime=self.context_runtime,
+            file_history=self.file_history,
+            max_iterations=self.max_iterations,
+            active_skills=self.active_skills,
+            hook_engine=self.hook_engine,
+            team_tool_filter=self.team_tool_filter,
+        )
+
+    def _startup_stage(self, fraction: float, message: str = "") -> None:
+        """把一个真实启动阶段报给启动画面（没有启动画面时是空操作）。
+
+        启动卡的进度条只按这里上报的值前进；构造期十几秒里若不上报，用户看到
+        的就是一条停在半路的死线。进度回调绝不能反过来让启动失败。
+        """
+        report = self._startup_progress
+        if report is None:
+            return
+        try:
+            report(fraction, message)
+        except Exception:  # noqa: BLE001 - 进度上报不许拖垮启动
+            pass
+
+    def __init__(self, project: Path, *, start_on_home: bool = True, account_store=None,
+                 progress=None):
         super().__init__()
+        # 启动画面要的是"真实进度"：构造期每过一个阶段就报一次（见 _startup_stage）。
+        # 没有启动画面（测试、TUI 入口）时是空操作。
+        self._startup_progress = progress
+        self._startup_stage(0.31, "正在读取设置…")
         # 账号表由 `desktop_launch.main()` 注入；测试和旧入口不传时界面按「未登录」
         # 呈现，其余功能照旧（这一层不能成为构造窗口的硬依赖）。
         self._account_store = account_store
+        self._edit_rewind = EditRewindController(self)
+        self._project_switch = ProjectSwitchController(self)
+        self._runtime_setup = RuntimeSetupController(self)
+        self._closing = False
+        self._worktree_generation = 0
+        self._worktree_probe_inflight = False
+        self._worktree_ready.connect(self._on_worktree_ready, Qt.ConnectionType.QueuedConnection)
         load_user_fonts()
         configure_tooltips()
         self.setFont(typography.control_font(typography.UI_SIZE))
@@ -279,9 +381,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         session_store.set_client(session_store.CLIENT_DESKTOP)
         # 减少长会话数万个 Qt 对象在滚动/动画途中频繁触发整代 Gen2 GC 停顿。
         if gc.get_threshold() == (700, 10, 10):
-            gc.set_threshold(2000, 20, 50)
+            gc.set_threshold(4000, 25, 50)
         self.session_controller = SessionController(self.project)
         self._settings = self._make_settings()
+        self._startup_stage(0.35, "正在读取设置…")
         self._appearance_preview = None
         self._appearance_controller = None
         self._rendered_theme = None
@@ -294,10 +397,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 覆盖新值（多窗口场景下界面"被回退到旧版本"的根因）。
         from codepulse.desktop.settings.desktop_settings import profile_stamp
         self._profile_stamp = profile_stamp(self._settings)
+        from codepulse.desktop.shell import desktop_visual_shell as visual_shell
         from codepulse.desktop.theme.desktop_background_state import read_background_state
         for name, value in read_background_state(self._settings).items():
             setattr(self, name, value)
-        self._background_pixmap = self._read_background(self.background_image_path, quiet=True)
+        self._background_pixmap = (
+            self._read_background(self.background_image_path, quiet=True)
+            if visual_shell.should_load_background(self) else QPixmap()
+        )
         self._background_scaled = QPixmap()
         self._background_cache_key = None
         self._background_tint_sample = None
@@ -314,6 +421,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.command_ui = DesktopCommandUI(self)
         self._command_handlers = DesktopCommandHandlers(self)
         self._pending_queue = DesktopPendingQueue(self)
+        self._startup_stage(0.41, "正在装配命令框架…")
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.cache_read_tokens = 0
@@ -343,6 +451,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 存应用级设置而不是 per-project 偏好——它描述的正是"跨工作区怎么取配置"。
         self.model_scope = model_scope.normalize(
             self._settings.value("preferences/model_scope", model_scope.DEFAULT))
+        self._persist_queue: queue.SimpleQueue | None = None
+        self._persist_thread: threading.Thread | None = None
         self._reset_session_resources()
         self.plan_mode = False
         self._initial_project = self.project
@@ -350,15 +460,25 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._attached_images = {}
         self._image_encode_relay = ImageEncodeRelay(self)
         self._image_encode_relay.completed.connect(self._on_image_encoded, Qt.ConnectionType.QueuedConnection)
+        from codepulse.desktop.chat.desktop_document_attachments import DocumentAttachments
+
         self._document_imports = DocumentAttachments(self)
         self._turn_attachment_context = ""
         self._appearance_controller = AppearanceCoordinator.existing(self._settings)
+        from codepulse.desktop.shell.desktop_model_runtime import ModelRuntimeController
+        self.model_runtime = ModelRuntimeController(self)
         self._load_project_context()
         # 尽早定下主题：后面所有控件都是在构造时取色 / 套样式表的，
         # 放在这里它们才能一出生就是正确的档位（浅色档行为与改造前完全一致）。
         self._appearance_controller = AppearanceCoordinator.for_window(self._settings, self.preferences)
+        self._startup_stage(0.45, "正在定档主题…")
         self.preferences = merge_appearance(self.preferences, self._appearance_controller.committed)
         theme.set_theme(self._appearance_controller.effective.theme)
+        from codepulse.desktop.shell import desktop_visual_shell as visual_shell
+        theme.set_animation_theme(
+            False if visual_shell.is_lightweight_shell(host=self)
+            else self._appearance_controller.effective.wallpaper_effects_enabled
+        )
         # 「跟随系统」得真跟着系统动：`resolve()` 只在被问的时候读一次系统配色，
         # 系统在应用运行期间切深浅色它是不知道的。这里挂一次监听补上——
         # `_on_system_scheme_changed` 里会先看档位，显式选了浅/深的用户意图优先。
@@ -384,6 +504,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.messages = events.EventQueue(lambda: self.session_controller.identity, on_put=self._signal_drain_wake)
         self.conversation_view = DesktopConversationView(self, dialog_factory=GlassDialog,
             session_popup_factory=GlassSessionPopup, button_factory=button, label_factory=label)
+        self._startup_stage(0.49, "正在准备会话视图…")
         # 会话级 Hook：被挂起等待判定的提交，以及正在飞的会话事件链任务。
         # 后者只在 worker 循环线程上读写（_schedule_hook_chain / _drain_hook_chains）。
         self._pending_prompt = None
@@ -403,10 +524,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.teams_dialog = None
         self._input_locked = False
         self._setup_skills()
+        self._startup_stage(0.55, "正在加载技能…")
         # Worktree 必须在子 Agent 之前：AgentTool 要拿到 worktree 管理器才能支持
         # isolation=worktree 的队员；团队又要拿到 AgentTool 才能起队员。
         self._setup_worktree()
+        self._startup_stage(0.62, "正在探测工作树…")
         self._setup_subagents()
+        self._startup_stage(0.67, "正在装载子代理…")
         # 连续两条授权请求会有两个对话框同时挂着：用集合追踪，stop() 时全部拒绝，
         # 否则被覆盖引用的旧对话框不再受关闭/停止逻辑管辖。
         self._permission_dialogs: set = set()
@@ -444,16 +568,42 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         from codepulse.desktop.shell.desktop_launch import apply_app_icon
         apply_app_icon(QApplication.instance(), self)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowMinMaxButtonsHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # 诊断开关：`CODEPULSE_OPAQUE_WINDOW=1` 时不要逐像素透明窗口。
+        # 透明窗口的每一次小更新都要由 DWM 重合成整窗（1920×1230），系统一忙就
+        # 最先掉帧；不透明档用来把「渲染慢」和「合成慢」分开。默认行为不变。
+        probe_on = _os.environ.get("CODEPULSE_FRAME_PROBE", "").strip().lower() in {"1", "true", "yes", "on"}
+        opaque_on = _os.environ.get("CODEPULSE_OPAQUE_WINDOW", "").strip().lower() in {"1", "true", "yes", "on"}
+        if not opaque_on:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # 诊断开关：`CODEPULSE_FRAME_PROBE=1` 时挂一个 16ms 心跳，只记录主线程
+        # 被堵住的帧。离屏环境测不到 DWM 合成，真机卡顿到底在代码里还是在合成层，
+        # 只能靠这一行日志区分。默认不开。
+        if probe_on:
+            self._install_frame_probe()
+            # 「没有 frame stall」必须能和「探针没开」区分开，否则日志会骗人。
+            logging.getLogger(__name__).info(
+                "frame probe on: tick=16ms, log_threshold=40ms, window_mode=%s",
+                "opaque" if opaque_on else "translucent",
+            )
         self.setMinimumSize(940, 640)
         self.resize(1280, 820)
         theme.style_window(self, STYLE)
-        self._build()
+        scaling = desktop_scaling.controller(QApplication.instance())
+        if scaling is not None:
+            scaling.hold()
+        self._startup_stage(0.70, "正在搭建界面…")
+        try:
+            self._build()
+        finally:
+            if scaling is not None:
+                scaling.release(self, fonts=True)
+        self._startup_stage(0.84, "正在搭建界面…")
         self.status_toast = ui.StatusToast(self)
         # 启动即可输入：焦点落在输入框，而不是侧栏的「新任务」按钮。
         QTimer.singleShot(0, self.input, self.input.setFocus)
         self.reference_chrome = ReferenceChrome(self)
-        self.sidebar_navigation = SidebarNavigation(self)
+        self.sidebar_navigation = SidebarNavigation(self, refresh_entries=False)
+        self._startup_stage(0.88, "正在整理侧栏…")
         if self._account_store is not None:
             from codepulse.desktop.settings.desktop_login import AccountSessionEvents
             self._account_session_events = AccountSessionEvents(self._account_store.auth, self)
@@ -467,8 +617,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         from codepulse.desktop.shell.desktop_window_resize import WindowResizeFrame
         self.window_resize = WindowResizeFrame(self)
         self._refresh_sessions()
+        self._startup_stage(0.93, "正在读取会话…")
         self._appearance_controller.attach(self)
-        self._restore_preferences()
+        self._restore_preferences(changed_fields=set(), refresh_appearance=False)
+        self._startup_stage(0.96, "正在恢复偏好…")
         # 项目自带的权限配置若含放行规则/额外目录，必须让用户看到确认入口；
         # 引擎本身已经默认停用这些规则（只保留 deny）。
         QTimer.singleShot(0, self, lambda: self.permission_menu.review_pending(automatic=True))
@@ -476,8 +628,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._drain_timer.timeout.connect(self._drain)
         if not self.messages.empty():
             self._drain_timer.start(0)
-        from codepulse.desktop.automation.desktop_automation import resume_service_if_configured
-        resume_service_if_configured(self)
+        QTimer.singleShot(0, self, self._resume_automation_if_configured)
         # No ambient window repaint timer: task progress starts it when needed.
         self._light_timer = QTimer(self)
         self._light_timer.timeout.connect(self._refresh_light)
@@ -489,16 +640,19 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # A launch is not a request to resume a saved conversation. Keep its
             # pointer intact until the user explicitly opens or creates a chat.
             self._startup_home_conversation = self.conversation
+            switched_to_general = False
             if (self._settings.value("chat/project_unselected", False, type=bool)
                     or self.project_registry.is_removed(self.project)):
                 # 启动回位不是用户手势：回默认工作区不得撑开空间树（见
                 # clear_project_selection 的 docstring）。
+                switched_to_general = self.selected_project is not None
                 self.clear_project_selection(silent=True, reveal_in_sidebar=False)
             self._startup_home_conversation = self.conversation
             self._set_chat_mode(False)
             self._project_restore_done = False
-            # A second disk scan must not hold up startup's reveal handoff.
-            self._defer_restore_refresh = True
+            # Startup already scanned sessions at line 474; avoid a second full disk scan unless switched.
+            self._skip_restore_refresh = not switched_to_general
+            self._defer_restore_refresh = switched_to_general
             self._finish_project_restore()
         else:
             self._restore_project_view()
@@ -615,7 +769,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.main_stack = QStackedWidget()
         def _on_main_stack_changed(_index):
             self.topbar.update()
-            ctrl = getattr(self, "overview_controller", None)
+            ctrl = self.overview_controller
             if ctrl is not None and self.main_stack.currentWidget() is not self.chat_panel:
                 ctrl.hide_floating()
         self.main_stack.currentChanged.connect(_on_main_stack_changed)
@@ -650,6 +804,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         top.insertWidget(2, self.destination_title, 1)
         self.stage = TranscriptStage()
         main.addWidget(self.stage, 1)
+        self._startup_stage(0.74, "正在搭建界面…")
         self.transcript = ChatTranscript(self.stage)
         self.stage.transcript = self.transcript
         self.message_navigator = MessageNavigator(self.chat_panel, self.transcript)
@@ -765,19 +920,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         toolbar.setSpacing(5)
         self.toolbar = toolbar
         self.add_button = button("+", self._show_add_menu, "addAttachment", 34)
-        # 「添加」菜单与它右侧那张子卡（技能 / 连接器）是两张浮层：父菜单留在
-        # 原地，子卡贴着父卡右缘展开（参考稿 2026-11-20）。两者一起收、一起换。
-        self._add_menu = None
-        self._add_panel = None
-        self._add_panel_anchor = None
-        # 防递归：`_place_add_panel` 里先 fit（会改列表高度），fit 触发
-        # `on_resize` 又回到 `_place_add_panel`。
-        self._placing_panel = False
-        # 再点一次「＋」收起菜单，而不是"关掉又立刻打开"。
+        from codepulse.desktop.chat.desktop_composer_menus import ComposerMenuController
+        self.composer_menus = ComposerMenuController(self)
         self.add_button.popup_toggle = PopupToggle.attach(
             self.add_button, lambda: popup_open(self._add_menu), self._dismiss_add_menu)
-        # 子卡 grab 期间点父卡不能整条收掉（2026-11-20 录屏复现）：仅在子卡展开期间挂应用级闸。
-        self._cascade_guard = _AddCascadeClickGuard(self)
         self.add_button.setFixedHeight(34)
         self.add_button.setToolTip("添加")
         self.add_button.setAccessibleName("添加")
@@ -793,6 +939,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         toolbar.addStretch()
         self.context_ring = desktop_panels.ContextRing(self)
         self.context_ring.setProperty("composerCompact", True)
+        # 空会话（欢迎页）没有上下文可报，圆环整枚收起；第一句发出去后由
+        # `_set_chat_mode` 重新挂回来（见 `_sync_context_ring`）。
+        self.context_ring.hide()
         toolbar.addWidget(self.context_ring, alignment=Qt.AlignmentFlag.AlignVCenter)
         from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
         self.provider_menu = ModelReasoningSelector()
@@ -854,6 +1003,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
         # Register theme-aware styles for the composer and its children.
         self._style_composer_surface()
+        self._startup_stage(0.79, "正在搭建工作区…")
         self.file_workspace = FileWorkspace(self)
         self.workspace_splitter.addWidget(self.file_workspace)
         self.workspace_splitter.setStretchFactor(0, 1)
@@ -869,6 +1019,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 那一小块透明区糊成桌面残影（四个角各脏一块）。纸面本来就不透明，
         # 模糊没有露头的地方，只剩副作用。
         self.acrylic_enabled = apply_acrylic(self, blur=False)
+        from codepulse.desktop.shell.desktop_launch import apply_windows_window_icon
+        apply_windows_window_icon(self)
         self._sync_window_shape()
         self._refresh_topbar_icons()
         self._layout_stage()
@@ -880,7 +1032,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if kind == QEvent.Type.WindowActivate:
             self._sync_appearance()
         handled = super().event(event)
-        if kind == QEvent.Type.DevicePixelRatioChange:
+        if kind == QEvent.Type.WinIdChange:
+            from codepulse.desktop.shell.desktop_launch import apply_windows_window_icon
+            apply_windows_window_icon(self)
+        elif kind == QEvent.Type.DevicePixelRatioChange:
             self._sync_window_shape()
             self.update()
         elif kind in {QEvent.Type.Move, QEvent.Type.Resize} \
@@ -891,8 +1046,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def suspend_app_filter(self) -> None:
         """同步批量构造历史行期间暂摘窗口的应用级事件过滤器，避免空转跨越。"""
-        self._app_filter_holds = getattr(self, "_app_filter_holds", 0) + 1
-        if self._app_filter_holds == 1 and getattr(self, "_app_filter_installed", False):
+        self._app_filter_holds += 1
+        if self._app_filter_holds == 1 and self._app_filter_installed:
             app = QApplication.instance()
             if app is not None:
                 app.removeEventFilter(self)
@@ -900,8 +1055,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def resume_app_filter(self) -> None:
         """与 `suspend_app_filter` 配对：最外层恢复后重新挂回过滤器。"""
-        self._app_filter_holds = max(0, getattr(self, "_app_filter_holds", 0) - 1)
-        if self._app_filter_holds == 0 and not getattr(self, "_app_filter_installed", False):
+        self._app_filter_holds = max(0, self._app_filter_holds - 1)
+        if self._app_filter_holds == 0 and not self._app_filter_installed:
             app = QApplication.instance()
             if app is not None:
                 app.installEventFilter(self)
@@ -911,8 +1066,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         kind = event.type()
         if kind not in _WINDOW_FILTER_EVENTS:
             return False
-        if kind == QEvent.Type.Resize and watched is getattr(self, "stage", None):
-            relayout = getattr(self, "_compose_relayout", None)
+        if kind == QEvent.Type.Resize and watched is self.stage:
+            relayout = self._compose_relayout
             if relayout is not None:
                 relayout.start()
         elif kind == QEvent.Type.MouseButtonPress and belongs_to(self, watched):
@@ -922,8 +1077,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if (isinstance(focused, PromptEdit) and watched is not focused
                     and not focused.isAncestorOf(watched)):
                 focused.clearFocus()
-        motion = getattr(self, '_wallpaper_motion', None)
-        motion_active = bool(motion is not None and getattr(motion, '_active', False))
+        motion = self._wallpaper_motion
+        motion_active = bool(motion is not None and getattr(motion, "_active", True))
         needs_light = bool(self._busy and not self._light_timer.isActive())
         # 500Hz hover mouse moves over WebGL / child resize cascades only need activity
         # tracking when busy (with timer stopped) or when animated wallpaper is active.
@@ -954,7 +1109,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         if isinstance(watched, QWidget) and watched.property('preserveEditorSelection'):
             return
-        command_bar = getattr(self, 'window_bar', None)
+        command_bar = self.window_bar
         if (command_bar is not None and isinstance(watched, QWidget)
                 and (watched is command_bar or command_bar.isAncestorOf(watched))):
             # Native Edit menus must retain the editor's selection and undo target.
@@ -975,16 +1130,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 editor.clearFocus()
 
     def resizeEvent(self, event):
-        ring = getattr(self, "context_ring", None)
+        ring = self.context_ring
         if ring is not None:
             ring.hide_popup()
         super().resizeEvent(event)
         self._sync_window_shape()
         # 原生窗口的尺寸可能比 Qt 的 resize 事件晚一拍才生效，区域再贴一次兜底。
-        if not (self.isMaximized() or self.isFullScreen()) and not getattr(self, "_shape_sync_pending", False):
+        if not (self.isMaximized() or self.isFullScreen()) and not self._shape_sync_pending:
             self._shape_sync_pending = True
             QTimer.singleShot(0, self, self._flush_sync_window_shape)
-        if hasattr(self, "stage"):
+        if self.stage is not None and self._compose_relayout is not None:
             # Stage Resize also requests this layout. Share its single-shot
             # timer instead of queuing a second full reflow for each size.
             self._compose_relayout.start()
@@ -1045,7 +1200,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             opaque = window_corner_radius(main_panel) == 0
             if main_panel.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
                 main_panel.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
-        topbar = getattr(self, "topbar", None)
+        topbar = self.topbar
         if topbar is not None and hasattr(topbar, "_sync_opaque_attribute"):
             topbar._sync_opaque_attribute()
 
@@ -1077,9 +1232,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         只把 LayoutRequest 投递给父布局，不作废就读到旧高度（见
         `_invalidate_compose_chain`）。这样第一帧画出来就是最终几何。
         """
-        if not hasattr(self, "stage"):
+        if self.stage is None:
             return
-        if getattr(self, "_compose_commit_depth", 0):
+        if self._compose_commit_depth:
             # 重排里宽度变了会让输入框再报一次高度（折行数变）。交给外层那一趟
             # 收尾，别在这里递归重排——窗口缩小时会一层套一层。
             self._compose_relayout.start()
@@ -1101,10 +1256,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         真正的 244 要等事件派发之后）。所以延后一拍，与 `resizeEvent` 的做法一致；
         `start()` 会重启单次定时器，连续输入时自然合并成一次重排。
         """
-        if not hasattr(self, "stage"):
+        if self.stage is None:
             return
-        navigation = getattr(self, "sidebar_navigation", None)
-        if navigation is not None:
+        if self.sidebar_navigation is not None:
             self._invalidate_compose_chain()
         self._compose_relayout.start()
 
@@ -1116,19 +1270,19 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         那时渲染的位图在高 DPI 屏上会被放大插值、发糊。
         ``permission_icon`` 按 (图标, 颜色, 尺寸, dpr) 缓存，重贴不会重复渲染。
         """
-        if getattr(self, "topbar", None) is None:
+        if self.topbar is None:
             return
-        toggle = getattr(self, 'theme_toggle', None)
+        toggle = self.theme_toggle
         if toggle is not None:
             toggle.sync_theme()
-        workspace = getattr(self, "file_workspace", None)
+        workspace = self.file_workspace
         if workspace is not None:
             workspace.sync_theme()
             workspace.refresh_toggle_icon()
-        overview_ctrl = getattr(self, "overview_controller", None)
+        overview_ctrl = self.overview_controller
         if overview_ctrl is not None:
             overview_ctrl.topbar_button.sync_theme()
-        command_bar = getattr(self, 'window_bar', None)
+        command_bar = self.window_bar
         if command_bar is not None:
             command_bar.apply_palette()
 
@@ -1175,11 +1329,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._set_status(f"能力模式：{CAPABILITY_TITLES.get(mode, mode)}", timeout_ms=2600)
                 return
 
-    def _rename_current_session(self):
-        from codepulse.desktop.shell import desktop_session_actions
-
-        desktop_session_actions.rename_current_session(self)
-
     def _delete_current_session(self):
         from codepulse.desktop.shell import desktop_session_actions
 
@@ -1193,36 +1342,36 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.welcome.layout().invalidate()
 
     def _composer_cap(self):
-        """输入卡的宽度封顶，按"面板/空会话"分三档。
+        """输入卡的宽度封顶，按"右侧工作区/空会话"分三档。
 
         - 空会话（欢迎页）：`COMPOSER_EMPTY_WIDTH` 780——用户看到 900 后反馈
           "没有对话时输入框也很大"，欢迎页保持旧观感。
-        - 对话中 + 面板展开：`COMPOSER_PANEL_WIDTH` 780——参考录屏里面板一开
+        - 对话中 + 右侧工作区展开：`COMPOSER_PANEL_WIDTH` 780——参考录屏里面板一开
           卡片就从 1356 物理收窄到 1174 物理。
-        - 对话中 + 面板收起：`COMPOSER_WIDTH` 900——参考录屏静息态实测。
+        - 对话中 + 工作区收起（含仅钉住右侧概览卡）：`COMPOSER_WIDTH` 900——
+          右侧只钉住紧凑概览卡且舞台仍宽松时，保持输入框原本宽度不降档。
 
         封顶**不随字号缩放**：阅读列宽度是字体无关的。
         """
         if not self.showing_chat:
             return COMPOSER_EMPTY_WIDTH
-        overview_ctrl = getattr(self, "overview_controller", None)
-        if self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible()):
+        if self.file_workspace.isVisible():
             return COMPOSER_PANEL_WIDTH
         return COMPOSER_WIDTH
 
     def _layout_stage(self):
         # Synchronous callers also consume any already scheduled relayout.
         self._compose_relayout.stop()
-        overview_ctrl = getattr(self, "overview_controller", None)
+        overview_ctrl = self.overview_controller
         if overview_ctrl is not None:
             # 先按当前 chat_panel 宽度决定停靠概览是否让位/恢复，再读取 stage.width()，
             # 避免跨临界点时先按旧宽度排一遍、末尾 relayout 切换后再二次重排的抖动。
             overview_ctrl.sync_dock_visibility(reflow_stage=False)
-        resize = getattr(self, 'navigation_resize', None)
+        resize = self.navigation_resize
         # Navigation width and visibility belong to explicit user gestures and
         # the toolbar toggle. Responsive layout must never fold or resize it.
         # 拿导航对象供本方法末尾的 fit_projects() 使用。
-        navigation = getattr(self, "sidebar_navigation", None)
+        navigation = self.sidebar_navigation
         # 普通对话保留参考截图中的左右留白；右侧工作区展开时沿用
         # 面板拖动的紧凑布局，空会话沿用欢迎页宽度。
         lane = max(1, self.stage.width())
@@ -1239,7 +1388,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 空会话保持旧值 780。三种状态都**居中**，见下面的 `x` 计算。
         cap = self._composer_cap()
         width = min(cap, max(1, lane-round(2*gutter)))
-        overview_ctrl = getattr(self, "overview_controller", None)
+        overview_ctrl = self.overview_controller
         right_panel_open = self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible())
         if self.showing_chat and not right_panel_open:
             width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
@@ -1311,7 +1460,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self.compose_group.geometry().getRect() != (x, y, width, height):
             self.compose_group.setGeometry(x, y, width, height)
             self.compose_layout.activate()
-        picker = getattr(self, "workspace_picker", None)
+        picker = self.workspace_picker
         if empty:
             self._sync_greeting()
             greeting_height = max(1, self.greeting.sizeHint().height())
@@ -1320,7 +1469,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.welcome.setGeometry(x, welcome_y, width, greeting_height)
             self.welcome.layout().activate()
             if picker is not None and not picker.isHidden():
-                picker_width = min(max(96, picker.sizeHint().width()), max(1, width - 16))
+                # 宽度就是 sizeHint：胶囊按内容收身，名称短时箭头紧跟文字。
+                picker_width = min(picker.sizeHint().width(), max(1, width - 16))
                 picker.setGeometry(x + 12,
                                    max(0, y - picker.height() - 4),
                                    picker_width, picker.height())
@@ -1338,14 +1488,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         geometry = (0, 0, transcript_width, max(1, y))
         inset = (max(0, x), max(0, transcript_width - x - width - scrollbar_slot))
         if previous.getRect() != geometry or self.transcript._reading_inset != inset:
-            with self.transcript.relayout_batch(changed=()):
+            with self.transcript.relayout_batch(changed=(), defer_offscreen=True):
                 self.transcript.setGeometry(*geometry)
                 self.transcript.set_reading_inset(*inset)
         if self.transcript.geometry() != previous:
             # 阅读栏薄纱由舞台画，尺寸一变就得跟着重画一次。
             self.stage.update()
         self._sync_transcript_right_chrome()
-        reference = getattr(self, "reference_chrome", None)
+        reference = self.reference_chrome
         if reference:
             reference.sync()
         if navigation and not live_workspace_drag:
@@ -1355,15 +1505,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         window_resize = getattr(self, 'window_resize', None)
         if window_resize is not None:
             window_resize.sync_geometry()
-        overview_ctrl = getattr(self, 'overview_controller', None)
+        overview_ctrl = self.overview_controller
         if overview_ctrl is not None:
             overview_ctrl.relayout()
-        approvals = getattr(self, '_approvals', None)
+        approvals = self._approvals
         if approvals is not None:
             approvals.relayout()
         # 提问卡浮在输入卡上方：等输入卡位置定下来再贴一次（同宽、同上沿间距），
         # 顺便把它抬回最上层——别被后来 raise 的导航条盖住。
-        question = getattr(self, '_clarification_card', None)
+        question = self._clarification_card
         if question is not None:
             question.relayout()
 
@@ -1385,9 +1535,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _sync_transcript_scrollbar_mount(self) -> None:
         """概览面板停靠右侧时，把聊天滚动条挪到 chat_panel 最右缘（概览右侧），否则留在舞台内。"""
-        overview_ctrl = getattr(self, "overview_controller", None)
+        overview_ctrl = self.overview_controller
         docked = bool(overview_ctrl is not None and overview_ctrl.is_docked_visible())
-        transcript = getattr(self, "transcript", None)
+        transcript = self.transcript
         if transcript is None:
             return
         bar = transcript.verticalScrollBar()
@@ -1405,9 +1555,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _sync_transcript_right_chrome(self) -> None:
         """对齐最右缘的滚动条与消息纲要条（概览停靠时在概览右侧，未停靠时贴舞台右缘）。"""
         self._sync_transcript_scrollbar_mount()
-        overview_ctrl = getattr(self, "overview_controller", None)
-        docked = bool(overview_ctrl is not None and overview_ctrl.is_docked_visible())
-        transcript = getattr(self, "transcript", None)
+        transcript = self.transcript
         if transcript is None:
             return
         bar = self._floating_transcript_bar
@@ -1432,23 +1580,41 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if nav_visible:
                 navigator.raise_()
 
+    def _sync_context_ring(self) -> None:
+        """上下文圆环只在真正有对话时出现。
+
+        欢迎页没有任何上下文可报，留一枚空轨道圈在输入栏里只会像一枚没意义的
+        控件（用户截图指出来的那一下）。第一句发出去、切进对话态之后再挂回来，
+        并当场称一次用量，避免第一帧仍画成空环。
+        """
+        ring = getattr(self, "context_ring", None)
+        if ring is None:
+            return
+        active = bool(self.showing_chat)
+        if (not ring.isHidden()) == active:
+            return
+        ring.setVisible(active)
+        if active:
+            ring.refresh()
+
     def _set_chat_mode(self, active):
         # A prompt gate or background continuation can start while settings is
         # open. Update the chat underneath without taking over the visible page.
-        if (self._settings_dialog is None and not getattr(self, '_automation_active', False) and not getattr(self, '_plugins_active', False)
+        if (self._settings_dialog is None and not self._automation_active and not self._plugins_active
                 and self.main_stack.currentWidget() is not self.chat_panel):
             self.main_stack.setCurrentWidget(self.chat_panel)
         self.showing_chat = active
-        workspace = getattr(self, "file_workspace", None)
+        self._sync_context_ring()
+        workspace = self.file_workspace
         if workspace is not None:
             workspace.sync_context()
         self.welcome.setVisible(not active)
         self.transcript.setVisible(active)
         self.chat_title.setVisible(active)
-        overview_ctrl = getattr(self, "overview_controller", None)
+        overview_ctrl = self.overview_controller
         if overview_ctrl is not None:
             overview_ctrl.sync_chat_mode(active)
-        picker = getattr(self, "workspace_picker", None)
+        picker = self.workspace_picker
         if picker is not None:
             if not active:
                 self._sync_workspace_picker()
@@ -1479,7 +1645,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         phase 行上；其余阶段走 `_stage()`，由过程区自己按事件画。
         """
         self._turn_stage = text
-        transcript = getattr(self, "transcript", None)
+        transcript = self.transcript
         activity = transcript.activity() if transcript is not None else None
         if activity is not None:
             activity.status(text)
@@ -1518,12 +1684,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return self._busy
 
     def _execution_value(self, name):
-        runs = getattr(self, "session_runs", None)
+        runs = self.session_runs
         run = runs.current() if runs is not None else None
         return getattr(run.runner, name) if run is not None else getattr(self, "_idle_" + name, None)
 
     def _set_execution_value(self, name, value):
-        runs = getattr(self, "session_runs", None)
+        runs = self.session_runs
         run = runs.current() if runs is not None else None
         setattr(run.runner, name, value) if run is not None else setattr(self, "_idle_" + name, value)
 
@@ -1544,10 +1710,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         value = bool(value)
         self._busy = value
         if value:
-            reveal = getattr(self, '_theme_reveal', None)
+            reveal = self._theme_reveal
             if reveal is not None:
                 reveal.use_live_target()
-        topbar = getattr(self, "topbar", None)
+        topbar = self.topbar
         if topbar is not None:
             topbar.set_busy(value)
         if hasattr(self, "send_controls"):
@@ -1636,6 +1802,35 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 描边只由 `WindowBorder` 画一层。这里再画一次会和那层错半像素叠加：
             # 同一条 1px 线变成两格、圆角处出现第二条弧（2026-11-14 截图）。
 
+    def _install_frame_probe(self) -> None:
+        """诊断用：16ms 心跳，只记录主线程被堵住的帧。
+
+        间隔 ≥40ms 才算卡（50fps 的门槛是 20ms，取 40 是为了滤掉偶发抖动）。
+        日志里带 `scrolling` / `busy`，是为了把「滚动卡」和「跑任务卡」分开：
+        两者手感相近，但一个在布局/绘制，一个在 worker 回收。
+        """
+        log = logging.getLogger(__name__)
+        state = {"last": time.perf_counter()}
+
+        def tick() -> None:
+            now = time.perf_counter()
+            gap = (now - state["last"]) * 1000.0
+            state["last"] = now
+            if gap < 40:
+                return
+            transcript = getattr(self, "transcript", None)
+            scrolling = bool(transcript is not None and transcript.is_scrolling())
+            log.warning(
+                "frame stall %.0fms scrolling=%s busy=%s size=%sx%s",
+                gap, scrolling, self.busy, self.width(), self.height(),
+            )
+
+        timer = QTimer(self)
+        timer.setInterval(16)
+        timer.timeout.connect(tick)
+        timer.start()
+        self._frame_probe_timer = timer
+
     @staticmethod
     def _make_settings() -> QSettings:
         """Use one explicit file across desktop and development launch contexts."""
@@ -1682,6 +1877,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _refresh_background_surfaces(self):
         wallpaper_host.refresh_background_surfaces(self)
+
+    def set_lightweight_shell(self, enabled: bool, *, persist: bool = True) -> None:
+        from codepulse.desktop.shell import desktop_visual_shell as visual_shell
+
+        visual_shell.set_lightweight_shell(self, enabled, persist=persist)
 
     def _start_background_fade(self):
         wallpaper_host.start_background_fade(self)
@@ -1888,702 +2088,124 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.transcript.setGeometry(*geometry)
             self.stage.update()
         self._sync_transcript_right_chrome()
-        overview_ctrl = getattr(self, 'overview_controller', None)
+        overview_ctrl = self.overview_controller
         if overview_ctrl is not None:
             overview_ctrl.relayout()
-        approvals = getattr(self, '_approvals', None)
+        approvals = self._approvals
         if approvals is not None:
             approvals.relayout()
-        question = getattr(self, '_clarification_card', None)
+        question = self._clarification_card
         if question is not None:
             question.relayout()
 
+    @property
+    def _composer_menus(self):
+        ctrl = getattr(self, "composer_menus", None)
+        if ctrl is None:
+            from codepulse.desktop.chat.desktop_composer_menus import ComposerMenuController
+            ctrl = ComposerMenuController(self)
+            self.composer_menus = ctrl
+        return ctrl
+
+    @property
+    def _add_menu(self):
+        return self._composer_menus.add_menu
+
+    @_add_menu.setter
+    def _add_menu(self, value):
+        self._composer_menus.add_menu = value
+
+    @property
+    def _add_panel(self):
+        return self._composer_menus.add_panel
+
+    @_add_panel.setter
+    def _add_panel(self, value):
+        self._composer_menus.add_panel = value
+
+    @property
+    def _add_panel_anchor(self):
+        return self._composer_menus.add_panel_anchor
+
+    @_add_panel_anchor.setter
+    def _add_panel_anchor(self, value):
+        self._composer_menus.add_panel_anchor = value
+
+    @property
+    def _placing_panel(self):
+        return self._composer_menus.placing_panel
+
+    @_placing_panel.setter
+    def _placing_panel(self, value):
+        self._composer_menus.placing_panel = value
+
     def _dismiss_add_menu(self):
-        if self._add_menu is not None:
-            self._add_menu.close()
+        self._composer_menus.dismiss_add_menu()
 
     def _add_menu_closed(self):
-        # 父菜单收起 = 整张级联收起：子卡是它的下一层，不能留在屏幕上孤零零一张。
-        self._add_menu = None
-        self._close_add_panel()
-        self._sync_add_button_open(False)
+        self._composer_menus.add_menu_closed()
 
     def _show_add_menu(self):
-        if self._add_menu is not None:
-            self._add_menu.close()
-            return
-        self._open_add_popup(self._add_menu_actions())
+        self._composer_menus.show_add_menu()
 
     def _open_add_popup(self, actions, heading="添加"):
-        """把一张「添加」卡贴着输入卡左缘弹出来。"""
-        menu = GlassAddPopup(self.add_button, actions, self.composer.width(),
-                             heading, on_close=self._add_menu_closed,
-                             on_submenu_close=self._close_add_panel)
-        self._add_menu = menu
-        menu.move(self._add_menu_origin(menu))
-        menu.show()
-        self._sync_add_button_open(True)
+        self._composer_menus.open_add_popup(actions, heading=heading)
 
     def _sync_add_button_open(self, open_):
-        """「＋」触发器的打开态（2026-11-20 对齐原型）。
-
-        菜单开着时按钮常亮一层底色、加号转「×」——这一下它是"收起"的入口，
-        得和静止态区分开。收起只从 `_add_menu_closed` 这一个出口走：点动作、
-        Esc、点外部、再点一次「＋」（`PopupToggle`）最后都汇到这里，四种收起
-        路径按钮都会还原，不需要各自补一份还原逻辑。
-        """
-        state = bool(open_)
-        if self.add_button.property("menuOpen") == state:
-            return
-        self.add_button.setProperty("menuOpen", state)
-        self.add_button.update()
-
-    # ── 右侧子面板（技能 / 连接器）────────────────────────────────
-    #
-    # 参考稿（2026-11-20）是一套两级菜单：父卡列出入口、行尾一个「›」，子卡贴在
-    # 父卡右侧、顶端对齐**它所属的那一行**。以前子卡是按"输入框上方往上长"摆的
-    # （`_add_menu_origin`），一屏放不下就被夹到屏幕最顶上，跟它从哪一行点出来
-    # 毫无关系——用户看到一张悬在窗口外的卡，不知道自己在哪一层。
+        self._composer_menus.sync_add_button_open(open_)
 
     def _close_add_panel(self):
-        """收起右侧子卡（不牵连父菜单）。"""
-        panel = self._add_panel
-        self._add_panel = None
-        self._add_panel_anchor = None
-        if hasattr(self, "_cascade_guard"):
-            self._cascade_guard.detach()
-        if panel is not None:
-            try:
-                panel.close()
-            except RuntimeError:
-                pass          # 已随 WA_DeleteOnClose 销毁
-        menu = self._add_menu
-        if menu is not None:
-            sync = getattr(menu, "sync_hover", None)
-            if callable(sync):
-                sync()
-
-    def _add_panel_closed(self):
-        """子卡自己收起了（Esc / 点空白 / 点了卡里的动作）：菜单一起收。"""
-        panel = self._add_panel
-        if panel is None:
-            return        # 已经在 `_close_add_panel` 里摘掉了：这是程序内换卡/父菜单收起
-        self._add_panel = None
-        self._add_panel_anchor = None
-        if hasattr(self, "_cascade_guard"):
-            self._cascade_guard.detach()
-        menu = self._add_menu
-        if menu is not None:
-            clear = getattr(menu, "clear_open_row", None)
-            if callable(clear):
-                clear()
-            self._dismiss_add_menu()
-
-    def _open_add_panel(self, build, anchor):
-        """在父菜单右侧挂一张子卡：先按「行下方剩多少」定尺寸，再摆到那一行旁边。"""
-        self._close_add_panel()
-        panel = build()
-        self._add_panel = panel
-        self._add_panel_anchor = anchor
-        if hasattr(self, "_cascade_guard"):
-            self._cascade_guard.attach()
-        self._fit_add_panel(panel)
-        panel.move(self._submenu_origin(panel, anchor))
-        panel.show()
-        menu = self._add_menu
-        if menu is not None:
-            sync = getattr(menu, "sync_hover", None)
-            if callable(sync):
-                sync()
-                QTimer.singleShot(0, menu, sync)
-        # `show()` 里还会跑一次 polish（字号/主题重贴、滚动区第一次算 viewport、
-        # 行按真实宽度重量），卡片有可能比 show 之前高一截。那时的位置就是照旧
-        # 高度算的：底边冲出屏幕，最后一行（「管理技能」）落到看不见的地方
-        # ——2026-11-20 用户截图。所以显示之后再按**最终**高度收一次尾。正常
-        # 字号档下这一步算出来和 show 前一致（18pt 实测 821,425 578 不变），
-        # 是保险不是主路径。
-        QTimer.singleShot(0, self, lambda: self._settle_add_panel(panel))
-
-    def _panel_bounds(self) -> QRect:
-        """子卡可用的矩形：**主窗口客户区 ∩ 屏幕可用区**。
-
-        以前只用 `screen().availableGeometry()`：窗口一非最大化，子卡就能长到
-        窗口外、漂在桌面上——看起来像另一个应用的窗口，而且和它所属的那一行
-        失去了视觉联系。窗口本身就是"这块界面的边界"，浮层越出去用户就找不到
-        归属。窗口被拖到屏幕外或极小（窗口内根本放不下一张卡）时退回屏幕：
-        宁可越窗，也不要压成一条。
-        """
-        screen = self.screen()
-        area = screen.availableGeometry() if screen is not None else QRect()
-        frame = self.geometry()
-        if area.isNull() or not frame.isValid():
-            return area if not area.isNull() else frame
-        overlap = area.intersected(frame)
-        if overlap.width() < 320 or overlap.height() < 260:
-            return area
-        return overlap
+        self._composer_menus.close_add_panel()
 
     def _fit_add_panel(self, panel):
-        """按「以父卡中心为轴、上下各还剩多少」给子卡定尺寸。
-
-        子卡与父卡垂直居中（参考图 2026-11-20），比父卡高时向**上下两侧**同时
-        延伸，所以拿掉的不是"父卡顶到窗口底"，而是"中心到最近那条边界"的两倍。
-        列表放不下就自己滚，卡片不会为了塞内容而漂出边界，也不会把两张卡挤散。
-
-        边界太矮（连一张"最小可用卡"都放不下）时退到下界 `min_card_height()`
-        （固定开销 + 两行），由 `_submenu_origin` 的纵向夹边抬进去——这时宁可
-        压短，也不要长到屏幕外。
-        """
-        bounds = self._panel_bounds()
-        if bounds.isNull():
-            return
-
-        floor = getattr(panel, "min_card_height", None)
-        floor = floor() if callable(floor) else ui_px(240)
-        budget = bounds.height() - 8
-        centre = self._submenu_centre()
-        if centre is not None:
-            span = 2 * min(centre - bounds.top() - 4, bounds.bottom() - 4 - centre)
-            budget = min(budget, max(span, floor))
-        panel.fit_to_height(budget)
-
-    def _submenu_centre(self):
-        """子卡纵向的中心（屏幕坐标）：父卡**卡面**中心；没有父卡时用那一行。
-
-        `_fit_add_panel` 与 `_submenu_origin` 必须用同一个中心，否则"按剩下的
-        空间压高度"和"往哪儿放"会各算各的，卡片不是被裁一截就是贴不满意。
-        """
-        from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
-
-        menu = self._add_menu
-        try:
-            if menu is not None:
-                origin = menu.mapToGlobal(QPoint(0, 0))
-                return origin.y() + POPUP_MARGIN + (menu.height() - 2 * POPUP_MARGIN) / 2
-        except RuntimeError:      # 菜单刚被销毁
-            pass
-        anchor = self._add_panel_anchor
-        try:
-            row_top = self._anchor_origin(anchor)
-        except (RuntimeError, AttributeError):
-            return None
-        if row_top is None:
-            return None
-        try:
-            height = anchor.height() if anchor is not None else 0
-        except RuntimeError:
-            height = 0
-        return row_top.y() + height / 2
-
-    def _settle_add_panel(self, panel):
-        """显示后的那一拍：按最终高度重定尺寸并重摆位置。"""
-        if panel is not self._add_panel:
-            return                       # 已经换了卡 / 收起了
-        try:
-            self._fit_add_panel(panel)
-            self._place_add_panel(panel)
-        except RuntimeError:             # 卡已随 WA_DeleteOnClose 销毁
-            pass
-
-    def _place_add_panel(self, panel=None):
-        """子卡尺寸变了（搜索筛掉一批 / 换字号档 / 主窗挪动缩放）后重定尺寸并落位。
-
-        必须**先 fit 再 move**：清空搜索时列表会变长，只 move 不 fit，底边就冲
-        出边界，接着 `_submenu_origin` 只能把整张卡往上抬——卡顶飘到那一行上面
-        去。fit 之后卡高已经在边界内，落位才是纯粹的"贴着那一行"。
-        """
-        panel = panel if panel is not None else self._add_panel
-        anchor = self._add_panel_anchor
-        if panel is None or anchor is None or self._placing_panel:
-            return
-        self._placing_panel = True
-        try:
-            self._fit_add_panel(panel)
-            panel.move(self._submenu_origin(panel, anchor))
-        finally:
-            self._placing_panel = False
+        self._composer_menus.fit_add_panel(panel)
 
     def _reposition_open_popups(self):
-        """主窗移动/缩放后把两张浮层重新挂回去。
-
-        浮层是独立顶层窗口，Qt 不会让它们跟着宿主走：把窗口拖到另一块屏幕、或
-        拉窗口大小时，菜单与子卡会留在原地——视觉上像两张被别人丢下的窗口。
-        这里按当前几何重摆；子卡还会顺带按新边界重新压高度。
-        """
-        menu = self._add_menu
-        if menu is not None:
-            try:
-                menu.move(self._add_menu_origin(menu))
-            except RuntimeError:
-                self._add_menu = None
-        if self._add_panel is not None:
-            try:
-                self._place_add_panel(self._add_panel)
-            except RuntimeError:
-                self._add_panel = None
-
-    def _anchor_origin(self, anchor):
-        """`anchor`（父卡里的那一行）在屏幕上的左上角；拿不到就退回「＋」按钮。
-
-        父卡随 `WA_DeleteOnClose` 销毁后 `mapToGlobal` 会抛 `RuntimeError`，
-        子卡这时还没收完，仍需要有个位置可算。
-        """
-        try:
-            if anchor is not None:
-                return anchor.mapToGlobal(QPoint(0, 0))
-        except RuntimeError:
-            pass
-        return self.add_button.mapToGlobal(QPoint(0, 0))
+        self._composer_menus.reposition_open_popups()
 
     def _submenu_origin(self, panel, anchor):
-        """子卡贴父卡右缘展开，**与父卡垂直居中**；右侧放不下就翻到左边。
-
-        形态照参考图（WorkBuddy「添加 › 技能」，2026-11-20 用户第三次比对后定稿）：
-        两张卡并排，子卡比父卡高时向**上下两侧**同时延伸——顶端高于父卡、底端低于
-        父卡，纵向中心对齐。早先那版跟"那一行"齐平，卡片只能从父卡下半截开始往下
-        长，看着像挂在菜单下面的一张独立的卡，而不是同一层的展开。
-
-        横向：两张**卡面**之间留 `ADD_SUBMENU_GAP`（两边各减一个 `POPUP_MARGIN`
-        的透明阴影边，屏幕上那道缝才是这个数）。
-        纵向：中心对齐；`_fit_add_panel` 已按"父卡顶端到边界底边"压过高度，所以
-        只有窗口太矮时才需要夹边。
-        """
-        from codepulse.glass.controls import ADD_SUBMENU_GAP
-        from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
-
-        gap = ui_px(ADD_SUBMENU_GAP)
-        menu = self._add_menu
-        try:
-            origin = menu.mapToGlobal(QPoint(0, 0)) if menu is not None else None
-        except RuntimeError:      # 菜单刚被销毁
-            origin = None
-        if origin is None:
-            # 没有父卡（测试直接调用 / 菜单已销毁）：退回「那一行」甚至「＋」按钮。
-            row_top = self._anchor_origin(anchor)
-            left = row_top.x()
-            try:
-                right = anchor.mapToGlobal(QPoint(anchor.width(), 0)).x()
-            except (RuntimeError, AttributeError):
-                right = self.add_button.mapToGlobal(
-                    QPoint(self.add_button.width(), 0)).x()
-        else:
-            left = origin.x() + POPUP_MARGIN
-            right = origin.x() + menu.width() - POPUP_MARGIN
-
-        centre = self._submenu_centre()
-        if centre is None:
-            centre = self._anchor_origin(anchor).y() + panel.height() / 2
-
-        x = right + gap - POPUP_MARGIN
-        # 卡面对卡面居中：面板控件顶含 POPUP_MARGIN 阴影边，y + h/2 恰是卡面中心，
-        # 不需要再补一次边距（多减一次整体上浮 8px，两张卡的视觉中心错开）。
-        y = round(centre - panel.height() / 2)
-        bounds = self._panel_bounds()
-        if not bounds.isNull():
-            if x + panel.width() > bounds.right() + 1 - 4:
-                # 右边放不下（窗口贴边 / 窗口太窄）：翻到父卡左侧，而不是把它
-                # 推出窗口。
-                x = max(bounds.left() + 4, left - gap - panel.width() + POPUP_MARGIN)
-            y = max(bounds.top() + 4, min(y, bounds.bottom() + 1 - panel.height() - 4))
-        return QPoint(x, y)
+        return self._composer_menus.submenu_origin(panel, anchor)
 
     def _add_menu_origin(self, menu):
-        """贴输入卡左缘向上展开；窗口贴边或分屏时夹回可用区域。
-
-        旧版直接 `move(mapToGlobal(...))`：窗口贴屏幕右缘时整张卡会落到屏幕外，
-        用户点「＋」看不到任何东西。
-
-        纵向锚的是**卡面**，不是窗口：卡面下沿钉在 composer.top-8——仍在
-        「默认工作区」芯片行内（`_layout_stage` 把芯片钉在 `y - picker.height() - 4`，
-        高 30，文字居中在 -26..-10），芯片整行被盖住，只有胶囊那 4px 圆弧底边
-        露在影子底下——静止态它本来就没有底色。
-
-        历史三版：更早的版本窗口底边还在卡片外一圈，暗卡下沿只到 composer.top-16，
-        芯片下半截连字一起露出来；随后一版把窗口压到 composer.top+POPUP_MARGIN，
-        暗卡贴住输入卡顶边——代价是那圈**投影**（当年贴卡处累计约 37/255 黑）
-        整段落进输入卡顶部，读起来就是"弹窗挡住了输入框"；于是窗口底边改停在
-        composer.top。2026-11-21 投影按参考稿重标定（环 12px、坠 3px、峰 26）后，
-        "窗口贴 composer.top"会把卡面抬到 composer.top-12，芯片文字下沿整段露在
-        弹层外面——回到"卡面钉 composer.top-8"：窗口底边压进输入卡顶边
-        POPUP_MARGIN-8 = 4px，但压进来的只有环里**最外那段影子尖**（离卡 4px 处
-        累计 26×(8/12)²≈12/255，向下 4px 渐隐到 0），是分层投影落在下层内容上的
-        正常形态，不再有当年那道 37/255 的灰带。
-
-        横向：卡面左缘对齐输入卡左缘，窗口坐标先减掉自带的 POPUP_MARGIN 透明环。
-        """
-        from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
-
-        anchor = self.composer.mapToGlobal(QPoint(0, 0))
-        x, y = anchor.x() - POPUP_MARGIN, anchor.y() - menu.height() + POPUP_MARGIN - 8
-        screen = self.screen()
-        if screen is not None:
-            bounds = screen.availableGeometry()
-            x = max(bounds.left() + 4, min(x, bounds.right() + 1 - menu.width() - 4))
-            y = max(bounds.top() + 4, min(y, bounds.bottom() + 1 - menu.height() - 4))
-        return QPoint(x, y)
+        controller = getattr(self, "_composer_menus", None)
+        if controller is not None:
+            return controller.add_menu_origin(menu)
+        from codepulse.desktop.chat.desktop_composer_menus import ComposerMenuController
+        return ComposerMenuController.compute_add_menu_origin(self, menu)
 
     def _add_menu_actions(self):
-        """「添加」菜单的实时内容。
-
-        每次打开都按当前状态重建：计划模式开着时行尾点状态点，连接器/技能条数
-        与目标摘要跟着变。这些文字**不画在行里**（2026-11-16 用户砍掉了右侧说明
-        列），只作 tooltip / 无障碍描述——悬停能读到"为什么这行是灰的"，屏幕上
-        保持一行一个动作。
-
-        「引用对话中的文件」这一行同日被砍掉：本会话用过的文件本来就挂在输入框
-        上方，多一个入口只会多一次点击。
-        """
-        busy = bool(self.busy)
-        goal = " ".join((self.goal_text or "").split())
-        goal_detail = (goal if len(goal) <= 11 else goal[:11] + "…") if goal else ""
-        skills = self._skill_count()
-        connectors = self._connector_count()
-        return [
-            {"icon": "file", "title": "文件", "detail": "",
-             "callback": self._choose_files, "enabled": not self._input_locked},
-            None,
-            {"icon": "goal", "title": "目标", "detail": goal_detail,
-             "callback": self._edit_goal, "enabled": not busy},
-            {"icon": "plan", "title": "计划",
-             "detail": "点击退出" if self.plan_mode else "",
-             "callback": self._toggle_plan_mode, "enabled": not busy,
-             "state": "on" if self.plan_mode else None},
-            {"icon": "feedback", "title": "反馈", "detail": "",
-             "callback": self._send_feedback, "enabled": not busy},
-            None,
-            {"icon": "skill", "title": "技能",
-             "detail": f"{skills} 个可用" if skills else "暂无技能",
-             "submenu": self._show_skill_menu, "enabled": bool(skills) and not busy},
-            {"icon": "connector", "title": "连接器",
-             "detail": f"{connectors} 个工具服务" if connectors else "点击添加",
-             "submenu": self._open_connector_settings},
-        ]
+        return self._composer_menus.add_menu_actions()
 
     def _open_connector_settings(self, anchor=None):
-        """连接器：就地打开管理卡，不再跳「设置 · 工具」。
-
-        以前这里 `open_settings("tools")`：用户点的是一个开关，被打断到另一页
-        去填表单，回来还得自己找回对话。现在与技能同形态——「添加」菜单右侧一张
-        浮层，搜索、启用/停用、改配置、删除都在卡里完成。写盘仍走同一套 config
-        接口（`desktop_connectors` 只做视图折算与表单，不发明存储）。
-        """
-        self._show_connector_panel(anchor)
-
-    def _connector_rows(self):
-        """当前项目的连接器视图模型（含停用项）。
-
-        配置写坏时 `mcp_server_rows` 可能抛异常——面板本身是唯一的修复入口，
-        打不开就等于把用户锁在门外，所以这里退化成空列表。
-        """
-        from codepulse.desktop.settings.desktop_mcp import mcp_server_rows
-        try:
-            return mcp_server_rows(self.project,
-                                   user_config=getattr(self, "user_config_path", None),
-                                   trust_path=getattr(self, "mcp_trust_path", None),
-                                   live=dict(getattr(self, "mcp_summary", []) or []))
-        except Exception:
-            logging.getLogger(__name__).warning("无法读取 MCP 连接器配置", exc_info=True)
-            return []
-
-    def _show_connector_panel(self, anchor=None):
-        from codepulse.glass.controls import ConnectorPanel
-        from codepulse.desktop.chat.desktop_connectors import connector_entries
-
-        entries = connector_entries(self._connector_rows(),
-                                    on_toggle=self._toggle_connector,
-                                    on_edit=self._edit_connector)
-
-        def build():
-            return ConnectorPanel(
-                self, entries, None, heading="连接器",
-                add=self._add_connector, on_close=self._add_panel_closed,
-                on_resize=self._place_add_panel)
-
-        self._open_add_panel(build, anchor or self.add_button)
+        self._composer_menus.open_connector_settings(anchor)
 
     def _toggle_connector(self, row):
-        """行尾开关：写盘成功才翻转，失败留原状并说明原因。"""
-        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary, mcp_config_layer
-
-        wanted = not row.enabled
-        layer = mcp_config_layer(row.entry.get("origin", "project"))
-        changed = set_mcp_server_enabled(
-            self.project, row.name, wanted,
-            user_config=getattr(self, "user_config_path", None), layer=layer)
-        if not changed:
-            self._set_status(f"{'启用' if wanted else '停用'} {row.name} 失败："
-                             "配置文件可能已被外部改动", timeout_ms=8000)
-            return
-        clear_mcp_summary(self, row.name)
-        panel = self._add_panel
-        if panel is not None and hasattr(panel, "set_enabled"):
-            panel.set_enabled(row.name, wanted,
-                              status="已启用 · 下一条消息生效" if wanted else "已停用 · 不参与连接")
-        self._set_status(f"已{'启用' if wanted else '停用'} {row.name}，下一条消息生效",
-                         timeout_ms=6000)
+        self._composer_menus.toggle_connector(row)
 
     def _add_connector(self):
-        from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
-        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
-        from codepulse.config import mcp_server_names
-
-        user_cfg = getattr(self, "user_config_path", None)
-        storage = user_config_path(user_cfg)
-
-        def submit(name, definition):
-            if name in mcp_server_names(self.project, user_config=user_cfg):
-                return f"{name} 已在配置中；请先在面板里编辑它，或先移除再添加。"
-            try:
-                upsert_mcp_server(self.project, name, definition,
-                                  user_config=user_cfg, layer="user")
-            except (ValueError, OSError) as exc:
-                return f"保存失败：{exc}"
-            self._remember_connector_trust(name, layer="user")
-            clear_mcp_summary(self, name)
-            self._set_status(f"已添加全局连接器 {name}，所有项目空间下一条消息生效", timeout_ms=6000)
-            return None
-
-        self._dismiss_connector_panel()
-        ConnectorEditorDialog.open(self, name="", config=None, origin="user",
-                                   storage=storage, on_submit=submit)
-
-    def _edit_connector(self, row):
-        from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
-        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary, mcp_config_layer
-
-        entry = row.entry
-        layer = mcp_config_layer(entry.get("origin", "project"))
-
-        def submit(name, definition):
-            try:
-                upsert_mcp_server(self.project, name, definition,
-                                  user_config=getattr(self, "user_config_path", None),
-                                  layer=layer)
-            except (ValueError, OSError) as exc:
-                return f"保存失败：{exc}"
-            self._remember_connector_trust(name, layer=layer)
-            clear_mcp_summary(self, name)
-            self._set_status(f"已保存连接器 {name}，下一条消息生效", timeout_ms=6000)
-            return None
-
-        def remove(name):
-            if not remove_mcp_server(self.project, name,
-                                     user_config=getattr(self, "user_config_path", None),
-                                     layer=layer):
-                return "移除失败：配置文件可能已被外部改动"
-            clear_mcp_summary(self, name)
-            self._set_status(f"已移除连接器 {name}，下一条消息生效", timeout_ms=6000)
-            return None
-
-        self._dismiss_connector_panel()
-        ConnectorEditorDialog.open(self, name=entry["name"], config=entry["config"],
-                                   origin=entry.get("origin", "project"),
-                                   storage=entry.get("storage"),
-                                   on_submit=submit, on_remove=remove)
+        self._composer_menus.add_connector()
 
     def _remember_connector_trust(self, name, *, layer="project"):
-        """用户亲手填的连接命令等于确认过来源，直接记住信任。
-
-        与 `/mcp add` 同一口径：不记的话，下一条消息会为刚保存的服务再弹一次
-        确认框，用户会以为自己刚才的保存没生效。用户级定义本来就不需要确认。
-        """
-        if layer != "project":
-            return
-        config = next((item for item in load_mcp_servers(
-            self.project, user_config=getattr(self, "user_config_path", None),
-            include_disabled=True) if item.name == name), None)
-        if config is None:
-            return
-        remember_mcp_trust(self.mcp_trust_path, str(Path(self.project).resolve()),
-                           name, server_fingerprint(config))
-
-    def _dismiss_connector_panel(self):
-        """打开配置窗前先把整张级联收起：Qt 弹层抢不到焦点会自己 hide，留着会双通知。"""
-        self._dismiss_add_menu()
+        self._composer_menus.remember_connector_trust(name, layer=layer)
 
     def _connector_count(self):
-        """本项目 MCP 服务的数量（用户级 + 项目级合并，项目级覆盖同名）。
+        return self._composer_menus.connector_count()
 
-        `mcp_server_names` 只读两份 YAML 的键名，不展开每条配置，够菜单这一行
-        用；读不出来（配置写坏了）就按 0 处理，不能因为一个坏 YAML 让「添加」
-        菜单打不开。
-        """
-        try:
-            from codepulse.config import mcp_server_names
-            return len(mcp_server_names(self.project,
-                                        user_config=getattr(self, "user_config_path", None)))
-        except Exception:
-            return 0
-
-    # ── 技能：弹层里直接激活，走与 `load_skill` 工具同一条链路 ──────────
     def _skill_catalog(self):
-        catalog = getattr(self, "skills_catalog", None)
-        return list(catalog.list()) if catalog is not None else []
-
-    def _skill_count(self):
-        try:
-            return len(self._skill_catalog())
-        except Exception:
-            return 0
+        return self._composer_menus.skill_catalog()
 
     def _show_skill_menu(self, anchor=None):
-        """技能列表全部展开，描述不截断；多了就滚动，不在中途减掉一批。
-
-        `anchor` 是「技能」那一行：子卡贴着它右侧展开、顶端与它齐平（参考稿
-        2026-11-20）。没有锚点（直接调用，例如测试或快捷键）就退回「＋」按钮。
-        """
-        skills = self._skill_catalog()
-        if not skills:
-            return
-        active = set(self.active_skills.names()) if getattr(self, "active_skills", None) else set()
-        entries = [{"name": skill.meta.name,
-                    "detail": skill.meta.description or "已安装技能",
-                    "active": skill.meta.name in active,
-                    "callback": lambda on, target=skill: self._set_skill_state(target, on)}
-                   for skill in skills]
-        self._open_skill_panel(entries, f"技能 · {len(entries)} 个", anchor)
+        self._composer_menus.show_skill_menu(anchor)
 
     def _open_skill_panel(self, entries, heading, anchor=None):
-        from codepulse.glass.controls import SkillPanel
-
-        def build():
-            return SkillPanel(self, entries, None, heading=heading,
-                              install=self._install_skill_from_folder,
-                              manage=self._open_skills_dir,
-                              on_close=self._add_panel_closed,
-                              on_resize=self._place_add_panel)
-
-        self._open_add_panel(build, anchor or self.add_button)
-
-    def _install_skill_from_folder(self):
-        """从本地目录安装技能：选一个含 SKILL.md 的目录，复制进项目技能目录。
-
-        与 `install_skill` 工具（URL zip → 用户级目录）互补：这条是"我本机
-        已经有一份"，落在项目级 `.codepulse/skills/`，跟着项目走；同名不覆盖，
-        免得把用户正在用的版本悄悄换掉。
-        """
-        source = QFileDialog.getExistingDirectory(self, "选择技能目录（含 SKILL.md）")
-        if not source:
-            return
-        origin = Path(source)
-        if not (origin / "SKILL.md").is_file():
-            self._set_status("所选目录里没有 SKILL.md，不是技能目录", timeout_ms=8000)
-            return
-        target = Path(self.project) / ".codepulse" / "skills" / origin.name
-        if target.exists():
-            self._set_status(f"技能目录 {origin.name} 已存在，未覆盖", timeout_ms=8000)
-            return
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(origin, target)
-            self.skills_catalog.reload(self.project)
-            # reload 会重走信任拆分：未确认的项目级 Skill 停在 pending，
-            # 同步宿主侧清单（/skill allow 与提示语都从这里读）。
-            self.pending_skills = list(getattr(self.skills_catalog, "pending", []) or [])
-        except (OSError, ValueError) as exc:
-            self._set_status(f"安装技能失败：{exc}", timeout_ms=8000)
-            return
-        # 清单与斜杠命令是两份注册：只 reload catalog 的话新技能不出现在 `/` 里。
-        self._reload_skill_commands()
-        self._set_status(f"已安装技能 {origin.name}", timeout_ms=6000)
-
-    def _open_skills_dir(self):
-        """管理技能：打开项目级技能目录，用户自己整理文件夹。"""
-        directory = Path(self.project) / ".codepulse" / "skills"
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self._set_status(f"打不开技能目录：{exc}", timeout_ms=8000)
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
-
-    def _activate_skill(self, skill, *, quiet=False):
-        """热读正文 → 校验预算 → 注册专属工具 → 激活。
-
-        与 `tool/load_skill.py` 的 `execute` 是同一套顺序：跳过任何一步，Skill
-        要么进不了提示词，要么声明的工具在工具表里不存在。
-        `quiet` 供技能面板使用：勾选态已经是回执，再浮一条提示条就把下面的
-        行挡住了；失败仍然要说，那是用户必须知道的事。
-        """
-        from codepulse.skills.parser import fresh_body
-        from codepulse.skills import trust as skill_trust
-        from codepulse.tool.skill_tool import SkillTool
-
-        registry = getattr(self, "skills_registry", None)
-        active = getattr(self, "active_skills", None)
-        if registry is None or active is None:
-            self._set_status("技能系统尚未就绪", timeout_ms=8000)
-            return False
-        try:
-            body = fresh_body(skill)
-            catalog = getattr(self, "skills_catalog", None)
-            skill_trust.verify_project_body(
-                skill,
-                body,
-                trust_path=getattr(catalog, "trust_path", self.skill_trust_path),
-                work_dir=getattr(catalog, "work_dir", self.project),
-            )
-            provenance = {"source": str(skill.source),
-                          "path": str(Path(skill.source_dir) / "SKILL.md")}
-            active.validate(skill.meta.name, body, **provenance)
-            for spec in skill.tool_specs:
-                registry.register_skill_tool(SkillTool(spec))
-            active.activate(skill.meta.name, body, **provenance)
-        except (ValueError, OSError) as exc:
-            self._set_status(f"技能 {skill.meta.name} 未能加载：{exc}", timeout_ms=8000)
-            return False
-        self._track_skill_tools([spec.name for spec in skill.tool_specs])
-        if not quiet:
-            self._set_status(f"已加载技能 {skill.meta.name}", timeout_ms=6000)
-        return True
-
-    def _track_skill_tools(self, names):
-        """把刚注册的 Skill 工具挂进 `skill_tools`，否则下一轮拿不到它。
-
-        `register_extra_tools` 是逐轮从 `self.skill_tools` 抄进"本轮注册表"的，
-        启动期快照之后再激活的技能若只进 `skills_registry`，工具表里就没有它。
-        """
-        registry = getattr(self, "skills_registry", None)
-        tracked = getattr(self, "skill_tools", None)
-        if registry is None or tracked is None:
-            return
-        for name in names:
-            tool = registry.get(name)
-            if tool is not None and all(existing.name != name for existing in tracked):
-                tracked.append(tool)
-
-    def _set_skill_state(self, skill, on):
-        """按目标状态激活/停用，返回真实状态。
-
-        面板只认这个返回值：`validate` 因预算不足拒绝时，勾不能停在已激活上。
-        停用要连它声明的工具一起撤——正文已经不在提示词里，工具还挂在工具表
-        上，模型照着一份消失的说明去调它。
-        """
-        active = getattr(self, "active_skills", None)
-        if active is None:
-            return False
-        names = [spec.name for spec in skill.tool_specs]
-        if not on:
-            active.deactivate(skill.meta.name)
-            registry = getattr(self, "skills_registry", None)
-            if registry is not None:
-                for name in names:
-                    registry.unregister_skill_tool(name)
-            tracked = getattr(self, "skill_tools", None)
-            if tracked is not None:
-                tracked[:] = [tool for tool in tracked if tool.name not in set(names)]
-            return skill.meta.name in active.names()
-        self._activate_skill(skill, quiet=True)
-        return skill.meta.name in active.names()
-
-
+        self._composer_menus.open_skill_panel(entries, heading, anchor)
 
     def _open_plugins(self):
         from codepulse.desktop.settings.desktop_plugins import open_plugins
         open_plugins(self)
 
     def _open_automation(self):
-        if getattr(self, '_automation_active', False):
+        if self._automation_active:
             self._show_chat()
             return
         from codepulse.desktop.automation.desktop_automation import open_automation
@@ -2761,7 +2383,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return _done
 
     def _on_image_encoded(self, key: str, pending, resolved, error):
-        if getattr(self, "_closing", False):
+        if self._closing:
             return
         if error is not None:
             if self._attached_images.get(key) is pending:
@@ -2876,183 +2498,51 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         record_session_model(self.project, self.session_id,
                              model=provider.model, provider=provider.name)
 
-    def _select_session_model(self, metadata):
-        """打开会话时恢复它自己的模型。
+    @property
+    def _model_runtime(self):
+        ctrl = getattr(self, "model_runtime", None)
+        if ctrl is None:
+            from codepulse.desktop.shell.desktop_model_runtime import ModelRuntimeController
+            ctrl = ModelRuntimeController(self)
+            self.model_runtime = ctrl
+        return ctrl
 
-        会话档案里记着这一轮用的模型（`SessionMeta.model/provider`）。清单里
-        找不到那条（换过清单、删了连接）就保持当前选择——历史记录不该把下拉
-        弄空，也不该强行降级成第一个模型还告诉用户"已恢复"。
-        """
-        model = str(getattr(metadata, "model", "") or "")
-        provider = str(getattr(metadata, "provider", "") or "")
-        if not model or not self.providers:
-            return False
-        index = None
-        if provider:
-            index = next((i for i, item in enumerate(self.providers)
-                          if item.model == model and item.name == provider), None)
-        if index is None:
-            index = next((i for i, item in enumerate(self.providers) if item.model == model), None)
-        if index is None or index == self.provider_index:
-            return False
-        self.provider_index = index
-        with QSignalBlocker(self.provider_menu):
-            self.provider_menu.setCurrentIndex(index)
-        if self.busy:
-            # 正在跑的那一轮早就取走了自己的配置快照；运行时对象等收尾再对齐，
-            # 和用户手动换模型时是同一条规矩。
-            self._provider_sync_pending = True
-            self._sync_reasoning_picker()
-            return True
-        self._provider_sync_pending = False
-        self._sync_provider_runtime(close_popup=False)
-        return True
+    @property
+    def _model_source_override(self):
+        return self._model_runtime.source_override
+
+    @_model_source_override.setter
+    def _model_source_override(self, value):
+        self._model_runtime.source_override = value
+
+    @property
+    def _model_config_cache(self):
+        return self._model_runtime.config_cache
+
+    @_model_config_cache.setter
+    def _model_config_cache(self, value):
+        self._model_runtime.config_cache = value
+
+    def _select_session_model(self, metadata, *, refresh_ring: bool = True):
+        return self._model_runtime.select_session_model(metadata, refresh_ring=refresh_ring)
 
     def _provider_activated(self, index):
-        self._settings.sync()
-        if (0 <= index < len(self.providers)
-                and self._settings.value("preferences/provider_key", "") != model_key(self.providers[index])):
-            self._provider_changed(index)
+        self._model_runtime.provider_activated(index)
 
     def _effective_provider_config(self, config):
-        from codepulse.reasoning import with_reasoning_level
-        return with_reasoning_level(config, getattr(self.preferences, "reasoning_level", ""))
+        return self._model_runtime.effective_provider_config(config)
 
     def _sync_reasoning_picker(self, close_popup=True):
-        from codepulse.reasoning import REASONING_TITLES, effective_reasoning_level, reasoning_options, reasoning_title
-        selector = getattr(self, "reasoning_menu", None)
-        if selector is None or not self.providers:
-            return
-        if close_popup and self.provider_menu.popup is not None:
-            self.provider_menu.popup.close()
-        config = self.providers[min(max(self.provider_index, 0), len(self.providers)-1)]
-        options = reasoning_options(config)
-        requested = getattr(self.preferences, "reasoning_level", "")
-        level = effective_reasoning_level(config, requested)
-        disabled = getattr(config, 'thinking', None) is False
-        # 偏好里记的档位在当前模型上不存在（比如换到只支持 low/high 的 gpt-5.1
-        # 而偏好还是 max）：实际发送的会被静默降一档，必须在提示里讲清楚。
-        downgraded = bool(requested) and bool(options) and requested not in dict(options)
-        with QSignalBlocker(selector):
-            selector.clear()
-            for key, _api_value in options:
-                selector.addItem(reasoning_title(config, key), key)
-            if level:
-                selector.setCurrentIndex(next(i for i, item in enumerate(options) if item[0] == level))
-            else:
-                selector._current = -1
-                selector.setText("Off" if disabled else "Default" if options else "Not supported")
-            selector.setEnabled(bool(options) and not disabled)
-            if disabled:
-                tooltip = '思考已关闭'
-            elif downgraded:
-                tooltip = f"已回退：{reasoning_title(config, level) or 'Default'}"
-            elif not options:
-                tooltip = '不支持推理调节'
-            else:
-                tooltip = '推理等级'
-            selector.setToolTip(tooltip)
-        self.provider_menu.refresh_summary()
+        self._model_runtime.sync_reasoning_picker(close_popup=close_popup)
 
     def _reasoning_changed(self, index):
-        if index < 0:
-            return
-        if getattr(self.providers[self.provider_index], 'thinking', None) is False:
-            self._sync_reasoning_picker()
-            return
-        from codepulse.reasoning import reasoning_title
-        level = self.reasoning_menu.itemData(index)
-        # 偏好先落盘：本轮已经冻住自己的模型配置（见 `_launch_turn`），所以新档位
-        # 对正在跑的这轮无影响，但下一轮必须用上。之前 busy 时直接 return，
-        # 界面显示新档位、实际发送旧档位，用户以为改了其实没改。
-        self._persist_preferences(reasoning_level=level)
-        if self.busy:
-            self._provider_sync_pending = True
-            title = reasoning_title(self.providers[self.provider_index], level)
-            self._set_status(f"推理等级已切换为「{title}」，下一轮对话生效",
-                             timeout_ms=3200)
-            return
-        self._sync_provider_runtime()
+        self._model_runtime.reasoning_changed(index)
 
-    def _sync_provider_runtime(self, close_popup=True) -> None:
-        """把依赖"当前 provider"的运行时对象重新对齐。
-
-        模型配置变了（换模型、或在设置里改了接入列表）之后，skill 执行器、
-        上下文窗口和圆环都还指着旧的那一份，必须整体刷新一次。
-        """
-        if not self.providers:
-            return
-        index = min(max(self.provider_index, 0), len(self.providers) - 1)
-        executor = getattr(self, "skill_executor", None)
-        if executor is not None:
-            executor.config = self._effective_provider_config(self.providers[index])
-        self._sync_reasoning_picker(close_popup=close_popup)
-        self.context_window = self._provider_window(index)
-        ring = getattr(self, "context_ring", None)
-        if ring is not None:
-            ring.refresh()
-            if ring.popup.isVisible():
-                ring.show_popup()
+    def _sync_provider_runtime(self, close_popup=True, *, refresh_ring: bool = True) -> None:
+        self._model_runtime.sync_provider_runtime(close_popup=close_popup, refresh_ring=refresh_ring)
 
     def _persist_provider_changes(self, builder) -> Path | None:
-        """把设置窗「模型」页的草稿写回 config.yaml，并把新配置装回运行时。
-
-        写盘失败**不中断**偏好保存：权限 / 外观该存还是要存，模型这次没存上
-        只报一行状态，用户下次再点保存即可。
-        """
-        changed = getattr(builder, "providers_changed", None)
-        if not callable(changed) or not changed():
-            return None
-        providers = builder.result_providers()
-        if not providers:
-            return None
-        page = builder._models_page
-        try:
-            path = self._model_config_path()
-            if path != page.config_path():
-                raise ConfigChangedError("模型配置来源已改变，请重新打开设置后再保存。")
-            path = save_providers(self.project, providers, user_config=self.user_config_path,
-                                  expected_version=page.source_version(), config_path=path,
-                                  image_provider=page.image_provider(), image_defaults=page.image_defaults,
-                                  trust_path=self.config_trust_path, trusted_sections=page.trusted_sections())
-            loaded = self._load_model_config_file(path)
-            self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
-                           if getattr(self, "_model_source_override", None) else loaded)
-        except ConfigChangedError as exc:
-            latest = self._model_config_path()
-            try:
-                selected_cfg = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)]
-                loaded = self._load_model_config_file(latest)
-                self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
-                               if getattr(self, "_model_source_override", None) else loaded)
-                self.providers = self.config.providers
-                self.provider_index = next(
-                    (i for i, cfg in enumerate(self.providers)
-                     if cfg.name == selected_cfg.name and cfg.model == selected_cfg.model),
-                    next((i for i, cfg in enumerate(self.providers) if cfg.name == selected_cfg.name), 0),
-                )
-                self._rebuild_provider_menu()
-                with QSignalBlocker(self.provider_menu):
-                    self.provider_menu.setCurrentIndex(self.provider_index)
-                self._sync_provider_runtime()
-                page.replace_from_disk(self.providers, self.provider_index, latest)
-                self._persist_preferences(provider_index=self.provider_index)
-            except (OSError, ConfigError):
-                pass
-            self._set_status(f"保存模型配置失败：{exc}")
-            return None
-        except (OSError, ConfigError) as exc:
-            self._set_status(f"保存模型配置失败：{exc}")
-            return None
-        self.providers = self.config.providers
-        self.provider_index = min(max(self.provider_index, 0), max(0, len(self.providers) - 1))
-        self._rebuild_provider_menu()
-        self._sync_provider_runtime()
-        page.mark_saved()
-        monitor = getattr(self, '_model_config_watch', None)
-        if monitor is not None:
-            monitor.reset()
-        return path
+        return self._model_runtime.persist_provider_changes(builder)
 
     def _capability_changed(self, index):
         if not self.busy:
@@ -3063,300 +2553,34 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._apply_pulse_speed(mode)
 
     def _apply_pulse_speed(self, mode=None):
-        """把能力模式对应的脉动周期推给顶栏状态线。
-
-        单一落点：能力模式在若干处被设置（下拉、顶栏 Spark、恢复偏好），
-        全部收敛到这里，避免有哪条路径忘了同步动效。
-        """
-        topbar = getattr(self, "topbar", None)
+        topbar = self.topbar
         if topbar is None:
             return
         mode = self.capability_mode if mode is None else mode
         topbar.set_pulse_speed(CAPABILITY_PULSE_MS.get(mode, CAPABILITY_PULSE_FALLBACK))
 
     def _persist_preferences(self, **changes):
-        """Write the changed fields back to the app-level store (+ the project file).
-
-        ``appearance=False``: 改模型 / 权限 / 能力这些快捷操作只动运行时字段，
-        不能把手里那份可能过期的外观快照提成应用级主题（见 docs/theme-settings.md）。
-        """
-        preferences = getattr(self, "preferences", None)
-        if preferences is None:
-            return
-        if "provider_index" in changes and 0 <= changes["provider_index"] < len(self.providers):
-            changes["provider_key"] = model_key(self.providers[changes["provider_index"]])
-            changes["provider_source"] = str(self._model_config_path())
-        for key, value in changes.items():
-            setattr(preferences, key, value)
-        try:
-            desktop_panels.save_window_preferences(
-                self.project, preferences, settings=self._settings, appearance=False,
-                changed_fields=changes.keys())
-        except OSError as exc:
-            self._set_status(f"保存设置失败：{exc}")
+        self._model_runtime.persist_preferences(**changes)
 
     def _load_model_config_file(self, path):
-        """Load a model config, gating project-controlled routing fields.
-
-        ``~/.codepulse/config.yaml`` is maintained by the user, so it stays
-        trusted.  A ``<project>/.codepulse/config.yaml`` travels with the
-        repository: its ``base_url`` / ``headers`` may only route requests
-        after the user explicitly saved the model configuration once.
-        """
-        target = Path(path)
-        global_config = user_config_path(self.user_config_path)
-        try:
-            if os.path.normcase(str(target.resolve(strict=False))) == os.path.normcase(
-                    str(global_config.resolve(strict=False))):
-                return load(target)
-        except (OSError, ValueError, RuntimeError):
-            pass
-        project = (target.parent.parent
-                   if target.parent.name == ".codepulse" and target.name == "config.yaml"
-                   else None)
-        # A missing file has no routing fields to gate; keep the historical
-        # single-argument call so callers still get the "配置文件不存在" error.
-        if project is None or not target.is_file():
-            return load(target)
-        return load(target, project_root=project, trust_path=self.config_trust_path)
+        return self._model_runtime.load_model_config_file(path)
 
     def _model_config_path(self):
-        return (getattr(self, "_model_source_override", None)
-                or model_scope.save_path(self.project, self.model_scope,
-                                         user_config=self.user_config_path))
+        return self._model_runtime.model_config_path()
 
     def _reload_model_config(self):
-        """Publish a valid external edit without replacing the conversation or drafts."""
-        from codepulse.config import config_version
-        path = self._model_config_path()
-        try:
-            loaded = self._load_model_config_file(path)
-        except (OSError, ConfigError, UnicodeError):
-            # YAML parser errors can contain source lines (including API keys).
-            self._set_status("模型配置更新失败，继续使用上次有效配置。请检查配置文件格式与字段。")
-            return
-        previous = self.providers[self.provider_index] if self.providers else None
-        preferred = self.preferences.provider_key
-        self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
-                       if getattr(self, "_model_source_override", None) else loaded)
-        self.providers = self.config.providers
-        self.provider_index = model_index(self.providers, self.preferences)
-        same_connection = False
-        if previous is not None and not any(model_key(item) == preferred for item in self.providers):
-            for index, item in enumerate(self.providers):
-                if item.name == previous.name:
-                    self.provider_index = index
-                    same_connection = preferred == model_key(previous)
-                    break
-        self.preferences.provider_index = self.provider_index
-        self._rebuild_provider_menu()
-        with QSignalBlocker(self.provider_menu):
-            self.provider_menu.setCurrentIndex(self.provider_index)
-        self._sync_provider_runtime()
-        if same_connection:
-            self._persist_preferences(provider_index=self.provider_index)
-        builder = getattr(self, '_settings_builder', None)
-        page = getattr(builder, '_models_page', None)
-        if page is not None and page._editor is None and not page.providers_changed():
-            # A save-conflict recovery may already have installed this exact
-            # revision. Avoid rebuilding its forms and clearing their feedback.
-            if page.config_path() != path or page.source_version() != config_version(path):
-                page.replace_from_disk(self.providers, self.provider_index, path)
+        self._model_runtime.reload_model_config()
 
     def _adopt_remembered_catalogue(self) -> bool:
-        """把"上次选中的模型所在的那份清单"整体接过来。
-
-        只给**自己没有 ``config.yaml``** 的工作区用（安装目录、空文件夹、通用
-        会话）：它们没有自己的清单可展示，沿用上次那份比让下拉变空好。工作区
-        自己有清单时绝不调用——否则换个空间就看到别处的模型，保存还会把改动
-        写进别人的文件（用户报过"模型老是换套"）。
-
-        ``preferences/provider_source`` 记着上次选中模型来自哪份文件；它和刚
-        离开的那个工作区常常不是同一份，所以这里读设置而不是用上一个路径。
-        """
-        if self.model_scope != model_scope.WORKSPACE:
-            return False
-        self._settings.sync()
-        key = self._settings.value("preferences/provider_key", "")
-        source = self._settings.value("preferences/provider_source", "")
-        if not (key and isinstance(source, str) and source):
-            return False
-        # 全局文件不是"借来的清单"：跟随工作区时，工作区自己的配置必须赢过它。
-        if model_scope.is_user_level(source, self.user_config_path):
-            return False
-        if any(model_key(item) == key for item in self.config.providers):
-            return False
-        try:
-            remembered = self._load_model_config_file(Path(source))
-        except (OSError, ConfigError):
-            return False  # Keep the current list if the remembered source is unavailable.
-        if not any(model_key(item) == key for item in remembered.providers):
-            return False
-        self.config = replace(self.config, providers=remembered.providers)
-        self.providers = self.config.providers
-        self._model_source_override = Path(source)
-        return True
+        return self._model_runtime.adopt_remembered_catalogue()
 
     def _load_project_context(self, config=None):
-        """（重新）加载与当前工作区绑定的配置与偏好。
-
-        provider 列表、上下文窗口、偏好文件路径与启用工具都随工作区变化，
-        因此切换工作区时必须整体重跑一遍；否则界面仍会沿用上一个工作区的
-        模型与设置。初始化与 ``_set_project`` 共用这一处逻辑。
-
-        模型配置按「项目级 → 用户级全局默认」解析：项目没有自己的
-        ``.codepulse/config.yaml`` 时继承 ``~/.codepulse/config.yaml``。两者都没有时
-        仍按老路径报错（提示语与改造前一致）；``_set_project`` 不会走到这个分支——
-        它会把内存里的当前配置直接传进来沿用，空项目也能进去。
-
-        ``model_scope == 'global'`` 时不看项目配置，所有工作区都读用户级那一份；
-        文件缺失的报错也指向全局路径，用户一眼能看出该修哪份。
-
-        工作区**自己有** ``.codepulse/config.yaml`` 时，清单就是它自己那份：
-        即便上一轮在别的工作区选过别的模型，也不会把这份顶掉（见
-        :meth:`_adopt_remembered_catalogue`）。
-        """
-        if config is not None:
-            self.config = config
-        else:
-            path = model_scope.catalogue_path(self.project, self.model_scope,
-                                              user_config=self.user_config_path)
-            if path is None and self.model_scope == model_scope.GLOBAL:
-                # 统一档下别回落到项目配置：那会让"统一"变成"看运气"。
-                path = model_scope.user_path(self.user_config_path)
-            self.config = self._load_model_config_file(
-                path if path is not None else self.project / ".codepulse" / "config.yaml")
-            # 这个工作区有没有自己的清单：有就必须用它，没有才轮到"沿用上次那份"。
-            own_catalogue = path is not None and not model_scope.is_user_level(
-                path, self.user_config_path)
-            self._model_source_override = None
-            if not own_catalogue:
-                self._adopt_remembered_catalogue()
-        self.providers = self.config.providers
-        self.provider_index = 0
-        from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
-        self.context_window = (
-            desktop_panels.resolve_window_tokens(self.providers[0]) if self.providers else DEFAULT_CONTEXT_WINDOW
-        )
-        self.preferences_path = desktop_panels.preferences_path(self.project)
-        self.preferences = desktop_panels.load_window_preferences(
-            self.project, len(self.providers), settings=self._settings,
-            persist=self._appearance_controller is None)
-        self.preferences.provider_index = model_index(self.providers, self.preferences)
-        self.provider_index = self.preferences.provider_index
-        self.context_window = self._provider_window()
-        self.enabled_tools = set(self.preferences.enabled_tools)
-        self.max_iterations = MAX_ITERATIONS
-        self.show_usage = self.preferences.show_usage
-        self.show_elapsed = self.preferences.show_elapsed
-        self.show_thinking = self.preferences.show_thinking
-        self.capability_mode = self.preferences.capability_mode
-        self._apply_pulse_speed()
-        monitor = getattr(self, '_model_config_watch', None)
-        if monitor is not None:
-            monitor.reset()
+        self._model_runtime.load_project_context(config=config)
 
     def _rebuild_provider_menu(self):
-        """按新的 provider 列表重建模型下拉框（切换工作区时调用）。"""
-        menu = getattr(self, "provider_menu", None)
-        if menu is None:
-            return
-        menu.blockSignals(True)
-        try:
-            menu.clear()
-            for provider in self.providers:
-                menu.add_provider(provider)
-        finally:
-            menu.blockSignals(False)
+        self._model_runtime.rebuild_provider_menu()
 
-    def _merge_workspace_catalogues(self):
-        """当前工作区 + 所有已登记工作区的模型，按「模型 + 入口」去重。
-
-        「所有工作区统一」不是把手上这一份复制过去，而是把各处用过的模型并成
-        一份：用户说"模型是对整体来说的"，切过去只看到当前工作区那一两个，
-        别处的模型就等于被藏了。去重口径见 :func:`model_scope.merge_catalogues`。
-        """
-        candidates = [list(self.providers)]
-        for project in getattr(self.project_registry, "paths", []):
-            path = project_config_path(project)
-            if not path.is_file():
-                continue
-            try:
-                candidates.append(self._load_model_config_file(path).providers)
-            except (OSError, ConfigError):
-                continue  # 一份坏配置不该挡住统一；它自己的工作区仍会报错。
-        return model_scope.merge_catalogues(candidates)
-
-    def set_model_scope(self, scope, *, silent=False):
-        """切换模型清单范围：跟随工作区 ↔ 所有工作区统一。
-
-        切到「统一」而全局配置文件还不存在时，先把当前工作区的清单写进去——
-        否则用户会看到列表凭空变空，还会以为模型丢了。写失败就整体回退，
-        不留下"设置改了但界面没变"的半截状态。
-        """
-        target_scope = model_scope.normalize(scope)
-        if target_scope == self.model_scope:
-            return True
-        previous = self.model_scope
-        if target_scope == model_scope.GLOBAL:
-            target = model_scope.user_path(self.user_config_path)
-            if not target.is_file():
-                providers = self._merge_workspace_catalogues()
-                if not providers:
-                    self._set_status("当前没有可复制的模型配置，请先在设置里添加模型。")
-                    return False
-                try:
-                    # 先把当前清单整份复制过去：图片/视频生成这些段落不在
-                    # `save_providers` 的写入范围内，只写 providers 会把它们丢掉。
-                    source = self._model_config_path()
-                    if Path(source).is_file():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(source, target)
-                    save_providers(self.project, providers,
-                                   user_config=self.user_config_path, config_path=target,
-                                   trust_path=self.config_trust_path)
-                except (OSError, ConfigError) as exc:
-                    self._set_status(f"无法创建全局模型配置：{exc}")
-                    return False
-        self.model_scope = target_scope
-        self._settings.setValue("preferences/model_scope", target_scope)
-        self._settings.sync()
-        self._model_source_override = None
-        try:
-            self._load_project_context()
-        except (OSError, ConfigError) as exc:
-            self.model_scope = previous
-            self._settings.setValue("preferences/model_scope", previous)
-            self._settings.sync()
-            self._set_status(f"切换模型清单失败：{exc}")
-            return False
-        self._rebuild_provider_menu()
-        self._restore_preferences()
-        if not any(model_key(item) == self.preferences.provider_key for item in self.providers):
-            # 记着的那条模型不在新清单里：把解析结果写回，别让偏好一直指向
-            # 一份已经不参与解析的文件。
-            self._persist_preferences(provider_index=self.provider_index)
-        self._refresh_models_page()
-        if not silent:
-            title, detail = model_scope.describe(self._model_config_path(), self.project,
-                                                 user_config=self.user_config_path)
-            self._set_status(f"模型清单：{title} · {detail}（{len(self.providers)} 个模型）")
-        return True
-
-    def _refresh_models_page(self):
-        """设置页开着时，让它跟着换到新清单（配置路径和模型卡片一起换）。"""
-        builder = getattr(self, "_settings_builder", None)
-        page = getattr(builder, "_models_page", None) if builder is not None else None
-        if page is None:
-            return
-        try:
-            if page._editor is not None:
-                return
-            page.replace_from_disk(self.providers, self.provider_index, self._model_config_path())
-        except (OSError, ConfigError):
-            pass
-
-    def _restore_preferences(self, changed_fields=None, *, refresh_appearance=True):
+    def _restore_preferences(self, changed_fields=None, *, refresh_appearance=True, refresh_ring: bool = True):
         """Apply runtime choices and the latest shared appearance to this window.
 
         `changed_fields` 是本次真正改动的字段：设置页改成"即改即存"之后，
@@ -3400,7 +2624,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._persist_preferences(provider_index=self.provider_index)
         self.permission_mode = preferences.permission_mode
         self.capability_mode = preferences.capability_mode
-        self._sync_provider_runtime()
+        self._sync_provider_runtime(refresh_ring=refresh_ring)
         self._apply_pulse_speed()
         self.enabled_tools = set(preferences.enabled_tools)
         self.max_iterations = MAX_ITERATIONS
@@ -3409,12 +2633,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.show_thinking = preferences.show_thinking
         self.stream_animation = preferences.stream_animation
         appearance = controller.effective if controller is not None else preferences
-        theme.set_animation_theme(preferences.wallpaper_effects_enabled)
+        from codepulse.desktop.shell import desktop_visual_shell as visual_shell
+        theme.set_animation_theme(
+            False if visual_shell.is_lightweight_shell(host=self)
+            else appearance.wallpaper_effects_enabled
+        )
         if refresh_appearance or changed_fields is None or not set(changed_fields).issubset({'theme'}):
             self.apply_theme(appearance.theme)
             self._apply_appearance(appearance, fields=changed_fields)
-        from codepulse.desktop.theme.desktop_wallpaper_effects import sync_wallpaper_effects
-        sync_wallpaper_effects(self)
+        else:
+            if self._rendered_theme is None:
+                self._rendered_theme = theme.current()
+                self._rendered_animation_theme = theme.animation_enabled()
+            transcript = self.transcript
+            if (self._appearance_preferences is None
+                    or (transcript is not None and getattr(transcript, "appearance", None) is None)):
+                self._apply_appearance(appearance, fields=None)
+        visual_shell.sync_visual_effects(self)
 
     def _apply_input_palette(self):
         """Keep the placeholder readable in the current theme."""
@@ -3431,11 +2666,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if input_box is None:
             return
         if font_size is None:
-            prefs = getattr(self, "_appearance_preferences", None)
+            prefs = self._appearance_preferences
             # 输入框跟随正文字号：主题刷新等无参调用必须回到用户设置的字号，
             # 不能回落固定 BODY_SIZE，否则调过字号后一刷主题就被打回默认。
             font_size = prefs.chat_font_size if prefs is not None else typography.BODY_SIZE
-        prefs = getattr(self, "_appearance_preferences", None)
+        prefs = self._appearance_preferences
         family = prefs.chat_font_family if prefs is not None else FONT_FAMILY
         theme.style_widget(
             input_box,
@@ -3530,10 +2765,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             smooth = self._theme_smooth_requested()
         if (chosen == theme.current() and self._rendered_theme == chosen
                 and getattr(self, '_rendered_animation_theme', None) == theme.animation_enabled()):
-            reference = getattr(self, "reference_chrome", None)
+            reference = self.reference_chrome
             if reference and reference.active != theme.is_dark():
                 reference.apply()
             return chosen
+        if getattr(self, '_applying_theme', False):
+            return chosen
+        self._applying_theme = True
         theme.set_theme(chosen, app=application)
         # 主题只换颜色、不换字号档：挂起逐控件的字号重算，把一次切换里上万条
         # Polish/StyleChange 的级联收成一次收尾扫描（见 `desktop_scaling.render_for`）。
@@ -3548,54 +2786,56 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 揭示圆从右上角（正是右侧面板那一角）张开，所以面板必须**第一个**
             # 换好：反过来时圆已经扫过面板，面板却还是旧色/旧白底，
             # 用户看到的就是"主题还没生效，右侧面板周边先变色了"。
-            workspace = getattr(self, 'file_workspace', None)
+            workspace = self.file_workspace
             if workspace is not None:
                 workspace.sync_theme(
                     yield_ms=4 if smooth else None,
-                    update_widgets=getattr(self, '_theme_reveal', None) is None,
+                    update_widgets=self._theme_reveal is None,
                 )
             slicer.tick()
             theme.refresh_widgets(
                 self,
                 yield_ms=4 if smooth else None,
-                update_widgets=getattr(self, '_theme_reveal', None) is None,
+                update_widgets=self._theme_reveal is None,
             )
             slicer.tick()
             self._style_composer_surface()
             self._refresh_topbar_icons()
             slicer.tick()
-            overview_ctrl = getattr(self, "overview_controller", None)
+            overview_ctrl = self.overview_controller
             if overview_ctrl is not None:
                 # 图标与自绘组件按当前主题色渲染，换主题时整批重绘。
                 overview_ctrl.refresh_theme()
-            reference = getattr(self, "reference_chrome", None)
+            reference = self.reference_chrome
             if reference:
                 reference.apply()
             slicer.tick()
-            if getattr(self, "acrylic_enabled", False):
+            from codepulse.desktop.shell import desktop_visual_shell as visual_shell
+            if visual_shell.should_apply_acrylic(self):
                 # 亚克力 tint 是塞给 DWM 的一次性值，重绘不会重设它；档位换了要重新塞。
                 # 只看"上次申请成功过"这个标志，免得对着本来就没开的窗口白调一次 DWM。
                 apply_acrylic(self)
             # 揭示遮罩在场时整窗 update 是白跑：遮罩下的重绘被过滤器吃掉，窗口级
             # 的补画由揭示环逐帧驱动（`ThemeReveal._expose_delta`）。留着这条
             # 整窗 update，每次切片 yield 都会攒出一次全窗壁纸重刷。
-            if getattr(self, '_theme_reveal', None) is None:
+            if self._theme_reveal is None:
                 self.update()
             # 已渲染的富文本片段带着显式前景色，主题切换必须逐段重上色。
             # `apply_theme` 可能被独立调用（系统配色、外部窗口同步、测试），不能
             # 只依赖 `_on_appearance_changed` 之后那一次 `_apply_appearance`。
-            preferences = getattr(self, "_appearance_preferences", None) or self.preferences
-            transcript = getattr(self, "transcript", None)
+            preferences = self._appearance_preferences or self.preferences
+            transcript = self.transcript
             if transcript is not None and getattr(transcript, "messages", None):
                 transcript.apply_appearance(preferences, {"theme"}, smooth=smooth, slicer=slicer)
             slicer.tick()
-            automation = getattr(self, '_automation_page', None)
+            automation = self._automation_page
             if automation is not None:
                 automation.detail.apply_appearance(preferences, {'theme'}, smooth=smooth)
             # 占位符必须**最后**写：上面任何 setStyleSheet（refresh_widgets、reference
             # 的重磨）都会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，先写会被冲掉。
             self._apply_input_palette()
         finally:
+            self._applying_theme = False
             if scaling is not None:
                 # 只补样式表：字号档没变，`_font()` 那 2000+ 次 QFont 复制是白跑。
                 scaling.release(self, fonts=False, slicer=slicer)
@@ -3634,7 +2874,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.apply_theme(appearance.theme)
         self._apply_appearance(appearance, fields=controller.preview_fields,
                                live=controller.live_preview)
-        builder = getattr(self, "_settings_builder", None)
+        builder = self._settings_builder
         sync = getattr(builder, "sync_saved_appearance", None)
         if callable(sync):
             sync(controller.committed)
@@ -3693,7 +2933,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if full or 'scrollbar_width' in fields:
             self.file_workspace.sync_scrollbars(preferences.scrollbar_width)
             self._sync_transcript_right_chrome()
-        automation = getattr(self, '_automation_page', None)
+        automation = self._automation_page
         if automation is not None:
             automation.detail.apply_appearance(
                 self._appearance_preferences, None if full else fields, live=live)
@@ -3709,7 +2949,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if fonts_changed:
                 # 字号变了行高就变了，单行基准高度和最大行数都要重新折算。
                 self.input.sync_height()
-        if getattr(self, '_theme_reveal', None) is None:
+        if self._theme_reveal is None:
             self.main_panel.update()
             self.stage.update()
             self.file_workspace.update()
@@ -3737,7 +2977,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         from codepulse.desktop.settings.desktop_login import BrowserLogin
 
-        login = getattr(self, "_browser_login", None)
+        login = self._browser_login
         if login is None:
             login = BrowserLogin(store, self)
             login.status.connect(lambda text: self._set_status(text, timeout_ms=5200))
@@ -3748,7 +2988,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         login.start()
 
     def _sync_browser_login(self):
-        login = getattr(self, "_browser_login", None)
+        login = self._browser_login
         self.sidebar_navigation.account_chip.set_login_pending(login is not None and login.running)
 
     def _on_account_session_changed(self, session):
@@ -3758,7 +2998,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _on_account_session_expired(self):
         self._account_reauth_required = True
         self._pending_login_account = None
-        timer = getattr(self, "_login_switch_timer", None)
+        timer = self._login_switch_timer
         if timer is not None:
             timer.stop()
         popup = self.sidebar_navigation.account_chip.popup
@@ -3775,7 +3015,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         self.sidebar_navigation.account_chip.set_state(account)
         self._set_status("登录成功，当前任务结束后会自动切换账号。", timeout_ms=8000)
-        timer = getattr(self, "_login_switch_timer", None)
+        timer = self._login_switch_timer
         if timer is None:
             timer = QTimer(self)
             timer.setInterval(750)
@@ -3793,7 +3033,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         account = getattr(self, "_pending_login_account", None)
         if account is None or not self._login_switch_is_safe():
             return
-        timer = getattr(self, "_login_switch_timer", None)
+        timer = self._login_switch_timer
         if timer is not None:
             timer.stop()
         self._pending_login_account = None
@@ -3828,7 +3068,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._set_status("当前没有账号层，无法退出登录", timeout_ms=2600)
             return
         self._pending_login_account = None
-        timer = getattr(self, "_login_switch_timer", None)
+        timer = self._login_switch_timer
         if timer is not None:
             timer.stop()
         store.sign_out()
@@ -3879,7 +3119,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
           ``_pending_settings_category``，等页面建好再切过去。
         """
         if category is not None:
-            if getattr(getattr(self, '_settings_dialog', None), '_plugin_id', None):
+            if getattr(self._settings_dialog, '_plugin_id', None):
                 self._plugin_return = False
                 self._close_settings_page()
             if self._settings_dialog is not None:
@@ -3891,7 +3131,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._pending_settings_category = category
             QTimer.singleShot(0, self, self._open_settings_now)
             return
-        if getattr(self, "_settings_dialog", None) is not None:
+        if self._settings_dialog is not None:
             self._settings_dialog.close()
             return
         # Opening from a fresh event-loop turn avoids a nested loop on the stack.
@@ -3899,23 +3139,36 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _show_settings_category(self, category):
         """把已开的设置页切到某个分类；页面还没建好就是一次空操作。"""
-        builder = getattr(self, "_settings_builder", None)
+        builder = self._settings_builder
         if builder is None:
             return False
         show = (getattr(builder, "show_named_category", None) if isinstance(category, str)
                 else getattr(builder, "show_category", None))
         return bool(show(category)) if callable(show) else False
 
+    def _resume_automation_if_configured(self) -> None:
+        if self._closing:
+            return
+        from codepulse.desktop.automation.desktop_automation import resume_service_if_configured
+        resume_service_if_configured(self)
+
+    def _close_auxiliary_pages(self) -> None:
+        if self._plugins_active or self._plugins_page is not None:
+            from codepulse.desktop.settings.desktop_plugins import close_plugins
+            close_plugins(self)
+        else:
+            self._plugins_active = False
+        if self._automation_active:
+            from codepulse.desktop.automation.desktop_automation import close_automation
+            close_automation(self)
+
     def _open_settings_now(self):
-        if getattr(self, "_closing", False) or getattr(self, "_settings_dialog", None) is not None:
+        if self._closing or self._settings_dialog is not None:
             return
         plugin_id = getattr(self, "_pending_plugin_config", None)
         self._pending_plugin_config = None
         if plugin_id:
-            from codepulse.desktop.settings.desktop_plugins import close_plugins
-            from codepulse.desktop.automation.desktop_automation import close_automation
-            close_plugins(self)
-            close_automation(self)
+            self._close_auxiliary_pages()
         self._sync_appearance()
         settings_project = self.project
         try:
@@ -4061,16 +3314,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 else:
                     live.set_mode(mode)
             return
-        live = getattr(self, "live_permission", None)
+        live = self.live_permission
         if live is not None and getattr(live, "mode", None) != "plan":
             live.set_mode(mode)
 
     # ── 斜杠命令 ──────────────────────────────────────────────
     def _dispatch_command(self, text: str):
         """Handlers run in a worker thread and answer through the drain queue."""
-        prompt_history.append(self.project / ".codepulse", text)
-        self.prompt_history = prompt_history.load(self.project / ".codepulse")
+        self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, text)
         self.input.history = self.prompt_history
+        if changed:
+            self._enqueue_persist(prompt_history.save, self.project / ".codepulse", list(self.prompt_history))
         threading.Thread(
             target=run_command,
             args=(text, self.command_registry, self.command_ui),
@@ -4139,6 +3393,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     # ── 会话资源：运行时 / 记忆 / Hook / 检查点 ────────────────
     def _reset_session_resources(self):
         """Bind project resources and a fresh runtime to the current session."""
+        self._flush_persistence()
         self.memory_manager = MemoryManager(self.project)
         self.instruction_text = load_instructions(self.project)
         self.hook_engine, self.pending_hook_rules = self._load_session_hooks()
@@ -4158,470 +3413,41 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 这样注入的 prompt 一定落在第一个请求里，也不给构造窗口就起 worker 线程。
         self._session_hooks_started = False
 
-    def _load_session_hooks(self):
-        """加载当前项目的 hooks；返回 (引擎, 被信任门挡下的项目级规则)。"""
-        return load_hooks_with_pending(self.project, trust_path=self.hook_trust_path)
-
-    def _hooks_allow_command(self, name):
-        """`/hooks allow <名称>` 的 GUI 线程落地：写信任库并重载 hooks 引擎。
-
-        `/hooks` 命令本体在 worker 线程跑（Kind.LOCAL），它经
-        `DesktopCommandUI.allow_hook` 投递意图到这里；列表与「已确认」回显都由
-        命令层负责，这里只做真正的状态变更。确认入口刻意做成显式命令而不是
-        弹窗：用户看过 allow 回显的完整命令后亲手敲下规则名，等同 /mcp add 的
-        "亲手写下启动命令"语义。
-        """
-        rule = next((item for item in getattr(self, "pending_hook_rules", [])
-                     if item.name == name), None)
-        if rule is None:
-            # 意图排队期间规则可能已随项目切换消失：静默作废，只提示不落地。
-            self._command_output(f"没有待确认的 hook「{name}」。", True)
-            return
-        remember_hook_trust(self.hook_trust_path, str(Path(self.project).resolve()),
-                            rule.name, rule_fingerprint(rule))
-        # 重载引擎：被挡下的规则此刻转正，其余状态不变。只把新引擎挂到当前
-        # runtime 上——bind() 会重置会话身份（新 session_id、丢 writer），
-        # 确认一条 hook 不该让用户丢掉正在进行的会话。
-        self.hook_engine, self.pending_hook_rules = self._load_session_hooks()
-        self.context_runtime.hook_engine = self.hook_engine
-
-    def _skills_allow_command(self, name):
-        """`/skill allow <名称>` 的 GUI 线程落地：写信任库并重扫 Skill 目录。
-
-        `/skill` 命令本体在 worker 线程跑（Kind.LOCAL），它经
-        `DesktopCommandUI.allow_skill` 投递意图到这里；这里只做状态变更，
-        回显文案由命令层负责。重扫走 `_setup_skills`：目录、专属工具、
-        fail-fast 校验与斜杠命令整套重建，与其余安装路径同一条管线。
-        """
-        skill = next((item for item in getattr(self, "pending_skills", [])
-                      if item.meta.name == name), None)
-        if skill is None:
-            # 意图排队期间清单可能已随项目切换消失：只提示不落地。
-            self._command_output(f"没有待确认的 Skill「{name}」。", True)
-            return
-        remember_skill_trust(self.skill_trust_path, str(Path(self.project).resolve()),
-                             skill.meta.name, skill_fingerprint(skill))
-        self._setup_skills()
-        remaining = getattr(self, "pending_skills", [])
-        if remaining:
-            names = "、".join(item.meta.name for item in remaining)
-            self._command_output(f"仍有 {len(remaining)} 个待确认的 Skill：{names}")
-
-    def _adopt_session(self, session_id, *, synced: bool = False):
-        """Point the runtime at an existing session so archives stay together."""
-        self.session_controller.bind(self.project, self.conversation, session_id,
-                                     active_skills=getattr(self, "active_skills", None),
-                                     hook_engine=self.hook_engine, synced=synced)
-        # 会话指针换了，侧栏高亮要跟着走：`/resume`、启动恢复、切空间这些路径
-        # 不经过点击，也不会每次都刷新列表。
-        navigation = getattr(self, "sidebar_navigation", None)
-        if navigation is not None:
-            navigation.mark_active_session()
-
-    # ── Skill：扫描 / 工具 / 斜杠命令 ─────────────────────────
-    def _setup_skills(self):
-        """Same three-layer scan and tool wiring the terminal client uses."""
-        self.active_skills = ActiveSkills()
-        # 信任门与 hooks 同构：项目级 Skill 在 /skill allow 确认前不进目录。
-        self.skills_catalog, self.pending_skills = load_catalog_with_pending(
-            self.project, trust_path=self.skill_trust_path)
-        if self.pending_skills and hasattr(self, "_status_timer"):
-            names = "、".join(skill.meta.name for skill in self.pending_skills)
-            self._set_status(
-                f"项目带 {len(self.pending_skills)} 个未确认的 Skills，已停用：{names}；"
-                "输入 /skill 查看详情，/skill allow <名称> 确认", timeout_ms=10000)
-        # 安装技能要走网络栈（httpx）：启动界面时不该为它付导入成本，
-        # 用到的那一刻再取。
-        from codepulse.tool import InstallSkillTool
-
-        registry = new_default_registry(self.project)
-        registry.register_skill_tool(LoadSkillTool(self.skills_catalog, self.active_skills, registry))
-        registry.register_skill_tool(
-            InstallSkillTool(self.skills_catalog, self.project, self._reload_skill_commands)
-        )
-        for skill in self.skills_catalog.list():
-            for spec in skill.tool_specs:
-                try:
-                    registry.register_skill_tool(SkillTool(spec))
-                except ValueError:
-                    continue
-        for issue in self.skills_catalog.validate_tools(registry):
-            self.skills_catalog.remove(issue.skill_name)
-        self.skills_registry = registry
-        self.skill_tools = [
-            registry.get(name) for name in ("load_skill", "install_skill") if registry.get(name) is not None
-        ]
-        for skill in self.skills_catalog.list():
-            self.skill_tools.extend(
-                registry.get(spec.name) for spec in skill.tool_specs if registry.get(spec.name) is not None
-            )
-        self.skill_executor = Executor(
-            self.skills_catalog,
-            self.active_skills,
-            registry,
-            self._effective_provider_config(self.providers[self.provider_index]),
-            self._skill_system_prompt,
-            permission_engine=self._skill_fork_permission_engine,
-            permission_prompt=self._ask_permission,
-            # 与 Agent 工具子代理同构：fork 也走当前项目的 Hook 引擎，
-            # PreToolUse 拦截对 Skill 子代理同样生效。用 lambda 取最新引擎，
-            # /hooks allow 之类的运行期重载不被启动期快照锁死。
-            hook_engine=lambda: self.hook_engine,
-            version=__version__,
-            # fork 出去的 Skill 也吃用户设的轮次上限：写项目时它同样会跑很久。
-            max_iterations=getattr(self, "max_iterations", MAX_ITERATIONS),
-            file_history=lambda: self.file_history,
-            make_checkpoint=lambda label: self.session_controller.checkpoint(label),
-        )
-        self._reload_skill_commands()
-
-    def _skill_fork_permission_engine(self):
-        """Skill fork 子代理的权限引擎。
-
-        优先复用当前回合的 live 引擎——它带 UI 档位、会话授权和最新规则；
-        回合还没跑过时按当前 UI 档位现建。绝不能像旧实现那样裸建引擎：
-        mode=None 会回落到用户层 defaultMode，用户层写 bypassPermissions 而
-        会话选「默认」时，子代理就绕过了会话档位。
-        """
-        live = getattr(self, "live_permission", None)
-        if live is not None:
-            return live
-        return PermissionEngine(
-            self.project,
-            mode="plan" if getattr(self, "plan_mode", False) else getattr(self, "permission_mode", None),
-            sandbox=getattr(getattr(self, "skills_registry", None), "sandbox", None),
-        )
-
-    def _skill_system_prompt(self):
-        return self._agent_system_prompt(self.providers[self.provider_index])
-
-    def register_extra_tools(self, registry):
-        """Give the turn registry the Skill tools plus the sub-Agent / team tools."""
-        for tool in getattr(self, "skill_tools", []):
-            try:
-                registry.register_skill_tool(tool)
-            except ValueError:
-                continue
-        for tool in (*getattr(self, "agent_tools", []), *getattr(self, "team_tools", [])):
-            try:
-                registry.register(tool)
-            except ValueError:
-                continue
-
-    # ── Worktree 隔离（ch14）──────────────────────────────────
-    def _setup_worktree(self):
-        """目录不是 git 仓库根时保持 None：/worktree 会明确说明原因。"""
-        self.active_cwd = ""
-        if self.selected_project is None:
-            self.worktree_manager = None
-            return
-        self.worktree_manager = open_manager(self.project)
-        if self.worktree_manager is None:
-            return
-        session = self.worktree_manager.current_session()
-        # 上次没退出 Worktree 就关了客户端：恢复成「还在副本里」，否则用户以为
-        # 自己的改动落在主仓库上，而实际上它们一直写在副本目录。
-        if session is not None and session.worktree_path:
-            self.active_cwd = session.worktree_path
-
-    def effective_cwd(self) -> str:
-        """本轮的工作目录：进入 Worktree 后是副本路径，否则是项目根。"""
-        return self.active_cwd or str(self.project)
-
-    def worktree_accessor(self):
-        manager = getattr(self, "worktree_manager", None)
-        if manager is None:
-            return None
-        return WorktreeAdapter(manager, self._set_active_cwd)
-
-    def _set_active_cwd(self, path):
-        # 命令分派在线程里跑，这里只改属性；界面上由 /worktree 自己的输出交代
-        # 去向，不在这里碰 widget。
-        self.active_cwd = str(path or "")
-
-    # ── 子 Agent 与后台任务 ───────────────────────────────────
-    def _setup_subagents(self):
-        backend = self._project_backends.get(self.project)
-        if backend is None:
-            backend = ProjectBackend(self.project, getattr(self, "worktree_manager", None))
-            self._project_backends[self.project] = backend
-        self.project_backend = backend
-        self.subagent_catalog = backend.catalog
-        # 项目级角色定义同样有信任门（subagent/trust.py）：未确认的不进目录，
-        # 否则克隆一个仓库就等于让对方替换子 Agent 的系统提示词。
-        pending = list(getattr(backend.catalog, "pending", []) or [])
-        if pending and hasattr(self, "_status_timer"):
-            names = "、".join(item.name for item in pending)
-            self._set_status(
-                f"项目带 {len(pending)} 个未确认的 Agent 定义，已停用：{names}；"
-                "输入 /agents 查看详情，/agents allow <名称> 确认", timeout_ms=10000)
-        self.task_manager = backend.tasks
-        self.team_manager = backend.teams
-        self.agent_tool = backend.agent_tool
-        self.agent_tool.worktree_mgr = getattr(self, "worktree_manager", None)
-        self.team_runtime = backend.runtime
-        self.agent_tools = backend.agent_tools
-        self.team_tools = backend.team_tools
-        self._start_task_notifications()
-        self._start_team_consumer()
-        overview = getattr(self, "overview_store", None)
-        if overview is not None:
-            overview.on_session_changed()
-
-    def team_tool_filter(self, name: str) -> bool:
-        """没建团队时把建队/派活类工具藏起来，免得模型对着空气调它们。"""
-        from codepulse.team import tools as team_tools
-
-        manager = getattr(self, "team_manager", None)
-        if manager is None:
-            return True
-        if name in team_tools.TEAM_ONLY_TOOLS and not manager.list():
-            return False
-        return True
-
-    def _subagent_host(self):
-        """Infrastructure a child Agent shares with the running main Agent."""
-        provider = getattr(self, "live_provider", None)
-        registry = getattr(self, "live_registry", None)
-        if provider is None or registry is None:
-            return None
-        from codepulse.agent.agent_tool import SubAgentHost
-        from codepulse.llm import new_provider
-        cfg = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)]
-
-        def _subagent_provider(model):
-            switched = cfg.for_subagent_model(model) if model else None
-            return new_provider(self._effective_provider_config(switched)) if switched is not None else None
-
-        return SubAgentHost(
-            provider=provider,
-            registry=registry,
-            permission_engine=getattr(self, "live_permission", None),
-            permission_prompt=self._ask_permission,
-            hook_engine=getattr(self, "hook_engine", None),
-            version=__version__,
-            cwd=self.effective_cwd(),
-            file_history=self.file_history,
-            max_iterations=self.max_iterations,
-            system_prompt=self._skill_system_prompt(),
-            provider_factory=_subagent_provider,
-            summary_provider=getattr(self, "live_summary_provider", None),
-        )
-
-    def _provider_for_model(self, model):
-        """Role definitions may pin a model; other roles inherit the current one."""
-        if not model or not self.providers:
-            return None
-        from codepulse.llm import new_provider
-
-        index = min(max(self.provider_index, 0), len(self.providers) - 1)
-        switched = self.providers[index].for_subagent_model(model)
-        return new_provider(self._effective_provider_config(switched)) if switched is not None else None
-
-    def _start_task_notifications(self):
-        loop = self.worker_loop()
-        manager = self.task_manager
-        project = self.project
-        sink = self.messages.bind(events.EventScope(project))
-
-        def start():
-            previous = getattr(self, "_consumer_task", None)
-            if previous is not None and not previous.done():
-                previous.cancel()
-            self._consumer_task = loop.create_task(self._consume_task_done(manager, project, sink))
-
-        loop.call_soon_threadsafe(start)
-
-    def _start_team_consumer(self):
-        """常驻消费队员消息：空闲时唤醒 Lead，与终端版的 drain_leads 同一套语义。"""
-        loop = self.worker_loop()
-        manager = self.team_manager
-        sink = self.messages.bind(events.EventScope(self.project))
-
-        def start():
-            previous = getattr(self, "_team_consumer_task", None)
-            if previous is not None and not previous.done():
-                previous.cancel()
-            self._team_consumer_task = loop.create_task(self._consume_team_messages(manager, sink))
-
-        loop.call_soon_threadsafe(start)
-
-    async def _consume_team_messages(self, manager, sink):
-        """在 worker 循环线程上收队员消息，只把文本投进队列。
-
-        "要不要开一轮、怎么渲染"全在 GUI 线程的 `_drain` 里决定——这里碰 widget
-        就是跨线程操作界面。
-        """
-        while True:
-            await asyncio.sleep(TEAM_POLL_SECONDS)
-            try:
-                messages = manager.drain_leads()
-            except Exception:
-                logging.getLogger(__name__).warning("team mailbox drain failed", exc_info=True)
-                continue
-            if messages:
-                sink.put(events.TeamReport("\n".join(messages)))
-
-    async def _shutdown_worker_loop(self):
-        """Cancel the notification consumers, then stop the loop itself."""
-        for attribute in ("_consumer_task", "_team_consumer_task"):
-            task = getattr(self, attribute, None)
-            if task is None:
-                continue
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            setattr(self, attribute, None)
-        await self._end_session_hooks()
-        await asyncio.gather(*(service.close() for service in getattr(self, '_automatic_memory_services', [])),
-                             return_exceptions=True)
-        await asyncio.gather(*(backend.close() for backend in self._project_backends.values()), return_exceptions=True)
-        asyncio.get_running_loop().stop()
-
-    # ── Hook 收口 ─────────────────────────────────────────────
-    def _hook_payload(self, event: HookEvent, **extra) -> dict:
-        runtime = getattr(self, "context_runtime", None)
-        payload = {
-            "event": event.value,
-            "session_id": getattr(self, "session_id", None) or getattr(runtime, "session_id", ""),
-            "cwd": str(self.project),
-            "mode": getattr(self, "permission_mode", None) or "default",
-        }
-        payload.update(extra)
-        return payload
-
-    def _has_hook_rules(self, event: HookEvent) -> bool:
-        """这条事件上有没有规则要跑。
-
-        没有规则就不必惊动 worker 循环——绝大多数使用者根本没配 Hook，不该为
-        一个空事件付出一条常驻线程的代价（也让"没装 Hook 时行为与以前完全一致"
-        成为可验证的事实，而不是口头保证）。
-        """
-        engine = getattr(self, "hook_engine", None)
-        if engine is None:
-            return False
-        return any(getattr(rule, "event", None) == event for rule in getattr(engine, "rules", ()))
-
-    def _spawn_hook_chain(self, *steps: tuple[HookEvent, dict]) -> None:
-        """按顺序派发一串会话事件，界面不等待 Hook 执行。
-
-        用于 new_chat / 打开历史会话这类**同步**路径：SessionEnd 的 payload 在
-        换掉 session_id 之前就抓好了，所以后台任务晚一步跑，看到的仍是旧会话的
-        标识。拦截类事件不在这里——它们必须同步返回判定结果（见 _run_prompt_gate）。
-
-        任务记在 worker 循环自己的集合里（不是在 GUI 线程里攒 future），退出时
-        由 _drain_hook_chains 在**同一条循环**上等待，避免跨线程等待自己而死锁。
-        """
-        if not any(self._has_hook_rules(event) for event, _ in steps):
-            return
-        binding = HookBinding(self.hook_engine, self.context_runtime)
-        self.worker_loop().call_soon_threadsafe(self._schedule_hook_chain, steps, binding)
-
-    def _schedule_hook_chain(self, steps: tuple[tuple[HookEvent, dict], ...], binding) -> None:
-        """在 worker 循环线程上把一个事件链变成任务。"""
-        task = asyncio.ensure_future(binding.chain(steps))
-        self._hook_chain_tasks.add(task)
-        task.add_done_callback(self._hook_chain_tasks.discard)
-
-    async def _drain_hook_chains(self, timeout: float = 1.5) -> None:
-        """给还在飞的会话事件链一个有限的收尾窗口，超时就放弃。
-
-        不加这一步，"刚切完会话就退出"会让 SessionEnd / SessionStart 双双丢失。
-        """
-        tasks = tuple(self._hook_chain_tasks)
-        if not tasks:
-            return
-        try:
-            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            logging.getLogger(__name__).debug("hook chain did not finish before exit")
-
-    async def _dispatch_hook(self, event: HookEvent, **extra) -> DispatchResult:
-        """派发一个会话级事件；prompt 动作的文本进入下一轮 reminder 队列。"""
-        return await self._dispatch_payload(event, self._hook_payload(event, **extra))
-
-    async def _dispatch_payload(self, event: HookEvent, payload: dict) -> DispatchResult:
-        """与 Agent 内部那套一致：Hook 自己的意外只记日志，绝不阻断界面流程。
-
-        唯一的例外是拦截类事件——判定要同步返回给调用方，所以 CancelledError
-        继续传播，其余意外由调用方（_run_prompt_gate）按"拦不住"处理。
-        """
-        return await HookBinding(self.hook_engine, self.context_runtime).dispatch(event, payload)
-
-    async def _end_session_hooks(self, timeout: float = 1.5) -> None:
-        """SessionEnd 只派发一次，并给还在跑的异步 Hook 一个收尾窗口。
-
-        桌面端是区别于 TUI 的另一个宿主：没有这一步，退出时还在飞的 async Hook
-        会随进程一起消失——用户脚本被杀、通知只发出半截。顺序与 TUI 的
-        _close_and_exit 一致：先派发 SessionEnd，再等（有界），最后取消余下的。
-        """
-        if getattr(self, "_session_ended", False):
-            return
-        self._session_ended = True
-        engine = getattr(self, "hook_engine", None)
-        if engine is None:
-            return
-        # 先给"切换会话"留下的 SessionEnd / SessionStart 链一个窗口，再派发本次
-        # 退出的 SessionEnd：否则刚 /clear 或刚打开一个历史会话就关窗，前一条链
-        # 会整体消失。这个窗口单独限时，免得把后面 wait_for_pending 的预算挤掉。
-        await self._drain_hook_chains(min(timeout, 1.0))
-        await self._dispatch_hook(HookEvent.SESSION_END)
-        wait = getattr(engine, "wait_for_pending", None)
-        if callable(wait):
-            try:
-                await asyncio.wait_for(wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                logging.getLogger(__name__).debug("pending hook actions did not finish before exit")
-            except Exception:
-                logging.getLogger(__name__).warning("hook drain failed", exc_info=True)
-        cancel = getattr(engine, "cancel_pending", None)
-        if callable(cancel):
-            cancel()
-
-    async def _consume_task_done(self, manager, project, sink):
-        """The manager and project stay bound for this consumer's lifetime."""
-        queue = manager.subscribe_done()
-        while True:
-            task_id = await queue.get()
-            task = manager.get(task_id)
-            if task is None:
-                continue
-            runtime = getattr(self, "context_runtime", None)
-            if runtime is not None and self.project == project:
-                runtime.append_reminders([self._task_notification(task)])
-            sink.put(events.TaskNotice(str(task.id), str(task.name)))
-
+    def _load_session_hooks(self): return self._runtime_setup._load_session_hooks()
+    def _hooks_allow_command(self, name): return self._runtime_setup._hooks_allow_command(name)
+    def _skills_allow_command(self, name): return self._runtime_setup._skills_allow_command(name)
+    def _adopt_session(self, session_id, *, synced: bool = False): return self._runtime_setup._adopt_session(session_id, synced=synced)
+    def _setup_skills(self): return self._runtime_setup._setup_skills()
+    def _skill_fork_permission_engine(self): return self._runtime_setup._skill_fork_permission_engine()
+    def _skill_system_prompt(self): return self._runtime_setup._skill_system_prompt()
+    def register_extra_tools(self, registry): return self._runtime_setup.register_extra_tools(registry)
+    def _setup_worktree(self): return self._runtime_setup._setup_worktree()
+    @Slot(int, object, object)
+    def _on_worktree_ready(self, generation, project, manager): return self._runtime_setup._on_worktree_ready(generation, project, manager)
+    def effective_cwd(self) -> str: return self._runtime_setup.effective_cwd()
+    def worktree_accessor(self): return self._runtime_setup.worktree_accessor()
+    def _set_active_cwd(self, path): return self._runtime_setup._set_active_cwd(path)
+    def _setup_subagents(self): return self._runtime_setup._setup_subagents()
+    def team_tool_filter(self, name: str) -> bool: return self._runtime_setup.team_tool_filter(name)
+    def _subagent_host(self): return self._runtime_setup._subagent_host()
+    def _provider_for_model(self, model): return self._runtime_setup._provider_for_model(model)
+    def _start_task_notifications(self): return self._runtime_setup._start_task_notifications()
+    def _start_team_consumer(self): return self._runtime_setup._start_team_consumer()
+    async def _consume_team_messages(self, manager, sink): return await self._runtime_setup._consume_team_messages(manager, sink)
+    async def _shutdown_worker_loop(self): return await self._runtime_setup._shutdown_worker_loop()
+    def _hook_payload(self, event: HookEvent, **extra) -> dict: return self._runtime_setup._hook_payload(event, **extra)
+    def _has_hook_rules(self, event: HookEvent) -> bool: return self._runtime_setup._has_hook_rules(event)
+    def _spawn_hook_chain(self, *steps: tuple[HookEvent, dict]) -> None: return self._runtime_setup._spawn_hook_chain(*steps)
+    def _schedule_hook_chain(self, steps: tuple[tuple[HookEvent, dict], ...], binding) -> None: return self._runtime_setup._schedule_hook_chain(steps, binding)
+    async def _drain_hook_chains(self, timeout: float = 1.5) -> None: return await self._runtime_setup._drain_hook_chains(timeout)
+    async def _dispatch_hook(self, event: HookEvent, **extra) -> DispatchResult: return await self._runtime_setup._dispatch_hook(event, **extra)
+    async def _dispatch_payload(self, event: HookEvent, payload: dict) -> DispatchResult: return await self._runtime_setup._dispatch_payload(event, payload)
+    async def _end_session_hooks(self, timeout: float = 1.5) -> None: return await self._runtime_setup._end_session_hooks(timeout)
+    async def _consume_task_done(self, manager, project, sink): return await self._runtime_setup._consume_task_done(manager, project, sink)
     @staticmethod
-    def _task_notification(task):
-        from codepulse.task import Status
-
-        if task.status is Status.COMPLETED:
-            body = task.result or "（子 Agent 没有返回文本）"
-        elif task.err is not None:
-            body = f"{type(task.err).__name__}: {task.err}"
-        elif task.status is Status.CANCELLED:
-            body = "（任务已取消）"
-        else:
-            body = task.result or "（没有结果）"
-        name = f' (name="{task.name}")' if task.name else ""
-        return f"<task-notification>\nTask {task.id}{name}: {task.status}\nResult: {body}\n</task-notification>"
-
-    def _skill_summaries(self):
-        from codepulse.command import SkillSummary
-
-        return [
-            SkillSummary(skill.meta.name, skill.meta.description, str(skill.source), skill.meta.mode)
-            for skill in self.skills_catalog.list()
-        ]
-
-    def _reload_skill_commands(self):
-        from codepulse.command import register_skills_as_commands, remove_skill_commands
-
-        remove_skill_commands(self.command_registry)
-        register_skills_as_commands(self.command_registry, self._skill_summaries(), self.skill_executor)
-
+    def _task_notification(task): return RuntimeSetupController._task_notification(task)
+    def _skill_summaries(self): return self._runtime_setup._skill_summaries()
+    def _reload_skill_commands(self): return self._runtime_setup._reload_skill_commands()
     def _open_session_by_id(self, session_id):
         return self.conversation_view._open_session_by_id(session_id)
 
@@ -4681,17 +3507,71 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             text += f" · 缓存读 {self.cache_read_tokens:,} / 写 {self.cache_write_tokens:,}"
         return text
 
+    def _enqueue_persist(self, fn, *args, **kwargs):
+        if self._closing:
+            return None
+        # Tests stub `desktop_glass.threading.Thread` to suppress worker spawns;
+        # run synchronously there while using a persistent FIFO worker in prod.
+        if threading.Thread is not _DEFAULT_THREAD_CLASS:
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                logging.getLogger(__name__).debug("后台落盘失败", exc_info=True)
+            return None
+        persist_queue = getattr(self, "_persist_queue", None)
+        if persist_queue is None:
+            persist_queue = queue.SimpleQueue()
+            self._persist_queue = persist_queue
+        thread = getattr(self, "_persist_thread", None)
+        if thread is None or not thread.is_alive():
+            def _worker():
+                while True:
+                    item = persist_queue.get()
+                    if item is None:
+                        break
+                    work_fn, work_args, work_kwargs, done_event = item
+                    try:
+                        work_fn(*work_args, **work_kwargs)
+                    except Exception:
+                        logging.getLogger(__name__).debug("后台落盘失败", exc_info=True)
+                    finally:
+                        if done_event is not None:
+                            done_event.set()
+
+            thread = _DEFAULT_THREAD_CLASS(target=_worker, name="codepulse-persist", daemon=True)
+            self._persist_thread = thread
+            thread.start()
+        persist_queue.put((fn, args, kwargs, None))
+        return None
+
+    def _flush_persistence(self, *, timeout: float = 3.0, shutdown: bool = False):
+        persist_queue = getattr(self, "_persist_queue", None)
+        thread = getattr(self, "_persist_thread", None)
+        if persist_queue is not None and thread is not None and thread.is_alive():
+            if shutdown:
+                persist_queue.put(None)
+                thread.join(timeout=max(0.0, timeout))
+                self._persist_thread = None
+                self._persist_queue = None
+            else:
+                barrier = threading.Event()
+                persist_queue.put((lambda: None, (), {}, barrier))
+                barrier.wait(timeout=max(0.0, timeout))
+        elif shutdown:
+            self._persist_thread = None
+            self._persist_queue = None
+
     def _refresh_usage(self):
-        ring = getattr(self, "context_ring", None)
+        ring = self.context_ring
         if ring is not None:
             ring.refresh()
         # 回合进行中（busy=True）只先推迟用量落盘，避免每次流式 Usage 事件都在
         # GUI 线程做 `atomic_write` + `os.fsync`；回合结束、切会话与关窗前仍立即落盘。
         if not self.busy:
-            self._persist_usage()
+            self._persist_usage(async_write=True)
             self._set_status("")
 
-    def _persist_usage(self):
+    def _persist_usage(self, *, async_write: bool = False):
         """把服务端上报的累计用量与压缩次数记进会话，重开时卡片还是完整的。
 
         以前用量只活在窗口内存里：关掉再打开旧会话，卡片底部「缓存复用 / 非缓存
@@ -4713,17 +3593,28 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         last_input = getattr(self, "last_input_tokens", None)
         if not any(usage) and not compactions and last_input is None:
             return
-        if controller.writer is None and controller.session_id is not None:
-            try:
-                controller.save()
-            except Exception:
-                logging.getLogger(__name__).debug("会话落盘失败，累计用量随之跳过", exc_info=True)
+        expected_conv = self.conversation
+
+        def _write():
+            if controller.conversation is not expected_conv:
                 return
-        controller.save_stats(
-            usage=usage if any(usage) else None,
-            compactions=compactions if compactions else None,
-            last_input=last_input,
-        )
+            if controller.writer is None and controller.session_id is not None:
+                try:
+                    controller.save()
+                except Exception:
+                    logging.getLogger(__name__).debug("会话落盘失败，累计用量随之跳过", exc_info=True)
+                    return
+            controller.save_stats(
+                usage=usage if any(usage) else None,
+                compactions=compactions if compactions else None,
+                last_input=last_input,
+            )
+
+        if async_write:
+            self._enqueue_persist(_write)
+            return
+        self._flush_persistence()
+        _write()
 
     def _show_compact(self, compact):
         phase = getattr(compact, "phase", "")
@@ -4737,7 +3628,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._refresh_usage()
             # 卡片正开着就当场重画：压缩刚发生，标题右侧的次数和上面的用量都变了，
             # 等用户重新悬停才更新会让人以为没压成功。
-            ring = getattr(self, "context_ring", None)
+            ring = self.context_ring
             if ring is not None and ring.popup.isVisible():
                 ring.show_popup()
             self._notice(f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens")
@@ -4755,263 +3646,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _append(self, text, tag="assistant"):
         self.transcript.append_text(text, tag)
 
-    def _edit_view_from_top(self):
-        """编辑长消息时视图停回开头，光标仍留在末尾。
-
-        `moveCursor(End)` 之后 Qt 会把视图滚到光标处；行数一旦超过输入框的
-        `MAX_VISIBLE_LINES`（12 行），开头那几行就被滚出去了，看着像原文被
-        截断（2026-11-16 用户截图：气泡里有「使用Three.js…」，编辑框里从
-        「action4 3D 拆解可视化页面：」开始）。光标位置不动，接着写还是续在末尾；
-        高度自适应那一拍的 ensureCursorVisible 会再拉一次，所以压两拍。
-        """
-        editor = self.input
-        editor.verticalScrollBar().setValue(0)
-        for delay in (0, 40):
-            QTimer.singleShot(delay, editor, lambda: editor.verticalScrollBar().setValue(0))
-
-    def _edit_message(self, message):
-        pending = getattr(message, 'pending_message', None)
-        if pending is not None:
-            # 已在对话里、但模型还没读到：编辑等于撤回后改回草稿（任务还在跑）。
-            self._edit_pending_message(pending)
-            return
-        index = message.history_index
-        if message.role != "user" or index is None or not 0 <= index < len(self.conversation.history):
-            return
-        if self.busy:
-            # 正在回复时点编辑：先停下本轮，停稳后由 `_run_deferred_message_action` 接着走。
-            self._defer_message_action(message, "edit")
-            return
-        target_msg = self.conversation.history[index]
-        target_content = target_msg.content
-        target_images = list(target_msg.images)
-        history = getattr(self, "file_history", None)
-        if history is None or not getattr(history, "snapshots", None):
-            self._enter_message_edit(message, target_content, target_images)
-            return
-        if self._edit_probe_job is not None:
-            # 上一条的检查点比对还在跑：不叠加任务，也不中途换编辑对象。
-            self._set_status("正在比对检查点，请稍候")
-            return
-        # “这条消息之后改了哪些文件”要在工作线程里比对：备份读盘加全文
-        # difflib，大仓库会卡住 UI。结果回来后再决定弹确认框还是直接编辑。
-        self._edit_probe = (message, index, target_content, target_images, "edit")
-        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index))
-        job.signals.completed.connect(self._edit_probe_finished, Qt.ConnectionType.QueuedConnection)
-        self._edit_probe_job = job
-        QThreadPool.globalInstance().start(job)
-
-    def _probe_checkpoint(self, history, index):
-        """工作线程入口：定位检查点并汇总其后文件改动，不碰任何 Qt 对象。"""
-        try:
-            snap_idx = history.snapshot_for_history_index(index)
-        except (OSError, ValueError):
-            return None, []
-        if snap_idx is None:
-            return None, []
-        backups = getattr(history.snapshots[snap_idx], "backups", None) or {}
-        if not backups:
-            return snap_idx, []
-        return snap_idx, history.summarize_changes(snap_idx)
-
-    def _recall_message(self, message):
-        """页脚 ↩：整条撤回。未读补充直接摘掉；历史行先确认，确认后若本轮仍在跑
-        再停下并回退到该消息之前——点「取消」绝不打断正在运行的回复。"""
-        pending = getattr(message, 'pending_message', None)
-        if pending is not None:
-            self._withdraw_pending_message(pending)
-            return
-        index = message.history_index
-        if message.role != "user" or index is None or not 0 <= index < len(self.conversation.history):
-            return
-        target_msg = self.conversation.history[index]
-        target_content = target_msg.content
-        target_images = list(target_msg.images)
-        history = getattr(self, "file_history", None)
-        if history is None or not getattr(history, "snapshots", None):
-            # 没有检查点也要先确认：撤回是不可逆动作，绝不静默删轮，也不在确认前停掉运行中的回复。
-            prompt = (
-                "当前回复正在进行中，确认后将先停止并撤回这条消息及其后的对话（没有可还原的文件检查点）。"
-                if self.busy else
-                "撤回这条消息及其后的对话？没有可还原的文件检查点。"
-            )
-            if self._confirm("确认撤回", prompt, "撤回"):
-                self._execute_confirmed_recall(message, index, target_content, None, False)
-            return
-        if self._edit_probe_job is not None:
-            # 上一条的检查点比对还在跑：不叠加任务，也不中途换撤回对象。
-            self._set_status("正在比对检查点，请稍候")
-            return
-        # “这条消息之后改了哪些文件”要在工作线程里比对（同编辑入口的探测），
-        # 结果回来后先弹确认框；只有用户点确认后才停止运行中的回复并执行回退。
-        self._edit_probe = (message, index, target_content, target_images, "recall")
-        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index))
-        job.signals.completed.connect(self._edit_probe_finished, Qt.ConnectionType.QueuedConnection)
-        self._edit_probe_job = job
-        QThreadPool.globalInstance().start(job)
-
-    def _execute_confirmed_recall(self, message, index, target_content, snap_idx, restore):
-        """用户已点「撤回」确认：若本轮仍在运行，此时才停下并在停稳后落账。"""
-        if self.busy:
-            self._deferred_message_action = (message, "recall_confirmed", index, target_content, snap_idx, restore)
-            self.stop()
-            self._set_status("正在停止，停止后完成撤回…")
-            return
-        self._finish_confirmed_recall(index, target_content, snap_idx, restore)
-
-    def _finish_confirmed_recall(self, index, target_content, snap_idx, restore):
-        if not 0 <= index < len(self.conversation.history):
-            return
-        current = self.conversation.history[index]
-        if current.role != "user" or current.content != target_content:
-            return
-        if snap_idx is None:
-            self._recall_truncate(index)
-            return
-        self._recall_rewind(snap_idx, restore)
-
+    def _edit_view_from_top(self): return self._edit_rewind._edit_view_from_top()
+    def _edit_message(self, message): return self._edit_rewind._edit_message(message)
+    def _probe_checkpoint(self, history, index): return self._edit_rewind._probe_checkpoint(history, index)
+    def _recall_message(self, message): return self._edit_rewind._recall_message(message)
+    def _execute_confirmed_recall(self, message, index, target_content, snap_idx, restore): return self._edit_rewind._execute_confirmed_recall(message, index, target_content, snap_idx, restore)
+    def _finish_confirmed_recall(self, index, target_content, snap_idx, restore): return self._edit_rewind._finish_confirmed_recall(index, target_content, snap_idx, restore)
     @Slot(object)
-    def _edit_probe_finished(self, payload):
-        _kind, _ticket, result, error = payload
-        self._edit_probe_job = None
-        probe = self._edit_probe
-        self._edit_probe = None
-        if probe is None:
-            return
-        message, index, target_content, target_images = probe[:4]
-        mode = probe[4] if len(probe) > 4 else "edit"
-        if error:
-            logging.getLogger(__name__).warning("检查点比对失败：%s", error)
-        snap_idx, changed_files = result if isinstance(result, tuple) else (None, [])
-        # 比对期间会话可能已被改写（压缩 / 回滚 / 另一次编辑）：对象或内容
-        # 对不上就丢掉这次结果，绝不能拿旧差异去还原文件。
-        if not 0 <= index < len(self.conversation.history):
-            return
-        current = self.conversation.history[index]
-        if current.role != "user" or current.content != target_content:
-            return
-        if mode == "recall":
-            # 撤回必须先确认：有文件差异走「确认撤回」弹窗（列明改动、可选还原），
-            # 无差异也过一道简单确认，绝不静默删轮；点取消不打断正在运行的回复。
-            was_busy = self.busy
-            restore = False
-            if changed_files:
-                from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
-                dialog = UndoConfirmDialog(self, changed_files)
-                if dialog.exec() != QDialog.DialogCode.Accepted:
-                    return
-                restore = dialog.restore_files()
-            else:
-                prompt = (
-                    "当前回复正在进行中，确认后将先停止并撤回这条消息及其后的对话。"
-                    if was_busy else
-                    "撤回这条消息及其后的对话？本轮没有文件改动。"
-                )
-                if not self._confirm("确认撤回", prompt, "撤回"):
-                    return
-                # 弹窗期间仍在跑的回复可能刚改过文件：有检查点时一并还原，无改动则是空操作。
-                restore = bool(was_busy and snap_idx is not None)
-            self._execute_confirmed_recall(message, index, target_content, snap_idx, restore)
-            return
-        if snap_idx is not None and changed_files:
-            from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
-            dialog = UndoConfirmDialog(self, changed_files)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return
-            if dialog.restore_files():
-                self._rewind_to_checkpoint(snap_idx, target_content, target_images)
-                return
-        self._enter_message_edit(message, target_content, target_images)
-
-    def _rewind_to_checkpoint(self, snap_idx, target_content, target_images):
-        try:
-            changes, messages = self.file_history.rewind(snap_idx, restore_files=True)
-        except (OSError, ValueError) as exc:
-            self._set_status(f"还原文件失败：{exc}")
-            return
-        self._finish_rewind(messages, changes)
-        # 消息已随历史撤掉，正文回到输入框当作新草稿继续编辑。
-        self.input.setPlainText(target_content)
-        self._attached_files = {}
-        self._attached_images = {f"history:{i}": image for i, image in enumerate(target_images)}
-        self._refresh_attachments()
-        self._layout_stage()
-        self.input.setFocus()
-        self.input.moveCursor(self.input.textCursor().MoveOperation.End)
-        self._edit_view_from_top()
-
-    def _recall_rewind(self, snap_idx, restore_files):
-        """撤回：回退对话到该消息之前，按确认框的选择决定是否还原本轮文件。"""
-        try:
-            changes, messages = self.file_history.rewind(snap_idx, restore_files=restore_files)
-        except (OSError, ValueError) as exc:
-            self._set_status(f"撤回失败：{exc}")
-            return
-        self._finish_rewind(messages, changes)
-
-    def _recall_truncate(self, index):
-        """消息早于第一个检查点：没有文件可还原，只截断对话。"""
-        self._finish_rewind(self.conversation.messages()[:index], [])
-
-    def _finish_rewind(self, messages, changes):
-        """撤回/回滚共用的收尾：截掉消息、刷新各处视图并落盘会话。"""
-        self._editing_message = None
-        self.edit_notice.hide()
-        self.conversation.replace_messages(messages)
-        self._render_conversation()
-        self._set_chat_mode(bool(messages))
-        ring = getattr(self, "context_ring", None)
-        if ring is not None:
-            ring.refresh()
-        workspace = getattr(self, "file_workspace", None)
-        if workspace is not None and hasattr(workspace, "refresh_changes"):
-            try:
-                workspace.refresh_changes()
-            except Exception:
-                pass
-        if self.session_id is not None:
-            try:
-                self.session_controller.save()
-            except (OSError, ValueError):
-                pass
-        if changes:
-            self._set_status(f"已撤回并还原 {len(changes)} 个文件")
-
-    def _enter_message_edit(self, message, target_content, target_images):
-        if self._editing_message is None:
-            self._edit_draft = self.input.toPlainText()
-            self._edit_attachments = (dict(self._attached_files), dict(self._attached_images))
-        self._editing_message = message
-        # Historical rows may show a short preview. Edit the original message,
-        # rather than the text currently laid out in its widget.
-        self.input.setPlainText(target_content)
-        self._attached_files = {}
-        self._attached_images = {f"history:{i}": image for i, image in enumerate(target_images)}
-        self._refresh_attachments()
-        self.edit_notice.show()
-        self._layout_stage()
-        self.input.setFocus()
-        self.input.moveCursor(self.input.textCursor().MoveOperation.End)
-        self._edit_view_from_top()
-
-    def _cancel_message_edit(self, restore=True):
-        if self._editing_message is None:
-            return
-        self._editing_message = None
-        self.edit_notice.hide()
-        if restore:
-            self.input.setPlainText(self._edit_draft)
-            if self._edit_attachments is not None:
-                self._attached_files, self._attached_images = self._edit_attachments
-                self._refresh_attachments()
-        self._input_changed()
-        self._edit_draft = ""
-        self._edit_attachments = None
-        # edit_notice.hide() 只是把布局失效投递出去，此刻同步读
-        # compose_layout.sizeHint() 拿到的仍是编辑态高度，输入卡会永远
-        # 停在编辑时的尺寸。延后一拍再排，与输入框长高的处理一致。
-        self._schedule_compose_relayout()
-
+    def _edit_probe_finished(self, payload): return self._edit_rewind._edit_probe_finished(payload)
+    def _rewind_to_checkpoint(self, snap_idx, target_content, target_images): return self._edit_rewind._rewind_to_checkpoint(snap_idx, target_content, target_images)
+    def _recall_rewind(self, snap_idx, restore_files): return self._edit_rewind._recall_rewind(snap_idx, restore_files)
+    def _recall_truncate(self, index): return self._edit_rewind._recall_truncate(index)
+    def _finish_rewind(self, messages, changes): return self._edit_rewind._finish_rewind(messages, changes)
+    def _enter_message_edit(self, message, target_content, target_images): return self._edit_rewind._enter_message_edit(message, target_content, target_images)
+    def _cancel_message_edit(self, restore=True): return self._edit_rewind._cancel_message_edit(restore)
     def send(self):
         prompt = self.input.toPlainText().strip()
         if self._document_imports.pending_paths():
@@ -5122,7 +3770,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         if self.busy or not prompt:
             return
-        monitor = getattr(self, '_model_config_watch', None)
+        monitor = self._model_config_watch
         if monitor is not None:
             monitor.check_now()
         from codepulse.desktop.chat.desktop_clarification import close_question
@@ -5172,15 +3820,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 同步置位：判定在跑的时候用户可能再次提交，不能让 SessionStart 发两遍。
             self._session_hooks_started = True
         self.session_runs.start_gate(prompt, events, draft)
-
-    def _prompt_gate_done(self, future, sink=None) -> None:
-        """在 worker 循环线程上回调，结果经队列回到 GUI 线程。"""
-        try:
-            blocked = future.result()
-        except Exception:
-            logging.getLogger(__name__).warning("prompt gate failed", exc_info=True)
-            blocked = None
-        (sink or self.messages.bind()).put(events.PromptGateDone(blocked))
 
     async def _run_prompt_gate(self, prompt: str, events: tuple[HookEvent, ...]):
         """按顺序派发判定事件；被拦下就返回那个 DispatchResult，否则返回 None。"""
@@ -5236,8 +3875,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = ""):
         """实际开一轮：写历史、起后台任务。调用方已决定文本。"""
-        self.prompt_history = prompt_history.append(self.project / ".codepulse", prompt)
+        self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, prompt)
         self.input.history = self.prompt_history
+        if changed:
+            self._enqueue_persist(prompt_history.save, self.project / ".codepulse", list(self.prompt_history))
         file_context = json.dumps(
             [{"path": path, "content": content} for path, content in self._attached_files.items()],
             ensure_ascii=False,
@@ -5513,7 +4154,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _schedule_drain(self):
         with self._drain_wake_lock:
             self._drain_wake_pending = False
-        if getattr(self, "_closing", False):
+        if self._closing:
             return
         timer = getattr(self, "_drain_timer", None)
         if timer is not None and not timer.isActive():
@@ -5524,7 +4165,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _show_permission(self, request, future, loop):
         from codepulse.desktop.chat.desktop_approval import ApprovalQueue
-        if getattr(self, '_approvals', None) is None:
+        if self._approvals is None:
             self._approvals = ApprovalQueue(self)
         self._approvals.add(request, future, loop)
 
@@ -5537,7 +4178,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             run.runner.cancel()
         elif self.loop and self.task and not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self.task.cancel)
-        approvals = getattr(self, '_approvals', None)
+        approvals = self._approvals
         if approvals is not None:
             approvals.cancel_all()
 
@@ -5589,530 +4230,48 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _render_conversation(self):
         return self.conversation_view._render_conversation()
 
-    def _restore_sidebar_state(self):
-        """启动时按上次记录恢复左栏开合；没有记录就默认展开。
-
-        写入方只有用户手势（工具栏按钮 / Ctrl+\\ / 视图菜单 / 拖拽收起），
-        所以这里读的键必须与它们写的是同一个，否则重启后的状态会和用户
-        最后一次操作对不上。
-        """
-        collapsed = self._settings.value("navigation/collapsed", False, type=bool)
-        self.navigation_sidebar.setVisible(not collapsed)
-        resize = getattr(self, 'navigation_resize', None)
-        if resize is not None:
-            resize.sync_geometry()
-        self._sync_sidebar_toggle()
-        # 窗口条（菜单栏）晚于本方法装配，等它建好再对一次菜单勾选态。
-        QTimer.singleShot(0, self, self._sync_sidebar_toggle)
-
-    def _sync_sidebar_toggle(self):
-        """把工具栏按钮的勾选态对齐到左栏真实状态。
-
-        按钮是 checkable 的：按下 = 已收起。以前只靠 `ReferenceChrome`
-        每 500 毫秒轮询纠正，启动后或从设置页返回时会有一段时间图标与实际
-        状态相反——用户照着图标点，得到的是相反的效果。
-        """
-        toggle = getattr(self, 'side_toggle', None)
-        if toggle is not None:
-            with QSignalBlocker(toggle):
-                toggle.setChecked(self.navigation_sidebar.isHidden())
-
-    def _toggle_sidebar(self):
-        resize = getattr(self, 'navigation_resize', None)
-        if resize is not None:
-            resize.cancel_drag()
-        self._set_sidebar_visible(self.navigation_sidebar.isHidden())
-
-    def _set_sidebar_visible(self, opening):
-        resize = getattr(self, 'navigation_resize', None)
-        if resize is not None:
-            resize.cancel_drag()
-            self.navigation_sidebar.setFixedWidth(resize.expanded_width)
-        crowded_width = resize.crowded_width if resize is not None else 1128
-        if opening and self.width() < crowded_width and self.file_workspace.requested_open:
-            self.file_workspace.set_open(False)
-        self.navigation_sidebar.setVisible(opening)
-        self._settings.setValue("navigation/collapsed", self.navigation_sidebar.isHidden())
-        # 立刻落盘：`QSettings` 默认要等事件循环空闲才写，被强杀或崩溃时
-        # 这次手势就丢了，下次启动读到的是上一版状态。
-        self._settings.sync()
-        self._sync_sidebar_toggle()
-        if resize is not None:
-            resize.sync_geometry()
-        QTimer.singleShot(0, self, self._layout_stage)
-
-    def _toggle_recent_section(self, expanded):
-        """侧栏「最近」区的折叠开关；状态记进设置，重开应用保持。"""
-        self._settings.setValue("navigation/recentExpanded", bool(expanded))
-        self.recent_reveal.set_expanded(expanded, max(0, self.recent_reveal.extent), animate=True)
-        # 「查看更多」行跟着「最近」区一起藏/现。
-        navigation = self.sidebar_navigation
-        if navigation is not None:
-            navigation.sync_recent_more_row()
-
-    def _toggle_spaces_section(self, expanded):
-        """侧栏「空间」树的折叠开关；状态记进设置，重开应用保持。"""
-        self._settings.setValue("navigation/spacesExpanded", bool(expanded))
-        self.sidebar_navigation.fit_projects(animate=True)
-
-    def _show_chat(self):
-        """Return from the settings page to the current task."""
-        stage = getattr(self, "main_card", None)
-        prev_updates = stage.updatesEnabled() if stage is not None else True
-        if stage is not None:
-            stage.setUpdatesEnabled(False)
-        try:
-            self._plugin_return = False
-            from codepulse.desktop.settings.desktop_plugins import close_plugins
-            close_plugins(self)
-            from codepulse.desktop.automation.desktop_automation import close_automation
-            close_automation(self)
-            settings = getattr(self, "_settings_dialog", None)
-            if settings is not None:
-                settings.reject()
-            self.file_workspace.sync_visibility()
-            self.reference_chrome.sync()
-            self.main_stack.setCurrentWidget(self.chat_panel)
-            self._sync_sidebar_toggle()
-            self._layout_stage()
-            if self.input.isVisibleTo(self):
-                self.input.setFocus()
-        finally:
-            if stage is not None:
-                stage.setUpdatesEnabled(prev_updates)
-        QTimer.singleShot(0, self, self._layout_stage)
-        QTimer.singleShot(0, self.input, self.input.setFocus)
-
-    def _toggle_file_workspace(self):
-        if getattr(self, '_automation_active', False) or getattr(self, '_plugins_active', False):
-            return
-        workspace = getattr(self, "file_workspace", None)
-        if workspace is not None:
-            workspace.toggle_button.click()
-
-    def _close_settings_page(self):
-        settings = getattr(self, "_settings_dialog", None)
-        if settings is not None:
-            settings.reject()
-
-    def change_project(self):
-        selected = QFileDialog.getExistingDirectory(self, "选择工作目录", str(self.selected_project or Path.home()))
-        if selected:
-            self._set_project(Path(selected).resolve(), opened=True)
-
-    def open_create_project_dialog(self, *, prepare_new_session: bool = False):
-        """Open the centered Create Project modal to pick a folder and optional display name."""
-        from shiboken6 import isValid
-        from codepulse.desktop.shell.desktop_create_project_dialog import CreateProjectDialog
-
-        existing = getattr(self, "_create_project_dialog", None)
-        if existing is not None and isValid(existing) and existing.isVisible():
-            existing.raise_()
-            existing.activateWindow()
-            return existing
-        dialog = CreateProjectDialog(self, initial_dir=self.selected_project or Path.home())
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self._create_project_dialog = dialog
-
-        def _on_created(target: Path, custom_name: str):
-            resolved = Path(target).resolve()
-            if custom_name:
-                self.project_registry.rename(resolved, custom_name)
-            if prepare_new_session:
-                self._set_project(resolved, opened=True, silent=True, reveal_in_sidebar=False)
-                if self.project == resolved:
-                    self._prepare_new_workspace_session()
-            else:
-                self._set_project(resolved, opened=True)
-
-        def _on_destroyed():
-            if getattr(self, "_create_project_dialog", None) is dialog:
-                self._create_project_dialog = None
-
-        dialog.projectCreated.connect(_on_created)
-        dialog.destroyed.connect(_on_destroyed)
-        dialog.show()
-        return dialog
-
-    # ── 新会话的空间选择器 ────────────────────────────────────────
-    def _sync_workspace_picker(self):
-        """把当前空间名同步到输入框上方的胶囊。"""
-        picker = getattr(self, "workspace_picker", None)
-        if picker is None:
-            return
-        project = self.selected_project
-        title = self.project_registry.display_name(project) if project is not None else "默认工作区"
-        picker.set_title(title)
-        picker.set_clearable(project is not None)
-
-    def _workspace_entries(self):
-        """菜单项：已登记的空间 + 默认工作区。`None` 代表默认工作区。"""
-        entries = [(path, self.project_registry.display_name(path))
-                   for path in self.project_registry.ordered_projects()]
-        entries.append((None, "默认工作区"))
-        return entries
-
-    def _choose_workspace(self):
-        self.workspace_picker.open_menu(
-            self._workspace_entries(), self.selected_project,
-            self._select_workspace, self._add_workspace)
-
-    def _clear_workspace(self):
-        """胶囊左侧的叉号：回到默认工作区（普通聊天）。"""
-        if self.selected_project is None:
-            return
-        self._select_workspace(None)
-
-    def _prepare_new_workspace_session(self):
-        """切换空间后仍停在一张干净的新会话页，而不是恢复该空间的上一条聊天。"""
-        self.transcript.clear()
-        self._set_chat_title("新会话")
-        self._set_chat_mode(False)
-        self._sync_workspace_picker()
-        self.input.setFocus()
-
-    def _select_workspace(self, project):
-        if project == self.selected_project:
-            return
-        if project is None:
-            self.clear_project_selection(silent=True, reveal_in_sidebar=False)
-        else:
-            self._set_project(Path(project).resolve(), opened=False, silent=True,
-                              reveal_in_sidebar=False)
-        if self.selected_project == project:
-            self._prepare_new_workspace_session()
-
-    def _add_workspace(self):
-        self.open_create_project_dialog(prepare_new_session=True)
-
-    def _refresh_projects(self):
-        # 侧栏空间树由 SidebarNavigation 全权重建（一行一空间 + 展开的会话子列表）；
-        # 原先的总览页平铺列表已随总览页一起删除。
-        navigation = getattr(self, "sidebar_navigation", None)
-        if navigation is not None:
-            navigation.refresh(self._iter_recent_sessions())
-            return
-        self.project_registry.persist()
-
+    def _restore_sidebar_state(self): return self._project_switch._restore_sidebar_state()
+    def _sync_sidebar_toggle(self): return self._project_switch._sync_sidebar_toggle()
+    def _toggle_sidebar(self): return self._project_switch._toggle_sidebar()
+    def _set_sidebar_visible(self, opening): return self._project_switch._set_sidebar_visible(opening)
+    def _toggle_recent_section(self, expanded): return self._project_switch._toggle_recent_section(expanded)
+    def _toggle_spaces_section(self, expanded): return self._project_switch._toggle_spaces_section(expanded)
+    def _show_chat(self): return self._project_switch._show_chat()
+    def _toggle_file_workspace(self): return self._project_switch._toggle_file_workspace()
+    def _close_settings_page(self): return self._project_switch._close_settings_page()
+    def change_project(self): return self._project_switch.change_project()
+    def open_create_project_dialog(self, *, prepare_new_session: bool = False): return self._project_switch.open_create_project_dialog(prepare_new_session=prepare_new_session)
+    def _sync_workspace_picker(self): return self._project_switch._sync_workspace_picker()
+    def _workspace_entries(self): return self._project_switch._workspace_entries()
+    def _choose_workspace(self): return self._project_switch._choose_workspace()
+    def _clear_workspace(self): return self._project_switch._clear_workspace()
+    def _prepare_new_workspace_session(self): return self._project_switch._prepare_new_workspace_session()
+    def _select_workspace(self, project): return self._project_switch._select_workspace(project)
+    def _add_workspace(self): return self._project_switch._add_workspace()
+    def _refresh_projects(self): return self._project_switch._refresh_projects()
     @staticmethod
-    def _project_session_key(project):
-        return ProjectRegistry.session_key(project)
-
-    # 「新任务」落盘时的默认标题：一句话没说就走的空会话只有这些名字。
+    def _project_session_key(project): return ProjectSwitchController._project_session_key(project)
     BLANK_SESSION_TITLES = frozenset({"新任务", "新会话", "未命名会话"})
-
-    def _discard_blank_session(self):
-        """丢掉「一句话没说就离开」的空会话档案。
-
-        桌面端点「新任务」会立刻落一条空会话（侧栏要看得见、能改名），可用户
-        如果没开始对话就切空间 / 切会话 / 退出，这条档案留着没有任何价值——
-        下次进来还会被当成"上次的会话"恢复出来。这里在离开前把它删掉，
-        连同记住的会话标识一起忘掉，免得下次又去加载一个不存在的档案。
-
-        改过名的空会话不动：那是用户有意留下的草稿。
-        """
-        session_id = self.session_id
-        if not session_id or self.conversation.history:
-            return False
-        # 标题只有被截断时才挂在 tooltip 上（`_set_chat_title`），短标题必须回落到
-        # 文字本身——只看 tooltip 会把「新任务」读成空串，空会话就再也丢不掉了。
-        title = (self._current_session_title() if getattr(self, "chat_title", None) is not None else "") or ""
-        if title.strip() not in self.BLANK_SESSION_TITLES:
-            return False
-        # 输入框里有字、或者挂着附件，也算"有东西要留"：那不是空壳。
-        composer = getattr(self, "input", None)
-        if ((composer is not None and composer.toPlainText().strip())
-                or getattr(self, "_attached_files", None) or getattr(self, "_attached_images", None)):
-            return False
-        project = self.project
-        # 先松手：writer 还握着会话目录里的文件句柄时，Windows 删不掉目录。
-        self.session_controller.close()
-        self.session_id = None
-        try:
-            delete_session(str(project), session_id)
-        except (OSError, ValueError):
-            # 删不掉也不影响切走：只是留了一条空档案，不该打断导航。
-            pass
-        self._settings.remove(self._project_session_key(project))
-        self._settings.remove("recent/" + self.project_registry.session_key(project) + "/" + session_id)
-        view = self.project_registry.views.get(project)
-        if view is not None and view.session_id == session_id:
-            view.session_id = None
-        return True
-
-    def _remember_project_view(self, *, save=False):
-        if (self.session_id is None
-                and self.conversation is getattr(self, "_startup_home_conversation", None)):
-            return
-        if save:
-            self.session_controller.save()
-            # 切项目/关会话前把累计用量一并落盘：它不在消息流里，
-            # `save()` 只写消息，不带这两个服务端读数。
-            self._persist_usage()
-        if hasattr(self, "conversation_view"):
-            self.conversation_view.remember_current_state()
-        self.project_registry.remember(self.project, ProjectView(
-            self.conversation, self.session_id,
-            self.chat_title.toolTip() or self.chat_title.text(), self.input.toPlainText(),
-            dict(self._attached_files), dict(self._attached_images),
-            (self.total_input_tokens, self.total_output_tokens, self.cache_read_tokens, self.cache_write_tokens),
-            last_input=self.last_input_tokens,
-        ))
-
-    def _restore_project_view(self):
-        self._project_restore_done = False
-        view = self.project_registry.views.get(self.project)
-        run = self.session_runs.find(self.project, view.session_id) if view is not None else None
-        if run is not None and (run.page is not None or run.running):
-            self.session_runs.restore(run, view.title)
-            self._finish_project_restore()
-            return
-        if view is not None:
-            self.conversation = view.conversation
-            if view.session_id:
-                self._adopt_session(view.session_id)
-            self._render_conversation()
-            self._set_chat_mode(bool(self.conversation.history))
-            self._set_chat_title(view.title)
-            self._attached_files = dict(view.files)
-            self._attached_images = dict(view.images)
-            self.total_input_tokens, self.total_output_tokens, self.cache_read_tokens, self.cache_write_tokens = view.usage
-            self.last_input_tokens = view.last_input
-            self.input.setPlainText(view.draft)
-            self._refresh_attachments()
-            self._set_status("")
-            self._finish_project_restore()
-            return
-        self.input.clear()
-        self._attached_files.clear()
-        self._attached_images.clear()
-        self._popped_image_keys.clear()
-        self.total_input_tokens = self.total_output_tokens = 0
-        self.cache_read_tokens = self.cache_write_tokens = 0
-        self.last_input_tokens = None
-        self._refresh_attachments()
-        session_id = self._settings.value(self._project_session_key(self.project), "")
-        if isinstance(session_id, str) and session_id:
-            # 走侧栏打开的同一条路径：首屏有界、超大档案交给后台线程读。
-            # 项目恢复因此不再取决于它上次会话的上下文有多大。
-            accepted = self.conversation_view._request_session_open(
-                self.project, session_id, title=None, from_sidebar=False, announce=False,
-                on_opened=self._finish_project_restore,
-                on_failure=self._forget_restored_session)
-            if not accepted:
-                self._finish_project_restore()
-        else:
-            self._finish_project_restore()
-
-    def _finish_project_restore(self):
-        """Close out a project restore once its conversation is actually bound.
-
-        The archive may still be loading in the background, so the restore
-        callback calls this again when it lands; the local flag keeps the
-        refresh and the SessionResume hook to exactly one run per restore.
-        """
-        if self._project_restore_done:
-            return
-        self._project_restore_done = True
-        if getattr(self, "_defer_restore_refresh", False):
-            self._defer_restore_refresh = False
-            QTimer.singleShot(0, self, self._refresh_sessions)
-        else:
-            # Interactive project switches expose their session list immediately.
-            self._refresh_sessions()
-        if self.session_id:
-            self._session_hooks_started = True
-            self._spawn_hook_chain((HookEvent.SESSION_RESUME, self._hook_payload(HookEvent.SESSION_RESUME)))
-            from codepulse.desktop.chat.desktop_clarification import show_question
-            show_question(self)
-
-    def _forget_restored_session(self, _error=None):
-        """A remembered session that no longer loads must not be retried."""
-        self._settings.remove(self._project_session_key(self.project))
-        self._finish_project_restore()
-
-    def warm_chat_surface(self):
-        """启动后闲时预热一次富文本行、字体枚举与 Markdown 解析，消除首次打开会话的冷启动卡顿。"""
-        if getattr(self, "_chat_warmed", False):
-            return
-        self._chat_warmed = True
-        from codepulse.desktop.chat import desktop_clarification  # noqa: F401
-        from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript
-
-        scratch = ChatTranscript()
-        scratch.hide()
-        try:
-            scratch.apply_appearance(self._appearance_preferences)
-            row = ChatMessage("assistant", "", scratch, historical=True,
-                              appearance=self._appearance_preferences)
-            row.add_activity()
-            row.stream.begin_history()
-            row.append("`ok`")
-            row.stream.finish()
-        finally:
-            scratch.deleteLater()
-
-    def _prepare_for_session_switch(self):
-        """跨项目切到目标会话前，原地复位旧会话的瞬态字段，避免白建一套空对话与技能目录。"""
-        self._close_settings_page()
-        self._end_session_hooks_for_switch()
-        self._cancel_message_edit(restore=False)
-        self.memory_manager = MemoryManager(self.project)
-        self.instruction_text = load_instructions(self.project)
-        self.session_id = None
-        self._session_ended = False
-        self._session_hooks_started = False
-        self._turn_attachment_context = ""
-        self._turn_stage = self._last_error = self._turn_outcome = ""
-        self._steering_segments.clear()
-        self._steering_rows.clear()
-        self._steering_cut.clear()
-        self._stopped = self._input_locked = False
-        self._pending_prompt_queue.clear()
-        self._drop_pending_guidance()
-        self.input.clear()
-        self._attached_files.clear()
-        self._attached_images.clear()
-        self._popped_image_keys.clear()
-        self._refresh_attachments()
-        self.sessions_box.clearSelection()
-        menu = getattr(self, "permission_menu", None)
-        if menu is not None:
-            QTimer.singleShot(0, menu, lambda: menu.review_pending(automatic=True))
-
-    def _set_project(self, project: Path, *, opened: bool, silent: bool = False,
-                     reveal_in_sidebar: bool = False, for_session: bool = False):
-        # `opened` 原本决定要不要在输入框里显示「当前工作文件夹」胶囊。那个胶囊已经删掉
-        # （它把系统已知的项目回显进输入框，而输入框的内容是要发给 agent 的），所以这个
-        # 参数现在不再影响界面；保留签名是因为调用点很多（侧栏 / 顶部菜单 / 测试）。
-        project = project.resolve()
-        if not project.is_dir():
-            self._set_status(f"项目目录不可用：{project}")
-            return
-        changed = project != self.project
-        previous_model_source = self._model_config_path()
-        config = None
-        origin = ""
-        if changed:
-            try:
-                project, config, origin = self.project_registry.prepare(
-                    project, self.config, self.user_config_path,
-                    loader=self._load_model_config_file, scope=self.model_scope)
-            except (OSError, ValueError, ConfigError) as exc:
-                self._set_status(f"无法切换项目：{exc}")
-                return
-            try:
-                self._cancel_message_edit()
-                # 换空间前把没开始对话的「新任务」清掉：它不该跟着进历史。
-                self._discard_blank_session()
-                self._remember_project_view(save=True)
-            except OSError as exc:
-                # 当前项目的对话落不了盘就不能切——切过去历史就丢了。
-                # （PermissionError 也是 OSError，原来的语义就是在这里拦住。）
-                self._set_status(f"无法切换项目：{exc}")
-                return
-            self._plugin_return = False
-            from codepulse.desktop.settings.desktop_plugins import close_plugins
-            close_plugins(self)
-            self._close_settings_page()
-            from codepulse.desktop.automation.desktop_automation import close_automation
-            close_automation(self)
-            self._end_session_hooks_for_switch()
-            self.session_runs.park()
-            self._session_hooks_started = False
-        self.project = project
-        workspace = getattr(self, "file_workspace", None)
-        if workspace is not None:
-            workspace.sync_context()
-        self.project_registry.add(project)
-        # 选中/切换项目默认不再替用户在左侧空间树里自动展开，保持侧栏原有的折叠态；
-        # 只有显式传入 `reveal_in_sidebar=True` 时才展开并持久化。
-        if changed and reveal_in_sidebar:
-            navigation = getattr(self, "sidebar_navigation", None)
-            if navigation is not None:
-                navigation.collapsed_projects.discard(project)
-                navigation.expanded.add(project)
-                navigation.save_expanded()
-        self._settings.setValue("chat/project_unselected", self.selected_project is None)
-        self.goal_text = str(self._settings.value(self._goal_key(project), ""))
-        if not for_session:
-            self._refresh_projects()
-        elif getattr(self, "sidebar_navigation", None) is None:
-            self.project_registry.persist()
-        self._sync_workspace_picker()
-        self._refresh_attachments()
-        if changed:
-            self._pending_team_messages.clear()
-            # 排队消息与乐观引导行属于旧项目/旧会话，换空间时一并作废。
-            self._pending_prompt_queue.clear()
-            self._drop_pending_guidance()
-            self.live_provider = self.live_summary_provider = self.live_registry = self.live_permission = None
-            # Reload config + preferences before new_chat(), because new_chat()
-            # rebuilds the skill executor from self.providers[self.provider_index].
-            # 沿用当前配置时这里显式传 self.config（此刻它还是旧项目的），
-            # 不能传 None——那会去加载新项目的 config.yaml，又撞回"不存在"。
-            # 「所有工作区统一」档下不许借用上一个工作区的清单，否则统一就成了看运气。
-            self._model_source_override = (previous_model_source
-                                           if origin == "current"
-                                           and self.model_scope == model_scope.WORKSPACE
-                                           else None)
-            self._load_project_context(config if config is not None else self.config)
-            if origin == "current":
-                # 目标空间没有自己的清单：优先沿用"上次选的模型来自哪份文件"，
-                # 而不是刚离开的那个空间——两者常常不是同一份。
-                self._adopt_remembered_catalogue()
-            self._rebuild_provider_menu()
-            self._restore_preferences()
-            if for_session:
-                self._prepare_for_session_switch()
-            else:
-                self.new_chat(silent=silent)
-            self._setup_worktree()
-            self._setup_subagents()
-            if not silent:
-                self._restore_project_view()
-            if self.selected_project is None:
-                self._set_status("")
-            elif self.model_scope == model_scope.GLOBAL:
-                self._set_status(f"所有工作区统一使用全局模型配置（{len(self.providers)} 个模型）")
-            elif origin == "global":
-                self._set_status(f"{project.name} 没有自己的配置，已沿用全局默认配置")
-            elif origin == "current":
-                self._set_status(f"{project.name} 还没有自己的配置，沿用当前模型设置")
-
-    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False):
-        """Leave project chats intact and switch to the separate general workspace.
-
-        `reveal_in_sidebar=False` 给**程序性**恢复用（启动时 `project_unselected`
-        的回位、非首页启动的项目回放）：那不是用户手势，不得把「默认工作区」在
-        空间树里撑开——否则每次启动都会把它撑开并把记录写回，用户收起也白收
-        （2026-11-19 用户录屏坐实）。显式切空间（胶囊选择器等）仍默认展开。
-        """
-        if self.selected_project is None:
-            return
-        try:
-            self._general_project.mkdir(parents=True, exist_ok=True)
-            if not desktop_panels.preferences_path(self._general_project).exists():
-                desktop_panels.save_window_preferences(
-                    self._general_project, replace(self.preferences), settings=self._settings,
-                    appearance=False, changed_fields=())
-        except OSError as exc:
-            self._set_status(f"无法取消项目选择：{exc}")
-            return
-        self._set_project(self._general_project, opened=False, silent=silent,
-                          reveal_in_sidebar=reveal_in_sidebar)
-
+    def _discard_blank_session(self): return self._project_switch._discard_blank_session()
+    def _remember_project_view(self, *, save=False, sync: bool = True): return self._project_switch._remember_project_view(save=save, sync=sync)
+    def _restore_project_view(self): return self._project_switch._restore_project_view()
+    def _finish_project_restore(self): return self._project_switch._finish_project_restore()
+    def _forget_restored_session(self, _error=None): return self._project_switch._forget_restored_session(_error)
+    def warm_chat_surface(self): return self._project_switch.warm_chat_surface()
+    def _prepare_for_session_switch(self): return self._project_switch._prepare_for_session_switch()
+    def _set_project(self, project: Path, *, opened: bool, silent: bool = False, reveal_in_sidebar: bool = False, for_session: bool = False): return self._project_switch._set_project(project, opened=opened, silent=silent, reveal_in_sidebar=reveal_in_sidebar, for_session=for_session)
+    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False): return self._project_switch.clear_project_selection(silent=silent, reveal_in_sidebar=reveal_in_sidebar)
     def closeEvent(self, event):
         session_events = getattr(self, "_account_session_events", None)
         if session_events is not None:
             session_events.close()
-        timer = getattr(self, "_login_switch_timer", None)
+        timer = self._login_switch_timer
         if timer is not None:
             timer.stop()
-        login = getattr(self, "_browser_login", None)
+        login = self._browser_login
         if login is not None:
             login.cancel()
-        overview_ctrl = getattr(self, "overview_controller", None)
+        overview_ctrl = self.overview_controller
         if overview_ctrl is not None:
             overview_ctrl.shutdown()
         overview_store = getattr(self, "overview_store", None)
@@ -6122,11 +4281,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if board is not None:
             # 后台任务属于这个会话，窗口关了就不该留孤儿进程。
             board.shutdown()
+        # 面板只按**当前**会话清理；切换过项目/会话之后，别的会话的后台进程仍
+        # 登记在同一个 hub 里。窗口关了它们同样不该活下来——按注册表全量收一次。
+        from codepulse.background import background_hub
+
+        background_hub().kill_all()
         self.session_runs.cancel_all()
-        approvals = getattr(self, '_approvals', None)
+        approvals = self._approvals
         if approvals is not None:
             approvals.cancel_all()
-        monitor = getattr(self, '_model_config_watch', None)
+        monitor = self._model_config_watch
         if monitor is not None:
             monitor.close()
         from codepulse.desktop.chat.desktop_clarification import close_question
@@ -6149,8 +4313,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 关窗前再记一次累计用量：本轮可能是被直接关掉的（没走到 Finished），
         # 而缓存区读数是重开会话时唯一无法本地重算的东西。
         self._persist_usage()
+        self._flush_persistence(shutdown=True)
+        self.session_controller.close(close_journals=True)
         self._remember_project_view()
-        navigation = getattr(self, "sidebar_navigation", None)
+        navigation = self.sidebar_navigation
         if navigation is not None:
             # 空间树展开态落盘（用户手势处已即时保存，这里兜住程序性展开）。
             navigation.save_expanded()
@@ -6161,22 +4327,32 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if selector.popup is not None:
                 selector.popup.close()
         self._closing = True
+        app = QApplication.instance()
+        if app is not None and getattr(self, "_app_filter_installed", False):
+            app.removeEventFilter(self)
+            self._app_filter_installed = False
+        nav_resize = self.navigation_resize
+        if nav_resize is not None:
+            nav_resize.detach()
+        relayout = self._compose_relayout
+        if relayout is not None:
+            relayout.stop()
         self.messages.on_put = None
         self._drain_timer.stop()
         self._light_timer.stop()
         self._status_timer.stop()
         self.file_workspace.shutdown()
-        ring = getattr(self, "context_ring", None)
+        ring = self.context_ring
         if ring is not None:
             ring.hide_popup()
         self._plugin_return = False
-        plugins = getattr(self, '_plugins_page', None)
+        plugins = self._plugins_page
         if plugins is not None:
             plugins.timer.stop()
-        settings = getattr(self, "_settings_dialog", None)
+        settings = self._settings_dialog
         if settings is not None:
             settings.close()
-        automation = getattr(self, '_automation_page', None)
+        automation = self._automation_page
         if automation is not None:
             automation.close()
         loop = getattr(self, "_worker_loop", None)
@@ -6213,6 +4389,12 @@ def configure_desktop_gc(min_thresholds=(2000, 15, 30)):
     if target != cur:
         gc.set_threshold(*target)
     return gc.get_threshold()
+
+
+def freeze_startup_gc():
+    """Collect startup temporaries once and freeze long-lived startup objects out of Gen2 scans."""
+    gc.collect()
+    gc.freeze()
 
 
 def main(*, account_store=None, startup_splash=None):
@@ -6262,9 +4444,10 @@ def main(*, account_store=None, startup_splash=None):
     if isinstance(startup_theme, str):
         theme.set_theme(startup_theme, app=app)
 
-    from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
+    from codepulse.desktop.shell import desktop_visual_shell as visual_shell
     from codepulse.desktop.shell.desktop_splash import SplashScreen
 
+    create_boot_splash = visual_shell.create_startup_shell
     splash = startup_splash if startup_splash is not None else create_boot_splash(app_settings)
     if startup_splash is None and type(splash) is SplashScreen:
         splash.enable_isolated_renderer()
@@ -6276,15 +4459,20 @@ def main(*, account_store=None, startup_splash=None):
         # Leave Chromium work until after the animated handoff. The minimal
         # splash retains prewarming before the translucent window shows.
         animated_startup = hasattr(splash, "when_ready")
-        if not animated_startup:
+        if not animated_startup and visual_shell.should_prewarm_webengine(app_settings):
+            splash.bump(0.20, "正在预热渲染引擎…")
             from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
             prewarm_web_engine()
 
         try:
-            splash.bump(0.35, "正在读取设置…")
+            splash.bump(0.30, "正在读取设置…")
             app.processEvents()
+            # 进度条要跟着真实阶段走：构造期每过一个阶段就 bump 一次（见
+            # SilverDesktopApp._startup_stage）。没有这一层，主窗口构造的十几秒
+            # 里进度条就是一条死线。
             window = SilverDesktopApp(PROJECT_ROOT, start_on_home=True,
-                                      account_store=account_store)
+                                      account_store=account_store,
+                                      progress=splash.bump)
         except (ConfigError, OSError) as exc:
             splash.close()
             dialog = GlassDialog()
@@ -6305,16 +4493,17 @@ def main(*, account_store=None, startup_splash=None):
             if inside_loop:
                 app.quit()
             return None
-        splash.bump(0.75, "正在准备界面…")
         app.processEvents()
         # With animated startup the terminal renders on its first actual use.
         workspace_panel = getattr(window, "file_workspace", None)
         if not animated_startup:
+            splash.bump(0.97, "正在预热终端…")
             if workspace_panel is not None:
                 workspace_panel.warm_terminal()
-                warm_html = getattr(workspace_panel, "warm_html_preview", None)
-                if callable(warm_html):
-                    warm_html()
+                if visual_shell.should_prewarm_webengine(app_settings):
+                    warm_html = getattr(workspace_panel, "warm_html_preview", None)
+                    if callable(warm_html):
+                        warm_html()
             warm_chat = getattr(window, "warm_chat_surface", None)
             if callable(warm_chat):
                 warm_chat()
@@ -6327,23 +4516,53 @@ def main(*, account_store=None, startup_splash=None):
         window._remember_geometry = True
         # 先不 show：交给 splash 把窗口垫在启动层下面再淡出。
         splash.finish(window)
+        def _prewarm_llm_async():
+            providers = getattr(window, "providers", None) or []
+            index = int(getattr(window, "provider_index", 0) or 0)
+            protocol = (
+                str(getattr(providers[index], "protocol", "") or "")
+                if 0 <= index < len(providers) else ""
+            )
+
+            def _warm():
+                if protocol:
+                    from codepulse.llm import prewarm_protocol
+                    prewarm_protocol(protocol)
+                from codepulse.desktop.shell.desktop_loop import prewarm_desktop_runtime
+                prewarm_desktop_runtime()
+
+            threading.Thread(
+                target=_warm,
+                name="codepulse-llm-prewarm", daemon=True,
+            ).start()
+
         if animated_startup:
             def deferred_prewarm():
                 # finish() starts an asynchronous handoff; wait for it to end.
                 if splash.isVisible():
                     QTimer.singleShot(100, window, deferred_prewarm)
                     return
-                from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
-                prewarm_web_engine()
+                if visual_shell.should_prewarm_webengine(app_settings):
+                    from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
+                    prewarm_web_engine()
                 if workspace_panel is not None:
                     workspace_panel.warm_terminal()
                 warm_chat = getattr(window, "warm_chat_surface", None)
                 if callable(warm_chat):
                     warm_chat()
-            QTimer.singleShot(1500, window, deferred_prewarm)
+                _prewarm_llm_async()
+                freeze_startup_gc()
+            QTimer.singleShot(250, window, deferred_prewarm)
+        else:
+            def _post_startup_warm():
+                _prewarm_llm_async()
+                freeze_startup_gc()
+            QTimer.singleShot(250, window, _post_startup_warm)
         from codepulse.desktop.settings.desktop_appearance_audit import record_appearance_event
 
         def record_startup():
+            if getattr(window, "_closing", False) or window._appearance_controller is None:
+                return
             appearance = window._appearance_controller.effective
             record_appearance_event(
                 window._settings, "desktop-started", source=str(Path(__file__).resolve()),

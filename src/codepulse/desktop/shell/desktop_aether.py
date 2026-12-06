@@ -4,12 +4,14 @@ Only presentation is taken from the prototype; actions use CodePulse's real
 session, project and configuration controllers.
 """
 import math
-from pathlib import Path
 
 from codepulse.desktop import ASSETS
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtGui import (
+    QColor, QFontMetricsF, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen,
+    QPixmap, QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
@@ -18,12 +20,12 @@ from PySide6.QtWidgets import (
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, WhitePopup, popup_open
 from codepulse.desktop.theme.desktop_ui import (
-    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, SectionHeading, draw_chevron, ui_font, elide,
-    navigation_font,
+    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin,
+    SectionHeading, draw_chevron, ui_font, elide, navigation_font,
 )
 from codepulse.desktop.theme.desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
-from codepulse.glass.surface import permission_icon, window_corner_radius, window_surface_path, paint_panel_surface
+from codepulse.glass.surface import window_corner_radius, window_surface_path, paint_panel_surface
 from codepulse.desktop.shell.desktop_window_shape import paint_crisp_card
 
 
@@ -234,9 +236,9 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
     （参考界面就是这个结构）。原「空间工作区」总览页（一屏大卡片）已删除——
     侧栏树已覆盖同样的导航需求，两处入口是重复的。
 
-    展开状态由**文件夹本身**表达：收起是合着的文件夹，展开是掀开盖子的文件夹。
-    原来左侧还画一枚折叠箭头，箭头 + 文件夹两个符号挤在一行，视觉噪音太大，
-    按用户要求整枚去掉。
+    展开状态**只由文件夹本身**表达：收起是合着的文件夹，展开是掀开盖子的文件夹。
+    名称后面不画折叠箭头——箭头 + 文件夹两个符号挤在一行是视觉噪音，用户要求
+    整枚去掉（上面「空间 (N)」标题那枚不受影响）。
 
     行尾原来是会话数，现在改成悬停才出现的两个入口：普通「+」新建会话
     （``newSessionRequested``）、「⋯」打开空间菜单（``menuRequested``）。整行点击
@@ -458,10 +460,24 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
 
     悬停时左侧文件夹图标换成叉号，点叉号回到默认工作区；点胶囊其余位置才展开菜单。
     菜单展开期间右侧箭头旋转 180°，与项目里其它选择器保持同一套动效。
+
+    横向节奏是「图标 → 名称 → 箭头」一串固定间距，胶囊**按内容收身**：
+    名称只有一个字时箭头也紧跟着那个字，不会被钉在右边缘、把中间留成一片空白。
+    名称长到 ``MAX_WIDTH`` 才封顶，此时名称省略、箭头仍在右侧同一处。
     """
 
     HEIGHT = 30
     MAX_WIDTH = 280
+    # 图标、名称、箭头的横向锚点。名称左缘 32 = 图标 9 + 16 + 7 的呼吸位。
+    ICON_LEFT = 9
+    ICON_SIZE = 16
+    TEXT_LEFT = 32
+    # 名称末尾到箭头**墨迹**的留白，以及箭头右侧的呼吸位。
+    TEXT_TO_CHEVRON = 10
+    CHEVRON_HALF = 3.2
+    RIGHT_PAD = 11
+    # 空标题（理论上不会出现）时的兜底宽度，别让胶囊缩成一枚圆点。
+    MIN_WIDTH = 64
     cleared = Signal()
 
     def __init__(self, parent=None):
@@ -511,10 +527,26 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         # 叉号占用最左侧的文件夹图标位；命中区略比图标宽，方便点中。
         return QRectF(4, 0, 25, self.height())
 
+    def _chevron_centre_x(self, width=None):
+        """箭头中心：始终离右边缘 ``RIGHT_PAD + CHEVRON_HALF``。"""
+        return (self.width() if width is None else width) - self.RIGHT_PAD - self.CHEVRON_HALF
+
+    @classmethod
+    def _chevron_reserve(cls):
+        """名称右侧的固定开销：到箭头的留白 + 箭头墨迹 + 右侧呼吸位。"""
+        return cls.TEXT_TO_CHEVRON + 2 * cls.CHEVRON_HALF + cls.RIGHT_PAD
+
+    def _text_room(self, width=None):
+        """名称可用的宽度：胶囊减去左侧图标位与右侧箭头位。"""
+        width = self.width() if width is None else width
+        return max(1.0, width - self.TEXT_LEFT - self._chevron_reserve())
+
     def sizeHint(self):
+        # 宽度跟着名称走：图标 + 名称 + 箭头 + 两侧呼吸位，长名称才封顶。
         font = ui_font(14, 500)
-        width = QFontMetrics(font).horizontalAdvance(self._title or "默认工作区") + 62
-        return QSize(min(self.MAX_WIDTH, max(96, width)), self.HEIGHT)
+        text = QFontMetricsF(font).horizontalAdvance(self._title or "默认工作区")
+        width = math.ceil(self.TEXT_LEFT + text + self._chevron_reserve())
+        return QSize(min(self.MAX_WIDTH, max(self.MIN_WIDTH, width)), self.HEIGHT)
 
     def enterEvent(self, event):
         self._hovered = True
@@ -573,15 +605,18 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                 painter.drawLine(QPointF(cx-arm, cy-arm), QPointF(cx+arm, cy+arm))
                 painter.drawLine(QPointF(cx+arm, cy-arm), QPointF(cx-arm, cy+arm))
             else:
-                glyph('folder_closed', theme.token('muted'), self.devicePixelRatioF(), size=16).paint(
-                    painter, 9, (self.height() - 16) // 2, 16, 16)
+                glyph('folder_closed', theme.token('muted'), self.devicePixelRatioF(),
+                      size=self.ICON_SIZE).paint(
+                    painter, self.ICON_LEFT, (self.height() - self.ICON_SIZE) // 2,
+                    self.ICON_SIZE, self.ICON_SIZE)
             font = ui_font(14, 500)
             painter.setFont(font)
             painter.setPen(theme.token_color("ink_soft"))
-            width = self.width() - 34 - 24
-            draw_text_centred(painter, QRectF(32, 0, width, self.height()),
-                              elide(self._title, font, max(1, width)))
-            draw_chevron(painter, QPointF(self.width()-14, self.height()/2), size=3.2,
+            room = self._text_room()
+            draw_text_centred(painter, QRectF(self.TEXT_LEFT, 0, room, self.height()),
+                              elide(self._title, font, room))
+            draw_chevron(painter, QPointF(self._chevron_centre_x(), self.height()/2),
+                         size=self.CHEVRON_HALF,
                          color=theme.token_color("faint"), direction="down",
                          angle=self.chevron.angle)
 

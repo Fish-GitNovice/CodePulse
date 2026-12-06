@@ -5,16 +5,23 @@ from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER, WALL
 
 
 def effective_background(window, stored):
-    if not getattr(window, "_wallpaper_effects_active", False):
+    from codepulse.desktop.theme.desktop_backdrop import is_lightweight_mode
+
+    if is_lightweight_mode(window) or not getattr(window, "_wallpaper_effects_active", False):
         return stored
     return {**stored, "background_image_path": str(REVEAL_POSTER),
             "background_image_name": "赛博鲸鱼娘 · 动态壁纸", **WALLPAPER_FRAMING}
 
 
 def sync_wallpaper_effects(window):
+    from codepulse.desktop.theme.desktop_backdrop import is_lightweight_mode
     from codepulse.desktop.theme.desktop_background_state import apply_saved_background
     from codepulse.desktop.theme import desktop_theme as theme
 
+    if is_lightweight_mode(window):
+        window._wallpaper_effects_active = False
+        theme.set_animation_theme(False)
+        return
     enabled = bool(getattr(window.preferences, "wallpaper_effects_enabled", False))
     changed = enabled != getattr(window, "_wallpaper_effects_active", False)
     window._wallpaper_effects_active = enabled

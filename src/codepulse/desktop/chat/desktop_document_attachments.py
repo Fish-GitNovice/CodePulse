@@ -7,7 +7,7 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, QThreadPool, Qt, Slot
 
 from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
-from codepulse.document_text import DOCUMENT_SIZE_LIMIT, TOTAL_TEXT_LIMIT, read_document
+from codepulse.documents.document_text import DOCUMENT_SIZE_LIMIT, TOTAL_TEXT_LIMIT, read_document
 
 
 class DocumentAttachments(QObject):

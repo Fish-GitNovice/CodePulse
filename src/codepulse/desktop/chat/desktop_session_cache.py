@@ -23,6 +23,30 @@ def history_version(conversation):
     return id(history), len(history), id(history[-1]) if history else None
 
 
+def page_cost(conversation, message_count: int) -> int:
+    """Estimate retained in-memory cost of a cached SessionPage."""
+    total = max(0, int(message_count)) * 16_384
+    history = getattr(conversation, "history", ()) or ()
+    for msg in history:
+        total += len(getattr(msg, "content", "") or "") + len(getattr(msg, "attachment_context", "") or "") + 256
+        for tu in getattr(msg, "tool_uses", ()) or ():
+            raw = getattr(tu, "raw_arguments", None)
+            if raw:
+                total += len(raw)
+            elif isinstance(getattr(tu, "input", None), str):
+                total += len(tu.input)
+            elif isinstance(getattr(tu, "input", None), dict):
+                total += sum(len(v) for v in tu.input.values() if isinstance(v, str))
+        for tr in getattr(msg, "tool_results", ()) or ():
+            total += len(getattr(tr, "content", "") or "")
+            img = getattr(tr, "image", None)
+            if img is not None and getattr(img, "data", None):
+                total += len(img.data)
+        for tb in getattr(msg, "thinking_blocks", ()) or ():
+            total += len(getattr(tb, "thinking", "") or "")
+    return total
+
+
 @dataclass
 class SessionState:
     """Logical session state survives eviction of its expensive QWidget page."""
@@ -70,7 +94,7 @@ class SessionPage:
 
 
 class SessionPageCache:
-    def __init__(self, *, max_pages=4, max_bytes=128 * 1024 * 1024):
+    def __init__(self, *, max_pages=8, max_bytes=128 * 1024 * 1024):
         self.max_pages = max_pages
         self.max_bytes = max_bytes
         self.pages = OrderedDict()

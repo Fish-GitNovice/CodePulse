@@ -11,7 +11,7 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 
 from ..desktop.theme.svg_icon import render_svg
-from PySide6.QtWidgets import QApplication, QLabel, QMenu, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS, draw_text_centred
@@ -65,7 +65,8 @@ QPushButton#railBrand {
 QPushButton#railBrand:hover { background: @accent_strong; }
 QFrame#sidebar { background: transparent; border: none; }
 QFrame#composer { background: transparent; border: none; }
-QPushButton#shellDestination { border:0; border-radius:4px; color:@muted; padding:5px 16px 7px 16px; font-size:14px; }
+QPushButton#shellDestination { border:0; border-radius:14px; color:@muted; padding:0; font-size:14px; }
+QPushButton#shellDestination:hover { background:@hover; color:@ink; }
 QPushButton#shellDestination:checked { background:@selected; color:@ink; }
 QPushButton#shellDestination:focus { background:@hover; }
 QWidget#conversationHeader { border:0; }

@@ -7,7 +7,7 @@ from codepulse.desktop import ASSETS
 from math import ceil
 
 from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer, QPointF, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap, QTextLayout, QTextOption
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPixmap, QTextLayout
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -102,12 +102,6 @@ COMBO_VIEW_STYLE = _semantic(COMBO_VIEW_STYLE)
 
 # 原生菜单（QMenu）的字体、圆角卡片和阴影统一在 `desktop/theme/desktop_menu.py`：外形和字体
 # 必须一起给，只贴字体的话菜单依旧是直角方窗。
-
-
-def _bold(size: int) -> QFont:
-    font = control_font(size)
-    apply_font_weight(font, 700)
-    return font
 
 
 def _medium(size: int) -> QFont:

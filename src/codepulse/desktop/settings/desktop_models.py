@@ -12,11 +12,10 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Callable
 
-from PySide6.QtCore import QEvent, Qt, QThread, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
-from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import ConfigError, ProviderConfig, config_version, provider_mapping
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
 from codepulse.llm.probe import probe_provider
@@ -79,41 +78,6 @@ def _row_label(text: str, *, muted: bool = False, size: int = 13, wrap: bool = F
     return _styles().row_label(text, muted=muted, size=size, wrap=wrap)
 
 
-class _ElidedLabel(QLabel):
-    """一行放不下就省略的说明文字：卡片副标题用它，长模型名不会撑破卡片。"""
-
-    def __init__(self, text: str = "") -> None:
-        super().__init__()
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.setMinimumWidth(0)
-        self._full = text
-        self._apply()
-
-    def full_text(self) -> str:
-        return self._full
-
-    def set_full_text(self, text: str) -> None:
-        self._full = text
-        self._apply()
-
-    def _apply(self) -> None:
-        width = self.width()
-        if width <= 8:
-            # 还没排版：先摆原文，等 resizeEvent 再收敛。
-            super().setText(self._full)
-            self.setToolTip("")
-            return
-        elided = self.fontMetrics().elidedText(
-            self._full, Qt.TextElideMode.ElideRight, max(1, width - 2))
-        super().setText(elided)
-        self.setToolTip(self._full if elided != self._full else "")
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._apply()
-
-
 # ───────── 连通性探测的工作线程 ─────────
 
 class ProbeThread(QThread):
@@ -134,54 +98,6 @@ class ProbeThread(QThread):
         except Exception as exc:  # 兜底：线程里抛出去会静默丢掉
             ok, message = False, f"{type(exc).__name__}: {exc}"
         self.finished_with.emit(ok, message)
-
-
-# ───────── 供应商徽标 ─────────
-
-class ProviderMark(QLabel):
-    """18px 供应商标记：有 logo 放 logo，没有就用首字母徽标。
-
-    目录里登记了十几家供应商，内置 logo 只有七个品牌。剩下那些如果都放同一个
-    通用芯片图标，列表看起来像一排复制品；首字母徽标至少能区分"腾讯云"和"MiniMax"。
-
-    刻意用 QLabel 的 pixmap/text，而不是自己写 paintEvent：自绘版本在真实窗口里
-    会触发 Qt 原生访问冲突（`QSvgRenderer` 与嵌套 painter 的组合），而 setPixmap
-    走的是控件自己的绘制路径，稳得多。
-    """
-
-    SIZE = 18
-
-    def __init__(self, icon: str, label: str, parent=None) -> None:
-        super().__init__(parent)
-        self._icon = icon
-        self._label = label
-        self.setFixedSize(self.SIZE, self.SIZE)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setAccessibleName(f"{label} 图标")
-        if not icon:
-            from codepulse.desktop.settings.desktop_model_icons import brand_initial
-            self.setText(brand_initial(label))
-            theme.style_widget(
-                self, "background:@hover; border-radius:5px; color:@muted;"
-                      " font-size:11px; font-weight:500;")
-
-    def showEvent(self, event):
-        self._apply_mark()
-        super().showEvent(event)
-
-    def event(self, ev):
-        # 主题切换会向全部控件广播 StyleChange：单色稿按主题墨色着色，切换主题
-        # 后位图还是旧墨色，这里重建一次。
-        if ev.type() == QEvent.Type.StyleChange and self._icon:
-            self._apply_mark()
-        return super().event(ev)
-
-    def _apply_mark(self):
-        if not self._icon:
-            return
-        from codepulse.glass.surface import permission_icon
-        self.setPixmap(permission_icon(
-            self._icon, theme.token("ink_soft"), self.SIZE, dpr=self.devicePixelRatioF()))
 
 
 def provider_icon(provider: ProviderConfig) -> str:
@@ -235,7 +151,7 @@ class ModelsPage:
         self._scope = scope
         self._image_path = image_path or config_path
         self._video_path_hint = video_path
-        from codepulse.image_generation import MappingSnapshot
+        from codepulse.media.image_generation import MappingSnapshot
         self._read_config = read_config or MappingSnapshot()
         self._image_error = None
         self._renamed_images = {}
@@ -263,7 +179,7 @@ class ModelsPage:
     def _image_entries(self):
         """Read unified and legacy image models without writing on navigation."""
         from codepulse.config import _config_from_mapping, apply_config_trust
-        from codepulse.image_generation import load_image_config
+        from codepulse.media.image_generation import load_image_config
         images = []
         local_names = {cfg.name for cfg in self._draft}
         for path in dict.fromkeys((self._config_path, self._image_path)):
@@ -419,7 +335,7 @@ class ModelsPage:
             clear_snapshot()
         # Subsequent disk reloads must observe every external edit. The shared
         # snapshot is only for initial construction, never for live updates.
-        from codepulse.image_generation import read_mapping
+        from codepulse.media.image_generation import read_mapping
         self._read_config = read_mapping
         return self.active_combo
 
@@ -605,7 +521,7 @@ class ModelsPage:
         图片段跟着新内容走了、视频段还停在旧地址与旧工作流上——用户看到的是
         "配置改了但面板没变"，保存时还会把旧值写回去。
         """
-        from codepulse.comfyui_video import video_config_path
+        from codepulse.media.comfyui_video import video_config_path
         from codepulse.desktop.settings.desktop_comfyui import ComfyUISettings
         self._video_path = self._video_path_hint or video_config_path(
             self._project, fallback=self._image_path, read_config=self._read_config,
@@ -629,7 +545,7 @@ class ModelsPage:
 
     def _reload_video_settings(self):
         """整页重载时只刷新视频区，不重建控件（重建会丢掉正在输入的草稿）。"""
-        from codepulse.comfyui_video import video_config_path
+        from codepulse.media.comfyui_video import video_config_path
         self._video_path = self._video_path_hint or video_config_path(
             self._project, fallback=self._image_path, read_config=self._read_config,
             scope=self._scope)
@@ -683,7 +599,7 @@ class ModelsPage:
             self.video_settings.set_auth_text(*self.comfyui_settings.auth_text())
 
     def _save_video_backend(self, values):
-        from codepulse.comfyui_video import save_video_config
+        from codepulse.media.comfyui_video import save_video_config
         previous_version = config_version(self._config_path)
         if self._video_path == self._config_path and previous_version != self._source_version:
             self.video_settings.status.setText("配置已被其他窗口修改，请重新打开设置后保存视频工作流。")
@@ -781,7 +697,7 @@ class ModelsPage:
         if not entries or not self._config_path.exists():
             return None
         import os
-        from codepulse.image_generation import read_mapping
+        from codepulse.media.image_generation import read_mapping
         try:
             data = read_mapping(self._config_path)
             for raw in data.get('providers', []):
@@ -937,7 +853,7 @@ class ModelsPage:
         self._image_error = None
         self._renamed_images = {}
         self._draft.extend(self._image_entries())
-        from codepulse.image_generation import read_mapping
+        from codepulse.media.image_generation import read_mapping
         raw = read_mapping(path).get("image_generation", {})
         self._image_provider = raw.get("provider") if isinstance(raw, dict) else None
         self._image_provider = self._renamed_images.get(self._image_provider, self._image_provider)

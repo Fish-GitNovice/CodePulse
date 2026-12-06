@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
+from shiboken6 import isValid
 
 
 @dataclass
@@ -57,12 +58,18 @@ class NavigationResizeHandle(QWidget):
         return 1128 + max(0, self.expanded_width - self.DEFAULT_WIDTH)
 
     def sync_geometry(self):
-        bar = getattr(self.host_window, 'window_bar', None)
-        top = bar.geometry().bottom() + 1 if bar is not None else self.sidebar.y()
-        hidden = self.sidebar.isHidden()
+        host = getattr(self, "host_window", None)
+        sidebar = getattr(self, "sidebar", None)
+        if (host is None or sidebar is None or not isValid(self)
+                or not isValid(host) or not isValid(sidebar)
+                or getattr(host, "_closing", False)):
+            return
+        bar = getattr(host, 'window_bar', None)
+        top = bar.geometry().bottom() + 1 if bar is not None and isValid(bar) else sidebar.y()
+        hidden = sidebar.isHidden()
         edge = (self.CLOSED_INSET if hidden else
-                self.sidebar.mapTo(self.host_window, QPoint(self.sidebar.width(), 0)).x() - 1)
-        rect = (edge, top, self.HIT_WIDTH, max(0, self.host_window.height() - top - 8))
+                sidebar.mapTo(host, QPoint(sidebar.width(), 0)).x() - 1)
+        rect = (edge, top, self.HIT_WIDTH, max(0, host.height() - top - 8))
         key = (rect, hidden)
         if key == self._sync_key and not self.isHidden():
             return
@@ -72,11 +79,23 @@ class NavigationResizeHandle(QWidget):
         self.raise_()
         self.show()
 
-    def eventFilter(self, watched, event):
-        kind = event.type()
+    def detach(self):
+        """Remove host/sidebar filters and stop pending timers on window shutdown."""
+        self._present_timer.stop()
         host = getattr(self, "host_window", None)
-        if host is None:
-            return super().eventFilter(watched, event)
+        if host is not None and isValid(host):
+            host.removeEventFilter(self)
+        sidebar = getattr(self, "sidebar", None)
+        if sidebar is not None and isValid(sidebar):
+            sidebar.removeEventFilter(self)
+        self.host_window = None
+
+    def eventFilter(self, watched, event):
+        host = getattr(self, "host_window", None)
+        if (host is None or not isValid(self) or not isValid(host)
+                or getattr(host, "_closing", False)):
+            return False
+        kind = event.type()
         if watched is host and kind == QEvent.Type.WindowDeactivate:
             self.cancel_drag()
         if kind in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show,

@@ -3,12 +3,13 @@ from concurrent.futures import CancelledError
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 
-from PySide6.QtCore import QDir, QSize, QTemporaryDir, Qt, QTimer, Signal
+from PySide6.QtCore import QDir, QObject, QRunnable, QSize, QTemporaryDir, QThreadPool, Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QLabel, QVBoxLayout, QWidget)
 
-from codepulse.document_text import DOCUMENT_SIZE_LIMIT, read_document
+from codepulse.documents.document_text import DOCUMENT_SIZE_LIMIT, read_document
 from codepulse.desktop.theme import desktop_theme as theme
 
 # 预览为什么不用 Qt WebEngine 的 PDF 插件：插件自带的页面阴影（页面四周一圈深色）
@@ -33,7 +34,7 @@ def _qimage(image):
 
 def read_paginated_preview(path, cancelled):
     """Conversion and disk reads run in the existing cancellable preview worker."""
-    from codepulse.document_layout import rendered_document
+    from codepulse.documents.document_layout import rendered_document
     path = Path(path)
     if path.stat().st_size > DOCUMENT_SIZE_LIMIT:
         raise ValueError('文档超过 32 MB，无法预览')
@@ -49,20 +50,28 @@ def read_paginated_preview(path, cancelled):
             # never depends on a cache file that another conversion can prune.
             with rendered_document(path, cancelled) as pdf:
                 data = pdf.read_bytes()
+                try:
+                    from codepulse.documents.document_images import pdf_page_sizes
+                    page_sizes = pdf_page_sizes(pdf, cancelled=cancelled)
+                except CancelledError:
+                    raise
+                except Exception:
+                    page_sizes = None
         except CancelledError:
             raise
         except (OSError, ValueError, RuntimeError) as exc:
             return dict(result, kind='text', layout_error=str(exc))
     else:
         data = path.read_bytes()
+        page_sizes = None
     if cancelled.is_set():
         raise CancelledError()
     if not data.startswith(b'%PDF-') or len(data) > DOCUMENT_SIZE_LIMIT:
         raise ValueError('排版输出不是有效 PDF 或超过 32 MB')
     if path.suffix.lower() == '.pdf':
         from pypdf import PdfReader
-        from codepulse.document_text import TEXT_LIMIT, MAX_PAGES as TEXT_MAX_PAGES
-        from codepulse.pdf_probe import probe_pdf
+        from codepulse.documents.document_text import TEXT_LIMIT, MAX_PAGES as TEXT_MAX_PAGES
+        from codepulse.documents.pdf_probe import probe_pdf
         # 用户提供的 PDF 可能带畸形 xref / 页树：先让子进程在硬超时下探明结构。
         # 这一步不做的话，下面这次 PdfReader 就是唯一一道门，而它在纯 Python
         # 循环里不理会 cancelled——预览面板会一直转，取消也停不下来。
@@ -79,7 +88,14 @@ def read_paginated_preview(path, cancelled):
                 if remaining <= 0:
                     break
             result.update(text='\n'.join(parts), truncated=remaining <= 0 or len(reader.pages) > TEXT_MAX_PAGES)
-    return dict(result, kind='pdf', pdf=data)
+        try:
+            from codepulse.documents.document_images import pdf_page_sizes
+            page_sizes = pdf_page_sizes(path, cancelled=cancelled)
+        except CancelledError:
+            raise
+        except Exception:
+            page_sizes = None
+    return dict(result, kind='pdf', pdf=data, page_sizes=page_sizes)
 
 
 class _PageView(QLabel):
@@ -110,6 +126,47 @@ class _PageView(QLabel):
         self.clear()
 
 
+class _PageRenderBridge(QObject):
+    done = Signal(int, str, int, int, float, object, str)
+
+
+class _PageRenderJob(QRunnable):
+    def __init__(self, generation, key, source, dir_ref, index, target, dpr, cancel, bridge):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._generation = generation
+        self._key = key
+        self._source = source
+        self._dir_ref = dir_ref
+        self._index = index
+        self._target = target
+        self._dpr = dpr
+        self._cancel = cancel
+        self._bridge = bridge
+
+    def run(self):
+        if self._cancel.is_set():
+            return
+        try:
+            from codepulse.documents.document_images import render_pdf_width
+            image = render_pdf_width(self._source, self._index, self._target, cancelled=self._cancel)
+            if self._cancel.is_set():
+                return
+            qimg = _qimage(image)
+        except CancelledError:
+            return
+        except Exception as exc:
+            try:
+                self._bridge.done.emit(self._generation, self._key, self._index, self._target, self._dpr, None, str(exc))
+            except RuntimeError:
+                pass
+            return
+        try:
+            self._bridge.done.emit(self._generation, self._key, self._index, self._target, self._dpr, qimg, '')
+        except RuntimeError:
+            pass
+
+
 class PaginatedPreview(QWidget):
     """分页预览：滚动区 + 按需渲染的页面位图。
 
@@ -127,6 +184,12 @@ class PaginatedPreview(QWidget):
         self._source = None
         self._pages = []
         self._rendered = {}
+        self._prefetched_sizes = None
+        self._render_generation = 0
+        self._render_cancel = Event()
+        self._in_flight = None
+        self._render_bridge = _PageRenderBridge(self)
+        self._render_bridge.done.connect(self._on_page_rendered, Qt.ConnectionType.QueuedConnection)
         # 位图页没有可选中文本，复制时用它兜底（由面板在载入时填提取文本）。
         self.fallback_text = ''
         self._timer = QTimer(self)
@@ -178,6 +241,8 @@ class PaginatedPreview(QWidget):
 
     def load(self, data):
         key = sha256(data).hexdigest()
+        prefetched = getattr(self, '_prefetched_sizes', None)
+        self._prefetched_sizes = None
         if key == self._key:
             return
         self._clear()
@@ -190,10 +255,14 @@ class PaginatedPreview(QWidget):
             raise ValueError('无法创建预览目录')
         self._source = Path(self._directory.path()) / 'source.pdf'
         self._source.write_bytes(data)
-        try:
-            sizes = self._page_sizes()
-        except Exception as exc:
-            raise ValueError(f'无法读取文档页数：{exc}') from exc
+        sizes = None
+        if isinstance(prefetched, tuple) and len(prefetched) == 2 and prefetched[0] == data and prefetched[1]:
+            sizes = prefetched[1]
+        if sizes is None:
+            try:
+                sizes = self._page_sizes()
+            except Exception as exc:
+                raise ValueError(f'无法读取文档页数：{exc}') from exc
         if not sizes:
             raise ValueError('文档没有可显示的页面')
         for index, (width, height) in enumerate(sizes[:MAX_PAGES], start=1):
@@ -204,10 +273,14 @@ class PaginatedPreview(QWidget):
         self._relayout()
 
     def _page_sizes(self):
-        from codepulse.document_images import pdf_page_sizes
+        from codepulse.documents.document_images import pdf_page_sizes
         return pdf_page_sizes(self._source)
 
     def _clear(self):
+        self._render_generation += 1
+        self._render_cancel.set()
+        self._render_cancel = Event()
+        self._in_flight = None
         self._timer.stop()
         self._resize_timer.stop()
         for page in self._pages:
@@ -226,6 +299,10 @@ class PaginatedPreview(QWidget):
     def _relayout(self):
         if not self._pages:
             return
+        self._render_generation += 1
+        self._render_cancel.set()
+        self._render_cancel = Event()
+        self._in_flight = None
         width = self._page_width()
         for page in self._pages:
             page.fit(width)
@@ -270,27 +347,47 @@ class PaginatedPreview(QWidget):
                 if page.pixmap_page is not None:
                     page.release()
                     self._rendered.pop(page.index, None)
+        if self._in_flight is not None:
+            return
         pending = [page for page in self._pages
                    if first <= page.index <= last and page.index not in self._rendered]
         if not pending:
             return
         page = pending[0]
         width = self._page_width()
-        target = min(MAX_PAGE_WIDTH, max(120, int(round(width * self.devicePixelRatioF()))))
-        try:
-            from codepulse.document_images import render_pdf_width
-            image = render_pdf_width(self._source, page.index, target)
-        except Exception as exc:
-            self.failed.emit(f'第 {page.index} 页渲染失败：{exc}')
-            self._rendered[page.index] = True
+        dpr = self.devicePixelRatioF()
+        target = min(MAX_PAGE_WIDTH, max(120, int(round(width * dpr))))
+        self._in_flight = (self._render_generation, page.index, target)
+        job = _PageRenderJob(
+            self._render_generation,
+            self._key or '',
+            self._source,
+            self._directory,
+            page.index,
+            target,
+            dpr,
+            self._render_cancel,
+            self._render_bridge,
+        )
+        QThreadPool.globalInstance().start(job)
+
+    def _on_page_rendered(self, generation, key, index, target, dpr, qimg, error):
+        if generation != self._render_generation or key != (self._key or ''):
             return
-        pixmap = QPixmap.fromImage(_qimage(image))
-        pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+        self._in_flight = None
+        if error:
+            self.failed.emit(f'第 {index} 页渲染失败：{error}')
+            self._rendered[index] = True
+            return
+        if qimg is None or not (1 <= index <= len(self._pages)):
+            self._render_pending()
+            return
+        page = self._pages[index - 1]
+        pixmap = QPixmap.fromImage(qimg)
+        pixmap.setDevicePixelRatio(dpr)
         page.fill(pixmap)
-        self._rendered[page.index] = True
-        if any(item.index not in self._rendered for item in self._pages
-               if first <= item.index <= last):
-            self._timer.start()
+        self._rendered[index] = True
+        self._render_pending()
 
     # ---------------------------------------------------------------- 交互
 

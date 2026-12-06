@@ -16,6 +16,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetricsF, QImage
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from codepulse.llm import ImageBlock
+from codepulse.mutations import win_long_path
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 
@@ -247,9 +248,10 @@ def encode_image_async(
 
 
 def read_image(path: Path) -> ImageBlock:
-    if path.stat().st_size > _MAX_FILE_BYTES:
+    target = win_long_path(path)
+    if target.stat().st_size > _MAX_FILE_BYTES:
         raise ValueError("图片超过 20 MB")
-    reader = QImageReader(str(path))
+    reader = QImageReader(str(target))
     reader.setAutoTransform(True)
     size = reader.size()
     if size.width() * size.height() > _MAX_PIXELS:

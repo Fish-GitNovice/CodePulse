@@ -1,5 +1,8 @@
 """Bounded archive loading: two readers and one replaceable pending request."""
+import logging
 import threading
+
+_LOG = logging.getLogger(__name__)
 
 
 class LatestSessionLoader:
@@ -11,11 +14,11 @@ class LatestSessionLoader:
         self._pending = None
         self._closed = False
 
-    def submit(self, key, work, deliver):
+    def submit(self, key, work, deliver, post_deliver=None):
         with self._lock:
             if self._closed:
                 return
-            job = (key, work, deliver)
+            job = (key, work, deliver, post_deliver)
             if key in self._active:
                 # Reuse an in-flight read and deliver to the latest requester.
                 self._active[key] = job
@@ -41,18 +44,23 @@ class LatestSessionLoader:
                 if self._closed or self._pending is None:
                     self._workers -= 1
                     return
-                key, work, deliver = self._pending
+                key, work, deliver, post_deliver = self._pending
                 self._pending = None
-                self._active[key] = (key, work, deliver)
+                self._active[key] = (key, work, deliver, post_deliver)
             try:
                 result = work()
             except Exception as error:
                 result = (None, None, error)
             with self._lock:
-                _, _, deliver = self._active.pop(key)
+                _, _, deliver, post_deliver = self._active.pop(key)
                 closed = self._closed
             if not closed:
                 try:
                     deliver(result)
                 except RuntimeError:
                     pass  # The window may already have been destroyed.
+            if post_deliver is not None and not self._closed:
+                try:
+                    post_deliver()
+                except Exception:
+                    _LOG.debug("会话加载 post_deliver 回调失败", exc_info=True)

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QRegion
+from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from codepulse.desktop.chat.desktop_chat import editors_with_selection, open_text_context_popup
@@ -12,7 +12,6 @@ from codepulse.desktop.shell.desktop_window_shape import (
     MAIN_PANEL_MARGIN,
     MAIN_PANEL_RADIUS,
     inset_outside_corners,
-    paint_inset_frame,
 )
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.glass import GlassAddRow
@@ -194,6 +193,7 @@ class MainPanelFrame(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._sync_key = None
         self._frame_path_cache = None
+        self._solid_frame_pixmap_cache = None
         panel.installEventFilter(self)
         window = panel.window()
         if window is not None and window is not panel:
@@ -257,6 +257,38 @@ class MainPanelFrame(QWidget):
         self._frame_path_cache = (key, paths)
         return paths
 
+    def _stroke_straight_edges(self, painter, border, inset: float = 0.0) -> None:
+        """四条直边各占一格**物理**像素，整格落在控件最外一圈。
+
+        以前直边按逻辑 1px 铺：200% 屏上是 2 根，150% 上是 1.5 根，而圆角环
+        （`window_edge_path`）一直按物理像素算——同一条轮廓走到弧线结束处突然
+        收细一半，看着就是一道台阶（2026-12-06 用户截图：直边 2 物理像素、
+        圆角 1 物理像素）。逻辑 1/scale 也不行：控件尺寸为奇数时末行/末列正好
+        落在半格上，被栅格化切掉。所以按设备格算，末行末列必然覆盖。
+
+        画笔的逻辑坐标系就是控件本地坐标，所以"控件的第 i 个设备像素"永远
+        是逻辑 [i/scale, (i+1)/scale)——deviceTransform 的平移量（控件在窗口
+        backing store 里的位置）在这里**必须不计**：减掉它等于把线画到控件外
+        面去，2026-12-06 第一版就因此把四条直边整条画丢（测试抓不到，grab 的
+        deviceTransform 平移恰好是 0）。
+
+        `inset` 是圆角段要留白的逻辑距离（圆角由角上的 pixmap 负责）。
+        """
+        xform = painter.deviceTransform()
+        scale_x = float(xform.m11()) or 1.0
+        scale_y = float(xform.m22()) or 1.0
+        width = math.ceil(self.width() * scale_x)
+        height = math.ceil(self.height() * scale_y)
+        pad = round(inset * scale_y)
+
+        def band(x, y, w, h):
+            return QRectF(x / scale_x, y / scale_y, w / scale_x, h / scale_y)
+
+        painter.fillRect(band(0, pad, 1, max(0, height - 2 * pad)), border)
+        painter.fillRect(band(width - 1, pad, 1, max(0, height - 2 * pad)), border)
+        painter.fillRect(band(pad, 0, max(0, width - 2 * pad), 1), border)
+        painter.fillRect(band(pad, height - 1, max(0, width - 2 * pad), 1), border)
+
     def paintEvent(self, event):
         panel = self.parentWidget()
         window = self.window()
@@ -281,6 +313,58 @@ class MainPanelFrame(QWidget):
             has_wallpaper = not window._background_pixmap.isNull()
         except (AttributeError, RuntimeError):
             has_wallpaper = False
+        # TopBar divider & side-strip updates touch x=0 or x=width-1 below the
+        # top corners. In solid mode, avoid rebuilding/filling the full frame
+        # path unless dirty actually enters one of the 4 rounded corners.
+        if not has_wallpaper:
+            w, h = self.width(), self.height()
+            in_corners = (
+                dirty.intersects(QRect(0, 0, margin, margin))
+                or dirty.intersects(QRect(max(0, w - margin), 0, margin, margin))
+                or dirty.intersects(QRect(0, max(0, h - margin), margin, margin))
+                or dirty.intersects(QRect(max(0, w - margin), max(0, h - margin), margin, margin))
+            )
+            if not in_corners:
+                if self.rect().marginsRemoved(QMargins(1, 1, 1, 1)).contains(dirty):
+                    return
+                with QPainter(self) as painter:
+                    painter.setClipRect(dirty)
+                    self._stroke_straight_edges(painter, border)
+                return
+            top_left_fill = theme.token_color("sidebar" if sidebar_visible else "canvas_shell")
+            other_fill = theme.token_color("canvas_shell")
+            # Cache the 4 corner masks + border ring in solid mode so repeated
+            # corner repaints blit a QPixmap instead of running 2x fillPath.
+            corner_key = (w, h, radius, scale, border.rgba(), top_left_fill.rgba(), other_fill.rgba())
+            cached_corner = getattr(self, "_solid_frame_pixmap_cache", None)
+            if cached_corner is None or cached_corner[0] != corner_key:
+                corners, edge_ring = self._frame_paths(radius, scale)
+                pm_size = max(1, margin)
+                corner_maps = []
+                for ox, oy in ((0, 0), (max(0, w - pm_size), 0),
+                               (0, max(0, h - pm_size)), (max(0, w - pm_size), max(0, h - pm_size))):
+                    pm = QPixmap(math.ceil(pm_size * scale), math.ceil(pm_size * scale))
+                    pm.setDevicePixelRatio(scale)
+                    pm.fill(Qt.GlobalColor.transparent)
+                    with QPainter(pm) as p:
+                        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                        p.translate(-ox, -oy)
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(top_left_fill if (ox == 0 and oy == 0) else other_fill)
+                        p.drawPath(corners)
+                        if edge_ring is not None:
+                            p.setBrush(border)
+                            p.drawPath(edge_ring)
+                    corner_maps.append((QRect(ox, oy, pm_size, pm_size), pm))
+                cached_corner = (corner_key, corner_maps)
+                self._solid_frame_pixmap_cache = cached_corner
+            with QPainter(self) as painter:
+                painter.setClipRect(dirty)
+                self._stroke_straight_edges(painter, border, inset=margin)
+                for crect, pm in cached_corner[1]:
+                    if dirty.intersects(crect):
+                        painter.drawPixmap(crect.topLeft(), pm)
+            return
         corners, edge_ring = self._frame_paths(radius, scale)
         with QPainter(self) as painter:
             painter.setClipRect(dirty)

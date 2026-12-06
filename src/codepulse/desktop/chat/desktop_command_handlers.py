@@ -207,24 +207,44 @@ class DesktopCommandHandlers:
             w._command_output(f"序号需在 0–{len(snapshots) - 1} 之间。", True)
             return
         snapshot = snapshots[index]
-        if not w._confirm("回滚检查点", f"恢复到检查点 {index}（{snapshot.label}），并回退对话历史。项目内的代码改动会被撤销。", "回滚"):
+        has_external = False
+        conv = getattr(w, "conversation", None)
+        msg_count = getattr(snapshot, "message_count", None)
+        if conv is not None and msg_count is not None:
+            for msg in conv.messages()[msg_count:]:
+                for block in getattr(msg, "tool_uses", ()) or ():
+                    tname = str(getattr(block, "name", "") or "")
+                    if tname in {"run", "bash"} or tname.startswith(("mcp__", "browser")):
+                        has_external = True
+                        break
+                if has_external:
+                    break
+        detail = f"恢复到检查点 {index}（{snapshot.label}），并回退对话历史。项目内的内置文件改动会被撤销。"
+        if has_external:
+            detail += "\n注意：此期间执行过命令行、浏览器或外部 MCP 工具，其本机或外部副作用不在检查点内，不会被自动撤销。"
+        if not w._confirm("回滚检查点", detail, "回滚"):
             return
         try:
             changes, messages = history.rewind(index, restore_files=True)
         except (OSError, ValueError) as exc:
             w._command_output(f"回滚失败：{exc}", True)
             return
-        w.conversation.replace_messages(messages)
-        w._render_conversation()
-        w._set_chat_mode(bool(messages))
-        w._command_output(
-            f"已回滚到检查点 {index}；恢复的文件：{', '.join(changes) if changes else '无'}"
-        )
-        if w.session_id is not None:
-            try:
-                w.session_controller.save()
-            except (OSError, ValueError):
-                pass
+        finish = getattr(w, "_finish_rewind", None)
+        if callable(finish):
+            finish(messages, changes)
+        else:
+            w.conversation.replace_messages(messages)
+            w._render_conversation()
+            w._set_chat_mode(bool(messages))
+            if w.session_id is not None:
+                try:
+                    w.session_controller.save()
+                except (OSError, ValueError):
+                    pass
+        summary = f"已回滚到检查点 {index}；恢复的文件：{', '.join(changes) if changes else '无'}"
+        if has_external:
+            summary += "（命令行 / 外部工具副作用需手动确认）"
+        w._command_output(summary)
 
     def start_compact(self) -> None:
         w = self.window

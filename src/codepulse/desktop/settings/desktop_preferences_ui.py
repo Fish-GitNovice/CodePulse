@@ -1,7 +1,7 @@
 """Task-oriented preference workspace, independent of the chat shell layout."""
 from dataclasses import replace
 
-from PySide6.QtCore import Qt, QEvent, QObject, QSize, QTimer, QSignalBlocker
+from PySide6.QtCore import Qt, QEvent, QObject, QTimer, QSignalBlocker
 from PySide6.QtGui import QFontMetrics, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QBoxLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_scaling import hold_typography
 from codepulse.desktop.settings.desktop_settings_widgets import CenteredSettingsPage, SettingsSwitch, SettingRow, FontSizeChoice
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
 from codepulse.desktop.theme.desktop_typography import ui_px
@@ -52,9 +53,16 @@ def category_row(name):
 def build_settings(builder):
     from codepulse.desktop.shell.desktop_panels import SettingsPage
     from codepulse.desktop.settings.desktop_settings_style import finish_surface
+    built: list[QWidget | None] = [None]
+    with hold_typography(lambda: built[0], fonts=False):
+        return _build_settings_inner(builder, SettingsPage, finish_surface, built)
+
+
+def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     b, w = builder, builder.app_window
     current = w.preferences
     root = SettingsPage(w.main_panel)
+    built[0] = root
     root.setWindowTitle("CodePulse · 偏好设置")
     outer = root.window_layout
 
@@ -426,8 +434,8 @@ def build_settings(builder):
             return
         from codepulse.config import ConfigError
         from codepulse.desktop.settings.desktop_models import ModelsPage
-        from codepulse.image_generation import MappingSnapshot, image_config_path
-        from codepulse.comfyui_video import video_config_path
+        from codepulse.media.image_generation import MappingSnapshot, image_config_path
+        from codepulse.media.comfyui_video import video_config_path
         snapshot = MappingSnapshot()
         config_path = w._model_config_path()
         try:
@@ -446,14 +454,15 @@ def build_settings(builder):
         # 不该让用户在这里配置。`window.model_scope` 仍由其他入口维护。
         initial_count, row_count, section_count = models.count(), len(rows), len(sections)
         try:
-            candidate = ModelsPage(layout=models, card=section, setting_row=option,
-                                   providers=list(w.providers), project=w.project,
-                                   notify=models_saved, image_path=image_path, video_path=video_path,
-                                   config_path=config_path, read_config=snapshot,
-                                   scope=w.model_scope,
-                                   heading_actions=pages[category_index["models"]].intro_actions)
-            selected = w.providers[w.provider_index] if w.providers else None
-            combo = candidate.build(selected_name=getattr(selected, 'name', None))
+            with hold_typography(models.parentWidget(), fonts=False):
+                candidate = ModelsPage(layout=models, card=section, setting_row=option,
+                                       providers=list(w.providers), project=w.project,
+                                       notify=models_saved, image_path=image_path, video_path=video_path,
+                                       config_path=config_path, read_config=snapshot,
+                                       scope=w.model_scope,
+                                       heading_actions=pages[category_index["models"]].intro_actions)
+                selected = w.providers[w.provider_index] if w.providers else None
+                combo = candidate.build(selected_name=getattr(selected, 'name', None))
         except Exception:
             while models.count() > initial_count:
                 item = models.takeAt(initial_count)
@@ -496,24 +505,25 @@ def build_settings(builder):
         nonlocal tools_ready, builtin_tools
         if tools_ready:
             return
-        builtin_tools = BuiltinToolsSection(
-            page_layout=tools, make_section=section, make_option=option,
-            states=tool_states, commit=commit, note=note)
-        builtin_tools.build_capabilities()
-        b._builtin_tools_section = builtin_tools
+        with hold_typography(tools.parentWidget(), fonts=False):
+            builtin_tools = BuiltinToolsSection(
+                page_layout=tools, make_section=section, make_option=option,
+                states=tool_states, commit=commit, note=note)
+            builtin_tools.build_capabilities()
+            b._builtin_tools_section = builtin_tools
 
-        from codepulse.desktop.settings.desktop_mcp_settings import McpToolsSection
-        page_index = category_index['tools']
-        mcp = McpToolsSection(
-            app_window=w, page_layout=tools, make_section=section,
-            register_row=lambda row: rows.append((page_index, row)),
-            rows_list=rows, sections_list=sections, notify=show_feedback)
-        mcp.build()
-        mcp.on_refreshed = lambda: search_settings(search.text())
-        b._mcp_tools_section = mcp
-        builtin_tools.build_advanced()
-        tools.addStretch()
-        finish_surface(tools.parentWidget())
+            from codepulse.desktop.settings.desktop_mcp_settings import McpToolsSection
+            page_index = category_index['tools']
+            mcp = McpToolsSection(
+                app_window=w, page_layout=tools, make_section=section,
+                register_row=lambda row: rows.append((page_index, row)),
+                rows_list=rows, sections_list=sections, notify=show_feedback)
+            mcp.build()
+            mcp.on_refreshed = lambda: search_settings(search.text())
+            b._mcp_tools_section = mcp
+            builtin_tools.build_advanced()
+            tools.addStretch()
+            finish_surface(tools.parentWidget())
         tools_ready = True
 
     empty = QWidget()

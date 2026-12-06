@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QMimeData, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import (
-    QBrush, QColor, QFontMetricsF, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat,
+    QBrush, QColor, QFontMetricsF, QPainter, QPainterPath, QTextBlockFormat, QTextCharFormat,
     QTextCursor, QTextFormat, QTextLength, QTextTable,
 )
 from shiboken6 import isValid

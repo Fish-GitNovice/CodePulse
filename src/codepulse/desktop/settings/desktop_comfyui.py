@@ -18,18 +18,18 @@ from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QFileDialog,
                                QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.comfyui_image import (WorkflowUnavailable, auth_fields, discover_settings,
+from codepulse.media.comfyui_image import (WorkflowUnavailable, auth_fields, discover_settings,
                                      probe, read_workflow, settings_from_workflow,
                                      split_credentials, validate_settings, validate_workflow)
 from codepulse.config import ConfigError
 from codepulse.desktop.settings.desktop_provider_editor import FeedbackLabel, action, field_label
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, ui_font
-from codepulse.image_generation import ImageGenerationError
+from codepulse.media.image_generation import ImageGenerationError
 
 
 def _validate(settings, media):
     if media == "video":
-        from codepulse.comfyui_video import validate_settings as validate
+        from codepulse.media.comfyui_video import validate_settings as validate
     else:
         validate = validate_settings
     validate(settings, require_ready=True)

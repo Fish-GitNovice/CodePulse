@@ -3,7 +3,6 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QFontMetricsF, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QMenuBar,
-    QListWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme

@@ -21,7 +21,11 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
                           QGuiApplication, QImage, QLinearGradient, QPainter, QPen)
 
-from codepulse.font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, LATIN_FONT_FAMILY, UI_SIZE, WORKSPACE_MONO_FONT_STACK, font_css, font_families, font_weight
+from codepulse.font_catalog import (
+    BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK as FONT_STACK,
+    FONT_STACK_CSS as FONT_STACK_CSS, LATIN_FONT_FAMILY, UI_SIZE,
+    WORKSPACE_MONO_FONT_STACK, font_css as font_css, font_families, font_weight,
+)
 from codepulse.font_catalog import BUNDLED_FAMILY, UI_FONT_FAMILY, UI_FONT_STACK
 
 # The rounded family is bundled with its SIL OFL license. Medium (500) keeps

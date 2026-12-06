@@ -61,6 +61,8 @@ def format_navigator_timestamp(created_at=None, clock="") -> str:
 
 def _navigation_text(message) -> str:
     """One line for the outline; user prompts can span many Markdown lines."""
+    if getattr(message, "is_dehydrated", False):
+        return " ".join(message.plain_text().split()) or "（空消息）"
     if message.body is None:
         return "（空消息）"
     document = message.body.document()
@@ -98,6 +100,14 @@ def _clean_preview_source(raw: str) -> str:
 
 def _message_plain_text(message) -> str:
     """Cached rendered plain text for an assistant row without re-parsing."""
+    if getattr(message, "is_dehydrated", False):
+        raw = message.plain_text().replace("\ufffc", " ")
+        text = " ".join(raw.split())
+        if not text:
+            md_text = getattr(message, "_dehydrated_md_text", "") or getattr(message, "_md_text", "")
+            if md_text and md_text.strip():
+                text = _clean_preview_source(md_text)
+        return text
     if message.body is None:
         return ""
     document = message.body.document()
@@ -445,7 +455,8 @@ class MessageNavigator(QWidget):
         # Clarification replies answer a model prompt within an existing turn,
         # so they are excluded from the right-edge turn outline.
         messages = [message for message in transcript.messages
-                    if message.role == "user" and message.body is not None
+                    if message.role == "user"
+                    and (getattr(message, "is_dehydrated", False) or message._body is not None)
                     and not getattr(message, "clarification_reply", False)]
         texts = [_prompt_preview_text(message) for message in messages]
         signature = (earlier_turns, tuple((id(message), text) for message, text in zip(messages, texts)))
@@ -691,19 +702,22 @@ class MessageNavigator(QWidget):
     def paintEvent(self, event):
         if not self._entries:
             return
+        ink_color = theme.token_color("ink")
+        muted_color = theme.token_color("muted")
+        border_color = theme.token_color("border_strong")
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             for index in range(len(self._entries)):
                 middle = index * self._spacing + self._spacing / 2
                 if index == self._active:
-                    painter.setBrush(theme.token_color("ink"))
+                    painter.setBrush(ink_color)
                     width = NAV_DASH_ACTIVE_W
                 elif self._rail_hovered and index == self._hovered:
-                    painter.setBrush(theme.token_color("muted"))
+                    painter.setBrush(muted_color)
                     width = NAV_DASH_HOVER_W
                 else:
-                    painter.setBrush(theme.token_color("border_strong"))
+                    painter.setBrush(border_color)
                     width = NAV_DASH_W
                 # Keep the right edge fixed as a hovered dash grows leftward.
                 left = self.width() - NAV_DASH_RIGHT_INSET - width

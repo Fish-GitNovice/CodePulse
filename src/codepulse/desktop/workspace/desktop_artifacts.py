@@ -5,8 +5,8 @@
 """
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QPainter
+from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import QApplication, QGridLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -14,7 +14,7 @@ from codepulse.artifacts import (ARTIFACT_TOOLS, IMPLICIT_ARTIFACT_TOOLS, artifa
                         history_artifacts, verification_note)
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
-from codepulse.desktop.theme.desktop_typography import draw_text_centred, control_font
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, control_font, ui_px
 
 __all__ = ['ARTIFACT_TOOLS', 'IMPLICIT_ARTIFACT_TOOLS', 'ArtifactCard', 'ArtifactPanel', 'artifact_icon',
            'artifact_note', 'artifact_path', 'event_artifact', 'file_size', 'history_artifact_entries',
@@ -80,6 +80,45 @@ def open_artifact_folder(widget, path):
     return bool(opened)
 
 
+class _ArtifactMoreButton(QPushButton):
+    """产物卡片右侧「更多」按钮：严格 1 物理像素同心细描边 + 像素居中三点图标。"""
+
+    def __init__(self, parent=None, *, is_open=None):
+        super().__init__('', parent)
+        self._is_open = is_open
+        self.setObjectName('artifactMore')
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def paintEvent(self, event):
+        opened = bool(self._is_open and self._is_open())
+        hovered = self.underMouse() or self.hasFocus() or opened
+        pressed = self.isDown()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if pressed or hovered:
+                radius = ui_px(8)
+                fill = theme.token_color('artifact_pressed' if pressed else 'artifact_pill_hover')
+                if theme.animation_enabled():
+                    border = theme.token_color('artifact_border')
+                elif theme.is_dark():
+                    border = QColor(255, 255, 255, 14 if pressed else 10)
+                else:
+                    border = QColor(0, 0, 0, 16 if pressed else 12)
+                theme.paint_surface(painter, self.rect(), radius, fill=fill, border=border, width=1.0)
+            dot_color = theme.token_color('ink' if (hovered or pressed) else 'muted')
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(dot_color)
+            ratio = painter.device().devicePixelRatioF() or 1.0
+            cx = round((self.width() / 2.0) * ratio) / ratio
+            cy = round((self.height() / 2.0) * ratio) / ratio
+            dot_r = max(0.95, ui_px(1.1))
+            step = ui_px(4.2)
+            for dx in (-step, 0.0, step):
+                painter.drawEllipse(QPointF(cx + dx, cy), dot_r, dot_r)
+
+
 class ArtifactCard(QPushButton):
     COMPACT_HEIGHT = 48
 
@@ -102,20 +141,9 @@ class ArtifactCard(QPushButton):
         self._keyboard_focus = False
         self._controls_key = None
 
-        self.more_button = QPushButton('', self)
-        self.more_button.setObjectName('artifactMore')
+        self.more_button = _ArtifactMoreButton(self, is_open=lambda: popup_open(self._menu))
         self.more_button.setToolTip('更多')
         self.more_button.setAccessibleName(f'{path.name}，更多文件操作')
-        self.more_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.more_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        theme.style_widget(
-            self.more_button,
-            'QPushButton { background:transparent; color:@muted;'
-            ' border:1px solid transparent; border-radius:8px; padding:0; }'
-            'QPushButton:hover, QPushButton:focus { background:@artifact_pill_hover;'
-            ' border-color:@artifact_border_hover; color:@ink; }'
-            'QPushButton:pressed { background:@artifact_pressed; }'
-        )
         self.more_button.clicked.connect(self._show_menu)
         self.more_button.installEventFilter(self)
         self.more_button.hide()

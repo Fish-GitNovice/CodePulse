@@ -67,3 +67,13 @@ def render_svg(svg: str, *, dpr: float, width: int, height: int, cache: bool = T
     while len(_cache) > _CACHE_LIMIT:
         _cache.popitem(last=False)
     return pixmap
+
+
+def svg_pixmap(source: str, color: str, dpr: float = 1.0, width: int = 18, height: int = 18) -> QPixmap:
+    """同一套字形按任意逻辑尺寸渲染；栅格与缓存在 theme.svg_icon 统一。"""
+    return render_svg(
+        wrap_body(source, color),
+        dpr=max(1.0, float(dpr) or 1.0),
+        width=width,
+        height=height,
+    )

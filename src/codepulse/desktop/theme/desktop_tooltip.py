@@ -44,9 +44,10 @@ Qt 默认把提示摆在**光标**附近，并且在"这一侧没地方了"时�
 "其他组件也采用同样的固定定位方式"。
 """
 import inspect
+import weakref
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QPainter, QPalette, QPen, QTextLayout, QTextOption
+from PySide6.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QPainter, QPalette, QTextLayout, QTextOption
 from PySide6.QtWidgets import QApplication, QLabel, QTabBar, QToolTip, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -117,6 +118,10 @@ TIP_PLACE_EVENTS = frozenset({
 # 这条就形同虚设。
 TIP_EVENTS = TIP_STYLE_EVENTS | TIP_PLACE_EVENTS
 _TIP_WATCH_EVENTS = TIP_EVENTS | frozenset((QEvent.Type.ToolTip, QEvent.Type.Hide, QEvent.Type.Paint))
+# Global QApplication event filter skips Paint events on normal widgets (which fire
+# thousands of times per second during scrolling/animations); per-tooltip Paint
+# is handled via _TipWindowFilter attached to the active QToolTip widget.
+_GLOBAL_TIP_WATCH_EVENTS = _TIP_WATCH_EVENTS - frozenset((QEvent.Type.Paint,))
 
 # 控件用这个属性声明提示固定在哪一侧；缺省按锚点在窗口里的上下半部推。
 TIP_SIDE_PROPERTY = "codepulseTipSide"
@@ -450,6 +455,19 @@ def preferred_side(anchor: QWidget, pos: QPoint | None = None) -> str:
     return "above" if middle > window.height() / 2 else "below"
 
 
+class _TipWindowFilter(QObject):
+    """Per-tooltip filter handling Paint/Hide/Move/Resize/StyleChange without global dispatch."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self._owner = owner
+
+    def eventFilter(self, watched, event):
+        if event.type() not in _TIP_WATCH_EVENTS:
+            return False
+        return self._owner._handle_tip_event(watched, event)
+
+
 class _TooltipStyle(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -460,8 +478,16 @@ class _TooltipStyle(QObject):
         self._anchor_pos = None
         self._active_tip = None
         self._fitting = False
+        self._hooked_tips = weakref.WeakSet()
+        self._tip_filter = _TipWindowFilter(self)
 
     def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind not in _GLOBAL_TIP_WATCH_EVENTS and watched is not self._active_tip:
+            return False
+        return self._handle_tip_event(watched, event)
+
+    def _handle_tip_event(self, watched, event):
         kind = event.type()
         if kind not in _TIP_WATCH_EVENTS or not isinstance(watched, QWidget):
             return False
@@ -489,6 +515,9 @@ class _TooltipStyle(QObject):
             return False
         if watched.windowType() != Qt.WindowType.ToolTip:
             return False
+        if watched not in self._hooked_tips:
+            self._hooked_tips.add(watched)
+            watched.installEventFilter(self._tip_filter)
         self._active_tip = watched
         if self._fitting:
             return False

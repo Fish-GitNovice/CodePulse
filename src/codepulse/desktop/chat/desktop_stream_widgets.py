@@ -4,7 +4,7 @@ import re
 import time
 
 from PySide6.QtCore import Qt, QRectF, Signal
-from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import QBrush, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_typography as typography
@@ -270,34 +270,6 @@ def span_text(seconds, *, precise=False):
     if hours:
         return f"{hours}h {minutes}m {secs}s"
     return f"{minutes}m {secs}s" if minutes else f"{secs}s"
-
-
-class PlanCard(QFrame):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.rows = QVBoxLayout(self)
-        self.rows.setContentsMargins(12, 10, 12, 10)
-        self.rows.setSpacing(6)
-        self.steps = ()
-        self.setObjectName('streamPlanCard')
-        theme.style_widget(self, 'QFrame#streamPlanCard { border:1px solid rgba(110,140,170,65); border-radius:10px; background:rgba(110,140,170,12); }')
-        self.hide()
-
-    def set_steps(self, steps):
-        if steps == self.steps:
-            return
-        self.steps = steps
-        while self.rows.count():
-            self.rows.takeAt(0).widget().deleteLater()
-        for title, status in steps:
-            prefix = {'pending': '○', 'in_progress': '◉', 'completed': '✓'}[status]
-            label = QLabel(prefix+'  '+title, self)
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setWordWrap(True)
-            color = '#2f9c68' if status == 'completed' else '#438de0' if status == 'in_progress' else typography.MUTED
-            label.setStyleSheet(f'color:{color}; font-size:15px; background:transparent; border:none;')
-            self.rows.addWidget(label)
-        self.setVisible(bool(steps))
 
 
 class PhaseBar(ThinkingLabel):

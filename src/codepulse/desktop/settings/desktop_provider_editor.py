@@ -6,9 +6,9 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import (QPointF, QPropertyAnimation, QEasingCurve, QPoint, QSize,
+from PySide6.QtCore import (QPropertyAnimation, QEasingCurve, QPoint, QSize,
                             QThread, Qt, QTimer, Signal)
-from PySide6.QtGui import QIcon, QPainter
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QCheckBox, QComboBox,
     QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -301,19 +301,6 @@ class TokenPresets(QWidget):
             chip.clicked.connect(lambda _checked=False, target=value: on_pick(target))
             row.addWidget(chip)
         row.addStretch()
-
-
-class ProviderMoreButton(QPushButton):
-    """Paint three legible dots independently of font ellipsis glyphs."""
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color('muted'))
-            for offset in (-5, 0, 5):
-                painter.drawEllipse(QPointF(self.width()/2+offset, self.height()/2), 1.4, 1.4)
 
 
 class CatalogThread(QThread):

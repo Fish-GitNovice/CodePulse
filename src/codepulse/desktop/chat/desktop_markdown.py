@@ -193,7 +193,6 @@ def refresh_markdown_typography(document):
     fixed_height_mode = QTextBlockFormat.LineHeightTypes.FixedHeight.value
     min_height_mode = QTextBlockFormat.LineHeightTypes.MinimumHeight.value
     single_height_mode = QTextBlockFormat.LineHeightTypes.SingleHeight.value
-    pixel_size_prop = QTextFormat.Property.FontPixelSize
     heading_sizes = {
         h: max(unit + (2 if h <= 3 else 1),
                round(unit * typography.CHAT_HEADING_SCALES.get(h, typography.CHAT_HEADING_TAIL_SCALE)))
@@ -228,7 +227,12 @@ def refresh_markdown_typography(document):
             quote_level = style.intProperty(QTextFormat.Property.BlockQuoteLevel)
             listing = block.textList()
             text = block.text()
-            if not heading and listing is None and not code and not quote_level and _standalone_bold(block):
+            table = cursor.currentTable() if has_tables else None
+            # 表格单元格里的加粗是**表头**，不是「整行加粗的小节标题」。
+            # 不排除的话表头会被当成 h3 放大到 unit*1.12，同一行里
+            # 命中与未命中的单元格字号还不一样（16 vs 18）。
+            if (not heading and listing is None and not code and not quote_level
+                    and table is None and _standalone_bold(block)):
                 heading = 3
             style.clearProperty(PRIORITY_TIER_PROP)
             style.setLeftMargin(0)
@@ -236,7 +240,6 @@ def refresh_markdown_typography(document):
             if style.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
                 style.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
                 style.setProperty(RULE_BLOCK, True)
-            table = cursor.currentTable() if has_tables else None
             if heading:
                 size = heading_sizes.get(heading) or max(
                     unit + (2 if heading <= 3 else 1),
@@ -332,10 +335,7 @@ def refresh_markdown_typography(document):
         cursor.endEditBlock()
 
 
-def refresh_markdown_frames(frame, avail_width=None):
-    border_color = theme.token_color('border_strong')
-    border_style = QTextFrameFormat.BorderStyle.BorderStyle_Solid
-    pct_full = QTextLength(QTextLength.Type.PercentageLength, 100)
+def _refresh_markdown_frames_inner(frame, avail_width, border_color, border_style, pct_full):
     for child in frame.childFrames():
         if isinstance(child, QTextTable):
             style = child.format()
@@ -390,7 +390,25 @@ def refresh_markdown_frames(frame, avail_width=None):
                 style.clearProperty(QTextFormat.Property.BackgroundBrush)
                 style.setBorder(0)
                 child.setFrameFormat(style)
-        refresh_markdown_frames(child, avail_width=avail_width)
+        _refresh_markdown_frames_inner(child, avail_width, border_color, border_style, pct_full)
+
+
+def refresh_markdown_frames(frame, avail_width=None):
+    border_color = theme.token_color('border_strong')
+    border_style = QTextFrameFormat.BorderStyle.BorderStyle_Solid
+    pct_full = QTextLength(QTextLength.Type.PercentageLength, 100)
+    # Batch every table/frame format update into a single QTextDocument edit
+    # transaction so theme switches on multi-table documents trigger one relayout
+    # instead of one full-document relayout per table.
+    doc = frame.document() if hasattr(frame, 'document') else None
+    cursor = QTextCursor(doc) if doc is not None else None
+    if cursor is not None:
+        cursor.beginEditBlock()
+    try:
+        _refresh_markdown_frames_inner(frame, avail_width, border_color, border_style, pct_full)
+    finally:
+        if cursor is not None:
+            cursor.endEditBlock()
 
 
 def markdown_code_frames(frame):
@@ -412,6 +430,7 @@ def markdown_selections(document):
     inline_fmt = QTextCharFormat()
     inline_fmt.setForeground(theme.token_color('inline_code'))
     inline_fmt.setBackground(theme.token_color('field'))
+    base_cursor = QTextCursor(document)
     block = document.firstBlock()
     while block.isValid():
         pos = block.position()
@@ -429,7 +448,7 @@ def markdown_selections(document):
                 fragment = iterator.fragment()
                 if fragment.isValid() and fragment.charFormat().fontFixedPitch():
                     selection = QTextEdit.ExtraSelection()
-                    cursor = QTextCursor(document)
+                    cursor = QTextCursor(base_cursor)
                     frag_pos = fragment.position()
                     cursor.setPosition(frag_pos)
                     cursor.setPosition(frag_pos + fragment.length(), QTextCursor.MoveMode.KeepAnchor)

@@ -3,14 +3,13 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import math
-from pathlib import Path
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QPoint, QPointF, Property, QRect, QRectF,
+    QEasingCurve, QEvent, QPoint, QPointF, Property, QRectF,
     QSize, Qt, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QCursor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+    QColor, QCursor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -21,8 +20,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
 from codepulse.desktop.theme.desktop_popup import (
-    MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MAX_WIDTH, POPUP_MUTED, POPUP_ROW_HEIGHT, POPUP_RULE,
-    PopupToggle, WhitePopup, popup_font, popup_open,
+    MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MAX_WIDTH, POPUP_ROW_HEIGHT, PopupToggle, WhitePopup, popup_font, popup_open,
 )
 from codepulse.desktop.theme.desktop_tooltip import TIP_SIDE_PROPERTY
 from codepulse.desktop.theme.desktop_typography import control_font
@@ -2541,6 +2539,30 @@ class ConnectorPanel(GlassPopup):
         super().keyPressEvent(event)
 
 
+class _SessionMenuRule(QWidget):
+    """会话/文件菜单分组细线：绘制 1 物理像素分隔线，避免多段 spacer 拉开过大空隙。"""
+
+    def __init__(self, parent=None, *, compact: bool = False):
+        super().__init__(parent)
+        self._compact = compact
+        set_ui_height(self, 9 if compact else 11)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        from codepulse.desktop.theme.desktop_ui import draw_hairline
+
+        inset = ui_px(4) if self._compact else 0
+        col = QColor(255, 255, 255, 28) if theme.is_dark() else QColor(0, 0, 0, 26)
+        with QPainter(self) as painter:
+            draw_hairline(
+                painter,
+                float(inset),
+                self.height() / 2.0,
+                max(float(inset + 1), float(self.width() - inset)),
+                color=col,
+            )
+
+
 class MenuRow(QPushButton):
     """菜单行：勾选态在右侧自绘对勾；支持可选副标题双行布局。
 
@@ -2548,10 +2570,12 @@ class MenuRow(QPushButton):
     所以背景和文字交给 QSS 画，勾与双行副标题在这一层补。
     """
 
-    def __init__(self, text="", parent=None, *, subtitle=""):
+    def __init__(self, text="", parent=None, *, subtitle="", compact: bool = False):
         self._title = str(text)
         self._subtitle = str(subtitle or "")
+        self._compact = bool(compact)
         super().__init__("" if self._subtitle else self._title, parent)
+        self.setProperty("keyboardFocus", False)
 
     def text(self):
         return self._title if self._subtitle else super().text()
@@ -2565,6 +2589,13 @@ class MenuRow(QPushButton):
         self._subtitle = str(subtitle or "")
         super().setText("" if self._subtitle else self._title)
         self.update()
+
+    def enterEvent(self, event):
+        parent = self.parentWidget()
+        clear = getattr(parent, "_clear_keyboard_focus", None)
+        if callable(clear):
+            clear()
+        super().enterEvent(event)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -2602,15 +2633,16 @@ class MenuRow(QPushButton):
                 )
             if not self.isChecked():
                 return
-            pen = QPen(theme.token_color('ink_soft'), 1.7)
+            pen = QPen(theme.token_color('ink_soft'), 1.8 if self._compact else 1.7)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
-            right, middle = self.width()-13, self.height()/2
+            right = self.width() - (ui_px(9) if self._compact else 13)
+            middle = self.height() / 2
             path = QPainterPath()
-            path.moveTo(right-9.5, middle+.4)
-            path.lineTo(right-6.4, middle+3.5)
-            path.lineTo(right-1.2, middle-3.2)
+            path.moveTo(right - 9.5, middle + .4)
+            path.lineTo(right - 6.4, middle + 3.5)
+            path.lineTo(right - 1.2, middle - 3.2)
             painter.drawPath(path)
 
 
@@ -2618,10 +2650,46 @@ class GlassSessionPopup(GlassAddPopup):
     # 灰底（行的悬停/焦点底色）要"比白卡小一圈"才好看：34 高 + 6px 内缩时灰块几乎
     # 糊满整张白卡，用户连提两次「灰底可以小点」。行高 28、四周留白 10px——灰块
     # 明显缩进白卡内沿，白边读起来像画框，文字上下仍各有 7px 余量不至于挤。
+    # 紧凑模式（compact=True）则对齐「自定义显示项」卡片：12px 圆角、5/6px 边缘留白、
+    # 26px 行高、6px 行圆角与 1px 行距。
     ROW_HEIGHT = 28
     INSET = 10
 
-    def __init__(self, owner, actions, width=216, *, compact: bool = False):
+    @staticmethod
+    def _fit_width(actions, *, compact: bool) -> int:
+        row_size = 13 if compact else 14
+        row_metrics = QFontMetricsF(popup_font(row_size, 500))
+        info_metrics = QFontMetricsF(popup_font(12 if compact else 13, 400))
+        sub_metrics = QFontMetricsF(popup_font(11, 400))
+        widest = 0.0
+        has_icon = False
+        has_check = False
+        for entry in actions:
+            if isinstance(entry, dict):
+                title = str(entry.get('title', '') or '')
+                if entry.get('info'):
+                    widest = max(widest, info_metrics.horizontalAdvance(title))
+                else:
+                    row_w = row_metrics.horizontalAdvance(title)
+                    sub = str(entry.get('subtitle', '') or '')
+                    if sub:
+                        row_w = max(row_w, sub_metrics.horizontalAdvance(sub))
+                    widest = max(widest, row_w)
+                    has_icon = has_icon or (entry.get('icon') is not None)
+                    has_check = has_check or (entry.get('checked') is not None)
+            else:
+                title, _ = entry
+                if title is not None:
+                    widest = max(widest, row_metrics.horizontalAdvance(str(title)))
+        h_inset = 5 if compact else GlassSessionPopup.INSET
+        row_pad = 8 if compact else 12
+        icon_extra = (21 if compact else 24) if has_icon else 0
+        check_extra = (22 if compact else 24) if has_check else 10
+        needed = 2 * h_inset + 2 * row_pad + icon_extra + widest + check_extra
+        floor, ceil_w = (164, 216) if compact else (176, 248)
+        return int(max(floor, min(ceil_w, math.ceil(needed))))
+
+    def __init__(self, owner, actions, width: int | None = 216, *, compact: bool = False):
         """`actions` 每项三种写法：
 
         * `(标题, 回调)`——最常用，`(None, None)` 是分隔线；
@@ -2631,11 +2699,18 @@ class GlassSessionPopup(GlassAddPopup):
         """
         GlassPopup.__init__(self, owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self._compact = compact
-        self.setFixedWidth(ui_px(width))
+        if compact:
+            self.corner_radius = 12
+        if width is None:
+            card_w = self._fit_width(actions, compact=compact)
+            self.setFixedWidth(ui_px(card_w) + 2 * POPUP_MARGIN)
+        else:
+            self.setFixedWidth(ui_px(width))
         layout = QVBoxLayout(self)
-        inset = POPUP_MARGIN + (ui_px(6) if compact else self.INSET)
-        layout.setContentsMargins(inset, inset, inset, inset)
-        layout.setSpacing(2 if compact else 3)
+        h_inset = POPUP_MARGIN + (ui_px(5) if compact else self.INSET)
+        v_inset = POPUP_MARGIN + (ui_px(6) if compact else self.INSET)
+        layout.setContentsMargins(h_inset, v_inset, h_inset, v_inset)
+        layout.setSpacing(1 if compact else 3)
         self.rows = []
         for entry in actions:
             if isinstance(entry, dict):
@@ -2649,26 +2724,21 @@ class GlassSessionPopup(GlassAddPopup):
         self.adjustSize()
 
     def _add_rule(self, layout):
-        """分组线：一条 1px 的 `divider`，上下各留 4px。
-
-        以前用 `@hairline`——那是"比卡面更深"的分隔缝色，深色档下卡面 #2c2c2e、
-        hairline #232325，比卡面还暗，压上去等于没画，整张弹窗读成一整块（用户
-        2026-11-02 截图）。分组线要**比卡面亮**才读得出层次，所以单独取 `divider`。
-        上下再加 4px：只靠 3px 的行距，线会贴着上下两行的灰底，分组感出不来。
-        """
-        layout.addSpacing(4)
-        rule = QFrame(self)
-        rule.setFixedHeight(1)
-        theme.style_widget(rule, "background:@divider; border:none;")
-        layout.addWidget(rule)
-        layout.addSpacing(4)
+        """分组细线：用单行自绘 1 物理像素 hairline，保持紧凑分组节奏。"""
+        layout.addWidget(_SessionMenuRule(self, compact=self._compact))
 
     def _add_entry(self, layout, entry):
         if entry.get('info'):
             info = label(entry['title'], 'muted')
-            info.setFixedHeight(24)
-            info.setContentsMargins(12, 0, 12, 0)
-            theme.style_widget(info, "color:@muted; font-size:13px;")
+            if self._compact:
+                set_ui_height(info, 20)
+                info.setContentsMargins(ui_px(8), 0, ui_px(8), 0)
+                info.setFont(control_font(12))
+                theme.style_widget(info, "color:@muted; font-size:12px; font-weight:400;")
+            else:
+                set_ui_height(info, 24)
+                info.setContentsMargins(12, 0, 12, 0)
+                theme.style_widget(info, "color:@muted; font-size:13px;")
             layout.addWidget(info)
             return
         self._add_row(layout, entry['title'], entry.get('callback'), icon=entry.get('icon'),
@@ -2677,15 +2747,17 @@ class GlassSessionPopup(GlassAddPopup):
 
     def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None,
                  danger=False, subtitle=""):
-        row = MenuRow(title, self, subtitle=subtitle)
         compact = getattr(self, "_compact", False) and not subtitle
-        set_ui_height(row, 42 if subtitle else (25 if compact else self.ROW_HEIGHT))
+        row = MenuRow(title, self, subtitle=subtitle, compact=compact)
+        set_ui_height(row, 42 if subtitle else (26 if compact else self.ROW_HEIGHT))
         row.setFont(control_font(13 if compact else 14))
         row.setCursor(Qt.CursorShape.PointingHandCursor)
-        # 删除/移除这类不可逆动作统一红字：菜单里最容易被误点的一项，颜色是
-        # 唯一来得及的提示。悬停底色同步换成淡红，和普通项的灰底区分开。
-        # 追加在 `MENU_ROW_STYLE` 之后——同优先级下后写的规则生效。
-        style = MENU_ROW_STYLE
+        # 鼠标打开菜单时不给首行挂默认焦点灰底，仅在悬停或键盘导航时高亮。
+        # 删除/移除这类不可逆动作统一红字，悬停底色同步换成淡红。
+        style = MENU_ROW_STYLE.replace(
+            "QPushButton:hover, QPushButton:focus",
+            'QPushButton:hover, QPushButton[keyboardFocus="true"]:focus',
+        )
         if compact:
             style = (
                 style.replace("padding: 0 12px;", "padding: 0 8px;")
@@ -2693,9 +2765,9 @@ class GlassSessionPopup(GlassAddPopup):
             )
         if danger:
             row.setProperty("danger", True)
-            style += ("QPushButton { color: @danger_ink; }\n"
-                      "QPushButton:hover, QPushButton:focus { background: @danger_soft; }\n"
-                      "QPushButton:disabled { color: @faint; }\n")
+            style += ('QPushButton { color: @danger_ink; }\n'
+                      'QPushButton:hover, QPushButton[keyboardFocus="true"]:focus { background: @danger_soft; }\n'
+                      'QPushButton:disabled { color: @faint; }\n')
         theme.style_widget(row, style)
         if icon is not None:
             row.setIcon(icon)
@@ -2709,6 +2781,28 @@ class GlassSessionPopup(GlassAddPopup):
         layout.addWidget(row)
         self.rows.append(row)
         return row
+
+    def _sync_keyboard_focus(self):
+        active = bool(getattr(self, "keyboard_focus", False))
+        for row in self.rows:
+            want = active and row.hasFocus()
+            if bool(row.property("keyboardFocus")) != want:
+                row.setProperty("keyboardFocus", want)
+                row.style().unpolish(row)
+                row.style().polish(row)
+
+    def _clear_keyboard_focus(self):
+        if getattr(self, "keyboard_focus", False):
+            self.keyboard_focus = False
+            self._sync_keyboard_focus()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_keyboard_focus()
+
+    def keyPressEvent(self, event):
+        super().keyPressEvent(event)
+        self._sync_keyboard_focus()
 
     def closeEvent(self, event):
         # 顶栏菜单的锚点状态记在窗口上（`_topbar_menu` 每次重新登记），收起时

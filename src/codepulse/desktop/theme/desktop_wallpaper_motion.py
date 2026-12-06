@@ -8,8 +8,7 @@ import time
 from PySide6.QtCore import (QCoreApplication, QElapsedTimer, QEvent, QObject, QPoint, QRect, QSize, QThread, Qt, QTimer, QUrl,
                             Signal)
 from PySide6.QtGui import QImage, QPainter, QPixmap, QRegion
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
-from PySide6.QtWidgets import QWidget
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_wallpaper import compose_background_image
@@ -341,15 +340,21 @@ class WallpaperMotion(QObject):
             self._live_scan_at = now
             probe = 'theme_live_surface'
             found = []
-            for widget in workspace.findChildren(QWidget):
+            pending = [child for child in workspace.children() if child.isWidgetType()]
+            while pending:
+                widget = pending.pop()
                 check = getattr(widget, probe, None)
-                if not callable(check):
+                if callable(check):
+                    try:
+                        if check():
+                            found.append(widget)
+                    except RuntimeError:
+                        continue
+                if widget.property('_codepulseDeferredTheme'):
                     continue
-                try:
-                    if check():
-                        found.append(widget)
-                except RuntimeError:
-                    continue
+                for child in widget.children():
+                    if child.isWidgetType():
+                        pending.append(child)
             self._live_widgets = found
         for widget in self._live_widgets:
             try:
@@ -526,11 +531,3 @@ class WallpaperMotion(QObject):
             # Evaluate after Qt has applied the new visibility/window state.
             QTimer.singleShot(0, self, self._sync_playback)
         return False
-
-
-def install_wallpaper_motion(window):
-    motion = getattr(window, "_wallpaper_motion", None)
-    if motion is None:
-        window._wallpaper_motion = WallpaperMotion(window)
-    else:
-        motion.sync_source()

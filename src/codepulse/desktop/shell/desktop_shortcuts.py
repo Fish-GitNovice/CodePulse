@@ -8,13 +8,14 @@ from __future__ import annotations
 import re
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPalette
+from PySide6.QtGui import QKeySequence, QPainter, QPalette
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow, popup_card_border
+from codepulse.desktop.theme.desktop_scaling import hold_typography
 from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, font_css
 from codepulse.glass.dialog import GlassDialog
@@ -79,22 +80,15 @@ class ShortcutRow(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         self.title = QLabel(title)
+        self.title.setObjectName("shortcutActionTitle")
         self.title.setTextFormat(Qt.TextFormat.PlainText)
-        theme.style_widget(self.title,
-            "QLabel { background:transparent; border:none; color:@ink_soft;"
-            f" font-size:13px; font-weight:400; }}")
         row.addWidget(self.title, 1)
         self.caps = []
         for key in keys:
             cap = QLabel(key)
+            cap.setObjectName("shortcutKeyCap")
             cap.setTextFormat(Qt.TextFormat.PlainText)
             cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            # 键帽是分层里最上面的一格：比列表纸面更醒目（浅色更深、暗色更亮），
-            # 两种主题里都读得成"压在最上面的一块"。
-            theme.style_widget(cap,
-                "QLabel { background:@selected; border:1px solid @border; border-radius:6px;"
-                " color:@ink_soft; padding:2px 7px;"
-                f" font-size:11px; font-weight:400; font-family:{font_css(MONO_STACK)}; }}")
             row.addWidget(cap, 0, Qt.AlignmentFlag.AlignVCenter)
             self.caps.append(cap)
         self.setFixedHeight(ui_px(38))
@@ -109,13 +103,11 @@ class ShortcutSection(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
         self.heading = QLabel(title)
+        self.heading.setObjectName("shortcutSectionHeading")
         self.heading.setTextFormat(Qt.TextFormat.PlainText)
         # 标题的上留白挂在标题自己的内容边距上：整组隐藏时留白随之消失，
         # 不会在过滤结果里留下一段空档。
         self.heading.setContentsMargins(0, ui_px(14), 0, ui_px(4))
-        theme.style_widget(self.heading,
-            "QLabel { background:transparent; border:none; color:@ink;"
-            f" font-size:14px; font-weight:700; }}")
         column.addWidget(self.heading)
         self.rows = [ShortcutRow(name, keys, self) for name, keys in rows]
         for row in self.rows:
@@ -148,21 +140,22 @@ class ShortcutsDialog(GlassDialog):
         self.sheet_radius = ui_px(SHEET_RADIUS)
         self.corner_radius = self.shadow + self.sheet_radius
         inset = self.shadow
-        column = QVBoxLayout(self)
-        column.setContentsMargins(inset + ui_px(22), inset + ui_px(16),
-                                  inset + ui_px(22), inset + ui_px(16))
-        column.setSpacing(ui_px(12))
-        column.addLayout(self._build_header())
-        column.addWidget(self._build_search())
-        column.addWidget(self._build_list(), 1)
-        self.set_responsive_size(
-            ui_px(self.CARD_WIDTH) + 2 * inset,
-            ui_px(self.CARD_HEIGHT) + 2 * inset,
-            scale_ui_px=False,
-            min_floor_w=ui_px(300) + 2 * inset,
-            min_floor_h=ui_px(240) + 2 * inset,
-        )
-        self.apply_filter("")
+        with hold_typography(self):
+            column = QVBoxLayout(self)
+            column.setContentsMargins(inset + ui_px(22), inset + ui_px(16),
+                                      inset + ui_px(22), inset + ui_px(16))
+            column.setSpacing(ui_px(12))
+            column.addLayout(self._build_header())
+            column.addWidget(self._build_search())
+            column.addWidget(self._build_list(), 1)
+            self.set_responsive_size(
+                ui_px(self.CARD_WIDTH) + 2 * inset,
+                ui_px(self.CARD_HEIGHT) + 2 * inset,
+                scale_ui_px=False,
+                min_floor_w=ui_px(300) + 2 * inset,
+                min_floor_h=ui_px(240) + 2 * inset,
+            )
+            self.apply_filter("")
 
     def _build_header(self):
         header = QHBoxLayout()
@@ -227,7 +220,14 @@ class ShortcutsDialog(GlassDialog):
         self.scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         theme.style_widget(self.scroll,
             "QScrollArea { background:transparent; border:none; }"
-            "QWidget#shortcutContent { background:transparent; }")
+            "QWidget#shortcutContent { background:transparent; }"
+            "QLabel#shortcutSectionHeading { background:transparent; border:none; color:@ink;"
+            " font-size:14px; font-weight:700; }"
+            "QLabel#shortcutActionTitle { background:transparent; border:none; color:@ink_soft;"
+            " font-size:13px; font-weight:400; }"
+            "QLabel#shortcutKeyCap { background:@selected; border:1px solid @border; border-radius:6px;"
+            " color:@ink_soft; padding:2px 7px;"
+            f" font-size:11px; font-weight:400; font-family:{font_css(MONO_STACK)}; }}")
         self.scroll.viewport().setAutoFillBackground(False)
         self.content = QWidget()
         self.content.setObjectName("shortcutContent")

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap, QTextCursor
+from PySide6.QtCore import QDateTime, QEvent, QPoint, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -605,6 +605,8 @@ class TopBar(QWidget):
         self._timer.setInterval(16)   # ~60fps
         self._timer.timeout.connect(self._on_busy_tick)
         self._last_tick_ms = 0
+        self._last_beam_span = None
+        self._last_busy_paint_ms = 0
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -672,9 +674,36 @@ class TopBar(QWidget):
             window is not None and window is not self and window.isMinimized()
         ):
             return
+        # When scrolled/live HTML preview is running and shimmer opacity has
+        # settled, pace divider repaints to ~30Hz and invalidate only the moving
+        # beam span (inset from outer 2px borders when possible) so parent glass
+        # frames and adjacent WorkspaceEdge do not repaint every 16ms.
+        transcript = getattr(window, "transcript", None) if window is not None else None
+        scrolling = bool(transcript is not None and hasattr(transcript, "is_scrolling") and transcript.is_scrolling())
+        preview_page = getattr(getattr(window, "file_workspace", None), "_html_preview_page", None) if window is not None else None
+        live_html = bool(preview_page is not None and preview_page.isVisible() and not getattr(preview_page, "_unloaded", True))
+        if (scrolling or live_html) and abs(self._busy_target_spread - self._busy_spread) < 0.02 and self._busy:
+            if self._last_busy_paint_ms and (now - self._last_busy_paint_ms) < (48 if scrolling else 30):
+                return
+        self._last_busy_paint_ms = now
+        w = self.width()
+        y_top = max(0, self.height() - 4)
+        length = min(140.0, w * 0.16)
+        x = (self._busy_phase % 1.0) * (w + length) - length
+        new_left = max(0, int(x) - 2)
+        new_right = min(w, int(x + length) + 3)
+        prev = getattr(self, "_last_beam_span", None)
+        self._last_beam_span = (new_left, new_right)
+        if prev is not None and not (new_left == 0 and prev[0] == 0 and new_right == w):
+            dirty_left = max(0, min(prev[0], new_left))
+            dirty_right = min(w, max(prev[1], new_right))
+            # Avoid touching MainPanelFrame's 2px side borders when beam is clear inside.
+            if dirty_left > 2 and dirty_right < w - 2:
+                self.update(dirty_left, y_top, max(1, dirty_right - dirty_left), 4)
+                return
         # Only the bottom divider moves. Repainting the whole header at 60 Hz
         # also redraws its wallpaper and child controls during a long task.
-        self.update(0, max(0, self.height() - 4), self.width(), 4)
+        self.update(0, y_top, w, 4)
 
     @staticmethod
     def _breath_brightness(phase: float) -> float:

@@ -21,7 +21,6 @@ import json
 from ..failure_visibility import is_visible_failure
 from datetime import datetime
 
-from pygments.style import Style as PygmentsStyle
 from pygments.styles.monokai import MonokaiStyle
 from pygments.token import Token
 

@@ -122,10 +122,12 @@ def view_tool_sources(event):
     """图片查看类工具的 END 事件 → 折叠条来源；其余返回空列表。
 
     对应 WorkBuddy 的 ``collectObservedImageSources``：结果自带画面的
-    （result.image）优先；没有画面时回退参数路径。失败的看图调用不算
-    "已查看"。
+    （result.image）优先；已知看图工具没有画面时回退参数路径。`mcp__*`
+    工具仅在返回了真实 ``result.image`` 时纳入折叠条。失败的调用不算"已查看"。
     """
-    if canonical_tool_name(event.name) not in VIEW_TOOLS:
+    canonical = canonical_tool_name(event.name)
+    is_mcp = canonical.startswith('mcp__')
+    if canonical not in VIEW_TOOLS and not is_mcp:
         return []
     if event.phase.value != 'end':
         return []
@@ -136,7 +138,7 @@ def view_tool_sources(event):
     if result.image is not None:
         label = getattr(result.image, 'name', '') or '图片'
         sources.append(ImageViewSource(label=label, image=result.image))
-    if not sources:
+    if not sources and not is_mcp:
         for key in PATH_KEYS:
             value = event.arguments.get(key)
             if isinstance(value, str) and value.strip():

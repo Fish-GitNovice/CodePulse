@@ -12,8 +12,12 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QPainter, QPixmap
 from shiboken6 import isValid
 
-from codepulse.desktop.shell import desktop_panels
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_settings_io import (
+    record_appearance_event,
+    settings_for_write,
+    sync_settings,
+)
 from codepulse.desktop.theme.desktop_wallpaper import bounded_number
 
 
@@ -236,14 +240,13 @@ def paint_background_image(window, painter: QPainter, *, soft: bool = False) -> 
 
 def commit_background(window, values) -> bool:
     """Persist touched keys before applying them; a failed flush leaves the UI intact."""
-    from codepulse.desktop.settings.desktop_appearance_audit import record_appearance_event
     from codepulse.desktop.theme.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY, apply_saved_background
 
     values = dict(values)
     if "background_image" in values:
         values[BACKGROUND_IMAGE_COMMIT_KEY] = values["background_image"] or ""
 
-    settings = desktop_panels._settings_for_write(window._settings)
+    settings = settings_for_write(window._settings)
     settings.sync()
     previous = {key: (settings.contains(key), settings.value(key, None)) for key in values}
     try:
@@ -252,7 +255,7 @@ def commit_background(window, values) -> bool:
                 settings.remove(key)
             else:
                 settings.setValue(key, value)
-        desktop_panels._sync_settings(settings)
+        sync_settings(settings)
     except OSError as exc:
         for key, (present, value) in previous.items():
             if present:
