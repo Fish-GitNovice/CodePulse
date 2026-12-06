@@ -92,3 +92,26 @@ def test_headless_protocol_server_and_event_serialization(tmp_path):
     serialized = event_to_dict(Event(text="hi", notice="heads up", notice_kind="retry", iteration=2))
     assert serialized["text"] == "hi" and serialized["notice"] == "heads up" and serialized["iteration"] == 2
 
+
+def test_headless_subprocess_client_end_to_end(tmp_path):
+    import sys
+    from codepulse.agent.contracts import HeadlessSubprocessClient
+
+    client = HeadlessSubprocessClient(
+        tmp_path,
+        python_executable=sys.executable,
+        extra_args=("--echo-only",),
+    )
+    try:
+        pong = client.ping()
+        assert pong["ok"] is True
+        events = []
+        turn_resp = client.call("run_turn", prompt="hello daemon", on_event=events.append)
+        assert turn_resp["ok"] is True
+        assert any(ev.get("text") == "echo:1:normal" for ev in events)
+        steer_resp = client.request("steer", text="adjust step")
+        assert steer_resp["ok"] is True and steer_resp["steering_id"] == "probe"
+    finally:
+        rc = client.close()
+        assert rc == 0
+

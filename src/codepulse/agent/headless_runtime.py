@@ -5,12 +5,17 @@ strictly as a headless event stream without importing PySide6 or Textual.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import subprocess
+import sys
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
+from pathlib import Path
 from typing import Any, TextIO
 
+from ..child_env import filtered_environment
 from ..conversation import Conversation
 from ..llm import ImageBlock
 from .events import ToolEvent
@@ -126,14 +131,15 @@ class CoreSessionService:
 
     async def run_turn(
         self,
-        mode: PlanMode = PlanMode.NORMAL,
+        mode: PlanMode | None = PlanMode.NORMAL,
         *,
         sink: TurnEventSink | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Execute a single turn via :class:`CoreAgentProtocol` and optionally notify ``sink``."""
         self._active_task = asyncio.current_task()
         try:
-            async with aclosing(self.agent.run(self.conversation, mode)) as stream:
+            call = self.agent.run(self.conversation) if mode is None else self.agent.run(self.conversation, mode)
+            async with aclosing(call) as stream:
                 async for event in stream:
                     if sink is not None:
                         sink(event)
@@ -289,3 +295,190 @@ async def serve_jsonl(
             break
         if not await server.handle_line(line):
             break
+
+
+class HeadlessSubprocessClient:
+    """Out-of-process JSONL protocol client spawning ``codepulse.agent.headless_runtime``.
+
+    Allows thin frontends or external tools to isolate the Core Agent runtime
+    into a child OS process using filtered environment inheritance.
+    """
+
+    def __init__(
+        self,
+        cwd: Path,
+        *,
+        python_executable: str | None = None,
+        extra_args: Sequence[str] = (),
+    ) -> None:
+        self.cwd = Path(cwd)
+        cmd = [
+            python_executable or sys.executable,
+            "-m",
+            "codepulse.agent.headless_runtime",
+            "--cwd",
+            str(self.cwd),
+            *extra_args,
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=filtered_environment(),
+            bufsize=1,
+        )
+        self._next_id = 0
+
+    def request(self, op: str, **params: Any) -> dict[str, Any]:
+        """Send a non-streaming request (e.g. ``ping``, ``steer``, ``cancel``, ``shutdown``)."""
+        events: list[dict[str, Any]] = []
+        return self.call(op, on_event=events.append, **params)
+
+    def call(
+        self,
+        op: str,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        **params: Any,
+    ) -> dict[str, Any]:
+        """Send one command over JSONL stdio and read responses until completion."""
+        if self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("Headless subprocess stdio pipes are unavailable")
+        self._next_id += 1
+        req_id = self._next_id
+        payload = {"id": req_id, "op": op, **params}
+        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self._proc.stdin.flush()
+        while True:
+            raw = self._proc.stdout.readline()
+            if not raw:
+                stderr = self._proc.stderr.read() if self._proc.stderr is not None else ""
+                raise RuntimeError(f"Headless daemon exited unexpectedly (rc={self._proc.poll()}): {stderr.strip()}")
+            frame = json.loads(raw)
+            if frame.get("type") == "event":
+                if on_event is not None:
+                    on_event(frame.get("event") or {})
+                continue
+            return dict(frame)
+
+    def ping(self) -> dict[str, Any]:
+        return self.request("ping")
+
+    def close(self) -> int:
+        try:
+            if self._proc.poll() is None:
+                try:
+                    self.request("shutdown")
+                except Exception:
+                    self._proc.terminate()
+            return int(self._proc.wait(timeout=5.0))
+        except Exception:
+            if self._proc.poll() is None:
+                self._proc.kill()
+            return int(self._proc.wait(timeout=2.0))
+
+
+def _build_daemon_service(
+    cwd: Path,
+    *,
+    model: str = "",
+    permission_mode: str = "default",
+) -> tuple[CoreSessionService, Callable[[], Any]]:
+    from typing import cast
+
+    from ..config import load_effective
+    from ..llm import new_provider
+    from ..permission import PermissionEngine
+    from ..permission.models import PermissionMode
+    from ..tool import new_default_registry
+    from .runner import Agent
+
+    providers = load_effective(cwd).providers
+    if not providers:
+        raise RuntimeError("尚未配置任何模型提供商")
+    selected = next(
+        (p for p in providers if p.name == model or p.model == model),
+        providers[0],
+    ) if model else providers[0]
+    provider = new_provider(selected)
+    registry = new_default_registry(cwd)
+    normalized_mode: PermissionMode = (
+        cast(PermissionMode, permission_mode)
+        if permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions"}
+        else "default"
+    )
+    engine = PermissionEngine(cwd, mode=normalized_mode, sandbox=registry.sandbox)
+    conv = Conversation()
+
+    async def _deny_prompt(_request: Any) -> str:
+        return "deny"
+
+    agent = Agent(
+        provider,
+        registry,
+        cwd=str(cwd),
+        permission_engine=engine,
+        permission_prompt=_deny_prompt,
+    )
+    service = CoreSessionService(agent, conv)
+
+    async def _cleanup() -> None:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            res = close()
+            if asyncio.iscoroutine(res):
+                await res
+
+    return service, _cleanup
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="CodePulse Core Agent headless stdio JSONL daemon")
+    parser.add_argument("--cwd", default=".", help="Workspace root directory")
+    parser.add_argument("--model", default="", help="Optional provider/model name")
+    parser.add_argument("--permission-mode", default="default", help="Permission mode")
+    parser.add_argument(
+        "--echo-only",
+        action="store_true",
+        help="Start lightweight no-provider protocol daemon (for health checks/tests)",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    cwd = Path(args.cwd).resolve()
+
+    if args.echo_only:
+        class _ProbeAgent:
+            def __init__(self, root: Path) -> None:
+                self.cwd = str(root)
+
+            async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncGenerator[Event, None]:
+                yield Event(text=f"echo:{len(conv.history)}:{mode.value}", text_done=True)
+                yield Event(done=True, outcome="answered", stop_reason="end_turn")
+
+            def steer(self, text: str, *, images: Sequence[ImageBlock] = (), attachment_context: str = "") -> SteerResult:
+                return SteerResult(steered=bool(text.strip()), reason="ok", steering_id="probe")
+
+            def unsteer(self, identity: str) -> bool:
+                return False
+
+        service = CoreSessionService(_ProbeAgent(cwd), Conversation())
+        asyncio.run(serve_jsonl(service, sys.stdin, sys.stdout))
+        return 0
+
+    service, cleanup = _build_daemon_service(cwd, model=args.model, permission_mode=args.permission_mode)
+
+    async def _serve() -> None:
+        try:
+            await serve_jsonl(service, sys.stdin, sys.stdout)
+        finally:
+            await cleanup()
+
+    asyncio.run(_serve())
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

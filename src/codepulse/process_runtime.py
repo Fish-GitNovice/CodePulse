@@ -15,7 +15,11 @@ import time
 from collections.abc import Callable
 
 from .child_env import runtime_environment
-from .permission.os_sandbox import create_run_job
+from .permission.os_sandbox import (
+    create_run_job,
+    restricted_token_enabled,
+    spawn_restricted_windows,
+)
 from .process_guard import check_process_command
 
 OUTPUT_DRAIN_SECONDS = 0.25
@@ -280,11 +284,35 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     options.update({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt'
                    else {'start_new_session': True})
-    spawn = asyncio.ensure_future(
-        loop.subprocess_shell(lambda: protocol, command, executable=executable, **options)
-        if command is not None else loop.subprocess_exec(lambda: protocol, *argv, **options))
-    transport = None
     run_job = create_run_job() if (sandbox_job and os.name == 'nt') else None
+
+    async def _spawn_process():
+        if (
+            os.name == 'nt'
+            and sandbox_job
+            and restricted_token_enabled()
+            and 'subprocess_shell' not in loop.__dict__
+            and 'subprocess_exec' not in loop.__dict__
+        ):
+            restricted = spawn_restricted_windows(
+                loop,
+                lambda: protocol,
+                command=command,
+                argv=argv,
+                executable=executable,
+                cwd=cwd,
+                env=env,
+                stdin=stdin,
+                run_job=run_job,
+            )
+            if restricted is not None:
+                return restricted
+        if command is not None:
+            return await loop.subprocess_shell(lambda: protocol, command, executable=executable, **options)
+        return await loop.subprocess_exec(lambda: protocol, *argv, **options)
+
+    spawn = asyncio.ensure_future(_spawn_process())
+    transport = None
     timed_out = False
     cleanup_complete = True
     output_complete = False

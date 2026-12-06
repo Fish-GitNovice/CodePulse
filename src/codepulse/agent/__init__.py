@@ -10,7 +10,12 @@ from ..compact.token import estimate_request
 from ..llm import Message, ToolCallComplete
 from ..prompt import gather_environment
 from .events import Phase, ToolEvent, ToolPhase
-from .headless_runtime import CoreSessionService, HeadlessProtocolServer, event_to_dict
+from .headless_runtime import (
+    CoreSessionService,
+    HeadlessProtocolServer,
+    HeadlessSubprocessClient,
+    event_to_dict,
+)
 from .protocol import CoreAgentProtocol, HostStatusSink, TurnEventSink
 from .runner import Agent
 from .types import (
@@ -62,6 +67,7 @@ __all__ = [
     "ERROR_NOTICE",
     "Event",
     "HeadlessProtocolServer",
+    "HeadlessSubprocessClient",
     "HostStatusSink",
     "LIMIT_NOTICE",
     "MAX_ITERATIONS",

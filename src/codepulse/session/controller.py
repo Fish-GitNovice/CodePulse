@@ -296,7 +296,10 @@ class SessionController:
                 model=getattr(provider, "model", ""),
                 provider=getattr(provider, "name", ""),
             )
-            events = agent.run(self.conversation) if mode is None else agent.run(self.conversation, mode=mode)
+            from ..agent.headless_runtime import CoreSessionService
+
+            service = CoreSessionService(agent, self.conversation)
+            events = service.run_turn(mode=mode)
             async for event in events:
                 yield event
         finally:

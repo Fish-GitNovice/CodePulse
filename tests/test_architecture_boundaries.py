@@ -37,6 +37,7 @@ NON_DESKTOP_ROOT_MODULES = (
     "preferences.py",
     "runtime_services.py",
     "sessions.py",
+    "sessions_codec.py",
     "tool_catalog.py",
 )
 

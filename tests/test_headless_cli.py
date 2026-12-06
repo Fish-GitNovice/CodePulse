@@ -369,6 +369,7 @@ def test_headless_real_subprocess_cli_help_and_validation(tmp_path):
     assert help_proc.returncode == 0
     assert "--image" in help_proc.stdout
     assert "--permission-mode" in help_proc.stdout
+    assert "--daemon" in help_proc.stdout
 
     bad_img = subprocess.run(
         [sys.executable, "-m", "codepulse", "run", "--cwd", str(tmp_path), "--image", "missing.png", "hi"],
@@ -381,3 +382,18 @@ def test_headless_real_subprocess_cli_help_and_validation(tmp_path):
     )
     assert bad_img.returncode == 2
     assert "图片文件不存在" in bad_img.stderr
+
+
+def test_headless_daemon_flag_delegates_to_headless_runtime(tmp_path, monkeypatch):
+    from codepulse.agent import headless_runtime
+
+    called: list[list[str]] = []
+
+    def fake_daemon(argv=None):
+        called.append(list(argv or []))
+        return 0
+
+    monkeypatch.setattr(headless_runtime, "main", fake_daemon)
+    rc = headless.main(["--daemon", "--cwd", str(tmp_path), "-m", "fake-model-a", "--permission-mode", "acceptEdits"])
+    assert rc == 0
+    assert called == [["--cwd", str(tmp_path), "--permission-mode", "acceptEdits", "--model", "fake-model-a"]]

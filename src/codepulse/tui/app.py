@@ -26,11 +26,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shlex
 import sys
 import time
 from datetime import datetime, timedelta
-from typing import Any
 import json
 import logging
 from pathlib import Path
@@ -39,35 +37,23 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
-from textual.message import Message
 from textual.timer import Timer
 from textual.widgets import Static, TextArea
 
 from dataclasses import replace
 
 from .. import __version__, prompt, sessions
-from ..agent import ToolPhase, PlanMode, ToolEvent
+from ..agent import PlanMode, ToolEvent
 from ..capability import (
     CAPABILITY_DIRECTIVES,
-    CAPABILITY_MODES,
-    VALID_CAPABILITIES,
-    capability_description,
-    capability_title,
-    cycle_capability,
     normalize_capability,
 )
-from ..editstat import EDIT_TOOLS, edit_stats
 from ..agent.agent_tool import AgentTool, SubAgentHost
 from ..permission import PermissionEngine, PermissionRequest
 from ..permission.persist import persist_default_mode
 from ..config import ProviderConfig
-from ..config import MCPServerConfig, load_mcp_servers, project_mcp_server_names, remove_mcp_server, upsert_mcp_server
-from ..mcp.trust import DEFAULT_TRUST_PATH as MCP_TRUST_PATH
-from ..mcp.trust import describe_config as describe_mcp_config
-from ..mcp.trust import is_trusted as mcp_is_trusted
-from ..mcp.trust import load_trust as load_mcp_trust
-from ..mcp.trust import remember_trust as remember_mcp_trust
-from ..mcp.trust import server_fingerprint as mcp_server_fingerprint
+from ..config import MCPServerConfig
+from ..mcp.trust import DEFAULT_TRUST_PATH as MCP_TRUST_PATH  # noqa: F401
 from ..command import AgentSummary, HookSummary, SkillSummary, TaskSummary, register_skills_as_commands, remove_skill_commands
 from ..command.builtin_hook import _describe as describe_hook_rule
 from ..command.builtin_skill import _describe as describe_skill
@@ -80,7 +66,6 @@ from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent
 from ..hook.loader import load_with_pending as load_hooks_with_pending
 from ..hook.trust import remember_trust as remember_hook_trust, rule_fingerprint as hook_rule_fingerprint
 from ..skills.trust import remember_trust as remember_skill_trust, skill_fingerprint, warn_pending as warn_pending_skills
-from ..history_window import INITIAL_HISTORY_RECORDS, HISTORY_PAGE_RECORDS, history_window_start
 from ..preferences import load_preferences, save_preferences
 from ..llm import Provider, ThinkingBlock, new_provider, summary_provider_for
 from ..skills import ActiveSkills, load_catalog_with_pending
@@ -91,25 +76,22 @@ from ..team.runtime import TeamRuntime
 from ..team import tools as team_tools
 from ..team.coordinator import is_enabled as coordinator_enabled, COORDINATOR_TOOLS
 from ..task import Manager as TaskManager, SendMessageTool, TaskGetTool, TaskListTool, TaskStopTool, task_detail
-from ..tool import InstallSkillTool, LoadSkillTool, Registry, Result, SkillTool, new_default_registry
-from ..toolnames import canonical_tool_name
+from ..tool import InstallSkillTool, LoadSkillTool, Registry, SkillTool, new_default_registry
 from ..worktree import Manager as WorktreeManager, DEFAULT_STALE_HOURS
 from ..mcp import MCPManager
 from .. import history as prompt_history
 from ..memory import MemoryManager, MemoryExtractor, load_instructions
 from ..filehistory import FileHistory
-from .history import SessionScreen
 from .clipboard_image import (
     ClipboardImageError,
     attachments_dir,
-    clean_pasted_text,
-    clipboard_text_available,
+    clipboard_text_available as clipboard_text_available,  # noqa: F401
     display_path,
     store_pasted_image,
 )
 from .commands import CommandUI, dispatch_slash, new_command_registry
 from .complete import CapabilityMenu, CompletionMenu
-from .model_menu import MAX_ROWS as MODEL_MENU_ROWS, ModelEntry, ModelMenu, build_entries
+from .model_menu import ModelMenu
 from .settings import ConfirmScreen, HelpScreen, InlinePermission, SettingsResult, SettingsScreen
 from .select import ProviderSelectScreen
 from .stream import consume_stream, tick
@@ -118,26 +100,14 @@ from .transcript import Transcript
 from .worktree_adapter import WorktreeAdapter
 from .view import (
     MARKDOWN_THEME,
-    elapsed_block,
     assistant_block,
-    capability_menu_view,
     error_block,
-    failure_context_block,
     hint_block,
-    model_menu_view,
-    model_switch_block,
-    notice_block,
     permission_strip,
     startup_block,
     status_bar,
-    stream_meta,
-    streaming_view,
     topbar_view,
-    turn_change_block,
     user_block,
-    tool_line,
-    tool_failure_notice,
-    tool_result_summary,
 )
 
 
@@ -149,192 +119,12 @@ NO_PROVIDER_HINT = (
 )
 
 
-class InputArea(TextArea):
-    """Enter 提交、Alt+Enter 换行的输入框（拦截 TextArea 默认的 Enter 换行）。
-
-    TextArea 默认把 Enter 当作"插入换行"，所以必须拦截：
-    stop + prevent_default 之后自己 post_message 给 app 处理。
-
-    另有两处覆盖 TextArea 的默认绑定：
-
-    - **Ctrl+A**：TextArea 把它绑成 home 的别名（光标到行首），文本框的通用语义
-      是"全选"——粘贴完长文本要整体替换 / 重来，第一反应就是它。Home 键仍然到行首。
-    - **Ctrl+P / Ctrl+V**：图片粘贴。终端把 Ctrl+V 留给自己且只送文本，剪贴板里
-      只有位图时什么都不会到应用里（详见 clipboard_image 模块），所以图片粘贴
-      由 Ctrl+P 承担；Ctrl+V 只在终端不接管它时生效，先看图片再看文本。
-    """
-
-    # 关闭光标闪烁：Textual 默认让光标一亮一灭（0.5s 周期），截屏/录屏时
-    # 光标时有时无，观感也躁。改为常显——打字位置仍然可见，只是不再闪。
-    cursor_blink = False
-
-    BINDINGS = [
-        Binding("ctrl+a", "select_all", "全选", show=False),
-        Binding("ctrl+p", "paste_image", "粘贴图片", show=False),
-        Binding("ctrl+v", "paste", "粘贴", show=False),
-    ]
-
-    class Submitted(Message):
-        def __init__(self, value: str) -> None:
-            super().__init__()
-            self.value = value
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._input_history: list[str] = []
-        self._history_index: int | None = None
-        self._history_draft = ""
-        self._history_change_pending = False
-
-    def load_history(self, entries: list[str]) -> None:
-        """装载启动时读到的历史（App 在挂载后注入），随后由本组件自己维护。"""
-        self._input_history = list(entries)
-        self._history_index = None
-        self._history_draft = ""
-
-    def remember_submission(self, text: str) -> None:
-        """Remember a submitted prompt for arrow-key history navigation."""
-        text = text.strip()
-        if not text:
-            return
-        # Avoid making repeated submissions of the same prompt consume several
-        # consecutive history slots, as terminal readline implementations do.
-        if not self._input_history or self._input_history[-1] != text:
-            self._input_history.append(text)
-        self._history_index = None
-        self._history_draft = ""
-
-    def _load_history_entry(self, text: str) -> None:
-        self._history_change_pending = True
-        TextArea.load_text(self, text)
-        self.move_cursor(self.document.end)
-
-    def _navigate_history(self, direction: int) -> None:
-        if not self._input_history:
-            return
-        if self._history_index is None:
-            if direction > 0:
-                return
-            self._history_draft = self.text
-            self._history_index = len(self._input_history) - 1
-        elif direction < 0:
-            if self._history_index == 0:
-                return
-            self._history_index -= 1
-        elif self._history_index < len(self._input_history) - 1:
-            self._history_index += 1
-        else:
-            self._history_index = None
-            self._load_history_entry(self._history_draft)
-            return
-        self._load_history_entry(self._input_history[self._history_index])
-
-    def insert_path(self, text: str) -> None:
-        """把路径插到光标处（有选区就整体替换），供 Ctrl+P / `/paste` 复用。"""
-        if result := self._replace_via_keyboard(text, *self.selection):
-            self.move_cursor(result.end_location)
-        self.focus()
-
-    def action_paste_image(self) -> None:
-        """Ctrl+P：剪贴板里的图片存成文件，输入框里只插路径。"""
-        paste = getattr(self.app, "paste_clipboard_image", None)
-        if paste is not None:
-            paste()
-
-    def action_paste(self) -> None:
-        """Ctrl+V：剪贴板里有图片就插路径，否则走 TextArea 原本的文本粘贴。
-
-        重写而不是另加动作：终端不接管 Ctrl+V 时（Linux / macOS 上多数终端）
-        这本就是粘贴的唯一入口，文本粘贴的行为必须原样保留。剪贴板里同时有文本
-        和图片时以文本为准（复制网页图文时不能把整段文字换成一个路径）。
-        """
-        paste = getattr(self.app, "paste_clipboard_image", None)
-        if clipboard_text_available() is not True and paste is not None and paste(quiet=True):
-            return
-        super().action_paste()
-
-    async def _on_paste(self, event: events.Paste) -> None:
-        """粘贴事件：普通文本照旧；粘进来的正好是图片文件路径时留下干净地址。
-
-        Windows Terminal 会把"复制的文件"当路径文本送进来（带引号的绝对路径），
-        拖拽文件进窗口同路；位图剪贴板它什么都不送，那条路走 Ctrl+P / `/paste`。
-        """
-        cleaned = clean_pasted_text(event.text, getattr(self.app, "cwd", os.getcwd()))
-        if cleaned is None:
-            return  # 交给 TextArea 的默认粘贴
-        event.prevent_default()
-        event.stop()
-        self.insert_path(cleaned)
-
-    @on(TextArea.Changed)
-    def _input_changed(self, event: TextArea.Changed) -> None:
-        if self._history_change_pending:
-            # Programmatic history replacement can emit more than one Changed
-            # message (text and cursor). Keep suppression active until a real
-            # editing key arrives; otherwise the second arrow would reset the
-            # history index back to the newest entry.
-            return
-        self._history_index = None
-        self._history_draft = ""
-
-    async def _on_key(self, event: events.Key) -> None:
-        # 模型选择器 / 性能挡位选择器 / 斜杠补全共用"输入框内的键盘弹层"：
-        # 谁开着谁先吃按键。
-        handle_model = getattr(self.app, "_handle_model_key", None)
-        if handle_model is not None and handle_model(event):
-            event.stop()
-            event.prevent_default()
-            return
-        handle_capability = getattr(self.app, "_handle_capability_key", None)
-        if handle_capability is not None and handle_capability(event):
-            event.stop()
-            event.prevent_default()
-            return
-        handle_completion = getattr(self.app, "_handle_completion_key", None)
-        if handle_completion is not None and handle_completion(event):
-            event.stop()
-            event.prevent_default()
-            return
-        if event.key in {"up", "down"}:
-            row, _ = self.cursor_location
-            at_boundary = row == 0 if event.key == "up" else row == self.document.line_count - 1
-            if at_boundary and self._input_history:
-                event.stop()
-                event.prevent_default()
-                self._navigate_history(-1 if event.key == "up" else 1)
-                return
-        # Any key that is not history navigation represents user editing and
-        # resumes normal TextArea.Changed handling.
-        self._history_change_pending = False
-        if event.key == "enter":
-            event.stop()
-            event.prevent_default()
-            # 权限回显条：选好档位后按 Enter 立刻收起，不必等 2.5 秒的定时器。
-            # 组件不依赖 app 内部：先 getattr 探测，独立复用时跳过。
-            dismiss_strip = getattr(self.app, "dismiss_permission_strip", None)
-            if dismiss_strip is not None:
-                dismiss_strip()
-            text = self.text.strip()
-            if text:
-                # post_message 而非直接调用：让事件走 Textual 的消息循环，
-                # 输入框组件不直接依赖 app 的内部方法（组件可独立复用）
-                self.post_message(InputArea.Submitted(text))
-        elif event.key == "alt+enter":
-            event.stop()
-            event.prevent_default()
-            self.insert("\n")
-        elif event.key == "left" and not self.text and self.cursor_location == (0, 0):
-            # An empty prompt uses the left arrow as the settings entry point.
-            # Once text exists, keep the normal cursor movement behavior.
-            event.stop()
-            event.prevent_default()
-            open_settings = getattr(self.app, "action_open_settings", None)
-            if open_settings is not None:
-                open_settings()
-        # 其他按键（含 ctrl+c，由 App 的 priority binding 接管）走默认处理
+from .app_commands import _TuiCommandsMixin  # noqa: E402
+from .app_transcript import _TuiTranscriptMixin  # noqa: E402
+from .input_area import InputArea as InputArea  # noqa: E402
 
 
-class CodePulseApp(SessionHost, App):
+class CodePulseApp(_TuiCommandsMixin, _TuiTranscriptMixin, SessionHost, App):
     TITLE = "CodePulse"
 
     # Textual 默认把 Ctrl+P 绑给自带的命令面板，而且是 priority 绑定——App 层先于
@@ -1108,50 +898,6 @@ class CodePulseApp(SessionHost, App):
         self.push_screen(ConfirmScreen(message), lambda ok: fut.set_result(bool(ok)))
         return await fut
 
-    async def _connect_mcp_servers(self) -> None:
-        """连接 MCP 服务器；项目级配置首次使用需用户确认。
-
-        项目 .codepulse.yaml 随仓库分发，等于"打开这个项目就执行里面的
-        command"，因此只对项目层定义的 server 弹确认；确认结果连同配置
-        指纹记在用户目录，之后同配置不再打扰，配置一变即重新确认。
-        """
-        manager = self.mcp_manager
-        if manager is None:
-            return
-        project_names = project_mcp_server_names(self.cwd)
-        if project_names:
-            trust = load_mcp_trust(MCP_TRUST_PATH)
-            for config in list(manager.servers):
-                if config.name not in project_names:
-                    continue
-                fingerprint = mcp_server_fingerprint(config)
-                if mcp_is_trusted(trust, self.cwd, config.name, fingerprint):
-                    continue
-                details = describe_mcp_config(config)
-                lead = "启动时将在本机执行：" if config.type == "stdio" else "启动时将连接到："
-                message = (
-                    f"项目的 .codepulse.yaml 定义了 MCP 服务器「{config.name}」，{lead}\n"
-                    f"{details}\n\n"
-                    "来源不明的项目配置可能执行命令或把数据发往该地址。允许并记住该配置吗？"
-                )
-                if await self._confirm_modal(message):
-                    remember_mcp_trust(MCP_TRUST_PATH, self.cwd, config.name, fingerprint)
-                else:
-                    manager.servers.remove(config)
-                    self.query_one("#log", Transcript).write(
-                        assistant_block(f"MCP：已跳过未确认的服务器「{config.name}」（可通过 /mcp add 重新添加）。")
-                    )
-        tools = await manager.connect_all()
-        for tool in tools:
-            try:
-                self.registry.register(tool)
-            except ValueError as exc:
-                print(f"[mcp] warning: skip tool {tool.name}: {exc}")
-                continue
-            self.permission_engine.register_external_tool(tool.name, tool.read_only)
-        if not manager.clients:
-            self.query_one("#log", Transcript).write(assistant_block("MCP：没有成功连接的服务器，内置工具仍可用。"))
-
     @staticmethod
     async def _close_provider_clients(*providers) -> None:
         seen: set[int] = set()
@@ -1359,249 +1105,6 @@ class CodePulseApp(SessionHost, App):
         self.refresh_timer = self.set_interval(0.1, lambda: tick(self))
         self.refresh_streaming_view()
 
-    def append_reply(self, text: str) -> None:
-        first_chunk = not self.cur_reply
-        if first_chunk and text:
-            self.commit_thinking()
-        self.cur_reply += text
-        self.query_one("#log", Transcript).append_reply(text)
-        if first_chunk and text:
-            # Attach the renderable once; subsequent deltas only fill its buffer.
-            self.refresh_streaming_view()
-
-    def append_thinking(self, text: str) -> None:
-        """模型推理增量：攒进本轮缓冲，随流式视图实时显示。"""
-        first_chunk = not self.cur_thinking
-        self.cur_thinking += text
-        if self.preferences.show_thinking:
-            self.query_one("#log", Transcript).append_thinking(text)
-            if first_chunk and text:
-                self.refresh_streaming_view()
-
-    def commit_thinking(self) -> None:
-        self.query_one("#log", Transcript).commit_thinking()
-        self.cur_thinking = ""
-
-    def collect_thinking(self, thinking: str, signature: str) -> None:
-        """ThinkingComplete 到达：把完整思考块（带签名）攒进本轮，随回复入库。"""
-        self.turn_thinking.append(
-            ThinkingBlock(thinking=thinking, signature=signature)
-        )
-
-    def show_notice(self, text: str, kind: str = "") -> None:
-        """过程提示落到转录流：重试类（retry）是琥珀色警告，其余走上下文样式。"""
-        self.query_one("#log", Transcript).write(notice_block(text, kind))
-
-    def refresh_streaming_view(self) -> None:
-        elapsed = max(0, int(time.monotonic() - self.turn_start))
-        frame = self.FRAMES[self.frame_index % len(self.FRAMES)]
-        meta = stream_meta(self.turn_iteration)
-        log = self.query_one("#log", Transcript)
-        thinking = log.typing_thinking if self.preferences.show_thinking else ""
-        reply = log.typing_reply if self.cur_reply and log.typing_reply is not None else self.cur_reply
-        working = bool(self.current_tools)
-        typing_active = bool(reply and not isinstance(reply, str) and getattr(reply, "pending", False))
-        # When 30fps typewriter already redraws #streaming, skip redundant 10fps spinner updates
-        # until integer elapsed seconds, working state, meta, or reply/thinking object changes.
-        stream_sig = (
-            id(reply) if reply and not isinstance(reply, str) else reply,
-            id(thinking) if thinking and not isinstance(thinking, str) else thinking,
-            elapsed,
-            "" if (typing_active and not working) else frame,
-            meta,
-            working,
-        )
-        if stream_sig != getattr(self, "_last_stream_sig", None):
-            self._last_stream_sig = stream_sig
-            # 工具行的状态由工具行自己原地更新（见 _refresh_running_tools），动态区
-            # 只交代"整体在做什么"：有工具在跑就是执行中，否则是思考 / 输出。
-            log.update_stream(streaming_view(reply, elapsed, frame, thinking, meta, working=working))
-        self._refresh_running_tools(frame)
-        if self.provider is not None:
-            self._refresh_statusbar()
-
-    def _refresh_running_tools(self, frame: str) -> None:
-        """把仍在执行的工具行刷成当前动画帧与已耗时——原地更新，不新增行。"""
-        if not self.current_tools:
-            if getattr(self, "_tool_render_sigs", None):
-                self._tool_render_sigs.clear()
-            return
-        now = time.monotonic()
-        sigs = getattr(self, "_tool_render_sigs", None)
-        if sigs is None:
-            sigs = self._tool_render_sigs = {}
-        width = self.size.width
-        for tool_id, tool in self.current_tools.items():
-            widget = self._tool_widgets.get(tool_id)
-            if widget is None:
-                continue
-            started = self._tool_started_at.get(tool_id)
-            elapsed = (now - started) if started is not None else None
-            bucket = round(elapsed, 1) if elapsed is not None else None
-            status = {'awaiting_approval': 'waiting', 'denied': 'denied'}.get(tool.approval_status, 'running')
-            sig = (tool.name, status, frame, bucket, width)
-            if sigs.get(tool_id) == sig:
-                continue
-            sigs[tool_id] = sig
-            widget.update(tool_line(
-                tool.name, tool.arguments, status=status, frame=frame,
-                duration=elapsed,
-                width=width,
-            ))
-
-    def commit_reply(self, *, animate: bool = True) -> None:
-        if self.cur_reply:
-            self.query_one("#log", Transcript).commit_reply(self.cur_reply, animate=animate)
-            self.cur_reply = ""
-
-    def show_tool(self, tool: ToolEvent) -> None:
-        should_refresh = True
-        if tool.phase == ToolPhase.REQUESTED:
-            status = {'awaiting_approval': 'waiting', 'approved': 'running', 'denied': 'denied'}.get(tool.approval_status, 'pending')
-            if tool.approval_status:
-                self.current_tools[tool.tool_id] = tool
-            # 模型刚请求工具、参数还在流式解析：先占一行 pending，参数分片到达
-            # 时原地补上路径/命令，START 时再换成 running——三个阶段共用同一行。
-            widget = self._tool_widgets.get(tool.tool_id)
-            if widget is None:
-                self._tool_widgets[tool.tool_id] = self.query_one("#log", Transcript).write(
-                    tool_line(tool.name, tool.arguments, status=status, width=self.size.width)
-                )
-            elif tool.arguments:
-                widget.update(tool_line(tool.name, tool.arguments, status=status, width=self.size.width))
-                should_refresh = bool(tool.approval_status)
-            else:
-                should_refresh = bool(tool.approval_status)
-        elif tool.phase == ToolPhase.START:
-            self.commit_thinking()
-            self.current_tools[tool.tool_id] = tool
-            self._tool_started_at[tool.tool_id] = time.monotonic()
-            # 状态（○ → ⠋ → ✓/✗）在这一行里原地变化，同一个工具全程只占一行，
-            # 不会"开始时写一行、运行时又画一遍"。
-            widget = self._tool_widgets.get(tool.tool_id)
-            if widget is None:
-                widget = self.query_one("#log", Transcript).write(
-                    tool_line(tool.name, tool.arguments, status="running", width=self.size.width)
-                )
-                self._tool_widgets[tool.tool_id] = widget
-            else:
-                widget.update(tool_line(tool.name, tool.arguments, status="running",
-                                        width=self.size.width))
-        if should_refresh:
-            self.refresh_streaming_view()
-
-    def finish_tool(self, tool: ToolEvent) -> None:
-        from ..failure_visibility import failure_state, recovered_tool_failures
-        started = self._tool_started_at.pop(tool.tool_id, None)
-        duration = time.monotonic() - started if started is not None else None
-        # 行数增减只对真正落盘的编辑有意义：失败 / 出错的编辑不记账、不显示，
-        # 否则「已编辑 N 个文件」会把没发生的改动也算进去（桌面端以检查点比对兜底，
-        # 终端直接用即时数字，所以这里必须更保守）。
-        failed = tool.result is not None and tool.result.is_error
-        state = (failure_state(failed, tool.result.code, tool.execution_status)
-                 if tool.result is not None else 'end')
-        stats = edit_stats(tool.name, tool.arguments) if (tool.name in EDIT_TOOLS and not failed) else None
-        if stats is not None:
-            path = tool.arguments.get("path") or tool.arguments.get("file_path")
-            if path and (stats[0] or stats[1]):
-                self._turn_edits.append((str(path), stats[0], stats[1]))
-        # 先把工具行定格（✓/✗ + 实际耗时），再补结果行——顺序反了的话结果会
-        # 跑到状态还没更新的那一行上面。
-        widget = self._tool_widgets.pop(tool.tool_id, None)
-        if widget is not None:
-            widget.update(tool_line(tool.name, tool.arguments,
-                                    status='error' if state == 'failed' else
-                                    'uncertain' if state == 'uncertain' else
-                                    'notice' if state == 'notice' else 'ok',
-                                    duration=duration, width=self.size.width))
-        detail = None
-        if tool.result is not None:
-            log = self.query_one('#log', Transcript)
-            if failed:
-                detail = log.write_animated(tool_failure_notice(tool.result, state))
-            else:
-                # 成功的工具补一行结果摘要（⎿ 内容行 + 退出码/行数增减）：终端里
-                # 否则看不到工具到底返回了什么。耗时留在工具行上，这里不再重复。
-                # 与失败行一样走打字机：工具交接时正文还在逐字揭示，结果行突然
-                # 整块弹出会打断节奏。
-                detail = log.write_animated(
-                    tool_result_summary(tool.result, stats=stats))
-        self._tool_outcomes[tool.tool_id] = tool
-        self._finished_tool_widgets[tool.tool_id] = (widget, detail)
-        recovered = recovered_tool_failures(self._tool_outcomes.values())
-        for key, widgets in self._finished_tool_widgets.items():
-            for item in widgets:
-                if item is not None:
-                    item.display = key not in recovered
-        self.current_tools.pop(tool.tool_id, None)
-        # 工具结果会撑大上下文：重算占用，状态栏的 ctx 百分比跟着走。
-        self._update_context_meter()
-        self.refresh_streaming_view()
-
-    def finish_with_success(self, *, animate: bool = True) -> None:
-        total = int(time.monotonic() - self.turn_start)
-        self.commit_thinking()
-        self.commit_reply(animate=animate)
-        log = self.query_one("#log", Transcript)
-        if not animate:
-            log.finish_typing()
-        if self.preferences.show_elapsed:
-            first = self.first_output_at - self.turn_start if self.first_output_at else None
-            log.write_completion(elapsed_block(
-                total,
-                first_seconds=first,
-                rounds=self.turn_iteration,
-                input_tokens=self.turn_input_tokens if self.preferences.show_usage else 0,
-                output_tokens=self.turn_output_tokens if self.preferences.show_usage else 0,
-            ))
-        self._end_turn()
-
-    def finish_with_error(self, err: Exception) -> None:
-        # 到这里的 err 已是分类后的业务异常（AuthenticationError / NetworkError…）
-        # 红色显示、程序不退出，用户可以继续下一轮；带一行诊断（模型 · 第几轮 ·
-        # 已运行多久），网络类故障时能立刻判断"卡在哪一轮、是不是重试耗尽"。
-        log = self.query_one("#log", Transcript)
-        self.commit_thinking()
-        self.commit_reply(animate=False)
-        log.finish_typing()
-        log.write(error_block(err))
-        log.write(failure_context_block(
-            self.provider.model if self.provider is not None else "",
-            self.turn_iteration,
-            time.monotonic() - self.turn_start,
-        ))
-        self._end_turn()
-
-    def _end_turn(self) -> None:
-        """收尾一轮回的公共清理：停计时、清缓冲、回空闲态。"""
-        if self.refresh_timer is not None:
-            self.refresh_timer.stop()
-            self.refresh_timer = None
-        self.stream_task = None
-        self.cur_reply = ""
-        self.cur_thinking = ""
-        self.turn_thinking = []
-        # 回合结束仍停在 pending / running 的工具行（用户取消、出错中断，或模型
-        # 没等结果就收尾）：定格为已取消，避免界面永远停在旋转帧上。
-        for tool_id, tool in self.current_tools.items():
-            widget = self._tool_widgets.get(tool_id)
-            if widget is not None:
-                widget.update(tool_line(tool.name, tool.arguments, status="cancelled",
-                                        width=self.size.width))
-        self.current_tools.clear()
-        self._tool_widgets.clear()
-        self._tool_started_at.clear()
-        self._tool_outcomes.clear()
-        self._finished_tool_widgets.clear()
-        # 本轮改过文件就补一张变更汇总（对齐桌面端「已编辑 N 个文件」变更卡）。
-        if self._turn_edits:
-            self.query_one("#log", Transcript).write(turn_change_block(self._turn_edits))
-            self._turn_edits = []
-        self.query_one("#log", Transcript).end_stream()
-        self._save_session()  # 每轮结束自动落盘，会话历史列表因此总是最新
-        if self.provider is not None:
-            self._update_context_meter()
-            self._refresh_statusbar()
 
     async def _compact_now(self, reason: str = "manual") -> None:
         # trigger 会进 PreCompact / PostCompact 的 payload：手动 /compact 是 manual，
@@ -1921,220 +1424,6 @@ class CodePulseApp(SessionHost, App):
         self.turn_count = 0
         self.total_input_tokens = self.total_output_tokens = 0
 
-    def action_open_history(self) -> None:
-        if self.stream_task is not None or self._opening_history:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            self.push_screen(
-                SessionScreen(sessions.list_sessions(self.cwd), self.cwd),
-                self._handle_session_open,
-            )
-            return
-
-        self._opening_history = True
-        cwd = self.cwd
-
-        async def _open_async() -> None:
-            try:
-                found = await asyncio.to_thread(sessions.list_sessions, cwd)
-                if not self._session_closing and self.stream_task is None:
-                    self.push_screen(SessionScreen(found, cwd), self._handle_session_open)
-            finally:
-                self._opening_history = False
-
-        asyncio.create_task(_open_async())
-
-    def _handle_session_open(self, result: tuple[str, str | None]) -> None:
-        action, session_id = result
-        if action == "open" and session_id:
-            self._resume_session(session_id)
-
-    def _resume_session(self, session_id: str) -> None:
-        if self.stream_task is not None:
-            return
-        try:
-            meta, conversation = sessions.load_session(self.cwd, session_id)
-        except Exception:
-            self.query_one("#log", Transcript).write(
-                assistant_block("恢复会话失败：会话文件可能已损坏。")
-            )
-            return
-        # 离开旧会话之前抓下 SessionEnd 的 payload（切换后 session_id 就变了）。
-        ended = self._hook_payload(HookEvent.SESSION_END)
-        ended_binding = HookBinding(self.hook_engine, self.context_runtime)
-        # 恢复历史会话同样从空的激活 Skill 集合开始。
-        self.active_skills.clear()
-        self.session_title = meta.title
-        self.session_controller.bind(self.cwd, conversation, meta.session_id,
-                                     active_skills=self.active_skills, hook_engine=self.hook_engine,
-                                     synced=True)
-        self.context_runtime.reset_for_new_session()
-        reader = self.registry.get("read")
-        if hasattr(reader, "clear_read_cache"):
-            reader.clear_read_cache()
-        self.turn_count = 0
-        try:
-            self._ensure_writer()
-        except OSError:
-            logging.getLogger(__name__).warning("恢复会话的写入器失败", exc_info=True)
-        if time.time() - meta.updated_at > 6 * 3600:
-            conversation.add_user(f"[系统提示] 本会话已暂停 {sessions.time_ago(meta.updated_at)}。部分上下文可能已过时，如需最新信息请重新读取相关文件。")
-        # 重置本轮临时状态与 token 统计（锚点随新 Conversation 从零开始）
-        self.cur_reply = ""
-        self.turn_thinking = []
-        self.current_tools.clear()
-        self._tool_widgets.clear()
-        self._tool_started_at.clear()
-        self.turn_start = time.monotonic()
-        self.turn_iteration = 0
-        self.first_output_at = None
-        self.turn_input_tokens = self.turn_output_tokens = 0
-        self.input_tokens = 0
-        self.output_tokens = 0
-        self.total_input_tokens = self.total_output_tokens = 0
-        self.cache_read = 0
-        self.cache_write = 0
-        # 回放转录：清屏 → 头部 → 首屏（最近若干条记录）。更早的消息不落屏，
-        # 由 _load_earlier 按页向上补齐——恢复耗时因此与上下文长度解耦。
-        log = self.query_one("#log", Transcript)
-        start = history_window_start(conversation.history, len(conversation.history),
-                                     record_limit=INITIAL_HISTORY_RECORDS)
-        self._history_conversation = conversation
-        self._history_start = start
-        log.clear()
-        log.write_many(self._history_blocks(start))
-        log.write(assistant_block(f"已恢复会话「{meta.title}」，可继续对话。"))
-        log.set_earlier_count(start)
-        if self.provider is not None:
-            manager = ContextManager(self.provider, self.context_runtime, summary_provider=getattr(self, 'summary_provider', None))
-            if conversation.estimate_tokens() >= manager.auto_threshold:
-                self.compacting = True
-                self.stream_task = asyncio.create_task(self._compact_now("auto"))
-        if self.provider is not None:
-            self._update_context_meter()
-            self._refresh_statusbar()
-        self._session_ended = False
-        self._spawn_hook_chain((HookEvent.SESSION_END, ended, ended_binding), (HookEvent.SESSION_RESUME, self._hook_payload(HookEvent.SESSION_RESUME)))
-
-    def _history_blocks(self, start: int, end: int | None = None):
-        """Build the renderables for ``history[start:end]`` — one page of history.
-
-        Pure rendering: it never appends the "已恢复会话" notice, so the same
-        helper serves the first page (which adds the notice afterwards) and the
-        earlier pages (which must not repeat it). ``end`` defaults to the end of
-        history; paging passes the previous window edge so it renders only the
-        records that are not on screen yet.
-
-        品牌信息自 v0.1 起固定在顶栏，不再作为历史的第一块参与分页——因此
-        向上翻页时不会有"头部被顶到中间"的错位。
-        """
-        from ..failure_visibility import failure_state, recovered_tool_failures
-        from ..execution import result_status
-        blocks = []
-        history = self.conversation.history
-        cache = getattr(self, "_history_eval_cache", None)
-        hist_id = id(history)
-        hist_len = len(history)
-        if cache is not None and cache[0] == hist_id and cache[1] == hist_len:
-            results, hidden_tools, outcomes = cache[2], cache[3], cache[4]
-        else:
-            results = {}
-            for message in history:
-                for result in message.tool_results:
-                    content, code = result.content, 'ok'
-                    try:
-                        payload = json.loads(content) if result.is_error else None
-                    except (ValueError, TypeError):
-                        payload = None
-                    if isinstance(payload, dict) and 'content' in payload:
-                        content, code = str(payload['content']), payload.get('code', 'ok')
-                    results[result.tool_use_id] = (Result(content, result.is_error, code), result.execution_status)
-            hidden_tools, outcomes, turn = set(), {}, []
-            for message in history:
-                if message.role == 'user' and not message.tool_results:
-                    hidden_tools.update(recovered_tool_failures(turn))
-                    turn = []
-                for use in message.tool_uses:
-                    result, status = results.get(use.tool_use_id, (None, ''))
-                    if result is not None and not status and result.code != 'ok':
-                        # 旧会话里的 `read_file` / `bash` 要按现名判只读，否则老记录
-                        # 会把一次读文件的失败当成"结果不确定"。
-                        status = result_status(result, read_only=self.registry.is_read_only(
-                            canonical_tool_name(use.name)) and not use.name.startswith('mcp__'))
-                    event = ToolEvent(use.tool_use_id, use.name, use.input, ToolPhase.END, result, status)
-                    outcomes[use.tool_use_id] = event
-                    turn.append(event)
-            hidden_tools.update(recovered_tool_failures(turn))
-            self._history_eval_cache = (hist_id, hist_len, results, hidden_tools, outcomes)
-        for m in history[max(0, start):end]:
-            if m.role == "user" and m.content:
-                if m.content.startswith("<context-summary>"):
-                    summary = m.content.partition("<context-summary>")[2].partition("</context-summary>")[0].strip()
-                    blocks.append(assistant_block(f"已恢复压缩后的上下文：\n{summary}"))
-                else:
-                    blocks.append(user_block(m.content))
-            elif m.role == "assistant":
-                if m.content:
-                    blocks.append(assistant_block(m.content))
-                if m.completion_report:
-                    from ..verification import completion_notice
-                    notice = completion_notice(m.completion_report)
-                    if notice:
-                        blocks.append(assistant_block(notice))
-                for tool_use in m.tool_uses:
-                    if tool_use.tool_use_id not in hidden_tools:
-                        outcome = outcomes[tool_use.tool_use_id]
-                        result = outcome.result
-                        state = failure_state(result.is_error, result.code, outcome.execution_status) if result else 'end'
-                        blocks.append(tool_line(tool_use.name, tool_use.input, width=self.size.width,
-                                                status={'end': 'ok', 'failed': 'error', 'notice': 'notice',
-                                                        'uncertain': 'uncertain'}[state] if result else ''))
-                        if result is not None:
-                            # 与实时路径一致：失败给一行原因，成功给结果摘要。历史里
-                            # 没存耗时与行数增减，只还原内容本身。
-                            blocks.append(tool_failure_notice(result, state) if result.is_error
-                                          else tool_result_summary(result))
-        return blocks
-
-    def action_scroll_page_up(self) -> None:
-        self.query_one("#log", Transcript).scroll_page_up(animate=False)
-
-    def action_scroll_page_down(self) -> None:
-        self.query_one("#log", Transcript).scroll_page_down(animate=False)
-
-    def action_load_earlier(self) -> None:
-        self._load_earlier()
-
-    def on_transcript_load_earlier_requested(self, event: Transcript.LoadEarlierRequested) -> None:
-        event.stop()
-        self._load_earlier()
-
-    def _load_earlier(self) -> None:
-        """Prepend the previous page, keeping the reader's place in the flow."""
-        if self.stream_task is not None:
-            return
-        if self._history_conversation is not self.conversation or self._history_start <= 0:
-            return
-        log = self.query_one("#log", Transcript)
-        previous = self._history_start
-        start = history_window_start(self.conversation.history, previous,
-                                     record_limit=HISTORY_PAGE_RECORDS)
-        if start >= previous:
-            return
-        # A page of history goes *above* the current first block, so mount each
-        # block before the current head (the streaming area's predecessor, or the
-        # streaming area itself when the transcript is otherwise empty). Only the
-        # records that are not on screen yet are built — re-rendering the visible
-        # page would double it.
-        head = log.query_one("#streaming", Static)
-        existing = log.query(".transcript-block")
-        if existing:
-            head = existing.first()
-        log.prepend_many(self._history_blocks(start, previous), before=head)
-        self._history_start = start
-        log.set_earlier_count(start)
 
     # ── 退出 ──────────────────────────────────────────────────
 
@@ -2266,141 +1555,6 @@ class CodePulseApp(SessionHost, App):
             task.cancel()
         self.memory_manager.clear(scope)
         self.query_one("#log", Transcript).write(assistant_block("已清空指定范围的长期记忆。"))
-
-    def _mcp_command(self, arguments: str) -> None:
-        log = self.query_one("#log", Transcript)
-        usage = (
-            "用法：\n"
-            "  /mcp                          查看已连接的服务器与工具\n"
-            "  /mcp add <名称> <命令> [参数...] [-e KEY=VALUE ...]\n"
-            "                                添加本地 stdio 服务器并立即连接\n"
-            "  /mcp add <名称> <http(s)://地址> [-H KEY=VALUE ...]\n"
-            "                                添加远程 HTTP 服务器并立即连接\n"
-            "  /mcp remove <名称>            断开并从配置移除\n"
-            "示例：/mcp add github npx -y @modelcontextprotocol/server-github -e GITHUB_TOKEN=xxx\n"
-            "注意：Server 会以你的身份在本机运行，只添加可信来源。"
-        )
-        parts = shlex.split(arguments, posix=False) if arguments else []
-        parts = [item.strip('"') for item in parts]
-        sub = parts[0] if parts else "list"
-
-        def report(lines: list[str]) -> None:
-            log.write(assistant_block("\n".join(lines)))
-
-        if sub in {"list", ""}:
-            lines = []
-            if self.mcp_manager is not None and self.mcp_manager.clients:
-                for name, client in sorted(self.mcp_manager.clients.items()):
-                    lines.append(f"● {name}（已连接，{len(client.tools)} 个工具）")
-                    for tool in client.tools:
-                        lines.append(f"    - {tool.name}" + ("（只读）" if tool.read_only else ""))
-            else:
-                lines.append("尚无已连接的 MCP 服务器。")
-            lines.append(f"配置文件：{Path(self.cwd) / '.codepulse.yaml'}")
-            lines.append(usage)
-            report(lines)
-            return
-
-        if sub == "add":
-            if len(parts) < 3:
-                report([usage])
-                return
-            name = parts[1]
-            if self.mcp_manager is not None and name in self.mcp_manager.clients:
-                report([f"服务器 {name} 已连接；如需更换请先 /mcp remove {name}。"])
-                return
-            env: dict[str, str] = {}
-            headers: dict[str, str] = {}
-            rest: list[str] = []
-            pending = None
-            for token in parts[2:]:
-                if pending == "env" and "=" in token:
-                    key, value = token.split("=", 1)
-                    env[key] = value
-                    pending = None
-                    continue
-                if pending == "header" and "=" in token:
-                    key, value = token.split("=", 1)
-                    headers[key] = value
-                    pending = None
-                    continue
-                if token in {"-e", "--env"}:
-                    pending = "env"
-                    continue
-                if token in {"-H", "--header"}:
-                    pending = "header"
-                    continue
-                rest.append(token)
-            if not rest:
-                report([usage])
-                return
-            target = rest[0]
-            if target.lower().startswith(("http://", "https://")):
-                definition: dict[str, Any] = {"type": "http", "url": target}
-                if headers:
-                    definition["headers"] = headers
-            else:
-                definition = {"type": "stdio", "command": target, "args": rest[1:]}
-                if env:
-                    definition["env"] = env
-            try:
-                upsert_mcp_server(self.cwd, name, definition)
-            except ValueError as exc:
-                report([f"写入配置失败：{exc}"])
-                return
-            config_path = Path(self.cwd) / ".codepulse.yaml"
-            log.write(assistant_block(f"[MCP] 已写入 {config_path}，正在连接 {name} …"))
-            if self.mcp_manager is None:
-                self.mcp_manager = MCPManager([])
-            manager = self.mcp_manager
-            servers = load_mcp_servers(self.cwd)
-            config = next((item for item in servers if item.name == name), None)
-            if config is None:
-                report([f"[MCP] 配置校验未通过（详见 stderr），已保留在文件中，重启后会重试。"])
-                return
-
-            async def connect_and_register() -> None:
-                tools = await manager.connect_one(config)
-                if not tools:
-                    report([f"[MCP] {name} 连接失败；配置已保留，重启 CodePulse 后会自动重试。"])
-                    return
-                for tool in tools:
-                    try:
-                        self.registry.register(tool)
-                    except ValueError:
-                        continue
-                    self.permission_engine.register_external_tool(tool.name, tool.read_only)
-                names = "、".join(tool.name for tool in tools)
-                report([f"[MCP] {name} 已连接，注册 {len(tools)} 个工具：{names}", "立即生效，无需重启。"])
-
-            task = asyncio.create_task(connect_and_register())
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-            return
-
-        if sub == "remove":
-            if len(parts) < 2:
-                report([usage])
-                return
-            name = parts[1]
-            removed_from_config = remove_mcp_server(self.cwd, name)
-            lines = []
-            if self.mcp_manager is not None and name in self.mcp_manager.clients:
-                for tool in self.mcp_manager.tools_of(name):
-                    if self.registry.get(tool.name) is not None:
-                        self.registry.disable(tool.name)
-                lines.append(f"[MCP] {name} 已断开，其 {len(self.mcp_manager.tools_of(name))} 个工具已停用。")
-                task = asyncio.create_task(self.mcp_manager.disconnect(name))
-                self._background_tasks.add(task)
-                task.add_done_callback(self._background_tasks.discard)
-            if removed_from_config:
-                lines.append(f"[MCP] 已从 {Path(self.cwd) / '.codepulse.yaml'} 移除 {name}。")
-            elif not lines:
-                lines.append(f"[MCP] 配置与连接中都没有 {name}。")
-            report(lines)
-            return
-
-        report([usage])
 
     def _handle_rewind(self, choice: tuple[int, str] | None) -> None:
         if choice is None:
@@ -2546,232 +1700,6 @@ class CodePulseApp(SessionHost, App):
         if len(self.screen_stack) > 1:
             return
         self.push_screen(HelpScreen(self.cmd_registry))
-
-    def action_open_capability(self) -> None:
-        """Ctrl+G：在输入框内打开性能挡位选择器（纯键盘）。"""
-        if self.stream_task is not None or self.compacting or len(self.screen_stack) > 1:
-            return
-        if self.model_menu.active:
-            # 两个弹层共用输入框上方的位置，先关模型面板再开挡位选择器。
-            self._close_model_menu()
-        self._hide_permission_strip()
-        self.completion.hide()
-        self._render_completion()
-        self.capability_menu.open(self.capability_mode)
-        self._render_capability()
-        self.query_one("#input", InputArea).focus()
-
-    def _handle_capability_key(self, event: events.Key) -> bool:
-        """选择器开着时独占按键：↑/↓ 移动、数字直选、Enter 确认、Esc 取消。"""
-        menu = self.capability_menu
-        if not menu.active:
-            return False
-        if event.key in {"up", "down"}:
-            menu.move(-1 if event.key == "up" else 1)
-            self._render_capability()
-            return True
-        if event.key == "enter":
-            self._commit_capability(menu.selected())
-            return True
-        if event.key in {"1", "2", "3"}:
-            menu.select(int(event.key) - 1)
-            self._commit_capability(menu.selected())
-            return True
-        if event.key == "escape":
-            menu.hide()
-            self._render_capability()
-            return True
-        if event.character and event.character.isprintable():
-            # 用户改主意要打字：收起选择器，字符照常进入输入框。
-            menu.hide()
-            self._render_capability()
-        return False
-
-    def _commit_capability(self, mode: str) -> None:
-        self.capability_menu.hide()
-        self._set_capability_mode(mode)
-        self.query_one("#input", InputArea).focus()
-
-    def _set_capability_mode(self, mode: str) -> None:
-        """切换性能挡位：写偏好 + 落盘 + 同步提示词与 token 预算 + 刷新可视化。"""
-        self.capability_mode = normalize_capability(mode)
-        self.preferences = replace(self.preferences, capability_mode=self.capability_mode)
-        self._save_preferences()
-        self._apply_capability_budget()
-        self._render_capability()
-        self._refresh_statusbar()
-
-    def _apply_capability_budget(self) -> None:
-        """把当前档位对应的单轮输出预算写进 provider（硬约束）。
-
-        快速档压到 1024、极致档放大到 8192；均匀档恢复 provider 出厂值，不覆盖。
-        与桌面端 desktop_loop 的口径一致——提示词是软约束，这里才是真正卡住篇幅。
-        """
-        provider = self.provider
-        if provider is None:
-            return
-        from ..capability import apply_output_budget
-        apply_output_budget(provider, self.capability_mode, base_budget=self._base_max_output_tokens)
-
-    def _capability_command(self, arguments: str) -> None:
-        """``/capability`` 落点：查看或切换性能挡位（与 Ctrl+G 选择器同一份状态）。"""
-        log = self.query_one("#log", Transcript)
-        requested = arguments.strip().lower()
-        if requested in {"next", "prev", "+", "-"}:
-            self._set_capability_mode(cycle_capability(self.capability_mode, -1 if requested in {"prev", "-"} else 1))
-            log.write(assistant_block(f"性能挡位已切换为「{capability_title(self.capability_mode)}」：{capability_description(self.capability_mode)}"))
-            return
-        if requested in VALID_CAPABILITIES:
-            self._set_capability_mode(requested)
-            log.write(assistant_block(f"性能挡位已切换为「{capability_title(requested)}」：{capability_description(requested)}"))
-            return
-        if requested:
-            log.write(error_block(f"未知挡位：{requested}。可选 fast / balanced / thorough，或 next / prev。"))
-            return
-        lines = [f"当前性能挡位：{capability_title(self.capability_mode)}"]
-        for title, key, description in CAPABILITY_MODES:
-            marker = "●" if key == self.capability_mode else "○"
-            lines.append(f"  {marker} {key:<9} {title}  {description}")
-        lines.append("用法：/capability fast|balanced|thorough|next|prev（或按 Ctrl+G 在输入框内选择）")
-        log.write(assistant_block("\n".join(lines)))
-
-    def _render_capability(self) -> None:
-        """刷新挡位选择器；当前档位由状态栏右侧的 ``⚡ 徽标`` 常驻显示。"""
-        try:
-            menu = self.query_one("#capability-menu", Static)
-        except Exception:  # 组件尚未挂载（早期测试）时静默跳过
-            return
-        menu.display = self.capability_menu.active
-        menu.update(capability_menu_view(self.capability_menu.cursor) if self.capability_menu.active else "")
-        self._refresh_statusbar()
-
-    # ── 模型切换（/model）──────────────────────────────────────
-
-    def open_model_picker(self) -> None:
-        """``/model`` 落点：在输入框上方打开模型选择面板（纯键盘）。"""
-        if self.stream_task is not None or self.compacting or len(self.screen_stack) > 1:
-            return
-        if not self.providers:
-            self.query_one("#log", Transcript).write(error_block(NO_PROVIDER_HINT))
-            return
-        # 三个弹层互斥：面板打开时收起补全与挡位选择器，避免叠在一起。
-        self._hide_permission_strip()
-        self.completion.hide()
-        self._render_completion()
-        self.capability_menu.hide()
-        self._render_capability()
-        self.model_menu.open(build_entries(self.providers), self.current_provider_index, MODEL_MENU_ROWS)
-        self._render_model_menu()
-        self.query_one("#input", InputArea).focus()
-
-    def _close_model_menu(self) -> None:
-        self.model_menu.hide()
-        self._render_model_menu()
-        self.query_one("#input", InputArea).focus()
-
-    def _handle_model_key(self, event: events.Key) -> bool:
-        """面板开着时独占按键：↑/↓ 选择、打字过滤、Enter 切换、Esc 取消。"""
-        menu = self.model_menu
-        if not menu.active:
-            return False
-        if event.key in {"up", "down"}:
-            menu.move(-1 if event.key == "up" else 1, MODEL_MENU_ROWS)
-        elif event.key == "enter":
-            entry = menu.selected()
-            self._close_model_menu()
-            if entry is not None:
-                self._request_model_switch(entry.index)
-            return True
-        elif event.key == "escape":
-            self._close_model_menu()
-            return True
-        elif event.key in {"backspace", "ctrl+h"}:
-            menu.backspace(MODEL_MENU_ROWS)
-        elif event.key == "ctrl+u":
-            menu.clear_query(MODEL_MENU_ROWS)
-        elif event.key == "tab":
-            # 面板里 Tab 没有可跳转的目标，吃掉它免得焦点跑到别处。
-            return True
-        elif event.character and event.character.isprintable():
-            menu.type_char(event.character, MODEL_MENU_ROWS)
-        else:
-            return False
-        self._render_model_menu()
-        return True
-
-    def _render_model_menu(self) -> None:
-        """刷新模型面板；收起时把高度也让出去（display:none）。"""
-        try:
-            widget = self.query_one("#model-menu", Static)
-        except Exception:  # 组件尚未挂载（早期测试）时静默跳过
-            return
-        widget.display = self.model_menu.active
-        widget.update(model_menu_view(self.model_menu, MODEL_MENU_ROWS) if self.model_menu.active else "")
-
-    def _model_command(self, arguments: str) -> None:
-        """``/model`` 落点：无参数开面板，带参数按序号或名称直接切换。"""
-        log = self.query_one("#log", Transcript)
-        if not self.providers:
-            log.write(error_block(NO_PROVIDER_HINT))
-            return
-        requested = arguments.strip()
-        if not requested:
-            self.open_model_picker()
-            return
-        hits = self._match_models(build_entries(self.providers), requested)
-        if not hits:
-            log.write(error_block(f"没有找到模型「{requested}」。输入 /model 打开选择面板查看全部模型。"))
-            return
-        if len(hits) > 1:
-            names = "、".join(f"{entry.model}（{entry.name}）" for entry in hits[:4])
-            log.write(error_block(f"「{requested}」匹配到多个模型：{names}。请输入更完整的名称或序号。"))
-            return
-        self._request_model_switch(hits[0].index)
-
-    @staticmethod
-    def _match_models(entries: list[ModelEntry], requested: str) -> list[ModelEntry]:
-        """按序号（1 起）或名称找模型；名称先精确匹配，再退回子串。"""
-        if requested.isdigit():
-            position = int(requested) - 1
-            return [entries[position]] if 0 <= position < len(entries) else []
-        needle = requested.casefold()
-        exact = [entry for entry in entries if needle in {entry.model.casefold(), entry.name.casefold()}]
-        if exact:
-            return exact
-        return [
-            entry for entry in entries
-            if needle in entry.model.casefold() or needle in entry.name.casefold()
-        ]
-
-    def _request_model_switch(self, index: int) -> None:
-        """切换前的必要提示：有对话历史时先确认，避免悄悄清空上下文。"""
-        log = self.query_one("#log", Transcript)
-        if index == self.current_provider_index and self.provider is not None:
-            config = self.providers[index]
-            log.write(assistant_block(f"当前已经在使用「{config.name} · {config.model}」，无需切换。"))
-            return
-        if self.conversation.history:
-            self.push_screen(
-                ConfirmScreen("切换模型会开启新会话并清空当前对话，是否继续？"),
-                lambda confirmed: self._apply_model_switch(index, clear_history=True) if confirmed else None,
-            )
-            return
-        self._apply_model_switch(index)
-
-    def _apply_model_switch(self, index: int, clear_history: bool = False) -> None:
-        """真正切换：写偏好 →（必要时）新会话 → 重建 provider → 回执。"""
-        if not 0 <= index < len(self.providers):
-            return
-        if clear_history:
-            self._clear_and_new_session()
-        self.preferences = replace(self.preferences, provider_index=index)
-        self._save_preferences()
-        self._setup_provider(index)
-        config = self.providers[index]
-        self.query_one("#log", Transcript).write(
-            model_switch_block(config.model, cleared=clear_history)
-        )
-        self.query_one("#input", InputArea).focus()
 
     # ── 状态栏与上下文占用 ─────────────────────────────────────
 

@@ -41,7 +41,8 @@ import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from codepulse import __version__
-from codepulse.agent import MAX_ITERATIONS, Agent, Event
+from codepulse.agent import Agent
+from codepulse.agent.contracts import CANCELLED_NOTICE, CoreSessionService, ERROR_NOTICE, Event, MAX_ITERATIONS
 # 能力模式（性能挡位）的档位定义、提示词约束与 token 预算收敛在 codepulse.capability，
 # 终端版与桌面端共用同一份，避免两端漂移。这里保留同名导出，历史导入路径继续可用。
 from codepulse.capability import (
@@ -714,17 +715,17 @@ class TurnRunner:
                     or getattr(self, "session_id", "")
                 )
                 with with_cwd(active_cwd), background_scope(self.project, _bg_session_id):
-                    stream = controller.run(self.agent) if controller is not None else self.agent.run(self.conversation)
+                    service = CoreSessionService(self.agent, self.conversation)
+                    self.core_service = service
+                    stream = controller.run(self.agent) if controller is not None else service.run_turn(mode=None)
                     async for event in stream:
                         messages.put(events.ModelEvent(event))
             except asyncio.CancelledError:
                 if self.conversation.history and self.conversation.history[-1].role == "user":
-                    from codepulse.agent import CANCELLED_NOTICE
                     self.conversation.add_assistant(CANCELLED_NOTICE)
                 messages.put(events.Cancelled())
             except Exception as exc:
                 if self.conversation.history and self.conversation.history[-1].role == "user":
-                    from codepulse.agent import ERROR_NOTICE
                     self.conversation.add_assistant(ERROR_NOTICE, turn_status='failed',
                                                     turn_error=f'{type(exc).__name__}: {exc}')
                 messages.put(events.Failure(f"{type(exc).__name__}: {exc}"))

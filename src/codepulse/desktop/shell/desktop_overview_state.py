@@ -25,8 +25,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal
 
-from codepulse.agent.plan import PlanDoc, PlanStore
-from codepulse.agent_events import ToolEvent, ToolPhase
+from codepulse.agent.contracts import PlanDoc, PlanStore, ToolEvent, ToolPhase
 from codepulse.desktop.workspace.desktop_workspace_data import (
     git_uncommitted_changes,
     session_changes,

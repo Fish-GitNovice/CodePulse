@@ -87,3 +87,46 @@ def test_bash_executes_normally_under_os_sandbox(tmp_path):
     out = asyncio.run(reg.execute("run", {"command": f'"{sys.executable}" -c "print(42)"'}))
     assert not out.is_error
     assert json.loads(out.content)["stdout"].strip() == "42"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CreateRestrictedToken test")
+def test_windows_restricted_token_strips_privileges_and_runs_dev_tools(tmp_path, monkeypatch):
+    caps = os_sandbox.os_sandbox_capabilities()
+    assert caps["restricted_token"] is True
+
+    monkeypatch.setenv(os_sandbox.OS_SANDBOX_ENV, "job_only")
+    assert os_sandbox.restricted_token_enabled() is False
+    monkeypatch.delenv(os_sandbox.OS_SANDBOX_ENV, raising=False)
+    assert os_sandbox.restricted_token_enabled() is True
+
+    priv = asyncio.run(run_process(argv=["whoami", "/priv"], cwd=str(tmp_path), timeout=5.0, output_limit=8192))
+    assert priv.exit_code == 0
+    out_text = priv.stdout.decode("utf-8", errors="replace")
+    assert "SeChangeNotifyPrivilege" in out_text
+    assert "SeDebugPrivilege" not in out_text
+    assert "SeImpersonatePrivilege" not in out_text
+
+    py_res = asyncio.run(
+        run_process(
+            argv=[sys.executable, "-c", "import sys; print(sys.stdin.read().strip().upper())"],
+            cwd=str(tmp_path),
+            stdin=b"hello sandbox\n",
+            timeout=5.0,
+            output_limit=4096,
+        )
+    )
+    assert py_res.exit_code == 0
+    assert py_res.stdout.decode("utf-8", errors="replace").strip() == "HELLO SANDBOX"
+
+    sh_res = asyncio.run(
+        run_process(
+            command='powershell -NoProfile -Command "Write-Output ok-ps" ; git --version',
+            cwd=str(tmp_path),
+            timeout=10.0,
+            output_limit=4096,
+        )
+    )
+    assert sh_res.exit_code == 0
+    sh_text = sh_res.stdout.decode("utf-8", errors="replace")
+    assert "ok-ps" in sh_text
+    assert "git version" in sh_text

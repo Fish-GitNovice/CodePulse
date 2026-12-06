@@ -313,7 +313,7 @@ class RuntimeSetupController:
         registry = getattr(self._app, "live_registry", None)
         if provider is None or registry is None:
             return None
-        from codepulse.agent.agent_tool import SubAgentHost
+        from codepulse.agent.contracts import SubAgentHost
         from codepulse.llm import new_provider
         cfg = self._app.providers[min(max(self._app.provider_index, 0), len(self._app.providers) - 1)]
 

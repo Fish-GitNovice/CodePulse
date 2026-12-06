@@ -86,6 +86,14 @@ class WindowsRunJob:
         finally:
             self._kernel32.CloseHandle(ctypes.c_void_p(proc))
 
+    def assign_handle(self, proc_handle: int | None) -> bool:
+        if self._closed or not isinstance(proc_handle, int) or proc_handle <= 0:
+            return False
+        ok = bool(self._kernel32.AssignProcessToJobObject(ctypes.c_void_p(self.handle), ctypes.c_void_p(proc_handle)))
+        if ok:
+            self.assigned = True
+        return ok
+
     def terminate(self, exit_code: int = 1) -> bool:
         if self._closed:
             return False
@@ -278,6 +286,14 @@ def wrap_posix_command(
     return argv
 
 
+def restricted_token_enabled() -> bool:
+    """Return whether Windows CreateRestrictedToken privilege stripping is enabled."""
+    if not _is_nt() or not sandbox_enabled():
+        return False
+    raw = os.environ.get(OS_SANDBOX_ENV, "").strip().lower()
+    return raw not in {"job_only", "job-only"}
+
+
 def os_sandbox_capabilities() -> dict[str, Any]:
     """Report active kernel/OS sandbox capabilities for diagnostics."""
     if _is_nt():
@@ -285,7 +301,12 @@ def os_sandbox_capabilities() -> dict[str, Any]:
         ok = job is not None
         if job is not None:
             job.close()
-        return {"platform": "windows", "enabled": sandbox_enabled(), "job_object": ok}
+        return {
+            "platform": "windows",
+            "enabled": sandbox_enabled(),
+            "job_object": ok,
+            "restricted_token": restricted_token_enabled(),
+        }
     if sys.platform.startswith("linux"):
         bwrap = _bwrap_available() if sandbox_enabled() else None
         return {"platform": "linux", "enabled": sandbox_enabled(), "bwrap": bool(bwrap)}
@@ -293,3 +314,429 @@ def os_sandbox_capabilities() -> dict[str, Any]:
         sb = Path("/usr/bin/sandbox-exec").is_file()
         return {"platform": "darwin", "enabled": sandbox_enabled(), "sandbox_exec": sb}
     return {"platform": sys.platform, "enabled": sandbox_enabled()}
+
+
+# Default local admin/power SIDs disabled into SE_GROUP_USE_FOR_DENY_ONLY on Windows
+# while keeping Python, PowerShell, and Git able to initialize CRT & Winsock cleanly.
+_DEFAULT_DENY_SIDS: tuple[str, ...] = (
+    "S-1-5-32-544",  # BUILTIN\Administrators
+    "S-1-5-32-547",  # BUILTIN\Power Users
+    "S-1-5-114",     # NT AUTHORITY\Local account and member of Administrators group
+)
+_TOKEN_ACCESS = 0x00EB  # DUPLICATE | QUERY | ADJUST_PRIVILEGES | ADJUST_GROUPS | ASSIGN_PRIMARY
+_DISABLE_MAX_PRIVILEGE = 0x1
+_SANDBOX_INERT = 0x2
+_CREATE_SUSPENDED = 0x00000004
+_CREATE_UNICODE_ENVIRONMENT = 0x00000400
+_CREATE_NO_WINDOW = 0x08000000
+_STARTF_USESTDHANDLES = 0x00000100
+_HANDLE_FLAG_INHERIT = 0x00000001
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_RW = 0x00000003
+_OPEN_EXISTING = 3
+_INFINITE = 0xFFFFFFFF
+_ERROR_INVALID_PARAMETER = 87
+
+
+def create_restricted_token() -> tuple[int, Any, Any, Any] | None:
+    """Create a privilege-stripped restricted primary token for child processes.
+
+    Returns ``(token_handle, kernel32, advapi32, CloseTokenHook)`` or ``None``
+    when the current environment disables restricted tokens or cannot mint one.
+    """
+    if not restricted_token_enabled():
+        return None
+    try:
+        from ctypes import wintypes
+
+        kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+
+        class _SID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("Sid", wintypes.LPVOID), ("Attributes", wintypes.DWORD)]
+
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = ()
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+        advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+        advapi32.ConvertStringSidToSidW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID))
+        advapi32.LocalFree.restype = wintypes.HLOCAL
+        advapi32.LocalFree.argtypes = (wintypes.HLOCAL,)
+        advapi32.CreateRestrictedToken.restype = wintypes.BOOL
+        advapi32.CreateRestrictedToken.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(_SID_AND_ATTRIBUTES),
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            ctypes.POINTER(wintypes.HANDLE),
+        )
+
+        current_token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), _TOKEN_ACCESS, ctypes.byref(current_token)):
+            return None
+
+        sid_ptrs: list[Any] = []
+        deny_sids = (_SID_AND_ATTRIBUTES * len(_DEFAULT_DENY_SIDS))()
+        try:
+            count = 0
+            for sid_str in _DEFAULT_DENY_SIDS:
+                ptr = wintypes.LPVOID()
+                if advapi32.ConvertStringSidToSidW(sid_str, ctypes.byref(ptr)) and ptr:
+                    sid_ptrs.append(ptr)
+                    deny_sids[count].Sid = ptr
+                    deny_sids[count].Attributes = 0
+                    count += 1
+            restricted = wintypes.HANDLE()
+            ok = advapi32.CreateRestrictedToken(
+                current_token,
+                _DISABLE_MAX_PRIVILEGE | _SANDBOX_INERT,
+                count,
+                deny_sids if count else None,
+                0,
+                None,
+                0,
+                None,
+                ctypes.byref(restricted),
+            )
+            if not ok or not restricted.value:
+                return None
+            return int(restricted.value), kernel32, advapi32, None
+        finally:
+            kernel32.CloseHandle(current_token)
+            for ptr in sid_ptrs:
+                advapi32.LocalFree(ptr)
+    except (OSError, AttributeError, TypeError):
+        return None
+
+
+class _RestrictedWindowsTransport:
+    """Minimal asyncio SubprocessTransport-compatible wrapper for restricted Win32 children."""
+
+    def __init__(self, pid: int, proc_handle: int, kernel32: Any, run_job: WindowsRunJob | None) -> None:
+        self._pid = pid
+        self._proc_handle = proc_handle
+        self._kernel32 = kernel32
+        self._run_job = run_job
+        self._returncode: int | None = None
+        self._closed = False
+        self._wait_finished = False
+
+    def get_pid(self) -> int:
+        return self._pid
+
+    def get_returncode(self) -> int | None:
+        return self._returncode
+
+    def get_pipe_transport(self, _fd: int) -> Any:
+        return None
+
+    def kill(self) -> None:
+        if self._run_job is not None and self._run_job.assigned:
+            self._run_job.terminate(1)
+        elif not self._wait_finished and self._proc_handle:
+            self._kernel32.TerminateProcess(ctypes.c_void_p(self._proc_handle), 1)
+
+    def _finish_wait(self, returncode: int) -> None:
+        self._returncode = returncode
+        self._wait_finished = True
+        if self._closed:
+            self._close_handle()
+
+    def _close_handle(self) -> None:
+        if self._proc_handle:
+            self._kernel32.CloseHandle(ctypes.c_void_p(self._proc_handle))
+            self._proc_handle = 0
+
+    def close(self) -> None:
+        self._closed = True
+        if self._wait_finished:
+            self._close_handle()
+
+
+def _format_win_env_block(env: dict[str, str] | None) -> Any:
+    if env is None:
+        return None
+    pairs = "".join(f"{k}={v}\0" for k, v in env.items()) + ("\0" if env else "\0\0")
+    return ctypes.create_unicode_buffer(pairs)
+
+
+def spawn_restricted_windows(
+    loop: Any,
+    protocol_factory: Any,
+    *,
+    command: str | None = None,
+    argv: list[str] | None = None,
+    executable: str | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    stdin: bytes | None = None,
+    run_job: WindowsRunJob | None = None,
+) -> tuple[_RestrictedWindowsTransport, Any] | None:
+    """Spawn a Windows child under CreateRestrictedToken + suspended Job assignment.
+
+    Returns ``None`` if a restricted token cannot be created so the caller can
+    fall back cleanly to standard ``loop.subprocess_*`` + Job assignment. Raises
+    ``OSError`` when the target binary or working directory itself fails to start.
+    """
+    token_bundle = create_restricted_token()
+    if token_bundle is None:
+        return None
+    token_handle, kernel32, advapi32, _ = token_bundle
+
+    import msvcrt
+    import threading
+    from ctypes import wintypes
+
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", wintypes.LPVOID),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(wintypes.BYTE)),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    kernel32.CreatePipe.restype = wintypes.BOOL
+    kernel32.CreatePipe.argtypes = (
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        wintypes.DWORD,
+    )
+    kernel32.SetHandleInformation.restype = wintypes.BOOL
+    kernel32.SetHandleInformation.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(_SECURITY_ATTRIBUTES), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, ctypes.c_uint)
+
+    advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+    advapi32.CreateProcessAsUserW.argtypes = (
+        wintypes.HANDLE,
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    )
+
+    if command is not None:
+        source_env = env if env is not None else os.environ
+        comspec = (
+            executable
+            or source_env.get("ComSpec")
+            or source_env.get("COMSPEC")
+            or os.environ.get("ComSpec")
+            or os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+        )
+        app_name: str | None = comspec if os.path.isabs(comspec) else None
+        cmd_prefix = f'"{comspec}"' if (" " in comspec and not comspec.startswith('"')) else comspec
+        cmd_line = f'{cmd_prefix} /c "{command}"'
+    else:
+        assert argv is not None
+        app_name = executable
+        cmd_line = subprocess.list2cmdline([str(arg) for arg in argv])
+
+    sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+    r_out, w_out = wintypes.HANDLE(), wintypes.HANDLE()
+    r_err, w_err = wintypes.HANDLE(), wintypes.HANDLE()
+    r_in, w_in = wintypes.HANDLE(), wintypes.HANDLE()
+    nul_handle = wintypes.HANDLE()
+    spawn_ok = False
+
+    def _safe_close_handle(handle: Any) -> None:
+        val = int(handle.value) if hasattr(handle, "value") else int(handle or 0)
+        if val and val != -1:
+            kernel32.CloseHandle(ctypes.c_void_p(val))
+
+    try:
+        if not kernel32.CreatePipe(ctypes.byref(r_out), ctypes.byref(w_out), ctypes.byref(sa), 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel32.CreatePipe(ctypes.byref(r_err), ctypes.byref(w_err), ctypes.byref(sa), 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        kernel32.SetHandleInformation(r_out, _HANDLE_FLAG_INHERIT, 0)
+        kernel32.SetHandleInformation(r_err, _HANDLE_FLAG_INHERIT, 0)
+
+        if stdin is not None:
+            if not kernel32.CreatePipe(ctypes.byref(r_in), ctypes.byref(w_in), ctypes.byref(sa), 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            kernel32.SetHandleInformation(w_in, _HANDLE_FLAG_INHERIT, 0)
+            stdin_child = r_in
+        else:
+            nul_raw = kernel32.CreateFileW(
+                "NUL", _GENERIC_READ, _FILE_SHARE_RW, ctypes.byref(sa), _OPEN_EXISTING, 0, None
+            )
+            nul_handle = wintypes.HANDLE(nul_raw)
+            stdin_child = nul_handle
+
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        si.dwFlags = _STARTF_USESTDHANDLES
+        si.hStdInput = stdin_child
+        si.hStdOutput = w_out
+        si.hStdError = w_err
+        pi = _PROCESS_INFORMATION()
+
+        cmd_buf = ctypes.create_unicode_buffer(cmd_line)
+        env_buf = _format_win_env_block(env)
+        flags = _CREATE_NO_WINDOW | _CREATE_UNICODE_ENVIRONMENT | _CREATE_SUSPENDED
+        cwd_arg = str(cwd) if cwd is not None else None
+
+        ok = advapi32.CreateProcessAsUserW(
+            ctypes.c_void_p(token_handle),
+            app_name,
+            cmd_buf,
+            None,
+            None,
+            True,
+            flags,
+            env_buf,
+            cwd_arg,
+            ctypes.byref(si),
+            ctypes.byref(pi),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            if err == _ERROR_INVALID_PARAMETER:
+                return None
+            raise ctypes.WinError(err)
+
+        spawn_ok = True
+        # Close child-side handle copies in the parent immediately so pipe EOF fires cleanly.
+        _safe_close_handle(w_out)
+        _safe_close_handle(w_err)
+        _safe_close_handle(r_in)
+        _safe_close_handle(nul_handle)
+
+        proc_handle = int(pi.hProcess)
+        thread_handle = int(pi.hThread)
+        if run_job is not None:
+            run_job.assign_handle(proc_handle)
+        kernel32.ResumeThread(ctypes.c_void_p(thread_handle))
+        kernel32.CloseHandle(ctypes.c_void_p(thread_handle))
+
+        protocol = protocol_factory()
+        transport = _RestrictedWindowsTransport(int(pi.dwProcessId), proc_handle, kernel32, run_job)
+        protocol.connection_made(transport)
+
+        if stdin is not None and w_in.value:
+            in_fd = msvcrt.open_osfhandle(int(w_in.value), os.O_WRONLY)
+            stdin_bytes = bytes(stdin)
+
+            def _write_stdin() -> None:
+                try:
+                    view = memoryview(stdin_bytes)
+                    offset = 0
+                    while offset < len(view):
+                        offset += os.write(in_fd, view[offset:])
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(in_fd)
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_write_stdin, daemon=True, name="codepulse-sandbox-stdin").start()
+        elif w_in.value:
+            _safe_close_handle(w_in)
+
+        def _call_loop(fn: Any, *args: Any) -> None:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(fn, *args)
+            except RuntimeError:
+                pass
+
+        def _pump_pipe(fd_num: int, raw_handle: Any) -> None:
+            os_fd = msvcrt.open_osfhandle(int(raw_handle.value), os.O_RDONLY)
+            err_seen: BaseException | None = None
+            try:
+                while True:
+                    chunk = os.read(os_fd, 65536)
+                    if not chunk:
+                        break
+                    _call_loop(protocol.pipe_data_received, fd_num, chunk)
+            except OSError as exc:
+                err_seen = exc
+            finally:
+                try:
+                    os.close(os_fd)
+                except OSError:
+                    pass
+                _call_loop(protocol.pipe_connection_lost, fd_num, err_seen)
+
+        def _wait_process() -> None:
+            try:
+                kernel32.WaitForSingleObject(ctypes.c_void_p(proc_handle), _INFINITE)
+                rc = wintypes.DWORD(1)
+                kernel32.GetExitCodeProcess(ctypes.c_void_p(proc_handle), ctypes.byref(rc))
+                exit_code = int(rc.value)
+            except OSError:
+                exit_code = 1
+
+            def _notify_exit() -> None:
+                transport._finish_wait(exit_code)
+                protocol.process_exited()
+
+            _call_loop(_notify_exit)
+
+        threading.Thread(target=_pump_pipe, args=(1, r_out), daemon=True, name="codepulse-sandbox-stdout").start()
+        threading.Thread(target=_pump_pipe, args=(2, r_err), daemon=True, name="codepulse-sandbox-stderr").start()
+        threading.Thread(target=_wait_process, daemon=True, name="codepulse-sandbox-wait").start()
+        return transport, protocol
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(token_handle))
+        if not spawn_ok:
+            for handle in (r_out, w_out, r_err, w_err, r_in, w_in, nul_handle):
+                _safe_close_handle(handle)

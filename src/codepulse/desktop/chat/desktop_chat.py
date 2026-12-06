@@ -1299,32 +1299,46 @@ class ChatMessage(CodeCardMixin, QWidget):
             footer_min_w = (max(self.footer.minimumSizeHint().width(), self.footer.sizeHint().width())
                             if footer_visible else 0)
             limit = min(available, max(user_limit, footer_min_w))
-            width = (limit if self._generating else
-                     max(40, natural_text_width(self.body) + padding))
+            natural_w = 0 if self._generating else natural_text_width(self.body)
+            width = limit if self._generating else max(40, natural_w + padding)
+            other_column_min = 0
             if self.activity is not None:
-                width = max(width, self._activity_width() + column_margins.left() + column_margins.right())
+                act_w = self._activity_width() + column_margins.left() + column_margins.right()
+                width = max(width, act_w)
+                other_column_min = max(other_column_min, act_w)
                 if self.activity.has_reasoning():
                     width = limit
+                    other_column_min = limit
             if self.summary_card is not None:
-                width = max(width, self.summary_card.sizeHint().width())
+                card_w = self.summary_card.sizeHint().width()
+                width = max(width, card_w)
+                other_column_min = max(other_column_min, card_w)
             for button in self._code_buttons:
                 if not button.isHidden():
-                    width = max(width, button.sizeHint().width() + 60 + padding)
+                    btn_w = button.sizeHint().width() + 60 + padding
+                    width = max(width, btn_w)
+                    other_column_min = max(other_column_min, btn_w)
             # 页脚常驻日期后可能比短消息本身更宽。页脚只决定列的可用宽度，
             # 不能把用户气泡一起撑大，否则短句两侧会留下不对称的空白。
             content_width = width
+            file_strip_min = 0
             if self.file_strip is not None and self.file_cards:
                 # 文件标签嵌在用户气泡顶部，按气泡可用宽度流式换行并自然撑开气泡。
                 bubble_max = max(user_limit, min(available, 420))
                 _, strip_inner_w = self._plan_file_rows(max(1, bubble_max - padding))
-                content_width = max(content_width, strip_inner_w + padding)
+                file_strip_min = strip_inner_w + padding
+                content_width = max(content_width, file_strip_min)
                 width = max(width, content_width)
             if self.image_strip is not None:
                 count = len(self.image_thumbnails)
-                width = max(width, count * ImageThumbnail.SIZE + max(0, count - 1) * 8
-                            + column_margins.left() + column_margins.right())
+                img_w = (count * ImageThumbnail.SIZE + max(0, count - 1) * 8
+                         + column_margins.left() + column_margins.right())
+                width = max(width, img_w)
+                other_column_min = max(other_column_min, img_w)
             if not self.footer_slot.isHidden():
-                width = max(width, self.footer.sizeHint().width())
+                ftr_w = self.footer.sizeHint().width()
+                width = max(width, ftr_w)
+                other_column_min = max(other_column_min, ftr_w)
             effective_limit = (max(limit, min(available, 420))
                                if (self.file_strip is not None and self.file_cards) else limit)
             width = min(effective_limit, width)
@@ -1348,6 +1362,19 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.body._last_reflow_width = None
         if self.body.lineWrapColumnOrWidth() != wrap_width:
             self.body.setLineWrapColumnOrWidth(wrap_width)
+        # 折行后按实际最长行收紧用户气泡，避免行尾容不下下一个字/词而留下额外右侧留白。
+        if (self.role == "user" and self.user_bubble is not None
+                and not self._generating and not doc.isEmpty()
+                and natural_w > wrap_width):
+            fitted_wrap = max(1, min(wrap_width, math.ceil(doc.idealWidth())))
+            if fitted_wrap < wrap_width:
+                fitted_bubble = min(bubble_width, max(40, file_strip_min, fitted_wrap + padding))
+                if fitted_bubble < bubble_width:
+                    bubble_width = fitted_bubble
+                    wrap_width = max(1, bubble_width - padding)
+                    if self.body.lineWrapColumnOrWidth() != wrap_width:
+                        self.body.setLineWrapColumnOrWidth(wrap_width)
+                    width = min(effective_limit, max(bubble_width, other_column_min))
         if not live_resize and self.body._last_reflow_width != wrap_width:
             self.body._last_reflow_width = wrap_width
             reflow_tables(doc, wrap_width, self.body.font())

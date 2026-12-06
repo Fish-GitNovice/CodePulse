@@ -17,7 +17,7 @@ from types import MethodType
 
 from PySide6.QtCore import QSignalBlocker
 
-from codepulse.agent import ToolPhase
+from codepulse.agent.contracts import ToolPhase
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.shell.desktop_loop import TurnRunner
 from codepulse.desktop.chat.desktop_session_cache import history_version, session_key

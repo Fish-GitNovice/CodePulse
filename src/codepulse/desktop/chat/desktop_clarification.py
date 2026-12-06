@@ -21,8 +21,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from codepulse.agent.decision import Clarification
-from codepulse.agent.pending_question import pending_choice
+from codepulse.agent.contracts import Clarification, pending_choice
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_ui import ui_font

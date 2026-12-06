@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence, cast
 
 from . import __version__, sessions
-from .agent import Agent, Event, PlanMode
+from .agent import Agent, CoreSessionService, Event, PlanMode
 from .agent.agent_tool import SubAgentHost
 from .config import ConfigError, ProviderConfig, load_effective
 from .conversation import Conversation
@@ -153,6 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="附带本地图片文件（可重复指定，支持 png/jpg/webp/gif，单张不超过 5 MiB）",
+    )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="以标准输入/输出 JSONL 守护进程模式运行（Core Agent 无头协议服务）",
     )
     return parser
 
@@ -387,11 +392,11 @@ async def run_headless_async(
 
         async def consume_events() -> None:
             nonlocal outcome, error, input_tokens, output_tokens
-            stream: Any = (
-                controller.run(agent, mode=mode)
-                if controller is not None
-                else agent.run(conversation, mode=mode)
-            )
+            if controller is not None:
+                stream: Any = controller.run(agent, mode=mode)
+            else:
+                service = CoreSessionService(agent, conversation)
+                stream = service.run_turn(mode=mode)
             async with aclosing(stream):
                 async for event in stream:
                     if not isinstance(event, Event):
@@ -500,6 +505,17 @@ async def run_headless_async(
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    try:
+        parsed_raw = build_parser().parse_args(raw)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+    if parsed_raw.daemon:
+        from .agent.headless_runtime import main as daemon_main
+
+        daemon_args = ["--cwd", parsed_raw.cwd, "--permission-mode", parsed_raw.permission_mode]
+        if parsed_raw.model:
+            daemon_args.extend(["--model", parsed_raw.model])
+        return daemon_main(daemon_args)
     try:
         options = parse_args(raw)
     except SystemExit as exc:
