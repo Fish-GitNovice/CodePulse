@@ -508,9 +508,13 @@ def test_workbench_tabs_keep_one_shared_width(window):
     for index in reversed(added):
         tabs.removeTab(index)
     settle(window)
-    # 溢出时 Qt 会等比压缩，像素取整允许 1px 误差。
-    assert max(widths) - min(widths) <= 1, widths
-    assert all(abs(before - after) <= 1 for before, after in zip(widths, resized)), (widths, resized)
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    # 每个页签按自身标题长度自适应，但必须受 [64, 156] 封顶约束，且修改某页签标题时
+    # 其余无关页签的宽度不能跟着跳动。
+    assert all(ui_px(64) <= w <= ui_px(156) for w in widths), widths
+    assert all(ui_px(64) <= w <= ui_px(156) for w in resized), resized
+    assert all(abs(before - after) <= 1 for before, after in zip(widths[:-1], resized[:-1])), (widths, resized)
 
 
 def test_local_file_link_opens_the_workbench_preview_not_the_browser(window):

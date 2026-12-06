@@ -18,9 +18,8 @@ import time
 import httpx
 from mcp.server.fastmcp import FastMCP
 from codepulse.entities import resolve_places
+from codepulse.tool.weather import FORECAST_API as FORECAST_API, GEOCODING_API, WMO_CODES
 
-GEOCODING_API = "https://geocoding-api.open-meteo.com/v1/search"
-FORECAST_API = "https://api.open-meteo.com/v1/forecast"
 # MCPClient gives one tool call 30 seconds. Two connection plans with one
 # retry each stay below that budget even when both paths are slow.
 TIMEOUT = 6.0
@@ -60,17 +59,7 @@ def _get_json(url: str, params: dict) -> dict:
     raise RuntimeError(
         f"天气服务连接失败（直连和系统代理均已重试）：{last_exc}"
     ) from last_exc
-WMO_CODES = {
-    0: "晴", 1: "基本晴", 2: "多云", 3: "阴",
-    45: "雾", 48: "雾凇",
-    51: "小毛毛雨", 53: "毛毛雨", 55: "大毛毛雨",
-    61: "小雨", 63: "中雨", 65: "大雨",
-    66: "冻雨", 67: "强冻雨",
-    71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒",
-    80: "阵雨", 81: "强阵雨", 82: "暴雨",
-    85: "小阵雪", 86: "大阵雪",
-    95: "雷阵雨", 96: "雷阵雨伴冰雹", 99: "强雷阵雨伴冰雹",
-}
+
 
 mcp = FastMCP("codepulse-weather")
 

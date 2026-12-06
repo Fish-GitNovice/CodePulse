@@ -3,15 +3,77 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from ..compact.token import request_overhead
+from ..compact.token import estimate_request, request_overhead
 from ..conversation import Conversation
-from ..llm import Request, ToolCallComplete, ToolResultBlock, ToolUseBlock
+from ..llm import Message, Request, ToolCallComplete, ToolResultBlock, ToolUseBlock
 from ..permission import FILE_TOOLS, PermissionEngine
 from ..tool import Result
 from .events import ToolPhase
-from .types import CANCELLED_NOTICE, MAX_ITERATIONS_NOTICE, Event, _Response, _SYNTHETIC_TEXTS
+from .types import CANCELLED_NOTICE, MAX_ITERATIONS_NOTICE, Event, PlanMode, _Response, _SYNTHETIC_TEXTS
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ..llm.output import OutputContract
+    from .budget import TurnBudget
+    from .progress import ToolProgress
+
+DEFAULT_ESTIMATE_REQUEST = estimate_request
+_T = TypeVar("_T")
+
+
+def pkg_symbol(name: str, fallback: _T) -> _T:
+    """Resolve package-level override in :mod:`codepulse.agent` (used by tests/monkeypatches)."""
+    pkg = sys.modules.get("codepulse.agent")
+    if pkg is not None and name in pkg.__dict__:
+        return cast(_T, pkg.__dict__[name])
+    return fallback
+
+
+@dataclass
+class _TurnRunState:
+    """Turn-scoped mutable state shared across Agent._run() phase helpers."""
+
+    conv: Conversation
+    mode: PlanMode
+    budget: TurnBudget
+    completion: Any
+    turn_contract: OutputContract | None
+    progress: ToolProgress
+    turn_started: float
+    unknown_rounds: int = 0
+    rejected_clarifications: int = 0
+    stalled: bool = False
+    termination_reason: str = ""
+    outcome: str = "failed"
+    total_retries: int = 0
+    auto_compaction_failed: bool = False
+    skip_emergency_compaction: bool = False
+    auto_compaction_transient: bool = False
+    active_response: _Response | None = None
+    response_saved: bool = False
+    pending_calls: list[ToolCallComplete] = field(default_factory=list)
+    completed_results: list[ToolResultBlock] = field(default_factory=list)
+    cached_image_key: tuple[tuple[tuple[int, int], ...], Path] | None = None
+    cached_attached_images: list[dict[str, str]] = field(default_factory=list)
+    environment: Any = None
+    journal_started: bool = False
+    lease: Any = None
+    image_gen_ready_cache: bool | None = None
+    request: Request | None = None
+    tool_defs: list[dict[str, Any]] = field(default_factory=list)
+    active_block: str = ""
+    full_input: int = 0
+    output_budget: int = 0
+    safety: int = 0
+    pending_tools: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    compact_messages: list[Message] = field(default_factory=list)
+    reuse_budget: bool = True
+    continue_loop: bool = False
+    finished: bool = False
 
 
 def save_assistant_turn(

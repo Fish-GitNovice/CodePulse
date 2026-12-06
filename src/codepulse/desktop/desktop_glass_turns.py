@@ -1,0 +1,451 @@
+"""Turn submission, prompt gate, team runtime panel, and cancellation mixin for :class:`SilverDesktopApp`."""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QHBoxLayout, QListWidget, QVBoxLayout
+
+from codepulse import history as prompt_history
+from codepulse.conversation import Conversation
+from codepulse.desktop import desktop_events as events
+from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
+from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme.desktop_typography import text_font
+from codepulse.glass import GlassDialog, button, label
+from codepulse.hook import Event as HookEvent
+
+TEAM_POLL_SECONDS = 0.5
+TEAM_STOP_TIMEOUT = 15.0
+
+
+class _GlassTurnsMixin:
+    """Turn dispatch, prompt hooks gate, team orchestration view, and stop controls."""
+
+    def send(self):
+        prompt = self.input.toPlainText().strip()
+        if self._document_imports.pending_paths():
+            self._set_status("正在读取附件，请等待文档读取完成后发送…")
+            return
+        if self._input_locked:
+            self._set_status("正在执行 Skill，请稍候…")
+            return
+        if prompt.startswith("/"):
+            self.input.clear()
+            self._input_changed()
+            self._dispatch_command(prompt)
+            return
+        if self.busy:
+            if prompt or self._attached_files or self._attached_images:
+                self._dispatch_busy_prompt(prompt)
+            return
+        if not prompt and not self._attached_files and not self._attached_images:
+            return
+        draft = self.input.toPlainText()
+        if not prompt:
+            prompt = "请查看我添加的图片或文件。"
+        self.input.clear()
+        self._input_changed()
+        self._submit(prompt, draft=draft)
+
+    def _retry_failed_reply(self, message):
+        if (self.busy or self._input_locked or self._editing_message is not None
+                or not self.transcript.messages or self.transcript.messages[-1] is not message
+                or not hasattr(message, 'failure_card')
+                or message.failure_card.retry_button.isHidden()):
+            return
+        self._resume_failed_turn()
+
+    def _resume_failed_turn(self):
+        history = self.conversation.history
+        last = history[-1] if history else None
+        if last is not None and last.role == 'assistant' and (last.turn_status == 'failed' or last.turn_error):
+            self.conversation.replace_messages(history[:-1])
+        self._set_chat_mode(True)
+        self._start_message('assistant')
+        self._launch_turn()
+
+    def _submit(self, prompt: str, draft: str = "", *, include_attachments=True, extra_context: str = ""):
+        if self.busy or not prompt:
+            return
+        monitor = self._model_config_watch
+        if monitor is not None:
+            monitor.check_now()
+        from codepulse.desktop.chat.desktop_clarification import close_question
+        close_question(self)
+        events = self._prompt_gate_events()
+        if events:
+            self._hold_prompt_for_gate(
+                prompt, events, draft, include_attachments=include_attachments, extra_context=extra_context,
+            )
+            return
+        self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
+
+    def _prompt_gate_events(self) -> tuple[HookEvent, ...]:
+        events: list[HookEvent] = []
+        if not self._session_hooks_started and self._has_hook_rules(HookEvent.SESSION_START):
+            events.append(HookEvent.SESSION_START)
+        if self._has_hook_rules(HookEvent.USER_PROMPT_SUBMIT):
+            events.append(HookEvent.USER_PROMPT_SUBMIT)
+        return tuple(events)
+
+    def _hold_prompt_for_gate(self, prompt: str, events: tuple[HookEvent, ...], draft: str, *,
+                              include_attachments=True, extra_context: str = "") -> None:
+        self._pending_prompt = (prompt, draft, include_attachments, extra_context)
+        self.busy = True
+        self._turn_started = time.monotonic()
+        self.send_button.setEnabled(False)
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_turn_state_sync()
+        if HookEvent.USER_PROMPT_SUBMIT in events:
+            self._set_status("正在检查提示词策略…")
+        if HookEvent.SESSION_START in events:
+            self._session_hooks_started = True
+        self.session_runs.start_gate(prompt, events, draft)
+
+    async def _run_prompt_gate(self, prompt: str, events: tuple[HookEvent, ...]):
+        for event in events:
+            extra = {"prompt": prompt} if event is HookEvent.USER_PROMPT_SUBMIT else {}
+            result = await self._dispatch_hook(event, **extra)
+            if event is HookEvent.USER_PROMPT_SUBMIT and result.blocked:
+                return result
+        return None
+
+    def _finish_prompt_gate(self, blocked) -> None:
+        pending = self._pending_prompt
+        run = self.session_runs.current()
+        staged = run.gate.get('staged_message') if run is not None and run.gate else None
+        self.session_runs.finished()
+        self._pending_prompt = None
+        self.busy = False
+        self._input_changed()
+        if pending is None or blocked is not None:
+            overview = getattr(self, "overview_store", None)
+            if overview is not None:
+                overview.on_turn_state_sync()
+        if pending is None:
+            return
+        prompt, draft, include_attachments, *rest = pending
+        extra_context = rest[0] if rest else ""
+        if staged is not None:
+            if blocked is not None:
+                staged.kind = 'held'
+                self._pending_prompt_queue.appendleft(staged)
+                self._sync_pending_messages()
+                self._notice(blocked.blocked_result(), error=True)
+                return
+            files, images = self._attached_files, self._attached_images
+            self._attached_files, self._attached_images = dict(staged.files), dict(staged.images)
+            try:
+                self._begin_turn(prompt)
+            finally:
+                self._attached_files, self._attached_images = files, images
+                self._refresh_attachments()
+            return
+        if blocked is not None:
+            self._set_status("")
+            if draft:
+                self.input.setPlainText(draft)
+                self._input_changed()
+            self._notice(blocked.blocked_result(), error=True)
+            return
+        self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
+
+    def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = ""):
+        self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, prompt)
+        self.input.history = self.prompt_history
+        if changed:
+            self._enqueue_persist(prompt_history.save, self.project / ".codepulse", list(self.prompt_history))
+        file_context = json.dumps(
+            [{"path": path, "content": content} for path, content in self._attached_files.items()],
+            ensure_ascii=False,
+        ) if include_attachments and self._attached_files else ""
+        context_parts = []
+        if self.goal_text:
+            context_parts.append("用户设定的长期任务目标：\n" + self.goal_text)
+        if file_context:
+            context_parts.append("用户添加的文件：\n" + file_context)
+        if extra_context:
+            context_parts.append(extra_context)
+        self._turn_attachment_context = "\n\n".join(context_parts)
+        editing_fork = self._editing_message is not None
+        if editing_fork:
+            index = self._editing_message.history_index
+            original_context = self.conversation.history[index].attachment_context
+            if original_context:
+                extra = self._turn_attachment_context
+                self._turn_attachment_context = original_context + (
+                    "\n\n" + extra if extra and extra not in original_context else ""
+                )
+            self.conversation = Conversation.from_messages(self.conversation.history[:index])
+            self._reset_session_resources()
+            self.session_id = None
+            self._cancel_message_edit(restore=False)
+            self._render_conversation()
+        if self.session_id is None:
+            self.session_id = self.context_runtime.session_id
+        if not any(message.role == "user" for message in self.conversation.history):
+            self._set_chat_title(prompt)
+        answering_input = (
+            not editing_fork
+            and (
+                self._turn_outcome == 'needs_input'
+                or (bool(self.conversation.history)
+                    and self.conversation.history[-1].role == 'assistant'
+                    and self.conversation.history[-1].turn_status == 'needs_input')
+            )
+        )
+        previous_assistant = (
+            next((m for m in reversed(self.transcript.messages) if m.role == 'assistant'), None)
+            if answering_input else None
+        )
+        resuming_head = ((previous_assistant.turn_head or previous_assistant)
+                         if previous_assistant is not None else None)
+        if include_attachments and self._attached_images:
+            resolved_images = self._resolve_images_dict(self._attached_images)
+            if resolved_images is None:
+                return
+            submitted_images = list(resolved_images.values())
+        else:
+            submitted_images = []
+        self.session_controller.submit_user(prompt, images=submitted_images,
+                                            attachment_context=self._turn_attachment_context, defer_checkpoint=True)
+        self._set_chat_mode(True)
+        sent = self.conversation.history[-1]
+        row = self._start_message("user", prompt, created_at=sent.created_at,
+                                  history_index=len(self.conversation.history) - 1,
+                                  suppress_footer=answering_input,
+                                  clarification_reply=answering_input)
+        row.set_images(sent.images)
+        row.set_files(extract_attached_file_paths(sent.attachment_context))
+        if include_attachments:
+            self._attached_files.clear()
+            self._attached_images.clear()
+            self._refresh_attachments()
+        if resuming_head is not None:
+            self._start_message("assistant", supersede=False, continuation=True, turn_head=resuming_head)
+            self._launch_turn(resuming_head=resuming_head)
+        else:
+            self._start_message("assistant")
+            self._launch_turn()
+
+    def _launch_turn(self, *, resuming_head=None):
+        self.session_controller.prepare_turn()
+        self._turn_provider_config = self._effective_provider_config(self.providers[self.provider_index])
+        self.busy = True
+        self._keep_animating()
+        self.transcript.set_busy(True)
+        self._cancel_requested.clear()
+        prior_elapsed = (resuming_head.activity.elapsed
+                         if resuming_head is not None and resuming_head.activity is not None else 0)
+        self._turn_started = time.monotonic() - prior_elapsed
+        self._steering_segments.clear()
+        self._steering_rows.clear()
+        self._steering_cut.clear()
+        self._stage("正在连接模型")
+        self._turn_outcome = ''
+        self._last_error = ""
+        self._stopped = False
+        if resuming_head is not None and resuming_head.activity is not None:
+            resuming_head.activity.resume_from_input(self._turn_started)
+        self.transcript.start_activity(self._turn_started, continuation=resuming_head is not None)
+        self._input_changed()
+        self._set_status("")
+        overview = getattr(self, "overview_store", None)
+        if overview is not None:
+            overview.on_turn_started()
+        self.session_runs.start()
+
+    def _queue_team_message(self, text):
+        if not text:
+            return
+        self._pending_team_messages.append(text)
+        self._flush_team_messages()
+
+    def _flush_team_messages(self):
+        if self.busy or self._turn_outcome == 'needs_input' or not self._pending_team_messages:
+            return
+        text = "\n".join(self._pending_team_messages)
+        self._pending_team_messages.clear()
+        self._resume_turn_for_team(text)
+
+    def _resume_turn_for_team(self, text):
+        self.session_id = self.session_id or self.context_runtime.session_id
+        self._set_chat_mode(True)
+        self.conversation.add_user(text)
+        self._start_message("assistant")
+        self._launch_turn()
+        self._stage_status("正在整理协作结果")
+        activity = self.transcript.activity()
+        activity.add_notice("已收到协作成员的结果，正在整理回复。")
+
+    def _show_teams(self):
+        existing = getattr(self, "teams_dialog", None)
+        if existing is not None:
+            existing.raise_()
+            existing.activateWindow()
+            return
+        manager = getattr(self, "team_manager", None)
+        if manager is None:
+            self._command_output("当前没有团队运行时。", True)
+            return
+        try:
+            dialog = GlassDialog(self)
+        except RuntimeError:
+            return
+        self.teams_dialog = dialog
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dialog.finished.connect(lambda _code=0: setattr(self, "teams_dialog", None))
+        dialog.setWindowTitle("CodePulse · 团队")
+        dialog.set_responsive_size(680, 470, scale_ui_px=False, min_floor_w=340, min_floor_h=280)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+        layout.addWidget(label("Agent Teams", font_size=20))
+        layout.addWidget(label("队员由模型通过 TeamCreate / SpawnTeammate 建立；这里只做查看与停止。", "muted"))
+        listing = QListWidget(dialog)
+        detail = ChatPlainTextEdit(dialog)
+        detail.setReadOnly(True)
+        detail.setFont(text_font(14, mono=True))
+        detail.setStyleSheet(
+            f"font-family:{typography.font_css(mono=True)};"
+            f" font-weight:{typography.font_weight(mono=True)}; font-size:14px;")
+        detail.setFixedHeight(170)
+        layout.addWidget(listing, 1)
+        layout.addWidget(detail)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(button("优雅退出", lambda: self._stop_team_member(listing, pairs, False)))
+        actions.addWidget(button("终止", lambda: self._stop_team_member(listing, pairs, True)))
+        actions.addWidget(button("关闭", dialog.accept, "newChat"))
+        layout.addLayout(actions)
+
+        pairs: list = []
+
+        def show_detail():
+            index = listing.currentRow()
+            if not pairs or index < 0 or index >= len(pairs):
+                detail.setPlainText("")
+                return
+            _team, member = pairs[index]
+            detail.setPlainText(
+                f"角色：{member.agent_type or 'general-purpose'}\n"
+                f"状态：{member.status}（{'运行中' if member.active else '空闲'}）\n"
+                f"后端：{member.backend_type}\n"
+                f"工作目录：{member.worktree_path or '共享项目目录'}\n"
+                f"分支：{member.branch or '-'}\n"
+                f"会话：{member.session_id or '-'}\n"
+                f"任务：{member.task_id or '-'}\n\n"
+                f"{(member.last_message or '（暂无消息）')[:1000]}"
+            )
+
+        def refresh():
+            current = listing.currentRow()
+            pairs.clear()
+            for team in manager.list():
+                for member in team.members.values():
+                    if member.name != "lead":
+                        pairs.append((team, member))
+            listing.blockSignals(True)
+            listing.clear()
+            for team, member in pairs:
+                activity = f" · {member.last_activity}" if member.last_activity else ""
+                listing.addItem(
+                    f"{team.name} / {member.name} · {member.status} · {member.tool_count} 次工具 · {member.tokens} tokens{activity}"
+                )
+            listing.blockSignals(False)
+            if pairs:
+                listing.setCurrentRow(min(max(current, 0), len(pairs) - 1))
+            else:
+                listing.addItem("当前没有队员；让 Agent 创建团队并派发任务。")
+                listing.setCurrentRow(0)
+            show_detail()
+
+        listing.currentRowChanged.connect(lambda _row: show_detail())
+        timer = QTimer(dialog)
+        timer.timeout.connect(refresh)
+        dialog.finished.connect(timer.stop)
+        dialog.destroyed.connect(timer.stop)
+        timer.start(int(TEAM_POLL_SECONDS * 1000))
+        refresh()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _stop_team_member(self, listing, pairs, force):
+        from codepulse.desktop import desktop_glass
+
+        index = listing.currentRow()
+        if not pairs or index < 0 or index >= len(pairs):
+            return
+        team, member = pairs[index]
+        manager = self.team_manager
+        runtime = getattr(self, "team_runtime", None)
+
+        async def stop():
+            if force and runtime is not None:
+                await runtime.stop_member(team, member)
+            else:
+                await manager.send(team.name, "lead", member.name, "请结束当前工作并退出", type="shutdown_request")
+
+        sink = self.messages.bind()
+
+        def worker():
+            try:
+                future = asyncio.run_coroutine_threadsafe(stop(), self.worker_loop())
+                future.result(timeout=TEAM_STOP_TIMEOUT)
+            except Exception as exc:
+                sink.put(events.CommandOutput(f"停止队员失败：{type(exc).__name__}: {exc}", True))
+
+        desktop_glass.threading.Thread(target=worker, name="team-stop", daemon=True).start()
+
+    def _signal_drain_wake(self):
+        with self._drain_wake_lock:
+            if self._drain_wake_pending:
+                return
+            self._drain_wake_pending = True
+        wake = getattr(self, "_queue_wake", None)
+        if wake is not None:
+            wake.wake.emit()
+
+    def _schedule_drain(self):
+        with self._drain_wake_lock:
+            self._drain_wake_pending = False
+        if self._closing:
+            return
+        timer = getattr(self, "_drain_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start(0)
+
+    def _show_permission(self, request, future, loop):
+        from codepulse.desktop.chat.desktop_approval import ApprovalQueue
+        if self._approvals is None:
+            self._approvals = ApprovalQueue(self)
+        self._approvals.add(request, future, loop)
+
+    def stop(self):
+        self._cancel_requested.set()
+        self._stopped = True
+        self._stage_status("正在停止")
+        run = self.session_runs.current()
+        if run is not None:
+            run.runner.cancel()
+        elif self.loop and self.task and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.task.cancel)
+        approvals = self._approvals
+        if approvals is not None:
+            approvals.cancel_all()
+
+    def _end_session_hooks_for_switch(self) -> None:
+        if self.session_runs.current() is not None or not self._session_hooks_started:
+            return
+        self._spawn_hook_chain((HookEvent.SESSION_END, self._hook_payload(HookEvent.SESSION_END)))
+
+    def new_chat(self, *, silent=False):
+        if not self.busy:
+            self._show_chat()
+        return self.conversation_view.new_chat(silent=silent)

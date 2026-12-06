@@ -1031,12 +1031,15 @@ def test_automation_cards_paint_visible_strong_border_when_unhovered():
                 for hovered in (False, True):
                     widget._hovered = hovered
                     image = widget.grab().toImage()
+                    dpr = image.devicePixelRatio() or 1.0
                     mid_x = image.width() // 2
                     mid_y = image.height() // 2
+                    right_x = min(image.width() - 1, int(widget.width() * dpr) - 1)
+                    bottom_y = min(image.height() - 1, int(widget.height() * dpr) - 1)
                     assert image.pixelColor(0, mid_y) == expected
-                    assert image.pixelColor(image.width() - 1, mid_y) == expected
+                    assert image.pixelColor(right_x, mid_y) == expected
                     assert image.pixelColor(mid_x, 0) == expected
-                    assert image.pixelColor(mid_x, image.height() - 1) == expected
+                    assert image.pixelColor(mid_x, bottom_y) == expected
             tmpl.deleteLater()
             card.deleteLater()
         app.processEvents()

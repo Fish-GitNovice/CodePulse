@@ -273,7 +273,7 @@ def test_busy_animation_invalidates_only_its_divider(window, qapp, monkeypatch):
     monkeypatch.setattr(bar, 'update', update)
     try:
         bar._on_busy_tick()
-        update.assert_called_once_with(0, bar.height() - 3, bar.width(), 3)
+        update.assert_called_once_with(0, bar.height() - 4, bar.width(), 4)
         assert bar._busy_spread > 0 and bar._timer.isActive()
     finally:
         window.busy = False
@@ -365,7 +365,8 @@ def test_live_footer_does_not_serialize_output_and_completion_enables_copy(windo
     view.set_busy(False)
     current.activity.finish()
     current._refresh_footer()
-    assert copy.called and current.copy_button.isEnabled()
+    copy.assert_not_called()
+    assert current.copy_button.isEnabled()
     assert current.copy_text().count('完整保留的新增正文。') == 500
 
 

@@ -10,6 +10,7 @@ from ..compact.token import estimate_request
 from ..llm import Message, ToolCallComplete
 from ..prompt import gather_environment
 from .events import Phase, ToolEvent, ToolPhase
+from .headless_runtime import CoreSessionService, HeadlessProtocolServer, event_to_dict
 from .protocol import CoreAgentProtocol, HostStatusSink, TurnEventSink
 from .runner import Agent
 from .types import (
@@ -57,8 +58,10 @@ __all__ = [
     "CANCELLED_NOTICE",
     "CLARIFICATION_REJECTIONS",
     "CoreAgentProtocol",
+    "CoreSessionService",
     "ERROR_NOTICE",
     "Event",
+    "HeadlessProtocolServer",
     "HostStatusSink",
     "LIMIT_NOTICE",
     "MAX_ITERATIONS",
@@ -94,6 +97,7 @@ __all__ = [
     "_truncation_exhausted",
     "deduplicate_results",
     "estimate_request",
+    "event_to_dict",
     "gather_environment",
     "max_iterations_notice",
 ]

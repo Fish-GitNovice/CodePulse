@@ -1,0 +1,722 @@
+"""Tool discovery, permission resolution, and execution mixin for :class:`codepulse.agent.runner.Agent`."""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import math
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+from ..compact.budget import safety_margin
+from ..compact.token import request_overhead
+from ..conversation import Conversation
+from ..hook import Event as HookEvent
+from ..llm import Request, ToolCallComplete
+from ..llm.tools import strict_schema, strip_optional_nulls
+from ..mutations import mutation_history
+from ..permission import FILE_TOOLS, PermissionDecision, PermissionRequest
+from ..permission.sandbox import call_grants
+from ..prompt import render_active_skills_block
+from ..tool import BaseTool, Result
+from .context import active_agent
+from .events import ToolEvent, ToolPhase
+from .runner_helpers import collect_outside_grants, pkg_symbol
+from .tool_loading import DISCOVERY_DEFINITION, DISCOVERY_NAME
+from .types import (
+    STEERING_INTERRUPT_GRACE,
+    STEERING_INTERRUPTED_NOTICE,
+    PlanMode,
+    _DIRECTIVE_SPOOF,
+    _TEAM_SIBLING_TOOLS,
+)
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ..compact import ContextManager
+    from ..execution import ExecutionJournal
+    from ..filehistory import FileHistory
+    from ..permission import PermissionEngine, PermissionPrompt
+    from ..prompt.scoped import ScopedInstructions
+    from ..skills import ActiveSkills
+    from ..tool import Registry
+    from .repair_guard import RepairGuard
+    from .steering import SteeringInbox
+    from .tool_loading import ToolLoading
+    from .types import ApprovalUpgrader
+
+
+class _AgentToolsMixin:
+    """Permission-gated tool execution, batching, discovery, and write verification."""
+
+    if TYPE_CHECKING:  # pragma: no cover
+        registry: Registry
+        permission_engine: PermissionEngine
+        active_skills: ActiveSkills | None
+        capability_denied_tools: frozenset[str]
+        provider: Any
+        _strict_schema_valid: dict[tuple[str, int], tuple[dict[str, Any], bool]]
+        _repair_guard: RepairGuard
+        _tool_loading: ToolLoading | None
+        _input_failures: dict[str, str]
+        cwd: str
+        _untrusted_directive_seen: bool
+        context_manager: ContextManager
+        _base_request_overhead: int
+        _mcp_warm_tasks: set[asyncio.Task[None]]
+        tool_filter: Callable[[str], bool] | None
+        dont_ask: bool
+        file_history: FileHistory | None
+        steering: SteeringInbox
+        _project_rules: ScopedInstructions
+        execution_journal: ExecutionJournal | None
+        execution_id: str
+        _uncertain_calls: set[str]
+        _browser_was_closed: bool
+        _recovered_results: dict[str, dict[str, Any]]
+        _execute_accepts_validate: tuple[Any, bool] | None
+        _nonzero_exit_runs: set[str]
+        _uncertain_browser_opens: set[str]
+        approval_upgrader: ApprovalUpgrader | None
+        permission_prompt: PermissionPrompt | None
+        max_parallel_tools: int
+        _steering_interrupted: list[str]
+
+        def _tool_allowed(self, name: str) -> bool: ...
+        def _discovery_allowed(self) -> bool: ...
+        async def _dispatch_hook(self, event: HookEvent, **kwargs: Any) -> Any: ...
+        def _tool_is_read_only(self, name: str) -> bool: ...
+        def _available_tool_definitions(self, mode: PlanMode) -> list[dict[str, Any]]: ...
+
+    def _clear_read_cache(self) -> None:
+        reader = self.registry.get("read")
+        clear = getattr(reader, "clear_read_cache", None)
+        if callable(clear):
+            clear()
+
+    def _image_generation_ready(self) -> bool:
+        tool = self.registry.get("generate_image")
+        checker = getattr(tool, "is_configured", None)
+        return bool(callable(checker) and checker())
+
+    def _outside_grants(self, tool_name: str, arguments: dict[str, Any]) -> frozenset[str]:
+        """引擎批准的项目外路径，作为一次性授权下发给工具层沙箱。"""
+        return collect_outside_grants(self.permission_engine, tool_name, arguments)
+
+    def _active_skill_block(self, *, frontend: bool = False, exposed: Collection[str] = (),
+                            graphics: bool = False, game: bool = False) -> str:
+        entries: Sequence[Any] = []
+        if self.active_skills is not None:
+            entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
+                       else self.active_skills.snapshot())
+        # Include the design guide from the very first website request. Keep
+        # it turn-local so a later unrelated question does not inherit it.
+        # 2D/网页游戏自动挂 game-2d；3D 场景额外挂 graphics。
+        wanted = (
+            ([('frontend', 'frontend')] if frontend else [])
+            + ([('game-2d', 'game-2d')] if game else [])
+            + ([('graphics', 'graphics')] if graphics else [])
+        )
+        if wanted and 'load_skill' in exposed:
+            loader = self.registry.get('load_skill')
+            reference = getattr(loader, 'task_reference', None)
+            candidates = list(entries)
+            for name, _label in wanted:
+                if not callable(reference):
+                    break
+                if any((entry.get('name') if isinstance(entry, dict) else entry[0]) == name
+                       for entry in candidates):
+                    continue
+                if not self.permission_engine.check('load_skill', {'name': name}).allowed:
+                    continue
+                candidate = reference(name)
+                if candidate is not None:
+                    candidates.append(candidate)
+            if len(candidates) > len(entries):
+                try:
+                    return render_active_skills_block(candidates)
+                except ValueError:
+                    # Explicitly active skills take priority over an
+                    # optional task guide when the injection budget is full.
+                    pass
+        return render_active_skills_block(entries)
+
+    async def _execute_one(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
+        """PreToolUse → 权限判定与执行 → PostToolUse，工具级的两个 Hook 点都在这里。
+
+        PreToolUse 在权限引擎之前派发：Hook 可以先于静态权限规则做基于参数的
+        细粒度判断，拦下之后连权限引擎都不必再问。
+
+        Hook 严格配对：只有派发过 PreToolUse 的调用才会派发 PostToolUse。被
+        allowed/denied 名单挡住的调用根本进不了 Hook 语义（也不经过权限引擎），
+        两个事件都不派发。
+        """
+        if call.tool_name in self.capability_denied_tools:
+            if call.tool_name == "review_ui":
+                return Result(
+                    "当前模型已声明图像输入能力，无需通过 review_ui 转交其他模型，请直接使用 read_image 亲自查看图片。",
+                    True,
+                    "review_ui_unnecessary",
+                )
+            return Result(
+                f"当前模型未声明图像输入能力，{call.tool_name} 未执行；请改用支持视觉的模型后重试。",
+                True,
+                "vision_unavailable",
+            )
+        if not self._tool_allowed(call.tool_name):
+            return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
+        tool = self.registry.get(call.tool_name)
+        schema = (tool.parameters if tool is not None else
+                  DISCOVERY_DEFINITION['input_schema'] if call.tool_name == DISCOVERY_NAME and self._discovery_allowed() else None)
+        if schema is not None and getattr(self.provider, 'strict_tools', False):
+            skey = (call.tool_name, id(schema))
+            cached_strict = self._strict_schema_valid.get(skey)
+            if cached_strict is not None and cached_strict[0] is schema:
+                is_strict = cached_strict[1]
+            else:
+                try:
+                    strict_schema(schema)
+                    is_strict = True
+                except ValueError:
+                    is_strict = False
+                self._strict_schema_valid[skey] = (schema, is_strict)
+            if is_strict:
+                call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
+        blocked = await self._dispatch_hook(HookEvent.PRE_TOOL_USE, tool_name=call.tool_name, tool_input=call.arguments)
+        if blocked.blocked:
+            result = Result(blocked.blocked_result(), True, "hook_blocked")
+        else:
+            precondition = (self._repair_guard.block(call.tool_name, call.arguments) if not self._tool_is_read_only(call.tool_name)
+                            and call.tool_name not in {'ask_user', 'update_plan'} else None)
+            result = precondition if precondition is not None else await self._execute_call(
+                call, mode, conv, approval_lock, on_state=on_state)
+        if (
+            not result.is_error
+            and self._tool_loading is not None
+            and (
+                call.tool_name in _TEAM_SIBLING_TOOLS
+                or (call.tool_name == "Agent" and bool(call.arguments.get("team_name")))
+            )
+        ):
+            for sibling in _TEAM_SIBLING_TOOLS:
+                if self.registry.get(sibling) is not None:
+                    self._tool_loading.loaded.add(sibling)
+        if call.tool_name == 'read' and not result.is_error and result.file_snapshot is not None:
+            self._repair_guard.observe(result.file_snapshot)
+        elif call.tool_name == 'read' and not result.is_error and isinstance(call.arguments.get('path'), str):
+            self._repair_guard.observe_preview(str((Path(self.cwd) / call.arguments['path']).resolve()), result.content)
+        elif call.tool_name == 'read' and result.code == 'file_not_found' and isinstance(call.arguments.get('path'), str):
+            self._repair_guard.observe_missing(str((Path(self.cwd) / call.arguments['path']).resolve()))
+        if call.tool_name == 'read' and isinstance(call.arguments.get('path'), str):
+            path = str((Path(self.cwd) / call.arguments['path']).resolve())
+            if result.is_error and result.code in {'decode_error', 'binary_file', 'csv_parse_error', 'document_read_error', 'non_numeric_column', 'size_limit'}:
+                self._input_failures[path] = result.code
+            elif not result.is_error and (result.file_snapshot is not None or call.arguments.get('count_rows') or call.arguments.get('stat')):
+                if (self._input_failures.get(path) not in {'non_numeric_column', 'size_limit'}
+                        or call.arguments.get('stat') or call.arguments.get('count_rows')):
+                    self._input_failures.pop(path, None)
+        if (not result.is_error and result.content
+                and (call.tool_name in {'read', 'search', 'run', 'web_fetch', 'web_search'}
+                     or call.tool_name.startswith('mcp__'))
+                and _DIRECTIVE_SPOOF.search(result.content)):
+            self._untrusted_directive_seen = True
+        if on_complete is not None:
+            # Persist completion before an auxiliary PostToolUse hook can wait
+            # or be cancelled; the tool itself has already returned its result.
+            on_complete(call, result)
+        await self._dispatch_hook(
+            HookEvent.POST_TOOL_USE,
+            tool_name=call.tool_name,
+            tool_input=call.arguments,
+            tool_result=result.content,
+            is_error=result.is_error,
+        )
+        return result
+
+    async def _execute_call(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
+        # 工具执行期间声明「谁在调用」：Agent 工具靠它拦下子 Agent 的嵌套调用。
+        with active_agent(cast(Any, self), conv):
+            return await self._execute_guarded(call, mode, approval_lock, on_state=on_state)
+
+    def _would_exceed_tool_budget(self, available: list[dict[str, Any]]) -> bool:
+        """Check whether newly selected tool schemas would exhaust the safe window."""
+        if self.context_manager is None or self._tool_loading is None:
+            return False
+        selected, directory = self._tool_loading.select(available)
+        tools_overhead = request_overhead(Request(tools=selected))
+        directory_overhead = math.ceil(len(directory.encode('utf-8')) / 3) if directory else 0
+        output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
+        safety = safety_margin(self.context_manager.context_window)
+        return (self._base_request_overhead + directory_overhead + tools_overhead + output_budget + safety
+                >= self.context_manager.context_window)
+
+    def _schedule_mcp_prewarm(self, discovered_names: set[str]) -> None:
+        """discover_tools 命中懒加载 MCP 工具时，在后台提前预热对应服务器。"""
+        if not discovered_names:
+            return
+        seen_servers: set[str] = set()
+        for name in sorted(discovered_names):
+            tool = self.registry.get(name)
+            if tool is None:
+                continue
+            ensure_warm = getattr(tool, 'ensure_warm', None)
+            if not callable(ensure_warm):
+                continue
+            config = getattr(tool, 'config', None)
+            server_name = str(getattr(config, 'name', '') or name)
+            if server_name in seen_servers:
+                continue
+            seen_servers.add(server_name)
+            warm_callable = cast(Callable[[], Awaitable[Any]], ensure_warm)
+
+            async def _warm(warm_fn: Callable[[], Awaitable[Any]] = warm_callable, srv: str = server_name) -> None:
+                try:
+                    await warm_fn()
+                except Exception:
+                    logging.getLogger(__name__).debug('Background MCP prewarm failed for %s', srv, exc_info=True)
+
+            task: asyncio.Task[None] = asyncio.create_task(_warm())
+            self._mcp_warm_tasks.add(task)
+            task.add_done_callback(self._mcp_warm_tasks.discard)
+
+    async def _cancel_mcp_warm_tasks(self) -> None:
+        if not self._mcp_warm_tasks:
+            return
+        pending = [task for task in list(self._mcp_warm_tasks) if not task.done()]
+        self._mcp_warm_tasks.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _execute_guarded(self, call: ToolCallComplete, mode: PlanMode, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
+        if call.error:
+            return Result(call.error, True, "invalid_arguments")
+        if call.tool_name == DISCOVERY_NAME and self._discovery_allowed():
+            assert self._tool_loading is not None
+            available = self._available_tool_definitions(mode)
+            prev_loaded = set(self._tool_loading.loaded)
+            prev_full = self._tool_loading.full
+            try:
+                result = self._tool_loading.discover(call.arguments, available)
+            except Exception:
+                self._tool_loading.loaded = prev_loaded
+                self._tool_loading.full = True
+                logging.getLogger(__name__).warning('Tool discovery failed; using authorized full set', exc_info=True)
+                result = Result('加载检索失败；下一轮恢复当前获准的完整工具集。', code='tool_loading_fallback')
+            if self._would_exceed_tool_budget(available):
+                self._tool_loading.loaded = prev_loaded
+                self._tool_loading.full = prev_full
+                return Result(
+                    '请求加载的工具定义将超出当前上下文安全预算，已保留原有工具集；'
+                    '请改用 discover_tools(names=[...]) 或 discover_tools(query=...) 仅加载当前步骤必需的少量工具。',
+                    True,
+                    'tool_budget_exceeded',
+                )
+            self._schedule_mcp_prewarm(self._tool_loading.loaded - prev_loaded)
+            return result
+        if self.registry.get(call.tool_name) is None:
+            return Result(f"工具未注册或已禁用：{call.tool_name}", True, "unknown_tool")
+        was_deferred = (
+            self._tool_loading is not None
+            and not self._tool_loading.full
+            and call.tool_name not in self._tool_loading.loaded
+        )
+        if self._tool_loading is not None:
+            self._tool_loading.loaded.add(call.tool_name)
+        invalid = self.registry.validate_arguments(call.tool_name, call.arguments)
+        if invalid is not None:
+            if was_deferred:
+                return Result(
+                    f"{invalid.content}（已为下一轮加载该工具完整 schema，请按上述字段定义重试）",
+                    True,
+                    invalid.code,
+                )
+            return invalid
+        if not self._tool_allowed(call.tool_name):
+            return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
+        if self.tool_filter is not None and not self.tool_filter(call.tool_name):
+            return Result("该工具在当前团队或协调模式中不可用", True, "tool_filtered")
+        if mode is PlanMode.PLAN and not self.registry.is_read_only(call.tool_name):
+            if self.permission_engine is None or self.permission_engine.check(call.tool_name, call.arguments).code != "plan_file":
+                return Result("规划模式只允许只读工具或写入 .codepulse/plans 规划文件；该操作未执行。", True, "plan_mode_blocked")
+        if self.permission_engine is not None:
+            decision = self.permission_engine.check(call.tool_name, call.arguments)
+            if decision.effect == "deny":
+                return Result(f"权限拒绝：{decision.reason}", True, decision.code)
+            if decision.effect == "ask":
+                # Suppressing questions cannot turn missing consent into a grant.
+                answer = "deny" if self.dont_ask else await self._resolve_ask(call, decision, approval_lock, on_state=on_state)
+                if answer == "unavailable":
+                    return Result(f"权限需要确认，但当前界面无法询问：{decision.reason}", True, "permission_denied")
+                if answer == "allow_always":
+                    try:
+                        self.permission_engine.allow_always(call.tool_name, call.arguments)
+                    except (OSError, ValueError) as exc:
+                        return Result(f"无法保存永久授权，本次操作未执行；可改选本次允许。{exc}", True, "permission_persist_error")
+                elif answer == "allow_session":
+                    self.permission_engine.allow_for_session(call.tool_name, call.arguments)
+                elif answer == "allow_once":
+                    self.permission_engine.allow_once(call.tool_name, call.arguments)
+                else:
+                    return Result(f"用户拒绝了权限请求：{decision.reason}", True, "permission_denied")
+            with call_grants(self._outside_grants(call.tool_name, call.arguments)), mutation_history(self.file_history):
+                return await self._execute_with_project_rules(call)
+        with mutation_history(self.file_history):
+            return await self._execute_with_project_rules(call)
+
+    async def _execute_with_project_rules(self, call: ToolCallComplete) -> Result:
+        if self.steering.pending:
+            return Result('用户有新的补充要求，此步骤尚未执行；先处理新消息再决定操作。',
+                          True, 'user_steering_pending')
+        path = call.arguments.get('path')
+        if call.tool_name in FILE_TOOLS and isinstance(path, str) and path.strip():
+            try:
+                entry = await asyncio.to_thread(self._project_rules.load, path)
+            except (OSError, ValueError, RuntimeError, UnicodeError) as exc:
+                return Result(f'无法检查适用项目规范，操作未执行：{exc}', True, 'project_instructions_unavailable')
+            unseen = self._project_rules.observe(entry)
+            if unseen and not self.registry.is_read_only(call.tool_name):
+                return Result('已加载目标目录的项目规范，本次修改尚未执行。请先核对下一次请求中的适用目录规范，再提交修改。',
+                              True, 'project_instructions_required')
+        from ..execution import encoded, mutation_uncertain
+        import hashlib
+        journal = self.execution_journal
+        fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
+        browser_open = call.tool_name == 'browser' and call.arguments.get('action') == 'open'
+        browser_close = (call.tool_name == 'browser' and call.arguments.get('action') == 'close'
+                         and not call.arguments.get('page_id'))
+        idempotent = call.tool_name == 'start_preview' or browser_close
+        if fingerprint in self._uncertain_calls and not idempotent:
+            return Result('此前相同操作的结果尚未确认，未再次提交；请先核对实际状态。', True, 'recovery_required')
+        if journal is not None and self.execution_id:
+            await asyncio.to_thread(journal.intent, self.execution_id, call,
+                                    self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__'))
+        # Preview URLs belong to this process; after restart the old port may
+        # be gone. Starting this idempotent local service must probe again.
+        cached = (None if idempotent or (browser_open and self._browser_was_closed)
+                  else self._recovered_results.get(fingerprint))
+        if cached is not None:
+            result = Result(**cached)
+            if call.tool_name in {'write', 'edit'}:
+                # A durable receipt is evidence of the old effect, not consent
+                # to overwrite a file changed since that receipt.
+                try:
+                    def matches_recovery() -> bool:
+                        file_tool = self.registry.get(call.tool_name)
+                        if not isinstance(file_tool, BaseTool):
+                            return False
+                        current = file_tool.path(call.arguments['path']).read_bytes()
+                        digest = (result.verification or {}).get('sha256')
+                        return bool(hashlib.sha256(current).hexdigest() == digest if digest else
+                                    current == call.arguments['content'].encode('utf-8') if call.tool_name == 'write'
+                                    else False)
+                    matches = await asyncio.to_thread(matches_recovery)
+                except (OSError, ValueError, UnicodeError):
+                    matches = False
+                if not matches:
+                    result = Result('先前操作已完成，但当前文件与旧结果不一致；未覆盖或重放。'
+                                    '请先读取当前文件，依据用户目标和已有授权决定后续修改。',
+                                    True, 'local_state_changed')
+        else:
+            # Catch only tool execution: journal/permission/checkpoint failures
+            # must still surface, and cancellation must drain the whole batch.
+            try:
+                execute_fn = self.registry.execute
+                cached_exec = self._execute_accepts_validate
+                if cached_exec is not None and cached_exec[0] == execute_fn:
+                    accepts_validate = cached_exec[1]
+                else:
+                    try:
+                        sig = inspect.signature(execute_fn)
+                        accepts_validate = 'validate' in sig.parameters or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_validate = False
+                    self._execute_accepts_validate = (execute_fn, accepts_validate)
+                if accepts_validate:
+                    result = await execute_fn(call.tool_name, call.arguments, validate=False)
+                else:
+                    result = await execute_fn(call.tool_name, call.arguments)
+                if not isinstance(result, Result):
+                    raise TypeError('Tool did not return Result')
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logging.getLogger(__name__).warning('tool %s failed unexpectedly', call.tool_name, exc_info=True)
+                result = Result(f'工具内部异常（{type(exc).__name__}），未能取得完整结果；'
+                                '请先核对执行状态，再决定是否重试。', True, 'internal_error')
+        if cached is None and not result.is_error and call.tool_name in {'write', 'edit'}:
+            write_tool = self.registry.get(call.tool_name)
+
+            def check_write() -> dict[str, str]:
+                if write_tool is None:
+                    raise RuntimeError(f"工具 {call.tool_name} 不在注册表中，无法读回核验")
+                path = cast(BaseTool, write_tool).path(call.arguments['path'])
+                content = path.read_bytes()
+                if call.tool_name == 'write':
+                    passed = content == call.arguments['content'].encode('utf-8')
+                    detail = '落盘全文与提交内容一致'
+                else:
+                    decoded = content.decode('utf-8')
+
+                    def _present(target: str) -> bool:
+                        return target in decoded or (
+                            '\r\n' in decoded and '\r\n' not in target
+                            and target.replace('\n', '\r\n') in decoded
+                        )
+
+                    edits_arg = call.arguments.get('edits')
+                    if isinstance(edits_arg, list) and edits_arg:
+                        passed = all(
+                            isinstance(item, dict)
+                            and isinstance(item.get('new_string'), str)
+                            and _present(item['new_string'])
+                            for item in edits_arg
+                        )
+                        detail = f'落盘内容包含全部 {len(edits_arg)} 处目标替换文本'
+                    else:
+                        passed = _present(call.arguments['new_string'])
+                        detail = '落盘内容包含目标替换文本'
+                return {'status': 'passed' if passed else 'failed', 'path': str(path),
+                        'sha256': hashlib.sha256(content).hexdigest(), 'scope': 'written_content',
+                        'detail': detail}
+            try:
+                verification = await asyncio.to_thread(check_write)
+                result.verification = verification
+                if verification['status'] == 'failed':
+                    result.is_error, result.code = True, 'verification_failed'
+                else:
+                    detail = verification.pop('detail', '') or (
+                        '落盘全文与提交内容一致' if call.tool_name == 'write'
+                        else '落盘内容包含目标替换文本'
+                    )
+                    result.content += f'\n程序已读回核验：{detail}。这不代表内容正确性、排版或功能测试已通过。'
+                    # A verified local file edit alters the workspace state, so
+                    # re-running a previously failing test/command is a fresh check.
+                    self._uncertain_calls.difference_update(self._nonzero_exit_runs)
+                    self._nonzero_exit_runs.clear()
+            except (OSError, ValueError, UnicodeError, KeyError) as exc:
+                result = Result(f'写入后的文件核验失败：{exc}', True, 'verification_failed')
+        if journal is not None and self.execution_id:
+            await asyncio.to_thread(journal.complete, self.execution_id, call, result)
+        if mutation_uncertain(result, self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__')):
+            self._uncertain_calls.add(fingerprint)
+            if browser_open:
+                self._uncertain_browser_opens.add(fingerprint)
+            elif call.tool_name == 'run' and result.code == 'nonzero_exit':
+                self._nonzero_exit_runs.add(fingerprint)
+        if (browser_close and not result.is_error
+                and (result.verification or {}).get('scope') == 'browser_closed'):
+            # A confirmed full close reconciles opening pages, never a click,
+            # submission, download, or another external side effect.
+            self._uncertain_calls.difference_update(self._uncertain_browser_opens)
+            self._uncertain_browser_opens.clear()
+            self._uncertain_calls.discard(fingerprint)
+            self._browser_was_closed = True
+        return result
+
+    async def _resolve_ask(self, call: ToolCallComplete, decision: PermissionDecision, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> str:
+        """把 Ask 决策变成具体答复。
+
+        ``approval_lock`` 由只读并发批次传入：一次 gather 里可能有多个调用同时
+        需要确认，不串行化就会同时弹好几个框，用户的答复落到哪一个上完全看运气。
+        """
+        request = self.permission_engine.request(call.tool_name, call.arguments, decision)
+        async def ask() -> str:
+            if on_state is not None:
+                on_state(call, 'awaiting_approval')
+            answer = await self._ask(request, call.tool_name)
+            if on_state is not None:
+                on_state(call, 'approved' if answer in ('allow_once', 'allow_session', 'allow_always') else 'denied')
+            return answer
+        if approval_lock is None:
+            return await ask()
+        async with approval_lock:
+            # A preceding approval in this batch may have granted the session.
+            current = self.permission_engine.check(call.tool_name, call.arguments)
+            if current.effect != "ask":
+                return "allow_once" if current.effect == "allow" else "deny"
+            return await ask()
+
+    async def _ask(self, request: PermissionRequest, tool_name: str) -> str:
+        """走升级回调或本 Agent 的审批通道；返回 allow_once / allow_session / allow_always / deny。
+
+        子 Agent 的升级回调优先——它把请求转给父界面，并可以标注「来自哪个子
+        Agent」；没有回调（或回调不处理）时退回本 Agent 自己的审批通道。
+        """
+        if self.approval_upgrader is not None:
+            answer, handled = await self.approval_upgrader(request)
+            if handled:
+                return answer
+        if self.permission_prompt is None:
+            return "unavailable"
+        await self._dispatch_hook(HookEvent.NOTIFICATION, kind="approval", detail=tool_name)
+        return await self.permission_prompt(request)
+
+    async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, audit: Callable[..., None] | None = None, timings: dict[str, tuple[float, float | None]] | None = None) -> AsyncGenerator[tuple[ToolCallComplete, Result | ToolEvent | None], None]:
+        """按只读连续批次并发执行，写操作和命令保持串行。"""
+        completed_ids: set[str] = set()
+        completed_results: dict[str, Result] = {}
+        def complete(call: ToolCallComplete, result: Result) -> None:
+            if call.tool_id not in completed_ids:
+                completed_ids.add(call.tool_id)
+                completed_results[call.tool_id] = result
+                if on_complete is not None:
+                    on_complete(call, result)
+
+        if len(calls) > 1 and any(call.tool_name == 'ask_user' for call in calls):
+            for call in calls:
+                yield call, None
+                result = Result('追问必须单独提交；本批所有操作均未执行。', True, 'clarification_isolation')
+                complete(call, result)
+                yield call, result
+            return
+        # 并发批次里的审批必须串行：一次 gather 里可能有多个调用同时要确认，
+        # 不串行就会同时弹好几个框，用户的答复落到哪一个上全看谁先到。
+        approval_lock = asyncio.Lock()
+        index = 0
+        while index < len(calls):
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError()
+            parallel = self.registry.is_read_only(calls[index].tool_name)
+            end = index + 1
+            if parallel:
+                while end < len(calls) and self.registry.is_read_only(calls[end].tool_name):
+                    end += 1
+            batch = calls[index:end]
+            # A queue also carries approval states while a single mutating
+            # tool waits. Batch boundaries still serialize writes and commands.
+            queue: asyncio.Queue[tuple[ToolCallComplete, Result | ToolEvent | BaseException | None]] = asyncio.Queue()
+            pending = iter(batch)
+            queued_at = time.perf_counter()
+
+            def state(call: ToolCallComplete, status: str) -> None:
+                queue.put_nowait((call, ToolEvent(call.tool_id, call.tool_name, call.arguments,
+                                                  ToolPhase.REQUESTED, approval_status=status)))
+                if audit is not None:
+                    audit('tool_approval', tool_id=call.tool_id, tool_name=call.tool_name, status=status)
+
+            async def worker() -> None:
+                for call in pending:
+                    started = time.perf_counter()
+                    mono_started = time.monotonic()
+                    if timings is not None:
+                        timings[call.tool_id] = (mono_started, None)
+                    queue.put_nowait((call, None))
+                    try:
+                        result = await self._execute_one(call, mode, conv, approval_lock,
+                                                         on_complete=complete, on_state=state)
+                        complete(call, result)
+                        run_ms = round((time.perf_counter() - started) * 1000, 3)
+                        if timings is not None:
+                            timings[call.tool_id] = (mono_started, run_ms)
+                        if audit is not None:
+                            audit('tool_timing', tool_id=call.tool_id, tool_name=call.tool_name,
+                                  queue_ms=round((started - queued_at) * 1000, 3),
+                                  run_ms=run_ms)
+                        queue.put_nowait((call, result))
+                        running = asyncio.current_task()
+                        if running is not None and running.cancelling():
+                            queue.put_nowait((call, asyncio.CancelledError()))
+                            return
+                    except (asyncio.CancelledError, Exception) as exc:
+                        queue.put_nowait((call, exc))
+                        return
+
+            workers = [asyncio.create_task(worker()) for _ in range(min(self.max_parallel_tools, len(batch)))]
+            remaining = len(batch)
+            started_ids: set[str] = set()
+            yielded_end_ids: set[str] = set()
+            interrupted = False
+            steer_deadline = 0.0
+            loop = asyncio.get_running_loop()
+            steer_event = asyncio.Event()
+            self.steering.subscribe_waiter(loop, steer_event)
+            try:
+                while remaining:
+                    # 同一条口径：判断在取事件之前每一拍都做，不能只写进超时分支——
+                    # 工具不断上报状态时 `queue.get()` 立即返回，超时分支就永远轮不到。
+                    if self.steering.pending:
+                        if not steer_deadline:
+                            steer_deadline = time.monotonic() + pkg_symbol('STEERING_INTERRUPT_GRACE', STEERING_INTERRUPT_GRACE)
+                        elif time.monotonic() >= steer_deadline:
+                            interrupted = True
+                            break
+                    else:
+                        steer_deadline = 0.0
+                    try:
+                        call, queued_result = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        if steer_deadline:
+                            try:
+                                call, queued_result = await asyncio.wait_for(
+                                    queue.get(), max(0.0, steer_deadline - time.monotonic()))
+                            except TimeoutError:
+                                continue
+                        else:
+                            steer_event.clear()
+                            if self.steering.pending:
+                                continue
+                            wait_get = asyncio.create_task(queue.get())
+                            wait_steer = asyncio.create_task(steer_event.wait())
+                            try:
+                                done_tasks, _ = await asyncio.wait(
+                                    (wait_get, wait_steer),
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if wait_get in done_tasks:
+                                    call, queued_result = wait_get.result()
+                                else:
+                                    wait_get.cancel()
+                                    await asyncio.gather(wait_get, return_exceptions=True)
+                                    continue
+                            finally:
+                                if not wait_steer.done():
+                                    wait_steer.cancel()
+                                    await asyncio.gather(wait_steer, return_exceptions=True)
+                                if not wait_get.done():
+                                    wait_get.cancel()
+                                    await asyncio.gather(wait_get, return_exceptions=True)
+                    if isinstance(queued_result, BaseException):
+                        raise queued_result
+                    if queued_result is None:
+                        started_ids.add(call.tool_id)
+                    if isinstance(queued_result, Result):
+                        remaining -= 1
+                        yielded_end_ids.add(call.tool_id)
+                    yield call, queued_result
+                consumer = asyncio.current_task()
+                if consumer is not None and consumer.cancelling():
+                    raise asyncio.CancelledError()
+            finally:
+                self.steering.unsubscribe_waiter(loop, steer_event)
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+            if interrupted:
+                # 中止必须留痕：结果逐个补齐（历史里 tool_use 与 tool_result 仍然
+                # 成对），模型下一条请求就能看到"哪一步被补充打断、可能留下半成品"，
+                # 而不是看到一条凭空消失的步骤。
+                self._steering_interrupted.extend(call.tool_name for call in calls[index:]
+                                                  if call.tool_id in started_ids)
+                for pending_call in calls[index:]:
+                    if pending_call.tool_id in completed_ids:
+                        if pending_call.tool_id not in yielded_end_ids:
+                            yield pending_call, completed_results[pending_call.tool_id]
+                        continue
+                    if pending_call.tool_id not in started_ids:
+                        # 还没轮到它：界面补一条 START，否则中止提示会挂空行上。
+                        yield pending_call, None
+                    result = Result(STEERING_INTERRUPTED_NOTICE, True, 'user_steering_interrupted')
+                    complete(pending_call, result)
+                    yield pending_call, result
+                if audit is not None:
+                    audit('steering_interrupt', tool_ids=[call.tool_id for call in calls[index:]],
+                          grace_ms=round(pkg_symbol('STEERING_INTERRUPT_GRACE', STEERING_INTERRUPT_GRACE) * 1000, 3))
+                return
+            index = end

@@ -1107,6 +1107,7 @@ def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, 
 
     for mode in ('light', 'dark', 'light'):
         window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
+        preview.verticalScrollBar().setValue(0)
         qapp.processEvents()
         border = theme.token_color('border_strong')
         layout = document.documentLayout()
@@ -1122,9 +1123,9 @@ def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, 
                                      round((origin.y() + y - preview.verticalScrollBar().value()) * scale))
 
         horizontal = [pixel(x / scale, cell.top() - 4)
-                      for x in range(round((cell.left() - padding - 4) * scale), round(frame.right() * scale))]
+                      for x in range(round((cell.left() - padding - 4) * scale), round(frame.right() * scale) + 2)]
         vertical = [pixel(cell.left() - 4, y / scale)
-                    for y in range(round((cell.top() - padding - 4) * scale), round(frame.bottom() * scale))]
+                    for y in range(round((cell.top() - padding - 4) * scale), round(frame.bottom() * scale) + 2)]
         assert visible_lines(horizontal) == table.columns() + 1
         assert visible_lines(vertical) == table.rows() + 1
         assert preview.document() is document

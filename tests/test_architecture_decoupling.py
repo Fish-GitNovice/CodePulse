@@ -45,3 +45,50 @@ def test_centralized_core_security_policies(tmp_path):
 def test_desktop_gc_config_threshold():
     thresholds = configure_desktop_gc()
     assert thresholds[0] >= 2000 and thresholds[1] >= 15 and thresholds[2] >= 30
+
+
+def test_headless_protocol_server_and_event_serialization(tmp_path):
+    import asyncio
+    import json
+    from codepulse.agent import CoreSessionService, Event, HeadlessProtocolServer, ToolEvent, ToolPhase, event_to_dict
+    from codepulse.conversation import Conversation
+    from codepulse.tool import Result
+
+    class FakeHeadlessAgent:
+        cwd = str(tmp_path)
+
+        async def run(self, conv, mode=None):
+            yield Event(thinking="reasoning step")
+            yield Event(tool=ToolEvent("t1", "read", {"path": "a.py"}, ToolPhase.END, Result("ok")))
+            yield Event(text="done answer", text_done=True)
+            yield Event(done=True, outcome="answered", stop_reason="end_turn")
+
+        def steer(self, text, *, images=(), attachment_context=""):
+            return SimpleNamespace(steered=True, reason="accepted", steering_id="s1")
+
+        def unsteer(self, identity):
+            return identity == "s1"
+
+    agent = FakeHeadlessAgent()
+    assert isinstance(agent, CoreAgentProtocol)
+    conv = Conversation()
+    service = CoreSessionService(agent, conv)
+    emitted = []
+    server = HeadlessProtocolServer(service, emitted.append)
+
+    async def scenario():
+        assert await server.handle_line(json.dumps({"id": 1, "op": "ping"})) is True
+        assert await server.handle_line(json.dumps({"id": 2, "op": "run_turn", "prompt": "hi"})) is True
+        assert await server.handle_line(json.dumps({"id": 3, "op": "steer", "text": "more"})) is True
+        assert await server.handle_line(json.dumps({"id": 4, "op": "unsteer", "identity": "s1"})) is True
+        assert await server.handle_line(json.dumps({"id": 5, "op": "shutdown"})) is False
+
+    asyncio.run(scenario())
+    assert conv.history[0].content == "hi"
+    events = [item["event"] for item in emitted if item.get("type") == "event"]
+    assert [e.get("thinking") or e.get("text") or e.get("tool", {}).get("name") or e.get("outcome") for e in events] == [
+        "reasoning step", "read", "done answer", "answered"
+    ]
+    serialized = event_to_dict(Event(text="hi", notice="heads up", notice_kind="retry", iteration=2))
+    assert serialized["text"] == "hi" and serialized["notice"] == "heads up" and serialized["iteration"] == 2
+
