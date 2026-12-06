@@ -4,11 +4,10 @@
 SINGLE_RESULT_CHARS = 64_000
 MESSAGE_RESULT_CHARS = 160_000
 SUMMARY_OUTPUT_RESERVE = 20_000
-# 175K / 200K defines the proportional trigger for windows >= 200K (87.5%).
-# Smaller windows retain conservative reserves; output budgets can trigger earlier.
-AUTO_COMPACT_TOKEN_LIMIT = 175_000
-AUTO_COMPACT_MIN_WINDOW = 200_000
-AUTO_SAFETY_MARGIN = 13_000
+# 动态上下文预算余量：不再使用固定 87.5% 比例封顶，而是按
+# 窗口 - 输出预留 - 估算安全余量 - 下一阶段运行缓冲 计算触发阈值。
+DEFAULT_OUTPUT_RESERVE = 4_096
+STAGE_TOKEN_RESERVE = 28_000
 MANUAL_SAFETY_MARGIN = 3_000
 RECENT_TOKEN_MINIMUM = 10_000
 RECENT_MESSAGE_MINIMUM = 5

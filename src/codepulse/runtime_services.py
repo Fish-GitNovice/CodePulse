@@ -15,10 +15,16 @@ def trusted(project, config, project_names, trust):
 
 def snapshot_mcp(project, *, registry=None, trust_path=None):
     if registry is not None:
-        configs = {tool.client.config.name: tool.client.config
-                   for definition in registry.definitions()
-                   if (tool := registry.get(definition['name'])) is not None
-                   and definition['name'].startswith('mcp__') and getattr(tool, 'client', None) is not None}
+        configs = {}
+        for definition in registry.definitions():
+            if not definition['name'].startswith('mcp__'):
+                continue
+            tool = registry.get(definition['name'])
+            if tool is None:
+                continue
+            config = getattr(tool, 'config', None) or getattr(getattr(tool, 'client', None), 'config', None)
+            if config is not None:
+                configs[config.name] = config
         return {name: server_fingerprint(config) for name, config in configs.items()}
     root = str(Path(project).resolve())
     project_names, trust = project_mcp_server_names(root), load_trust(trust_path)

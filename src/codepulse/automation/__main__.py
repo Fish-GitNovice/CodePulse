@@ -36,6 +36,9 @@ def main(argv=None):
         show_notification(args.home, args.run_id)
         return
     if args.command == 'install-browser':
+        import importlib.util
+        if importlib.util.find_spec('playwright') is None:
+            parser.exit(1, '需要安装可选依赖 codepulse[browser]（pip install "codepulse[browser]"）后才能安装 Chromium\n')
         raise SystemExit(subprocess.call([sys.executable, '-m', 'playwright', 'install', 'chromium']))
     if args.command.endswith('startup'):
         from .startup import set_startup

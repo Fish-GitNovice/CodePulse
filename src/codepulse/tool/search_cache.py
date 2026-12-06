@@ -32,6 +32,39 @@ class _Entry:
     paths: tuple[Path, ...] = ()
     watched: dict[Path, _Stamp | None] = field(default_factory=dict)
     expires: float = 0.
+    truncated: bool = False
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    reparse_flag = 0x400 if os.name == 'nt' else 0
+    if reparse_flag and (getattr(st, 'st_file_attributes', 0) & reparse_flag):
+        return True
+    import stat as stat_mod
+    return stat_mod.S_ISLNK(st.st_mode)
+
+
+def _safe_subpath(ancestor: Path, root: Path, ignored: Collection[str]) -> bool:
+    try:
+        rel_parts = root.relative_to(ancestor).parts
+    except ValueError:
+        return False
+    if not rel_parts or any(part in ignored for part in rel_parts):
+        return False
+    current = ancestor
+    for part in rel_parts:
+        current = current / part
+        if _is_reparse_or_link(current):
+            return False
+        try:
+            if (current / '.git').exists():
+                return False
+        except OSError:
+            return False
+    return True
 
 
 class FileListCache:
@@ -45,6 +78,20 @@ class FileListCache:
     def _watch(self, root: Path, ignored: Collection[str]) -> dict[Path, _Stamp | None] | None:
         watched: dict[Path, _Stamp | None] = {}
         sandbox = PathSandbox(root)
+        reparse_flag = 0x400 if os.name == 'nt' else 0
+
+        def _is_safe_subdir(child: Path) -> bool:
+            try:
+                st = os.lstat(child)
+            except OSError:
+                return False
+            if reparse_flag and (getattr(st, 'st_file_attributes', 0) & reparse_flag):
+                return sandbox.contains(child)
+            import stat as stat_mod
+            if stat_mod.S_ISLNK(st.st_mode):
+                return False
+            return True
+
         # Existing empty directories matter too: a new untracked file does
         # not change the Git index or its more distant ancestors' mtimes.
         def fail(error: OSError) -> NoReturn:
@@ -55,8 +102,7 @@ class FileListCache:
                 return None  # Keep very large trees on the uncached path.
             watched[path] = _stamp(path)
             watched[path / '.gitignore'] = _stamp(path / '.gitignore')
-            dirs[:] = [name for name in dirs if name not in ignored
-                       and not (path / name).is_symlink() and sandbox.contains(path / name)]
+            dirs[:] = [name for name in dirs if name not in ignored and _is_safe_subdir(path / name)]
         for parent in (root, *root.parents):
             watched[parent / '.gitignore'] = _stamp(parent / '.gitignore')
             marker = parent / '.git'
@@ -108,26 +154,57 @@ class FileListCache:
             return None
 
     def _maybe_store(self, entry: _Entry, paths: list[Path], watched: dict[Path, _Stamp | None] | None,
-                     budget: 'ScanBudget | None' = None, *, store_locked: bool = False) -> tuple[Path, ...]:
+                     budget: 'ScanBudget | None' = None, *, limit: int = 0,
+                     store_locked: bool = False) -> tuple[Path, ...]:
         result = tuple(paths)
         # budget 被 deadline/上限打断（reasons 非空）说明清单只是部分结果：
-        # 不能当完整清单缓存，否则 2s 内的后续搜索会拿残缺列表。
+        # 不能当完整清单缓存，否则后续搜索会拿残缺列表。
         complete = budget is None or not budget.reasons
+        truncated = bool(limit and len(paths) >= limit) or not complete
         if (complete and watched
                 and sum(len(os.fsencode(path)) for path in paths) <= self.max_bytes
                 and all(_stamp(path) == stamp for path, stamp in watched.items())):
             if store_locked:
                 entry.paths, entry.watched = result, watched
                 entry.expires = time.monotonic() + self.ttl
+                entry.truncated = truncated
             else:
                 with entry.lock:
                     entry.paths, entry.watched = result, watched
                     entry.expires = time.monotonic() + self.ttl
+                    entry.truncated = truncated
         return result
+
+    def _ancestor_paths(self, root: Path, ignored: Collection[str]) -> tuple[Path, ...] | None:
+        with self.lock:
+            candidates = [
+                (ancestor, self.entries[ancestor])
+                for ancestor in root.parents
+                if ancestor in self.entries
+            ]
+        if not candidates:
+            return None
+        root_str = str(root)
+        root_norm = os.path.normcase(root_str.rstrip(os.sep) if len(root_str) > 3 else root_str)
+        prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+        for ancestor, ancestor_entry in candidates:
+            if not _safe_subpath(ancestor, root, ignored):
+                continue
+            with ancestor_entry.lock:
+                if ancestor_entry.truncated:
+                    continue
+                cached = self._fresh_paths(ancestor_entry)
+            if cached is not None:
+                return tuple(
+                    path for path in cached
+                    if os.path.normcase(str(path)).startswith(prefix)
+                )
+        return None
 
     def stream(self, root: Path, loader: Callable[[Path], Iterable[Path]], *,
                ignored: Collection[str], limit: int,
-               budget: 'ScanBudget | None' = None) -> Iterator[tuple[Path, bool]]:
+               budget: 'ScanBudget | None' = None,
+               should_store: Callable[[], bool] | None = None) -> Iterator[tuple[Path, bool]]:
         """Yield ``(path, from_cache)`` lazily so early-break searches stay bounded.
 
         Cache hits replay stored paths immediately with ``from_cache=True`` so
@@ -141,6 +218,11 @@ class FileListCache:
             cached = self._fresh_paths(entry)
         if cached is not None:
             for path in cached:
+                yield path, True
+            return
+        ancestor_cached = self._ancestor_paths(root, ignored)
+        if ancestor_cached is not None:
+            for path in ancestor_cached:
                 yield path, True
             return
 
@@ -164,8 +246,8 @@ class FileListCache:
             close = getattr(iterator, 'close', None)
             if callable(close):
                 close()
-        if exhausted:
-            self._maybe_store(entry, paths, watched, budget)
+        if exhausted and (should_store is None or should_store()):
+            self._maybe_store(entry, paths, watched, budget, limit=limit)
 
     def files(self, root: Path, loader: Callable[[Path], Iterable[Path]], *,
               ignored: Collection[str], limit: int,
@@ -177,6 +259,9 @@ class FileListCache:
             cached = self._fresh_paths(entry)
             if cached is not None:
                 return cached
+            ancestor_cached = self._ancestor_paths(root, ignored)
+            if ancestor_cached is not None:
+                return ancestor_cached
             entry.expires = 0.
             watched = self._safe_watch(root, ignored)
             paths: list[Path] = []
@@ -184,7 +269,7 @@ class FileListCache:
                 paths.append(path)
                 if len(paths) >= limit:
                     break
-            return self._maybe_store(entry, paths, watched, budget, store_locked=True)
+            return self._maybe_store(entry, paths, watched, budget, limit=limit, store_locked=True)
 
 
-file_lists = FileListCache()
+file_lists = FileListCache(ttl=15.)

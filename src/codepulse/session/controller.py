@@ -310,10 +310,17 @@ class SessionController:
         agent.execution_journal = journal
         return agent
 
-    def close(self):
+    def close(self, *, close_journals: bool = False):
         if self.writer is not None:
             self.writer.close()
             self.writer = None
+        if close_journals and self._journals:
+            for journal in list(self._journals.values()):
+                try:
+                    journal.close()
+                except Exception:
+                    logging.getLogger(__name__).debug("关闭执行账本失败", exc_info=True)
+            self._journals.clear()
 
 
 class SessionHost:

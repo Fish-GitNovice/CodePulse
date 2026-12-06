@@ -1,6 +1,5 @@
 """Visual QA with a local provider and real read/command tool executions."""
 import asyncio
-import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter

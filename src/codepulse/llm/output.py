@@ -14,8 +14,8 @@ class OutputFormatError(LLMError):
     """A complete answer failed the requested output contract."""
 
 
-def _object(pairs):
-    result = {}
+def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
             raise ValueError("JSON 对象包含重复字段")
@@ -23,11 +23,11 @@ def _object(pairs):
     return result
 
 
-def _constant(_value):
+def _constant(_value: str) -> object:
     raise ValueError("JSON 不能包含 NaN 或 Infinity")
 
 
-def _float(value):
+def _float(value: str) -> float:
     parsed = float(value)
     if not math.isfinite(parsed):
         raise ValueError('JSON 数值超出有限范围')
@@ -42,16 +42,16 @@ class OutputContract:
     a convenient object from prose, execute code, guess fields, or fix values.
     """
 
-    schema: dict | None = None
+    schema: dict[str, object] | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.schema is not None:
             from jsonschema import Draft202012Validator
             object.__setattr__(self, 'schema', deepcopy(self.schema))
             Draft202012Validator.check_schema(self.schema)
             # Validation is deliberately offline: external references in a
             # caller-supplied schema must not trigger network retrieval.
-            def check_refs(value):
+            def check_refs(value: object) -> None:
                 if isinstance(value, dict):
                     for key, item in value.items():
                         if key in {'$ref', '$dynamicRef'} and isinstance(item, str) and not item.startswith('#'):

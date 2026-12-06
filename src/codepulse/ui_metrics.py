@@ -87,8 +87,14 @@ def canvas_failure(canvas) -> str | None:
     """Blurry-canvas evidence from real browser facts, not from pixels."""
     if not isinstance(canvas, dict):
         return None
+    if canvas.get('invisible'):
+        return '主 canvas 不可见（display:none / visibility:hidden / opacity:0），渲染未能呈现'
     width, height = canvas.get('buffer_width'), canvas.get('buffer_height')
     css_width, css_height = canvas.get('css_width'), canvas.get('css_height')
+    if (isinstance(css_width, (int, float)) and css_width <= 0) or (
+            isinstance(css_height, (int, float)) and css_height <= 0):
+        return (f'主 canvas CSS 尺寸为 {int(css_width or 0)}×{int(css_height or 0)}，'
+                '画布宽度或高度坍缩为 0；请检查容器布局（如 height:100vh / flex 拉伸）并确保画布铺满视口')
     dpr = canvas.get('device_pixel_ratio') or 1
     if not all(isinstance(value, (int, float)) and value > 0
                for value in (width, height, css_width, css_height, dpr)):

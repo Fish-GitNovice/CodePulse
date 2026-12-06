@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "scripts" / "type-baseline.json"
-PACKAGES = ("agent", "tool", "permission", "compact")
+PACKAGES = ("agent", "tool", "permission", "compact", "llm", "stream", "session", "config.py", "sessions.py", "headless.py")
 
 # ``path:line: error: message  [code]``; notes and "Found N errors" are ignored.
 ERROR_LINE = re.compile(r"^(?P<path>.+?):(?P<line>\d+): error: (?P<message>.*?)(?:  \[(?P<code>[\w-]+)\])?$")

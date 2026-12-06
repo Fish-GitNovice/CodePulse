@@ -80,7 +80,7 @@ class TurnMetrics:
         from .mutations import atomic_write
 
         self.directory.mkdir(parents=True, exist_ok=True)
-        atomic_write(self.directory / self.filename, json.dumps(self.data, ensure_ascii=False))
+        atomic_write(self.directory / self.filename, json.dumps(self.data, ensure_ascii=False), durable=False)
 
 
 def distribution(values):

@@ -123,6 +123,26 @@ def _warn(message: str) -> None:
     print(f"[hook] {message}", file=sys.stderr)
 
 
+class _BoundedSafeLoader(yaml.SafeLoader):
+    """Single-pass SafeLoader that enforces nesting depth and event count limits."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._depth = 0
+        self._count = 0
+
+    def get_event(self):
+        event = super().get_event()
+        self._count += 1
+        if isinstance(event, CollectionStartEvent):
+            self._depth += 1
+        elif isinstance(event, CollectionEndEvent):
+            self._depth -= 1
+        if self._depth > 64 or self._count > 100000:
+            raise ValueError("Hook YAML 嵌套或节点数量超过安全上限")
+        return event
+
+
 def _load_file(path: Path) -> list[Rule]:
     """编译单个文件的规则；同文件内重名只留第一条（先到者优先）。"""
     seen: set[str] = set()
@@ -132,17 +152,8 @@ def _load_file(path: Path) -> list[Rule]:
         if len(raw) > 1024 * 1024:
             raise ValueError("Hook 配置超过 1 MiB 上限")
         text = raw.decode("utf-8")
-        # The event parser uses an explicit stack. Bound nesting before the
-        # recursive composer can exhaust Python's stack (including finalizers).
-        depth = 0
-        for count, event in enumerate(yaml.parse(text), 1):
-            if isinstance(event, CollectionStartEvent):
-                depth += 1
-            elif isinstance(event, CollectionEndEvent):
-                depth -= 1
-            if depth > 64 or count > 100000:
-                raise ValueError("Hook YAML 嵌套或节点数量超过安全上限")
-        data = yaml.safe_load(text)
+        # Single-pass parse + compose with bounded depth and event count.
+        data = yaml.load(text, Loader=_BoundedSafeLoader)
     except (OSError, UnicodeError, yaml.YAMLError, RecursionError, ValueError) as exc:
         _warn(f"{path}: 无法解析，已跳过：{exc}")
         return []

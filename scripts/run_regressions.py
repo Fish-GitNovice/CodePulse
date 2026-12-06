@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,7 @@ def main():
     parser.add_argument("--group", choices=("core", "desktop", "all"), default="all")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--timeout", type=float, default=300)
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel test subprocesses (0 = auto)")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -64,20 +66,54 @@ def main():
         modules = [p for p in modules if p.name in requested]
         if requested != {p.name for p in modules}:
             parser.error("Unknown test modules or modules outside the selected group")
-    if not modules or args.timeout <= 0:
-        parser.error("Select at least one test module and a positive timeout")
+    if not modules or args.timeout <= 0 or args.jobs < 0:
+        parser.error("Select at least one test module, positive timeout, and non-negative jobs")
     env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONUTF8": "1"}
-    results = []
-    for module in modules:
+    jobs = (min(4, os.cpu_count() or 1) if args.jobs == 0 else args.jobs)
+
+    def run_one(module: Path, *, capture: bool) -> dict:
         started = time.perf_counter()
-        print(f"\nTesting {module.name}", flush=True)
+        if not capture:
+            print(f"\nTesting {module.name}", flush=True)
         try:
-            status = subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", str(module)],
-                                    cwd=root, env=env, timeout=args.timeout).returncode
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", str(module)],
+                cwd=root,
+                env=env,
+                timeout=args.timeout,
+                capture_output=capture,
+                text=capture,
+                encoding="utf-8" if capture else None,
+                errors="replace" if capture else None,
+            )
+            status = proc.returncode
+            output = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip() if capture else ""
         except subprocess.TimeoutExpired:
             status = 124
-        results.append({"module": module.name, "exit_code": status,
-                        "seconds": round(time.perf_counter() - started, 3)})
+            output = f"Timed out after {args.timeout}s"
+        return {
+            "module": module.name,
+            "exit_code": status,
+            "seconds": round(time.perf_counter() - started, 3),
+            "output": output,
+        }
+
+    if jobs <= 1 or len(modules) <= 1:
+        results = [run_one(module, capture=False) for module in modules]
+    else:
+        ordered: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = {pool.submit(run_one, module, capture=True): module for module in modules}
+            for fut in as_completed(futures):
+                res = fut.result()
+                ordered[res["module"]] = res
+                mark = "PASS" if res["exit_code"] == 0 else f"FAIL({res['exit_code']})"
+                print(f"[{len(ordered)}/{len(modules)}] {res['module']}: {mark} ({res['seconds']}s)", flush=True)
+                if res["exit_code"] and res["output"]:
+                    print(res["output"][-1500:], flush=True)
+        results = [ordered[m.name] for m in modules]
+    for res in results:
+        res.pop("output", None)
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(results, indent=2), encoding="utf-8")

@@ -181,7 +181,7 @@ class AutomationService:
                         'service_pid': os.getpid(), 'runs_after_app_exit': True}
             action = arguments['action']
             if action == 'create':
-                if len(self.store.tasks(project)) >= 200:
+                if self.store.count_tasks(project) >= 200:
                     raise ValueError('当前工作区最多保留200个任务，请删除不再需要的任务')
                 task_id = uuid.uuid4().hex
                 spec = {key: value for key, value in arguments.items() if key != 'action'}

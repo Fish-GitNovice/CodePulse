@@ -25,6 +25,10 @@ def inspection_environment(base: Mapping[str, str] | None = None) -> dict[str, s
     Command-scoped configuration wins over repository and global settings.
     """
     env = _non_interactive_environment(base)
+    # Read-only probes (git status / ls-files) must not take optional index locks
+    # or rewrite .git/index mtime, which would otherwise contend with user git
+    # commands and invalidate FileListCache across consecutive turns.
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     # This legacy variable is applied after GIT_CONFIG_COUNT by Git and could
     # override the protections below. Other ordinary Git settings are retained.
     env.pop("GIT_CONFIG_PARAMETERS", None)

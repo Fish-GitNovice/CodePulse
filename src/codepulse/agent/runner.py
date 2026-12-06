@@ -19,11 +19,10 @@ import json
 import logging
 import math
 import os
-import re
 import time
+from collections import deque
 from contextlib import aclosing
-from dataclasses import dataclass, field, replace
-from enum import Enum
+from dataclasses import replace
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, TypeVar, cast
@@ -37,6 +36,7 @@ from ..compact.images import materialize_user_images, render_user_images_block
 from ..compact.layer1 import deduplicate_results
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request, request_overhead, usage_categories
+_DEFAULT_ESTIMATE_REQUEST = estimate_request
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
 from ..llm import ImageBlock, Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
@@ -55,7 +55,6 @@ from .continuation_guard import (
     continuation_nudge_reminder,
     detect_premature_stop,
     is_continuation_request,
-    is_status_check_request,
 )
 from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
@@ -87,7 +86,6 @@ from .types import (
     CANCELLED_NOTICE,
     CLARIFICATION_REJECTIONS,
     ERROR_NOTICE,
-    LIMIT_NOTICE,
     MAX_ITERATIONS,
     MAX_ITERATIONS_NOTICE,
     MAX_PARALLEL_TOOLS,
@@ -97,7 +95,6 @@ from .types import (
     PLAN_REMINDER_INTERVAL,
     STEERING_INTERRUPTED_NOTICE,
     STEERING_INTERRUPT_GRACE,
-    STEERING_POLL_SECONDS,
     STEERING_STREAM_GRACE,
     STREAM_MAX_RETRIES,
     STREAM_RETRY_MAX_DELAY,
@@ -176,6 +173,7 @@ class Agent:
         if self.tool_loading not in {'full', 'adaptive'}:
             raise ValueError('tool_loading must be full or adaptive')
         self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
+        self._mcp_warm_tasks: set[asyncio.Task[None]] = set()
         self._base_request_overhead = 0
         self._repair_guard = RepairGuard('', str(cwd or registry.cwd))
         self._input_failures: dict[str, str] = {}
@@ -253,6 +251,8 @@ class Agent:
         self._steering_interrupted: list[str] = []
         # 生成中途被补充叫停（流已断开、没有 StreamEnd）：请求收尾处按「没收尾」处理。
         self._steering_cut_stream: bool = False
+        self._execute_accepts_validate: tuple[object, bool] | None = None
+        self._strict_schema_valid: dict[tuple[str, int], tuple[dict[str, Any], bool]] = {}
         self._recovered_results: dict[str, dict[str, Any]] = {}
         self._uncertain_calls: set[str] = set()
         self._uncertain_browser_opens: set[str] = set()
@@ -327,16 +327,23 @@ class Agent:
             logging.getLogger(__name__).warning('补充消息未能持久化，保留输入草稿', exc_info=True)
             return ''
 
-    def _persist_steering(self, conv: Conversation) -> bool:
+    def _persist_steering(self, conv: Conversation, *, checkpoint: bool = True) -> bool:
         # No await between taking accepted input and persisting it. Pending
         # messages must pass the hook before any provider can see them.
         entries = self.steering.drain_entries()
         for entry in entries:
             conv.add_user(entry.text, images=list(entry.images), attachment_context=entry.attachment_context,
                           turn_status='steering_pending', steering_id=entry.identity)
-        if entries and self.execution_journal is not None and self.execution_id:
+        if checkpoint and entries and self.execution_journal is not None and self.execution_id:
             self.execution_journal.checkpoint(self.execution_id, conv.messages())
         return any(message.turn_status == 'steering_pending' for message in conv.history)
+
+    async def _apersist_steering(self, conv: Conversation) -> bool:
+        entries_had_new = bool(self.steering.pending)
+        has_pending = self._persist_steering(conv, checkpoint=False)
+        if entries_had_new and self.execution_journal is not None and self.execution_id:
+            await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
+        return has_pending
 
     async def _consume_steering(self, conv: Conversation, *, injected: bool = False) -> list[Event]:
         """消费缓冲区里的插话并逐条过 Hook 审查。
@@ -346,7 +353,7 @@ class Agent:
         开场消息（含上轮遗留的 pending），保持原文不包装。
         """
         events = []
-        self._persist_steering(conv)
+        await self._apersist_steering(conv)
         while True:
             pending = next(((i, message) for i, message in enumerate(conv.history)
                             if message.role == 'user' and message.turn_status == 'steering_pending'), None)
@@ -500,9 +507,12 @@ class Agent:
         return (f'本轮有 {len(items)} 次操作超出文档任务范围，已在确认框单独说明：{shown}{more}。'
                 '如果你只要补文档，可以用检查点把这些改动撤回。')
 
+    def _reply_review_active(self) -> bool:
+        return self.reply_review_provider is not None and bool(getattr(self.reply_review_provider, 'enabled', True))
+
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncGenerator[Event, None]:
         record = self._trace.begin(request, self._trace_iteration)
-        review_tail = self.reply_review_provider is not None and request.output_contract is None
+        review_tail = self._reply_review_active() and request.output_contract is None
         first = set()
         # Tool args arrive as JSON fragments. Keep the latest preview per call so
         # the UI can show path/query/command while the model is still streaming,
@@ -696,43 +706,65 @@ class Agent:
         停流 = 取消 pump 任务 → 关掉 provider 的响应流（连接随之释放），因此不再
         有 `StreamEnd`、`response.end` 保持 None，调用方必须按「没有收尾信息」处理。
         """
-        events: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
+        buf: deque[Any] = deque()
         done = object()
         stopped = object()
+        loop = asyncio.get_running_loop()
+        get_waiter: asyncio.Future[None] | None = None
+        put_waiter: asyncio.Future[None] | None = None
+
+        def _wake_consumer() -> None:
+            nonlocal get_waiter
+            waiter = get_waiter
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
+
+        async def _push(value: Any) -> None:
+            nonlocal put_waiter
+            while len(buf) >= 64:
+                put_waiter = loop.create_future()
+                try:
+                    await put_waiter
+                finally:
+                    put_waiter = None
+            buf.append(value)
+            _wake_consumer()
+
+        def _push_nowait(value: Any) -> None:
+            if len(buf) < 64:
+                buf.append(value)
+                _wake_consumer()
 
         async def pump() -> None:
             cancelled = False
             try:
                 async with aclosing(self._stream_once(conv, response, request)) as stream:
                     async for item in stream:
-                        await events.put(item)
+                        await _push(item)
             except asyncio.CancelledError:
                 cancelled = True
                 # 生成方被取消（停止按钮、provider 内部取消、整轮收尾）必须原样
                 # 传成 CancelledError：换成普通结束会让上层把它记成「响应异常结束」，
                 # 取消就变成了失败。
-                try:
-                    events.put_nowait(stopped)
-                except asyncio.QueueFull:
-                    pass
+                _push_nowait(stopped)
                 raise
             except Exception as exc:  # 按产出顺序交给消费者抛，重试/压缩逻辑不搬家
-                await events.put(exc)
+                await _push(exc)
             finally:
                 if cancelled:
-                    try:
-                        events.put_nowait(done)
-                    except asyncio.QueueFull:
-                        pass
+                    _push_nowait(done)
                 else:
-                    await events.put(done)
+                    await _push(done)
 
         task = asyncio.create_task(pump())
+        steer_key = object()
+        if cuttable:
+            self.steering.subscribe_callback(loop, steer_key, _wake_consumer)
         deadline = 0.0
         try:
             while True:
                 # 检查点放在「每取到一个事件之前」，不能只放在超时分支里：真实端点
-                # 的 token 间隔只有几毫秒，`queue.get()` 几乎不会超时，把判断写在
+                # 的 token 间隔只有几毫秒，`buf` 取数几乎不阻塞，把判断写在
                 # `except TimeoutError` 里等于这段逻辑永远不执行——文字照样一路写到
                 # 底，用户插的话要等整段写完才被读到。
                 if not cuttable or not self.steering.pending:
@@ -742,14 +774,26 @@ class Agent:
                 elif time.monotonic() >= deadline:
                     self._steering_cut_stream = True
                     return
-                try:
-                    item = events.get_nowait()
-                except asyncio.QueueEmpty:
+                if buf:
+                    item = buf.popleft()
+                    if put_waiter is not None and not put_waiter.done():
+                        put_waiter.set_result(None)
+                else:
+                    get_waiter = loop.create_future()
                     try:
-                        async with asyncio.timeout(STEERING_POLL_SECONDS):
-                            item = await events.get()
-                    except TimeoutError:
-                        continue
+                        if deadline:
+                            try:
+                                async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                                    await get_waiter
+                            except TimeoutError:
+                                continue
+                        elif cuttable and self.steering.pending:
+                            continue
+                        else:
+                            await get_waiter
+                    finally:
+                        get_waiter = None
+                    continue
                 if item is stopped:
                     raise asyncio.CancelledError()
                 if item is done:
@@ -758,6 +802,8 @@ class Agent:
                     raise item
                 yield item
         finally:
+            if cuttable:
+                self.steering.unsubscribe_callback(steer_key)
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -795,7 +841,7 @@ class Agent:
             return frozenset()
         targets = [arguments.get('path')]
         if tool_name == 'review_ui':
-            targets.append(arguments.get('reference_path'))
+            targets.extend((arguments.get('reference_path'), arguments.get('previous_path')))
         grants = set()
         for target in targets:
             if not isinstance(target, str) or not target.strip() or engine.sandbox.contains(target):
@@ -872,11 +918,18 @@ class Agent:
         schema = (tool.parameters if tool is not None else
                   DISCOVERY_DEFINITION['input_schema'] if call.tool_name == DISCOVERY_NAME and self._discovery_allowed() else None)
         if schema is not None and getattr(self.provider, 'strict_tools', False):
-            try:
-                strict_schema(schema)
-            except ValueError:
-                pass
+            skey = (call.tool_name, id(schema))
+            cached_strict = self._strict_schema_valid.get(skey)
+            if cached_strict is not None and cached_strict[0] is schema:
+                is_strict = cached_strict[1]
             else:
+                try:
+                    strict_schema(schema)
+                    is_strict = True
+                except ValueError:
+                    is_strict = False
+                self._strict_schema_valid[skey] = (schema, is_strict)
+            if is_strict:
                 call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
         blocked = await self._dispatch_hook(HookEvent.PRE_TOOL_USE, tool_name=call.tool_name, tool_input=call.arguments)
         if blocked.blocked:
@@ -946,6 +999,45 @@ class Agent:
         return (self._base_request_overhead + directory_overhead + tools_overhead + output_budget + safety
                 >= self.context_manager.context_window)
 
+    def _schedule_mcp_prewarm(self, discovered_names: set[str]) -> None:
+        """discover_tools 命中懒加载 MCP 工具时，在后台提前预热对应服务器。"""
+        if not discovered_names:
+            return
+        seen_servers: set[str] = set()
+        for name in sorted(discovered_names):
+            tool = self.registry.get(name)
+            if tool is None:
+                continue
+            ensure_warm = getattr(tool, 'ensure_warm', None)
+            if not callable(ensure_warm):
+                continue
+            config = getattr(tool, 'config', None)
+            server_name = str(getattr(config, 'name', '') or name)
+            if server_name in seen_servers:
+                continue
+            seen_servers.add(server_name)
+            warm_callable = cast(Callable[[], Awaitable[Any]], ensure_warm)
+
+            async def _warm(warm_fn: Callable[[], Awaitable[Any]] = warm_callable, srv: str = server_name) -> None:
+                try:
+                    await warm_fn()
+                except Exception:
+                    logging.getLogger(__name__).debug('Background MCP prewarm failed for %s', srv, exc_info=True)
+
+            task: asyncio.Task[None] = asyncio.create_task(_warm())
+            self._mcp_warm_tasks.add(task)
+            task.add_done_callback(self._mcp_warm_tasks.discard)
+
+    async def _cancel_mcp_warm_tasks(self) -> None:
+        if not self._mcp_warm_tasks:
+            return
+        pending = [task for task in list(self._mcp_warm_tasks) if not task.done()]
+        self._mcp_warm_tasks.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def _execute_guarded(self, call: ToolCallComplete, mode: PlanMode, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
         if call.error:
             return Result(call.error, True, "invalid_arguments")
@@ -970,6 +1062,7 @@ class Agent:
                     True,
                     'tool_budget_exceeded',
                 )
+            self._schedule_mcp_prewarm(self._tool_loading.loaded - prev_loaded)
             return result
         if self.registry.get(call.tool_name) is None:
             return Result(f"工具未注册或已禁用：{call.tool_name}", True, "unknown_tool")
@@ -1080,13 +1173,18 @@ class Agent:
             # must still surface, and cancellation must drain the whole batch.
             try:
                 execute_fn = self.registry.execute
-                try:
-                    sig = inspect.signature(execute_fn)
-                    accepts_validate = 'validate' in sig.parameters or any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_validate = False
+                cached_exec = self._execute_accepts_validate
+                if cached_exec is not None and cached_exec[0] == execute_fn:
+                    accepts_validate = cached_exec[1]
+                else:
+                    try:
+                        sig = inspect.signature(execute_fn)
+                        accepts_validate = 'validate' in sig.parameters or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_validate = False
+                    self._execute_accepts_validate = (execute_fn, accepts_validate)
                 if accepts_validate:
                     result = await execute_fn(call.tool_name, call.arguments, validate=False)
                 else:
@@ -1284,6 +1382,9 @@ class Agent:
             yielded_end_ids: set[str] = set()
             interrupted = False
             steer_deadline = 0.0
+            loop = asyncio.get_running_loop()
+            steer_event = asyncio.Event()
+            self.steering.subscribe_waiter(loop, steer_event)
             try:
                 while remaining:
                     # 同一条口径：判断在取事件之前每一拍都做，不能只写进超时分支——
@@ -1297,13 +1398,38 @@ class Agent:
                     else:
                         steer_deadline = 0.0
                     try:
-                        call, queued_result = await asyncio.wait_for(queue.get(), STEERING_POLL_SECONDS)
-                    except TimeoutError:
-                        # 等待工具时顺带看一眼插话缓冲：这是「插入的消息马上生效」
-                        # 唯一的落点——轮首/轮末的消费点都要等这一批工具跑完，长
-                        # 工具就把补充压到一分多钟之后。收尾窗口之内跑完就照旧，
-                        # 超过窗口则中止，把补充交给模型重新规划。
-                        continue
+                        call, queued_result = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        if steer_deadline:
+                            try:
+                                call, queued_result = await asyncio.wait_for(
+                                    queue.get(), max(0.0, steer_deadline - time.monotonic()))
+                            except TimeoutError:
+                                continue
+                        else:
+                            steer_event.clear()
+                            if self.steering.pending:
+                                continue
+                            wait_get = asyncio.create_task(queue.get())
+                            wait_steer = asyncio.create_task(steer_event.wait())
+                            try:
+                                done_tasks, _ = await asyncio.wait(
+                                    (wait_get, wait_steer),
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if wait_get in done_tasks:
+                                    call, queued_result = wait_get.result()
+                                else:
+                                    wait_get.cancel()
+                                    await asyncio.gather(wait_get, return_exceptions=True)
+                                    continue
+                            finally:
+                                if not wait_steer.done():
+                                    wait_steer.cancel()
+                                    await asyncio.gather(wait_steer, return_exceptions=True)
+                                if not wait_get.done():
+                                    wait_get.cancel()
+                                    await asyncio.gather(wait_get, return_exceptions=True)
                     if isinstance(queued_result, BaseException):
                         raise queued_result
                     if queued_result is None:
@@ -1316,6 +1442,7 @@ class Agent:
                 if consumer is not None and consumer.cancelling():
                     raise asyncio.CancelledError()
             finally:
+                self.steering.unsubscribe_waiter(loop, steer_event)
                 for task in workers:
                     task.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
@@ -1398,6 +1525,19 @@ class Agent:
     def _reset_turn_state(self, conv: Conversation) -> None:
         self.steering.open()
         self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
+        if self._tool_loading is not None:
+            # 同一会话内保留先前轮次已使用过的非核心工具，避免多轮对话反复
+            # 退回 discover_tools 多等一轮推理，并保住工具定义前缀缓存。
+            prior_tools = {
+                call.name
+                for message in conv.history
+                for call in message.tool_uses
+                if call.name and call.name != DISCOVERY_NAME
+                and self.registry.get(call.name) is not None
+                and self._tool_allowed(call.name)
+            }
+            if prior_tools:
+                self._tool_loading.loaded.update(prior_tools)
         self._task_goal = self._last_user_text(conv)
         self._user_continued = is_continuation_request(self._task_goal)
         if not self._user_continued:
@@ -1497,7 +1637,13 @@ class Agent:
                 '本轮原目标和已接收补充如下（JSON 为用户消息数据）：'
                 + json.dumps({'original_goal': self._task_goal[:6000],
                               'updates': [text[:1000] for text in self._task_updates]}, ensure_ascii=False)
-                + '\n进度询问后继续原目标；局部修改只调整相关步骤。明确取消或替换目标时按最新要求执行。')
+                + '\n补充信息先分类再动手：'
+                  '① 进度询问或范围增补——继续原目标，只调整相关步骤；'
+                  '② 对已交付结果的质量判断（"不对 / 不像 / 还是老样子 / 重做"）——这不是局部修改，'
+                  '先把它翻译成可核对的判据（哪个部位、哪个比例、哪条明暗分界），'
+                  '再决定是打补丁还是换方案；若上一轮只动了数字坐标而结构/轮廓没变，'
+                  '禁止再用同类改动收尾，必须换构造方式并把判据逐条对照说明。'
+                  '明确取消或替换目标时按最新要求执行。')
         if turn_contract is not None:
             reminder += '\n' + turn_contract.reminder
         # 范围契约只在首轮下发：它是本轮的边界而不是进度提示，后续轮次由
@@ -1546,6 +1692,21 @@ class Agent:
                 logging.getLogger(__name__).warning('Tool disclosure failed; using authorized full set', exc_info=True)
         return available_defs, tool_defs, tool_directory
 
+    async def _gather_environment(self, exposed: set[str]) -> Any:
+        project_tools = bool(exposed & {'read', 'find', 'search', 'write', 'edit', 'run'})
+        project_tools = project_tools or any(name.startswith('mcp__') for name in exposed)
+        # 轮次事实（档位、窗口）跟着 provider 走：按档位烘焙过的配置在
+        # provider 构造期就算好了，这里只取标签，不重新推导。
+        reasoning_label = str(getattr(self.provider, 'reasoning_label', '') or '')
+        context_window = getattr(self.provider, 'context_window', '')
+        # Git can take seconds; keep probing off the shared loop.
+        return await asyncio.to_thread(
+            _pkg_symbol('gather_environment', gather_environment), self.version, self.provider.model, self.cwd,
+            include_git=project_tools,
+            reasoning_label=reasoning_label,
+            context_window=context_window,
+        )
+
     async def _build_system_and_trace(
         self,
         *,
@@ -1558,19 +1719,7 @@ class Agent:
         attached_images: Sequence[dict[str, str]] = (),
     ) -> tuple[Any, str, str]:
         if environment is None:
-            project_tools = bool(exposed & {'read', 'find', 'search', 'write', 'edit', 'run'})
-            project_tools = project_tools or any(name.startswith('mcp__') for name in exposed)
-            # 轮次事实（档位、窗口）跟着 provider 走：按档位烘焙过的配置在
-            # provider 构造期就算好了，这里只取标签，不重新推导。
-            reasoning_label = str(getattr(self.provider, 'reasoning_label', '') or '')
-            context_window = getattr(self.provider, 'context_window', '')
-            # Git can take seconds; keep probing off the shared loop.
-            environment = await asyncio.to_thread(
-                _pkg_symbol('gather_environment', gather_environment), self.version, self.provider.model, self.cwd,
-                include_git=project_tools,
-                reasoning_label=reasoning_label,
-                context_window=context_window,
-            )
+            environment = await self._gather_environment(exposed)
         env_text = environment.render()
         scoped_rules = self._project_rules.render()
         if scoped_rules:
@@ -1812,10 +1961,30 @@ class Agent:
         def accept_result(call: ToolCallComplete, result: Result) -> None:
             completion.observe(call, result, read_only=self._tool_is_read_only(call.tool_name)
                                and not call.tool_name.startswith('mcp__'))
-            results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error,
-                                           result.image, execution_status(call, result)))
-            request.audit('tool_result', tool_name=call.tool_name, tool_id=call.tool_id,
-                          code=result.code, is_error=result.is_error)
+            results.append(ToolResultBlock(
+                call.tool_id,
+                result.to_content(),
+                result.is_error,
+                result.image,
+                execution_status(call, result),
+                data_version=result.data_version,
+                env_key=str(self.cwd),
+                archive_path=result.archive_path,
+            ))
+            audit_fields: dict[str, Any] = {
+                'tool_name': call.tool_name,
+                'tool_id': call.tool_id,
+                'code': result.code,
+                'is_error': result.is_error,
+                'truncated': result.truncated,
+            }
+            if result.raw_size is not None:
+                audit_fields['raw_size'] = result.raw_size
+            if result.returned_size is not None:
+                audit_fields['returned_size'] = result.returned_size
+            if result.archive_path:
+                audit_fields['archive_path'] = result.archive_path
+            request.audit('tool_result', **audit_fields)
             if call.tool_name == "read" and not result.is_error and result.file_snapshot is not None:
                 self.context_manager.runtime.recovery.record_file(*result.file_snapshot)
 
@@ -1904,8 +2073,9 @@ class Agent:
         lease: Any,
     ) -> None:
         self.steering.close()
+        await self._cancel_mcp_warm_tasks()
         try:
-            if self._persist_steering(conv):
+            if await self._apersist_steering(conv):
                 conv.add_assistant('执行已停止，以上补充要求已保留，尚未处理。',
                                    turn_status='cancelled' if outcome == 'interrupted' else outcome)
             self.completion_report = completion.assessment()
@@ -1926,13 +2096,16 @@ class Agent:
                                         status=status, report=self.completion_report)
         finally:
             if lease is not None:
-                lease.__exit__(None, None, None)
+                await asyncio.to_thread(lease.__exit__, None, None, None)
         assert self._trace is not None
-        self._trace.write('outcome', outcome=outcome,
-                          duration_ms=round((time.perf_counter() - turn_started) * 1000, 3),
-                          stop_reason=termination_reason,
-                          iterations=self._trace_iteration, retries=retried,
-                          completion_status=self.completion_report.get('status', ''))
+        try:
+            self._trace.write('outcome', outcome=outcome,
+                              duration_ms=round((time.perf_counter() - turn_started) * 1000, 3),
+                              stop_reason=termination_reason,
+                              iterations=self._trace_iteration, retries=retried,
+                              completion_status=self.completion_report.get('status', ''))
+        finally:
+            self._trace.close()
 
     def _sync_permission_tools(self) -> None:
         """同步当前 registry 中的外部/Skill/元工具到权限引擎（含运行期动态注册的 Skill 工具）。"""
@@ -1991,7 +2164,7 @@ class Agent:
         journal_started = False
         try:
             try:
-                self.plan = self.plan_store.load()
+                self.plan = await asyncio.to_thread(self.plan_store.load)
             except (OSError, ValueError, UnicodeError):
                 self.plan = None
                 yield Event(notice='已保存的计划无法读取，原文件已保留；本轮继续依据对话处理。', notice_kind='plan')
@@ -2001,8 +2174,8 @@ class Agent:
                 from ..execution import policy_for
                 from uuid import uuid4
                 self.execution_id = getattr(self, 'requested_execution_id', '') or uuid4().hex
-                lease = self.execution_journal.claim(self.execution_id)
-                lease.__enter__()
+                lease = await asyncio.to_thread(self.execution_journal.claim, self.execution_id)
+                await asyncio.to_thread(lease.__enter__)
                 policy = policy_for(self, include_runtime=True)
                 if self.resume_execution_id:
                     original = await asyncio.to_thread(self.execution_journal.get, self.resume_execution_id)
@@ -2076,65 +2249,103 @@ class Agent:
                     mode, iteration, budget=budget, deadline_closing=deadline_closing,
                     turn_contract=turn_contract, progress=progress, stalled=stalled, completion=completion,
                 )
+                if completion.ui.changed and self._tool_loading is not None and not final_round:
+                    preloads = {'start_preview', 'open_preview', 'deliver'}
+                    if 'read_image' not in {d['name'] for d in self._available_tool_definitions(mode)}:
+                        preloads.update({'review_ui', 'verify_task'})
+                    self._tool_loading.loaded.update(preloads)
                 available_defs, tool_defs, tool_directory = self._select_iteration_tools(mode)
                 available_names = {d['name'] for d in available_defs}
                 exposed = {d['name'] for d in tool_defs}
+                env_task: asyncio.Task[Any] | None = None
+                prepare_task: asyncio.Task[tuple[list[Message], int]] | None = None
                 attached_images: list[dict[str, str]] = []
-                if self.context_manager is not None and any(
-                    message.role == 'user' and message.images for message in conv.history
-                ):
-                    runtime = self.context_manager.runtime
-                    attach_dir = runtime.session_dir / 'attachments'
-                    sandbox = getattr(self.registry, 'sandbox', None)
-                    if sandbox is not None and not sandbox.contains(attach_dir):
-                        attach_dir = Path(self.cwd) / '.codepulse' / 'sessions' / runtime.session_id / 'attachments'
-                    image_key = (
-                        tuple((idx, id(m)) for idx, m in enumerate(conv.history) if m.role == 'user' and m.images),
-                        attach_dir,
-                    )
-                    if image_key == cached_image_key:
-                        attached_images = list(cached_attached_images)
-                    else:
-                        attached_images = await asyncio.to_thread(
-                            materialize_user_images, conv.messages(), runtime, directory=attach_dir,
+                try:
+                    # 环境探测（git status 子进程）与附件落盘/消息预处理相互独立，首轮并发折叠耗时。
+                    if environment is None:
+                        env_task = asyncio.create_task(self._gather_environment(exposed))
+                    if self.context_manager is not None and any(
+                        message.role == 'user' and message.images for message in conv.history
+                    ):
+                        runtime = self.context_manager.runtime
+                        attach_dir = runtime.session_dir / 'attachments'
+                        sandbox = getattr(self.registry, 'sandbox', None)
+                        if sandbox is not None and not sandbox.contains(attach_dir):
+                            attach_dir = Path(self.cwd) / '.codepulse' / 'sessions' / runtime.session_id / 'attachments'
+                        image_key = (
+                            tuple((idx, id(m)) for idx, m in enumerate(conv.history) if m.role == 'user' and m.images),
+                            attach_dir,
                         )
-                        cached_image_key = image_key
-                        cached_attached_images = list(attached_images)
-                if not final_round:
-                    completion.ui.set_visual_tools(
-                        available_names,
-                        has_generate_image=(completion.ui.game and 'generate_image' in available_names and image_gen_ready()),
+                        if image_key == cached_image_key:
+                            attached_images = list(cached_attached_images)
+                        else:
+                            attached_images = await asyncio.to_thread(
+                                materialize_user_images, conv.messages(), runtime, directory=attach_dir,
+                            )
+                            cached_image_key = image_key
+                            cached_attached_images = list(attached_images)
+                    if not final_round:
+                        completion.ui.set_visual_tools(
+                            available_names,
+                            has_generate_image=(completion.ui.game and 'generate_image' in available_names and image_gen_ready()),
+                        )
+                    completion.ui.set_reference_images(attached_images)
+                    ui_reminder = completion.ui.reminder()
+                    if completion.ui.figure:
+                        # 判据型补充（"造型不对""比例失调"）抽不出可数条目，机械核对不了，
+                        # 但必须每轮点名：它沉在历史里，模型就会用"改过了"代替"判据过了"。
+                        criteria = [c.text for c in self._spec_constraints() if c.kind == 'criterion']
+                        if criteria:
+                            ui_reminder += '\n' + system_reminder(
+                                '用户本轮提出的质量判据，逐条对照后才能收尾（JSON 为用户消息数据）：'
+                                + json.dumps(criteria[-4:], ensure_ascii=False))
+                    if ui_reminder and mode is PlanMode.NORMAL:
+                        reminder += '\n' + system_reminder(ui_reminder)
+                    base_frontend, base_graphics, base_game = getattr(
+                        self, '_turn_ui_guides',
+                        (completion.ui.active, completion.ui.graphics, completion.ui.game),
                     )
-                completion.ui.set_reference_images(attached_images)
-                ui_reminder = completion.ui.reminder()
-                if ui_reminder and mode is PlanMode.NORMAL:
-                    reminder += '\n' + system_reminder(ui_reminder)
-                guide_frontend, guide_graphics, guide_game = getattr(
-                    self, '_turn_ui_guides',
-                    (completion.ui.active, completion.ui.graphics, completion.ui.game),
-                )
-                active_block = self._active_skill_block(frontend=guide_frontend,
-                                                        graphics=guide_graphics,
-                                                        game=guide_game, exposed=exposed)
-                visual = completion.ui.visual_status()
-                self._trace.context['ui_workflow'] = {
-                    'active': completion.ui.active, 'game': completion.ui.game,
-                    'graphics': completion.ui.graphics,
-                    'visual_channel': visual['channel'], 'screenshots': visual['total'],
-                    'pending_screenshots': visual['pending_count']}
-                environment, stable_system, env_text = await self._build_system_and_trace(
-                    mode=mode, final_round=final_round, available_names=available_names,
-                    exposed=exposed, tool_directory=tool_directory, environment=environment,
-                    attached_images=attached_images,
-                )
-                if active_block:
-                    # 放在 System.environment（前缀缓存断点之后），避免任务切换时
-                    # 改动 messages[0] 导致整段历史前缀缓存从 0 失效。
-                    env_text = f"{env_text}\n\n{active_block}" if env_text else active_block
+                    guide_frontend = base_frontend or (completion.ui.changed and completion.ui.active)
+                    guide_graphics = base_graphics or (completion.ui.changed and completion.ui.graphics)
+                    guide_game = base_game or (completion.ui.changed and completion.ui.game)
+                    active_block = self._active_skill_block(frontend=guide_frontend,
+                                                            graphics=guide_graphics,
+                                                            game=guide_game, exposed=exposed)
+                    visual = completion.ui.visual_status()
+                    self._trace.context['ui_workflow'] = {
+                        'active': completion.ui.active, 'game': completion.ui.game,
+                        'graphics': completion.ui.graphics,
+                        'visual_channel': visual['channel'], 'screenshots': visual['total'],
+                        'pending_screenshots': visual['pending_count']}
+                    if self.context_manager is not None:
+                        prepare_task = asyncio.create_task(self.context_manager.aprepare_messages(conv))
+                    if env_task is not None:
+                        environment = await env_task
+                        env_task = None
+                    environment, stable_system, env_text = await self._build_system_and_trace(
+                        mode=mode, final_round=final_round, available_names=available_names,
+                        exposed=exposed, tool_directory=tool_directory, environment=environment,
+                        attached_images=attached_images,
+                    )
+                    if active_block:
+                        # 放在 System.environment（前缀缓存断点之后），避免任务切换时
+                        # 改动 messages[0] 导致整段历史前缀缓存从 0 失效。
+                        env_text = f"{env_text}\n\n{active_block}" if env_text else active_block
+                    if prepare_task is not None:
+                        messages, spilled = await prepare_task
+                        prepare_task = None
+                finally:
+                    for pending_task in (env_task, prepare_task):
+                        if pending_task is not None and not pending_task.done():
+                            pending_task.cancel()
+                            await asyncio.gather(pending_task, return_exceptions=True)
                 if self.context_manager is not None:
                     manager = self.context_manager
-                    messages, spilled = await manager.aprepare_messages(conv)
                     if spilled:
+                        spilled_paths = [
+                            b.archive_path for m in messages for b in m.tool_results if b.archive_path
+                        ]
+                        self._trace.write('spill', count=spilled, paths=spilled_paths[:16])
                         yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
                     # 引导投影只进请求不进历史：随后的压缩判定与估算仍用未投影
                     # 的 messages，压缩成功重建历史后会在 Request 组装处再投影。
@@ -2142,14 +2353,18 @@ class Agent:
                     budget_request = Request(messages=_pkg_symbol('deduplicate_results', deduplicate_results)(projected_messages), tools=[] if final_round else tool_defs,
                                              system=System(stable=stable_system, environment=env_text), reminder=reminder,
                                              output_contract=turn_contract)
+                    tokenizer = manager._tokenizer()
                     non_tool_overhead = request_overhead(Request(
                         system=budget_request.system, reminder=budget_request.reminder,
                         output_contract=budget_request.output_contract,
-                    ))
+                    ), tokenizer=tokenizer)
                     dir_overhead = math.ceil(len(tool_directory.encode('utf-8')) / 3) if (tool_directory and not final_round) else 0
                     self._base_request_overhead = max(0, non_tool_overhead - dir_overhead)
-                    budget_overhead = request_overhead(budget_request)
-                    full_input = _pkg_symbol('estimate_request', estimate_request)(budget_request, conv)
+                    budget_overhead = request_overhead(budget_request, tokenizer=tokenizer) if budget_request.tools else non_tool_overhead
+                    est_fn = _pkg_symbol('estimate_request', estimate_request)
+                    full_input = est_fn(
+                        budget_request, conv, overhead_tokens=budget_overhead,
+                    ) if est_fn is _DEFAULT_ESTIMATE_REQUEST else est_fn(budget_request, conv)
                     reuse_budget = True
                     output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
                     safety = safety_margin(manager.context_window)
@@ -2165,7 +2380,7 @@ class Agent:
                     # 记一次失败（小窗口模型上会每轮重试，直到整个会话被熔断）。
                     proactive = (not manager.runtime.auto_compact.tripped()
                                  and full_input >= input_limit)
-                    if not auto_compaction_failed and (manager.should_auto_compact(conv, messages) or
+                    if not auto_compaction_failed and (manager.should_auto_compact(conv, budget_request.messages) or
                             (proactive and keep_start(messages) > 0)):
                         # Compaction hooks and history replacement can change
                         # the projection. Rebuild even if the attempt fails.
@@ -2439,7 +2654,7 @@ class Agent:
                                 conv, active_response, request, '正在按交付前的规格核对补齐。'):
                             yield ev
                         continue
-                    if self.reply_review_provider is not None and turn_contract is None:
+                    if self._reply_review_active() and turn_contract is None:
                         async for ev in self._run_reply_review(request, active_response, iteration):
                             yield ev
                     if missing_ui and turn_contract is None:

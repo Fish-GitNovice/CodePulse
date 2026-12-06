@@ -213,10 +213,14 @@ class CompletionTracker:
                 returned = {}
             if not isinstance(returned, dict):
                 returned = {}
+            op_evidence = getattr(result, 'verification', None)
+            if (op_evidence is None and call.tool_name == 'run' and not result.is_error
+                    and call.tool_id in getattr(self.ui, 'accepted_run_ids', ())):
+                op_evidence = {'status': 'passed', 'scope': 'ui_test_receipt'}
             self.operations[key] = {'tool': call.tool_name, 'tool_id': call.tool_id, 'target': key[1], 'failed': result.is_error,
                                     'position': self.position,
                                     'page_id': returned.get('page_id', call.arguments.get('page_id')),
-                                    'code': result.code, 'evidence': getattr(result, 'verification', None)}
+                                    'code': result.code, 'evidence': op_evidence}
         if call.tool_name in {'verify_task', 'validate_file', 'deliver'}:
             try:
                 report = json.loads(result.content)
@@ -260,7 +264,7 @@ class CompletionTracker:
             self._version, self.position, len(self.checks), len(self.unverified_artifacts),
             ui.active, ui.game, ui.graphics, ui.recreate, ui.changed,
             ui.position, ui.revision, ui.tested_revision,
-            len(ui.screenshots), len(ui.viewed), len(ui.visual_issues),
+            len(ui.screenshots), len(ui.viewed), len(ui.visual_issues), len(ui.visual_advisories),
             len(ui.visual_failures), ui.recovery_attempts, ui.metrics_ready,
             ui.visual_tools, len(ui.reference_images), len(ui.discovered_references),
         )
@@ -277,31 +281,43 @@ class CompletionTracker:
         # a different file must not erase an incomplete result for this one.
         latest_file_checks = {}
         latest_conditions = {}
+        check_meta: dict[int, tuple[str, str | None]] = {}
         for report in self.checks:
             for check in report.get('checks', []):
                 evidence = check.get('evidence', {})
                 passed = bool(check.get('passed')) and not check.get('stale')
-                latest_conditions[self._condition_key(check)] = passed
-                if check.get('kind') == 'file' and evidence.get('path'):
-                    path = str((self.project / evidence['path']).resolve())
-                    latest_file_checks[path] = passed
+                ckey = self._condition_key(check)
+                cpath = str((self.project / evidence['path']).resolve()) if evidence.get('path') else None
+                check_meta[id(check)] = (ckey, cpath)
+                latest_conditions[ckey] = passed
+                if check.get('kind') == 'file' and cpath:
+                    latest_file_checks[cpath] = passed
         failed_paths = {condition['path'] for key, passed in latest_conditions.items()
                         if not passed and (condition := json.loads(key)).get('path')
                         and condition.get('kind') in {'file', 'file_contains', 'json_value', 'presentation'}}
+        op_targets: dict[str, str] = {}
         def covered(op):
             # Unrelated successful checks cannot clear an unchecked operation.
+            op_target_resolved = None
+            if op['target']:
+                op_target_resolved = op_targets.get(op['target'])
+                if op_target_resolved is None:
+                    op_target_resolved = str(Path(op['target']).resolve())
+                    op_targets[op['target']] = op_target_resolved
             for report in self.checks:
                 if report.get('position', 0) <= op['position']:
                     continue
                 for check in report.get('checks', []):
-                    if check.get('stale') or not latest_conditions.get(self._condition_key(check), False):
+                    if check.get('stale'):
+                        continue
+                    ckey, path = check_meta[id(check)]
+                    if not latest_conditions.get(ckey, False):
                         continue
                     evidence = check.get('evidence', {})
-                    path = str((self.project / evidence['path']).resolve()) if evidence.get('path') else None
                     if path and (path in failed_paths or not latest_file_checks.get(path, True)):
                         continue
-                    if check.get('passed') and op['target'] and evidence.get('path'):
-                        if path == str(Path(op['target']).resolve()):
+                    if check.get('passed') and op_target_resolved and path:
+                        if path == op_target_resolved:
                             return True
                     if (check.get('passed') and check.get('kind') == 'browser' and op['tool'] == 'browser'
                             and op.get('page_id') and evidence.get('page_id') == op['page_id']):
@@ -375,6 +391,9 @@ class CompletionTracker:
             self.ui.tested_revision = -1
             self.ui.viewed.clear()
             self.ui.screenshots.clear()
+            self.ui.primary_screenshots.clear()
+            self.ui.screenshot_groups.clear()
+        self.ui.accepted_run_ids.clear()
         self._version += 1
         self._assessment_cache = None
 

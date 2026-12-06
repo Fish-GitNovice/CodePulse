@@ -98,12 +98,20 @@ def manage(config, values, *arguments, output=None):
                env=child_env(config, values), output=output)
 
 
+_HEALTH_CLIENT: httpx.Client | None = None
+
+
 def health(config):
+    global _HEALTH_CLIENT
     try:
         # 环境与存储指纹只回显给持有本实例 ID 的探活方：GET 参数带上启动器
         # 生成的随机 ID，与 Django 侧 health 的减信息门配对。
-        response = httpx.get(config["origin"] + "/health", trust_env=False, timeout=2,
-                             params={"instance": config.get("instance", "")})
+        if _HEALTH_CLIENT is None:
+            _HEALTH_CLIENT = httpx.Client(trust_env=False, timeout=2)
+        response = _HEALTH_CLIENT.get(
+            config["origin"] + "/health",
+            params={"instance": config.get("instance", "")},
+        )
         data = response.json().get("data", {})
         return (response.status_code == 200 and data.get("instance") == config["instance"]
                 and data.get("storage") == "postgresql" and data.get("mode") == "local")

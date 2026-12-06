@@ -13,12 +13,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import replace
 import time
 
 from ..config import ProviderConfig
 from ..reasoning import can_disable_thinking, reasoning_options
-from . import Message, Request, StreamEnd, System, new_provider
+from . import Message, Request, StreamEnd, new_provider
 from .errors import (
     AuthenticationError,
     LLMError,
@@ -84,7 +85,7 @@ async def _probe_async(cfg: ProviderConfig, timeout: float) -> None:
                 if hasattr(result, "__await__"):
                     await result
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("关闭探测客户端失败", exc_info=True)
 
 
 def probe_provider(

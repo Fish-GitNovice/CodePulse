@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import argparse
 import ipaddress
 import json
@@ -316,42 +317,68 @@ class _Handler(BaseHTTPRequestHandler):
         self._json({"code": 403, "msg": "登录服务地址无效。", "data": {}}, status=403)
         return False
 
+    @contextmanager
+    def _track_request(self):
+        lock = getattr(self.server, "_request_lock", None)
+        if lock is None:
+            yield True
+            return
+        with lock:
+            if getattr(self.server, "_stopping", False):
+                self.close_connection = True
+                yield False
+                return
+            self.server._active_requests += 1
+        try:
+            yield True
+        finally:
+            with lock:
+                self.server._active_requests -= 1
+                if self.server._active_requests <= 0:
+                    lock.notify_all()
+
     # ── 路由 ────────────────────────────────────────────────────────────
     def do_GET(self):                       # noqa: N802 (http.server 的约定)
         self._cookie = ""
         if not self._check_host():
             return
-        url = urlsplit(self.path)
-        path, query = url.path, parse_qs(url.query)
-        if path in {"/", "/health"}:
-            return self._json({"code": CODE_OK, "msg": "ok",
-                               "data": {"service": "codepulse-auth",
-                                        "prefix": self.prefix,
-                                        "states": len(self.state.states)}})
-        if path == "/sso/authorize":
-            return self._authorize(query)
-        if path.startswith("/sso/assets/"):
-            asset = WEB_ASSETS.get(path.removeprefix("/sso/assets/"))
-            if asset:
-                return self._send(asset[0].read_bytes(), asset[1])
-        if path == f"{self.prefix}/auth/token":
-            return self._token(query)
-        if path == f"{self.prefix}/login/account":
-            return self._account(query)
-        if path == f"{self.prefix}/accounts":
-            return self._accounts()
-        return self._json({"code": 404, "msg": f"没有这个接口：{path}", "data": {}}, status=404)
+        with self._track_request() as active:
+            if not active:
+                return self._json({"code": 503, "msg": "服务正在关闭。", "data": {}}, status=503)
+            url = urlsplit(self.path)
+            path, query = url.path, parse_qs(url.query)
+            if path in {"/", "/health"}:
+                return self._json({"code": CODE_OK, "msg": "ok",
+                                   "data": {"service": "codepulse-auth",
+                                            "prefix": self.prefix,
+                                            "states": len(self.state.states)}})
+            if path == "/sso/authorize":
+                return self._authorize(query)
+            if path.startswith("/sso/assets/"):
+                asset = WEB_ASSETS.get(path.removeprefix("/sso/assets/"))
+                if asset:
+                    return self._send(asset[0].read_bytes(), asset[1])
+            if path == f"{self.prefix}/auth/token":
+                return self._token(query)
+            if path == f"{self.prefix}/login/account":
+                return self._account(query)
+            if path == f"{self.prefix}/accounts":
+                return self._accounts()
+            return self._json({"code": 404, "msg": f"没有这个接口：{path}", "data": {}}, status=404)
 
     def do_POST(self):                      # noqa: N802
         self._cookie = ""
         if not self._check_host():
             return
-        try:
-            return self._route_post()
-        except WebAuthError as exc:
-            return self._json({"code": exc.status, "msg": str(exc), "data": {
-                "field": exc.field, "retry_after": exc.retry_after,
-                "expired": getattr(exc, "expired", False)}}, status=exc.status)
+        with self._track_request() as active:
+            if not active:
+                return self._json({"code": 503, "msg": "服务正在关闭。", "data": {}}, status=503)
+            try:
+                return self._route_post()
+            except WebAuthError as exc:
+                return self._json({"code": exc.status, "msg": str(exc), "data": {
+                    "field": exc.field, "retry_after": exc.retry_after,
+                    "expired": getattr(exc, "expired", False)}}, status=exc.status)
 
     def _route_post(self):
         url = urlsplit(self.path)
@@ -646,6 +673,9 @@ class AuthServer:
                     print(f"[demo] 演示账号 {username}（{username}@example.test）密码：{password}")
         self._httpd.account_directory = self.directory
         self._httpd.browser_auth = BrowserAuth(self.directory)
+        self._httpd._request_lock = threading.Condition()  # type: ignore[attr-defined]
+        self._httpd._active_requests = 0                   # type: ignore[attr-defined]
+        self._httpd._stopping = False                      # type: ignore[attr-defined]
         self._thread: threading.Thread | None = None
         self._stopped = False
 
@@ -672,12 +702,24 @@ class AuthServer:
         if self._stopped:
             return
         self._stopped = True
+        lock = getattr(self._httpd, "_request_lock", None)
+        if lock is not None:
+            with lock:
+                self._httpd._stopping = True               # type: ignore[attr-defined]
         if self._thread is not None:
             self._httpd.shutdown()
         self._httpd.server_close()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if lock is not None:
+            deadline = time.monotonic() + 5.0
+            with lock:
+                while self._httpd._active_requests > 0:    # type: ignore[attr-defined]
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    lock.wait(timeout=remaining)
         self.directory.close()
 
     def __enter__(self) -> "AuthServer":

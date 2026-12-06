@@ -1,5 +1,4 @@
 """Capture our client over a controlled silver backdrop; no model request."""
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 

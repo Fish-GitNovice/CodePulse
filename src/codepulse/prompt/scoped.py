@@ -4,8 +4,11 @@ from __future__ import annotations
 from collections import OrderedDict
 from hashlib import sha256
 from pathlib import Path
+import re
 
 from .budget import SCOPED_INSTRUCTION_BYTES, bounded_data_text, data_json
+
+_INCLUDE_DIRECTIVE_RE = re.compile(r"^\s*@(?:include\s|\.?[./\\])", re.M)
 
 
 class ScopedInstructions:
@@ -47,8 +50,10 @@ class ScopedInstructions:
             overhead = len(data_json({'directory': scope, 'instructions': ''}).encode('utf-8')) + 4
             text = bounded_data_text(text, SCOPED_INSTRUCTION_BYTES - overhead, '目录规范')
         entry = (scope, text, sha256(text.encode('utf-8')).hexdigest())
-        # 仅在无目录规范或不含 @include 风险时缓存（含外部引用时保持实时展开）。
-        if not text or '@' not in text:
+        # 仅在无目录规范或不含显式 @include / @./ 引用语法时缓存（邮箱与代码装饰器不绕过缓存）。
+        if not text or not _INCLUDE_DIRECTIVE_RE.search(text):
+            if len(self._load_cache) >= 128:
+                self._load_cache.pop(next(iter(self._load_cache)))
             self._load_cache[scope] = (fingerprint, entry)
         return entry
 

@@ -34,7 +34,7 @@ def build_atlas():
     from PySide6.QtWidgets import QApplication
     from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal, paint_wallpaper_shade
 
-    app = QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])
     reveal = WallpaperReveal()
     source = reveal._poster
     width, height = source.width(), source.height()

@@ -9,13 +9,23 @@ import re
 
 # 触发词只管「提前置位」：即使这里没命中，写出真实交互/渲染产物也会在 observe()
 # 里补激活，所以词表不必穷举用户的所有说法。
-_TARGET = re.compile(r'飞机大战|网页游戏|小游戏|游戏|前端|网站|网页|页面|落地页|仪表盘|'
-                     r'\b(?:website|frontend|web\s*app|web\s*game|landing page|web\s*page)\b', re.I)
+_TARGET = re.compile(
+    r'飞机大战|网页游戏|小游戏|游戏|前端|网站|网页|页面|落地页|仪表盘|'
+    r'(?:2d|svg|canvas)?\s*(?:动画|动效|插画)|(?:svg|canvas)\s*(?:绘制|场景|作品)|'
+    r'\b(?:website|frontend|web\s*app|web\s*game|landing page|web\s*page|svg\s*animation)\b',
+    re.I,
+)
 # 图形/3D 是独立物种：验收口径是光照、材质、接地与画布分辨率，不是版面断点。
 # 注意：2D 游戏和普通前端也常提"渲染/粒子"，不可据此误注入 3D 低多边形/Three.js 规则；
 # 真写 Three.js/WebGL 时 _PRODUCT_GRAPHICS 仍会自动补激活。
 _GRAPHICS = re.compile(r'3\s*d|三维|低多边形|low[-\s]?poly|three\.?js|webgl2?|webgpu|shader|glsl|着色器|'
                        r'3d\s*建模|三维建模|光线追踪|场景搭建', re.I)
+# 2D 角色/插画是第三种物种：既不是 3D（无光照材质），也不是游戏（无玩法），
+# 通用前端口径只问"渲染是否成立"，问不到"造型是否成立"。这里单独开一条。
+_FIGURE = re.compile(r'插画|立绘|角色|吉祥物|卡通|矢量绘|剪影|拟人|手绘|'
+                     r'\b(?:character|mascot|illustration|vector\s*art|creature|avatar)\b', re.I)
+_VECTOR_SHAPE = re.compile(r'<(?:path|circle|ellipse|polygon|polyline)\b', re.I)
+_VECTOR_FIGURE_MIN_SHAPES = 12
 _ACTION = re.compile(r'写|做|生成|制作|创建|实现|开发|重写|设计|搭建|复刻|还原|仿写|仿制|'
                      r'\b(?:build|create|implement|design|make|rewrite|recreate|clone)\b', re.I)
 # 明确要求“复刻/还原/仿制/照原版”时自动激活参考图查证与联网检索预载。
@@ -36,6 +46,8 @@ _JS_RENDER_MARKUP = re.compile(
 _PRODUCT_GRAPHICS = re.compile(r'new\s+THREE\.|WebGLRenderer|OrbitControls|gl_FragColor|'
                                r'ShaderMaterial|BufferGeometry|InstancedMesh', re.I)
 _UI_SUFFIXES = {'.html', '.htm', '.jsx', '.tsx', '.vue', '.svelte'}
+_SCRIPT_UI_SUFFIXES = {'.js', '.mjs', '.ts'}
+_STYLE_SHADER_SUFFIXES = {'.css', '.scss', '.glsl', '.vert', '.frag', '.wgsl'}
 _CHECK_KINDS = {'interaction', 'layout', 'visual'}
 RECEIPT_PREFIX = 'CODEPULSE_UI_TEST='
 
@@ -132,24 +144,49 @@ def graphics_reminder():
     return ('【图形/3D 场景验收】\n'
             '先定美术方案再写第一行代码：主光方向与色温、补光强度、5 个色值（地面/植被/主体/暗部/天空）、'
             '主体占屏比、雾的起止距离。跳过这一步直接堆 primitive，就会得到「每件都在、每件都没调」的清单式场景。\n'
-            '低多边形靠三件事立住：① 面片明暗分割——环境光压到 0.25~0.35，主光给方向，亮面/暗面亮度比约 1:0.55；'
-            '② 接地——所有离地道具 castShadow，接触点有暗部，不允许悬浮；③ 空气透视——用雾把远景推向天空色，'
-            '远近同饱和会让画面彻底扁平。\n'
+            '低多边形靠四件事立住：① 面片明暗分割——环境光压到 0.25~0.35，主光给 35°~55° 侧斜方向，亮面/暗面亮度比约 1:0.55；'
+            '② 接地、吃水与骨骼对齐——所有离地道具 castShadow，接触点有暗部，不允许悬浮；水上船只/浮标必须使用完整闭口船壳并高于波峰；双侧肢体/踏板（hip/crank/pedal）必须同侧同号（`hip.z * pedal.z > 0`），严禁左右接反造成 X 形交叉腿穿模；'
+            '③ 描边与造型纪律——严禁对薄板/屋檐/栏杆/硬面模型用 BackSide 统一放大描边（scale.setScalar 会产生巨大黑块脏边）；云朵用软渐变片或体积噪声（禁硬白球），石阶/植被非均匀随机化；'
+            '④ 空气透视、播放默认与镜头连贯——用雾把远景推向天空色，ShaderMaterial 与主体保持同一色彩空间与 ACESFilmic（+ exposure 1.0~1.1），叠在 3D 画布上的提示文字必须有半透明对比衬底；用户明确要求 3D 动画/短片时首帧默认播放（`playing = true`，禁因 `prefers-reduced-motion` 首帧锁死）；多镜头短片全片共享连续世界时间与位置，镜头二须从互补机位/侧环绕衔接推进，严禁切回同侧原点再走一遍相同拉远轨迹。\n'
             '造型语言要统一：树是硬面，地形就不能是光滑细分曲面；屋檐要有厚度、门窗要有进深。'
-            '色调映射不能留空（ACESFilmic + exposure 1.0~1.1），否则高光全部硬裁剪成奶白。\n'
+            '静态预览与本地测试默认严格限制外链 CDN：优先引用项目同目录本地库或内联自包含脚本，不要先写外链 CDN 失败后再补丁式塞入几百 KB 压缩库。\n'
             '画布分辨率是画质的底线：renderer.setPixelRatio(Math.min(devicePixelRatio, 2))，'
             'CSS 尺寸与画布同步；canvas 后备缓冲小于 CSS×dpr 的 90% 会被判失败。\n'
             '完整场景通常 1500~3000 行，不要为了塞进一轮而删细节：先 write 骨架与美术参数，'
             '再用 edit 分段补全（光照/材质、地形与植被、道具与细节、交互与界面）。'
             '单轮输出被上限截断会作废重写，反而更费时间。\n'
             '交付前用 ui_test 量画面指标（plan 写 "visual": true；画布占屏 ≥40% 时默认开启）：'
+            '用 wait_for 或 ready_expression 精准等首帧就绪，不要死等 wait: 4500；'
             '门槛是亮度 p95-p5 ≥ 0.18、无白屏/黑屏、canvas 后备缓冲 ≥ CSS×dpr 的 90%；'
             '质量目标另算——平均饱和度 ≥ 0.3、对比 ≥ 0.25。'
             '指标不达标不会生成回执。指标只证明渲染成立，构图与美感仍要自己看图判断。\n')
 
 
+def figure_reminder():
+    """2D 角色/插画的验收口径：判的是造型，不是渲染。
+
+    这类任务反复出现的失败不是"没画"，而是"每一轮都更正确、没有一轮更好看"：
+    模型把"不好看"翻译成一串能命名的缺陷，然后逐条打补丁，骨架一直没换。
+    根因是口径里没有目标表征（想画成什么样）与判据（怎么算画对了）。
+    """
+    return ('【2D 角色/插画造型验收】\n'
+            '截图全绿只证明"画出来了"，不证明"像"。这一项必须按造型判据单独过：\n'
+            '① 先定目标表征再代码联动：在 JS 中定义共享锚点表 ANCHOR（地面线、轮心、坐垫、曲柄、手把、颈根、头心、喙根、篮筐等），'
+            '由同一套坐标函数或父 <g transform> 驱动相连部件的路径与挂载，严禁各部位单独硬写脱离锚点的死坐标（避免改头断颈、腿穿车架、道具飘出容器）；'
+            '同时定 5 个明度值（主体亮面/主体暗面/次级块面/深色端点/背景）。没有参照图就先找 1 张侧视参考'
+            '（web_search / web_fetch 取原图并 read_image 看），按比例换算。\n'
+            '② 三条硬判据，任一条不过就改骨架，不许只挪坐标：\n'
+            '   体块比例——主体长宽比、头宽/体长、喙长/头宽是否接近参照；\n'
+            '   部件衔接——顶线是否一条顺下来（禁"球上插一根管""一刀直切糊在球上"）、颈-头-喙有无台阶或断开间隙、手脚与车把/踏板/篮筐内道具是否实接；\n'
+            '   明暗分界——相邻部件至少差一个明度台阶（喙与喉囊、翼与体、颈与胸），不能全白糊成一团。\n'
+            '③ 验收只看特写：ui_test 计划里用 screenshot_selectors 指定角色组（如 ["#pelican"]）。'
+            '整屏图 1 个坐标单位≈1 像素，看不出 3~5 像素的改动，会把"没生效"读成"到位"。\n'
+            '④ 同一处连续 2 轮只改数字坐标而轮廓节点没变，判定"方案无效"，必须换构造方式'
+            '（重定体块 / 换参照 / 换分层），再收尾。\n')
+
+
 def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has_open_preview=True,
-                      recreate=False, has_generate_image=False):
+                      recreate=False, has_generate_image=False, tested=False, figure=False):
     preview_line = (
         '纯静态 HTML 可直接传文件路径给 ui_test 自动起服测试，也可用 start_preview(path=入口文件) 获取常驻本机地址；'
         if has_start_preview
@@ -175,12 +212,32 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
         '点数完整网格列数与左右地标未裁切、构图无大片空天空/HUD 撞背景道具、零控制台/页面报错。\n'
         if game else ''
     )
+    if tested:
+        compact_anchors = ''
+        if graphics:
+            compact_anchors += ('【图形/3D 视觉核对】重点查：有无 BackSide 缩放黑块脏边、船体/浮体半淹没只剩浮空零件、'
+                                '硬白球云/毛毛虫石阶、水天与主体色调割裂、画布上提示文字缺对比衬底。\n')
+        if game:
+            compact_anchors += ('【2D/游戏视觉核对】深度优先于广度：核对桌面与窄屏完整网格列数、角色部件连接与接地投影、'
+                                '前景背景风格统一、无粗黑贴纸框/斑马投影/惨白受击穿帮与 HUD 压字。\n')
+        if figure:
+            compact_anchors += ('【2D 角色造型核对】只看特写：体块比例 / 部件衔接 / 明暗分界三条逐条过；'
+                                '轮廓节点没变就说明这轮没改到造型，不要以"已收敛"收尾。\n')
+        return ('【交互成品视觉验收】\n'
+                + ('造型判据（体块比例 / 部件衔接 / 明暗分界）逐条过之前，不算收敛；'
+                   '通过之后才按"不为轻微主观细节无限返工"收尾。\n' if figure else
+                   '集中修清阻塞问题与明显视觉差距（2~3 轮改查内收敛，不为轻微主观细节无限返工）；\n')
+                + '若修改了源码须重跑 ui_test，全部就绪后调用 deliver 登记主入口 HTML（并可用 open_preview 展示）。\n'
+                + recreate_block
+                + compact_anchors)
     return ('【交互成品制作与验收】\n'
             '先定视觉方向、坐标层级与核心路径再直接实现，不把可逆设计选择变成问卷；简洁不等于只交演示骨架。'
             '按需使用 frontend'
             + ('、game-2d' if game else '')
             + ('、graphics' if graphics else '')
-            + ' Skill 落实构图、层级、色彩与质感，不套同一种默认模板。\n'
+            + ' Skill 落实构图、层级、色彩与质感，不套同一种默认模板；'
+              '纯 2D/SVG/Canvas 动画让全屏画布做主角并配紧凑悬浮控制栏，禁止擅自加杂志刊号/大标题卡框；'
+              '用户要求的动画须默认播放（paused=false，禁因 reduced-motion 首帧锁死暂停），SVG rotate() 用角度制（弧度×180/π）。\n'
             '实现后在真实浏览器验证桌面与窄屏的布局、交互、失败/重开流程，分别检查首屏、关键区域与活跃交互状态。'
             '有 read_image 时直接看图；主模型无视觉但有 review_ui 时调用视觉模型审查；用户有参考图时用 reference_path 或 read_image 对照相近视口与区域。'
             '发现缺陷后集中修清所有阻塞问题与明显可见差距（不要人为限制每轮只改两三项），复查截图如仍有明显硬伤则在同一回合继续收敛，不要改一半就列出“还剩几项”停下；'
@@ -188,23 +245,28 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             '没有视觉通道时明确缺项，不向不能看图的子 Agent 反复委派。\n'
             + recreate_block
             + (graphics_reminder() if graphics else '')
+            + (figure_reminder() if figure else '')
             + game_block
             + preview_line
             + '已有开发服务先探活复用，连续失败先读日志定位原因。'
             + open_preview_line
             + '验收命令：python -m codepulse.ui_test <URL或本地HTML路径> [--plan plan.json | --plan-json JSON] --output 截图目录'
             '（静态 HTML 省略 plan 时也会自动执行双视口布局/画质/报错冒烟测试并截首屏与整页）。'
-            '计划格式：{"steps":[{"action":"click","selector":"#start"},{"action":"wait","ms":300},'
+            '计划格式：{"ready_expression":"window.__ready===true","offline":false,"steps":[{"action":"click","selector":"#start"},{"action":"wait","ms":300},'
+            '{"action":"wait_for","expression":"window.__sceneReady","timeout_ms":8000},'
             '{"action":"eval","expression":"window.__enterCombat && window.__enterCombat()"},'
             '{"action":"screenshot","name":"实战状态"},'
             '{"action":"expect","selector":"#hud","attribute":"data-state","value":"playing","name":"进入对局"}],'
             '"mobile_steps":[...],"screenshot_selectors":[...]}。'
-            '支持 click、fill(value)、press(key,duration_ms)、wait(ms)、eval(expression)、screenshot(name,selector 可选)、'
-            'expect(text / attribute+value / 只读 expression)；其中 eval 仅用于进入待测状态或推进帧以截实战图，不得篡改判定结果或绕过正常交互来伪造断言通过。'
+            '支持 click、fill(value)、press(key,duration_ms)、wait(ms)、wait_for(expression,timeout_ms)、eval(expression)、screenshot(name,selector 可选)、'
+            'expect(text / attribute+value / 只读 expression)；注意每条 expect 前必须先有 click/fill/press/eval（仅 wait/screenshot 不会置位交互；验动画请先 eval 记初值、wait 后再 expect 角度/坐标实质增量而非只判 !==）。'
+            'screenshot_selectors 仅在长页或细节未看清时选 1~2 个局部（勿重复列全屏画布/标题/小按钮），每视口保留 1~2 张关键 state 图，总截图控制在 6~10 张内。'
             '画布占屏 ≥40%（含窄屏铺满宽度的横屏画布）自动附带 kind=visual 指标断言（"visual": true/false 开关）。'
             '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(kind=ui, tool_id=该 run ID) 并读取截图。'
             '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。'
-            '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。')
+            '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。'
+            + ('角色/插画任务例外：必须固定传 screenshot_selectors（指向角色组），验收只认这张特写——'
+               '整屏图分辨不出造型改动，等于没验收。' if figure else ''))
 
 
 class UIQuality:
@@ -219,10 +281,14 @@ class UIQuality:
         self.revision = 0
         self.tested_revision = -1
         self.screenshots = set()
+        self.primary_screenshots = set()
         self.screenshot_stamps = {}
         self.screenshot_hashes = {}
+        self.screenshot_groups = {}
+        self.accepted_run_ids = set()
         self.viewed = {}
         self.visual_issues = {}
+        self.visual_advisories = {}
         self.tool_positions = {}
         self.sources = {}
         self.recovery_attempts = 0
@@ -239,6 +305,13 @@ class UIQuality:
         self.discovered_references = []
         # 回执里带实测画面指标时为 True：没有读图通道也能靠数字完成画面验收。
         self.metrics_ready = False
+        # 2D 角色/插画：验收要多一条"造型判据"，且必须有一张主体局部特写。
+        self.figure = False
+        # 本轮测试里的局部特写（kind=region）。整屏图看不出 3~5px 的改动，
+        # 没有特写就没有能判造型的证据，这一条是硬闸门而不是建议。
+        self.region_screenshots = set()
+        # 保留上一轮关键截图（优先局部特写 + 桌面主图），供多轮修改做回归对照，防止修好 A 却改断 B。
+        self.previous_round_screenshots = []
 
     def set_reference_images(self, records):
         self.reference_images = list(records or ())
@@ -257,20 +330,24 @@ class UIQuality:
         channel = ('unknown' if tools is None else 'direct' if 'read_image' in tools
                    else 'review_ui' if 'review_ui' in tools else 'unavailable')
         test_position = getattr(self, '_test_position', self.position)
-        raw_pending = sorted(path for path in self.screenshots if self.viewed.get(path, -1) <= test_position)
-        pending, seen_hashes = [], set()
+        primary = getattr(self, 'primary_screenshots', set())
+        raw_pending = sorted(
+            (path for path in self.screenshots if self.viewed.get(path, -1) <= test_position),
+            key=lambda path: (path not in primary, path),
+        )
+        pending, seen_groups = [], set()
         for path in raw_pending:
-            digest = self.screenshot_hashes.get(path)
-            if digest and digest in seen_hashes:
+            group = self._screenshot_group(path)
+            if group and group in seen_groups:
                 continue
-            if digest:
-                seen_hashes.add(digest)
+            if group:
+                seen_groups.add(group)
             pending.append(path)
         failures = [dict(tool=name, **failure) for name, failure in sorted(self.visual_failures.items())
                     if tools is None or name in tools]
         return {'channel': channel, 'available_tools': sorted(tools or ()),
                 'total': len(self.screenshots), 'pending_count': len(pending),
-                'pending_screenshots': pending[:6], 'failures': failures}
+                'pending_screenshots': pending[:8], 'failures': failures}
 
     @property
     def recovery_requested(self) -> bool:
@@ -309,6 +386,28 @@ class UIQuality:
             # 3D 游戏两套口径都要：玩法节奏与画面质感是两件事。
             self.graphics = self.graphics or graphics
             self.recreate = self.recreate or recreate
+        # 角色/插画类措辞：走造型判据。只认"要画一个东西"的意图，
+        # 不因为页面里出现"角色"两个字就把普通版面也拽进来。
+        # "画/绘制"不在 _ACTION 词表里（避免误伤改配置之类的任务），但它们
+        # 与插画词组合时就是明确的美术意图，应当直接激活。
+        if _FIGURE.search(text) and (_ACTION.search(text) or re.search(r'画|绘', text)):
+            self.active = True
+            self.figure = True
+
+    def note_vector_figure(self, content: str) -> bool:
+        """产物驱动：一个 SVG 场景（viewBox + 十余个图元）就是插画，不必等用户说"角色"。
+
+        图标、折线图这类只有两三个图元的 SVG 不在此列——它们的验收口径是版面，
+        不是造型。
+        """
+        if self.figure or not content:
+            return False
+        if not _SVG_VIEWBOX.search(content):
+            return False
+        if len(_VECTOR_SHAPE.findall(content)) < _VECTOR_FIGURE_MIN_SHAPES:
+            return False
+        self.figure = True
+        return True
 
     def output_floor(self):
         """本任务要求的单轮输出下限；非交付物任务返回 0（沿用档位预算）。
@@ -327,6 +426,25 @@ class UIQuality:
             return True
         return bool(_SVG_VIEWBOX.search(text) and len(_SVG_PRIMITIVE.findall(text)) >= 4)
 
+    def _read_probe_slices(self, path: str) -> str | None:
+        """Read head + tail slices so embedded vendor bundles do not hide trailing scene code."""
+        target = self._path(path) if path else ''
+        if not target or not Path(target).is_file():
+            return None
+        try:
+            size = Path(target).stat().st_size
+            if size > 4_000_000:
+                return None
+            with open(target, 'rb') as handle:
+                head = handle.read(256_000)
+                tail = b''
+                if size > 256_000:
+                    handle.seek(max(256_000, size - 256_000))
+                    tail = handle.read(256_000)
+        except OSError:
+            return None
+        return (head + b'\n' + tail).decode('utf-8', errors='ignore')
+
     def _renders(self, content, path):
         """True when this write/edit produces a page that actually renders or reacts.
 
@@ -341,11 +459,18 @@ class UIQuality:
         try:
             if Path(target).stat().st_size > 4_000_000:
                 return True
-            with open(target, 'r', encoding='utf-8', errors='ignore') as handle:
-                head = handle.read(400_000)
         except OSError:
             return False
-        return self._has_render_or_vector_art(head)
+        sample = self._read_probe_slices(path)
+        return bool(sample and self._has_render_or_vector_art(sample))
+
+    def _has_graphics(self, content: str, path: str) -> bool:
+        if _PRODUCT_GRAPHICS.search(content or ''):
+            return True
+        if Path(path).suffix.lower() not in _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | {'.glsl', '.vert', '.frag', '.wgsl'}:
+            return False
+        sample = self._read_probe_slices(path)
+        return bool(sample and _PRODUCT_GRAPHICS.search(sample))
 
     def _path(self, path):
         return str((self.project / path).resolve())
@@ -358,30 +483,94 @@ class UIQuality:
         except OSError:
             return None
 
-    @staticmethod
-    def _file_hash(path):
+    _hash_cache: dict[str, tuple[tuple[int, int], str]] = {}
+
+    @classmethod
+    def _file_hash(cls, path):
+        stamp = cls._stamp(path)
+        if stamp is None:
+            return None
+        cached = cls._hash_cache.get(path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
         try:
-            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         except OSError:
             return None
+        if len(cls._hash_cache) >= 64:
+            cls._hash_cache.clear()
+        cls._hash_cache[path] = (stamp, digest)
+        return digest
+
+    def _screenshot_group(self, path: str) -> str | None:
+        return self.screenshot_groups.get(path) or self.screenshot_hashes.get(path)
+
+    @staticmethod
+    def _thumb_info(path: str):
+        from PIL import Image
+        try:
+            with Image.open(path) as img:
+                return img.size, img.convert('RGB').resize((32, 32)).tobytes()
+        except (OSError, ValueError):
+            return None
+
+    def _build_screenshot_groups(self, evidence) -> dict[str, str]:
+        groups = {path: digest for path, digest in self.screenshot_hashes.items() if digest}
+        for viewport in evidence.get('viewports', ()):
+            primary = self._path(viewport['screenshot'])
+            p_info = self._thumb_info(primary)
+            if p_info is None:
+                continue
+            p_size, p_bytes = p_info
+            p_key = groups.setdefault(primary, primary)
+            for item in viewport.get('screenshots', ()):
+                if item.get('kind') not in {'initial', 'full_page'}:
+                    continue
+                cand = self._path(item['path'])
+                if cand == primary:
+                    continue
+                c_info = self._thumb_info(cand)
+                if c_info is None:
+                    continue
+                c_size, c_bytes = c_info
+                if c_size == p_size:
+                    diff = sum(abs(a - b) for a, b in zip(p_bytes, c_bytes)) / len(p_bytes)
+                    if diff < 3.0:
+                        groups[cand] = p_key
+        return groups
 
     def _mark_viewed(self, resolved_path: str) -> None:
         self.viewed[resolved_path] = self.position
-        digest = self.screenshot_hashes.get(resolved_path)
-        if digest:
-            for other, other_digest in self.screenshot_hashes.items():
-                if other_digest == digest:
+        group = self._screenshot_group(resolved_path)
+        if group:
+            for other in self.screenshots:
+                if self._screenshot_group(other) == group:
                     self.viewed[other] = self.position
+
+    def _reset_test_evidence(self):
+        if self.screenshots:
+            candidates = list(dict.fromkeys([
+                *sorted(self.region_screenshots)[:2],
+                *sorted(self.primary_screenshots)[:1],
+            ]))
+            existing = [p for p in candidates if Path(p).is_file()]
+            if existing:
+                self.previous_round_screenshots = existing
+        self.changed = True
+        self.revision = self.position
+        self.screenshots.clear()
+        self.primary_screenshots.clear()
+        self.screenshot_hashes.clear()
+        self.screenshot_groups.clear()
+        self.visual_issues.clear()
+        self.visual_advisories.clear()
+        self.metrics_ready = False
 
     def _refresh_sources(self):
         for path, previous in list(self.sources.items()):
             current = self._stamp(path)
             if current != previous:
-                self.changed = True
-                self.revision = self.position
-                self.screenshots.clear()
-                self.screenshot_hashes.clear()
-                self.metrics_ready = False
+                self._reset_test_evidence()
                 self.sources[path] = current
 
     def observe(self, call, result):
@@ -426,16 +615,16 @@ class UIQuality:
             # 静态报告（无 canvas/script/事件绑定）仍然不激活。
             if suffix in _UI_SUFFIXES and (self.active or self._renders(content, path)):
                 self.active = True
-            elif suffix in {'.js', '.ts'} and not self.active and _JS_RENDER_MARKUP.search(content):
+            elif suffix in _SCRIPT_UI_SUFFIXES and not self.active and _JS_RENDER_MARKUP.search(content):
                 self.active = True
-            if _PRODUCT_GRAPHICS.search(content):
+            if _PRODUCT_GRAPHICS.search(content) or (not self.graphics and self._has_graphics(content, path)):
                 self.active = True
                 self.graphics = True
-            if self.active and suffix in _UI_SUFFIXES | {'.js', '.ts', '.css', '.scss'}:
-                self.changed = True
-                self.revision = self.position
-                self.screenshots.clear()
-                self.screenshot_hashes.clear()
+            # 写出来的就是一个 SVG 场景时，造型口径自动生效，不等用户事后纠正。
+            if self.active:
+                self.note_vector_figure(content)
+            if self.active and suffix in _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | _STYLE_SHADER_SUFFIXES:
+                self._reset_test_evidence()
                 self.sources[self._path(path)] = self._stamp(self._path(path))
         if name == 'run' and self.active:
             recorded = False
@@ -445,6 +634,7 @@ class UIQuality:
                 except (ValueError, KeyError, TypeError, OSError):
                     evidence = None
                 if evidence is not None:
+                    self.accepted_run_ids.add(call.tool_id)
                     self._record_ui_evidence(evidence, self.position)
                     recorded = True
             if not recorded:
@@ -463,6 +653,7 @@ class UIQuality:
             if evidence.get('scope') == 'ui_visual_review' and evidence.get('path') == self._path(path):
                 self._mark_viewed(self._path(path))
                 self.visual_issues[self._path(path)] = evidence.get('blocking_issues', [])
+                self.visual_advisories[self._path(path)] = evidence.get('advisory_issues', [])
         if name != 'verify_task':
             return
         try:
@@ -481,10 +672,18 @@ class UIQuality:
             item.get('kind') == 'visual'
             for viewport in evidence.get('viewports', [])
             for item in viewport.get('checks', []))
+        self.primary_screenshots = {self._path(v['screenshot']) for v in evidence['viewports']}
         captures = {self._path(p) for v in evidence['viewports'] for p in screenshot_paths(v)}
+        self.region_screenshots = {
+            self._path(item['path'])
+            for v in evidence.get('viewports', [])
+            for item in v.get('screenshots', [])
+            if item.get('kind') == 'region' and item.get('path')
+        }
         if source != getattr(self, '_test_position', -1) or captures != self.screenshots:
             self.screenshot_stamps = {path: self._stamp(path) for path in captures}
             self.screenshot_hashes = {path: self._file_hash(path) for path in captures}
+            self.screenshot_groups = self._build_screenshot_groups(evidence)
         self.screenshots = captures
         self._test_position = source
 
@@ -500,6 +699,9 @@ class UIQuality:
             elif self.graphics and not self.metrics_ready:
                 missing.append('画面指标未测：重跑 ui_test 并保留 kind=visual 断言'
                                '（饱和度、亮度分布、canvas 后备缓冲），没有数字不算验收')
+            elif self.figure and not self.region_screenshots:
+                missing.append('角色/插画缺局部特写：ui_test 计划里加 screenshot_selectors（指向角色组）。'
+                               '整屏图分辨不出 3~5px 的造型改动，造型判据必须在特写上核对')
             elif not (self.metrics_ready and self.visual_tools == set()) and (
                     not self.screenshots
                     or any(self.viewed.get(path, -1) <= self._test_position for path in self.screenshots)):
@@ -529,7 +731,7 @@ class UIQuality:
             details.append('本轮已提供 read_image，直接用 read_image 亲自查看实际截图并与用户参考图对照，无需转交其他模型。')
         if visual['pending_count']:
             details.append('待看截图 ' + str(visual['pending_count']) + ' 张，先处理：'
-                           + json.dumps(visual['pending_screenshots'][:3], ensure_ascii=False))
+                           + json.dumps(visual['pending_screenshots'][:8], ensure_ascii=False))
         if self.reference_images:
             if visual['channel'] == 'direct':
                 ref_hint = '用户附带的参考图本地路径（可用 read_image 重看原图并与当前截图对照）：'
@@ -539,6 +741,14 @@ class UIQuality:
         elif self.recreate and visual['pending_count'] and self.discovered_references:
             details.append('验收当前截图时，请在同回合重新 read_image 以下本地原版参考图并排对照，避免长轮次后遗忘原版构图与色彩：'
                            + json.dumps(self.discovered_references[-2:], ensure_ascii=False))
+        prev_shots = [p for p in self.previous_round_screenshots if Path(p).is_file() and p not in self.screenshots]
+        if visual['pending_count'] and prev_shots:
+            if visual['channel'] == 'review_ui':
+                details.append('本轮为多轮复测，调用 review_ui 时可传入 previous_path 做前后回归对照（防止修好局部却改断原本正常的连接）：'
+                               + json.dumps(prev_shots[:2], ensure_ascii=False))
+            elif visual['channel'] == 'direct':
+                details.append('本轮为多轮复测，查看新图时请与上一轮关键截图并排对照，核对未引入新的脱节/悬空退化：'
+                               + json.dumps(prev_shots[:2], ensure_ascii=False))
         for failure in visual['failures']:
             details.append(f"{failure['tool']} 上次失败：{failure['code']}；{failure['next_step']}。")
         # Preserve concrete repair targets across compaction; merely repeating
@@ -549,10 +759,18 @@ class UIQuality:
         if blocking:
             details.append('当前截图的严重问题（审查意见，须结合实际实现核对）：'
                            + json.dumps(blocking, ensure_ascii=False))
+        advisories = [dict(path=path, **{key: str(issue.get(key, ''))[:200]
+                                         for key in ('region', 'problem', 'suggestion')})
+                      for path in sorted(self.screenshots) for issue in self.visual_advisories.get(path, [])][:3]
+        if advisories:
+            details.append('当前截图的较明显视觉瑕疵（建议一并修复后重测）：'
+                           + json.dumps(advisories, ensure_ascii=False))
+        tested = bool(self.changed and self.tested_revision == self.revision and self.screenshots)
         return (workflow_reminder(self.game, self.graphics,
                                   has_start_preview=self.has_start_preview,
                                   has_open_preview=self.has_open_preview,
                                   recreate=self.recreate,
-                                  has_generate_image=self.has_generate_image)
+                                  has_generate_image=self.has_generate_image,
+                                  tested=tested, figure=self.figure)
                 + ('\n当前尚缺：' + '；'.join(pending) if pending else '')
                 + ('\n' + '\n'.join(details) if details else ''))

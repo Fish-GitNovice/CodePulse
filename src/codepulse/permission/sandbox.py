@@ -46,6 +46,19 @@ class PathSandbox:
     def __init__(self, root: str | Path, extra_roots: list[Path | str] | tuple[Path | str, ...] = ()) -> None:
         self.root = Path(root).expanduser().resolve()
         self.extra_roots: list[Path] = [Path(item).expanduser().resolve() for item in extra_roots]
+        self._root_norm = os.path.normcase(str(self.root))
+        self._cached_extra_key: tuple[Path, ...] = ()
+        self._cached_extra_norms: tuple[tuple[str, str], ...] = ()
+
+    def _norm_roots(self) -> tuple[tuple[str, str], ...]:
+        extra = tuple(self.extra_roots)
+        if extra != self._cached_extra_key or not self._cached_extra_norms:
+            self._cached_extra_key = extra
+            self._cached_extra_norms = (
+                (str(self.root), self._root_norm),
+                *((str(r), os.path.normcase(str(r))) for r in extra),
+            )
+        return self._cached_extra_norms
 
     def resolve(self, value: str | Path) -> Path:
         candidate = Path(value).expanduser()
@@ -54,18 +67,22 @@ class PathSandbox:
         # Resolve links before collapsing '..', including non-existent children.
         return candidate.resolve(strict=False)
 
+    def contains_resolved(self, candidate: Path) -> bool:
+        candidate_str = str(candidate)
+        for root_str, root_norm in self._norm_roots():
+            try:
+                if os.path.normcase(os.path.commonpath((root_str, candidate_str))) == root_norm:
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return os.path.normcase(candidate_str) in _call_grants.get()
+
     def contains(self, value: str | Path) -> bool:
         try:
             candidate = self.resolve(value)
         except (OSError, ValueError, RuntimeError):
             return False
-        for root in (self.root, *self.extra_roots):
-            try:
-                if os.path.normcase(os.path.commonpath((str(root), str(candidate)))) == os.path.normcase(str(root)):
-                    return True
-            except (OSError, ValueError, RuntimeError):
-                continue
-        return os.path.normcase(str(candidate)) in _call_grants.get()
+        return self.contains_resolved(candidate)
 
     def check(self, value: str | Path) -> str | None:
         if self.contains(value):

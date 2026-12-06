@@ -106,6 +106,17 @@ class MailMessage:
         )
 
 
+_EMPTY_MAILBOX_STAMPS: dict[Path, tuple[int, int, int]] = {}
+
+
+def _mailbox_stat(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 class FileMailbox:
     def __init__(self, directory: str | Path, recipient: str) -> None:
         if not re.fullmatch(r"[\w-]+", recipient, re.UNICODE):
@@ -131,18 +142,41 @@ class FileMailbox:
             messages = self._read()
             messages.append(message.to_dict())
             atomic_json(self.path, messages)
+            _EMPTY_MAILBOX_STAMPS.pop(self.path, None)
         return message
 
     def read(self) -> list[MailMessage]:
+        cached_stamp = _EMPTY_MAILBOX_STAMPS.get(self.path)
+        if cached_stamp is not None and _mailbox_stat(self.path) == cached_stamp:
+            return []
         with file_lock(self.lock):
-            return [MailMessage.from_dict(m) for m in self._read() if not m.get("read")]
+            unread = [MailMessage.from_dict(m) for m in self._read() if not m.get("read")]
+            if not unread:
+                stamp = _mailbox_stat(self.path)
+                if stamp is not None:
+                    if len(_EMPTY_MAILBOX_STAMPS) >= 256:
+                        _EMPTY_MAILBOX_STAMPS.clear()
+                    _EMPTY_MAILBOX_STAMPS[self.path] = stamp
+            else:
+                _EMPTY_MAILBOX_STAMPS.pop(self.path, None)
+            return unread
 
     def receive(self) -> list[MailMessage]:
+        cached_stamp = _EMPTY_MAILBOX_STAMPS.get(self.path)
+        if cached_stamp is not None and _mailbox_stat(self.path) == cached_stamp:
+            return []
         with file_lock(self.lock):
             messages = self._read()
             unread = [MailMessage.from_dict(m) for m in messages if not m.get("read")]
             if unread:
                 for message in messages:
                     message["read"] = True
+                if len(messages) > 256:
+                    messages = messages[-128:]
                 atomic_json(self.path, messages)
+            stamp = _mailbox_stat(self.path)
+            if stamp is not None:
+                if len(_EMPTY_MAILBOX_STAMPS) >= 256:
+                    _EMPTY_MAILBOX_STAMPS.clear()
+                _EMPTY_MAILBOX_STAMPS[self.path] = stamp
             return unread

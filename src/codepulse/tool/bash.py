@@ -252,17 +252,21 @@ class Bash(BaseTool):
             metadata['secrets_redacted'] = out_hits + err_hits
         if not captured.output_complete:
             metadata['output_note'] = '命令进程已结束或已停止等待，输出管道未完整关闭。后台任务请重定向日志并单独验证就绪状态；不要仅因此重跑启动命令。'
+        was_truncated = bool(metadata['output_truncated'])
+        raw_total = len(out_text) + len(err_text)
         if captured.timed_out:
             payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                        **metadata, "timed_out": True, "timeout_seconds": limit,
                        'cleanup_complete': captured.cleanup_complete}
             cleanup = '已终止' if captured.cleanup_complete else '清理尚未确认完成，请核对进程状态'
             payload['error'] = f"命令超过 {limit:g} 秒未结束，{cleanup}；需要更长时间请用 timeout 参数申请（上限 {int(self.max_timeout)} 秒）。"
-            return Result(json.dumps(payload, ensure_ascii=False), True, 'timeout')
+            encoded = json.dumps(payload, ensure_ascii=False)
+            return Result(encoded, True, 'timeout', truncated=was_truncated, raw_size=raw_total, returned_size=len(encoded))
         accepted = exit_code in args.get('expected_exit_codes', [0])
         payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                    **metadata, 'exit_code_accepted': accepted}
-        return Result(json.dumps(payload, ensure_ascii=False), not accepted, "ok" if accepted else "nonzero_exit")
+        encoded = json.dumps(payload, ensure_ascii=False)
+        return Result(encoded, not accepted, "ok" if accepted else "nonzero_exit", truncated=was_truncated, raw_size=raw_total, returned_size=len(encoded))
 
     def _start_background(self, args: dict[str, Any], shell: str, argv: list[str],
                           work_dir: str, child_env: dict[str, str]) -> Result:

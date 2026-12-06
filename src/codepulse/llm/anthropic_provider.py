@@ -36,7 +36,6 @@ from . import (
     TextDelta,
     ThinkingComplete,
     ThinkingDelta,
-    ToolCallComplete,
     ToolCallDelta,
     ToolCallStart,
     client_options,

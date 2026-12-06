@@ -1,11 +1,13 @@
 """工具协议、参数校验与结构化结果；与任何 LLM SDK 无关。"""
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..mutations import atomic_write, win_long_path
 from ..permission.sandbox import PathSandbox, SandboxViolation as SandboxViolation
 from ..llm import ImageBlock
 from .ctx import resolve_path
@@ -38,6 +40,12 @@ class Result:
     file_snapshot: tuple[str, str] | None = field(default=None, repr=False)
     image: ImageBlock | None = field(default=None, repr=False)
     verification: dict[str, Any] | None = field(default=None, repr=False)
+    # L0 observability metadata (optional, never alters wire content).
+    truncated: bool = field(default=False, repr=False)
+    raw_size: int | None = field(default=None, repr=False)
+    returned_size: int | None = field(default=None, repr=False)
+    archive_path: str = field(default="", repr=False)
+    data_version: str = field(default="", repr=False)
 
     def to_content(self) -> str:
         """发给模型的统一结果；失败标记在三个协议下均不会丢失。
@@ -74,7 +82,10 @@ class BaseTool:
     read_only = False
 
     def __init__(self, cwd: Path | str, sandbox: PathSandbox | None = None) -> None:
-        self.cwd = Path(cwd).resolve()
+        if sandbox is not None and (cwd == sandbox.root or str(cwd) == str(sandbox.root)):
+            self.cwd = sandbox.root
+        else:
+            self.cwd = Path(cwd).resolve()
         # 与 PermissionEngine 共享实例时，additionalDirectories 在工具层同样生效。
         self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
 
@@ -121,7 +132,29 @@ class BaseTool:
                 if name in args and not args[name].strip():
                     raise ValueError(f"{name} 不能为空")
             result = await self._execute(args)
-            result.content = truncate(result.content)
+            pre_truncate_len = len(result.content)
+            if result.raw_size is None:
+                result.raw_size = pre_truncate_len
+            if pre_truncate_len > MAX_CONTENT:
+                result.truncated = True
+                raw_content = result.content
+                if not result.archive_path:
+                    try:
+                        from ..agent.context import current_caller
+                        caller = current_caller()
+                        if caller is not None and getattr(caller[0], "context_manager", None) is not None:
+                            rt = caller[0].context_manager.runtime
+                            digest = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()[:12]
+                            out_path = rt.tool_results_dir / f"raw-{digest}"
+                            if not win_long_path(out_path).exists():
+                                atomic_write(out_path, raw_content)
+                            result.archive_path = str(out_path)
+                    except OSError:
+                        pass
+                result.content = truncate(raw_content)
+                if result.archive_path:
+                    result.content += f"\n[完整原文已保存至：{result.archive_path}]"
+            result.returned_size = len(result.content)
             return result
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             return Result(str(exc), True, "invalid_arguments")

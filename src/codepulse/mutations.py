@@ -63,7 +63,18 @@ class BackupError(Exception):
 _WRITE_RETRIES = 8
 
 
-def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+def win_long_path(path: Path) -> Path:
+    """Apply Windows extended-length prefix when resolved path nears MAX_PATH."""
+    resolved = path.resolve()
+    text = str(resolved)
+    if os.name == "nt" and len(text) >= 240 and not text.startswith("\\\\?\\"):
+        if text.startswith("\\\\"):
+            return Path("\\\\?\\UNC\\" + text[2:])
+        return Path("\\\\?\\" + text)
+    return path
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, durable: bool = True) -> None:
     """随机临时名 + fsync + 原子替换写文件；共享冲突按退避重试。
 
     全仓唯一的原子写原语：此前 config/sessions/metrics/account/team/trust 等
@@ -72,13 +83,15 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
     fsync 的会在崩溃后留半截文件。`mode` 在替换前施加到临时文件（凭据文件
     落盘前收紧 POSIX 权限；Windows 的 ACL 收紧是替换后的调用方职责）。
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".codepulse-", dir=path.parent)
+    target = win_long_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".codepulse-", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
-            os.fsync(stream.fileno())
+            if durable:
+                os.fsync(stream.fileno())
         if mode is not None:
             try:
                 os.chmod(temporary, mode)
@@ -87,7 +100,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
         last: OSError | None = None
         for attempt in range(_WRITE_RETRIES):
             try:
-                os.replace(temporary, path)
+                os.replace(temporary, target)
                 return
             except OSError as exc:
                 last = exc
@@ -95,12 +108,12 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
         assert last is not None  # 只有 replace 反复失败才会走到这里
         raise last
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        win_long_path(Path(temporary)).unlink(missing_ok=True)
 
 
-def atomic_write(path: Path, text: str, *, mode: int | None = None) -> None:
+def atomic_write(path: Path, text: str, *, mode: int | None = None, durable: bool = True) -> None:
     """atomic_write_bytes 的文本版（UTF-8、换行不随平台翻译）。"""
-    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode, durable=durable)
 
 
 def backup(history, path):
@@ -171,8 +184,9 @@ class Operation:
 
     def publish(self, path: Path, data: bytes, expected: bytes | None, *, exclusive=False):
         self.check()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".codepulse-write-", dir=path.parent)
+        target = win_long_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".codepulse-write-", dir=target.parent)
         temporary = Path(temporary)
         try:
             with os.fdopen(fd, "wb") as stream:
@@ -180,11 +194,11 @@ class Operation:
                 stream.flush()
                 os.fsync(stream.fileno())
             if expected is not None and os.name != "nt":
-                mode = stat.S_IMODE(path.stat().st_mode)
+                mode = stat.S_IMODE(target.stat().st_mode)
                 os.chmod(temporary, mode)
             current = None
-            if path.exists():
-                with path.open("rb") as stream:
+            if target.exists():
+                with target.open("rb") as stream:
                     current = stream.read(len(expected) + 1 if expected is not None else 1)
             if current != expected:
                 if exclusive:
@@ -193,9 +207,9 @@ class Operation:
             self.check()
             # Once replace begins, cancellation waits for its actual result.
             if exclusive:
-                os.link(temporary, path)
+                os.link(temporary, target)
             else:
-                os.replace(temporary, path)
+                os.replace(temporary, target)
             self.committed = True
         finally:
             try:
@@ -203,11 +217,11 @@ class Operation:
                     os.chmod(temporary, stat.S_IWRITE | stat.S_IREAD)
             except OSError:
                 pass
-            temporary.unlink(missing_ok=True)
+            win_long_path(temporary).unlink(missing_ok=True)
 
 
 if TYPE_CHECKING:  # pragma: no cover
-    from .tool import Result
+    pass
 
 _MutationResult = TypeVar('_MutationResult')
 

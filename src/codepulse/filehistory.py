@@ -162,13 +162,16 @@ class FileHistory:
         if not backup.resolve().is_relative_to(self._resolved_dir):
             raise ValueError("备份路径越界")
         try:
-            if (backup.stat().st_size == len(content)
-                    and hashlib.sha256(backup.read_bytes()).hexdigest() + ".bak" == name):
+            if backup.stat().st_size == len(content) and backup.read_bytes() == content:
+                if len(self._backup_stat_cache) >= 512:
+                    self._backup_stat_cache.pop(next(iter(self._backup_stat_cache)))
                 self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
                 return name
         except OSError:
             pass
         atomic_write_bytes(backup, content)
+        if len(self._backup_stat_cache) >= 512:
+            self._backup_stat_cache.pop(next(iter(self._backup_stat_cache)))
         self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
         return name
 
@@ -378,16 +381,9 @@ class FileHistory:
                     changes.append(str(path.relative_to(self.root)))
         self.snapshots = self.snapshots[:index + 1]
         self.tracked = dict(snapshot.backups)
+        self._chain_prefix = ([], [])
         self.save()
-        referenced_refs = {s.message_ref for s in self.snapshots if s.message_ref}
-        msg_dir = getattr(self.store, "directory", self.directory / "messages")
-        if msg_dir.is_dir():
-            for entry in msg_dir.glob("*.json"):
-                if entry.name not in referenced_refs and entry.stem not in referenced_refs:
-                    try:
-                        entry.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        self.store.collect(s.message_ref for s in self.snapshots)
         return changes, messages
 
     def save(self) -> None:

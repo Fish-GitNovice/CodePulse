@@ -48,7 +48,7 @@
 | --- | --- |
 | `runtime_environment` | `mcp/client.py`（stdio server）、`document_layout.py`（LibreOffice）、`automation/startup.py`（powershell 建快捷方式）、`tui/clipboard_image.py`（wl-paste/xclip） |
 | `filtered_environment` | `tool/bash.py`（前台 + 后台沿用同一份 `child_env`）、`terminal_capture.py`（承载进程与内部命令两层）、`pdf_probe.py`、`document_validation.py`、`tool/search_worker.py`、`hook/executor.py`（Hook shell）、`tool/skill_tool.py`（Skill 脚本） |
-| `task_environment` | `automation/runner.py`（`codepulse.automation execute` 子进程）、`transport/codex_client.py`（第三方 codex CLI） |
+| `task_environment` | `automation/runner.py`（`codepulse.automation execute` 子进程） |
 
 Hook 与 Skill 用 `filtered_environment` 而不是白名单，理由和 MCP 不同：它们面前
 有信任门（未确认的定义根本不加载），点过"同意运行"的是**用户自己的脚本**。白名单
@@ -60,8 +60,7 @@ MCP server 没有信任门可过（npm/PyPI 上的第三方包），只能给白
 所以用户不必把密钥写成明文。
 
 **Qt 的 `QProcess` 不走 `subprocess`**，AST 守卫看不见它，默认又继承整份环境。
-`codex_client.py` 因此单独设了 `QProcessEnvironment`；守卫测试用"文件里出现
-`QProcess(` 就必须出现 `setProcessEnvironment(`"这条规则兜住它。
+守卫测试用"文件里出现 `QProcess(` 就必须出现 `setProcessEnvironment(`"这条规则兜住所有 Qt 子进程。
 
 豁免（不传 `env`，理由写进测试的 `EXEMPT` 表）：`taskkill` / `icacls` 这类系统
 工具、`playwright install`（需要 `PLAYWRIGHT_BROWSERS_PATH`）、`tmux`/`it2`（环境

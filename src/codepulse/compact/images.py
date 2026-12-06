@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from ..llm import ImageBlock, Message
+from ..mutations import atomic_write, win_long_path
 from .state import SessionRuntime
 
 
@@ -19,6 +20,7 @@ _SUFFIXES = {
     'image/gif': '.gif',
 }
 _RECENT_IMAGES = 8
+_FILENAME_HASH_LEN = 24
 
 
 def _magic_suffix(data: bytes) -> str | None:
@@ -52,13 +54,15 @@ def _write_image_file(directory: Path, image: ImageBlock, *, require_magic: bool
             return None
         suffix = detected
     identity = hashlib.sha256(raw).hexdigest()
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / (identity + suffix)
+    # Keep filenames compact while recording the full 64-char SHA-256 in metadata.
+    win_long_path(directory).mkdir(parents=True, exist_ok=True)
+    path = directory / (identity[:_FILENAME_HASH_LEN] + suffix)
+    target = win_long_path(path)
     try:
-        with path.open('xb') as handle:
+        with target.open('xb') as handle:
             handle.write(raw)
     except FileExistsError:
-        if path.read_bytes() != raw:
+        if target.read_bytes() != raw:
             raise ValueError('已归档的图片内容不一致，已保留原始会话') from None
     return identity, path
 
@@ -121,7 +125,8 @@ def archive_images(messages: list[Message], runtime: SessionRuntime, history_pat
     """
     directory = runtime.session_dir / 'compactions' / 'images'
     index = directory / 'index.json'
-    records = json.loads(index.read_text(encoding='utf-8')) if index.exists() else []
+    index_io = win_long_path(index)
+    records = json.loads(index_io.read_text(encoding='utf-8')) if index_io.exists() else []
     if not isinstance(records, list) or any(not isinstance(item, dict) for item in records):
         raise ValueError('图片恢复索引损坏，已保留原始会话')
     known = {(item['id'], item['name'], item['source']) for item in records}
@@ -144,8 +149,6 @@ def archive_images(messages: list[Message], runtime: SessionRuntime, history_pat
             known.add(key)
             changed = True
     if changed:
-        from ..mutations import atomic_write
-
         atomic_write(index, json.dumps(records, ensure_ascii=False, indent=2))
     if not records:
         return ''

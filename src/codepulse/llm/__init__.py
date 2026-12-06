@@ -25,10 +25,12 @@ StreamEnd（正常结束）或异常（适配器直接 raise，不走事件）�
 from __future__ import annotations
 
 import inspect
-import json
-from dataclasses import replace
+import logging
+import types
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Literal, Protocol, Union
+
+_LOG = logging.getLogger(__name__)
 
 from ..config import ProviderConfig
 from .output import OutputContract
@@ -80,6 +82,11 @@ class ToolResultBlock:
     image: ImageBlock | None = None
     # Local history/UI metadata; provider serializers do not send it to models.
     execution_status: str = ''
+    # L0/L1/L2 metadata (excluded from equality/wire payloads).
+    raw_hash: str = field(default='', compare=False)
+    data_version: str = field(default='', compare=False)
+    env_key: str = field(default='', compare=False)
+    archive_path: str = field(default='', compare=False)
 
 
 # ───────── 消息 ─────────
@@ -273,6 +280,19 @@ def normalize_request(
 
 # ───────── Provider 协议 ─────────
 
+def _is_legacy_stream(stream: Any) -> bool:
+    target = stream.__func__ if isinstance(stream, types.MethodType) else stream
+    cached = getattr(target, "_codepulse_legacy_stream", None)
+    if cached is not None:
+        return bool(cached)
+    legacy = next(iter(inspect.signature(stream).parameters), "") == "conversation"
+    try:
+        setattr(target, "_codepulse_legacy_stream", legacy)
+    except (AttributeError, TypeError):
+        _LOG.debug("无法在 %r 上缓存 stream 签名标记", type(target), exc_info=True)
+    return legacy
+
+
 def stream_request(
     provider: "Provider",
     request: Request,
@@ -287,7 +307,7 @@ def stream_request(
     `tools` 用于覆盖 request.tools（摘要 / 记忆提取这类请求要求空工具表）。
     """
     stream = provider.stream
-    if next(iter(inspect.signature(stream).parameters), "") == "conversation":
+    if _is_legacy_stream(stream):
         from ..conversation import Conversation  # 局部导入：llm ↔ conversation 互相引用
 
         # Legacy providers only accept one system string. Preserve transient
@@ -379,6 +399,25 @@ class Provider(Protocol):
     def capabilities(self) -> frozenset[str]: ...
 
     def stream(self, request: Request) -> AsyncIterator[StreamEvent]: ...
+
+
+def prewarm_protocol(protocol: str) -> None:
+    """后台预导入当前激活协议适配器及系统根证书库，避开首轮对话时集中加载延迟。"""
+    try:
+        import ssl
+
+        ssl.create_default_context()
+    except Exception:
+        _LOG.debug("预热系统 SSL 根证书上下文失败", exc_info=True)
+    try:
+        if protocol == "anthropic":
+            from . import anthropic_provider as _anthropic_provider  # noqa: F401
+        elif protocol == "openai":
+            from . import openai_provider as _openai_provider  # noqa: F401
+        elif protocol == "openai-compat":
+            from . import openai_compat_provider as _openai_compat_provider  # noqa: F401
+    except ImportError:
+        pass
 
 
 def new_provider(cfg: ProviderConfig) -> Provider:

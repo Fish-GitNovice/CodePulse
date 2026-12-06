@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 import hashlib
 import time
 from dataclasses import dataclass, field
@@ -69,7 +70,7 @@ class ProjectRegistry:
             if not isinstance(item, str) or not item.strip():
                 continue
             try:
-                path = Path(item).expanduser().resolve()
+                path = resolved_path(Path(item).expanduser())
             except (OSError, ValueError, RuntimeError):
                 continue
             if path.is_dir() and path != self.general_project and path not in self.paths and not self.is_removed(path):
@@ -99,7 +100,10 @@ class ProjectRegistry:
         # 已经不存在的对话，侧栏也可能按旧指针排序。项目名称（metadata/name）保留，
         # 那是用户起的名字，不是聊天记录。
         self.views.pop(project, None)
-        self.settings.remove(self.session_key(project))
+        key = self.session_key(project)
+        self.settings.remove(key)
+        self.settings.remove("activity/" + key)
+        self.settings.remove("recent/" + key)
         self.persist()
 
     @staticmethod
@@ -136,26 +140,34 @@ class ProjectRegistry:
             paths.append(self.general_project)
         return paths
 
-    def persist(self):
+    def persist(self, *, sync: bool = True):
         paths = [str(path) for path in self.paths]
         if self.settings.value("projects/paths", []) == paths:
-            return
+            return False
         self.settings.setValue("projects/paths", paths)
-        self.settings.sync()
+        if sync:
+            self.settings.sync()
+        return True
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _session_key_for_casefold(casefolded: str) -> str:
+        identity = hashlib.sha256(casefolded.encode("utf-8")).hexdigest()
+        return f"projects/session/{identity}"
 
     @staticmethod
     def session_key(project):
-        identity = hashlib.sha256(str(project).casefold().encode("utf-8")).hexdigest()
-        return f"projects/session/{identity}"
+        return ProjectRegistry._session_key_for_casefold(str(project).casefold())
 
-    def remember(self, project, view: ProjectView):
+    def remember(self, project, view: ProjectView, *, sync: bool = True):
         self.views[project] = view
         key = self.session_key(project)
         if view.session_id:
             self.settings.setValue(key, view.session_id)
         else:
             self.settings.remove(key)
-        self.settings.sync()
+        if sync:
+            self.settings.sync()
 
     def touch_activity(self, project, session_id):
         """记下这条会话**最近一轮对话结束**的时刻——「最近」列表按它排序。
@@ -191,7 +203,7 @@ class ProjectRegistry:
         档下所有工作区共用用户级配置，项目自己的 ``.codepulse/config.yaml``
         不再参与解析，这里也就不能顺手把它加载进来。
         """
-        project = Path(project).resolve()
+        project = resolved_path(project)
         if not project.is_dir():
             raise FileNotFoundError(f"项目目录不可用：{project}")
         source = catalogue_path(project, scope, user_config=user_config)

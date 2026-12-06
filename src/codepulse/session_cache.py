@@ -29,9 +29,11 @@ import json
 import logging
 import os
 import shutil
+import struct
 import sys
 import threading
 import time
+import zlib
 from functools import lru_cache
 from pathlib import Path
 
@@ -43,7 +45,9 @@ GUARD_BYTES = 64 * 1024
 # 缓存总预算（估算值，非进程 RSS 上限）；超了就按最久未更新的条目淘汰。
 BUDGET_BYTES = 512 * 1024 * 1024
 STATE = "state"
+STATE_COMPACT = "state_compact"
 META = "meta"
+_COMPACT_MAGIC = b"CPZ1"
 PRUNE_INTERVAL = 60.0
 PRUNE_WRITE_BYTES = 32 * 1024 * 1024
 _prune_lock = threading.Lock()
@@ -52,11 +56,22 @@ _prune_last: dict[Path, float] = {}
 _prune_written: dict[Path, int] = {}
 
 
+_cache_root_cache: tuple[str | None, str, Path | None] | None = None
+
+
 def cache_root() -> Path | None:
+    global _cache_root_cache
     override = os.environ.get("CODEPULSE_CACHE_DIR")
+    home = str(Path.home())
+    cached = _cache_root_cache
+    if cached is not None and cached[0] == override and cached[1] == home:
+        return cached[2]
     if override is not None:
-        return Path(override).expanduser().resolve() if override.strip() else None
-    return Path.home() / ".codepulse" / "cache"
+        result = Path(override).expanduser().resolve() if override.strip() else None
+    else:
+        result = Path(home) / ".codepulse" / "cache"
+    _cache_root_cache = (override, home, result)
+    return result
 
 
 def entry_dir(project, session_id: str) -> Path | None:
@@ -76,7 +91,11 @@ def entry_dir(project, session_id: str) -> Path | None:
 
 
 def _entry_file(directory: Path, name: str) -> Path:
-    return directory / ("state.json" if name == STATE else "meta.json")
+    if name == STATE:
+        return directory / "state.json"
+    if name == STATE_COMPACT:
+        return directory / "state.z"
+    return directory / "meta.json"
 
 
 @lru_cache(maxsize=1)
@@ -139,23 +158,14 @@ class Hit:
         self.exact = exact
 
 
-def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
-    directory = entry_dir(project, session_id)
-    if directory is None:
+def _validate_envelope(meta_obj: object, archive: Path) -> tuple[int, bool] | None:
+    if not isinstance(meta_obj, dict):
         return None
-    try:
-        payload = json.loads(_entry_file(directory, name).read_text(encoding="utf-8"))
-    except Exception:
-        payload = None
-    if name == STATE:
-        _drop_legacy_pickle(directory)
-    if not isinstance(payload, dict):
+    if meta_obj.get("format") != FORMAT_VERSION:
         return None
-    if payload.get("format") != FORMAT_VERSION:
+    if meta_obj.get("schema") != schema_signature() or meta_obj.get("python") != python_key():
         return None
-    if payload.get("schema") != schema_signature() or payload.get("python") != python_key():
-        return None
-    entry = payload.get("position")
+    entry = meta_obj.get("position")
     if not isinstance(entry, dict):
         return None
     try:
@@ -168,12 +178,47 @@ def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
     if current is None or offset < 0:
         return None
     if current == stored and offset == current[2]:
-        return Hit(payload, offset, True)
+        return offset, True
     if current[2] < offset:
         return None  # 档案被截断：偏移之后的内容已经对不上
     if guard_digest(archive, offset) != guard:
         return None  # 前缀被原地改写：整档标准解析
-    return Hit(payload, offset, False)
+    return offset, False
+
+
+def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
+    directory = entry_dir(project, session_id)
+    if directory is None:
+        return None
+    if name == STATE:
+        _drop_legacy_pickle(directory)
+    path = _entry_file(directory, name)
+    if name == STATE_COMPACT:
+        try:
+            raw = path.read_bytes()
+            if len(raw) < 8 or raw[:4] != _COMPACT_MAGIC:
+                return None
+            header_len = struct.unpack(">I", raw[4:8])[0]
+            if header_len <= 0 or 8 + header_len > len(raw):
+                return None
+            header = json.loads(raw[8:8 + header_len])
+            validated = _validate_envelope(header, archive)
+            if validated is None:
+                return None
+            payload = json.loads(zlib.decompress(raw[8 + header_len:]))
+            if not isinstance(payload, dict):
+                return None
+            return Hit(payload, validated[0], validated[1])
+        except Exception:
+            return None
+    try:
+        payload = json.loads(path.read_bytes())
+    except Exception:
+        return None
+    validated = _validate_envelope(payload, archive)
+    if validated is None:
+        return None
+    return Hit(payload, validated[0], validated[1])
 
 
 def _drop_legacy_pickle(directory: Path) -> None:
@@ -184,28 +229,59 @@ def _drop_legacy_pickle(directory: Path) -> None:
         pass
 
 
-def write(project, session_id: str, name: str, payload: dict, position_entry: dict) -> None:
-    """原子写入；任何失败都静默放弃（下次照常完整解析）。"""
+def write(project, session_id: str, name: str, payload: dict, position_entry: dict, *, max_bytes: int | None = None) -> bool:
+    """原子写入；任何失败或超出写字节限额都静默放弃（下次照常完整解析）。"""
     directory = entry_dir(project, session_id)
     if directory is None:
-        return
-    blob = dict(payload)
-    blob.update(format=FORMAT_VERSION, schema=schema_signature(), python=python_key(),
-                position=position_entry)
+        return False
+    envelope = {
+        "format": FORMAT_VERSION,
+        "schema": schema_signature(),
+        "python": python_key(),
+        "position": position_entry,
+    }
     path = _entry_file(directory, name)
+    written_bytes = 0
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        from .mutations import atomic_write
-        atomic_write(path, json.dumps(blob, ensure_ascii=False))
-        if name == STATE:
+        from .mutations import atomic_write, atomic_write_bytes
+        if name == STATE_COMPACT:
+            header_bytes = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            body_bytes = zlib.compress(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                level=1,
+            )
+            raw_bytes = _COMPACT_MAGIC + struct.pack(">I", len(header_bytes)) + header_bytes + body_bytes
+            if max_bytes is not None and len(raw_bytes) > max_bytes:
+                return False
+            directory.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(path, raw_bytes, durable=False)
+            written_bytes = len(raw_bytes)
+        else:
+            blob = dict(payload)
+            blob.update(envelope)
+            text = json.dumps(blob, ensure_ascii=False, separators=(",", ":"))
+            if max_bytes is not None and len(text.encode("utf-8")) > max_bytes:
+                return False
+            directory.mkdir(parents=True, exist_ok=True)
+            # Derived replay caches are validated by digest on read and can always be
+            # rebuilt from source archives, so skip hardware fsync during directory scans.
+            atomic_write(path, text, durable=False)
+            written_bytes = path.stat().st_size
+        if name in (STATE, STATE_COMPACT):
             _drop_legacy_pickle(directory)
+            sibling = _entry_file(directory, STATE_COMPACT if name == STATE else STATE)
+            try:
+                sibling.unlink(missing_ok=True)
+            except OSError:
+                pass
     except Exception:
         # 缓存文件写失败只影响下次的启动速度，不值得打断调用方。
-        return
+        return False
     try:
-        _schedule_prune(directory.parent.parent.parent, path.stat().st_size)
+        _schedule_prune(directory.parent.parent.parent, written_bytes)
     except OSError:
         pass
+    return True
 
 
 def _schedule_prune(root: Path, written: int = 0) -> None:
@@ -265,23 +341,30 @@ def prune_budget(*, root: Path | None = None) -> None:
     entries: list[tuple[float, int, Path]] = []
     total = 0
     try:
-        for project_dir in sessions.iterdir():
-            if not project_dir.is_dir():
-                continue
-            for entry in project_dir.iterdir():
-                if not entry.is_dir():
+        with os.scandir(sessions) as proj_it:
+            for project_entry in proj_it:
+                if not project_entry.is_dir(follow_symlinks=False):
                     continue
-                size, newest = 0, 0.0
                 try:
-                    for item in entry.iterdir():
-                        if item.is_file():
-                            stat = item.stat()
-                            size += stat.st_size
-                            newest = max(newest, stat.st_mtime)
+                    with os.scandir(project_entry.path) as sess_it:
+                        for sess_entry in sess_it:
+                            if not sess_entry.is_dir(follow_symlinks=False):
+                                continue
+                            size, newest = 0, 0.0
+                            try:
+                                with os.scandir(sess_entry.path) as files_it:
+                                    for item in files_it:
+                                        if item.is_file(follow_symlinks=False):
+                                            stat = item.stat(follow_symlinks=False)
+                                            size += stat.st_size
+                                            if stat.st_mtime > newest:
+                                                newest = stat.st_mtime
+                            except OSError:
+                                continue
+                            entries.append((newest, size, Path(sess_entry.path)))
+                            total += size
                 except OSError:
                     continue
-                entries.append((newest, size, entry))
-                total += size
         if total <= BUDGET_BYTES:
             return
         for _newest, size, entry in sorted(entries):
@@ -293,5 +376,5 @@ def prune_budget(*, root: Path | None = None) -> None:
         return
 
 
-__all__ = ["Hit", "STATE", "META", "cache_root", "entry_dir", "forget", "fingerprint",
+__all__ = ["Hit", "STATE", "STATE_COMPACT", "META", "cache_root", "entry_dir", "forget", "fingerprint",
            "guard_digest", "position", "prune_budget", "read", "schema_signature", "write"]

@@ -78,12 +78,12 @@ Qt 没有 DOM/rAF/TextDecoder/浏览器 CLS；对应 PreciseTimer 帧回调、�
 （EOF final=True）、逐个 QTextBlock 位置和尺寸完全相等。55fps 按更新/滚动/绘制耗时
 p95 <= 18.18ms 验证，不等于对实际显示器或全部硬件刷新率的保证。
 
-## Codex 接入
+## 流式契约与原生接入
 
-transport/codex_client.py 管理 QProcess、初始化、JSONL、请求超时、审批和 EOF。
-支持明确路径、CODEPULSE_CODEX、npm 的 codex.cmd/ps1；优先原生 exe，后备 Node +
-codex.js，不用 shell 执行 cmd。宿主使用 `transcript.bind_codex(client, thread_id)` 绑定
-已有 app-server 后端；client 提供 start/start_thread/start_turn/interrupt/close。
+Codex `app-server` 传输层（原 `transport/codex_client.py`）与 `ChatTranscript.bind_codex` 已归档移除；当前保留的共用部分为：
+- `stream/canonical.py`、`stream/reduce.py`：10 种规范流式事件与纯函数归约；
+- `stream/adapt.py`：Codex app-server 通知格式到规范事件的纯函数映射（供离线回放与契约测试使用）；
+- `desktop_stream.py` 的 `StreamRenderer` 与 `StreamAdapter`：桌面原生 Agent 会话的流式渲染引擎。
 
 本仓库实际后端是自己的 Python Agent/provider，并非交接文件假定的 Codex 后端。
 按“不改后端”要求保留现有调用、执行、存档和 provider 配置；Codex 通道作为可用的

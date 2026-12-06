@@ -47,8 +47,39 @@ def image_payload_counts(messages: list[Message], payload: object) -> dict[str, 
     if not attached and not tools:
         return counts
 
-    expected = Counter(_fingerprint_image_parts(image.media_type, image.data) for image in [*attached, *tools])
+    expected: Counter[bytes] = Counter()
+    local_by_id: dict[int, tuple[str, str, bytes]] = {}
+    local_by_len: dict[tuple[str, int], list[tuple[str, bytes]]] = {}
+    for image in (*attached, *tools):
+        key = id(image.data)
+        entry = local_by_id.get(key)
+        if entry is not None and entry[0] == image.media_type and entry[1] is image.data:
+            digest = entry[2]
+        else:
+            digest = _fingerprint_image_parts(image.media_type, image.data)
+            local_by_id[key] = (image.media_type, image.data, digest)
+            local_by_len.setdefault((image.media_type, len(image.data)), []).append((image.data, digest))
+        expected[digest] += 1
     actual: Counter[bytes] = Counter()
+
+    def _digest_parts(mt: str, d: str) -> bytes:
+        entry = local_by_id.get(id(d))
+        if entry is not None and entry[0] == mt and entry[1] is d:
+            return entry[2]
+        for known_data, known_digest in local_by_len.get((mt, len(d)), ()):
+            if known_data == d:
+                return known_digest
+        return _fingerprint_image_parts(mt, d)
+
+    def _digest_data_url(u: str) -> bytes:
+        if u.startswith("data:"):
+            header, sep, b64 = u.partition(";base64,")
+            if sep:
+                mt = header[5:]
+                for known_data, known_digest in local_by_len.get((mt, len(b64)), ()):
+                    if known_data == b64:
+                        return known_digest
+        return _fingerprint_url(u)
 
     def visit(value: object) -> None:
         if isinstance(value, list):
@@ -67,12 +98,12 @@ def image_payload_counts(messages: list[Message], payload: object) -> dict[str, 
                     media_type = source.get('media_type', '')
                     data = source.get('data', '')
                     if isinstance(media_type, str) and isinstance(data, str) and (media_type or data):
-                        actual[_fingerprint_image_parts(media_type, data)] += 1
+                        actual[_digest_parts(media_type, data)] += 1
                     visit(value.get('content'))
                     visit(value.get('output'))
                     return
             if isinstance(url, str) and url:
-                actual[_fingerprint_url(url)] += 1
+                actual[_digest_data_url(url)] += 1
             visit(value.get('content'))
             visit(value.get('output'))
 

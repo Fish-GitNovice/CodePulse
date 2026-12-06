@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any
 
 from ..tool.base import Result
 from ..agent.context import current_caller
@@ -211,13 +210,21 @@ class TaskUpdateTool(TeamTool):
                 if target not in by_id:
                     raise ValueError("目标任务不存在")
                 by_id[target]["blocked_by"] = list(dict.fromkeys([*by_id[target]["blocked_by"], row["id"]]))
-            def visit(key, ancestors):
-                if key in ancestors:
+            state: dict[str, int] = {}
+
+            def visit(key: str) -> None:
+                cur = state.get(key, 0)
+                if cur == 1:
                     raise ValueError("任务依赖不能构成环")
+                if cur == 2:
+                    return
+                state[key] = 1
                 for dep in by_id[key]["blocked_by"]:
-                    visit(dep, ancestors | {key})
+                    visit(dep)
+                state[key] = 2
+
             for key in by_id:
-                visit(key, set())
+                visit(key)
             if "status" in args:
                 status = args["status"]
                 if status not in {"pending", "in_progress", "completed"}:

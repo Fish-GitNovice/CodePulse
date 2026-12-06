@@ -140,7 +140,10 @@ class BrowserWorker:
             return context
         if len(self.contexts) >= 4:
             raise AutomationPreconditionError('最多同时打开四个工作区浏览器，请先关闭不再使用的工作区浏览器')
-        from playwright.sync_api import sync_playwright
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:
+            raise AutomationPreconditionError('需要安装可选依赖 codepulse[browser]（pip install "codepulse[browser]"）以启用浏览器操作') from exc
         if self.playwright is None:
             self.playwright = sync_playwright().start()
         if not Path(self.playwright.chromium.executable_path).exists():
@@ -383,18 +386,18 @@ class BrowserWorker:
                 try:
                     context.close()
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("关闭浏览器上下文失败：%s", project, exc_info=True)
                 self._forget(project, context)
             self.contexts.clear()
             if self.playwright is not None:
                 try:
                     self.playwright.stop()
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("停止 Playwright 实例失败", exc_info=True)
                 self.playwright = None
         try:
             self.executor.submit(cleanup).result(timeout=10)
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("浏览器线程清理超时或异常", exc_info=True)
         finally:
             self.executor.shutdown(wait=False, cancel_futures=True)

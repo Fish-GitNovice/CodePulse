@@ -7,6 +7,7 @@
 
 只有拥有会话的 Agent 才改动对话；UI 线程只经由 submit() 投递受信任文本。
 """
+import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from threading import Lock
@@ -75,6 +76,42 @@ class SteeringInbox:
         self._closed = False
         self._persist = persist
         self._owner = owner
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._callbacks: dict[object, tuple[asyncio.AbstractEventLoop, Callable[[], object]]] = {}
+
+    def subscribe_waiter(self, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+        with self._lock:
+            self._waiters.add((loop, event))
+            if self._items:
+                event.set()
+
+    def unsubscribe_waiter(self, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+        with self._lock:
+            self._waiters.discard((loop, event))
+
+    def subscribe_callback(self, loop: asyncio.AbstractEventLoop, key: object, callback: Callable[[], object]) -> None:
+        with self._lock:
+            self._callbacks[key] = (loop, callback)
+            if self._items:
+                loop.call_soon(callback)
+
+    def unsubscribe_callback(self, key: object) -> None:
+        with self._lock:
+            self._callbacks.pop(key, None)
+
+    def _notify_waiters(self) -> None:
+        for loop, event in list(self._waiters):
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                self._waiters.discard((loop, event))
+        for key, (loop, callback) in list(self._callbacks.items()):
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(callback)
+            except RuntimeError:
+                self._callbacks.pop(key, None)
 
     def submit(self, text: str, *, images: Sequence[ImageBlock] = (), attachment_context: str = '') -> SteerResult:
         if not isinstance(text, str) or not text.strip() or len(text) > 32000:
@@ -91,6 +128,7 @@ class SteeringInbox:
             owner = self._owner() if self._owner is not None else ""
             self._items.append(SteeringEntry(identity, text, owner,
                                               images=tuple(images), attachment_context=attachment_context))
+            self._notify_waiters()
             return SteerResult(True, owner_execution_id=owner, steering_id=identity)
 
     def withdraw(self, identity: str, reject: Callable[[str], object] | None = None) -> bool:

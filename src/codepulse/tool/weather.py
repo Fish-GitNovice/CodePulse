@@ -9,6 +9,7 @@ import json
 import time
 from threading import Lock
 from urllib.parse import urlencode
+import weakref
 
 from ..entities import resolve_places
 from .base import BaseTool, Result, schema
@@ -95,7 +96,41 @@ def _merge_day(readings: Mapping[str, Mapping[str, float]], date: str) -> dict[s
     return day
 
 
+_WEATHER_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[bool, Any]] = weakref.WeakKeyDictionary()
+_WORKING_TRUST_ENV: bool | None = None
+
+
+def _is_real_httpx_client(cls: Any) -> bool:
+    return isinstance(cls, type) and getattr(cls, '__module__', '').startswith('httpx')
+
+
+def _get_weather_client(trust_env: bool) -> tuple[Any, bool]:
+    import httpx
+
+    if not _is_real_httpx_client(httpx.AsyncClient):
+        return (
+            httpx.AsyncClient(
+                timeout=3.5,
+                trust_env=trust_env,
+                headers={'User-Agent': 'CodePulse/0.1 weather-client'},
+            ),
+            False,
+        )
+    loop = asyncio.get_running_loop()
+    per_loop = _WEATHER_CLIENTS.setdefault(loop, {})
+    client = per_loop.get(trust_env)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=3.5,
+            trust_env=trust_env,
+            headers={'User-Agent': 'CodePulse/0.1 weather-client'},
+        )
+        per_loop[trust_env] = client
+    return client, True
+
+
 async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
+    global _WORKING_TRUST_ENV
     # Fixed provider endpoints only; bounded cache also respects MET's Expires.
     import httpx
     key = (url, urlencode(params))
@@ -104,30 +139,45 @@ async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
         if cached and cached[0] > time.monotonic():
             return cached[1]
     last_error: httpx.HTTPError | None = None
-    for trust_env in (False, True):
+    real_client = _is_real_httpx_client(httpx.AsyncClient)
+    order = (True, False) if (real_client and _WORKING_TRUST_ENV is True) else (False, True)
+    for trust_env in order:
+        raw_client, pooled = _get_weather_client(trust_env)
+        entered = False
         try:
-            async with httpx.AsyncClient(timeout=3.5, trust_env=trust_env,
-                                         headers={'User-Agent': 'CodePulse/0.1 weather-client'}) as client:
-                response = await client.get(url, params=params)
-                response.raise_for_status()
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise ValueError('天气响应不是对象')
-                ttl = 60.0
-                if response.headers.get('Expires'):
-                    from email.utils import parsedate_to_datetime
-                    try:
-                        ttl = max(0, min(300, (parsedate_to_datetime(response.headers['Expires']) - datetime.now(timezone.utc)).total_seconds()))
-                    except (ValueError, TypeError, OverflowError):
-                        pass
-                if 'no-store' not in response.headers.get('Cache-Control', ''):
-                    with _CACHE_LOCK:
-                        if len(_CACHE) >= 128:
-                            _CACHE.pop(next(iter(_CACHE)))
-                        _CACHE[key] = (time.monotonic() + ttl, data)
-                return data
+            if not pooled and hasattr(raw_client, '__aenter__'):
+                client = await raw_client.__aenter__()
+                entered = True
+            else:
+                client = raw_client
+            response = await client.get(url, params=params)
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError('天气响应不是对象')
+            if real_client:
+                _WORKING_TRUST_ENV = trust_env
+            ttl = 60.0
+            if response.headers.get('Expires'):
+                from email.utils import parsedate_to_datetime
+                try:
+                    ttl = max(0, min(300, (parsedate_to_datetime(response.headers['Expires']) - datetime.now(timezone.utc)).total_seconds()))
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            if 'no-store' not in response.headers.get('Cache-Control', ''):
+                with _CACHE_LOCK:
+                    if len(_CACHE) >= 128:
+                        _CACHE.pop(next(iter(_CACHE)))
+                    _CACHE[key] = (time.monotonic() + ttl, data)
+            return data
         except httpx.TransportError as exc:
             last_error = exc
+        finally:
+            if not pooled:
+                if entered:
+                    await raw_client.__aexit__(None, None, None)
+                elif hasattr(raw_client, 'aclose'):
+                    await raw_client.aclose()
     if last_error is not None:
         raise last_error
     raise RuntimeError('天气服务未能建立连接')

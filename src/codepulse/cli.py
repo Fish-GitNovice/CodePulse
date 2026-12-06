@@ -64,11 +64,13 @@ def _claim_client_scope(argv: list[str]) -> list[str]:
 def _usage() -> str:
     return (
         f"CodePulse v{__version__}\n"
-        "用法：codepulse [--client terminal|desktop] [automation ... | --teammate ...]\n"
+        "用法：codepulse [--client terminal|desktop] [run ... | automation ... | --teammate ...]\n"
         "选项：\n"
         "  -h, --help      显示此帮助信息并退出\n"
         "  -V, --version   显示版本号并退出\n"
-        "  --client <域>   指定会话作用域（terminal / desktop）"
+        "  --client <域>   指定会话作用域（terminal / desktop）\n"
+        "子命令：\n"
+        "  run             非交互（headless）模式执行一次任务"
     )
 
 
@@ -80,6 +82,9 @@ def main() -> None:
         from .automation.__main__ import main as automation_main
         automation_main(argv[1:])
         return
+    if argv and argv[0] == 'run':
+        from .headless import main as headless_main
+        raise SystemExit(headless_main(argv[1:]))
     if "--teammate" in argv:
         from .team.member_cli import main as member_main
         member_main(argv)
@@ -93,6 +98,15 @@ def main() -> None:
     if argv:
         print(f"[codepulse v{__version__}] 不支持的参数：{' '.join(argv)}\n{_usage()}", file=sys.stderr)
         sys.exit(2)
+    # 后台子进程的落盘记录也要在 TUI 入口对账：只在桌面端对账的话，"只用终端"
+    # 的用户一旦崩溃，孤儿要等到下次开桌面端才有人清。预算压到 1.5s——启动快
+    # 比清干净更重要，没处理完的记录会留到下次。
+    try:
+        from .background_registry import reconcile
+
+        reconcile(budget=1.5)
+    except Exception:  # noqa: BLE001 - 对账不能成为启动的新故障点
+        pass
     from .config import ConfigError, load_effective, load_mcp_servers
     from .hook import load_with_pending as load_hooks_with_pending, warn_pending as warn_pending_hooks
     from .subagent import load_catalog

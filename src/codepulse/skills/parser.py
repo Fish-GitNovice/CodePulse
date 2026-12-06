@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
 
 import yaml
 
@@ -28,9 +27,42 @@ def warn(message: str) -> None:
     print(f"[skills] warning: {message}", file=sys.stderr)
 
 
+_SKILL_DIR_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int, int], Skill]] = {}
+
+
 def parse_skill_dir(dir_path: str | Path, source: SkillSource) -> Skill:
     """解析一个 Skill 目录；缺 SKILL.md 或 frontmatter 非法时抛 ValueError。"""
-    directory = Path(dir_path).resolve()
+    raw_key = (str(dir_path), source.value)
+    base = Path(dir_path)
+    try:
+        md_st = (base / "SKILL.md").stat()
+    except OSError:
+        md_st = None
+    try:
+        tool_st = (base / TOOL_JSON).stat()
+    except OSError:
+        tool_st = None
+    if md_st is not None:
+        stamp = (
+            md_st.st_mtime_ns,
+            md_st.st_size,
+            tool_st.st_mtime_ns if tool_st is not None else -1,
+            tool_st.st_size if tool_st is not None else -1,
+        )
+        cached = _SKILL_DIR_CACHE.get(raw_key)
+        if cached is not None and cached[0] == stamp:
+            hit = cached[1]
+            return Skill(
+                meta=hit.meta,
+                prompt_body=hit.prompt_body,
+                source_dir=hit.source_dir,
+                source=hit.source,
+                tool_specs=list(hit.tool_specs),
+            )
+    else:
+        stamp = None
+
+    directory = base.resolve()
     skill_md = directory / "SKILL.md"
     if not skill_md.is_file():
         raise FileNotFoundError(f"no SKILL.md in {directory}")
@@ -39,7 +71,18 @@ def parse_skill_dir(dir_path: str | Path, source: SkillSource) -> Skill:
     tool_json = directory / TOOL_JSON
     if tool_json.is_file():
         tool_specs = parse_tool_json(read_skill_text(tool_json), base_dir=directory)
-    return Skill(meta=meta, prompt_body=body, source_dir=str(directory), source=source, tool_specs=tool_specs)
+    skill = Skill(meta=meta, prompt_body=body, source_dir=str(directory), source=source, tool_specs=tool_specs)
+    if stamp is not None:
+        if len(_SKILL_DIR_CACHE) >= 128:
+            _SKILL_DIR_CACHE.clear()
+        _SKILL_DIR_CACHE[raw_key] = (stamp, skill)
+    return Skill(
+        meta=skill.meta,
+        prompt_body=skill.prompt_body,
+        source_dir=skill.source_dir,
+        source=skill.source,
+        tool_specs=list(skill.tool_specs),
+    )
 
 
 def parse_frontmatter_and_body(data: str) -> tuple[SkillMeta, str]:

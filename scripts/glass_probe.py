@@ -1,6 +1,6 @@
 import ctypes
 from ctypes import wintypes
-from PySide6.QtCore import Qt, QTimer, QRectF
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPainter, QColor, QFont
 from PySide6.QtWidgets import QApplication, QWidget
 

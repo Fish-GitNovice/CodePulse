@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import base64
 import json
+import os
 from pathlib import Path
 import re
 
@@ -18,7 +19,23 @@ class MessageStore:
         self.directory = Path(directory) / "messages"
         self._resolved_dir = self.directory.resolve()
         self.known = set()
+        self._seeded = False
         self._last_chain: list[tuple[str, str]] = []
+
+    def _seed_known(self) -> None:
+        if self._seeded:
+            return
+        self._seeded = True
+        try:
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(".json"):
+                        stem = name[:-5]
+                        if _FILENAME.fullmatch(stem):
+                            self.known.add(base64.urlsafe_b64decode(stem + "=").hex())
+        except OSError:
+            pass
 
     def _path(self, key):
         if not isinstance(key, str) or not _HASH.fullmatch(key):
@@ -32,6 +49,7 @@ class MessageStore:
         return path
 
     def _put(self, value):
+        self._seed_known()
         raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         if key not in self.known:

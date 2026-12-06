@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..comfyui_presets import MAX_COMFY_TIMEOUT, MAX_STEPS
+from ..media.comfyui_presets import MAX_COMFY_TIMEOUT, MAX_STEPS
 from ..config import ConfigError
 from ..mutations import BackupError, backup, run_mutation
 from ..permission.sandbox import PathSandbox
@@ -53,10 +53,10 @@ class GenerateVideo(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         # 与生图同理：视频生成是低频重操作，ComfyUI 客户端与 httpx 只在真正
         # 调用时加载，不让一个登记动作拖慢启动。
-        from ..comfyui_video import (VIDEO_SUFFIXES, generate_video, load_video_config,
+        from ..media.comfyui_video import (VIDEO_SUFFIXES, generate_video, load_video_config,
                                      requested_duration, video_config_path, video_config_paths,
                                      video_duration)
-        from ..image_generation import ImageGenerationError
+        from ..media.image_generation import ImageGenerationError
         if not args["prompt"].strip() or len(args["prompt"]) > 32000:
             return Result("视频描述需要为 1–32000 字符。", True, "invalid_arguments")
         path = self.path(args["path"])

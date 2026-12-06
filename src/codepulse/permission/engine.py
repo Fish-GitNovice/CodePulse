@@ -247,8 +247,8 @@ class PermissionEngine:
             return self._check_git(tool, args)
         if tool == "terminal_screenshot":
             return self._check_terminal_screenshot(tool, args)
-        if tool == "review_ui" and "reference_path" in args:
-            return self._check_review_ui_reference(tool, args)
+        if tool == "review_ui" and any(k in args for k in ("reference_path", "previous_path")):
+            return self._check_review_ui_extra_paths(tool, args)
         if tool in AUTOMATION_TOOLS:
             return self._check_automation(tool, args)
         if tool in NETWORK_TOOLS:
@@ -329,14 +329,20 @@ class PermissionEngine:
             return PermissionDecision("allow", "命令执行与截图保存均已获准", "mode_allow")
         return PermissionDecision("ask", "将在独立终端执行指定命令并保存该窗口截图", "command_confirmation")
 
-    def _check_review_ui_reference(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
-        reference = args["reference_path"]
-        if not isinstance(reference, str) or not reference.strip() or "\0" in reference:
-            return PermissionDecision("deny", "reference_path 必须为有效图片路径", "invalid_arguments")
-        main = {key: value for key, value in args.items() if key != "reference_path"}
-        decisions = [self.check(tool, main), self.check(tool, {**main, "path": reference})]
+    def _check_review_ui_extra_paths(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
+        extra_keys = ("reference_path", "previous_path")
+        for key in extra_keys:
+            if key in args:
+                val = args[key]
+                if not isinstance(val, str) or not val.strip() or "\0" in val:
+                    return PermissionDecision("deny", f"{key} 必须为有效图片路径", "invalid_arguments")
+        main = {key: value for key, value in args.items() if key not in extra_keys}
+        decisions = [self.check(tool, main)]
+        for key in extra_keys:
+            if key in args:
+                decisions.append(self.check(tool, {**main, "path": args[key]}))
         # A grant for the current screenshot cannot authorize sending a
-        # different reference file. Denies on either path always win.
+        # different reference/previous file. Denies on any path always win.
         return next(
             (item for item in decisions if item.effect == "deny"),
             next((item for item in decisions if item.effect == "ask"), decisions[0]),
@@ -503,7 +509,7 @@ class PermissionEngine:
                     return PermissionDecision("deny", "index 必须是 1–10000 的整数", "invalid_arguments")
                 continue
             if tool in {"generate_image", "generate_video"} and key == "steps":
-                from ..comfyui_presets import MAX_STEPS
+                from ..media.comfyui_presets import MAX_STEPS
 
                 if type(item) is not int or not 1 <= item <= MAX_STEPS:
                     return PermissionDecision("deny", f"steps 必须是 1–{MAX_STEPS} 的整数步数", "invalid_arguments")
@@ -554,7 +560,15 @@ class PermissionEngine:
 
         from ..tool.ctx import resolve_path as _resolve_ctx_path
 
-        outside = tool in FILE_TOOLS and not self.sandbox.contains(_resolve_ctx_path(str(args.get("path", "."))))
+        resolved_target: Path | None = None
+        if tool in FILE_TOOLS:
+            try:
+                resolved_target = self.sandbox.resolve(_resolve_ctx_path(str(args.get("path", "."))))
+                outside = not self.sandbox.contains_resolved(resolved_target)
+            except (OSError, ValueError, RuntimeError):
+                outside = True
+        else:
+            outside = False
 
         if tool == "run":
             # Allow 规则必须逐段命中：通配 `*` 会跨越 && 等分隔符，整串放行等于把
@@ -576,7 +590,7 @@ class PermissionEngine:
             else:
                 rule = None
         else:
-            rule = self.rules.evaluate(tool, value)
+            rule = self.rules.evaluate(tool, value, resolved_path=resolved_target)
         if rule and rule[0] == "deny":
             return PermissionDecision("deny", rule[1], "rule")
 
@@ -645,8 +659,11 @@ class PermissionEngine:
             content = tool_name + '\n' + json.dumps({**args, 'path': repository}, ensure_ascii=False, indent=2)
         if normalize_tool(tool_name) == 'terminal_screenshot':
             content = f"{args.get('command', '')}\n截图：{args.get('path', '')}\n解释器：{args.get('shell', 'cmd')}"
-        if normalize_tool(tool_name) == 'review_ui' and args.get('reference_path'):
-            content += '\n参考图：' + args['reference_path']
+        if normalize_tool(tool_name) == 'review_ui':
+            if args.get('reference_path'):
+                content += '\n参考图：' + args['reference_path']
+            if args.get('previous_path'):
+                content += '\n上一轮截图：' + args['previous_path']
         return PermissionRequest(tool_name, {str(k): str(v) for k, v in args.items()}, content, decision.reason, category)
 
     def allow_once(self, tool_name: str, args: dict[str, Any]) -> None:
@@ -654,10 +671,13 @@ class PermissionEngine:
 
     def allow_for_session(self, tool_name: str, args: dict[str, Any]) -> None:
         tool = normalize_tool(tool_name)
-        if tool == 'review_ui' and 'reference_path' in args:
-            main = {key: value for key, value in args.items() if key != 'reference_path'}
+        extra_keys = ('reference_path', 'previous_path')
+        if tool == 'review_ui' and any(k in args for k in extra_keys):
+            main = {key: value for key, value in args.items() if key not in extra_keys}
             self.allow_for_session(tool, main)
-            self.allow_for_session(tool, {**main, 'path': args['reference_path']})
+            for key in extra_keys:
+                if key in args:
+                    self.allow_for_session(tool, {**main, 'path': args[key]})
             return
         self._session_allows.add((tool, self._grant_value(tool, args)))
 
@@ -679,9 +699,12 @@ class PermissionEngine:
 
     def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
         tool = normalize_tool(tool_name)
-        if tool == 'review_ui' and 'reference_path' in args:
-            main = {key: value for key, value in args.items() if key != 'reference_path'}
-            self.allow_always(tool, {**main, 'path': args['reference_path']})
+        extra_keys = ('reference_path', 'previous_path')
+        if tool == 'review_ui' and any(k in args for k in extra_keys):
+            main = {key: value for key, value in args.items() if key not in extra_keys}
+            for key in extra_keys:
+                if key in args:
+                    self.allow_always(tool, {**main, 'path': args[key]})
             return self.allow_always(tool, main)
         value = self._grant_value(tool, args)
         if tool in WRITE_TOOLS | PATH_READ_TOOLS:

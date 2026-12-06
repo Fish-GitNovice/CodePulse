@@ -12,12 +12,22 @@ import re
 from typing import Any
 
 from ..llm import Message, ToolResultBlock, ToolUseBlock
+from ..mutations import atomic_write_bytes, win_long_path
 from .const import MESSAGE_RESULT_CHARS, PREVIEW_HEAD_CHARS, PREVIEW_TAIL_CHARS, PREVIEW_LINE_LIMIT, SINGLE_RESULT_CHARS
 from .state import SessionRuntime
 
 
 REPEAT_MIN_CHARS = 8_192
 REPEAT_READ_TOOLS = frozenset({'read', 'search', 'find', 'web_fetch', 'browser_snapshot'})
+_SAFE_READ_ONLY_TOOLS = REPEAT_READ_TOOLS | frozenset({
+    'read_image', 'read_document_image', 'validate_file',
+    'git_status', 'git_diff', 'git_log', 'git_show', 'git_branches', 'git_remotes',
+    'discover_tools',
+})
+_MIDDLE_ERROR_RE = re.compile(
+    r'(?:Traceback\s*\(most recent call last\)|(?:^|\b)(?:[A-Z]\w*Error|Exception|FATAL|FAILED|FAIL|panic)\s*[:\]]|"is_error"\s*:\s*true)',
+    re.I,
+)
 # 归档回读的护栏：读的是 tool-results/ 里已经落盘的那份，再归档一次就是"归档的归档"，
 # 每轮都把上一份的预览再放大一次——长链任务里这条循环会自己把自己喂到窗口上限。
 # 所以回读内容不再写新归档，只按固定窗口内联，并在重复到阈值后只回指针。
@@ -35,6 +45,17 @@ EDIT_ELIDE_KEEP_RECENT = 3
 # 剥离 base64（仅保留最近 2 张跨轮上下文与文本路径指针，永不删用户自带参考图 Message.images）。
 TOOL_IMAGE_KEEP_RECENT = 2
 CURRENT_TURN_IMAGE_KEEP = 8
+
+
+def _is_targeted_archive_read(call: ToolUseBlock | None) -> bool:
+    """带 offset/limit 的 read 或正则 search 属于定向读取，不能被整段重读限制误伤。"""
+    if call is None:
+        return False
+    if call.name == 'search':
+        return True
+    if call.name == 'read' and isinstance(call.input, dict):
+        return 'offset' in call.input or 'limit' in call.input
+    return False
 
 
 def _archive_target(call: ToolUseBlock | None, root: Path, project: Path) -> Path | None:
@@ -55,7 +76,45 @@ def _archive_target(call: ToolUseBlock | None, root: Path, project: Path) -> Pat
     return candidate
 
 
-def _archive_excerpt(content: str, path: Path, attempt: int) -> str:
+def _persisted_archive_path(block: ToolResultBlock) -> Path | None:
+    if block.archive_path:
+        return Path(block.archive_path)
+    if '<persisted-output>' not in block.content:
+        return None
+    for line in block.content.splitlines():
+        if line.startswith('完整内容已保存到：'):
+            raw = line.split('完整内容已保存到：', 1)[1].strip()
+            return Path(raw) if raw else None
+    return None
+
+
+def _verify_archive_file(path: Path, expected_hash: str = '') -> bool:
+    """校验归档文件真实存在、可读且内容哈希匹配。"""
+    try:
+        target = win_long_path(path)
+        if not target.is_file():
+            return False
+        raw = target.read_bytes()
+        if not raw:
+            return False
+        if expected_hash:
+            return hashlib.sha256(raw).hexdigest() == expected_hash
+        raw.decode('utf-8')
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _archive_excerpt(content: str, path: Path, attempt: int, *, targeted: bool = False) -> str:
+    if targeted:
+        window = content[:ARCHIVE_REREAD_CHARS].rstrip()
+        suffix = '' if len(content) <= ARCHIVE_REREAD_CHARS else (
+            f"\n[…单次定向读取返回过长，已截取前 {ARCHIVE_REREAD_CHARS} 字符；共 {len(content):,} 字符。"
+            f"请缩小 read 的 limit 分段继续查看 {path}。]")
+        return (
+            f"<persisted-output>\n本次定向读取归档 {path} 的片段，不再生成新的归档副本。\n"
+            f"{window}{suffix}\n</persisted-output>"
+        )
     if attempt >= ARCHIVE_REREAD_LIMIT:
         return (
             f"<persisted-output>\n这是对归档文件 {path} 的第 {attempt} 次读取，已停止回传正文。\n"
@@ -73,57 +132,122 @@ def _archive_excerpt(content: str, path: Path, attempt: int) -> str:
     )
 
 
-def _result_digest(name: str, arguments: str, content: str) -> bytes:
-    identity = json.dumps([name, arguments, content], ensure_ascii=False, separators=(',', ':'))
+def _result_digest(
+    name: str,
+    arguments: str,
+    content_hash: str,
+    env_key: str = '',
+    data_version: str = '',
+    mutation_epoch: tuple[int, int] = (0, 0),
+) -> bytes:
+    identity = json.dumps(
+        [name, arguments, env_key, data_version, list(mutation_epoch), content_hash],
+        ensure_ascii=False,
+        separators=(',', ':'),
+    )
     return hashlib.sha256(identity.encode('utf-8')).digest()
 
 
-_cached_digest = lru_cache(maxsize=64)(_result_digest)
+def _content_sha256(content: str) -> str:
+    return hashlib.sha256(content.encode('utf-8')).hexdigest()
 
 
-def _repeat_references(messages: list[Message]) -> dict[str, str]:
+_cached_content_hash = lru_cache(maxsize=64)(_content_sha256)
+_large_cached_content_hash = lru_cache(maxsize=16)(_content_sha256)
+
+
+def _norm_target_path(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ''
+    return raw.strip().replace('\\', '/').lower()
+
+
+def _repeat_references(messages: list[Message], *, runtime: SessionRuntime | None = None) -> dict[str, str]:
     """Reference identical successful reads, retaining the first full evidence.
 
     Recompute from the current history so compaction cannot leave a dangling
     reference. New messages never change decisions for the earlier prefix.
     Writes, errors, images and ambiguous call IDs retain their original data.
+    When the first evidence was spilled to disk, verify the persisted archive
+    is readable and valid before folding duplicates.
     """
     calls = [call for message in messages for call in message.tool_uses]
     call_counts = Counter(call.tool_use_id for call in calls)
     result_counts = Counter(block.tool_use_id for message in messages for block in message.tool_results)
     by_id = {call.tool_use_id: call for call in calls}
-    seen: dict[bytes, str] = {}
+    seen: dict[bytes, tuple[str, ToolResultBlock]] = {}
     references: dict[str, str] = {}
+    global_epoch = 0
+    path_epochs: Counter[str] = Counter()
+    default_env = str(runtime.root) if runtime is not None else ''
     for message in messages:
+        for call in message.tool_uses:
+            if call.name not in _SAFE_READ_ONLY_TOOLS and not call.name.startswith('git_'):
+                inp = call.input if isinstance(call.input, dict) else {}
+                target = _norm_target_path(inp.get('path') or inp.get('file_path'))
+                if call.name in {'write', 'edit'} and target:
+                    path_epochs[target] += 1
+                else:
+                    global_epoch += 1
+            elif call.name.startswith('git_') and call.name not in _SAFE_READ_ONLY_TOOLS:
+                global_epoch += 1
         for block in message.tool_results:
-            call = by_id.get(block.tool_use_id)
-            if (call is None or call.name not in REPEAT_READ_TOOLS or block.is_error or block.image is not None
-                    or call_counts[block.tool_use_id] != 1 or result_counts[block.tool_use_id] != 1
-                    or len(block.content) < REPEAT_MIN_CHARS):
+            result_call = by_id.get(block.tool_use_id)
+            if (result_call is None or result_call.name not in REPEAT_READ_TOOLS or block.is_error or block.image is not None
+                    or call_counts[block.tool_use_id] != 1 or result_counts[block.tool_use_id] != 1):
                 continue
-            arguments = json.dumps(call.input, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-            # Cache immutable values, never mutable message identities or IDs.
-            # Bound both entry count and retained text; oversized reads bypass it.
-            digest = _cached_digest if len(block.content) + len(arguments) <= 50_000 else _result_digest
-            fingerprint = digest(call.name, arguments, block.content)
-            previous = seen.setdefault(fingerprint, block.tool_use_id)
-            if previous != block.tool_use_id:
+            if '<persisted-output>' in block.content and (
+                '已停止回传正文' in block.content or '本次只回传前' in block.content
+            ):
+                continue
+            if not block.raw_hash and len(block.content) < REPEAT_MIN_CHARS:
+                continue
+            if block.raw_hash:
+                content_hash = block.raw_hash
+            elif len(block.content) <= 50_000:
+                content_hash = _cached_content_hash(block.content)
+            elif len(block.content) <= 512_000:
+                content_hash = _large_cached_content_hash(block.content)
+            else:
+                content_hash = _content_sha256(block.content)
+            arguments = json.dumps(result_call.input, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+            inp = result_call.input if isinstance(result_call.input, dict) else {}
+            target = _norm_target_path(inp.get('path') or inp.get('file_path'))
+            mutation_epoch = (global_epoch, path_epochs.get(target, 0) if target else 0)
+            env_key = block.env_key or default_env
+            fingerprint = _result_digest(
+                result_call.name,
+                arguments,
+                content_hash,
+                env_key=env_key,
+                data_version=block.data_version,
+                mutation_epoch=mutation_epoch,
+            )
+            previous_id, previous_block = seen.setdefault(fingerprint, (block.tool_use_id, block))
+            if previous_id != block.tool_use_id:
+                arch_path = _persisted_archive_path(previous_block)
+                if arch_path is not None:
+                    expected = previous_block.raw_hash
+                    if not expected and runtime is not None:
+                        expected = runtime.replacements.archive_hashes.get(str(arch_path), '')
+                    if not _verify_archive_file(arch_path, expected):
+                        continue
                 references[block.tool_use_id] = (
                     '[重复工具结果] 本次调用成功，内容与前面的工具调用 '
-                    + json.dumps(previous, ensure_ascii=False)
+                    + json.dumps(previous_id, ensure_ascii=False)
                     + ' 完全相同。请参考前面的结果；若该结果已落盘，可读取其中的完整内容路径。'
                 )
     return references
 
 
-def deduplicate_results(messages: list[Message]) -> list[Message]:
+def deduplicate_results(messages: list[Message], *, runtime: SessionRuntime | None = None) -> list[Message]:
     """Request-only projection; never persist references or summarize them.
 
     The first occurrence remains in the same payload. Compaction and recovery
     continue using the full offloaded history, so keeping a recent duplicate
     cannot lose its evidence when an earlier occurrence is summarized away.
     """
-    references = _repeat_references(messages)
+    references = _repeat_references(messages, runtime=runtime)
     if not references:
         return messages
     return [replace(message, tool_results=[
@@ -159,23 +283,56 @@ def _result_path(directory: Path, tool_use_id: str) -> Path:
     return directory / (name if name == tool_use_id else f"{name}-{hashlib.sha256(tool_use_id.encode()).hexdigest()[:12]}")
 
 
+def _extract_middle_error_excerpt(content: str, preview: str) -> str:
+    """从被省略的中间段落提取少量高信号关键错误行，避免关键报错被吞掉。"""
+    if len(content) <= PREVIEW_HEAD_CHARS + PREVIEW_TAIL_CHARS:
+        return ''
+    middle = content[PREVIEW_HEAD_CHARS:-PREVIEW_TAIL_CHARS]
+    hits: list[str] = []
+    seen_lines: set[str] = set()
+    budget = 800
+    used = 0
+    for raw_line in middle.splitlines():
+        line = raw_line.strip()
+        if not line or line in seen_lines or line in preview:
+            continue
+        if _MIDDLE_ERROR_RE.search(line):
+            clipped = line[:200] + ('…' if len(line) > 200 else '')
+            if used + len(clipped) + 1 > budget or len(hits) >= 6:
+                break
+            seen_lines.add(line)
+            hits.append(clipped)
+            used += len(clipped) + 1
+    if not hits:
+        return ''
+    return '\n\n关键错误信息摘录：\n' + '\n'.join(hits)
+
+
 def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | None:
     try:
         path = _result_path(runtime.tool_results_dir, tool_use_id)
         if '<persisted-output>' in content and f'完整内容已保存到：{path}' in content.splitlines():
             return None
-        try:
-            with path.open("xb") as handle:
-                handle.write(content.encode("utf-8"))
-        except FileExistsError:
+        encoded = content.encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        target = win_long_path(path)
+        if target.exists():
             # A resumed process must not point a new preview at different bytes.
-            if path.read_bytes() != content.encode("utf-8"):
+            if target.read_bytes() != encoded:
                 return None
+        else:
+            atomic_write_bytes(path, encoded)
+            verified = target.read_bytes()
+            if hashlib.sha256(verified).hexdigest() != digest or verified != encoded:
+                target.unlink(missing_ok=True)
+                return None
+        runtime.replacements.archive_hashes[str(path)] = digest
         preview = _preview_head_tail(content)
+        middle_errors = _extract_middle_error_excerpt(content, preview)
         return (
             f"<persisted-output>\n原始内容：{len(content)} 字符。\n"
             f"完整内容已保存到：{path}\n\n首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行，首 {PREVIEW_HEAD_CHARS} / 尾 {PREVIEW_TAIL_CHARS} 字符）：\n"
-            f"{preview}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>"
+            f"{preview}{middle_errors}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>"
         )
     except OSError:
         return None
@@ -190,6 +347,8 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
     result = list(messages)
     ledger = runtime.replacements
     spilled = 0
+    single_limit = int(getattr(runtime, 'single_result_chars', SINGLE_RESULT_CHARS) or SINGLE_RESULT_CHARS)
+    message_limit = int(getattr(runtime, 'message_result_chars', MESSAGE_RESULT_CHARS) or MESSAGE_RESULT_CHARS)
     try:
         archive_root: Path | None = runtime.tool_results_dir
     except OSError:
@@ -209,7 +368,8 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                 if block.tool_use_id in ledger.seen_ids:
                     cached = ledger.replacements.get(block.tool_use_id)
                     if cached is not None and cached != block.content:
-                        blocks[block_index] = replace(block, content=cached)
+                        meta = ledger.replacement_meta.get(block.tool_use_id, ('', ''))
+                        blocks[block_index] = replace(block, content=cached, raw_hash=meta[0], archive_path=meta[1])
                     total += len(blocks[block_index].content)
                     continue
                 size = len(block.content)
@@ -217,31 +377,68 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                 candidates.append((size, block_index, block))
             candidates.sort(key=lambda item: item[0], reverse=True)
             for size, block_index, block in candidates:
-                archive = _archive_target(by_id.get(block.tool_use_id), archive_root, runtime.root) if archive_root else None
-                if archive is not None and size > ARCHIVE_REREAD_CHARS:
-                    # 回读归档：内联截断，不再落新归档（否则每轮都会产生新文件和新预览）。
-                    archive_reads[str(archive)] += 1
-                    replacement: str | None = _archive_excerpt(block.content, archive, archive_reads[str(archive)])
-                elif size <= SINGLE_RESULT_CHARS and total <= MESSAGE_RESULT_CHARS:
+                call = by_id.get(block.tool_use_id)
+                archive = _archive_target(call, archive_root, runtime.root) if archive_root else None
+                spilled_path = ''
+                replacement: str | None = None
+                if archive is not None:
+                    if _is_targeted_archive_read(call):
+                        if size <= single_limit and total <= message_limit:
+                            ledger.seen_ids.add(block.tool_use_id)
+                            continue
+                        # 定向读取超大窗口时仅做本次内联截断，不计入整段重读禁读计数。
+                        replacement = _archive_excerpt(block.content, archive, 1, targeted=True)
+                    elif size > ARCHIVE_REREAD_CHARS:
+                        # 整段回读归档：内联截断，不再落新归档（否则每轮都会产生新文件和新预览）。
+                        archive_reads[str(archive)] += 1
+                        replacement = _archive_excerpt(block.content, archive, archive_reads[str(archive)])
+                    else:
+                        ledger.seen_ids.add(block.tool_use_id)
+                        continue
+                elif size <= single_limit and total <= message_limit:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
                 else:
-                    replacement = _spill(block.content, block.tool_use_id, runtime)
+                    existing_archive = Path(block.archive_path) if block.archive_path else None
+                    if (
+                        existing_archive is not None
+                        and archive_root is not None
+                        and existing_archive.resolve().is_relative_to(archive_root.resolve())
+                        and _verify_archive_file(existing_archive)
+                    ):
+                        preview = _preview_head_tail(block.content)
+                        middle_errors = _extract_middle_error_excerpt(block.content, preview)
+                        replacement = (
+                            f"<persisted-output>\n原始内容：{len(block.content)} 字符（完整原文见已归档文件）。\n"
+                            f"完整内容已保存到：{existing_archive}\n\n首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行，首 {PREVIEW_HEAD_CHARS} / 尾 {PREVIEW_TAIL_CHARS} 字符）：\n"
+                            f"{preview}{middle_errors}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>"
+                        )
+                        spilled_path = str(existing_archive)
+                        ledger.archive_hashes[spilled_path] = hashlib.sha256(
+                            win_long_path(existing_archive).read_bytes()
+                        ).hexdigest()
+                    else:
+                        replacement = _spill(block.content, block.tool_use_id, runtime)
+                        if replacement is not None and archive_root is not None:
+                            spilled_path = str(_result_path(archive_root, block.tool_use_id))
                 if replacement is None:
                     continue
                 if len(replacement) >= size:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
-                blocks[block_index] = replace(block, content=replacement)
+                raw_hash = ledger.archive_hashes.get(spilled_path, '') if spilled_path else ''
+                blocks[block_index] = replace(block, content=replacement, raw_hash=raw_hash, archive_path=spilled_path)
                 ledger.replacements[block.tool_use_id] = replacement
+                if spilled_path:
+                    ledger.replacement_meta[block.tool_use_id] = (raw_hash, spilled_path)
                 ledger.seen_ids.add(block.tool_use_id)
                 total += len(replacement) - size
                 spilled += 1
             if any(old is not new for old, new in zip(message.tool_results, blocks)):
                 result[message_index] = replace(message, tool_results=blocks)
         if elide_mutations:
-            result = _elide_write_payloads(result)
-            result = _elide_edit_payloads(result)
+            result = _elide_write_payloads(result, cache=ledger.elided_messages)
+            result = _elide_edit_payloads(result, cache=ledger.elided_messages)
         result = _elide_stale_tool_images(result)
     return result, spilled
 
@@ -253,7 +450,11 @@ def _write_placeholder(call: ToolUseBlock, size: int) -> str:
             '这里不再重发。需要核对原文时用 read/offset 读取该文件。]')
 
 
-def _elide_write_payloads(messages: list[Message]) -> list[Message]:
+def _elide_write_payloads(
+    messages: list[Message],
+    *,
+    cache: dict[tuple[int, str, tuple[tuple[str, str], ...]], tuple[Any, Any]] | None = None,
+) -> list[Message]:
     """把历史里已经成功的 write 参数正文换成占位符。
 
     ``write`` 的 tool_use 参数里带着整份文件内容，成功落盘后这段内容会在之后
@@ -291,10 +492,24 @@ def _elide_write_payloads(messages: list[Message]) -> list[Message]:
     result = list(messages)
     for message_index, replacements in edits.items():
         message = messages[message_index]
+        cache_key = (
+            id(message),
+            'write',
+            tuple((message.tool_uses[ci].tool_use_id, ph) for ci, ph in sorted(replacements.items())),
+        )
+        cached_pair = cache.get(cache_key) if cache is not None else None
+        if cached_pair is not None and cached_pair[0] is message:
+            result[message_index] = cached_pair[1]
+            continue
         calls = [_with_elided_input(call, replacements[call_index]) if call_index in replacements else call
                  for call_index, call in enumerate(message.tool_uses)]
         items = [_with_elided_item(item, message.tool_uses, replacements) for item in message.response_items]
-        result[message_index] = replace(message, tool_uses=calls, response_items=items)
+        elided_msg = replace(message, tool_uses=calls, response_items=items)
+        if cache is not None:
+            if len(cache) >= 512:
+                cache.pop(next(iter(cache)))
+            cache[cache_key] = (message, elided_msg)
+        result[message_index] = elided_msg
     return result
 
 
@@ -320,7 +535,11 @@ def _edit_placeholder(label: str, size: int, path: str) -> str:
     return f'[已应用的 edit {label}，共 {size:,} 字符（{path or "目标文件"}）；完整内容已在磁盘上，这里不再重发。]'
 
 
-def _elide_edit_payloads(messages: list[Message]) -> list[Message]:
+def _elide_edit_payloads(
+    messages: list[Message],
+    *,
+    cache: dict[tuple[int, str, tuple[tuple[str, str], ...]], tuple[Any, Any]] | None = None,
+) -> list[Message]:
     """把历史里较早的大段成功 edit 参数（old_string/new_string 或 edits）换成紧凑占位符。"""
     results = {block.tool_use_id: block for message in messages for block in message.tool_results}
     targets: list[tuple[int, int, str, int, int, bool]] = []
@@ -372,6 +591,18 @@ def _elide_edit_payloads(messages: list[Message]) -> list[Message]:
     result = list(messages)
     for message_index, replacements in edits.items():
         message = messages[message_index]
+        cache_key = (
+            id(message),
+            'edit',
+            tuple(
+                (message.tool_uses[ci].tool_use_id, json.dumps(rep, sort_keys=True, ensure_ascii=False))
+                for ci, rep in sorted(replacements.items())
+            ),
+        )
+        cached_pair = cache.get(cache_key) if cache is not None else None
+        if cached_pair is not None and cached_pair[0] is message:
+            result[message_index] = cached_pair[1]
+            continue
         calls = [
             replace(call, input={**(call.input if isinstance(call.input, dict) else {}), **replacements[call_index]}, raw_arguments=None)
             if call_index in replacements else call
@@ -389,7 +620,12 @@ def _elide_edit_payloads(messages: list[Message]) -> list[Message]:
                 items.append(replaced_item)
             else:
                 items.append(item)
-        result[message_index] = replace(message, tool_uses=calls, response_items=items)
+        elided_msg = replace(message, tool_uses=calls, response_items=items)
+        if cache is not None:
+            if len(cache) >= 512:
+                cache.pop(next(iter(cache)))
+            cache[cache_key] = (message, elided_msg)
+        result[message_index] = elided_msg
     return result
 
 

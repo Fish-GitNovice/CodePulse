@@ -76,7 +76,6 @@ def main() -> int:
 
     out = ROOT / ".codepulse" / "ui-preview" / "prompt-voice"
     out.mkdir(parents=True, exist_ok=True)
-    request = getattr(provider, "requests", None)
     system = getattr(agent, "system", "")
     (out / "system.txt").write_text(system if isinstance(system, str) else str(system), encoding="utf-8")
     (out / "reply.txt").write_text(reply, encoding="utf-8")

@@ -26,15 +26,33 @@ class WebAuthError(Exception):
 # 不需要单独的迁移脚本。
 # CODEPULSE_SCRYPT_N 只用于测试套件降档提速（conftest 显式设置）；不设置时
 # 生产默认就是 2^17，安全下限不因环境变量存在而松动。
-_SCRYPT_N = int(os.environ.get("CODEPULSE_SCRYPT_N") or 131072)
+_SCRYPT_DEFAULT_N = 131072
 _SCRYPT_LEGACY_N = 16384
 _HASH_PREFIX = b"s2:"
+_SCRYPT_N: int | None = None
 
 
-def password_hash(password, salt, *, n=_SCRYPT_N):
+def _scrypt_n() -> int:
+    if _SCRYPT_N is not None:
+        return _SCRYPT_N
+    raw = os.environ.get("CODEPULSE_SCRYPT_N")
+    if not raw:
+        return _SCRYPT_DEFAULT_N
+    try:
+        value = int(raw)
+    except ValueError:
+        return _SCRYPT_DEFAULT_N
+    # Allow test speedup down to legacy floor (16384) when power of two; ignore weak/invalid values.
+    if value < _SCRYPT_LEGACY_N or (value & (value - 1)) != 0:
+        return _SCRYPT_DEFAULT_N
+    return value
+
+
+def password_hash(password, salt, *, n=None):
     # n=2^17, r=8 需要 ~134 MiB 工作内存，超过 OpenSSL 的默认 maxmem 上限，
     # 不显式放宽会直接 ValueError（memory limit exceeded）。
-    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=8, p=1,
+    cost = _scrypt_n() if n is None else n
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=cost, r=8, p=1,
                           maxmem=256 * 1024 * 1024, dklen=32)
 
 
@@ -116,7 +134,8 @@ class AccountDirectory:
         return self._public(row)
 
     def close(self):
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
 
 @dataclass

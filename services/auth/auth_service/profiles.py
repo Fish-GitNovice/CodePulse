@@ -6,6 +6,7 @@ import re
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 from django.db import IntegrityError, transaction
+from django.db.models.functions import Lower
 
 from .errors import AuthError
 from .models import User
@@ -42,8 +43,8 @@ def avatar(value):
         raise AuthError("头像图片无效或尺寸过大，请换一张图片。") from exc
 
 
-def update(token, form):
-    grant = tokens.access_grant(token)
+def update(token, form, *, grant=None):
+    grant = grant if grant is not None else tokens.access_grant(token)
     if not form or set(form) - {"username", "avatar_url"}:
         raise AuthError("只能修改用户名和头像。")
     values = {}
@@ -57,9 +58,8 @@ def update(token, form):
     try:
         with transaction.atomic():
             user = User.objects.select_for_update().get(pk=grant.user_id)
-            tokens.access_grant(token)
-            if "username" in values and User.objects.exclude(pk=user.pk).filter(
-                    username__iexact=values["username"]).exists():
+            if "username" in values and User.objects.exclude(pk=user.pk).alias(
+                    _u_lower=Lower("username")).filter(_u_lower=values["username"].lower()).exists():
                 raise AuthError("该用户名已被使用，请换一个。", status=409, field="username")
             for key, value in values.items():
                 setattr(user, key, value)

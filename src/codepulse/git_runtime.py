@@ -152,11 +152,13 @@ class GitRepository:
             result.append(full.relative_to(root).as_posix() or '.')
         return result
 
-    async def status(self, root: Path) -> dict[str, Any]:
+    async def status(self, root: Path, *, untracked: bool = True) -> dict[str, Any]:
+        untracked_flag = '--untracked-files=all' if untracked else '--untracked-files=no'
         try:
-            raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', limit=4*1024*1024)
+            raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', untracked_flag, limit=4*1024*1024)
         except GitError:
-            raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=normal', limit=4*1024*1024)
+            fallback = '--untracked-files=normal' if untracked else '--untracked-files=no'
+            raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', fallback, limit=4*1024*1024)
         records = iter(raw.split('\0'))
         payload: dict[str, Any] = {'root': str(root), 'branch': '', 'head': '', 'upstream': '',
                                    'ahead': 0, 'behind': 0, 'files': [], 'staged_count': 0,
@@ -302,7 +304,7 @@ class GitRepository:
             payload['patch'] = payload.pop('stdout')
             return payload
         if name == 'git_log':
-            state = await self.status(root)
+            state = await self.status(root, untracked=False)
             if not state['head']:
                 return {'commits': [], 'unborn': True}
             raw = await self.text(root, 'log', '--no-show-signature', '-n', str(args.get('limit', 20)),
@@ -438,7 +440,7 @@ class GitRepository:
             repo = await self.root('.')
         except (GitError, SandboxViolation):
             return empty
-        state = await self.status(repo)
+        state = await self.status(repo, untracked=False)
         has_head = bool(state.get('head'))
         branch = str(state.get('branch') or '')
         upstream = str(state.get('upstream') or '')

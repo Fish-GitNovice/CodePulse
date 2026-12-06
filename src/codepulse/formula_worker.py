@@ -16,7 +16,10 @@ FUNCTIONS = frozenset('SUM AVERAGE MIN MAX COUNT COUNTA COUNTBLANK IF IFS IFERRO
 
 
 def calculate(payload):
-    import formulas
+    try:
+        import formulas
+    except ImportError:
+        return {'status': 'unverified', 'reason': '需要安装可选依赖 codepulse[documents]（pip install "codepulse[documents]"）以启用表格公式核算'}
     cells, targets = payload['cells'], payload['targets']
     if len(cells) > 5000 or len(targets) > 200:
         return {'status': 'unverified', 'reason': '超过核算预算'}

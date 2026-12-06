@@ -28,9 +28,6 @@
    │                                ├─ stream_markdown        稳定边界 / 围栏 / UTF-8
    │                                └─ MarkdownStream         冻结稳定区 + 纯文本尾
    │                                      └─ QTextDocument（ChatTextBrowser 富文本）
-   │
-   └─ 备用传输（未设为默认后端）：transport/codex_client.py（Codex app-server stdio）
-         └─ stream/adapt.adapt → 同一 StreamRenderer（transcript.bind_codex）
 ```
 
 ## 1. 分层清单
@@ -86,7 +83,6 @@
 | `stream/reduce.py` | 公开导出别名 |
 | `stream/adapt.py` | 纯函数：Codex app-server 通知 → 规范事件（工具 kind / 状态 / 标题 / 输出快照去重 / plan / usage / title） |
 | `desktop_stream.py` `StreamAdapter` | 把**原生** Agent 语义映射进同一契约：text/thinking 通道号（工具或提示出现即关闭通道，换新 blockId）、工具三阶段、notice（meta/error/command 三种 tag）、`UTF8Stream` 增量解码 |
-| `transport/codex_client.py` | 备用传输：QProcess + JSONL JSON-RPC、请求超时、审批回答、EOF 冲刷（`resolve_codex` 支持 npm 安装的 codex） |
 
 ### 1.5 渲染引擎（桌面）
 

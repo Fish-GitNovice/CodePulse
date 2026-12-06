@@ -6,6 +6,7 @@ import atexit
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from io import BytesIO
 from os import PathLike
 from dataclasses import dataclass
@@ -19,6 +20,14 @@ from urllib.request import build_opener, ProxyHandler, Request
 
 from ..background import TerminalView, current_scope, killed, running, scope_key
 from .base import BaseTool, Result, SandboxViolation, schema
+
+
+PREVIEW_CSP = (
+    "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; "
+    "media-src 'self' data: blob:; "
+    "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+    "form-action 'self'; object-src 'none'; frame-ancestors 'self'"
+)
 
 
 def validate_preview_path(args: object) -> None:
@@ -99,11 +108,7 @@ class _Handler(SimpleHTTPRequestHandler):
         # default-src 'self' 掐断 <img>/<script> 指向第三方（外带通道的最后一环）。
         # 代价是引用 CDN 资源的页面在预览里加载不出来——预览以安全优先，
         # 需要真联网验收时用 browser 工具打开线上地址。
-        self.send_header('Content-Security-Policy',
-                         "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; "
-                         "media-src 'self' data: blob:; "
-                         "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-                         "form-action 'self'; object-src 'none'; frame-ancestors 'self'")
+        self.send_header('Content-Security-Policy', PREVIEW_CSP)
         super().end_headers()
 
 
@@ -162,7 +167,7 @@ class StaticPreviews:
             try:
                 callback(scope)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("静态预览监听回调失败", exc_info=True)
 
     def start(self, entry: Path, *, scope: tuple[str, str] | None = None) -> dict[str, Any]:
         root = entry.parent
@@ -299,7 +304,6 @@ class StaticPreviews:
         return len(closing)
 
     def close(self) -> None:
-        now = time.time()
         with self._lock:
             items, self._servers = list(self._servers.values()), {}
             scopes = {rec.scope for rec in self._records.values() if rec.status == running}
@@ -320,6 +324,7 @@ class StartPreview(BaseTool):
     name = 'start_preview'
     timeout = 15
     description = ('为静态 HTML 入口启动或复用本机预览服务，自动分配空闲端口并 HTTP 探活，返回实际 URL。'
+                   '默认启用严格同源 CSP（拦截外链 CDN 脚本/字体），页面应使用同目录本地依赖或内联脚本。'
                    '不使用 shell、pythonw 或独立进程；同目录重复调用复用服务，文件修改立即生效。'
                    '然后用 open_preview 在右侧展示，用 browser 或 run 做交互测试。'
                    '仅支持静态 HTML；Vite/Next 等已有开发服务应按项目命令启动并探活。')

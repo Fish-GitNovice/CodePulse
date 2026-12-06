@@ -1,30 +1,172 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import sys
+import threading
+import time
 from pathlib import Path
+from typing import Any, Sequence
+
+_LOG = logging.getLogger(__name__)
 
 from ..config import MCPServerConfig
-from .client import MCPClient, MCPTool
+from ..tool.base import Result
+from .catalog_cache import (
+    clear_server_cooldown,
+    load_server_cooldown,
+    record_server_failure,
+    save_cached_tools,
+)
+from .client import MCPClient, MCPTool, MCPToolInfo
+from .trust import server_fingerprint
+
+DEFAULT_COOLDOWN_SECONDS = 180.0
+_COOLDOWN_LOCK = threading.Lock()
+_SERVER_COOLDOWNS: dict[tuple[str, str, str], tuple[float, str]] = {}
+
+
+def _tool_server_name(tool: MCPTool | LazyMCPTool) -> str:
+    config = getattr(tool, "config", None)
+    if config is not None:
+        return str(config.name)
+    client = getattr(tool, "client", None)
+    return str(client.config.name) if client is not None else ""
+
+
+def _client_alive(client: MCPClient | None) -> bool:
+    return client is not None and client.is_alive()
+
+
+class LazyMCPTool:
+    """Proxy tool populated from cached MCP metadata; spawns server on first real call."""
+
+    requires_permission = True
+
+    def __init__(self, manager: MCPManager, config: MCPServerConfig, info: MCPToolInfo) -> None:
+        self._manager = manager
+        self.config = config
+        self.info = info
+        self.name = f"mcp__{config.name}__{info.name}"
+        self.description = info.description
+        self.parameters = info.schema
+        self.read_only = info.read_only
+
+    @property
+    def client(self) -> MCPClient | None:
+        return self._manager.clients.get(self.config.name)
+
+    async def ensure_warm(self) -> None:
+        await self._manager.warm_server(self.config.name)
+
+    async def execute(self, args: str | dict[str, Any]) -> Result:
+        try:
+            parsed = json.loads(args or "{}") if isinstance(args, str) else args
+            if not isinstance(parsed, dict):
+                raise ValueError("MCP 工具参数必须是对象")
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return Result(str(exc), True, "invalid_arguments")
+        client = await self._manager.ensure_connected(self.config.name, force=True)
+        if client is None:
+            reason = self._manager.errors.get(self.config.name) or "连接失败"
+            return Result(f"MCP 服务 {self.config.name} 连接失败：{reason}", True, "mcp_error")
+        return await client.call_tool(self.info.name, parsed)
 
 
 class MCPManager:
-    """Connect all configured servers while isolating individual failures."""
+    """Connect configured servers with lazy catalog registration and failure cooldown."""
 
-    def __init__(self, servers: list[MCPServerConfig] | tuple[MCPServerConfig, ...] = (), *, cwd: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        servers: list[MCPServerConfig] | tuple[MCPServerConfig, ...] = (),
+        *,
+        cwd: Path | str | None = None,
+        catalog_path: Path | None = None,
+        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+    ) -> None:
         self.servers = list(servers)
         self.cwd = cwd
+        self.catalog_path = catalog_path
+        self.cooldown_seconds = cooldown_seconds
         self.errors: dict[str, str] = {}
         self.clients: dict[str, MCPClient] = {}
-        self.tools: list[MCPTool] = []
+        self.lazy_servers: dict[str, MCPServerConfig] = {}
+        self.tools: list[MCPTool | LazyMCPTool] = []
+        self._connect_locks: dict[str, asyncio.Lock] = {}
 
-    async def connect_one(self, config: MCPServerConfig) -> list[MCPTool]:
+    def _cooldown_key(self, config: MCPServerConfig) -> tuple[str, str, str]:
+        root = str(Path(self.cwd).resolve()) if self.cwd is not None else ""
+        return (root, config.name, server_fingerprint(config))
+
+    def _active_cooldown(self, config: MCPServerConfig) -> str | None:
+        if self.cooldown_seconds <= 0:
+            return None
+        key = self._cooldown_key(config)
+        now = time.monotonic()
+        with _COOLDOWN_LOCK:
+            entry = _SERVER_COOLDOWNS.get(key)
+            if entry is not None:
+                expires, reason = entry
+                if expires > now:
+                    return reason
+                _SERVER_COOLDOWNS.pop(key, None)
+        if self.catalog_path is not None and self.cwd is not None:
+            persisted = load_server_cooldown(
+                self.cwd, config, server_fingerprint(config), path=self.catalog_path,
+            )
+            if persisted is not None:
+                return persisted
+        return None
+
+    def _record_failure(self, config: MCPServerConfig, reason: str) -> None:
+        if self.cooldown_seconds <= 0:
+            return
+        key = self._cooldown_key(config)
+        with _COOLDOWN_LOCK:
+            _SERVER_COOLDOWNS[key] = (time.monotonic() + self.cooldown_seconds, reason)
+        if self.catalog_path is not None and self.cwd is not None:
+            record_server_failure(
+                self.cwd,
+                config,
+                server_fingerprint(config),
+                reason,
+                base_cooldown=self.cooldown_seconds,
+                path=self.catalog_path,
+            )
+
+    def _clear_cooldown(self, config: MCPServerConfig) -> None:
+        key = self._cooldown_key(config)
+        with _COOLDOWN_LOCK:
+            _SERVER_COOLDOWNS.pop(key, None)
+        if self.catalog_path is not None and self.cwd is not None:
+            clear_server_cooldown(
+                self.cwd, config, server_fingerprint(config), path=self.catalog_path,
+            )
+
+    def register_lazy(self, config: MCPServerConfig, infos: Sequence[MCPToolInfo]) -> list[LazyMCPTool]:
+        """Register proxy tools from cached metadata without launching the server process."""
+        self.errors.pop(config.name, None)
+        self.lazy_servers[config.name] = config
+        self.tools = [tool for tool in self.tools if _tool_server_name(tool) != config.name]
+        proxies = [LazyMCPTool(self, config, info) for info in infos]
+        self.tools.extend(proxies)
+        self.tools.sort(key=lambda tool: tool.name)
+        return proxies
+
+    async def connect_one(self, config: MCPServerConfig, *, force: bool = False) -> list[MCPTool]:
         """连接单个 server 并注册其工具；失败返回空列表（原因留在 stderr）。
 
-        供启动时的 connect_all 与运行时的 /mcp add 共用。
+        供启动时的 connect_all、延迟激活与运行时的 /mcp add 共用。
         """
+        if not force:
+            cooled = self._active_cooldown(config)
+            if cooled is not None:
+                self.errors[config.name] = cooled
+                return []
         previous = self.clients.pop(config.name, None)
-        self.tools = [tool for tool in self.tools if tool.client.config.name != config.name]
+        self.lazy_servers.pop(config.name, None)
+        self.tools = [tool for tool in self.tools if _tool_server_name(tool) != config.name]
         if previous is not None:
             try:
                 await asyncio.wait_for(previous.close(), 5)
@@ -37,31 +179,75 @@ class MCPManager:
             await client.close()
             raise
         except Exception as exc:
-            self.errors[config.name] = f"{type(exc).__name__}: {exc}"
+            reason = f"{type(exc).__name__}: {exc}"
+            self.errors[config.name] = reason
+            self._record_failure(config, reason)
             print(f"[mcp] warning: skip server {config.name}: {exc}", file=sys.stderr)
             await client.close()
             return []
+        self._clear_cooldown(config)
         self.clients[config.name] = client
         self.errors.pop(config.name, None)
-        tools = [MCPTool(client, info) for info in client.tools]
+        if self.cwd is not None:
+            save_cached_tools(
+                self.cwd,
+                config,
+                server_fingerprint(config),
+                client.tools,
+                path=self.catalog_path,
+            )
+        tools = [MCPTool(client, info, manager=self) for info in client.tools]
         self.tools.extend(tools)
         self.tools.sort(key=lambda tool: tool.name)
         return tools
 
-    async def connect_all(self) -> list[MCPTool]:
-        results = await asyncio.gather(*(self.connect_one(config) for config in self.servers), return_exceptions=True)
+    async def ensure_connected(self, name: str, *, force: bool = False) -> MCPClient | None:
+        """Lazily start a configured or cached MCP server on demand, coalescing concurrent callers."""
+        existing = self.clients.get(name)
+        if _client_alive(existing):
+            return existing
+        lock = self._connect_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            existing = self.clients.get(name)
+            if _client_alive(existing):
+                return existing
+            config = next((item for item in self.servers if item.name == name), None) or self.lazy_servers.get(name)
+            if config is None:
+                return None
+            await self.connect_one(config, force=force)
+            return self.clients.get(name)
+
+    async def warm_server(self, name: str) -> None:
+        """Best-effort non-raising warmup when discover_tools reveals a lazy MCP tool."""
+        try:
+            await self.ensure_connected(name, force=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOG.debug("MCP 服务 %s 预热失败", name, exc_info=True)
+
+    async def connect_all(self, *, force: bool = False) -> list[MCPTool]:
+        targets = [
+            config for config in self.servers
+            if force or config.name not in self.lazy_servers
+        ]
+        results = await asyncio.gather(
+            *(self.connect_one(config, force=force) for config in targets),
+            return_exceptions=True,
+        )
         for group in results:
             if isinstance(group, asyncio.CancelledError):
                 raise group
         return [tool for group in results if isinstance(group, list) for tool in group]
 
-    def tools_of(self, name: str) -> list[MCPTool]:
-        return [tool for tool in self.tools if tool.client.config.name == name]
+    def tools_of(self, name: str) -> list[MCPTool | LazyMCPTool]:
+        return [tool for tool in self.tools if _tool_server_name(tool) == name]
 
     async def disconnect(self, name: str) -> None:
         """断开单个 server 并把它注册的工具移出管理器（调用方负责摘除 registry）。"""
         client = self.clients.pop(name, None)
-        self.tools = [tool for tool in self.tools if tool.client.config.name != name]
+        self.lazy_servers.pop(name, None)
+        self.tools = [tool for tool in self.tools if _tool_server_name(tool) != name]
         if client is None:
             return
         # Removing a server is itself a background task. App shutdown cancels
@@ -82,6 +268,7 @@ class MCPManager:
             print(f"[mcp] warning: timed out while closing server {name}", file=sys.stderr)
 
     async def close(self) -> None:
+        self.lazy_servers.clear()
         if self.clients:
             clients = list(self.clients.values())
             self.clients.clear()
@@ -90,4 +277,6 @@ class MCPManager:
                 await asyncio.wait_for(asyncio.gather(*(client.close() for client in clients), return_exceptions=True), 5)
             except asyncio.TimeoutError:
                 print("[mcp] warning: timed out while closing MCP servers", file=sys.stderr)
+        else:
+            self.tools.clear()
 

@@ -6,7 +6,7 @@ Skill 摘要由调用方转换成 SkillSummary，执行器按 SkillRunner 协议
 """
 from __future__ import annotations
 
-from typing import Awaitable, Callable, Protocol
+from typing import Protocol
 
 from .command import Command, Kind
 from .registry import Registry

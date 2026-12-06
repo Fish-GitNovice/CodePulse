@@ -141,8 +141,10 @@
     const text = $(prefix + "-btn-text"), spinner = $(prefix + "-btn-spinner"), original = text.textContent;
     controls.forEach(control => { control.disabled = true; });
     text.textContent = label; spinner.classList.remove("hidden"); form.setAttribute("aria-busy", "true");
+    document.documentElement.dataset.submitting = "1";
     try { await action(); } catch (error) { report(error); }
     finally {
+      delete document.documentElement.dataset.submitting;
       busy = false;
       controls.forEach((control, index) => { control.disabled = states[index]; });
       text.textContent = original; spinner.classList.add("hidden"); form.removeAttribute("aria-busy");

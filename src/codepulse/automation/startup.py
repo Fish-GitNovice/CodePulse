@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
-import sys
 
 from ..child_env import runtime_environment
 from .spawn import windowless_python

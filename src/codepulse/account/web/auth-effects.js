@@ -89,6 +89,7 @@
       pointerNormY = e.clientY / Math.max(1, window.innerHeight);
 
       updateCardPointer();
+      redrawBackground(true);
     });
 
     function flareLaserBorder() {
@@ -111,8 +112,13 @@
 
       // --- Part A: WebGL GLSL Real-Time Aurora & Caustics ---
       const gl = glCanvas.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+      const debugInfo = gl ? gl.getExtension('WEBGL_debug_renderer_info') : null;
+      const rendererName = gl ? String((debugInfo ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || '') : '';
+      const isSoftwareGL = /SwiftShader|llvmpipe|Software|Microsoft Basic Render/i.test(rendererName);
+      if (isSoftwareGL) document.documentElement.dataset.softwareGl = '1';
       let glProgram = null;
       let uTime, uRes, uMouse, uDark, uMode;
+      let lastGlDrawAt = 0;
 
       let contextLost = false;
       function initializeGL() {
@@ -266,9 +272,11 @@
         const w = window.innerWidth;
         const h = window.innerHeight;
 
-        glCanvas.width = Math.floor(w * dpr * 0.75);
-        glCanvas.height = Math.floor(h * dpr * 0.75);
+        const glScale = isSoftwareGL ? 0.25 : 0.75;
+        glCanvas.width = Math.max(1, Math.floor(w * dpr * glScale));
+        glCanvas.height = Math.max(1, Math.floor(h * dpr * glScale));
         if (gl) gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+        lastGlDrawAt = 0;
 
         spCanvas.width = Math.floor(w * dpr);
         spCanvas.height = Math.floor(h * dpr);
@@ -284,15 +292,32 @@
       let smoothMY = 0.5;
       let gridX = pointerClientX, gridY = pointerClientY, sceneTime = 0;
       const startTime = performance.now();
-      let lastTime = startTime, raf = 0;
-      redrawBackground = () => {
-        if (!raf && !document.hidden) raf = requestAnimationFrame(animateFrame);
+      let lastTime = startTime, raf = 0, softTimer = 0;
+      redrawBackground = (immediate = false) => {
+        if (document.hidden) return;
+        if (immediate && softTimer) {
+          clearTimeout(softTimer);
+          softTimer = 0;
+        }
+        if (raf || softTimer) return;
+        if (isSoftwareGL && !motionPreference.matches && (!immediate || document.documentElement.dataset.submitting === '1')) {
+          const delay = document.documentElement.dataset.submitting === '1' ? 140 : 110;
+          softTimer = setTimeout(() => {
+            softTimer = 0;
+            if (!raf && !document.hidden) {
+              if (document.documentElement.dataset.submitting === '1') redrawBackground(false);
+              else raf = requestAnimationFrame(animateFrame);
+            }
+          }, delay);
+          return;
+        }
+        raf = requestAnimationFrame(animateFrame);
       };
       document.addEventListener('visibilitychange', () => {
-        if (document.hidden) { cancelAnimationFrame(raf); raf = 0; resetPointer(); }
-        else { lastTime = performance.now(); redrawBackground(); }
+        if (document.hidden) { cancelAnimationFrame(raf); raf = 0; clearTimeout(softTimer); softTimer = 0; resetPointer(); }
+        else { lastTime = performance.now(); redrawBackground(true); }
       });
-      window.addEventListener('pagehide', () => { cancelAnimationFrame(raf); raf = 0; });
+      window.addEventListener('pagehide', () => { cancelAnimationFrame(raf); raf = 0; clearTimeout(softTimer); softTimer = 0; });
 
       function animateFrame(now) {
         raf = 0;
@@ -319,12 +344,21 @@
         }
 
         if (gl && glProgram && !contextLost) {
-          gl.uniform1f(uTime, elapsed);
-          gl.uniform2f(uRes, glCanvas.width, glCanvas.height);
-          gl.uniform2f(uMouse, smoothMX, smoothMY);
-          gl.uniform1f(uDark, smoothDark);
-          gl.uniform1f(uMode, smoothMode);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          const glChanged = (
+            Math.abs(isDark - smoothDark) > 0.01
+            || Math.abs(currentBgEngine - smoothMode) > 0.01
+            || Math.abs(pointerNormX - smoothMX) > 0.005
+            || Math.abs((1.0 - pointerNormY) - smoothMY) > 0.005
+          );
+          if (!isSoftwareGL || glChanged || !lastGlDrawAt || (now - lastGlDrawAt) >= 90) {
+            lastGlDrawAt = now;
+            gl.uniform1f(uTime, elapsed);
+            gl.uniform2f(uRes, glCanvas.width, glCanvas.height);
+            gl.uniform2f(uMouse, smoothMX, smoothMY);
+            gl.uniform1f(uDark, smoothDark);
+            gl.uniform1f(uMode, smoothMode);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+          }
         }
 
         // Draw Architectural Crosshairs & Photon Beams
@@ -385,10 +419,10 @@
           }
         }
 
-        if (!motionPreference.matches) redrawBackground();
+        if (!motionPreference.matches) redrawBackground(false);
       }
 
-      redrawBackground();
+      redrawBackground(true);
     })();
 
     // ====================================================

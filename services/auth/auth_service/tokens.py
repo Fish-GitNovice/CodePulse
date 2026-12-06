@@ -26,7 +26,7 @@ def web_account(user):
 
 
 def ticket_for(state):
-    return Ticket.objects.filter(pk=digest(state), expires__gt=timezone.now()).first()
+    return Ticket.objects.select_related("user", "grant").filter(pk=digest(state), expires__gt=timezone.now()).first()
 
 
 def _issue(user, *, family=None, refresh_deadline=None):
@@ -62,9 +62,15 @@ def poll(state, verifier):
         raise AuthError("登录客户端证明无效，请重新登录。", status=403)
     if ticket.user_id is None:
         return None
+    if ticket.grant_id:
+        if (ticket.expires <= timezone.now() or ticket.version != ticket.user.auth_version
+                or not ticket.user.is_active or not ticket.token_response
+                or ticket.grant.revoked or ticket.grant.access_expires <= timezone.now()):
+            raise AuthError("本次登录凭证已更新，请重新登录。", status=410, expired=True)
+        return decrypt_payload(ticket.token_response)
     with transaction.atomic():
         user = User.objects.select_for_update().get(pk=ticket.user_id)
-        ticket = Ticket.objects.select_for_update().get(pk=ticket.pk)
+        ticket = Ticket.objects.select_related("grant").select_for_update().get(pk=ticket.pk)
         if ticket.expires <= timezone.now() or ticket.version != user.auth_version or not user.is_active:
             raise AuthError("登录票据已失效。", status=410, expired=True)
         if ticket.grant_id:

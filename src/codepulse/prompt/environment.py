@@ -14,6 +14,39 @@ from ..git_safety import inspection_environment
 from ..shell_runtime import SHELL_NAMES, native_shell
 
 
+_SHELLS_CACHE: tuple[str, object, str] | None = None
+_SYSTEM_NAME_CACHE: str | None = None
+
+
+def _system_name() -> str:
+    """Cache platform.system() to avoid repeated Windows WMI queries on the GUI thread."""
+    global _SYSTEM_NAME_CACHE
+    if _SYSTEM_NAME_CACHE is not None:
+        return _SYSTEM_NAME_CACHE
+    if sys.platform == "win32":
+        value = "Windows"
+    else:
+        try:
+            value = platform_module.system() or sys.platform
+        except Exception:
+            value = sys.platform
+    _SYSTEM_NAME_CACHE = value
+    return value
+
+
+def _available_shells() -> str:
+    """Cache PATH scan for available shells across repeated environment snapshots."""
+    global _SHELLS_CACHE
+    path_env = os.environ.get("PATH", "")
+    which_fn = shutil.which
+    cached = _SHELLS_CACHE
+    if cached is not None and cached[0] == path_env and cached[1] is which_fn:
+        return cached[2]
+    value = ", ".join(name for name in SHELL_NAMES if which_fn(name))
+    _SHELLS_CACHE = (path_env, which_fn, value)
+    return value
+
+
 @dataclass(frozen=True)
 class Environment:
     working_dir: str
@@ -104,18 +137,18 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
         except (OSError, subprocess.SubprocessError):
             pass
 
-    try:
-        system = platform_module.system() or sys.platform
-    except Exception:
-        system = sys.platform
+    system = _system_name()
     project_python = ""
     for relative in (".venv/Scripts/python.exe", ".venv/bin/python", "venv/Scripts/python.exe", "venv/bin/python"):
         candidate = Path(working_dir) / relative
         if candidate.is_file():
             project_python = str(candidate)
             break
-    from ..python_runtime import command_python as select_command_python
-    command_python = select_command_python(working_dir)
+    if project_python:
+        command_python: Path | str = Path(project_python).absolute()
+    else:
+        from ..python_runtime import command_python as select_command_python
+        command_python = select_command_python(working_dir)
     return Environment(
         working_dir=working_dir,
         platform=system,
@@ -124,7 +157,7 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
         version=version,
         model=model,
         shell=native_shell(),
-        available_shells=", ".join(name for name in SHELL_NAMES if shutil.which(name)),
+        available_shells=_available_shells(),
         python_executable=sys.executable,
         project_python=project_python,
         command_python=str(command_python),

@@ -53,7 +53,9 @@ class GitTool(BaseTool):
             if isinstance(payload.get(key), str):
                 payload[key] = redact_with_notice(payload[key])
         encoded = json.dumps(payload, ensure_ascii=False)
-        if len(encoded) > MAX_CONTENT:
+        raw_len = len(encoded)
+        was_truncated = bool(payload.get('output_truncated'))
+        if raw_len > MAX_CONTENT:
             # Do not let BaseTool cut a JSON object in half. A mutation may
             # already have succeeded, so preserve its exit status and state.
             for key in ('stdout', 'stderr', 'patch'):
@@ -61,10 +63,12 @@ class GitTool(BaseTool):
                     payload[key] = payload[key][:4000]
             payload['output_truncated'] = True
             payload['output_complete'] = False
+            was_truncated = True
             encoded = json.dumps(payload, ensure_ascii=False)
             if len(encoded) > MAX_CONTENT:
-                return Result('Git 输出超过限制，请缩小路径或历史范围。', True, 'git_output_limit')
-        return Result(encoded, code != 'ok', code)
+                msg = 'Git 输出超过限制，请缩小路径或历史范围。'
+                return Result(msg, True, 'git_output_limit', truncated=True, raw_size=raw_len, returned_size=len(msg))
+        return Result(encoded, code != 'ok', code, truncated=was_truncated, raw_size=raw_len, returned_size=len(encoded))
 
 
 def git_tools(cwd: str | Path, sandbox: PathSandbox | None = None) -> list[GitTool]:

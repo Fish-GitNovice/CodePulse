@@ -20,7 +20,6 @@ import re
 import subprocess
 from pathlib import Path
 
-import yaml
 
 from .. import trust_store
 from ..config import MCPServerConfig

@@ -25,12 +25,6 @@ WORKSPACE = "workspace"
 GLOBAL = "global"
 DEFAULT = WORKSPACE
 
-# (值, 标题, 说明)；设置页直接按这个顺序渲染。
-CHOICES = (
-    (WORKSPACE, "跟随工作区", "每个工作区用自己的模型清单；没有配置时沿用全局默认"),
-    (GLOBAL, "所有工作区统一", "全部工作区共用一份模型清单，忽略各工作区自己的配置"),
-)
-
 
 def normalize(value) -> str:
     """把存储值收敛成两个合法取值；坏数据一律退回默认。"""
@@ -141,27 +135,6 @@ def load_execution_config(project, policy):
     if isinstance(raw, dict) and raw.get('providers') != safe.get('providers'):
         raise ConfigError('模型连接的路由信任已失效，请确认配置后重新授权任务')
     return _config_from_mapping(safe)
-
-
-def merge_catalogues(groups) -> list:
-    """把多份清单并成一份，供「所有工作区统一」播种时使用。
-
-    模型是**整体**的东西：切到统一档不该只看见手上这一份，别的工作区用过的
-    模型得跟过来。去重口径是「模型 + 入口 + 协议」——连接名不同但入口相同
-    （换过显示名、重新加过一遍）不该在下拉里出现两行同名模型；换了中转站的
-    同名模型则各自保留。顺序按传入分组，第一组（当前工作区）排在最前面。
-    """
-    merged, seen = [], set()
-    for group in groups:
-        for provider in group or ():
-            key = (getattr(provider, "model", ""),
-                   str(getattr(provider, "base_url", None) or "").rstrip("/"),
-                   getattr(provider, "protocol", ""))
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(provider)
-    return merged
 
 
 def is_user_level(path: str | Path | None, user_config: str | Path | None = None) -> bool:

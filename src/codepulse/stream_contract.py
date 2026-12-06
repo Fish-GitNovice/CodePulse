@@ -77,17 +77,19 @@ def _reduce_legacy(s: State, e) -> State:
     return replace(s, blocks=s.blocks[:index]+(b,)+s.blocks[index+1:])
 
 
-def reduce(s: State, e: CanonicalEvent) -> State:
+def reduce(s: State, e: CanonicalEvent, *, track_delivery: bool = True) -> State:
     """Pure, immutable, delivery-idempotent reducer, including legacy replay.
 
     Identity deduplication never deduplicates by text/content. The receiver
     owns delivery identity; JSON-RPC deltas have no replay/sequence identifier.
     """
-    if id(e) in s.deliveries:
+    if track_delivery and id(e) in s.deliveries:
         return s
     result = _reduce(s, e)
     if result is s:
         return s
+    if not track_delivery:
+        return result
     base = Deliveries() if e.get('t') == 'turn.start' else s.deliveries
     return replace(result, deliveries=base.add(e))
 

@@ -5,6 +5,7 @@ from django.contrib.auth import authenticate, login, password_validation
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
+from django.db.models.functions import Lower
 
 from .errors import AuthError
 from .models import User
@@ -37,9 +38,9 @@ def register(request, form):
     # 账号枚举接口（"这个邮箱注册过吗"→ 409 或继续）。限流是注册 10 次/小时/IP，
     # 挡不住换 IP 的批量探测，所以这里从可观测输出上直接抹平差异。
     taken = "该用户名或邮箱已被使用；如果这是你自己的账号，请直接登录。"
-    if User.objects.filter(username__iexact=username).exists():
+    if User.objects.alias(_u_lower=Lower("username")).filter(_u_lower=username.lower()).exists():
         raise AuthError(taken, status=409, field="reg-username")
-    if User.objects.filter(email__iexact=email).exists():
+    if User.objects.alias(_e_lower=Lower("email")).filter(_e_lower=email.lower()).exists():
         raise AuthError(taken, status=409, field="reg-username")
     user = User(username=username, email=email, nickname=username)
     validate_password(password, user, "reg-password")

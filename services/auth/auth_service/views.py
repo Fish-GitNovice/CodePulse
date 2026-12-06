@@ -130,12 +130,22 @@ def browser_context(request):
     return result(config)
 
 
+_PERMITTED_ASSETS: set[str] | None = None
+
+
+def _permitted_assets():
+    global _PERMITTED_ASSETS
+    if _PERMITTED_ASSETS is None:
+        permitted = {"auth.css", "auth.js", "auth-effects.js", "auth-integration.css", "utilities.css", "fonts.css"}
+        permitted.update(f"fonts/{p.name}" for p in (settings.WEB_ROOT / "fonts").glob("*.woff2"))
+        _PERMITTED_ASSETS = permitted
+    return _PERMITTED_ASSETS
+
+
 @endpoint("GET")
 def asset(request, name):
     # Flat allowlist for styles/scripts and packaged font files only.
-    permitted = {"auth.css", "auth.js", "auth-effects.js", "auth-integration.css", "utilities.css", "fonts.css"}
-    permitted.update(f"fonts/{p.name}" for p in (settings.WEB_ROOT / "fonts").glob("*.woff2"))
-    if name not in permitted:
+    if name not in _permitted_assets():
         raise AuthError("文件不存在。", status=404)
     path = settings.WEB_ROOT / name
     content_type = {".css": "text/css", ".js": "text/javascript", ".woff2": "font/woff2"}[path.suffix]
@@ -220,7 +230,7 @@ def update_profile(request):
     token = bearer(request)
     grant = tokens.access_grant(token)
     rate_limit("profile", grant.user_id, 20, 60)
-    return result(tokens.account(profiles.update(token, body(request))))
+    return result(tokens.account(profiles.update(token, body(request), grant=grant)))
 
 
 @csrf_exempt

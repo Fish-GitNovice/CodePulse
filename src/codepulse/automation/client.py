@@ -2,18 +2,32 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import threading
 import time
 from urllib.error import URLError
-from urllib.request import Request, build_opener, ProxyHandler
+from urllib.request import HTTPHandler, ProxyHandler, Request, build_opener
 
 from .paths import automation_home, ensure_home
 from .spawn import detach, windowless_python, windows_hidden_process_kwargs
 from .errors import AutomationError
 
 _START_LOCK = threading.Lock()
+_DEFAULT_BUILD_OPENER = build_opener
+_OPENER_LOCK = threading.Lock()
+_CACHED_LOOPBACK_OPENER = None
+
+
+def _loopback_opener():
+    """Return a reusable plain-HTTP opener unless a caller monkeypatched build_opener."""
+    global _CACHED_LOOPBACK_OPENER
+    if build_opener is not _DEFAULT_BUILD_OPENER:
+        return build_opener(ProxyHandler({}))
+    if _CACHED_LOOPBACK_OPENER is None:
+        with _OPENER_LOCK:
+            if _CACHED_LOOPBACK_OPENER is None:
+                _CACHED_LOOPBACK_OPENER = _DEFAULT_BUILD_OPENER(ProxyHandler({}), HTTPHandler())
+    return _CACHED_LOOPBACK_OPENER
 
 # service.log 以追加模式诊断自动化后台；超过这个大小就轮转一代（.log.1），
 # 常驻服务不重定向的话它会无限增长。
@@ -43,7 +57,7 @@ def request(method, project, arguments=None, *, home=None, timeout=60):
                       headers={'Authorization': 'Bearer ' + endpoint['token'], 'Content-Type': 'application/json'})
     try:
         # Loopback requests must not be sent through system/company HTTP proxies.
-        with build_opener(ProxyHandler({})).open(message, timeout=timeout) as response:
+        with _loopback_opener().open(message, timeout=timeout) as response:
             body = response.read(8 * 1024 * 1024)
         result = json.loads(body)
     except (OSError, URLError, ValueError) as exc:
@@ -69,7 +83,7 @@ def _resume_legacy_scheduler(home):
 
 def _reuse_live_service(home):
     try:
-        health = request('health', home, home=home, timeout=1)
+        health = request('health', home, home=home, timeout=0.5)
     except AutomationUnavailable:
         return None
     if health.get('scheduler_running') and not health.get('windowless_spawn'):
@@ -90,13 +104,23 @@ def _reuse_live_service(home):
     return health
 
 
+def _endpoint_stamp(home: Path) -> tuple[int, int] | None:
+    try:
+        st = (home / 'endpoint.json').stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
 def ensure_service(*, home=None):
     home = ensure_home(Path(home or automation_home()))
+    stamp_before = _endpoint_stamp(home)
     if health := _reuse_live_service(home):
         return health
     with _START_LOCK:
-        if health := _reuse_live_service(home):
-            return health
+        if _endpoint_stamp(home) != stamp_before:
+            if health := _reuse_live_service(home):
+                return health
         executable = windowless_python()
         kwargs = windows_hidden_process_kwargs(detached=True)
         log = home / 'service.log'

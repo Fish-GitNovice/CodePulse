@@ -62,8 +62,19 @@ class ExecutionJournal:
         self._processed_steering: set[str] = set()
         self._local = threading.local()
         self._connections: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = []
+        self._live_dbs: set[sqlite3.Connection] = set()
+        self._active: dict[sqlite3.Connection, int] = {}
+        self._closing: set[sqlite3.Connection] = set()
         self._conn_lock = threading.Lock()
-        self._finalizer = weakref.finalize(self, self._close_connections, self._connections, self._conn_lock)
+        self._finalizer = weakref.finalize(
+            self,
+            self._close_connections,
+            self._connections,
+            self._conn_lock,
+            self._live_dbs,
+            self._active,
+            self._closing,
+        )
         with self.connect() as db:
             db.executescript('''
                 PRAGMA journal_mode=WAL;
@@ -95,11 +106,21 @@ class ExecutionJournal:
     def _close_connections(
         connections: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]],
         lock: threading.Lock,
+        live_dbs: set[sqlite3.Connection],
+        active: dict[sqlite3.Connection, int],
+        closing: set[sqlite3.Connection],
     ) -> None:
+        to_close: list[sqlite3.Connection] = []
         with lock:
             items = list(connections)
             connections.clear()
-        for _tref, db in items:
+            for _tref, db in items:
+                live_dbs.discard(db)
+                if active.get(db, 0) > 0:
+                    closing.add(db)
+                else:
+                    to_close.append(db)
+        for db in to_close:
             try:
                 db.close()
             except sqlite3.Error:
@@ -107,44 +128,89 @@ class ExecutionJournal:
 
     def close(self) -> None:
         self._local = threading.local()
-        self._close_connections(self._connections, self._conn_lock)
+        self._close_connections(
+            self._connections,
+            self._conn_lock,
+            self._live_dbs,
+            self._active,
+            self._closing,
+        )
 
-    def _acquire_thread_connection(self, timeout: float) -> sqlite3.Connection:
-        db = getattr(self._local, 'db', None)
-        if db is None:
-            db = sqlite3.connect(self.path, timeout=timeout)
-            db.row_factory = sqlite3.Row
-            self._local.db = db
-            dead_conns: list[sqlite3.Connection] = []
-            current_ref = weakref.ref(threading.current_thread())
-            with self._conn_lock:
-                alive = []
-                for tref, old_db in self._connections:
-                    thread = tref()
-                    if thread is None or not thread.is_alive():
-                        dead_conns.append(old_db)
+    def _acquire_and_activate(self, timeout: float, local: threading.local) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=timeout, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+        local.db = db
+        dead_conns: list[sqlite3.Connection] = []
+        current_ref = weakref.ref(threading.current_thread())
+        with self._conn_lock:
+            alive = []
+            for tref, old_db in self._connections:
+                thread = tref()
+                if thread is None or not thread.is_alive():
+                    self._live_dbs.discard(old_db)
+                    if self._active.get(old_db, 0) > 0:
+                        self._closing.add(old_db)
                     else:
-                        alive.append((tref, old_db))
-                alive.append((current_ref, db))
-                self._connections[:] = alive
-            for old_db in dead_conns:
-                try:
-                    old_db.close()
-                except sqlite3.Error:
-                    pass
-        else:
-            db.execute(f"PRAGMA busy_timeout = {max(0, int(float(timeout) * 1000))}")
+                        dead_conns.append(old_db)
+                else:
+                    alive.append((tref, old_db))
+            alive.append((current_ref, db))
+            self._connections[:] = alive
+            self._live_dbs.add(db)
+            self._active[db] = self._active.get(db, 0) + 1
+        for old_db in dead_conns:
+            try:
+                old_db.close()
+            except sqlite3.Error:
+                pass
         return db
+
+    def _release_db(self, db: sqlite3.Connection, local: threading.local) -> None:
+        should_close = False
+        with self._conn_lock:
+            rem = self._active.get(db, 1) - 1
+            if rem <= 0:
+                self._active.pop(db, None)
+                if db in self._closing:
+                    self._closing.discard(db)
+                    self._live_dbs.discard(db)
+                    should_close = True
+            else:
+                self._active[db] = rem
+        if should_close:
+            if getattr(local, 'db', None) is db:
+                local.db = None
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
 
     @contextmanager
     def connect(self, *, timeout=10):
-        depth = getattr(self._local, 'depth', 0)
-        try:
-            db = self._acquire_thread_connection(timeout)
-        except sqlite3.ProgrammingError:
-            self._local.db = None
-            db = self._acquire_thread_connection(timeout)
-        self._local.depth = depth + 1
+        local = self._local
+        depth = getattr(local, 'depth', 0)
+        db = getattr(local, 'db', None)
+        if db is not None:
+            with self._conn_lock:
+                if db in self._live_dbs:
+                    self._active[db] = self._active.get(db, 0) + 1
+                else:
+                    db = None
+                    local.db = None
+        if db is None:
+            try:
+                db = self._acquire_and_activate(timeout, local)
+            except sqlite3.ProgrammingError:
+                local.db = None
+                db = self._acquire_and_activate(timeout, local)
+        else:
+            try:
+                db.execute(f"PRAGMA busy_timeout = {max(0, int(float(timeout) * 1000))}")
+            except sqlite3.ProgrammingError:
+                self._release_db(db, local)
+                local.db = None
+                db = self._acquire_and_activate(timeout, local)
+        local.depth = depth + 1
         try:
             if depth == 0:
                 with db:
@@ -152,10 +218,11 @@ class ExecutionJournal:
             else:
                 yield db
         except sqlite3.ProgrammingError:
-            self._local.db = None
+            local.db = None
             raise
         finally:
-            self._local.depth = depth
+            local.depth = depth
+            self._release_db(db, local)
 
     def begin(self, messages, policy, run_id=None):
         run_id = run_id or uuid4().hex

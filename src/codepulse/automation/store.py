@@ -48,6 +48,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS runs_task_time ON runs(task_id, started);
                 CREATE INDEX IF NOT EXISTS runs_project ON runs(project, seen);
+                CREATE INDEX IF NOT EXISTS runs_started ON runs(started);
+                CREATE INDEX IF NOT EXISTS tasks_project_created ON tasks(project, created);
             ''')
             # 老库没有 artifacts 列：CREATE TABLE IF NOT EXISTS 不会补列，得显式加。
             if 'artifacts' not in {row['name'] for row in db.execute('PRAGMA table_info(runs)')}:
@@ -98,6 +100,11 @@ class Store:
         with self.connect() as db:
             rows = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200', (str(project),)).fetchall()
         return self._decode_rows(rows)
+
+    def count_tasks(self, project) -> int:
+        with self.connect() as db:
+            row = db.execute('SELECT COUNT(*) AS cnt FROM tasks WHERE project=?', (str(project),)).fetchone()
+        return int(row['cnt']) if row is not None else 0
 
     def all_tasks(self):
         with self.connect() as db:

@@ -16,7 +16,7 @@ for candidate in (ROOT, ROOT / "src"):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
-from evals.harness import hard_coding, hard_office, hard_reason  # noqa: E402
+from evals.harness import hard_office, hard_reason  # noqa: E402
 from evals.harness.hard import TASKS  # noqa: E402
 
 TOOLS = ["read", "write", "edit", "run", "find", "search"]

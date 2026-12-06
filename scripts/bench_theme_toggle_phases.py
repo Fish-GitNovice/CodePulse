@@ -13,7 +13,6 @@ from _desktop_qa import isolate_desktop_settings
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell import desktop_panels
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_theme_transition import toggle_theme
 
 
 def main():

@@ -27,17 +27,33 @@ def load(directory: str | Path) -> list[str]:
     return history[-MAX_ENTRIES:]
 
 
-def append(directory: str | Path, text: str) -> list[str]:
+def append_memory(entries: list[str], text: str) -> tuple[list[str], bool]:
     text = text.strip()
-    entries = load(directory)
     if not text:
-        return entries
+        return list(entries[-MAX_ENTRIES:]), False
     # 输入框历史不经任何工具，用户直接粘贴的密钥会原样落盘并跨会话保留
     # （2026-11-18 审计 L-2）。这里只服务输入框的补全回放，落盘前统一脱敏，
     # 不参与对话上下文，掩码不影响任何模型输入。
     text = redact(text)[0]
-    if not entries or entries[-1] != text:
-        entries.append(text)
-    entries = entries[-MAX_ENTRIES:]
-    atomic_write(Path(directory) / FILENAME, "".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in entries))
+    updated = list(entries)
+    changed = not updated or updated[-1] != text
+    if changed:
+        updated.append(text)
+    return updated[-MAX_ENTRIES:], changed
+
+
+def save(directory: str | Path, entries: list[str], *, durable: bool = False) -> None:
+    atomic_write(
+        Path(directory) / FILENAME,
+        "".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in entries[-MAX_ENTRIES:]),
+        durable=durable,
+    )
+
+
+def append(directory: str | Path, text: str, *, durable: bool = False) -> list[str]:
+    entries, changed = append_memory(load(directory), text)
+    if not text.strip():
+        return entries
+    if changed or not (Path(directory) / FILENAME).exists():
+        save(directory, entries, durable=durable)
     return entries

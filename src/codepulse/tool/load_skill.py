@@ -13,7 +13,6 @@ from typing import Any
 from typing import TYPE_CHECKING
 
 from ..skills import ActiveSkills, Catalog, fresh_body
-from ..skills.types import SkillSource
 
 if TYPE_CHECKING:  # pragma: no cover
     from . import Registry

@@ -302,13 +302,18 @@ class PlainLabelStream:
             self._output.append(label)
             self._done = cut
             self._probe = source[max(0, cut - self._PROBE):cut]
-            self._dirty = True
+            if len(self._output) >= 32:
+                self._joined += ''.join(self._output)
+                self._output.clear()
+                self._dirty = False
+            else:
+                self._dirty = True
         tail_state = _copy_label_state(self._state)
         tail, _ = _label_lines(source[self._done:], tail_state)
-        if self._dirty:
-            self._joined = ''.join(self._output)
-            self._dirty = False
-        return self._joined + tail
+        if not self._output and not tail:
+            return self._joined
+        pending = ''.join(self._output) if self._output else ''
+        return self._joined + pending + tail
 
     def _prefix_matches(self, source: str) -> bool:
         if not self._probe:

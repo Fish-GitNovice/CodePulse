@@ -26,7 +26,6 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from evals.harness import r3_ext as X  # noqa: E402
-from evals.harness.ability import _pytest  # noqa: E402
 
 TOOLS = ["read", "write", "run"]
 META = {"permission_requests": 1, "tools_unknown": False}

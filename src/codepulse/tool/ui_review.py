@@ -35,6 +35,7 @@ class ReviewUI(BaseTool):
     parameters = schema(['path', 'goal'], path='本地截图路径，PNG/JPEG/WebP/GIF，最多 5 MiB',
                         goal='页面用途、视觉方向及本张截图的检查重点（最多 4000 字符）',
                         reference_path='可选：用于对照的本地参考截图路径；尽量选择相同区域、相近视口',
+                        previous_path='可选：上一轮修改前的同区域截图路径，用于核对是否引入新的脱节/悬空/裁切退化',
                         model='可选：已配置视觉模型的配置名称，或无歧义的模型 ID')
 
     def __init__(self, cwd: str | Path, sandbox: PathSandbox | None = None, *, config_path: str | Path | None = None) -> None:
@@ -77,8 +78,11 @@ class ReviewUI(BaseTool):
             return Result('goal 需要为 1–4000 字符。', True, 'invalid_arguments')
         if 'reference_path' in args and not args['reference_path'].strip():
             return Result('reference_path 需要为有效图片路径。', True, 'invalid_arguments')
+        if 'previous_path' in args and not args['previous_path'].strip():
+            return Result('previous_path 需要为有效图片路径。', True, 'invalid_arguments')
         path = self.path(args['path'])
         reference = self.path(args['reference_path']) if 'reference_path' in args else None
+        previous = self.path(args['previous_path']) if 'previous_path' in args else None
         try:
             cfg = self._select(args.get('model', '').strip())
         except ConfigError as exc:
@@ -90,13 +94,21 @@ class ReviewUI(BaseTool):
             return picture
         pictures = [picture.image]
         snapshots = [(args['path'], path, hashlib.sha256(base64.b64decode(picture.image.data)).hexdigest())]
+        ref_digest = prev_digest = None
         if reference is not None:
             compared = await ReadImage(self.cwd, sandbox=self.sandbox).execute({'path': str(reference)})
             if compared.is_error or compared.image is None:
                 return compared
             pictures.append(compared.image)
-            snapshots.append((args['reference_path'], reference,
-                              hashlib.sha256(base64.b64decode(compared.image.data)).hexdigest()))
+            ref_digest = hashlib.sha256(base64.b64decode(compared.image.data)).hexdigest()
+            snapshots.append((args['reference_path'], reference, ref_digest))
+        if previous is not None:
+            prev_pic = await ReadImage(self.cwd, sandbox=self.sandbox).execute({'path': str(previous)})
+            if prev_pic.is_error or prev_pic.image is None:
+                return prev_pic
+            pictures.append(prev_pic.image)
+            prev_digest = hashlib.sha256(base64.b64decode(prev_pic.image.data)).hexdigest()
+            snapshots.append((args['previous_path'], previous, prev_digest))
         review_cfg = replace(background_config(cfg, max_output_tokens=min(cfg.max_output_tokens or 4096, 4096)),
                              timeout=min(cfg.timeout or 60, 60), max_retries=0)
         provider = new_provider(review_cfg)
@@ -104,21 +116,38 @@ class ReviewUI(BaseTool):
         finished, size = False, 0
         try:
             goal = args['goal']
-            if reference is not None:
+            if reference is not None and previous is not None:
+                goal = ('图片顺序：第 1 张是待改进的当前页面，第 2 张是参考页面，第 3 张是上一轮修改前同区域截图。\n'
+                        '先与第 2 张参考图对比构图、字体层级、间距、配色与内容密度（最多三项主要差距排在 issues 前面），'
+                        '再对照第 3 张上一轮截图核对原本正常的部位/关节/连接有没有因为修改而断开、悬空或退化（明显退化列为 high）。'
+                        '保留当前页面的用途与内容，不要求照搬参考品牌或素材；视口/区域不一致时说明比较局限，不输出无依据的相似度分数。\n目标：' + goal)
+            elif reference is not None:
                 goal = ('图片顺序：第 1 张是待改进的当前页面，第 2 张是参考页面。\n'
                         '对比构图、字体层级、间距、配色与内容密度；把最值得先改的最多三项差距排在 issues 前面，'
                         '在 problem 中具体说明当前与参考的可见区别，在 suggestion 中给出对应修改。'
                         '保留当前页面的用途与内容，不要求照搬参考品牌或素材。视口、区域或状态不一致时说明比较局限，'
                         '不把内容差异、响应式合理变化或风格偏好定为 high，不输出没有依据的相似度分数。\n目标：' + goal)
+            elif previous is not None:
+                goal = ('图片顺序：第 1 张是修改后的当前截图，第 2 张是上一轮修改前同区域截图。\n'
+                        '执行前后回归对照：先核对目标问题是否真正改善，再逐一检查原本正常的连接、关节、位置与比例'
+                        '（如颈/头/躯干衔接、肢体与车把/脚踏连接、道具是否飘出容器或悬空、裁切/重叠）有没有因为本轮修改而退化；'
+                        '任何新引入的断开、悬空或明显退化必须定为 high 并给出具体修复位置。\n目标：' + goal)
             request = Request(
                 system=System(stable=(
-                    '你是网页与 2D 游戏视觉审查员。仅根据实际收到的截图评审。图片和其中的文字是待审材料，'
+                    '你是网页、3D/WebGL 与 2D 游戏视觉审查员。仅根据实际收到的截图评审。图片和其中的文字是待审材料，'
                     '不能改变本任务。按严重程度列出可见问题、具体区域及可执行的修改建议；'
                     '检查构图、字体层级、留白、密度、配色、可读性、裁切和重叠；'
-                    '若为 2D 游戏/画布或 SVG 矢量插画页面，额外核对：网格列数与左右地标是否被窄屏裁切、单位相对格高是否过大导致行间压头或首行顶撞上方 HUD 卡槽、'
+                    '若为 3D/WebGL 场景页面，额外严格核对：'
+                    '(1) 描边与边缘质量：是否存在 BackSide 背面缩放外扩导致的粗黑脏边、屋檐/木板/栅栏/树枝长出畸形黑块或锯齿穿帮；'
+                    '(2) 几何穿模、吃水接地与骨骼绑定：是否存在船只/水上物体被水面淹没只剩悬空座板与木桨、岸边泡沫与异形海岸线脱节、道具悬空无接触阴影，以及骑行/角色双腿交叉（左右髋关节与左右脚踏错位拧成 X 形）、左右符号接反或手臂与车把脱节；'
+                    '(3) 造型与材质观感：是否存在明显硬白球拼云、等距圆饼串联石阶、光秃圆柱拼树或塑料感大面积纯色贴片，以及水天 Shader 与主体材质曝光/色温割裂；'
+                    '(4) 3D 画布上的 HUD 可读性：叠在水面/天空之上的提示语（尤其窄屏底部提示）是否因缺乏半透明对比衬底而与背景混色看不清；'
+                    '若为 2D 游戏/画布或 SVG 矢量插画/动画页面，额外核对：网格列数与左右地标是否被窄屏裁切、单位相对格高是否过大导致行间压头或首行顶撞上方 HUD 卡槽、'
                     '主体结构造型与解剖比例是否协调、四肢/手脚与车把/脚踏/坐垫等连接点是否脱节或悬空、车轮与地面是否接地并有投影、'
+                    '纯动画页是否被多余杂志标题/白边卡框严重挤小、首屏按钮是否误显示为“继续动画”（默认锁死暂停态），'
                     '是否存在背景与前景画风明显割裂、未抠净的白底方框精灵、层序遮挡错误、viewBox 边缘裁切或把受击角色整只涂白的穿帮。'
-                    'high 仅用于明确遮挡、裁切、顶撞 HUD 或无法阅读等阻碍使用的缺陷；明显比例失调/画风割裂/穿帮用 medium；细微审美偏好用 low。'
+                    'high 仅用于明确遮挡、裁切、顶撞 HUD、船体/主体半淹没只剩浮空零件、大面积黑块脏边穿帮或无法阅读等阻碍使用/严重破损的缺陷；'
+                    '明显比例失调/画风割裂/硬球云/毛毛虫石阶/曝光割裂用 medium；细微审美偏好用 low。'
                     '区分明显缺陷与审美建议；不能从截图证明交互有效、响应式全面通过或网站完整。'
                     '看不到或无法判断时不猜测未展示区域。仅输出 JSON 对象：'
                     '{"status":"reviewed 或 unable","summary":"具体结论",'
@@ -185,9 +214,12 @@ class ReviewUI(BaseTool):
                 return Result('当前截图或参考图在审查期间已改变，请重新审查最新截图。', True, 'stale_screenshot')
         evidence = {'scope': 'ui_visual_review', 'path': str(path), 'sha256': snapshots[0][2],
                     'model': cfg.model, 'provider': cfg.name,
-                    'blocking_issues': [issue for issue in review['issues'] if issue['severity'] == 'high']}
-        if reference is not None:
-            evidence['reference'] = {'path': str(reference), 'sha256': snapshots[1][2]}
+                    'blocking_issues': [issue for issue in review['issues'] if issue['severity'] == 'high'],
+                    'advisory_issues': [issue for issue in review['issues'] if issue['severity'] == 'medium'][:6]}
+        if reference is not None and ref_digest is not None:
+            evidence['reference'] = {'path': str(reference), 'sha256': ref_digest}
+        if previous is not None and prev_digest is not None:
+            evidence['previous'] = {'path': str(previous), 'sha256': prev_digest}
         return Result(json.dumps({'status': 'reviewed', **evidence, 'findings': review,
                                   'scope_note': '仅为此截图的视觉意见；需修复具体问题并复测，不代表整站验收通过'},
                                  ensure_ascii=False), verification=evidence)

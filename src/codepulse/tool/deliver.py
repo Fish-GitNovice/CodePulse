@@ -58,7 +58,7 @@ class Deliver(BaseTool):
                 report = {'status': 'unverified', 'path': str(path),
                           'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
             else:
-                from ..document_validation import validate_file
+                from ..documents.document_validation import validate_file
                 from ..verification import file_verification
                 raw_report = validate_file(path, cancelled)
                 report = file_verification(raw_report)

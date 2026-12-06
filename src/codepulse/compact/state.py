@@ -6,19 +6,31 @@ from collections import Counter
 from dataclasses import dataclass, field
 import asyncio
 from pathlib import Path
-import secrets
 import threading
 import time
+from typing import TYPE_CHECKING, Any
 
-from .const import AUTO_FAILURE_LIMIT
+from ..mutations import win_long_path
+from .const import AUTO_FAILURE_LIMIT, MESSAGE_RESULT_CHARS, SINGLE_RESULT_CHARS
+
+if TYPE_CHECKING:
+    pass
 
 
 @dataclass
 class ReplacementState:
     seen_ids: set[str] = field(default_factory=set)
     replacements: dict[str, str] = field(default_factory=dict)
+    replacement_meta: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
+    archive_hashes: dict[str, str] = field(default_factory=dict, repr=False)
     archive_reads: Counter[str] = field(default_factory=Counter)
     mutations_elided: bool = False
+    elided_messages: dict[tuple[int, str, tuple[tuple[str, str], ...]], tuple[Any, Any]] = field(
+        default_factory=dict, repr=False
+    )
+    large_digests: dict[tuple[str, str, int, int], tuple[str, bytes]] = field(
+        default_factory=dict, repr=False
+    )
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
 
@@ -86,11 +98,14 @@ class SessionRuntime:
     pending_reminders: list[str] = field(default_factory=list, repr=False)
     hook_engine: object | None = field(default=None, repr=False)
     reminder_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    # L2 初始归档阈值配置；可在运行期按实际 Token 消耗动态调整。
+    single_result_chars: int = SINGLE_RESULT_CHARS
+    message_result_chars: int = MESSAGE_RESULT_CHARS
 
     @property
     def tool_results_dir(self) -> Path:
         path = self.session_dir / "tool-results"
-        path.mkdir(parents=True, exist_ok=True)
+        win_long_path(path).mkdir(parents=True, exist_ok=True)
         return path
 
     @property

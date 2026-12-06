@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import replace
+
+_LOG = logging.getLogger(__name__)
 
 from .. import sessions
 from ..agent import Agent
@@ -201,18 +204,18 @@ class TeamRuntime:
                 try:
                     await self.tasks.stop(member.task_id)
                 except Exception:
-                    pass
+                    _LOG.debug("团队成员 %s 启动回滚停止任务失败", name, exc_info=True)
             if member.pane_id:
                 try:
                     from .pane import kill_pane
                     await kill_pane(member)
                 except Exception:
-                    pass
+                    _LOG.debug("团队成员 %s 启动回滚关闭窗格失败", name, exc_info=True)
             group.members.pop(name, None)
             try:
                 group.save()
             except Exception:
-                pass
+                _LOG.warning("团队 %s 回滚后保存成员状态失败", group.name, exc_info=True)
             writer = self.writers.pop(member.agent_id, None)
             if writer:
                 writer.close()
@@ -236,7 +239,7 @@ class TeamRuntime:
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    pass
+                    _LOG.debug("团队成员 %s 后台任务执行异常", member.name, exc_info=True)
                 if bt.handle is not handle:
                     return  # a new assignment already owns this member's state
                 if self.closing or self.manager.get(team.name) is not team or member.status == "stopped":
@@ -256,7 +259,7 @@ class TeamRuntime:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass
+                _LOG.warning("团队成员 %s 状态监控回调失败", member.name, exc_info=True)
         watcher = asyncio.create_task(watch())
         self.watchers.add(watcher)
         watcher.add_done_callback(self.watchers.discard)
@@ -355,7 +358,7 @@ class TeamRuntime:
                         try:
                             await self.stop_member(team, member)
                         except Exception:
-                            pass
+                            _LOG.debug("关闭团队时停止成员 %s 失败", member.name, exc_info=True)
                         member.status = "idle"
                         if member.backend_type != "in-process":
                             member.pane_id = ""
@@ -363,7 +366,7 @@ class TeamRuntime:
                 try:
                     team.save()
                 except Exception:
-                    pass
+                    _LOG.warning("关闭团队 %s 时保存状态失败", team.name, exc_info=True)
         finally:
             if self.watchers:
                 await asyncio.gather(*self.watchers, return_exceptions=True)

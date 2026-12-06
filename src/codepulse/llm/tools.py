@@ -9,10 +9,10 @@ from typing import Any
 
 from . import ToolCallComplete
 
-_VALIDATION = None
+_VALIDATION: tuple[Any, Any] | None = None
 
 
-def _validator_args():
+def _validator_args() -> tuple[Any, Any]:
     """jsonschema 只在 null 与非 null 都要判断时才用得上，推迟到首次调用。"""
     global _VALIDATION
     if _VALIDATION is None:
@@ -109,7 +109,7 @@ def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
         raise ValueError('Strict function tools require an explicit object schema')
     result = deepcopy(schema)
 
-    def visit(node):
+    def visit(node: Any) -> Any:
         if isinstance(node, list):
             return [visit(value) for value in node]
         if not isinstance(node, dict):
@@ -122,7 +122,7 @@ def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
             if node.get('additionalProperties') not in (None, False):
                 raise ValueError('Open-ended mappings require non-strict tools')
             required = set(node.get('required', []))
-            properties = {}
+            properties: dict[str, Any] = {}
             for name, value in node.get('properties', {}).items():
                 value = visit(value)
                 properties[name] = value if name in required else {'anyOf': [value, {'type': 'null'}]}
@@ -135,26 +135,41 @@ def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
                 node[key] = {name: visit(value) for name, value in node[key].items()}
         return node
 
-    return visit(result)
+    res: dict[str, Any] = visit(result)
+    return res
 
 
-def strip_optional_nulls(arguments: dict, schema: dict) -> dict:
+_ACCEPTS_NULL_CACHE: dict[int, tuple[dict[str, Any], bool]] = {}
+
+
+def _schema_accepts_null(child: dict[str, Any], validators: Any, SchemaRegistry: Any) -> bool:
+    key = id(child)
+    cached = _ACCEPTS_NULL_CACHE.get(key)
+    if cached is not None and cached[0] is child:
+        return cached[1]
+    try:
+        accepts_null = bool(validators.validator_for(child)(child, registry=SchemaRegistry()).is_valid(None))
+    except Exception:
+        accepts_null = True
+    if len(_ACCEPTS_NULL_CACHE) >= 512:
+        _ACCEPTS_NULL_CACHE.clear()
+    _ACCEPTS_NULL_CACHE[key] = (child, accepts_null)
+    return accepts_null
+
+
+def strip_optional_nulls(arguments: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
     """Strict wire format uses null for omitted fields; tools keep omission semantics."""
     validators, SchemaRegistry = _validator_args()
 
-    def clean(value, node):
+    def clean(value: Any, node: dict[str, Any]) -> Any:
         if isinstance(value, dict):
             required = node.get('required', [])
             properties = node.get('properties', {})
-            result = {}
+            result: dict[str, Any] = {}
             for name, item in value.items():
                 child = properties.get(name, {})
                 if item is None and name not in required and name in properties:
-                    try:
-                        accepts_null = validators.validator_for(child)(child, registry=SchemaRegistry()).is_valid(None)
-                    except Exception:
-                        accepts_null = True
-                    if not accepts_null:
+                    if not _schema_accepts_null(child, validators, SchemaRegistry):
                         continue
                 result[name] = clean(item, child)
             return result
@@ -162,7 +177,9 @@ def strip_optional_nulls(arguments: dict, schema: dict) -> dict:
             items = node.get('items', {})
             return [clean(item, items if isinstance(items, dict) else {}) for item in value]
         return value
-    return clean(arguments, schema)
+
+    cleaned: dict[str, Any] = clean(arguments, schema)
+    return cleaned
 
 
 _TOOL_DEFS_CACHE: list[tuple[str, bool, list[dict[str, Any]], tuple[dict[str, Any], ...]]] = []

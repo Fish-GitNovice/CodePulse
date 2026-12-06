@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 from ..llm import ToolCallComplete, ToolResultBlock
@@ -83,12 +84,15 @@ def _failure_key(call: ToolCallComplete, result: ToolResultBlock) -> bytes | Non
     return sha256(json.dumps([call.tool_name, scope, diagnostic], ensure_ascii=False).encode('utf-8')).digest()
 
 
+_ADMIN_RECEIPT_TOOLS = frozenset({'deliver', 'update_plan', 'schedule_list', 'task_executions'})
+
+
 def _routine_success(call: ToolCallComplete, result: ToolResultBlock) -> bool:
     if result.is_error or result.image is not None:
         return False
     # A successful write or check introduces work/evidence to review. Only
-    # administrative delivery receipts are inherently mechanical follow-ups.
-    if call.tool_name == 'deliver':
+    # administrative delivery/bookkeeping receipts are inherently mechanical follow-ups.
+    if call.tool_name in _ADMIN_RECEIPT_TOOLS:
         return True
     if call.tool_name == 'run':
         payload = _payload(result.content)
@@ -191,8 +195,14 @@ class ToolProgress:
                     self.preview_failures += 1
                 elif preview_probe:
                     self.preview_failures = 0
+            image_token: Any = None
+            if result.image is not None:
+                img = result.image
+                img_digest = sha256(img.data.encode('utf-8')).digest() if len(img.data) > 4096 else img.data
+                image_token = [img.media_type, img.name, len(img.data),
+                               img_digest.hex() if isinstance(img_digest, bytes) else img_digest]
             payload = json.dumps([call.tool_name, call.arguments, result.content,
-                                  result.is_error, vars(result.image) if result.image else None],
+                                  result.is_error, image_token],
                                  sort_keys=True, ensure_ascii=False)
             key = sha256(payload.encode('utf-8')).digest()
             evidence.add(key)

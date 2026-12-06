@@ -10,7 +10,6 @@ secrets into them instead of pretending the write is safe.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path

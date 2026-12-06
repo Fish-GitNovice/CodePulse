@@ -87,12 +87,26 @@ class TurnTrace:
         self.context = context or {}
         self._previous_transport = None
         self._dir_ready = False
+        self._stream = None
         self._tools_meta_cache = None
         self._prefix_digest_cache = None
         self._last_input_items = None
         self._last_input_digests = None
         self.metrics = (TurnMetrics(metrics_directory, self.turn_id, provider=provider, model=model, origin=origin)
                         if metrics_directory is not None else None)
+
+    def close(self) -> None:
+        stream = getattr(self, '_stream', None)
+        self._stream = None
+        if stream is not None:
+            try:
+                stream.flush()
+                stream.close()
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
 
     def _cached_prefix_digest(self, system_val, tools_val) -> str:
         cached = self._prefix_digest_cache
@@ -138,9 +152,12 @@ class TurnTrace:
             if not self._dir_ready:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self._dir_ready = True
-            with self.path.open('a', encoding='utf-8') as stream:
-                stream.write(json.dumps(record, ensure_ascii=False)+'\n')
+            if self._stream is None or self._stream.closed:
+                self._stream = self.path.open('a', encoding='utf-8')
+            self._stream.write(json.dumps(record, ensure_ascii=False)+'\n')
+            self._stream.flush()
         except (OSError, TypeError, ValueError):
+            self.close()
             # Observability must not abort a user's task or leak prompt data in errors.
             logging.getLogger(__name__).warning('请求诊断记录无法写入；任务继续执行')
         if self.metrics is not None:

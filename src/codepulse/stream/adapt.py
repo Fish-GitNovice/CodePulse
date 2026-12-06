@@ -6,9 +6,25 @@ The caller owns timers, byte decoders, delivery identity and thread routing.
 """
 import json
 
-from .canonical import CanonicalEvent
+from typing import Any, Literal
 
-TOOL_KINDS = {
+from .canonical import (
+    CanonicalEvent,
+    DisplayPhase,
+    Error as ErrorEvent,
+    PhaseEvent,
+    PlanSet,
+    Step,
+    TextDelta,
+    ThoughtDelta,
+    ToolKind,
+    ToolStart,
+    ToolStatus,
+    ToolUpdate,
+    TurnEnd,
+)
+
+TOOL_KINDS: dict[str, ToolKind] = {
     'commandExecution': 'execute', 'fileChange': 'edit', 'imageView': 'read',
     'webSearch': 'fetch', 'mcpToolCall': 'other', 'dynamicToolCall': 'other',
     'reasoning': 'think', 'plan': 'other',
@@ -18,7 +34,7 @@ TOOL_KINDS = {
 }
 
 
-def _status(item, completed):
+def _status(item: dict[str, Any], completed: bool) -> ToolStatus:
     if item.get('error') or item.get('failure') or item.get('success') is False:
         return 'failed'
     if item.get('status') in {'failed', 'interrupted', 'declined'} or item.get('exitCode', 0) not in (0, None):
@@ -26,23 +42,23 @@ def _status(item, completed):
     return 'completed' if completed or item.get('status') == 'completed' else 'in_progress'
 
 
-def _title(item):
+def _title(item: dict[str, Any]) -> str:
     return str(item.get('command') or item.get('tool') or item.get('query')
                or item.get('path') or item.get('review') or item.get('name') or item['type'])
 
 
-def _output(item):
+def _output(item: dict[str, Any]) -> str:
     if item['type'] == 'commandExecution':
-        return item.get('aggregatedOutput') or ''
+        return str(item.get('aggregatedOutput') or '')
     if item['type'] == 'plan':
-        return item.get('text') or ''
+        return str(item.get('text') or '')
     result = item.get('result') or item.get('output') or item.get('contentItems') or item.get('error')
     if isinstance(result, str):
         return result
     return json.dumps(result, ensure_ascii=False) if result is not None else ''
 
 
-def adapt(notification: dict, state=None, *, decoded_output: str = '') -> list[CanonicalEvent]:
+def adapt(notification: dict[str, Any], state: Any = None, *, decoded_output: str = '') -> list[CanonicalEvent]:
     """No mutation or I/O. State is only read to trim terminal snapshots.
 
     Base64 process output is decoded incrementally by the transport/receiver,
@@ -52,32 +68,39 @@ def adapt(notification: dict, state=None, *, decoded_output: str = '') -> list[C
     raw_params = notification.get('params')
     p = raw_params if isinstance(raw_params, dict) else {}
     if method == 'item/agentMessage/delta':
-        return [{'t': 'text.delta', 'text': p.get('delta') or '', 'itemId': p.get('itemId')}]
+        ev: TextDelta = {'t': 'text.delta', 'text': str(p.get('delta') or '')}
+        item_id = p.get('itemId')
+        if item_id is not None:
+            ev['itemId'] = str(item_id)
+        return [ev]
     if method in {'item/reasoning/summaryTextDelta', 'item/reasoning/textDelta'}:
         # Raw reasoning gets a distinct item; summaries cannot interleave with
         # or overwrite it. Both remain inside the collapsible thought block.
         suffix = ':raw' if method.endswith('/textDelta') else ':summary'
         item_id = p.get('itemId')
-        return [{'t': 'thought.delta', 'text': p.get('delta') or '',
-                 'itemId': f'{item_id}{suffix}' if item_id is not None else None}]
+        thought_ev: ThoughtDelta = {'t': 'thought.delta', 'text': str(p.get('delta') or '')}
+        if item_id is not None:
+            thought_ev['itemId'] = f'{item_id}{suffix}'
+        return [thought_ev]
     if method in {'item/started', 'item/completed'}:
         item = p.get('item')
         if not isinstance(item, dict):
             return []
         completed = method == 'item/completed'
         kind = item.get('type')
-        if kind not in TOOL_KINDS:
+        if not isinstance(kind, str) or kind not in TOOL_KINDS:
             return []
-        item_id = item.get('id')
-        if item_id is None:
+        raw_id = item.get('id')
+        if raw_id is None:
             return []
-        previous = next((b for b in state.blocks if b.id == item_id), None) if state else None
+        item_id_str = str(raw_id)
+        previous = next((b for b in state.blocks if b.id == item_id_str), None) if state else None
         status, title = _status(item, completed), _title(item)
-        events = []
+        events: list[CanonicalEvent] = []
         if previous is None:
-            events.append({'t': 'tool.start', 'id': item_id, 'title': title,
-                           'kind': TOOL_KINDS[kind], 'status': status})
-        patch = {'t': 'tool.update', 'id': item_id, 'title': title, 'status': status}
+            events.append(ToolStart(t='tool.start', id=item_id_str, title=title,
+                                    kind=TOOL_KINDS[kind], status=status))
+        patch: ToolUpdate = {'t': 'tool.update', 'id': item_id_str, 'title': title, 'status': status}
         if completed:
             output = _output(item)
             prior = previous.buf if previous else ''
@@ -86,7 +109,7 @@ def adapt(notification: dict, state=None, *, decoded_output: str = '') -> list[C
             if output:
                 patch['output'] = output[len(prior):] if output.startswith(prior) else ('\n'+output if prior else output)
             changes = item.get('changes') or []
-            diffs = [{'path': c.get('path') or '', 'diff': c.get('diff') or ''} for c in changes if isinstance(c, dict)]
+            diffs = [{'path': str(c.get('path') or ''), 'diff': str(c.get('diff') or '')} for c in changes if isinstance(c, dict)]
             if previous:
                 diffs = [d for d in diffs if (d['path'], d['diff']) not in previous.diff]
             if diffs:
@@ -95,48 +118,58 @@ def adapt(notification: dict, state=None, *, decoded_output: str = '') -> list[C
         return events
     if method in {'item/commandExecution/outputDelta', 'item/fileChange/outputDelta'}:
         item_id = p.get('itemId')
-        return [{'t': 'tool.update', 'id': item_id, 'output': p.get('delta') or ''}] if item_id is not None else []
+        return [ToolUpdate(t='tool.update', id=str(item_id), output=str(p.get('delta') or ''))] if item_id is not None else []
     if method in {'process/outputDelta', 'command/exec/outputDelta'}:
         key = p.get('processHandle') if method.startswith('process/') else p.get('processId')
         if key is None:
             return []
-        events = []
-        if state is None or not any(b.id == key for b in state.blocks):
-            events.append({'t': 'tool.start', 'id': key, 'title': str(key), 'kind': 'execute', 'status': 'in_progress'})
-        return events+[{'t': 'tool.update', 'id': key, 'output': decoded_output}]
+        key_str = str(key)
+        events_proc: list[CanonicalEvent] = []
+        if state is None or not any(b.id == key_str for b in state.blocks):
+            events_proc.append(ToolStart(t='tool.start', id=key_str, title=key_str, kind='execute', status='in_progress'))
+        events_proc.append(ToolUpdate(t='tool.update', id=key_str, output=decoded_output))
+        return events_proc
     if method == 'process/exited':
         handle = p.get('processHandle')
         if handle is None:
             return []
-        return [{'t': 'tool.update', 'id': handle,
-                 'status': 'completed' if p.get('exitCode') == 0 else 'failed',
-                 'output': (p.get('stdout') or '') + (p.get('stderr') or '')}]
+        exit_status: ToolStatus = 'completed' if p.get('exitCode') == 0 else 'failed'
+        return [ToolUpdate(t='tool.update', id=str(handle),
+                           status=exit_status,
+                           output=(p.get('stdout') or '') + (p.get('stderr') or ''))]
     if method == 'item/mcpToolCall/progress':
         item_id = p.get('itemId')
-        return [{'t': 'tool.update', 'id': item_id, 'title': p.get('message') or ''}] if item_id is not None else []
+        return [ToolUpdate(t='tool.update', id=str(item_id), title=str(p.get('message') or ''))] if item_id is not None else []
     if method == 'item/fileChange/patchUpdated':
         item_id = p.get('itemId')
         if item_id is None:
             return []
-        return [{'t': 'tool.update', 'id': item_id,
-                 'diff': [{'path': c.get('path') or '', 'diff': c.get('diff') or ''}
-                          for c in (p.get('changes') or []) if isinstance(c, dict)]}]
+        return [ToolUpdate(t='tool.update', id=str(item_id),
+                           diff=[{'path': str(c.get('path') or ''), 'diff': str(c.get('diff') or '')}
+                                 for c in (p.get('changes') or []) if isinstance(c, dict)])]
     if method == 'turn/plan/updated':
-        status_map = {'pending': 'pending', 'inProgress': 'in_progress', 'completed': 'completed'}
-        return [{'t': 'plan.set', 'steps': [
-                {'title': step.get('step') or '', 'status': status_map.get(step.get('status'), 'pending')}
-                for step in (p.get('plan') or []) if isinstance(step, dict)]}]
+        status_map: dict[str, Literal['pending', 'in_progress', 'completed']] = {
+            'pending': 'pending', 'inProgress': 'in_progress', 'completed': 'completed',
+        }
+        steps: list[Step] = [
+            {'title': str(step.get('step') or ''), 'status': status_map.get(str(step.get('status') or ''), 'pending')}
+            for step in (p.get('plan') or []) if isinstance(step, dict)
+        ]
+        return [PlanSet(t='plan.set', steps=steps)]
     if method == 'turn/started':
-        return [{'t': 'phase', 'phase': 'preparing'}]
+        return [PhaseEvent(t='phase', phase='preparing')]
     if method == 'thread/status/changed':
         status = p.get('status', {}).get('type') if isinstance(p.get('status'), dict) else None
         if status == 'active':
             # Do not regress streaming to preparing on approval flag updates.
-            phase = state.agent_phase if state and state.agent_phase != 'idle' else 'preparing'
-            return [{'t': 'phase', 'phase': phase}]
+            raw_phase = state.agent_phase if state and state.agent_phase != 'idle' else 'preparing'
+            phase_val: DisplayPhase = raw_phase if raw_phase in (
+                'preparing', 'model_requesting', 'model_streaming', 'model_done', 'idle'
+            ) else 'preparing'
+            return [PhaseEvent(t='phase', phase=phase_val)]
         if status == 'systemError':
-            return [{'t': 'error', 'message': 'Codex 会话发生系统错误'}, {'t': 'turn.end', 'reason': 'error'}]
-        return [{'t': 'phase', 'phase': 'idle'}]
+            return [ErrorEvent(t='error', message='Codex 会话发生系统错误'), TurnEnd(t='turn.end', reason='error')]
+        return [PhaseEvent(t='phase', phase='idle')]
     if method == 'thread/tokenUsage/updated':
         usage = p.get('tokenUsage') or {}
         last = usage.get('last') or {}
@@ -148,13 +181,19 @@ def adapt(notification: dict, state=None, *, decoded_output: str = '') -> list[C
         turn = p.get('turn') or {}
         err = turn.get('error')
         err_msg = (err.get('message', '') if isinstance(err, dict) else str(err)) if err else ''
-        events = [{'t': 'error', 'message': err_msg}] if err else []
+        events_done: list[CanonicalEvent] = [ErrorEvent(t='error', message=str(err_msg))] if err else []
         # 上游新增状态字符串时按异常收尾降级，而不是让 KeyError 炸掉适配线程。
-        reason = {'completed': 'end_turn', 'interrupted': 'interrupted', 'failed': 'error'}.get(turn.get('status'), 'error')
-        return events+[{'t': 'turn.end', 'reason': reason}]
+        reason_map: dict[str, Literal['end_turn', 'error', 'interrupted']] = {
+            'completed': 'end_turn', 'interrupted': 'interrupted', 'failed': 'error',
+        }
+        reason = reason_map.get(str(turn.get('status') or ''), 'error')
+        events_done.append(TurnEnd(t='turn.end', reason=reason))
+        return events_done
     if method == 'error':
         err = p.get('error')
         err_msg = (err.get('message', '') if isinstance(err, dict) else str(err or ''))
-        events = [{'t': 'error', 'message': err_msg}]
-        return events if p.get('willRetry') else events+[{'t': 'turn.end', 'reason': 'error'}]
+        events_err: list[CanonicalEvent] = [ErrorEvent(t='error', message=str(err_msg))]
+        if not p.get('willRetry'):
+            events_err.append(TurnEnd(t='turn.end', reason='error'))
+        return events_err
     return []

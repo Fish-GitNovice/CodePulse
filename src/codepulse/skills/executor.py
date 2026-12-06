@@ -10,6 +10,7 @@ fork 不再自己拼装 Agent 与循环，改为走 SubAgent 公共底座
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable
 
@@ -170,7 +171,7 @@ class Executor:
                         if hasattr(res, "__await__"):
                             await res
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("关闭 fork Skill 客户端失败", exc_info=True)
             ui.unlock_input()
 
     def _provider_for(self, skill: Skill) -> Provider:

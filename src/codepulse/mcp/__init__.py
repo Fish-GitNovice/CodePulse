@@ -5,7 +5,7 @@ server initiated notifications remain outside the host's tool registry
 until needed.
 """
 
-from .client import MCPError, MCPTool, MCPToolInfo, MCPClient
-from .manager import MCPManager
+from .client import MCPClient, MCPError, MCPTool, MCPToolInfo
+from .manager import LazyMCPTool, MCPManager
 
-__all__ = ["MCPClient", "MCPError", "MCPManager", "MCPTool", "MCPToolInfo"]
+__all__ = ["LazyMCPTool", "MCPClient", "MCPError", "MCPManager", "MCPTool", "MCPToolInfo"]

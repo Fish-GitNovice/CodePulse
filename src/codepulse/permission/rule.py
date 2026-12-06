@@ -316,20 +316,23 @@ class RuleSet:
             return matcher_any(rule.matcher, path_values)
         return rule.pattern == "*"
 
-    def _resolved_path(self, value: str) -> tuple[list[str], str] | None:
+    def _resolved_path(self, value: str, resolved_path: Path | None = None) -> tuple[list[str], str] | None:
         """路径类工具的候选值集合与 normcase 绝对路径；一次解析供全部规则共用。
 
         matcher 的值集保持原来的三种形式（原样正斜杠、resolved 绝对 POSIX、
         项目相对 POSIX）；normcase 形式只给精确规则的整串比较用。
         """
         try:
-            from ..tool.ctx import resolve_path as _resolve_ctx_path
+            if resolved_path is None:
+                from ..tool.ctx import resolve_path as _resolve_ctx_path
 
-            effective = _resolve_ctx_path(value)
-            candidate = Path(effective).expanduser()
-            if not candidate.is_absolute():
-                candidate = self.cwd / candidate
-            resolved = candidate.resolve(strict=False)
+                effective = _resolve_ctx_path(value)
+                candidate = Path(effective).expanduser()
+                if not candidate.is_absolute():
+                    candidate = self.cwd / candidate
+                resolved = candidate.resolve(strict=False)
+            else:
+                resolved = resolved_path
             values = [value.replace("\\", "/"), resolved.as_posix()]
             try:
                 values.append(resolved.relative_to(self.cwd).as_posix())
@@ -357,11 +360,18 @@ class RuleSet:
         self._pattern_cache[key] = resolved
         return resolved
 
-    def evaluate(self, tool: str, value: str, *, exact_only: bool = False) -> tuple[PermissionEffect, str] | None:
+    def evaluate(
+        self,
+        tool: str,
+        value: str,
+        *,
+        exact_only: bool = False,
+        resolved_path: Path | None = None,
+    ) -> tuple[PermissionEffect, str] | None:
         normalized = normalize_tool(tool)
         is_path_tool = normalized in {"read", "read_image", "review_ui", "read_document_image",
                                       "validate_file", "write", "edit", "generate_image", "generate_video"}
-        resolved = self._resolved_path(value) if is_path_tool else None
+        resolved = self._resolved_path(value, resolved_path) if is_path_tool else None
         # 内置凭据文件拒绝排在一切规则之前：同时核对原始路径与解析/解符号链接后的路径。
         candidates = [value]
         if resolved is not None:
@@ -373,11 +383,21 @@ class RuleSet:
         if is_path_tool and resolved is None:
             return None
         path_values, resolved_normcase = resolved if resolved is not None else (None, None)
-        matches = [rule for layer in reversed(self.layers) for rule in reversed(layer)
-                   if (not exact_only or rule.exact or isinstance(rule.matcher, ExactMatcher))
-                   and self._matches_rule(rule, normalized, value,
-                                          path_values=path_values, resolved_normcase=resolved_normcase)]
-        if matches:
-            chosen = next((rule for rule in matches if rule.effect == "deny"), matches[0])
-            return chosen.effect, f"规则 {chosen.source.name}: {chosen.tool}({chosen.pattern})"
+        first_non_deny: Rule | None = None
+        for layer in reversed(self.layers):
+            for rule in reversed(layer):
+                if exact_only and not (rule.exact or isinstance(rule.matcher, ExactMatcher)):
+                    continue
+                if first_non_deny is not None and rule.effect != "deny":
+                    continue
+                if self._matches_rule(
+                    rule, normalized, value,
+                    path_values=path_values, resolved_normcase=resolved_normcase,
+                ):
+                    if rule.effect == "deny":
+                        return "deny", f"规则 {rule.source.name}: {rule.tool}({rule.pattern})"
+                    if first_non_deny is None:
+                        first_non_deny = rule
+        if first_non_deny is not None:
+            return first_non_deny.effect, f"规则 {first_non_deny.source.name}: {first_non_deny.tool}({first_non_deny.pattern})"
         return None

@@ -26,7 +26,7 @@ def main():
     desktop_glass.load = lambda *_a, **_k: SimpleNamespace(providers=[
         ProviderConfig(name='Preview', protocol='openai', api_key='', model='preview')])
     desktop_glass.SilverDesktopApp._restore_project_view = lambda _self: None
-    app = QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])
     load_bundled_fonts()
     window = desktop_glass.SilverDesktopApp(sandbox / 'preview-project')
     components = '--components' in sys.argv

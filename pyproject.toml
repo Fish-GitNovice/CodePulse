@@ -32,16 +32,10 @@ dependencies = [
     "soupsieve>=4.0.0",
     "jsonschema>=4.20,<5",
     "referencing>=0.35",
-    "playwright>=1.58,<2",
     "APScheduler>=3.11,<4",
     "SQLAlchemy>=2,<3",
     "filelock>=4.2.1,<5",
     "tzdata>=2025.1",
-    "rapidocr>=3.10,<3.11",
-    "onnxruntime>=1.20,<2",
-    "pypdfium2>=4.30,<6",
-    "formulas>=1.3,<2",
-    "reportlab>=4,<5",
 ]
 
 [project.scripts]
@@ -49,7 +43,29 @@ codepulse = "codepulse.cli:main"
 codepulse-automation = "codepulse.automation.__main__:main"
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "pytest-timeout>=2.3", "jsonschema>=4.20,<5"]
+browser = ["playwright>=1.58,<2"]
+ocr = ["rapidocr>=3.10,<3.11", "onnxruntime>=1.20,<2"]
+documents = ["pypdfium2>=4.30,<6", "formulas>=1.3,<2"]
+full = [
+    "playwright>=1.58,<2",
+    "rapidocr>=3.10,<3.11",
+    "onnxruntime>=1.20,<2",
+    "pypdfium2>=4.30,<6",
+    "formulas>=1.3,<2",
+]
+test = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "pytest-xdist>=3.6",
+    "pytest-timeout>=2.3",
+    "jsonschema>=4.20,<5",
+    "playwright>=1.58,<2",
+    "rapidocr>=3.10,<3.11",
+    "onnxruntime>=1.20,<2",
+    "pypdfium2>=4.30,<6",
+    "formulas>=1.3,<2",
+    "reportlab>=4,<5",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -61,7 +77,7 @@ packages = ["src/codepulse"]
 [tool.hatch.build.targets.sdist]
 # Ship reproducible sources, never local recordings, sessions or database files.
 include = [
-    "/src", "/tests", "/scripts", "/services", "/deploy", "/schema",
+    "/src", "/tests", "/scripts", "/services", "/deploy",
     "/mcp_servers", "/docs", "/.github", "/README.md", "/CODEPULSE.md",
     "/pyproject.toml", "/uv.lock", "/start_codepulse*.bat",
     "/evals/*.py", "/evals/*.md", "/evals/*.json", "/evals/*.yaml",
@@ -72,7 +88,10 @@ exclude = ["**/__pycache__", "**/*.pyc", "**/.codepulse", "**/.pytest_cache", "*
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "desktop: Qt / PySide6 桌面端界面用例（可用 -m 'not desktop' 跳过以运行秒级逻辑快回归）",
+    "desktop: Qt / PySide6 桌面端界面用例（可用 -m 'not desktop' 跳过）",
+    "browser: 启动真实 Playwright/Chromium 浏览器的端到端用例",
+    "tui: Textual 终端界面用例",
+    "slow: 外部进程、浏览器、文档渲染、TUI Pilot 等耗时用例（可用 -m 'not desktop and not slow' 跑秒级纯逻辑快回归）",
 ]
 
 [tool.ruff]
@@ -80,21 +99,26 @@ line-length = 120
 extend-exclude = [".venv", "build", "dist", ".codepulse", "evals/.selftest", "evals/.compare", "evals/.recheck-config"]
 
 [tool.ruff.lint]
-# 只开「一定是错误」的规则：语法错误、未定义名、无效的比较/断言写法。
-# 未使用导入（F401）与测试里对 fixture 的重复导入（F811）在现有代码里既有待
-# 清理项也有刻意保留项，暂不作为门禁，避免一次改上百处带来回归风险。
-select = ["E9", "F63", "F7", "F82"]
+# 覆盖语法/未定义错误（E9/F63/F7/F82）、未用导入与变量（F401/F841）以及
+# 可变默认参数陷阱（B006）。刻意排除 F811（测试文件间导入 pytest fixture 的正常写法）。
+select = ["E9", "F63", "F7", "F82", "F401", "F841", "B006"]
 
 [tool.mypy]
 python_version = "3.12"
-# 类型门禁只覆盖四个核心包：请求流水线（agent / tool / permission / compact）。
-# 桌面端不进来——Qt 的属性和信号在运行时拼装，strict 只会产出噪音；TUI / llm /
-# stream / session 尚未标注，等它们也纳入时再逐包加进来。
+# 类型门禁采用棘轮基线（scripts/type-baseline.json）：核心流水线 4 包维持 0 存量，
+# 新增纳入 llm / stream / session / config / sessions / headless 防止新代码类型退化。
+# 桌面端不进来——Qt 的属性和信号在运行时拼装，strict 只会产出噪音。
 files = [
     "src/codepulse/agent",
     "src/codepulse/tool",
     "src/codepulse/permission",
     "src/codepulse/compact",
+    "src/codepulse/llm",
+    "src/codepulse/stream",
+    "src/codepulse/session",
+    "src/codepulse/config.py",
+    "src/codepulse/sessions.py",
+    "src/codepulse/headless.py",
 ]
 strict = true
 show_error_codes = true

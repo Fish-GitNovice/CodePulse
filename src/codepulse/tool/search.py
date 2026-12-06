@@ -49,6 +49,7 @@ class ScanBudget:
         if self.skipped:
             self.reasons.add(f'{self.skipped} 个无法访问的目录或文件')
         if self.reasons:
+            result.truncated = True
             result.content += ('\n[truncated: ' + '、'.join(sorted(self.reasons))
                                + '；以上仅为已扫描部分。请优先查找已知项目/附件目录，或指定更小的 path 继续，勿重复扫描同一大目录。]')
         elif result.content.startswith('未找到匹配'):
@@ -242,11 +243,6 @@ def _clean_relative(root: Path, candidate: Path) -> bool:
     return _clean_relative_impl(root, candidate, require_file=False)
 
 
-def _clean_relative_file(root: Path, candidate: Path) -> bool:
-    """与 `_clean_relative` 同语义，顺便复用同一笔 `lstat` 确认它是普通文件。"""
-    return _clean_relative_impl(root, candidate, require_file=True)
-
-
 # 目录"无链接成分"的缓存：(normcase 路径) -> (是否干净, 时刻)。TTL 与清单缓存
 # 对齐：TTL 内清单本身都不会变，这里的目录结论跟着过期即可。
 _DIR_CLEAN: dict[str, tuple[bool, float]] = {}
@@ -347,6 +343,7 @@ class Glob(BaseTool):
     def _search(self, root: Path, pattern: str) -> Result:
         results: list[str] = []
         clipped = False
+        count = 0
         budget = ScanBudget()
         directory = root.is_dir()
         if not directory and not root.is_file():
@@ -364,7 +361,9 @@ class Glob(BaseTool):
         results.sort()
         if clipped:
             budget.reasons.add('文件数量或结果上限')
-        return budget.annotate(Result("\n".join(results) or "未找到匹配文件"))
+        res = Result("\n".join(results) or "未找到匹配文件", truncated=clipped)
+        res.raw_size = count if clipped else len(res.content)
+        return budget.annotate(res)
 
 
 class Grep(BaseTool):
@@ -400,12 +399,20 @@ class Grep(BaseTool):
                     budget.reasons.add('文件数量上限')
                     break
             return paths
+        pool = search_pool()
+        warm_task = asyncio.create_task(asyncio.to_thread(pool.warm))
         try:
-            files = await asyncio.to_thread(collect)
-        except Exception as exc:
-            return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
-        payload = {**args, "path": str(self.path(str(root))), "base": str(self.cwd)}
-        result = budget.annotate(await search_pool().execute(payload, files))
+            try:
+                files = await asyncio.to_thread(collect)
+            except Exception as exc:
+                return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
+            await warm_task
+            payload = {**args, "path": str(self.path(str(root))), "base": str(self.cwd)}
+            result = budget.annotate(await pool.execute(payload, files))
+        finally:
+            if not warm_task.done():
+                warm_task.cancel()
+                await asyncio.gather(warm_task, return_exceptions=True)
         # 子进程里登记值脱敏必然失效（_registered 是本进程状态），所以结果
         # 回到父进程后再复检一遍：形态规则子进程已做过，这里兜住"配置里
         # 实际在用的那几把 key"——它们恰好是最不能漏的。此前手工拼接提示
@@ -539,6 +546,12 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             content += f"\n[decode_error: 已跳过 {decode_errors} 个非合法 UTF-8 文件（{names}）；未对其进行文本匹配，请确认源文件编码。]"
         # 搜索是第三个内容出口：`read` 与 `run` 都脱敏了，这里不脱敏就等于
         # 用一句 `search("PASSWORD")` 绕开前两条。匹配行同样是文件原文。
-        return Result(redact_with_notice(content))
+        redacted = redact_with_notice(content)
+        return Result(
+            redacted,
+            truncated=bool(clipped or skipped or decode_errors),
+            raw_size=len(content),
+            returned_size=len(redacted),
+        )
     except Exception as exc:
         return Result(f"{type(exc).__name__}: {exc}", True, "search_error")

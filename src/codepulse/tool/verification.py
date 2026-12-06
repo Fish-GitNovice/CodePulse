@@ -5,7 +5,6 @@ import json
 
 from .base import BaseTool, Result, SandboxViolation
 from .background import _background
-from collections.abc import Callable
 from threading import Event
 from typing import Any
 from pathlib import Path
@@ -74,9 +73,9 @@ class VerifyTask(BaseTool):
                         path = self.path(check['path'])
                     def inspect_file(cancelled: Event) -> Any:
                         if kind == 'presentation':
-                            from ..presentation_validation import check_presentation
+                            from ..documents.presentation_validation import check_presentation
                             return check_presentation(path, check.get('rules'), check.get('slide'), cancelled)
-                        from ..document_validation import validate_file
+                        from ..documents.document_validation import validate_file
                         if kind == 'file':
                             from ..verification import file_verification
                             report = validate_file(path, cancelled)
@@ -86,7 +85,7 @@ class VerifyTask(BaseTool):
                         if kind == 'file_contains':
                             if not check.get('contains'):
                                 raise ValueError('需要非空的预期文字')
-                            from ..document_text import DOCUMENT_SUFFIXES, read_document
+                            from ..documents.document_text import DOCUMENT_SUFFIXES, read_document
                             text = (read_document(path, cancelled).text if path.suffix.lower() in DOCUMENT_SUFFIXES
                                     else path.read_text(encoding='utf-8-sig'))
                             return check['contains'] in text, {'path': str(path), 'contains': check['contains']}

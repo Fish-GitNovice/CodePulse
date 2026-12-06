@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +73,14 @@ def _validation() -> tuple[Any, Any, Any]:
 
         _VALIDATION = (validators, SchemaError, SchemaRegistry)
     return _VALIDATION
+
+
+def _clone_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _clone_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_json(v) for v in value]
+    return value
 
 
 class Registry:
@@ -155,10 +162,10 @@ class Registry:
         self._disabled.add(name)
 
     def definitions(self, *, read_only_only: bool = False) -> list[dict[str, Any]]:
-        # 返回的 schema 是深拷贝：调用方（compact 估算、strict 清理、测试）允许
+        # 返回的 schema 是独立深拷贝：调用方（compact 估算、strict 清理、测试）允许
         # 原地修改而不回写——这是有测试守护的既有契约，不能换成共享快照。
         return [
-            {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
+            {"name": tool.name, "description": tool.description, "input_schema": _clone_json(tool.parameters)}
             for tool in self._tools.values()
             if tool.name not in self._disabled
             and (not read_only_only or getattr(tool, "read_only", False))
@@ -173,7 +180,7 @@ class Registry:
         这是 Skill 嵌套调用的通道。空白名单只保留系统工具。"""
         allow = set(allowed)
         return [
-            {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
+            {"name": tool.name, "description": tool.description, "input_schema": _clone_json(tool.parameters)}
             for tool in self._tools.values()
             if tool.name not in self._disabled
             and (not read_only_only or getattr(tool, "read_only", False))

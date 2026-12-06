@@ -33,10 +33,16 @@ def _bounded_content(text, *, user):
 
 
 def snapshot(conversation):
-    messages = [m for m in conversation.messages() if m.content and m.role in {'user', 'assistant'}
-                and not m.tool_results and not m.tool_uses and m.turn_status != 'steering_pending']
+    recent = []
+    for m in reversed(conversation.messages()):
+        if (m.content and m.role in {'user', 'assistant'}
+                and not m.tool_results and not m.tool_uses and m.turn_status != 'steering_pending'):
+            recent.append(m)
+            if len(recent) >= 12:
+                break
+    recent.reverse()
     records = [{'role': m.role, 'content': _bounded_content(m.content, user=m.role == 'user')}
-               for m in messages[-12:]]
+               for m in recent]
     text = json.dumps(records, ensure_ascii=False)
     while len(text) > 60000:
         records.pop(0)

@@ -272,7 +272,7 @@ def _expand_env_refs(value: str, where: str) -> str:
 
 
 def _optional_number(
-    item: dict, key: str, index: int, *, low: float, high: float, low_exclusive: bool = False
+    item: dict[str, Any], key: str, index: int, *, low: float, high: float, low_exclusive: bool = False
 ) -> float | None:
     """解析可选浮点字段并做区间校验；未写返回 None（表示"用模型接口默认"）。
 
@@ -295,7 +295,7 @@ def _optional_number(
     return value
 
 
-def _optional_int(item: dict, key: str, index: int, *, minimum: int) -> int | None:
+def _optional_int(item: dict[str, Any], key: str, index: int, *, minimum: int) -> int | None:
     """解析可选整数字段；bool 与浮点一律拒绝（1.5 次重试没有意义）。"""
     raw = item.get(key)
     if raw is None:
@@ -311,7 +311,7 @@ def _optional_int(item: dict, key: str, index: int, *, minimum: int) -> int | No
     return value
 
 
-def _string_map(item: dict, key: str, index: int) -> dict[str, str]:
+def _string_map(item: dict[str, Any], key: str, index: int) -> dict[str, str]:
     """解析字符串键值对字段（headers），值支持 ${ENV} 引用。"""
     raw = item.get(key)
     if raw is None:
@@ -346,7 +346,7 @@ def _reasoning_efforts(raw: object, index: int) -> tuple[str, ...]:
     return tuple(level for level in REASONING_LEVELS if level in levels)
 
 
-def _params_map(item: dict, index: int) -> dict[str, Any]:
+def _params_map(item: dict[str, Any], index: int) -> dict[str, Any]:
     """附加请求体参数：不做 ${ENV} 展开（它们是模型参数，不是密钥），原样透传。"""
     raw = item.get("params")
     if raw is None:
@@ -379,7 +379,6 @@ def _restrict_windows_acl(path: Path) -> None:
     principal = f"{os.environ.get('USERDOMAIN', '')}\\{account}" if os.environ.get("USERDOMAIN") else account
     import logging
     import subprocess
-    import sys
     try:
         result = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
@@ -425,7 +424,6 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
     definition = dict(definition)
     if definition.get("enabled", True):
         definition.pop("enabled", None)
-    from . import git_exclude
     from .mutations import file_lock
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(path):
@@ -721,8 +719,8 @@ def _save_providers_locked(
                 raise ConfigError(f"{path.name} 顶层必须是键值映射")
             data = loaded
     before = {**data}
-    sources_by_name = {}
-    sources_by_key = {}
+    sources_by_name: dict[str, dict[str, Any]] = {}
+    sources_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for item in (data.get('providers') or []):
         if isinstance(item, dict):
             item_name = str(item.get('name') or item.get('use') or '')
@@ -877,8 +875,8 @@ def load(path: str | Path, *, project_root: str | Path | None = None,
     return _config_from_mapping(data)
 
 
-def apply_config_trust(data, *, path: str | Path, project_root: str | Path | None,
-                       trust_path: str | Path | None = None, dropped: list[str] | None = None):
+def apply_config_trust(data: Any, *, path: str | Path, project_root: str | Path | None,
+                       trust_path: str | Path | None = None, dropped: list[str] | None = None) -> Any:
     """Apply the project-config routing trust gate and warn about dropped fields.
 
     Only the exact ``<project>/.codepulse/config.yaml`` is gated; user-level
@@ -905,7 +903,7 @@ def apply_config_trust(data, *, path: str | Path, project_root: str | Path | Non
     return data
 
 
-def _read_config_mapping(path: Path):
+def _read_config_mapping(path: Path) -> Any:
     if not path.exists():
         raise ConfigError(f"配置文件不存在: {path}\n请参考 .codepulse/config.yaml.example 创建")
     try:
@@ -922,7 +920,7 @@ def _same_path(left: str | Path, right: str | Path) -> bool:
         return False
 
 
-def _config_from_mapping(data) -> Config:
+def _config_from_mapping(data: Any) -> Config:
 
     if not isinstance(data, dict) or "providers" not in data:
         raise ConfigError("配置缺少顶层 providers 列表")
@@ -935,8 +933,12 @@ def _config_from_mapping(data) -> Config:
     for i, item in enumerate(raw_list):
         if not isinstance(item, dict):
             raise ConfigError(f"providers[{i}] 应该是键值对")
-        purpose = item.get("purpose", "chat")
-        if not isinstance(purpose, str) or purpose not in {"chat", "image"}:
+        raw_purpose = item.get("purpose", "chat")
+        if raw_purpose == "chat":
+            purpose: Literal["chat", "image"] = "chat"
+        elif raw_purpose == "image":
+            purpose = "image"
+        else:
             raise ConfigError(f"providers[{i}].purpose 必须是 chat 或 image")
         for field_name in ('connection_id', 'display_name', 'model_label'):
             if item.get(field_name) is not None and not isinstance(item[field_name], str):
@@ -999,7 +1001,7 @@ def _config_from_mapping(data) -> Config:
         try:
             api_key = _expand_api_key(raw_key, i, warn_plaintext=not key_is_placeholder)
         except ConfigError as exc:
-            if key_from_preset:
+            if key_from_preset and preset is not None:
                 raise ConfigError(
                     f"{exc}\n提示：providers[{i}] 用了内置 provider {preset.key!r}，"
                     f"密钥默认从环境变量 {preset.api_key_env} 读取；也可显式写 api_key 覆盖。"
@@ -1009,6 +1011,7 @@ def _config_from_mapping(data) -> Config:
         model_preset = resolve_model(preset.key, model) if preset is not None else None
 
         # ⑥ 数值字段：显式 > 模型预设 > 默认。错误信息照旧精确到字段。
+        max_output_tokens: int | None
         raw_max_output = item.get("max_output_tokens")
         if raw_max_output is not None:
             if isinstance(raw_max_output, (bool, float)):
@@ -1027,6 +1030,7 @@ def _config_from_mapping(data) -> Config:
             # None = "没配过"，交给 reasoning.output_budget 按模型官方档位推导。
             max_output_tokens = None
 
+        context_window: int | None
         raw_context = item.get("context_window")
         if raw_context is not None:
             if isinstance(raw_context, (bool, float)):
@@ -1166,9 +1170,19 @@ def _expand_mcp_value(value: str, server: str, field: str) -> str:
     return _MCP_VAR_PATTERN.sub(replace, value)
 
 
+_MCP_LAYER_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
 def _read_mcp_layer(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    try:
+        st = path.stat()
+    except OSError:
+        _MCP_LAYER_CACHE.pop(path, None)
         return {}
+    stamp = (st.st_mtime_ns, st.st_size)
+    cached = _MCP_LAYER_CACHE.get(path)
+    if cached is not None and cached[0] == stamp:
+        return dict(cached[1])
     try:
         value = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
@@ -1176,7 +1190,11 @@ def _read_mcp_layer(path: Path) -> dict[str, Any]:
         return {}
     if not isinstance(value, dict) or not isinstance(value.get("mcp_servers", {}), dict):
         return {}
-    return value.get("mcp_servers", {})
+    servers = dict(value.get("mcp_servers", {}))
+    if len(_MCP_LAYER_CACHE) >= 32:
+        _MCP_LAYER_CACHE.clear()
+    _MCP_LAYER_CACHE[path] = (stamp, servers)
+    return dict(servers)
 
 
 def project_mcp_server_names(root: str | Path) -> set[str]:
@@ -1265,7 +1283,7 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
         else:
             url = raw.get("url")
             headers = raw.get("headers", {})
-            if not valid_mcp_url(url):
+            if not isinstance(url, str) or not valid_mcp_url(url):
                 print(f"[mcp] warning: skip server {name}: http url must be a plain http(s) address", file=sys.stderr)
                 continue
             if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import subprocess
-import sys
 
 from .spawn import detach, windowless_python, windows_hidden_process_kwargs
 

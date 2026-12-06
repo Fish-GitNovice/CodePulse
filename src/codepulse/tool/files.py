@@ -14,8 +14,8 @@ from typing import Any
 
 from ..permission.sandbox import PathSandbox
 from .base import BaseTool, MAX_EDIT_BYTES, Result, SandboxViolation, schema
-from ..mutations import BackupError, FileConflict, backup, run_mutation
-from ..document_text import DOCUMENT_SUFFIXES, read_document
+from ..mutations import BackupError, FileConflict, backup, run_mutation, win_long_path
+from ..documents.document_text import DOCUMENT_SUFFIXES, read_document
 from ..secret_guard import redact_with_notice
 
 
@@ -76,7 +76,8 @@ class ReadFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
-            if path.is_dir():
+            io_path = win_long_path(path)
+            if io_path.is_dir():
                 return Result('目标是目录而非文件，请改用 find/search 列出目录或查找内容：' + str(args['path']),
                               True, 'is_a_directory')
             if args.get('count_rows') or 'stat' in args or 'column' in args:
@@ -93,8 +94,8 @@ class ReadFile(BaseTool):
             output_limit = MAX_TABLE_OUTPUT_CHARS if table else MAX_READ_OUTPUT_CHARS
             force = bool(args.get("force"))
             if path.suffix.lower() in DOCUMENT_SUFFIXES:
-                return self._read_document(path, offset, limit)
-            stat = path.stat()
+                return self._read_document(io_path, offset, limit)
+            stat = io_path.stat()
             stamp = (stat.st_mtime_ns, stat.st_size)
             # 按当前 Conversation 隔离缓存键：主 Agent 与子 Agent 共享同一个 Registry，
             # 绝不能让子 Agent 读过的文件把主 Agent（或新会话）误判为"上下文中已有"。
@@ -112,8 +113,9 @@ class ReadFile(BaseTool):
                     "上下文中已有这段内容，无需重复读取；确需重新加载时加 force=true。",
                     code="already_read",
                     file_snapshot=cached.get('snapshot'),
+                    data_version=f"{stamp[0]}:{stamp[1]}",
                 )
-            with path.open("rb") as handle:
+            with io_path.open("rb") as handle:
                 for _ in range(offset - 1):
                     part = handle.readline(MAX_READ_BYTES + 1)
                     while part and not part.endswith(b"\n"):
@@ -159,7 +161,7 @@ class ReadFile(BaseTool):
                 total_hint = f"共 {len(lines)} 行，" if not byte_truncated else ""
                 content += f"\n[truncated] {total_hint}下一页：offset={next_offset}，limit={limit}"
                 if next_offset == offset:
-                    content += "（单行超过字节上限，请用命令工具处理）"
+                    content += f"（单行超过字节上限，跳过此行可从 offset={offset + 1} 继续读取，或用命令工具定向处理）"
             if clipped_line:
                 content += ("；" if truncated else "\n[truncated] ") + "部分长行仅展示前 2000 字符；需要完整长行时使用 search 定位或 run 定向处理，不要重复读取同一范围。"
             if table and (truncated or clipped_line):
@@ -178,7 +180,16 @@ class ReadFile(BaseTool):
                     "at": time.monotonic(), "complete": snapshot is not None,
                     "snapshot": snapshot,
                 }
-            return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
+            final_content = content or "（空文件或已到文件末尾）"
+            return Result(
+                final_content,
+                file_snapshot=snapshot,
+                truncated=truncated or clipped_line,
+                raw_size=stat.st_size if byte_truncated else len(text),
+                returned_size=len(final_content),
+                archive_path=str(path) if archived else "",
+                data_version=f"{stamp[0]}:{stamp[1]}",
+            )
         try:
             return await asyncio.to_thread(read)
         except SandboxViolation:
@@ -197,7 +208,7 @@ class ReadFile(BaseTool):
 
         if path.suffix.lower() in DOCUMENT_SUFFIXES:
             return Result('outline 仅适用于代码或文本源码文件，文档请用普通 read。', True, 'unsupported_format')
-        with path.open('rb') as stream:
+        with win_long_path(path).open('rb') as stream:
             raw = stream.read(MAX_EDIT_BYTES + 1)
         if len(raw) > MAX_EDIT_BYTES:
             return Result('文件超过 16 MiB 大纲解析上限，请改用 search 定位。', True, 'size_limit')
@@ -216,7 +227,7 @@ class ReadFile(BaseTool):
         if (operation is not None or column is not None) and (
                 operation not in {'max', 'min'} or not isinstance(column, str) or not column.strip()):
             return Result('极值统计须同时指定 stat=max/min 和非空 column 列名。', True, 'invalid_arguments')
-        with path.open('rb') as stream:
+        with win_long_path(path).open('rb') as stream:
             data = stream.read(MAX_EDIT_BYTES + 1)
         if len(data) > MAX_EDIT_BYTES:
             return Result('文件超过 16 MiB 统计上限，未返回部分计数。', True, 'size_limit')
@@ -299,8 +310,15 @@ class ReadFile(BaseTool):
             content += "\n[truncated] 部分长行仅展示前2000字符；需要完整内容时使用合适的文档脚本定向处理。"
         if document.truncated:
             content += "\n[truncated] 源文档超过提取上限，仅包含部分内容；分页不能读取被省略的原文，请拆分文档或定向提取。"
+        is_truncated = next_offset <= len(lines) or clipped or document.truncated
+        redacted = _redact_output(content)
         # Extracted text must never become a binary document's edit/rewind snapshot.
-        return Result(_redact_output(content))
+        return Result(
+            redacted,
+            truncated=is_truncated,
+            raw_size=len(document.text),
+            returned_size=len(redacted),
+        )
 
 
 class WriteFile(BaseTool):
@@ -312,14 +330,15 @@ class WriteFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         path = self.path(args["path"])
         def write(operation: Any, history: Any) -> Result:
-            if path.is_dir():
+            io_path = win_long_path(path)
+            if io_path.is_dir():
                 return Result('目标是目录而非文件，不能覆盖写入：' + str(args['path']), True, 'is_a_directory')
             data = args["content"].encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("写入内容超过 16 MiB 上限", True, "size_limit")
             original = None
-            if path.exists():
-                with path.open("rb") as handle:
+            if io_path.exists():
+                with io_path.open("rb") as handle:
                     original = handle.read(MAX_EDIT_BYTES + 1)
             if original is not None and len(original) > MAX_EDIT_BYTES:
                 return Result("目标文件超过 16 MiB 修改上限", True, "size_limit")
@@ -443,9 +462,10 @@ class EditFile(BaseTool):
         path = self.path(args["path"])
 
         def edit(operation: Any, history: Any) -> Result:
-            if path.is_dir():
+            io_path = win_long_path(path)
+            if io_path.is_dir():
                 return Result('目标是目录而非文件，不能编辑：' + str(args['path']), True, 'is_a_directory')
-            with path.open("rb") as handle:
+            with io_path.open("rb") as handle:
                 raw = handle.read(MAX_EDIT_BYTES + 1)
             if len(raw) > MAX_EDIT_BYTES:
                 return Result("文件超过 16 MiB 编辑上限", True, "size_limit")

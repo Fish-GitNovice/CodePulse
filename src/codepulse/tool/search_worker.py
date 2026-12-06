@@ -99,6 +99,44 @@ class SearchPool:
                 self.condition.wait(.1)
         raise InterruptedError('search pool closed or request cancelled')
 
+    @staticmethod
+    def _spawn_process() -> subprocess.Popen[Any]:
+        extra: dict[str, Any] = ({'creationflags': subprocess.CREATE_NO_WINDOW}
+                                 if os.name == 'nt' else {})
+        return subprocess.Popen(
+            [sys.executable, '-m', 'codepulse.tool._grep_worker', '--serve'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=filtered_environment(), **extra,
+        )
+
+    def warm(self) -> None:
+        """Start one idle worker early so directory listing can overlap cold Python startup."""
+        with self.condition:
+            if self.closed or self.workers:
+                return
+            worker = _Worker()
+            self.workers.append(worker)
+        process: subprocess.Popen[Any] | None = None
+        ready = False
+        try:
+            process = self._spawn_process()
+            with self.condition:
+                if not self.closed:
+                    worker.process = process
+                    worker.busy = False
+                    worker.last_used = time.monotonic()
+                    ready = True
+                    self.condition.notify_all()
+        except OSError:
+            pass
+        finally:
+            if not ready:
+                with self.condition:
+                    if worker in self.workers:
+                        self.workers.remove(worker)
+                    self.condition.notify_all()
+                _stop(process)
+
     def _run(self, job: _Job, payload: dict[str, Any]) -> Result:
         worker = None
         healthy = False
@@ -114,13 +152,7 @@ class SearchPool:
             if process is None:
                 # Publish the handle to the job immediately after creation;
                 # cancellation during Popen is remembered and kills it here.
-                extra: dict[str, Any] = ({'creationflags': subprocess.CREATE_NO_WINDOW}
-                                         if os.name == 'nt' else {})
-                process = subprocess.Popen(
-                    [sys.executable, '-m', 'codepulse.tool._grep_worker', '--serve'],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    env=filtered_environment(), **extra,
-                )
+                process = self._spawn_process()
                 worker.process = process
             job.attach(process)
             if self.closed:

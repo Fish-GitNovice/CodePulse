@@ -142,18 +142,63 @@ def scan_skills(work_dir: str | Path, *, user_dir: Path | None = None) -> list[S
     return skills
 
 
-def _load_dir_into(skills: list[Skill], seen: dict[str, int], base_dir: str | Path, source: SkillSource) -> None:
-    base = Path(base_dir)
+_DIR_SKILLS_LOCK = threading.RLock()
+_DIR_SKILLS_CACHE: dict[tuple[str, str, int], tuple[tuple, list[Skill]]] = {}
+
+
+def _dir_skills_stamp(base: Path) -> tuple | None:
+    try:
+        dir_st = base.stat()
+    except OSError:
+        return None
     if not base.is_dir():
-        return
-    for candidate in sorted(base.iterdir()):
-        if not candidate.is_dir():
+        return None
+    children = []
+    for entry in sorted(base.iterdir()):
+        if not entry.is_dir():
             continue
         try:
-            skill = parse_skill_dir(candidate, source)
-        except (OSError, UnicodeError, ValueError) as exc:
-            warn(f"跳过 {candidate}：{exc}")
-            continue
+            est = entry.stat().st_mtime_ns
+            skill_md = entry / "SKILL.md"
+            md_mt = skill_md.stat().st_mtime_ns if skill_md.is_file() else 0
+            tool_json = entry / "tool.json"
+            tj_mt = tool_json.stat().st_mtime_ns if tool_json.is_file() else 0
+            children.append((entry.name, est, md_mt, tj_mt))
+        except OSError:
+            children.append((entry.name, 0, 0, 0))
+    return (dir_st.st_mtime_ns, tuple(children))
+
+
+def _load_dir_into(skills: list[Skill], seen: dict[str, int], base_dir: str | Path, source: SkillSource) -> None:
+    base = Path(base_dir)
+    stamp = _dir_skills_stamp(base)
+    if stamp is None:
+        return
+    try:
+        key = (str(base.resolve()), source.value, id(parse_skill_dir))
+    except OSError:
+        return
+    with _DIR_SKILLS_LOCK:
+        cached = _DIR_SKILLS_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            parsed = cached[1]
+        else:
+            parsed = None
+    if parsed is None:
+        parsed = []
+        for candidate in sorted(base.iterdir()):
+            if not candidate.is_dir():
+                continue
+            try:
+                parsed.append(parse_skill_dir(candidate, source))
+            except (OSError, UnicodeError, ValueError) as exc:
+                warn(f"跳过 {candidate}：{exc}")
+                continue
+        with _DIR_SKILLS_LOCK:
+            _DIR_SKILLS_CACHE[key] = (stamp, parsed)
+            while len(_DIR_SKILLS_CACHE) > 64:
+                _DIR_SKILLS_CACHE.pop(next(iter(_DIR_SKILLS_CACHE)))
+    for skill in parsed:
         position = seen.get(skill.meta.name)
         if position is not None:
             skills[position] = skill  # 同名覆盖：保留原位置，来源换成更高优先级

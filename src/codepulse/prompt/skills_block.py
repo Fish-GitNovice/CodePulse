@@ -20,6 +20,9 @@ SKILL_DATA_BOUNDARY = (
 def render_skills_catalog(items: Iterable) -> str:
     """第一阶段：Skill 名单（name + description）；空清单返回空串由装配器跳过。"""
     records, omitted = [], 0
+    budget = CATALOG_BYTES - 1800
+    # Account for outer JSON array brackets `[]` plus comma separators incrementally.
+    used_bytes = 2
     for item in items:
         if isinstance(item, Mapping):
             record = {key: str(item.get(key, '')) for key in ('name', 'description', 'source', 'path')}
@@ -27,11 +30,12 @@ def render_skills_catalog(items: Iterable) -> str:
             name, description = item
             record = {'name': str(name), 'description': str(description), 'source': 'unspecified', 'path': ''}
         record['description'] = ' '.join(record['description'].split())[:256]
-        candidate = records + [record]
-        if len(candidate) > 64 or len(data_json(candidate).encode('utf-8')) > CATALOG_BYTES - 1800:
+        item_bytes = len(data_json(record).encode('utf-8')) + (1 if records else 0)
+        if len(records) >= 64 or used_bytes + item_bytes > budget:
             omitted += 1
         else:
             records.append(record)
+            used_bytes += item_bytes
     if not records and not omitted:
         return ''
     return ('## Available Skills\n' + SKILL_DATA_BOUNDARY + '\n'
@@ -41,16 +45,19 @@ def render_skills_catalog(items: Iterable) -> str:
 def render_active_skills_block(entries: Iterable) -> str:
     """第二阶段：已激活 Skill 的完整 SOP，按激活顺序拼接。"""
     records = []
+    used_bytes = 2
     for entry in entries:
         if isinstance(entry, Mapping):
             record = dict(entry)
         else:
             name, body = entry
             record = {'name': str(name), 'body': str(body), 'source': 'unspecified', 'path': ''}
-        if len(data_json(record).encode('utf-8')) > ACTIVE_SKILL_BYTES:
+        item_bytes = len(data_json(record).encode('utf-8'))
+        if item_bytes > ACTIVE_SKILL_BYTES:
             raise ValueError('Skill 正文超过单项注入预算，请拆分正文并按需读取参考文件。')
+        used_bytes += item_bytes + (1 if records else 0)
         records.append(record)
-        if len(records) > 16 or len(data_json(records).encode('utf-8')) > ACTIVE_SKILLS_BYTES:
+        if len(records) > 16 or used_bytes > ACTIVE_SKILLS_BYTES:
             raise ValueError('已激活 Skill 总量超过注入预算，请减少同时激活的 Skill。')
     if not records:
         return ''

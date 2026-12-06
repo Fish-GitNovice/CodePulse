@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from io import BytesIO
 import json
 import logging
 import os
@@ -10,24 +12,51 @@ import subprocess
 import sys
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlsplit
 from urllib.request import Request as URLRequest
 
 from ..config import MCPServerConfig, valid_mcp_url
 from ..child_env import runtime_environment
 from ..http_redirects import open_authenticated as urlopen
+from ..llm import ImageBlock
 from ..process_runtime import kill_process_tree
 from ..secret_guard import redact_with_notice
 from ..tool.base import Result, truncate
 
+if TYPE_CHECKING:
+    from .manager import MCPManager
+
+_DEFAULT_URLOPEN = urlopen
+
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_TOOL_PAGES = 128
 MAX_DISCOVERED_TOOLS = 10000
+MAX_MCP_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_MCP_IMAGE_PIXELS = 40_000_000
+_IMAGE_SUFFIXES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 
 
 class MCPError(RuntimeError):
     pass
+
+
+class _MCPApplicationError(MCPError):
+    """Raised for a JSON-RPC error returned by an otherwise healthy server."""
+
+
+class _MCPConnectionLost(MCPError):
+    """Raised when the transport connection was lost before or without executing the request."""
+
+    def __init__(self, message: str, *, undelivered: bool = False) -> None:
+        super().__init__(message)
+        self.undelivered = undelivered
 
 
 @dataclass(frozen=True)
@@ -36,6 +65,90 @@ class MCPToolInfo:
     description: str
     schema: dict[str, Any]
     read_only: bool
+
+
+def _detect_image_type(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _decode_mcp_image(item: dict[str, Any], name: str) -> tuple[ImageBlock | None, str | None]:
+    """Decode and validate an MCP ``type == 'image'`` content item."""
+    raw_data = item.get("data")
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        return None, None
+    encoded = raw_data.strip()
+    if encoded.startswith("data:"):
+        header, _, rest = encoded.partition(",")
+        if ";base64" not in header.lower() or not rest:
+            return None, None
+        encoded = rest
+    compact = re.sub(r"\s+", "", encoded)
+    if len(compact) > (MAX_MCP_IMAGE_BYTES * 4 // 3) + 16:
+        return None, "[MCP 图片超过 5 MiB 上限，已忽略]"
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (ValueError, TypeError):
+        return None, None
+    if len(raw) > MAX_MCP_IMAGE_BYTES:
+        return None, "[MCP 图片超过 5 MiB 上限，已忽略]"
+    detected = _detect_image_type(raw)
+    if detected is None:
+        return None, None
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(raw), formats=["PNG", "JPEG", "WEBP", "GIF"]) as img:
+            if img.width * img.height > MAX_MCP_IMAGE_PIXELS:
+                return None, "[MCP 图片像素超过 4000 万上限，已忽略]"
+            width, height = img.width, img.height
+            img.load()
+    except Exception:
+        return None, "[MCP 图片损坏或无法解码，已忽略]"
+    suffix = _IMAGE_SUFFIXES.get(detected, ".png")
+    block = ImageBlock(detected, base64.b64encode(raw).decode("ascii"), f"{name}{suffix}")
+    return block, f"已读取 MCP 图片 {block.name}（{detected}，{width}x{height}，{len(raw)} 字节）"
+
+
+def _format_non_text_item(item: dict[str, Any]) -> str | None:
+    """Format non-image MCP content items (audio, resource, resource_link) into readable text."""
+    kind = str(item.get("type") or "").strip()
+    if kind == "audio":
+        mime = str(item.get("mimeType") or item.get("mediaType") or "audio/*")
+        raw_data = item.get("data")
+        approx = (len(raw_data.strip()) * 3 // 4) if isinstance(raw_data, str) else 0
+        return f"[MCP 音频内容：{mime}，约 {approx} 字节]"
+    if kind == "resource":
+        resource = item.get("resource")
+        if not isinstance(resource, dict):
+            return None
+        uri = str(resource.get("uri") or "")
+        mime = str(resource.get("mimeType") or "")
+        header = f"[MCP 资源：{uri}" + (f" ({mime})" if mime else "") + "]"
+        text = resource.get("text")
+        if isinstance(text, str):
+            return f"{header}\n{text}" if text else header
+        blob = resource.get("blob")
+        if isinstance(blob, str):
+            approx = len(blob.strip()) * 3 // 4
+            return f"[MCP 二进制资源：{uri or 'embedded'}（{mime or 'application/octet-stream'}，约 {approx} 字节）]"
+        return header
+    if kind == "resource_link":
+        uri = str(item.get("uri") or "")
+        title = str(item.get("name") or item.get("title") or uri)
+        mime = str(item.get("mimeType") or "")
+        desc = str(item.get("description") or "").strip()
+        meta = f" ({mime})" if mime else ""
+        tail = f" — {desc}" if desc else ""
+        return f"[MCP 资源链接：{title} | {uri}{meta}{tail}]"
+    return None
 
 
 def _json_line(value: dict[str, Any]) -> bytes:
@@ -118,14 +231,23 @@ class _StdioTransport(_Transport):
 
     async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.process is None or self.process.stdin is None or self.process.stdout is None:
-            raise MCPError("stdio server is not running")
+            raise _MCPConnectionLost("stdio server is not running", undelivered=True)
+        if getattr(self.process, "returncode", None) is not None:
+            detail = await self._stderr_summary()
+            raise _MCPConnectionLost(
+                f"stdio server exited ({self.process.returncode}): {detail}" if detail else f"stdio server exited ({self.process.returncode})",
+                undelivered=True,
+            )
         async with self._write_lock:
             try:
                 self.process.stdin.write(_json_line(payload))
                 await self.process.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                 detail = await self._stderr_summary()
-                raise MCPError(f"stdio server closed stdin: {detail}" if detail else f"stdio server closed stdin: {exc}") from exc
+                raise _MCPConnectionLost(
+                    f"stdio server closed stdin: {detail}" if detail else f"stdio server closed stdin: {exc}",
+                    undelivered=True,
+                ) from exc
             while True:
                 try:
                     line = await self.process.stdout.readline()
@@ -212,21 +334,157 @@ class _StdioTransport(_Transport):
                 await asyncio.gather(stderr_task, return_exceptions=True)
 
 
+def _same_origin_url(base_url: str, location: str) -> str:
+    """Enforce the same-origin credential boundary when following HTTP redirects."""
+    target = urljoin(base_url, location)
+
+    def _origin(url: str) -> tuple[str, str, int]:
+        parsed = urlsplit(url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or (parsed.port is not None and not 1 <= parsed.port <= 65535)):
+            raise MCPError("HTTP request failed: invalid integration redirect")
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        return parsed.scheme, parsed.hostname.lower(), port
+
+    try:
+        if _origin(base_url) != _origin(target):
+            raise MCPError("HTTP request failed: HTTP redirect to another origin is blocked")
+    except ValueError as exc:
+        raise MCPError(f"HTTP request failed: {exc}") from exc
+    return target
+
+
 class _HTTPTransport(_Transport):
     def __init__(self, config: MCPServerConfig) -> None:
         self.config = config
         self.session_id: str | None = None
+        self._client: Any = None
+
+    def _ensure_client(self):
+        if self._client is None or self._client.is_closed:
+            import httpx
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0),
+                follow_redirects=False,
+            )
+        return self._client
+
+    async def _request_pooled(self, payload: dict[str, Any]) -> dict[str, Any]:
+        import httpx
+
+        sent_session_id = self.session_id
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2025-11-25",
+            **self.config.headers,
+        }
+        if sent_session_id:
+            headers["Mcp-Session-Id"] = sent_session_id
+        client = self._ensure_client()
+        url = self.config.url
+        method = "POST"
+        body: bytes | None = _json_line(payload)
+        req_headers = headers
+        try:
+            for _ in range(10):
+                async with client.stream(method, url, content=body, headers=req_headers) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise MCPError("HTTP request failed: redirect without Location header")
+                        url = _same_origin_url(str(response.url), location)
+                        if response.status_code in {301, 302, 303}:
+                            method = "GET"
+                            body = None
+                            req_headers = {k: v for k, v in req_headers.items() if k.lower() != "content-type"}
+                        continue
+                    if response.status_code in {404, 410} and sent_session_id:
+                        if self.session_id == sent_session_id:
+                            self.session_id = None
+                        raise _MCPConnectionLost(
+                            f"HTTP request failed: session expired (HTTP {response.status_code})",
+                            undelivered=True,
+                        )
+                    if response.status_code >= 400:
+                        raise MCPError(f"HTTP request failed: HTTP {response.status_code}")
+                    content_type = response.headers.get("Content-Type", "")
+                    session_id = response.headers.get("Mcp-Session-Id")
+                    if session_id:
+                        self.session_id = session_id
+                    if "id" not in payload:
+                        return {}  # HTTP notifications are acknowledged with 202.
+                    if "text/event-stream" in content_type:
+                        total, data, buf = 0, [], bytearray()
+                        async for chunk in response.aiter_bytes():
+                            total += len(chunk)
+                            if total > MAX_RESPONSE_BYTES:
+                                raise MCPError(f"HTTP response exceeds {MAX_RESPONSE_BYTES} bytes")
+                            buf.extend(chunk)
+                            while True:
+                                nl = buf.find(b"\n")
+                                if nl < 0:
+                                    break
+                                line = bytes(buf[:nl + 1])
+                                del buf[:nl + 1]
+                                if line.startswith(b"data:"):
+                                    data.append(line[5:].strip())
+                                elif not line.strip() and data:
+                                    try:
+                                        value = json.loads(b"\n".join(data))
+                                    except (UnicodeDecodeError, json.JSONDecodeError):
+                                        value = None
+                                    data = []
+                                    if isinstance(value, dict) and value.get("id") == payload["id"]:
+                                        return value
+                        if buf:
+                            line = bytes(buf)
+                            if line.startswith(b"data:"):
+                                data.append(line[5:].strip())
+                        if data:
+                            try:
+                                value = json.loads(b"\n".join(data))
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                value = None
+                            if isinstance(value, dict) and value.get("id") == payload["id"]:
+                                return value
+                        raise MCPError("HTTP stream contained no matching JSON-RPC response")
+                    raw = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > MAX_RESPONSE_BYTES:
+                            raise MCPError(f"HTTP response exceeds {MAX_RESPONSE_BYTES} bytes")
+                    raw_bytes = bytes(raw)
+                    break
+            else:
+                raise MCPError("HTTP request failed: too many redirects")
+        except httpx.ConnectError as exc:
+            raise _MCPConnectionLost(f"HTTP request failed: {exc}", undelivered=True) from exc
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            raise MCPError(f"HTTP request failed: {exc}") from exc
+        try:
+            value = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise MCPError("HTTP response was not JSON") from exc
+        if not isinstance(value, dict):
+            raise MCPError("HTTP response was not a JSON object")
+        return value
 
     async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if urlopen is _DEFAULT_URLOPEN:
+            return await self._request_pooled(payload)
+
         def send() -> dict[str, Any]:
+            sent_session_id = self.session_id
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": "2025-11-25",
                 **self.config.headers,
             }
-            if self.session_id:
-                headers["Mcp-Session-Id"] = self.session_id
+            if sent_session_id:
+                headers["Mcp-Session-Id"] = sent_session_id
             request = URLRequest(self.config.url, data=_json_line(payload), headers=headers, method="POST")
             try:
                 with urlopen(request, timeout=30) as response:
@@ -258,8 +516,17 @@ class _HTTPTransport(_Transport):
                                     return value
                         raise MCPError("HTTP stream contained no matching JSON-RPC response")
                     raw = response.read(MAX_RESPONSE_BYTES + 1)
-            except (HTTPError, URLError, TimeoutError, OSError) as exc:
+            except HTTPError as exc:
+                if exc.code in {404, 410} and sent_session_id:
+                    if self.session_id == sent_session_id:
+                        self.session_id = None
+                    raise _MCPConnectionLost(
+                        f"HTTP request failed: session expired (HTTP {exc.code})",
+                        undelivered=True,
+                    ) from exc
                 raise MCPError(f"HTTP request failed: {exc}") from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                raise _MCPConnectionLost(f"HTTP request failed: {exc}", undelivered=True) from exc
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise MCPError(f"HTTP response exceeds {MAX_RESPONSE_BYTES} bytes")
             try:
@@ -275,23 +542,32 @@ class _HTTPTransport(_Transport):
     async def close(self) -> None:
         session_id = self.session_id
         self.session_id = None
-        if not session_id:
-            return
-
-        def terminate() -> None:
+        client = self._client
+        self._client = None
+        if session_id:
             headers = {
                 "Mcp-Session-Id": session_id,
                 "MCP-Protocol-Version": "2025-11-25",
                 **self.config.headers,
             }
-            request = URLRequest(self.config.url, headers=headers, method="DELETE")
-            try:
-                with urlopen(request, timeout=5):
-                    pass
-            except (HTTPError, URLError, TimeoutError, OSError):
-                print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
+            if client is not None and not client.is_closed and urlopen is _DEFAULT_URLOPEN:
+                import httpx
+                try:
+                    await client.delete(self.config.url, headers=headers, timeout=5.0)
+                except (httpx.HTTPError, TimeoutError, OSError):
+                    print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
+            else:
+                def terminate() -> None:
+                    request = URLRequest(self.config.url, headers=headers, method="DELETE")
+                    try:
+                        with urlopen(request, timeout=5):
+                            pass
+                    except (HTTPError, URLError, TimeoutError, OSError):
+                        print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
 
-        await asyncio.to_thread(terminate)
+                await asyncio.to_thread(terminate)
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
 
 class MCPClient:
@@ -303,10 +579,46 @@ class MCPClient:
         self.transport: _Transport | None = None
         self._next_id = 0
         self._request_lock = asyncio.Lock()
+        self._reconnect_lock = asyncio.Lock()
         self.tools: tuple[MCPToolInfo, ...] = ()
         self._warned_non_text = False
         # 健康状态必须显式初始化：读取方直接访问本属性，不能靠 getattr 兜底。
         self.healthy = True
+
+    def is_alive(self) -> bool:
+        if self.transport is None or not self.healthy:
+            return False
+        if isinstance(self.transport, _StdioTransport):
+            process = self.transport.process
+            return process is not None and getattr(process, "returncode", None) is None
+        if isinstance(self.transport, _HTTPTransport):
+            http_client = getattr(self.transport, "_client", None)
+            is_closed = getattr(http_client, "is_closed", None)
+            if callable(is_closed) and is_closed():
+                return False
+        return True
+
+    async def reconnect(self) -> tuple[MCPToolInfo, ...]:
+        """Close any stale transport and re-establish the MCP session in place."""
+        async with self._reconnect_lock:
+            if self.is_alive():
+                return self.tools
+            previous = self.transport
+            self.transport = None
+            self._next_id = 0
+            if previous is not None:
+                try:
+                    await asyncio.wait_for(previous.close(), 5)
+                except (asyncio.TimeoutError, Exception):
+                    pass
+            try:
+                tools = await asyncio.wait_for(self.connect(), 30)
+            except Exception:
+                self.healthy = False
+                await self.close()
+                raise
+            self.healthy = True
+            return tools
 
     async def connect(self) -> tuple[MCPToolInfo, ...]:
         if self.config.type == "stdio":
@@ -354,6 +666,7 @@ class MCPClient:
             read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
             parsed.append(MCPToolInfo(name, str(raw.get("description") or f"MCP tool {name}"), schema, read_only))
         self.tools = tuple(parsed)
+        self.healthy = True
         return self.tools
 
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
@@ -376,42 +689,115 @@ class MCPClient:
     async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.transport is None:
             raise MCPError("MCP client is not connected")
-        async with self._request_lock:
+        if isinstance(self.transport, _HTTPTransport) and method != "initialize":
             self._next_id += 1
             payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
             response = await self.transport.request(payload)
+        else:
+            async with self._request_lock:
+                self._next_id += 1
+                payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
+                response = await self.transport.request(payload)
         if response.get("error") is not None:
             error = response["error"]
-            raise MCPError(str(error.get("message", error)) if isinstance(error, dict) else str(error))
+            raise _MCPApplicationError(str(error.get("message", error)) if isinstance(error, dict) else str(error))
         return response
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Result:
+    async def call_tool(self, name: str, arguments: dict[str, Any], *, allow_reconnect: bool = True) -> Result:
+        if allow_reconnect and not self.is_alive():
+            try:
+                await self.reconnect()
+            except (MCPError, asyncio.TimeoutError, OSError) as exc:
+                self.healthy = False
+                return Result(f"MCP 服务重连失败：{exc}", True, "mcp_error")
+        failed_transport = self.transport
         try:
             response = await asyncio.wait_for(self._request("tools/call", {"name": name, "arguments": arguments}), 30)
-            result = response.get("result")
-            if result is None:
-                result = {}
-            if not isinstance(result, dict):
-                raise MCPError("tools/call returned an invalid result")
-            chunks: list[str] = []
-            raw_content = result.get("content")
-            items = raw_content if isinstance(raw_content, list) else []
-            for item in items:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    chunks.append(str(item.get("text", "")))
-                elif isinstance(item, dict) and not self._warned_non_text:
-                    print(f"[mcp] warning: ignored non-text result content from {self.config.name}", file=sys.stderr)
-                    self._warned_non_text = True
-            # MCP server 是第三方代码：读文件、打印环境的输出里都可能带凭据。
-            # 与 bash / read / search / git / skill_tool 同一口径——工具结果在
-            # 进入上下文与会话记录之前先脱敏，缺这一条就是凭据外带的最后缺口。
-            text = redact_with_notice("\n".join(chunks))
-            return Result(truncate(text), bool(result.get("isError", False)), "mcp_error" if result.get("isError") else "ok")
+        except _MCPConnectionLost as exc:
+            if self.transport is failed_transport:
+                self.healthy = False
+            if exc.undelivered and allow_reconnect:
+                try:
+                    await self.reconnect()
+                except (MCPError, asyncio.TimeoutError, OSError) as reconn_exc:
+                    self.healthy = False
+                    return Result(f"MCP 服务重连失败：{reconn_exc}", True, "mcp_error")
+                return await self.call_tool(name, arguments, allow_reconnect=False)
+            return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
+        except _MCPApplicationError as exc:
+            return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
         except (MCPError, asyncio.TimeoutError) as exc:
-            self.healthy = False
+            if self.transport is failed_transport:
+                self.healthy = False
             return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
 
+        result = response.get("result")
+        if result is None:
+            result = {}
+        if not isinstance(result, dict):
+            self.healthy = False
+            return Result("MCP 工具调用失败：tools/call returned an invalid result", True, "mcp_error")
+        chunks: list[str] = []
+        primary_image: ImageBlock | None = None
+        image_notes: list[str] = []
+        extra_images = 0
+        invalid_image_note: str | None = None
+        raw_content = result.get("content")
+        items = raw_content if isinstance(raw_content, list) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "text":
+                chunks.append(str(item.get("text", "")))
+                continue
+            image_candidate = item if kind == "image" else None
+            if image_candidate is None and kind == "resource" and isinstance(item.get("resource"), dict):
+                res_obj = item["resource"]
+                res_mime = str(res_obj.get("mimeType") or "").strip().lower()
+                res_blob = res_obj.get("blob")
+                if res_mime.startswith("image/") and isinstance(res_blob, str) and res_blob.strip():
+                    image_candidate = {"data": res_blob, "mimeType": res_mime}
+            if image_candidate is not None:
+                block, note = _decode_mcp_image(image_candidate, f"{self.config.name}_{name}")
+                if block is not None:
+                    if primary_image is None:
+                        primary_image = block
+                        if note:
+                            image_notes.append(note)
+                    else:
+                        extra_images += 1
+                    continue
+                if kind == "image":
+                    if note:
+                        invalid_image_note = note
+                    if not self._warned_non_text:
+                        print(f"[mcp] warning: ignored invalid image content from {self.config.name}", file=sys.stderr)
+                        self._warned_non_text = True
+                    continue
+            formatted = _format_non_text_item(item)
+            if formatted:
+                chunks.append(formatted)
+            elif not self._warned_non_text:
+                print(f"[mcp] warning: ignored unsupported content ({kind}) from {self.config.name}", file=sys.stderr)
+                self._warned_non_text = True
+        if extra_images:
+            image_notes.append(f"[额外返回了 {extra_images} 张图片，当前仅附加第 1 张用于视觉识别]")
+        if primary_image is not None and not any(part.strip() for part in chunks):
+            chunks.extend(image_notes)
+        elif extra_images:
+            chunks.extend(image_notes)
+        elif not chunks and invalid_image_note:
+            chunks.append(invalid_image_note)
+        # MCP server 是第三方代码：读文件、打印环境的输出里都可能带凭据。
+        # 与 bash / read / search / git / skill_tool 同一口径——工具结果在
+        # 进入上下文与会话记录之前先脱敏，缺这一条就是凭据外带的最后缺口。
+        text = redact_with_notice("\n".join(chunks))
+        is_error = bool(result.get("isError", False))
+        return Result(truncate(text), is_error, "mcp_error" if is_error else "ok", image=primary_image)
+
     async def close(self) -> None:
+        self.healthy = False
         if self.transport is not None:
             await self.transport.close()
 
@@ -419,8 +805,10 @@ class MCPClient:
 class MCPTool:
     requires_permission = True
 
-    def __init__(self, client: MCPClient, info: MCPToolInfo) -> None:
+    def __init__(self, client: MCPClient, info: MCPToolInfo, *, manager: MCPManager | None = None) -> None:
         self.client = client
+        self._manager = manager
+        self.config = client.config
         self.info = info
         self.name = f"mcp__{client.config.name}__{info.name}"
         self.description = info.description
@@ -432,6 +820,13 @@ class MCPTool:
             parsed = json.loads(args or "{}") if isinstance(args, str) else args
             if not isinstance(parsed, dict):
                 raise ValueError("MCP 工具参数必须是对象")
-            return await self.client.call_tool(self.info.name, parsed)
+            client = self.client
+            if self._manager is not None and not client.is_alive():
+                reconnected = await self._manager.ensure_connected(self.config.name, force=True)
+                if reconnected is None:
+                    reason = self._manager.errors.get(self.config.name) or "连接失败"
+                    return Result(f"MCP 服务 {self.config.name} 重连失败：{reason}", True, "mcp_error")
+                client = self.client = reconnected
+            return await client.call_tool(self.info.name, parsed)
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             return Result(str(exc), True, "invalid_arguments")

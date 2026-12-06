@@ -58,7 +58,7 @@ def resolve_context_window(explicit: int | None, model: str, protocol: str | Non
     return _DEFAULT_CONTEXT_WINDOW
 
 
-def _matches(pattern, lowered: str) -> bool:
+def _matches(pattern: str | re.Pattern[str], lowered: str) -> bool:
     if isinstance(pattern, re.Pattern):
         return pattern.search(lowered) is not None
     return pattern in lowered

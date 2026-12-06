@@ -125,6 +125,28 @@ def record_display_chars(message) -> int:
     return count
 
 
+# 结构性落屏成本（折算成字符当量）：一行消息、一张工具卡片、一块代码卡片、
+# 一张表格各自要建控件、排版、高亮，耗时与字数关系不大。实测 12 轮
+# 「工具调用 + 代码块 + 表格」的首屏只有约 5 万字符，却要在界面线程上画 1.5 s。
+# 只用于「首屏要不要放后台」的判断，不参与分页切点（两端分页口径不变）。
+_ROW_RENDER_COST = 500
+_TOOL_CARD_RENDER_COST = 2_000
+_CODE_CARD_RENDER_COST = 3_000
+_TABLE_RENDER_COST = 3_000
+_TABLE_RULE = re.compile(r"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$", re.M)
+
+
+def record_render_overhead(message) -> int:
+    """Structural render cost of one record that ``record_display_chars`` cannot see."""
+    text = message.content[:ASSISTANT_PREVIEW_CHARS + FENCE_OVERSHOOT_CHARS]
+    cost = _ROW_RENDER_COST + _TOOL_CARD_RENDER_COST * len(message.tool_uses)
+    if "```" in text or "~~~" in text:
+        cost += _CODE_CARD_RENDER_COST * (len(_fence_markers(text)) // 2)
+    if "|" in text:
+        cost += _TABLE_RENDER_COST * len(_TABLE_RULE.findall(text))
+    return cost
+
+
 def history_window_start(history, end: int, *, record_limit: int = HISTORY_PAGE_RECORDS,
                          char_limit: int = HISTORY_PAGE_CHARS) -> int:
     """Return the first index to replay so ``history[start:end]`` fits the budget.

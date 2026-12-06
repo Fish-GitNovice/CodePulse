@@ -29,7 +29,7 @@ class ReadDocumentImage(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         path = self.path(args['path'])
         def read(cancelled: Event) -> Result:
-            from ..document_images import document_image
+            from ..documents.document_images import document_image
             image, label = document_image(path, args.get('index', 1), cancelled, args.get('mode', 'page'))
             try:
                 output = BytesIO()
@@ -52,7 +52,7 @@ class ValidateFile(BaseTool):
     parameters = schema(['path'], path='待校验成果文件路径')
 
     async def _execute(self, args: dict[str, Any]) -> Result:
-        from ..document_validation import validate_file
+        from ..documents.document_validation import validate_file
         path = self.path(args['path'])
         report = await _background(lambda cancelled: validate_file(path, cancelled))
         from ..verification import file_verification

@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import subprocess
 import sys
@@ -108,7 +107,10 @@ async def has_worktree_changes(wt_path: str | Path, base_commit: str) -> bool:
         # 归档）与 `.codepulse/metrics/turns/` 的轮次遥测，不是子 Agent 留下的工作。
         # 不排除它们的话，哪怕子 Agent 一个字没改，
         # 跑完的 worktree 也永远"有未跟踪文件"，auto_cleanup 就从不清理了。
-        status = await run_git(wt_path, "status", "--porcelain", "--untracked-files=all", "-z", "--", ".")
+        status, ahead = await asyncio.gather(
+            run_git(wt_path, "status", "--porcelain", "--untracked-files=all", "-z", "--", "."),
+            run_git(wt_path, "rev-list", "--count", f"{base_commit}..HEAD"),
+        )
     except RuntimeError:
         return True
     # Ignore only untracked generated logs. Tracked files in those directories
@@ -116,10 +118,6 @@ async def has_worktree_changes(wt_path: str | Path, base_commit: str) -> bool:
     if any(entry and not (entry.startswith("?? .codepulse/sessions/") or
                           re.fullmatch(r'\?\? \.codepulse/metrics/turns/[0-9a-f]{64}\.json', entry))
            for entry in status.split('\0')):
-        return True
-    try:
-        ahead = await run_git(wt_path, "rev-list", "--count", f"{base_commit}..HEAD")
-    except RuntimeError:
         return True
     try:
         return int(ahead.strip() or "0") > 0

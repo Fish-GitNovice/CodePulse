@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
 import sys
 import threading
@@ -13,6 +14,7 @@ from urllib.parse import quote, urlsplit
 import uuid
 
 from .automation.browser import http_url
+from .tool.static_preview import PREVIEW_CSP
 from .ui_metrics import judge, measure, summarize
 from .ui_quality import RECEIPT_PREFIX
 
@@ -20,6 +22,13 @@ from .ui_quality import RECEIPT_PREFIX
 class _QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         return
+
+    def end_headers(self):
+        # Match static_preview's strict same-origin CSP so local HTML tests catch
+        # external CDN blocks immediately instead of passing only to break in preview.
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Security-Policy', PREVIEW_CSP)
+        super().end_headers()
 
 
 @contextmanager
@@ -51,15 +60,50 @@ def _serve_local_html(target: Path, root: Path | None = None):
 
 
 _CANVAS_FACTS = '''() => {
-    const canvas = document.querySelector('canvas');
-    if (!canvas) return null;
+    const canvases = Array.from(document.querySelectorAll('canvas'));
+    if (!canvases.length) return null;
+    const isVisible = el => {
+        const st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0;
+    };
+    let canvas = null, bestArea = -1;
+    for (const c of canvases) {
+        if (!isVisible(c)) continue;
+        const r = c.getBoundingClientRect();
+        const area = r.width * r.height;
+        if (area > bestArea) {
+            canvas = c;
+            bestArea = area;
+        }
+    }
+    if (!canvas) canvas = canvases[0];
+    const uniqueSelector = el => {
+        if (el.id && typeof CSS !== 'undefined' && CSS.escape) return '#' + CSS.escape(el.id);
+        if (canvases.length === 1) return 'canvas';
+        const parts = [];
+        for (let cur = el; cur && cur.nodeType === 1 && cur !== document.documentElement; cur = cur.parentElement) {
+            if (cur.id && typeof CSS !== 'undefined' && CSS.escape) {
+                parts.unshift('#' + CSS.escape(cur.id));
+                break;
+            }
+            const tag = cur.tagName.toLowerCase();
+            let idx = 1;
+            for (let sib = cur.previousElementSibling; sib; sib = sib.previousElementSibling) {
+                if (sib.tagName === cur.tagName) idx++;
+            }
+            parts.unshift(`${tag}:nth-of-type(${idx})`);
+        }
+        return parts.join(' > ') || 'canvas';
+    };
     const rect = canvas.getBoundingClientRect();
-    return {css_width: canvas.clientWidth, css_height: canvas.clientHeight,
+    return {selector: uniqueSelector(canvas),
+            css_width: canvas.clientWidth, css_height: canvas.clientHeight,
             buffer_width: canvas.width, buffer_height: canvas.height,
             device_pixel_ratio: window.devicePixelRatio || 1,
             rect_width: rect.width, rect_height: rect.height,
             viewport_width: innerWidth, viewport_height: innerHeight,
-            coverage: (rect.width * rect.height) / Math.max(1, innerWidth * innerHeight)};
+            coverage: (rect.width * rect.height) / Math.max(1, innerWidth * innerHeight),
+            invisible: !isVisible(canvas)};
 }'''
 
 
@@ -295,8 +339,45 @@ def _check_layout(page, selectors):
     }''', selectors)
 
 
+def _check_fullscreen_fill(page, selector, vw, vh):
+    return page.evaluate(r'''([sel, vw, vh]) => {
+        const el = document.querySelector(sel);
+        if (!el) return {ok: false, reason: `主画布 ${sel} 未找到`};
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) {
+            return {ok: false, reason: `主画布 ${sel} 不可见`};
+        }
+        const rect = el.getBoundingClientRect();
+        const docH = document.documentElement.scrollHeight;
+        if (rect.width < vw * 0.88 || (rect.height < vh * 0.88 && docH <= vh + 12)) {
+            return {
+                ok: false,
+                reason: `${sel} 未随视口铺满（渲染 ${Math.round(rect.width)}×${Math.round(rect.height)}px，视口 ${vw}×${vh}px）`,
+            };
+        }
+        return {ok: true, reason: ''};
+    }''', [selector, vw, vh])
+
+
+def _format_browser_errors(errors: list[str], blocked_external: list[str]) -> str:
+    summary = '\n'.join(errors)[:1600]
+    has_csp = any('Content Security Policy' in err or 'Refused to load' in err for err in errors)
+    if blocked_external or has_csp:
+        samples = '、'.join(dict.fromkeys(blocked_external[:3]))
+        hint = '检测到外链 CDN 资源被本地预览同源策略(CSP)拦截或离线加载失败'
+        if samples:
+            hint += f'（{samples}）'
+        hint += '；请改用同目录本地库文件（如 ./vendor/three.min.js）或内联自包含代码，避免依赖外网 CDN。'
+        return f'{hint}\n{summary}'.strip()
+    return summary
+
+
 def run_plan(url, plan, output):
-    from playwright.sync_api import expect, sync_playwright
+    try:
+        from playwright.sync_api import expect, sync_playwright
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    except ImportError as exc:
+        raise RuntimeError('需要安装可选依赖 codepulse[browser]（pip install "codepulse[browser]"）以运行前端 UI 验收') from exc
 
     url = http_url(url)
     if urlsplit(url).hostname not in {'localhost', '127.0.0.1', '::1'}:
@@ -310,9 +391,22 @@ def run_plan(url, plan, output):
     if (not isinstance(regions, list) or len(regions) > 8
             or any(not isinstance(s, str) or not s.strip() for s in regions)):
         raise ValueError('screenshot_selectors 必须为最多 8 个区域选择器')
+    offline = plan.get('offline', False)
+    if not isinstance(offline, bool):
+        raise ValueError('offline 必须是布尔值')
+    resize_check = plan.get('resize_check', True)
+    if not isinstance(resize_check, bool):
+        raise ValueError('resize_check 必须是布尔值')
+    ready_expr = plan.get('ready_expression')
+    if ready_expr is not None and (not isinstance(ready_expr, str) or not ready_expr.strip()):
+        raise ValueError('ready_expression 必须是非空 JS 表达式字符串')
+    ready_timeout = plan.get('ready_timeout_ms', 8000)
+    if type(ready_timeout) is not int or not 100 <= ready_timeout <= 20000:
+        raise ValueError('ready_timeout_ms 应为 100-20000 之间的整数')
     output = Path(output).resolve() / uuid.uuid4().hex[:12]
     output.mkdir(parents=True, exist_ok=False)
     report = {'url': url, 'viewports': []}
+    fullscreen_desktop_selector = None
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
@@ -321,16 +415,39 @@ def run_plan(url, plan, output):
                 if not isinstance(steps, list) or not 1 <= len(steps) <= 60:
                     raise ValueError('每个视口需要 1-60 个操作/断言步骤')
                 context = browser.new_context(viewport={'width': width, 'height': height})
+                if offline:
+                    def _offline_route(route):
+                        req_url = route.request.url or ''
+                        if req_url.startswith(('data:', 'blob:', 'about:')):
+                            route.continue_()
+                            return
+                        host = urlsplit(req_url).hostname
+                        if host in {'localhost', '127.0.0.1', '::1'}:
+                            route.continue_()
+                        else:
+                            route.abort('internetdisconnected')
+
+                    context.route('**/*', _offline_route)
                 try:
                     page = context.new_page()
                     page.set_default_timeout(5000)
-                    errors = []
+                    errors, blocked_external = [], []
                     page.on('pageerror', lambda error: errors.append(str(error)))
                     page.on('console', lambda message: errors.append(message.text)
                             if message.type == 'error' and not message.location.get('url', '').endswith('/favicon.ico') else None)
+
+                    def _on_request_failed(request):
+                        req_url = request.url or ''
+                        host = urlsplit(req_url).hostname
+                        if req_url.startswith(('http://', 'https://')) and host not in {'localhost', '127.0.0.1', '::1'}:
+                            blocked_external.append(req_url)
+
+                    page.on('requestfailed', _on_request_failed)
                     response = page.goto(url, wait_until='domcontentloaded', timeout=15000)
                     if response is None or response.status >= 400:
                         raise AssertionError('页面加载失败')
+                    if ready_expr:
+                        page.wait_for_function(ready_expr, timeout=ready_timeout)
                     captures = []
 
                     def capture(name, kind, selector=None):
@@ -342,8 +459,29 @@ def run_plan(url, plan, output):
                             dimensions = page.evaluate('({width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight})')
                             if dimensions['width'] * dimensions['height'] > 40_000_000:
                                 raise ValueError('整页截图超过 4000 万像素，请拆分页面或使用分区域验收')
-                        target.screenshot(path=str(shot), animations='disabled', scale='css',
-                                          **({'full_page': True} if kind == 'full_page' else {}))
+                        if kind == 'full_page':
+                            target.screenshot(path=str(shot), animations='disabled', scale='css', timeout=15000,
+                                              **({'full_page': True}))
+                        else:
+                            try:
+                                target.screenshot(path=str(shot), animations='disabled', scale='css', timeout=15000)
+                            except PlaywrightTimeoutError:
+                                # 动画页面里元素每帧都在动，element screenshot 会一直等
+                                # "元素稳定"直到超时——这正是模型在角色/动画任务上宁可
+                                # 只看整屏的隐性原因。退化为视口裁剪：不等稳定，按当帧
+                                # 包围盒直接裁，保证特写永远拿得到。
+                                box = target.bounding_box()
+                                if box is None:
+                                    raise
+                                vw, vh = width, height
+                                clip_x = max(0.0, box['x'])
+                                clip_y = max(0.0, box['y'])
+                                clip_w = min(box['width'], vw - clip_x)
+                                clip_h = min(box['height'], vh - clip_y)
+                                if clip_w <= 0 or clip_h <= 0:
+                                    raise
+                                page.screenshot(path=str(shot), animations='disabled', scale='css',
+                                                clip={'x': clip_x, 'y': clip_y, 'width': clip_w, 'height': clip_h})
                         captures.append({'name': name, 'kind': kind, 'path': str(shot),
                                          **({'selector': selector} if selector else {})})
 
@@ -383,6 +521,14 @@ def run_plan(url, plan, output):
                             if type(ms) is not int or not 0 <= ms <= 5000:
                                 raise ValueError('等待时间 ms 应为 0-5000 之间的整数')
                             page.wait_for_timeout(ms)
+                        elif action == 'wait_for':
+                            expr = step.get('expression')
+                            if not isinstance(expr, str) or not expr.strip():
+                                raise ValueError('wait_for 步骤需要非空 expression 脚本')
+                            timeout_ms = step.get('timeout_ms', 8000)
+                            if type(timeout_ms) is not int or not 100 <= timeout_ms <= 20000:
+                                raise ValueError('wait_for timeout_ms 应为 100-20000 之间的整数')
+                            page.wait_for_function(expr, timeout=timeout_ms)
                         elif action == 'eval':
                             expr = step.get('expression')
                             if not isinstance(expr, str) or not expr.strip():
@@ -412,23 +558,35 @@ def run_plan(url, plan, output):
                     # 内联小 canvas（图表、图标）不自动上画质口径。plan 写 "visual": true/false 可显式开关。
                     facts = canvas_facts(page)
                     v_facts = vector_facts(page)
-                    if not regions:
-                        auto_selector = (
-                            v_facts['selector'] if (v_facts and (not facts or (v_facts.get('coverage') or 0) >= (facts.get('coverage') or 0)))
-                            else ('canvas' if facts else None)
-                        )
-                        if auto_selector:
-                            try:
-                                capture('主图形区域', 'region', auto_selector)
-                                page.evaluate('window.scrollTo({top: 0, left: 0, behavior: "instant"})')
-                            except Exception:
-                                pass
                     wants_visual = plan.get('visual')
                     if wants_visual is None:
                         cov = (facts.get('coverage') or 0) if facts else 0
                         full_width = bool(facts) and (facts.get('rect_width') or 0) >= (facts.get('viewport_width') or 1) * 0.85
                         vec_art = bool(v_facts) and (v_facts.get('coverage') or 0) >= 0.12 and (v_facts.get('primitive_count') or 0) >= 4
                         wants_visual = (bool(facts) and (cov >= 0.4 or (full_width and cov >= 0.25))) or vec_art
+                    auto_selector = None
+                    target_coverage = 0.0
+                    if wants_visual:
+                        auto_selector = (
+                            v_facts['selector'] if (v_facts and (not facts or (v_facts.get('coverage') or 0) >= (facts.get('coverage') or 0)))
+                            else (facts.get('selector') or 'canvas' if facts else None)
+                        )
+                        target_facts = v_facts if (v_facts and auto_selector == v_facts.get('selector')) else facts
+                        target_coverage = float((target_facts.get('coverage') or 0) if target_facts else 0)
+                        visible_box = bool(
+                            target_facts
+                            and (target_facts.get('rect_width', target_facts.get('css_width', 0)) or 0) > 0
+                            and (target_facts.get('rect_height', target_facts.get('css_height', 0)) or 0) > 0
+                            and not target_facts.get('invisible')
+                        )
+                        if auto_selector and auto_selector not in regions and visible_box and target_coverage < 0.92:
+                            try:
+                                capture('主图形区域', 'region', auto_selector)
+                                page.evaluate('window.scrollTo({top: 0, left: 0, behavior: "instant"})')
+                            except Exception:
+                                logging.getLogger(__name__).debug("自动截取主图形区域失败", exc_info=True)
+                    if errors:
+                        raise AssertionError('浏览器运行错误：' + _format_browser_errors(errors, blocked_external))
                     # 纯展示的 canvas 或 SVG 场景没有两处可交互，画面指标可以顶替交互断言。
                     if len(checks) < 2 and not (wants_visual and (facts or v_facts)):
                         raise ValueError('每个视口至少验证两条真实交互路径')
@@ -437,19 +595,23 @@ def run_plan(url, plan, output):
                         detail = layout.get('reason') if isinstance(layout, dict) and layout.get('reason') else '横向溢出或 canvas/指定元素被裁切'
                         raise AssertionError(f'{width}px 视口布局失败：{detail}')
                     checks.append({'name': '页面及 canvas/指定元素未横向裁切', 'kind': 'layout', 'passed': True})
-                    if errors:
-                        raise AssertionError('浏览器运行错误：' + '\n'.join(errors)[:2000])
                     shot = output / f'{width}x{height}.png'
-                    page.screenshot(path=str(shot))
+                    page.screenshot(path=str(shot), animations='disabled', scale='css', timeout=15000)
                     if wants_visual:
                         metrics = measure(shot)
                         if facts:
                             metrics['canvas'] = facts
                         if v_facts:
                             metrics['vector'] = v_facts
-                        artwork_cap = next((c for c in captures if c.get('name') == '主图形区域'), None)
-                        if artwork_cap is not None:
-                            reg = measure(artwork_cap['path'])
+                        artwork_cap = next(
+                            (c for c in captures if c.get('name') == '主图形区域'
+                             or (auto_selector and c.get('selector') == auto_selector)),
+                            None,
+                        )
+                        reg = measure(artwork_cap['path']) if artwork_cap is not None else (
+                            metrics if target_coverage >= 0.92 else None
+                        )
+                        if reg is not None:
                             metrics['artwork_region'] = {
                                 k: reg[k] for k in ('contrast', 'dark_ratio', 'bright_ratio', 'saturation', 'sharpness')
                             }
@@ -459,9 +621,39 @@ def run_plan(url, plan, output):
                                        'failures': verdict['failures'], 'warnings': verdict['warnings']})
                         if not verdict['passed']:
                             raise AssertionError('画面指标未达标：' + '；'.join(verdict['failures']))
+                    if key == 'steps' and wants_visual and auto_selector and target_coverage >= 0.80:
+                        if page.evaluate('document.documentElement.scrollHeight') <= height + 12:
+                            fullscreen_desktop_selector = auto_selector
+                    elif key == 'mobile_steps' and resize_check:
+                        probe_selector = fullscreen_desktop_selector or (
+                            auto_selector if (wants_visual and auto_selector and target_coverage >= 0.80
+                                              and page.evaluate('document.documentElement.scrollHeight') <= height + 12)
+                            else None
+                        )
+                        if probe_selector:
+                            if fullscreen_desktop_selector:
+                                narrow_fill = _check_fullscreen_fill(page, probe_selector, width, height)
+                                if not narrow_fill.get('ok'):
+                                    raise AssertionError(
+                                        f'窄屏 {width}×{height} 铺满失败：{narrow_fill.get("reason")}；'
+                                        '全屏 SVG/Canvas 需按视口自适应尺寸/viewBox，不可只铺上半屏'
+                                    )
+                            page.set_viewport_size({'width': 540, 'height': 1200})
+                            page.wait_for_timeout(180)
+                            resized_layout = _check_layout(page, selectors)
+                            if not (resized_layout.get('ok') if isinstance(resized_layout, dict) else resized_layout):
+                                detail = resized_layout.get('reason') if isinstance(resized_layout, dict) else '横向溢出'
+                                raise AssertionError(f'动态拉高视口(540×1200)布局失败：{detail}')
+                            resized_fill = _check_fullscreen_fill(page, probe_selector, 540, 1200)
+                            if not resized_fill.get('ok'):
+                                raise AssertionError(
+                                    f'动态拉高视口(540×1200)铺满失败：{resized_fill.get("reason")}；'
+                                    '请使用 100vw×100dvh 配合 resize/ResizeObserver 实时更新尺寸与 viewBox'
+                                )
+                            checks.append({'name': '动态拉高视口后主画布仍完整铺满', 'kind': 'layout', 'passed': True})
                     report['viewports'].append({'width': width, 'height': height,
                                                 'screenshot': str(shot), 'screenshots': captures, 'checks': checks})
-                except Exception:
+                except Exception as exc:
                     # A failed check is evidence to fix, not a reason to hide
                     # the screen that caused it. Never emit a passing receipt.
                     if 'page' in locals() and not page.is_closed():
@@ -470,7 +662,13 @@ def run_plan(url, plan, output):
                             page.screenshot(path=str(failure), timeout=3000)
                             print(f'UI_TEST_SCREENSHOT={failure}', file=sys.stderr)
                         except Exception:
-                            pass
+                            logging.getLogger(__name__).debug("保存失败现场截图失败", exc_info=True)
+                    if blocked_external and 'Timeout' in type(exc).__name__:
+                        raise AssertionError('浏览器等待超时：' + _format_browser_errors(errors, blocked_external)) from exc
+                    if key == 'mobile_steps' and 'mobile_steps' not in plan and 'Timeout' in type(exc).__name__:
+                        raise AssertionError(
+                            f'390px 窄屏沿用桌面 steps 时操作超时（可能命中了窄屏隐藏控件）；请为窄屏提供独立的 mobile_steps。原始错误：{exc}'
+                        ) from exc
                     raise
                 finally:
                     context.close()

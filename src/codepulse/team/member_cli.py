@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import asdict, replace
+import logging
+from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
 
@@ -129,7 +130,7 @@ async def run(args):
                     if asyncio.iscoroutine(result):
                         await result
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("关闭队员模型客户端失败", exc_info=True)
 
 
 def main(argv):

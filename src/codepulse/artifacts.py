@@ -138,28 +138,36 @@ def history_artifact_entries(history, root):
     还原卡片），工作台只要路径。
     """
     calls, entries = {}, {}
+    artifact_names = ARTIFACT_TOOLS | {'validate_file', 'verify_task'}
+    resolved_root = None
     for message in history:
         for call in message.tool_uses:
-            calls[call.tool_use_id] = call
+            if canonical_tool_name(call.name) in artifact_names:
+                calls[call.tool_use_id] = call
+        if not calls:
+            continue
         for result in message.tool_results:
             call = calls.get(result.tool_use_id)
-            if call is None or canonical_tool_name(call.name) not in ARTIFACT_TOOLS | {'validate_file', 'verify_task'}:
+            if call is None:
                 continue
+            if resolved_root is None:
+                resolved_root = Path(root).resolve()
             content, failed = result.content, result.is_error
-            try:
-                envelope = json.loads(content)
-                if isinstance(envelope, dict) and 'content' in envelope:
-                    content = envelope['content']
-                    failed = failed or envelope.get('is_error', False)
-            except (TypeError, ValueError):
-                pass
-            updates = validation_updates(call.name, call.input, content, root)
+            if isinstance(content, str) and content.lstrip().startswith('{'):
+                try:
+                    envelope = json.loads(content)
+                    if isinstance(envelope, dict) and 'content' in envelope:
+                        content = envelope['content']
+                        failed = failed or envelope.get('is_error', False)
+                except (TypeError, ValueError):
+                    pass
+            updates = validation_updates(call.name, call.input, content, resolved_root)
             for path, note in updates:
                 if path in entries:
                     entries[path] = note
             if updates:
                 continue
-            path = artifact_path(call.name, call.input, content, failed, root)
+            path = artifact_path(call.name, call.input, content, failed, resolved_root)
             if path is not None:
                 entries[path] = verification_note(content)
     return list(entries.items())

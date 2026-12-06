@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -131,6 +132,8 @@ class Conversation:
     # 不必为构成弹层再解析一遍正文与工具参数。投影消息的拆分也算出来（同一遍历）。
     _unit_by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = field(default_factory=dict, repr=False, compare=False)
     _extra_unit_by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = field(default_factory=dict, repr=False, compare=False)
+    _breakdown_cache: tuple[int, int, int, tuple[int, int, int, int]] | None = field(default=None, repr=False, compare=False)
+    _feature_cache: tuple[int, int, int, tuple[str, ...], bool] | None = field(default=None, repr=False, compare=False)
     # 本会话累计实测用量 `(输入, 输出, 缓存读, 缓存写)`，随档案落盘。
     # 上下文卡片底部的「缓存复用 / 非缓存输入」只有服务端上报才有，本地算不出来：
     # 以前它只活在窗口内存里，重开一个旧会话就归零，卡片会少掉整块缓存区。
@@ -142,6 +145,9 @@ class Conversation:
     #: 上下文卡片标题右侧的「已压缩 N 次」读它；自动与手动压缩都计数，
     #: 压缩失败、或压缩结果没变小而放弃的不算。随会话旁挂统计落盘。
     compactions: int = field(default=0, repr=False, compare=False)
+    #: 单调递增的历史版本号：用于 L4 压缩提交前的并发变更检测。
+    version: int = field(default=0, repr=False, compare=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
     @classmethod
     def from_messages(cls, messages: list[Message], on_append=None, on_replace=None) -> "Conversation":
@@ -167,12 +173,46 @@ class Conversation:
             message.created_at = time.time()
         # Persist before publishing the message to the in-memory history.
         self._notify(self.on_append, message)
-        if self._units_list == id(self.history) and self._units_count == len(self.history):
-            msg_units, breakdown = _message_units_detailed(message)
-            self._units += msg_units
-            self._units_count += 1
-            self._unit_by_id[id(message)] = (message, msg_units, breakdown)
-        self.history.append(message)
+        with self._lock:
+            if self._units_list == id(self.history) and self._units_count == len(self.history):
+                msg_units, breakdown = _message_units_detailed(message)
+                self._units += msg_units
+                self._units_count += 1
+                self._unit_by_id[id(message)] = (message, msg_units, breakdown)
+                if self._breakdown_cache is not None and self._breakdown_cache[0] == id(self.history) and self._breakdown_cache[1] == len(self.history) and self._breakdown_cache[2] == self.version:
+                    prev_b = self._breakdown_cache[3]
+                    new_b = (
+                        prev_b[0] + breakdown[0],
+                        prev_b[1] + breakdown[1],
+                        prev_b[2] + breakdown[2],
+                        prev_b[3] + breakdown[3],
+                    )
+                else:
+                    new_b = None
+            else:
+                new_b = None
+            prev_feat = self._feature_cache
+            if prev_feat is not None and prev_feat[0] == id(self.history) and prev_feat[1] == len(self.history) and prev_feat[2] == self.version:
+                names = list(prev_feat[3])
+                seen = set(names)
+                for call in message.tool_uses:
+                    if call.name and call.name not in seen:
+                        seen.add(call.name)
+                        names.append(call.name)
+                has_img = prev_feat[4] or any(getattr(r, "image", None) is not None for r in message.tool_results)
+                feat_update: tuple[tuple[str, ...], bool] | None = (tuple(names), has_img)
+            else:
+                feat_update = None
+            self.history.append(message)
+            self.version += 1
+            if new_b is not None:
+                self._breakdown_cache = (id(self.history), len(self.history), self.version, new_b)
+            else:
+                self._breakdown_cache = None
+            if feat_update is not None:
+                self._feature_cache = (id(self.history), len(self.history), self.version, feat_update[0], feat_update[1])
+            else:
+                self._feature_cache = None
 
     def units(self) -> int:
         """全历史的估算单位总量；一次全量扫描后随 append 增量维护。
@@ -185,15 +225,81 @@ class Conversation:
         if self._units_list != id(history) or self._units_count != len(history):
             by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
             total = 0
+            b0 = b1 = b2 = b3 = 0
             for m in history:
                 u, breakdown = _message_units_detailed(m)
                 total += u
+                b0 += breakdown[0]
+                b1 += breakdown[1]
+                b2 += breakdown[2]
+                b3 += breakdown[3]
                 by_id[id(m)] = (m, u, breakdown)
             self._units = total
             self._unit_by_id = by_id
             self._units_list = id(history)
             self._units_count = len(history)
+            self._breakdown_cache = (id(history), len(history), self.version, (b0, b1, b2, b3))
         return self._units
+
+    def _hydrate_unit_cache(self, entries: list[tuple[int, tuple[int, int, int, int]]]) -> bool:
+        """Restore precomputed per-message unit estimates loaded from disk cache."""
+        history = self.history
+        if len(entries) != len(history):
+            return False
+        by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
+        total = 0
+        b0 = b1 = b2 = b3 = 0
+        for m, (u, breakdown) in zip(history, entries):
+            total += u
+            b0 += breakdown[0]
+            b1 += breakdown[1]
+            b2 += breakdown[2]
+            b3 += breakdown[3]
+            by_id[id(m)] = (m, u, breakdown)
+        self._units = total
+        self._unit_by_id = by_id
+        self._units_list = id(history)
+        self._units_count = len(history)
+        self._breakdown_cache = (id(history), len(history), self.version, (b0, b1, b2, b3))
+        return True
+
+    def _export_unit_cache(self) -> list[list[int]] | None:
+        """Export compact per-message unit & breakdown entries when cache matches current history."""
+        history = self.history
+        if self._units_list != id(history) or self._units_count != len(history):
+            return None
+        out: list[list[int]] = []
+        by_id = self._unit_by_id
+        for m in history:
+            entry = by_id.get(id(m))
+            if entry is None or entry[0] is not m:
+                return None
+            u, (b0, b1, b2, b3) = entry[1], entry[2]
+            out.append([u, b0, b1, b2, b3])
+        return out
+
+    def _history_features(self) -> tuple[tuple[str, ...], bool]:
+        """Cached `(tool_names_in_order, has_tool_result_images)` across current history."""
+        history = self.history
+        cached = self._feature_cache
+        if cached is not None and cached[0] == id(history) and cached[1] == len(history) and cached[2] == self.version:
+            return cached[3], cached[4]
+        names: list[str] = []
+        seen: set[str] = set()
+        has_img = False
+        for m in history:
+            for call in m.tool_uses:
+                if call.name and call.name not in seen:
+                    seen.add(call.name)
+                    names.append(call.name)
+            if not has_img and m.tool_results:
+                for res in m.tool_results:
+                    if getattr(res, "image", None) is not None:
+                        has_img = True
+                        break
+        result_names = tuple(names)
+        self._feature_cache = (id(history), len(history), self.version, result_names, has_img)
+        return result_names, has_img
 
     def unit_breakdown(self) -> tuple[int, int, int, int]:
         """全历史的四类估算单位 `(text, thinking, tool, attach)`，口径同 units()。
@@ -205,6 +311,9 @@ class Conversation:
         history = self.history
         if self._units_list != id(history) or self._units_count != len(history):
             self.units()
+        cached = self._breakdown_cache
+        if cached is not None and cached[0] == id(history) and cached[1] == len(history) and cached[2] == self.version:
+            return cached[3]
         text = thinking = tool = attach = 0
         for m in history:
             entry = self._unit_by_id.get(id(m))
@@ -217,7 +326,9 @@ class Conversation:
             thinking += b_thinking
             tool += b_tool
             attach += b_attach
-        return text, thinking, tool, attach
+        result = (text, thinking, tool, attach)
+        self._breakdown_cache = (id(history), len(history), self.version, result)
+        return result
 
     def _sum_units(self, messages: list[Message]) -> int:
         """按消息对象身份复用增量缓存，避免投影列表（大部分消息与历史共享）每轮全量重算。"""
@@ -236,8 +347,8 @@ class Conversation:
                 total += cached[1]
                 continue
             u, breakdown = _message_units_detailed(m)
-            if len(extra) >= 512:
-                extra.clear()
+            while len(extra) >= 1024:
+                extra.pop(next(iter(extra)))
             extra[key] = (m, u, breakdown)
             total += u
         return total
@@ -319,45 +430,67 @@ class Conversation:
 
     def messages(self) -> list[Message]:
         """返回列表浅拷贝；块仍共享，改写请求必须先深拷贝。"""
-        return list(self.history)
+        with self._lock:
+            return list(self.history)
 
     def replace_messages(self, messages: list[Message]) -> None:
         """用压缩后的历史替换当前历史，并清空旧 usage 锚点。"""
-        self._notify(self.on_replace, messages)
-        self.history = deepcopy(messages)
-        # 换上一份新历史时增量计数必然失效，于是**下一次**读用量会重扫一遍全历史。
-        # 而这"下一次"通常就是压缩刚结束时上下文环在 GUI 线程上刷新那一次——压缩
-        # 恰好只在上下文快满时发生，正是最不该额外卡一下的时刻。就地称一遍：
-        # 调用方（压缩、删掉最后一轮）本来就不是绘制路径，代价也从那条路径上消失了。
-        by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
-        total = 0
-        for m in self.history:
-            u, breakdown = _message_units_detailed(m)
-            total += u
-            by_id[id(m)] = (m, u, breakdown)
-        self._units = total
-        self._unit_by_id = by_id
-        self._units_list = id(self.history)
-        self._units_count = len(self.history)
-        self._anchor_input_tokens = None
-        self._anchor_units = 0
-        self._anchor_overhead_tokens = 0
+        with self._lock:
+            self._notify(self.on_replace, messages)
+            self.history = deepcopy(messages)
+            # 换上一份新历史时增量计数必然失效，于是**下一次**读用量会重扫一遍全历史。
+            # 而这"下一次"通常就是压缩刚结束时上下文环在 GUI 线程上刷新那一次——压缩
+            # 恰好只在上下文快满时发生，正是最不该额外卡一下的时刻。就地称一遍：
+            # 调用方（压缩、删掉最后一轮）本来就不是绘制路径，代价也从那条路径上消失了。
+            by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
+            total = 0
+            b0 = b1 = b2 = b3 = 0
+            for m in self.history:
+                u, breakdown = _message_units_detailed(m)
+                total += u
+                b0 += breakdown[0]
+                b1 += breakdown[1]
+                b2 += breakdown[2]
+                b3 += breakdown[3]
+                by_id[id(m)] = (m, u, breakdown)
+            self._units = total
+            self._unit_by_id = by_id
+            self._units_list = id(self.history)
+            self._units_count = len(self.history)
+            self._anchor_input_tokens = None
+            self._anchor_units = 0
+            self._anchor_overhead_tokens = 0
+            self.version += 1
+            self._breakdown_cache = (id(self.history), len(self.history), self.version, (b0, b1, b2, b3))
+            self._feature_cache = None
+
+    def compare_and_replace(self, messages: list[Message], *, expected_version: int) -> bool:
+        """仅当版本号未变化时原子替换历史，防止压缩期间并发新增消息被覆盖。"""
+        with self._lock:
+            if self.version != expected_version:
+                return False
+            self.replace_messages(messages)
+            return True
 
     def patch_message(self, index: int, **changes) -> None:
         """原地替换单条消息字段（如末尾状态/验收摘要），保留其余前缀对象标识与缓存。"""
         from dataclasses import replace
 
-        old = self.history[index]
-        new = replace(old, **changes)
-        patched = list(self.history)
-        patched[index] = new
-        self._notify(self.on_replace, patched)
-        was_warm = self._units_list == id(self.history) and self._units_count == len(self.history)
-        self.history[index] = new
-        old_entry = self._unit_by_id.pop(id(old), None)
-        if was_warm and old_entry is not None and old_entry[0] is old:
-            new_u, new_breakdown = _message_units_detailed(new)
-            self._unit_by_id[id(new)] = (new, new_u, new_breakdown)
-            self._units += new_u - old_entry[1]
-        else:
-            self._units_list = 0
+        with self._lock:
+            old = self.history[index]
+            new = replace(old, **changes)
+            patched = list(self.history)
+            patched[index] = new
+            self._notify(self.on_replace, patched)
+            was_warm = self._units_list == id(self.history) and self._units_count == len(self.history)
+            self.history[index] = new
+            old_entry = self._unit_by_id.pop(id(old), None)
+            if was_warm and old_entry is not None and old_entry[0] is old:
+                new_u, new_breakdown = _message_units_detailed(new)
+                self._unit_by_id[id(new)] = (new, new_u, new_breakdown)
+                self._units += new_u - old_entry[1]
+            else:
+                self._units_list = 0
+            self.version += 1
+            self._breakdown_cache = None
+            self._feature_cache = None

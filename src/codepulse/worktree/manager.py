@@ -22,7 +22,6 @@ import os
 import re
 import secrets
 import shutil
-import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -266,22 +265,27 @@ class Manager:
                 worktree = self.active.get(unflat_slug(child.name))
                 if worktree is None or not worktree.head_commit or worktree.manual:
                     continue
-                if await has_worktree_changes(str(child), worktree.head_commit):
-                    continue
-                if await has_unpushed_commits(str(child)):
+                has_changes, has_unpushed = await asyncio.gather(
+                    has_worktree_changes(str(child), worktree.head_commit),
+                    has_unpushed_commits(str(child)),
+                )
+                if has_changes or has_unpushed:
                     continue
                 try:
-                    await self._remove_path(child, f"{BRANCH_PREFIX}{child.name}")
+                    await self._remove_path(child, f"{BRANCH_PREFIX}{child.name}", prune=False)
                 except RuntimeError as exc:
                     warn(f"sweep {child.name}: {exc}")
                     continue
                 self.active.pop(unflat_slug(child.name), None)
                 removed.append(child.name)
+            if removed:
+                with contextlib.suppress(RuntimeError):
+                    await run_git(self.repo_root, "worktree", "prune")
             return removed
 
     # ── 内部 ──────────────────────────────────────────────────
 
-    async def _remove_path(self, path: Path, branch: str) -> None:
+    async def _remove_path(self, path: Path, branch: str, *, prune: bool = True) -> None:
         """底层删除：git worktree remove + 分支删除 + prune 兜底。"""
         try:
             await run_git(self.repo_root, "worktree", "remove", "--force", str(path))
@@ -296,8 +300,9 @@ class Manager:
                 await run_git(self.repo_root, "branch", "-D", branch)
             except RuntimeError as exc:
                 warn(f"branch -D {branch}: {exc}")
-        with contextlib.suppress(RuntimeError):
-            await run_git(self.repo_root, "worktree", "prune")
+        if prune:
+            with contextlib.suppress(RuntimeError):
+                await run_git(self.repo_root, "worktree", "prune")
         (self.metadata_dir / f"{path.name}.json").unlink(missing_ok=True)
 
     async def _git_or_empty(self, *args: str) -> str:

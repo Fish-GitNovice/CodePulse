@@ -19,7 +19,7 @@ from ..llm.errors import NetworkError, RateLimitError
 from ..request_trace import TurnTrace
 
 
-REVIEW_TIMEOUT = 6.0
+REVIEW_TIMEOUT = 2.5
 MAX_DRAFT_CHARS = 12000
 MAX_CONTEXT_CHARS = 6000
 TAIL_CHARS = 384
@@ -27,8 +27,10 @@ TAIL_CHARS = 384
 # reviewer and apply_suffix still decide whether anything may be removed.
 TAIL_RISK = re.compile(
     r'(?:有|如果|若|如|还|你).{0,16}(?:需要|想|希望)|随时|直接说|告诉我|包在我'
-    r'|我(?:可以|能|会|来|帮)|交给我|我是\s*CodePulse|能帮你|欢迎'
-    r'|let me know|feel free|happy to help|if you|i can|would you like|anything else',
+    r'|(?:我|随时)?(?:可以|能|会|来)(?:继续|随时)?帮|我(?:来|可以)为你|交给我|我是\s*CodePulse|能帮你|欢迎'
+    r'|let me know|feel free|happy to help'
+    r"|if you (?:need|want|have|would like|'d like)"
+    r'|i can (?:help|assist)|would you like|anything else',
     re.IGNORECASE,
 )
 PROTECTED_TEXT = re.compile(
@@ -100,6 +102,89 @@ def needs_review(draft: str) -> bool:
     return bool(TAIL_RISK.search(_unprotected_text(draft)[-TAIL_CHARS:]))
 
 
+_SCAN_CACHE: tuple[str, int, str, int, str] | None = None
+
+
+def _is_closed_match(text: str) -> tuple[bool, str]:
+    if text.startswith('```'):
+        return (len(text) >= 6 and text.endswith('```')), '```'
+    if text.startswith('~~~'):
+        return (len(text) >= 6 and text.endswith('~~~')), '~~~'
+    if text.startswith('`'):
+        return (len(text) >= 2 and text.endswith('`')), '`'
+    if text.startswith('“'):
+        return text.endswith('”'), '”'
+    if text.startswith('「'):
+        return text.endswith('」'), '」'
+    if text.startswith('"'):
+        return (len(text) >= 2 and text.endswith('"')), '"'
+    return False, ''
+
+
+def _mask_slice(draft: str, scan_from: int, window_start: int) -> tuple[str, int, str]:
+    """Return masked text for draft[window_start:], next safe resume_pos, and unclosed closer."""
+    n = len(draft)
+    out: list[str] = []
+    pos = max(scan_from, window_start)
+    resume_pos = n
+    unclosed_closer = ''
+    last_closed_end = scan_from
+    for match in PROTECTED_TEXT.finditer(draft, scan_from):
+        ms, me = match.start(), match.end()
+        if me > pos:
+            s = max(ms, window_start)
+            if s > pos:
+                out.append(draft[pos:s])
+            out.append(' ' * (me - s))
+            pos = me
+        if me < n:
+            last_closed_end = me
+        else:
+            closed, closer = _is_closed_match(match.group(0))
+            if closed:
+                last_closed_end = me
+            else:
+                resume_pos = ms
+                unclosed_closer = closer
+    if pos < n:
+        out.append(draft[pos:n])
+    if not unclosed_closer:
+        line_start = draft.rfind('\n') + 1
+        resume_pos = max(last_closed_end, line_start)
+    return ''.join(out), resume_pos, unclosed_closer
+
+
+def _unprotected_tail(draft: str, visible: int) -> str:
+    """Equivalent to _unprotected_text(draft)[visible:], scanning incrementally when draft grows."""
+    global _SCAN_CACHE
+    if not any(ch in draft for ch in '`~"“「>'):
+        return draft[visible:]
+    n = len(draft)
+    cache = _SCAN_CACHE
+    if cache is not None:
+        prev_draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer = cache
+        if n >= len(prev_draft) and prev_win_start <= visible and draft.startswith(prev_draft):
+            if unclosed_closer and prev_resume <= visible:
+                search_from = max(prev_resume + (3 if len(unclosed_closer) == 3 else 1), len(prev_draft) - 2)
+                delta = draft[search_from:]
+                closed_now = unclosed_closer in delta or (unclosed_closer in {'`', '"'} and '\n' in delta)
+                if not closed_now:
+                    _SCAN_CACHE = (draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer)
+                    return ' ' * (n - visible)
+            if prev_resume >= visible:
+                prefix = prev_win_masked[visible - prev_win_start : prev_resume - prev_win_start]
+                suffix_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, prev_resume)
+                tail_masked = prefix + suffix_masked
+                _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
+                return tail_masked
+            tail_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, visible)
+            _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
+            return tail_masked
+    tail_masked, new_resume, new_closer = _mask_slice(draft, 0, visible)
+    _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
+    return tail_masked
+
+
 def review_visible_chars(draft: str) -> int:
     """Stream completed benign sentences; hold only a bounded possible suffix.
 
@@ -116,13 +201,16 @@ def review_visible_chars(draft: str) -> int:
     # 替换空格桥接命中；其余分支原文不命中则掩码后必然不命中，可直接跳过全文扫描。
     if not TAIL_RISK.search(draft, visible) and '我是' not in draft[visible:]:
         return boundaries[-1].end()
-    text = _unprotected_text(draft)
-    start = visible
+    tail_text = _unprotected_tail(draft, visible)
+    start = 0
     for boundary in boundaries:
-        if TAIL_RISK.search(text[start:boundary.end()]):
+        if TAIL_RISK.search(tail_text[start:boundary.end() - visible]):
             break
-        visible = start = boundary.end()
-    return visible
+        visible_end = boundary.end()
+        start = visible_end - visible
+    else:
+        return boundaries[-1].end()
+    return visible + start
 
 
 def apply_suffix(draft: str, suffix: str, user_text: str, *, latest_user: str | None = None) -> str | None:

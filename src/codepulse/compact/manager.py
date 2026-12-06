@@ -8,12 +8,14 @@ import secrets
 import time
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from ..conversation import Conversation
 from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallStart, ToolCallComplete, stream_request
 from ..llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
 from ..llm.validator import DEFAULT_CONTEXT_WINDOW
+from ..mutations import atomic_write, win_long_path
 from .const import (
     RECENT_MESSAGE_MINIMUM,
     RECENT_TOKEN_MINIMUM,
@@ -25,17 +27,33 @@ from .const import (
     SUMMARY_TIMEOUT,
     SUMMARY_TOOL_SNIPPET_CHARS,
 )
-from .layer1 import offload_and_snip
+from .layer1 import deduplicate_results, offload_and_snip
 from .images import archive_images
 from .budget import compaction_threshold, input_limit, safety_margin
 from .recovery import build_recovery_attachment
 from .state import SessionRuntime
 from .summary_prompt import SUMMARY_SYSTEM_PROMPT
-from .token import message_chars, message_units, text_units
+from .token import count_tokens_with_fallback, message_chars, message_units, request_overhead
 
 
 class ContextCompactionError(RuntimeError):
     """Summary generation failed; the original conversation is retained."""
+
+
+class HistoryConflictError(RuntimeError):
+    """Conversation history changed during compaction; commit aborted safely."""
+
+
+def _is_transient_compaction_error(exc: BaseException) -> bool:
+    """网络错误、限流、超时与历史版本冲突不计入确定性失败熔断。"""
+    visited: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, (RateLimitError, NetworkError, UpstreamError, TimeoutError, HistoryConflictError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 @dataclass(frozen=True)
@@ -45,6 +63,130 @@ class CompactEvent:
     before: int = 0
     after: int = 0
     error: str = ""
+
+
+def _split_preserves_tool_pairs(source: list[Message], prefix: list[Message], kept: list[Message]) -> bool:
+    """确保切分不会在配对的 tool_use 与 tool_result 之间断开。"""
+    source_uses = {u.tool_use_id for m in source for u in m.tool_uses if u.tool_use_id}
+    source_results = {r.tool_use_id for m in source for r in m.tool_results if r.tool_use_id}
+    prefix_uses = {u.tool_use_id for m in prefix for u in m.tool_uses if u.tool_use_id}
+    prefix_results = {r.tool_use_id for m in prefix for r in m.tool_results if r.tool_use_id}
+    kept_uses = {u.tool_use_id for m in kept for u in m.tool_uses if u.tool_use_id}
+    kept_results = {r.tool_use_id for m in kept for r in m.tool_results if r.tool_use_id}
+    # Any result in kept whose use existed in source must keep its use in kept.
+    if (kept_results & source_uses) - kept_uses:
+        return False
+    # Any use in kept whose result existed in source must keep its result in kept.
+    if (kept_uses & source_results) - kept_results:
+        return False
+    # Any use in prefix whose result existed in source must keep its result in prefix.
+    if (prefix_uses & source_results) - prefix_results:
+        return False
+    return _validate_tool_pairs(kept) if _validate_tool_pairs(source) else True
+
+
+def _validate_tool_pairs(messages: list[Message]) -> bool:
+    """校验保留后的消息序列中工具调用与工具返回成对出现，无悬空或孤立节点。"""
+    pending: set[str] = set()
+    for msg in messages:
+        if msg.tool_results:
+            result_ids = {r.tool_use_id for r in msg.tool_results}
+            if not result_ids <= pending:
+                return False
+            pending -= result_ids
+        elif pending:
+            return False
+        if msg.tool_uses:
+            use_ids = [u.tool_use_id for u in msg.tool_uses if u.tool_use_id]
+            if len(use_ids) != len(set(use_ids)):
+                return False
+            pending.update(use_ids)
+    return not pending
+
+
+def _prefix_archive_refs(prefix: list[Message], limit: int = 8) -> list[str]:
+    """提取将被摘要前缀中出现过的 tool-results 归档路径，避免归档引用丢失。"""
+    refs: list[str] = []
+    seen: set[str] = set()
+    for msg in prefix:
+        for block in msg.tool_results:
+            candidate = block.archive_path
+            if not candidate and '<persisted-output>' in block.content:
+                for line in block.content.splitlines():
+                    if line.startswith('完整内容已保存到：'):
+                        candidate = line.split('完整内容已保存到：', 1)[1].strip()
+                        break
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                refs.append(candidate)
+                if len(refs) >= limit:
+                    return refs
+    return refs
+
+
+def _verify_summary_preserves_state(summary: str, prefix: list[Message], kept: list[Message]) -> str:
+    """检查摘要是否丢失前缀中的用户明确约束；缺失时返回诊断说明。"""
+    from ..agent.spec_check import extract_constraints
+
+    prefix_user_texts = [
+        m.content for m in prefix
+        if m.role == 'user' and not m.tool_results and not _is_summary_message(m) and m.content.strip()
+    ]
+    if not prefix_user_texts:
+        return ''
+    constraints = extract_constraints('\n'.join(prefix_user_texts))
+    if not constraints:
+        return ''
+    kept_user_text = '\n'.join(
+        m.content for m in kept
+        if m.role == 'user' and not m.tool_results and not _is_summary_message(m) and m.content
+    )
+    summary_lower = summary.lower()
+    kept_lower = kept_user_text.lower()
+    missing: list[str] = []
+    for c in constraints:
+        if c.kind == 'require' and c.literal:
+            token = c.literal.lower()
+            if token not in summary_lower and token not in kept_lower:
+                missing.append(c.literal)
+        elif c.kind == 'file' and c.path:
+            full = c.path.lower()
+            name = Path(c.path).name.lower()
+            if full not in summary_lower and name not in summary_lower and full not in kept_lower and name not in kept_lower:
+                missing.append(c.path)
+        elif c.kind == 'json_keys' and c.keys:
+            for k in c.keys:
+                kl = k.lower()
+                if kl not in summary_lower and kl not in kept_lower:
+                    missing.append(k)
+        elif c.kind == 'limit' and c.limit > 0:
+            num = str(c.limit)
+            if num not in summary and num not in kept_user_text:
+                missing.append(f'{c.limit}{c.unit}')
+    if missing:
+        shown = '、'.join(missing[:4])
+        return f'摘要丢失了用户明确约束（{shown}），已放弃替换并保留原始历史'
+    return ''
+
+
+def _verify_archive_json(path: Path, raw_history: list[Message]) -> bool:
+    """回读并校验压缩前完整历史归档（条数、顺序及工具调用关系一致）。"""
+    try:
+        parsed = json.loads(win_long_path(path).read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(parsed, list) or len(parsed) != len(raw_history):
+        return False
+    for item, msg in zip(parsed, raw_history):
+        if not isinstance(item, dict) or item.get('role') != msg.role:
+            return False
+        uses = item.get('tool_uses') or []
+        results = item.get('tool_results') or []
+        if [u.get('tool_use_id') for u in uses if isinstance(u, dict)] != [u.tool_use_id for u in msg.tool_uses]:
+            return False
+        if [r.get('tool_use_id') for r in results if isinstance(r, dict)] != [r.tool_use_id for r in msg.tool_results]:
+            return False
+    return True
 
 
 def keep_start(messages: list[Message]) -> int:
@@ -113,7 +255,7 @@ def _summary_text(messages: list[Message]) -> str:
         if message.content:
             lines.append(message.content)
         if message.attachment_context:
-            lines.append("用户提供的附加上下文：\n" + message.attachment_context)
+            lines.append("用户提供的附加上下文：\n" + _summary_snippet(message.attachment_context))
         if message.images:
             lines.append("附加图片（原始图片保存在完整历史中）：" + "、".join(image.name for image in message.images))
         for call in message.tool_uses:
@@ -136,9 +278,13 @@ class ContextManager:
                                if summary_provider is not None else self.context_window)
         self.last_error = ""
 
+    def _default_output_budget(self) -> int:
+        declared = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
+        return declared if declared > 0 else min(4_096, max(1, self.context_window // 4))
+
     @property
     def auto_threshold(self) -> int:
-        return compaction_threshold(self.context_window)
+        return compaction_threshold(self.context_window, self._default_output_budget())
 
     def input_limit(self, output_tokens: int = 0) -> int:
         return input_limit(self.context_window, output_tokens)
@@ -184,8 +330,27 @@ class ContextManager:
         elide = self._should_elide_mutations(conv)
         return await asyncio.to_thread(offload_and_snip, messages, self.runtime, elide_mutations=elide)
 
-    def should_auto_compact(self, conv: Conversation, messages: list[Message]) -> bool:
-        return bool(messages) and not self.runtime.auto_compact.tripped() and conv.estimate_tokens(messages) >= self.auto_threshold
+    def _tokenizer(self) -> Any:
+        tok = getattr(self.provider, 'tokenizer', None) or getattr(self.provider, 'count_tokens', None)
+        return tok if callable(tok) else None
+
+    def _measure_text(self, text: str) -> int:
+        return count_tokens_with_fallback(text, self._tokenizer())
+
+    def should_auto_compact(
+        self,
+        conv: Conversation,
+        messages: list[Message],
+        *,
+        overhead_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> bool:
+        if not messages or self.runtime.auto_compact.tripped():
+            return False
+        deduped = deduplicate_results(messages, runtime=self.runtime)
+        out = output_tokens if output_tokens > 0 else int(getattr(self.provider, '_max_output_tokens', 0) or 0)
+        limit = self.input_limit(out) if (overhead_tokens or output_tokens or out) else self.auto_threshold
+        return conv.estimate_tokens(deduped, overhead_tokens=overhead_tokens) >= limit
 
     async def _summary_stream(self, request: Request) -> str:
         events = stream_request(self.summary_provider, request, tools=[])
@@ -265,7 +430,7 @@ class ContextManager:
         # Partition instead of dropping oldest turns. Every source range must
         # succeed before any history is replaced; partial coverage is failure.
         budget = (self.summary_window - self.summary_output_budget
-                  - safety_margin(self.summary_window) - text_units(SUMMARY_SYSTEM_PROMPT) - 128)
+                  - safety_margin(self.summary_window) - self._measure_text(SUMMARY_SYSTEM_PROMPT) - 128)
         if budget <= 0:
             raise ContextCompactionError('摘要模型窗口不足以容纳输入和输出；原对话已保留')
         parts = await asyncio.to_thread(lambda: [_summary_text(group) for group in group_by_user_turn(messages)])
@@ -275,7 +440,7 @@ class ContextManager:
             nonlocal calls
             text = '\n\n'.join(chunks)
             error = None
-            if text_units(text) <= budget:
+            if self._measure_text(text) <= budget:
                 calls += 1
                 if calls > 32:
                     raise ContextCompactionError('摘要分块达到请求上限；原对话已保留')
@@ -302,10 +467,10 @@ class ContextManager:
                 a = await summarize(left, depth + 1)
                 b = await summarize(right, depth + 1)
             combined = '## 历史前半段摘要\n' + a + '\n\n## 历史后半段摘要\n' + b
-            if text_units(combined) <= self.summary_output_budget:
+            if self._measure_text(combined) <= self.summary_output_budget:
                 return combined
             # Hierarchical merge sees both halves; never silently omit either.
-            if text_units(combined) > budget:
+            if self._measure_text(combined) > budget:
                 raise ContextCompactionError('分块摘要仍超过合并预算；原对话已保留')
             calls += 1
             if calls > 32:
@@ -318,96 +483,151 @@ class ContextManager:
 
         return await summarize(parts)
 
+    async def _acompact_once(
+        self,
+        conv: Conversation,
+        tool_defs: list[dict[str, Any]],
+        *,
+        reason: str = "manual",
+        messages: list[Message] | None = None,
+    ) -> bool:
+        start_version = conv.version
+        raw_history = await asyncio.to_thread(deepcopy, conv.messages())
+        source = raw_history if messages is None else await asyncio.to_thread(deepcopy, messages)
+        if not source:
+            return False
+        raw_source = raw_history if len(raw_history) == len(source) else source
+        start = keep_start(source)
+        if start == 0:
+            # The complete active turn is required evidence. A summary
+            # prepended to that same turn can never free its input budget.
+            if reason == "auto":
+                # 确定性失败：同样的输入下一轮还会得到同样的结论。虽然早退
+                # 已经省掉了白跑的摘要请求，不计数仍会让每个 turn 重复一次
+                # 压缩失败事件；熔断后紧急路径与手动 /compact 不受影响。
+                self.runtime.auto_compact.failed()
+            self.last_error = '当前输入及工具结果需要完整保留，没有可压缩的更早历史；原始图片和附件已保留'
+            return False
+        active = next((i for i in range(len(source) - 1, -1, -1)
+                       if source[i].role == 'user' and not source[i].tool_results
+                       and not _is_summary_message(source[i])), None)
+        anchors = [raw_source[active]] if active is not None and active < start else []
+        prefix = [m for i, m in enumerate(source[:start]) if not anchors or i != active]
+        if not prefix:
+            if reason == "auto":
+                self.runtime.auto_compact.failed()
+            self.last_error = '当前输入及工具结果需要完整保留，没有可压缩的更早历史；原始图片和附件已保留'
+            return False
+        # The recent tail is already retained verbatim. Summarizing it
+        # again increases latency and can duplicate it in every summary.
+        summary = await self.request_summary(prefix)
+        if conv.version != start_version:
+            raise HistoryConflictError('压缩期间历史发生变化，取消本次提交并重新处理最新历史')
+
+        def _measure_compacted() -> tuple[str, list[Message], int, int]:
+            att = build_recovery_attachment(self.runtime.recovery, tool_defs)
+            refs = _prefix_archive_refs(prefix)
+            missing_refs = [ref for ref in refs if ref not in summary]
+            if missing_refs:
+                att += '\n\n## 历史归档引用\n' + '\n'.join(f'- {ref}' for ref in missing_refs)
+            k = anchors + raw_source[start:]
+            after_c = len(summary) + len(att) + sum(message_chars(m) for m in k)
+            before_c = sum(message_chars(m) for m in raw_history)
+            return att, k, after_c, before_c
+
+        attachment, kept, after_chars, before_chars = await asyncio.to_thread(_measure_compacted)
+        if not _split_preserves_tool_pairs(raw_source, prefix, kept):
+            if reason == 'auto':
+                self.runtime.auto_compact.failed()
+            self.last_error = '压缩切片破坏了工具调用与返回配对，已放弃替换并保留原始历史'
+            return False
+        constraint_err = await asyncio.to_thread(_verify_summary_preserves_state, summary, prefix, kept)
+        if constraint_err:
+            if reason == 'auto':
+                self.runtime.auto_compact.failed()
+            self.last_error = constraint_err
+            return False
+        # Reject a summary that does not shrink the retained prefix.
+        # Emergency retries are checked against the final input budget
+        # by Agent; the original user anchor remains whole on every path.
+        if reason != "emergency" and after_chars >= before_chars:
+            if reason == "auto":
+                # 确定性失败：同样的输入下一轮还会得到同样的结论。不计入熔断
+                # 就会每轮白跑一次摘要（全应用最贵的一次请求）且永不停止。
+                self.runtime.auto_compact.failed()
+            self.last_error = (
+                f"压缩结果（约 {after_chars:,} 字符）不小于原上下文"
+                f"（约 {before_chars:,} 字符），替换只会让上下文更大，已放弃"
+            )
+            return False
+        # Keep an exact local archive before replacing the raw history.
+        # Failure to preserve it must leave the conversation unchanged.
+        def archive() -> tuple[str, str]:
+            archive_data = json.dumps([asdict(m) for m in raw_history], ensure_ascii=False, indent=2)
+            directory = self.runtime.session_dir / "compactions"
+            win_long_path(directory).mkdir(parents=True, exist_ok=True)
+            path = directory / f"{time.time_ns()}-{secrets.token_hex(3)}.json"
+            atomic_write(path, archive_data)
+            if not _verify_archive_json(path, raw_history):
+                win_long_path(path).unlink(missing_ok=True)
+                raise ValueError('压缩前历史归档校验失败，已保留原始会话')
+            return str(path), archive_images(prefix, self.runtime, path)
+        archive_path, image_recovery = await asyncio.to_thread(archive)
+        attachment += image_recovery
+        replacement = Message(role='user', content=(
+            f'<context-summary>\n{summary}\n</context-summary>\n\n{attachment}'
+            f'\n\n压缩前的完整历史归档：{archive_path}'),
+            created_at=time.time())
+        after_chars, after_units, before_units = await asyncio.to_thread(
+            lambda: (
+                message_chars(replacement) + sum(message_chars(m) for m in kept),
+                message_units(replacement) + sum(message_units(m) for m in kept),
+                sum(message_units(m) for m in raw_history),
+            )
+        )
+        if reason != 'emergency' and (after_chars >= before_chars or after_units >= before_units):
+            win_long_path(Path(archive_path)).unlink(missing_ok=True)
+            if reason == 'auto':
+                self.runtime.auto_compact.failed()
+            self.last_error = '包含图片恢复索引的摘要未有效减少上下文，已保留原始会话'
+            return False
+        committed = await asyncio.to_thread(
+            conv.compare_and_replace,
+            [replacement] + kept,
+            expected_version=start_version,
+        )
+        if not committed:
+            raise HistoryConflictError('压缩提交前历史发生变化，已保留最新历史')
+        # 计一次「真的压缩过」：历史已被摘要替换。放在提交之后，
+        # 于是「压缩结果没变小被放弃」「摘要请求失败」这些路径天然不计。
+        conv.compactions = int(getattr(conv, "compactions", 0)) + 1
+        return True
+
     async def acompact(self, conv: Conversation, tool_defs: list[dict[str, Any]], *, reason: str = "manual", messages: list[Message] | None = None) -> bool:
         async with self.runtime.compact_lock:
             if reason == "auto" and self.runtime.auto_compact.tripped():
                 return False
-            raw_history = await asyncio.to_thread(deepcopy, conv.messages())
-            source = raw_history if messages is None else await asyncio.to_thread(deepcopy, messages)
-            if not source:
-                return False
-            raw_source = raw_history if len(raw_history) == len(source) else source
-            start = keep_start(source)
-            if start == 0:
-                # The complete active turn is required evidence. A summary
-                # prepended to that same turn can never free its input budget.
-                if reason == "auto":
-                    # 确定性失败：同样的输入下一轮还会得到同样的结论。虽然早退
-                    # 已经省掉了白跑的摘要请求，不计数仍会让每个 turn 重复一次
-                    # 压缩失败事件；熔断后紧急路径与手动 /compact 不受影响。
-                    self.runtime.auto_compact.failed()
-                self.last_error = '当前输入及工具结果需要完整保留，没有可压缩的更早历史；原始图片和附件已保留'
-                return False
-            active = next((i for i in range(len(source) - 1, -1, -1)
-                           if source[i].role == 'user' and not source[i].tool_results
-                           and not _is_summary_message(source[i])), None)
-            anchors = [raw_source[active]] if active is not None and active < start else []
-            prefix = [m for i, m in enumerate(source[:start]) if not anchors or i != active]
-            if not prefix:
-                if reason == "auto":
-                    self.runtime.auto_compact.failed()
-                self.last_error = '当前输入及工具结果需要完整保留，没有可压缩的更早历史；原始图片和附件已保留'
-                return False
+            use_messages = messages
             try:
-                # The recent tail is already retained verbatim. Summarizing it
-                # again increases latency and can duplicate it in every summary.
-                summary = await self.request_summary(prefix)
-                def _measure_compacted() -> tuple[str, list[Message], int, int]:
-                    att = build_recovery_attachment(self.runtime.recovery, tool_defs)
-                    k = anchors + raw_source[start:]
-                    after_c = len(summary) + len(att) + sum(message_chars(m) for m in k)
-                    before_c = sum(message_chars(m) for m in raw_history)
-                    return att, k, after_c, before_c
-
-                attachment, kept, after_chars, before_chars = await asyncio.to_thread(_measure_compacted)
-                # Reject a summary that does not shrink the retained prefix.
-                # Emergency retries are checked against the final input budget
-                # by Agent; the original user anchor remains whole on every path.
-                if reason != "emergency" and after_chars >= before_chars:
-                    if reason == "auto":
-                        # 确定性失败：同样的输入下一轮还会得到同样的结论。不计入熔断
-                        # 就会每轮白跑一次摘要（全应用最贵的一次请求）且永不停止。
-                        self.runtime.auto_compact.failed()
-                    self.last_error = (
-                        f"压缩结果（约 {after_chars:,} 字符）不小于原上下文"
-                        f"（约 {before_chars:,} 字符），替换只会让上下文更大，已放弃"
-                    )
-                    return False
-                # Keep an exact local archive before replacing the raw history.
-                # Failure to preserve it must leave the conversation unchanged.
-                def archive() -> tuple[str, str]:
-                    archive_data = json.dumps([asdict(m) for m in raw_history], ensure_ascii=False, indent=2)
-                    directory = self.runtime.session_dir / "compactions"
-                    directory.mkdir(parents=True, exist_ok=True)
-                    path = directory / f"{time.time_ns()}-{secrets.token_hex(3)}.json"
-                    with path.open("x", encoding="utf-8") as handle:
-                        handle.write(archive_data)
-                    return str(path), archive_images(prefix, self.runtime, path)
-                archive_path, image_recovery = await asyncio.to_thread(archive)
-                attachment += image_recovery
-                replacement = Message(role='user', content=(
-                    f'<context-summary>\n{summary}\n</context-summary>\n\n{attachment}'
-                    f'\n\n压缩前的完整历史归档：{archive_path}'),
-                    created_at=time.time())
-                after_chars = await asyncio.to_thread(
-                    lambda: message_chars(replacement) + sum(message_chars(m) for m in kept)
-                )
-                if reason != 'emergency' and after_chars >= before_chars:
-                    if reason == 'auto':
-                        self.runtime.auto_compact.failed()
-                    self.last_error = '包含图片恢复索引的摘要不小于原上下文，已保留原始会话'
-                    return False
-                await asyncio.to_thread(conv.replace_messages, [replacement] + kept)
-                # 计一次「真的压缩过」：历史已被摘要替换。放在 replace_messages 之后，
-                # 于是「压缩结果没变小被放弃」「摘要请求失败」这些路径天然不计。
-                conv.compactions = int(getattr(conv, "compactions", 0)) + 1
+                for attempt in range(2):
+                    try:
+                        changed = await self._acompact_once(conv, tool_defs, reason=reason, messages=use_messages)
+                        break
+                    except HistoryConflictError:
+                        if attempt == 0:
+                            if messages is not None:
+                                use_messages, _ = await self.aprepare_messages(conv)
+                            continue
+                        raise
             except Exception as exc:
-                # 限流/网络/超时等瞬态上游故障不应计入自动压缩熔断计数，
-                # 否则中转站连续 3 次 429 会永久关闭整场会话的自动压缩。
-                if reason == "auto" and not isinstance(exc, (RateLimitError, NetworkError, UpstreamError, TimeoutError)):
+                # 限流/网络/超时/版本冲突等瞬态或竞态故障不应计入自动压缩熔断计数，
+                # 否则中转站连续 3 次 429 或超时会永久关闭整场会话的自动压缩。
+                if reason == "auto" and not _is_transient_compaction_error(exc):
                     self.runtime.auto_compact.failed()
                 self.last_error = str(exc)
                 raise ContextCompactionError(f"上下文压缩失败：{exc}") from exc
+            if not changed:
+                return False
             with self.runtime.replacements.lock:
                 ledger = self.runtime.replacements
                 ledger.mutations_elided = False
@@ -419,6 +639,8 @@ class ContextManager:
                 ledger.seen_ids.intersection_update(live)
                 for tool_id in [key for key in ledger.replacements if key not in live]:
                     del ledger.replacements[tool_id]
+                for tool_id in [key for key in ledger.replacement_meta if key not in live]:
+                    del ledger.replacement_meta[tool_id]
             self.runtime.auto_compact.succeeded()
             self.last_error = ""
             return True
@@ -428,7 +650,11 @@ class ContextManager:
             changed = await self.acompact(conv, tool_defs, reason="manual")
             return conv.messages(), 0, changed
         prepared, spilled = await self.aprepare_messages(conv)
-        if not force and not self.should_auto_compact(conv, prepared):
+        tool_overhead = request_overhead(Request(tools=tool_defs), tokenizer=self._tokenizer()) if tool_defs else 0
+        output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
+        if not force and not self.should_auto_compact(
+            conv, prepared, overhead_tokens=tool_overhead, output_tokens=output_budget,
+        ):
             return prepared, spilled, False
         try:
             changed = await self.acompact(conv, tool_defs, reason="emergency" if force else "auto", messages=prepared)
