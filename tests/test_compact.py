@@ -132,3 +132,35 @@ def test_abandoned_compaction_is_not_counted(tmp_path):
 
     asyncio.run(run())
     assert conversation.compactions == 0
+
+
+def test_compaction_clips_oversized_attachment_and_survives_deep_paths(tmp_path):
+    from codepulse.mutations import win_long_path
+    from codepulse.tool import new_default_registry
+
+    deep_project = tmp_path / ("d" * max(16, 185 - len(str(tmp_path))))
+    deep_project.mkdir(parents=True)
+    runtime = new_session_runtime(deep_project)
+    provider = SummaryProvider()
+    conversation = Conversation()
+    conversation.add_user("分析大附件", attachment_context="START-" + ("A" * 40_000) + "-END")
+    for index in range(20):
+        conversation.add_user(f"后续问题 {index}：" + "u" * 6000)
+    huge_output = "LINE\n" * 15_000
+    conversation.add_user("总结前面所有结果")
+    spilled, count = offload_and_snip(
+        [Message(role="user", content="x", tool_results=[ToolResultBlock("call-deep", huge_output)])],
+        runtime,
+    )
+    assert count == 1
+    spilled_path = runtime.tool_results_dir / "call-deep"
+    assert win_long_path(spilled_path).exists()
+
+    registry = new_default_registry(deep_project)
+    read_back = asyncio.run(registry.execute("read", {"path": str(spilled_path), "offset": 1, "limit": 5}))
+    assert not read_back.is_error and "LINE" in read_back.content
+
+    assert asyncio.run(ContextManager(provider, runtime).acompact(conversation, [])) is True
+    summary_input = provider.requests[0].messages[0].content
+    assert "START-" in summary_input and "-END" in summary_input and "原文共" in summary_input
+    assert len(summary_input) < 160_000

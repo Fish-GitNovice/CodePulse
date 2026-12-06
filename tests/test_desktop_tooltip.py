@@ -25,7 +25,6 @@
 
 import ctypes
 import os
-import sys
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt
@@ -42,11 +41,9 @@ from codepulse.desktop.theme.desktop_tooltip import (
     TIP_SIDE_PROPERTY,
     TIP_STYLE_EVENTS,
     TOOLTIP_BG,
-    TOOLTIP_DARK_BG,
     TOOLTIP_FONT_SIZE,
     TOOLTIP_PADDING_X,
     TOOLTIP_RADIUS,
-    TOOLTIP_STYLE,
     active_tip_stylesheet,
     anchored_position,
     configure_tooltips,

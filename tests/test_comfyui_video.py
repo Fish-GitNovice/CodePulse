@@ -1,6 +1,5 @@
 """Video workflow configuration and isolated remote jobs with a real tiny MP4."""
 import asyncio
-from copy import deepcopy
 import json
 from pathlib import Path
 

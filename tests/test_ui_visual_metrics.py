@@ -446,3 +446,466 @@ def test_svg_single_use_group_expands_primitive_count_and_passes(tmp_path, previ
     report = run_plan(url, plan, tmp_path / 'use_shots')
     vec = report['viewports'][0]['checks'][1]['metrics']['vector']
     assert vec['primitive_count'] == 5 and vec['rendered_instances'] == 1 and vec['in_viewbox_primitives'] == 1
+
+
+def test_graphics_skill_and_reminder_include_3d_outline_water_and_local_lib_rules(tmp_path):
+    catalog = Catalog.load(tmp_path, user_dir=tmp_path / 'skills')
+    skill = catalog.get('graphics')
+    assert skill is not None
+    assert 'BackSide' in skill.prompt_body
+    assert 'waterY' in skill.prompt_body
+    assert 'wait_for' in skill.prompt_body
+    assert 'CSP' in skill.prompt_body
+    assert 'Math.max(1, Math.min(devicePixelRatio' in skill.prompt_body
+    assert 'hip.z * pedal.z > 0' in skill.prompt_body
+    assert 'playing = true' in skill.prompt_body
+
+    quality = UIQuality(tmp_path)
+    quality.request('做一个 3D 海风小屋场景')
+    reminder = quality.reminder()
+    assert 'BackSide' in reminder and 'wait_for' in reminder and 'CDN' in reminder
+    assert 'hip.z * pedal.z > 0' in reminder and 'playing = true' in reminder
+
+
+def test_ui_test_supports_ready_expression_wait_for_offline_and_csp_diagnostics(tmp_path, preview_server):
+    from codepulse.ui_test import run_plan
+
+    html = '''<!doctype html><html><meta charset="utf-8"><title>ready-scene</title>
+<style>html,body{margin:0;height:100%;overflow:hidden}canvas{display:block;width:100%;height:100%}</style>
+<canvas id="scene" width="1280" height="800"></canvas>
+<div id="state">loading</div>
+<script>
+const c = document.querySelector('#scene'), ctx = c.getContext('2d');
+const g = ctx.createLinearGradient(0, 0, 0, c.height);
+g.addColorStop(0, '#8ecae6'); g.addColorStop(1, '#2a9d8f');
+ctx.fillStyle = g; ctx.fillRect(0, 0, c.width, c.height);
+setTimeout(() => { window.__sceneReady = true; }, 40);
+document.querySelector('#state').onclick = () => {
+  setTimeout(() => { window.__interacted = true; document.querySelector('#state').textContent = 'ready'; }, 30);
+};
+</script>'''
+    (tmp_path / 'ready.html').write_text(html, encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    res = asyncio.run(registry.execute('start_preview', {'path': 'ready.html'}))
+    assert not res.is_error, res.content
+    url = json.loads(res.content)['url']
+
+    plan = {
+        'offline': True,
+        'ready_expression': 'window.__sceneReady === true',
+        'ready_timeout_ms': 4000,
+        'steps': [
+            {'action': 'click', 'selector': '#state'},
+            {'action': 'wait_for', 'expression': 'window.__interacted === true', 'timeout_ms': 4000},
+            {'action': 'expect', 'selector': '#state', 'text': 'ready', 'name': '异步就绪并完成交互'},
+        ],
+    }
+    report = run_plan(url, plan, tmp_path / 'ready_shots')
+    assert len(report['viewports']) == 2
+    assert all(v['checks'][0]['passed'] for v in report['viewports'])
+
+    cdn_html = html + '<script src="https://cdn.example.invalid/three.min.js"></script>'
+    (tmp_path / 'cdn.html').write_text(cdn_html, encoding='utf-8')
+    cdn_res = asyncio.run(registry.execute('start_preview', {'path': 'cdn.html'}))
+    cdn_url = json.loads(cdn_res.content)['url']
+    with pytest.raises(AssertionError, match='CSP'):
+        run_plan(cdn_url, {'steps': [{'action': 'wait', 'ms': 80}], 'visual': False}, tmp_path / 'cdn_shots')
+
+    mobile_hidden_html = '''<!doctype html><html><meta charset="utf-8"><title>mobile-hidden</title>
+<style>@media (max-width:760px){#desktopOnly{display:none}}</style>
+<button id="alwaysOn">Ok</button><button id="desktopOnly">Next</button><div id="out">0</div>
+<script>
+document.querySelector('#alwaysOn').onclick=()=>document.querySelector('#out').textContent='ok';
+document.querySelector('#desktopOnly').onclick=()=>document.querySelector('#out').textContent='1';
+</script>'''
+    (tmp_path / 'hidden.html').write_text(mobile_hidden_html, encoding='utf-8')
+    hidden_res = asyncio.run(registry.execute('start_preview', {'path': 'hidden.html'}))
+    hidden_url = json.loads(hidden_res.content)['url']
+    with pytest.raises(AssertionError, match='mobile_steps'):
+        run_plan(hidden_url, {'steps': [
+            {'action': 'click', 'selector': '#alwaysOn'},
+            {'action': 'expect', 'selector': '#out', 'text': 'ok', 'name': '点击公共按钮'},
+            {'action': 'click', 'selector': '#desktopOnly'},
+            {'action': 'expect', 'selector': '#out', 'text': '1', 'name': '点击桌面按钮'},
+        ]}, tmp_path / 'hidden_shots')
+
+
+def test_late_activated_3d_scene_injects_graphics_skill_and_preloads_preview_tools(tmp_path):
+    from codepulse.llm import ToolCallComplete
+
+    class Late3DProvider:
+        name = model = 'offline'
+        capabilities = frozenset({'tool_use', 'vision'})
+        context_window = 128000
+
+        def __init__(self):
+            self.requests = []
+
+        async def stream(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                yield ToolCallComplete('write-island', 'write', {'path': 'island.html', 'content': RENDER_HTML})
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('done')
+                yield StreamEnd(stop_reason='stop')
+
+    catalog = Catalog.load(tmp_path, user_dir=tmp_path / 'skills')
+    registry = new_default_registry(tmp_path)
+    active = ActiveSkills()
+    registry.register(LoadSkillTool(catalog, active, registry))
+    provider = Late3DProvider()
+    agent = Agent(provider, registry, 'system', active_skills=active, permission_mode='bypassPermissions', tool_loading='adaptive')
+    conv = Conversation()
+    conv.add_user('帮我做一个海风小屋，带昼夜变化')
+
+    async def collect():
+        return [event async for event in agent.run(conv)]
+
+    asyncio.run(collect())
+    assert len(provider.requests) >= 2
+    first_tools = {t['name'] for t in provider.requests[0].tools}
+    second_tools = {t['name'] for t in provider.requests[1].tools}
+    assert 'start_preview' not in first_tools
+    assert {'start_preview', 'deliver'} <= second_tools
+    second_guides = [item['name'] for item in guides(provider.requests[1])[0]]
+    assert 'graphics' in second_guides and 'frontend' in second_guides
+
+
+def test_ui_quality_detects_tail_graphics_on_followup_css_edit(tmp_path):
+    html = tmp_path / 'scene.html'
+    html.write_text(
+        '<style>.hud{color:#111}</style><script>' + ('/*x*/' * 85_000)
+        + '</script><script>new THREE.WebGLRenderer();</script>',
+        encoding='utf-8',
+    )
+    quality = UIQuality(tmp_path)
+    quality.observe(
+        ToolCallComplete('edit-css', 'edit', {'path': 'scene.html', 'old_string': '.hud{color:#111}', 'new_string': '.hud{color:#222}'}),
+        Result('ok'),
+    )
+    assert quality.active
+    assert quality.graphics
+
+
+def test_ui_test_local_html_enforces_strict_preview_csp(tmp_path):
+    from urllib.request import urlopen
+
+    from codepulse.tool.static_preview import PREVIEW_CSP
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    page = tmp_path / 'cdn.html'
+    page.write_text(
+        '<!doctype html><html><body><div id="app">ready</div>'
+        '<script src="https://cdn.example.com/three.min.js"></script></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(page) as url:
+        with urlopen(url, timeout=3) as resp:
+            assert resp.headers.get('Content-Security-Policy') == PREVIEW_CSP
+        with pytest.raises(AssertionError) as exc_info:
+            run_plan(url, _default_smoke_plan(), tmp_path / 'out')
+    msg = str(exc_info.value)
+    assert 'Content Security Policy' in msg or 'CSP' in msg or 'cdn.example.com' in msg
+
+
+def test_ui_test_selects_largest_visible_canvas_over_leading_mini_canvas(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    page = tmp_path / 'multi_canvas.html'
+    page.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<canvas id="mini" width="32" height="32" style="position:fixed;top:8px;left:8px;width:32px;height:32px"></canvas>'
+        '<canvas id="stage" style="position:fixed;inset:0;width:100vw;height:100vh"></canvas>'
+        '<script>'
+        'const stage = document.getElementById("stage");'
+        'stage.width = innerWidth; stage.height = innerHeight;'
+        'const ctx = stage.getContext("2d");'
+        'const g = ctx.createLinearGradient(0, 0, stage.width, stage.height);'
+        'g.addColorStop(0, "#102030"); g.addColorStop(0.5, "#d97757"); g.addColorStop(1, "#e8f5e9");'
+        'ctx.fillStyle = g; ctx.fillRect(0, 0, stage.width, stage.height);'
+        'ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 4; ctx.strokeRect(40, 40, stage.width - 80, stage.height - 80);'
+        '</script></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(page) as url:
+        report = run_plan(url, _default_smoke_plan(), tmp_path / 'out')
+    visual = next(c for c in report['viewports'][0]['checks'] if c['kind'] == 'visual')
+    assert visual['passed']
+    assert visual['metrics']['canvas']['selector'] == '#stage'
+    assert visual['metrics']['canvas']['buffer_width'] == 1280
+
+
+def test_text_only_late_activated_3d_scene_preloads_review_and_verify_tools(tmp_path):
+    class TextOnlyLate3DProvider:
+        name = model = 'offline'
+        capabilities = frozenset({'tool_use'})
+        context_window = 128000
+
+        def __init__(self):
+            self.requests = []
+
+        async def stream(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                yield ToolCallComplete('write-island', 'write', {'path': 'island.html', 'content': RENDER_HTML})
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('done')
+                yield StreamEnd(stop_reason='stop')
+
+    catalog = Catalog.load(tmp_path, user_dir=tmp_path / 'skills')
+    registry = new_default_registry(tmp_path)
+    active = ActiveSkills()
+    registry.register(LoadSkillTool(catalog, active, registry))
+    provider = TextOnlyLate3DProvider()
+    agent = Agent(provider, registry, 'system', active_skills=active, permission_mode='bypassPermissions', tool_loading='adaptive')
+    conv = Conversation()
+    conv.add_user('帮我做一个海风小屋')
+
+    async def collect():
+        return [event async for event in agent.run(conv)]
+
+    asyncio.run(collect())
+    assert len(provider.requests) >= 2
+    first_tools = {t['name'] for t in provider.requests[0].tools}
+    second_tools = {t['name'] for t in provider.requests[1].tools}
+    assert 'review_ui' not in first_tools
+    assert {'start_preview', 'deliver', 'review_ui', 'verify_task'} <= second_tools
+
+
+def test_collapsed_or_hidden_canvas_fails_visual_check_without_hanging(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    collapsed = canvas_failure({'buffer_width': 300, 'buffer_height': 150, 'css_width': 1280,
+                                'css_height': 0, 'device_pixel_ratio': 1})
+    assert collapsed and '坍缩为 0' in collapsed
+    hidden = canvas_failure({'buffer_width': 1280, 'buffer_height': 800, 'css_width': 1280,
+                             'css_height': 800, 'device_pixel_ratio': 1, 'invisible': True})
+    assert hidden and '不可见' in hidden
+
+    page = tmp_path / 'collapsed_canvas.html'
+    page.write_text(
+        '<!doctype html><html><body style="margin:0">'
+        '<div style="height:120px;background:linear-gradient(90deg,#111,#eee);color:#fff;padding:12px">HUD</div>'
+        '<canvas id="stage" width="300" height="150" style="display:block;width:100%;height:0px"></canvas>'
+        '</body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(page) as url:
+        with pytest.raises(AssertionError, match='坍缩为 0'):
+            run_plan(url, _default_smoke_plan(), tmp_path / 'out')
+
+
+def test_screenshot_selectors_still_catches_blank_canvas_artwork_region(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    page = tmp_path / 'blank_with_regions.html'
+    page.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden;background:#ffffff">'
+        '<div id="controls" style="height:120px;padding:14px;box-sizing:border-box;'
+        'background:linear-gradient(90deg,#102030,#2a4d69);color:#fff">Controls Ready</div>'
+        '<canvas id="stage" width="1280" height="600" style="display:block;width:100vw;height:600px"></canvas>'
+        '<script>document.getElementById("controls").style.opacity="1";</script>'
+        '</body></html>',
+        encoding='utf-8',
+    )
+    plan = {**_default_smoke_plan(), 'screenshot_selectors': ['#controls']}
+    with _serve_local_html(page) as url:
+        with pytest.raises(AssertionError, match='主图形区域'):
+            run_plan(url, plan, tmp_path / 'out')
+
+
+def test_ui_quality_tracks_mjs_and_shader_edits_and_resets_metrics_ready(tmp_path):
+    index = tmp_path / 'index.html'
+    module = tmp_path / 'scene.mjs'
+    shader = tmp_path / 'water.glsl'
+    index.write_text('<!doctype html><script type="module" src="./scene.mjs"></script><canvas></canvas>', encoding='utf-8')
+    module.write_text('export function init(){}', encoding='utf-8')
+    shader.write_text('void main(){ gl_FragColor = vec4(1.0); }', encoding='utf-8')
+
+    quality = UIQuality(tmp_path)
+    quality.set_visual_tools({'run', 'verify_task'})
+    quality.observe(ToolCallComplete('w-html', 'write', {'path': 'index.html', 'content': index.read_text(encoding='utf-8')}), Result('ok'))
+    report = receipt(tmp_path, visuals=True, canvas={'buffer_width': 1280, 'buffer_height': 800, 'css_width': 1280, 'css_height': 800, 'device_pixel_ratio': 1})
+    quality.observe(ToolCallComplete('run-ui', 'run', {'command': 'ui_test'}), command_result(report))
+    assert quality.metrics_ready
+    assert quality.tested_revision == quality.revision
+
+    quality.observe(ToolCallComplete('e-mjs', 'edit', {'path': 'scene.mjs', 'old_string': '{}', 'new_string': '{ /* tweaked */ }'}), Result('ok'))
+    assert not quality.metrics_ready
+    assert quality.tested_revision != quality.revision
+    assert not quality.screenshots
+
+    shader_quality = UIQuality(tmp_path)
+    shader_quality.observe(ToolCallComplete('w-glsl', 'write', {'path': 'water.glsl', 'content': shader.read_text(encoding='utf-8')}), Result('ok'))
+    assert shader_quality.active and shader_quality.graphics
+
+
+def test_svg_2d_animation_activates_on_first_turn_with_fullscreen_playback_and_unit_rules(tmp_path):
+    report_quality = UIQuality(tmp_path)
+    report_quality.request('生成一份HTML季度数据分析报告')
+    assert not report_quality.active
+
+    catalog = Catalog.load(tmp_path, user_dir=tmp_path / 'skills')
+    registry = new_default_registry(tmp_path)
+    active = ActiveSkills()
+    registry.register(LoadSkillTool(catalog, active, registry))
+    writer = Writer()
+    agent = Agent(writer, registry, 'system', active_skills=active)
+    conv = Conversation()
+    conv.add_user('创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画')
+
+    async def collect():
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert not [event.err for event in events if event.err]
+    names = [item['name'] for item in guides(writer.requests[0])[0]]
+    assert 'frontend' in names and 'graphics' not in names
+    body = next(item['body'] for item in guides(writer.requests[0])[0] if item['name'] == 'frontend')
+    assert '100vw×100vh' in body and 'paused = false' in body and '180 / Math.PI' in body
+    assert 'reduced-motion' in writer.requests[0].reminder
+    assert 'click/fill/press/eval' in writer.requests[0].reminder
+
+
+def test_non_scrolling_animated_twins_collapse_while_states_and_receipt_verify(tmp_path):
+    from PIL import ImageDraw
+    from codepulse.llm import ImageBlock
+    from codepulse.verification import CompletionTracker
+
+    pelican_file = tmp_path / 'pelican.html'
+    pelican_file.write_text(RENDER_HTML, encoding='utf-8')
+    tracker = CompletionTracker(tmp_path)
+    tracker.ui.set_visual_tools({'read_image', 'run'})
+    tracker.observe(
+        ToolCallComplete('w-anim', 'write', {'path': 'pelican.html', 'content': RENDER_HTML}),
+        Result('ok'),
+        read_only=False,
+    )
+
+    viewports = []
+    for width, height in [(1280, 800), (390, 844)]:
+        primary = tmp_path / f'{width}.png'
+        initial = tmp_path / f'{width}-initial.png'
+        full_page = tmp_path / f'{width}-full.png'
+        gradient(primary, (width, height))
+        gradient(initial, (width, height))
+        gradient(full_page, (width, height))
+        # Tiny animation tick so raw SHA-256 hashes differ, simulating rAF frame drift.
+        im_init = Image.open(initial)
+        ImageDraw.Draw(im_init).rectangle((10, 10, 14, 14), fill=(220, 80, 60))
+        im_init.save(initial)
+        im_full = Image.open(full_page)
+        ImageDraw.Draw(im_full).rectangle((12, 10, 16, 14), fill=(220, 80, 60))
+        im_full.save(full_page)
+        shots = [
+            {'name': '首屏', 'kind': 'initial', 'path': str(initial)},
+            {'name': '整页', 'kind': 'full_page', 'path': str(full_page)},
+        ]
+        if width == 1280:
+            paused = tmp_path / '1280-paused.png'
+            im_paused = Image.open(primary).copy()
+            ImageDraw.Draw(im_paused).rectangle((40, 40, 600, 320), fill=(20, 30, 40))
+            im_paused.save(paused)
+            shots.append({'name': 'desktop-paused', 'kind': 'state', 'path': str(paused)})
+        viewports.append({
+            'width': width, 'height': height, 'screenshot': str(primary), 'screenshots': shots,
+            'checks': [
+                {'name': '交互切换', 'kind': 'interaction', 'passed': True},
+                {'name': '布局完整', 'kind': 'layout', 'passed': True},
+                {'name': '画面达标', 'kind': 'visual', 'passed': True,
+                 'metrics': {'contrast': 0.5, 'saturation': 0.5, 'sharpness': 0.5,
+                             'luma_p5': 0.2, 'luma_p95': 0.8, 'dark_ratio': 0.0, 'bright_ratio': 0.0,
+                             'canvas': {'buffer_width': width, 'buffer_height': height,
+                                        'css_width': width, 'css_height': height, 'device_pixel_ratio': 1}}},
+            ],
+        })
+    report = {'url': 'http://127.0.0.1:12345/pelican.html', 'viewports': viewports}
+    tracker.observe(
+        ToolCallComplete('ui-run', 'run', {'command': 'ui_test'}),
+        Result(json.dumps({'exit_code': 0, 'stdout': RECEIPT_PREFIX + json.dumps(report),
+                           'stderr': '', 'output_complete': True})),
+        read_only=False,
+    )
+    # 7 raw PNGs collapse cleanly to 3 meaningful visual groups: desktop, mobile, desktop-paused.
+    assert tracker.ui.visual_status()['pending_count'] == 3
+    for path in (str(tmp_path / '1280.png'), str(tmp_path / '390.png'), str(tmp_path / '1280-paused.png')):
+        tracker.observe(
+            ToolCallComplete(f'read-{path}', 'read_image', {'path': path}),
+            Result('image', image=ImageBlock('image/png', 'AA==')),
+            read_only=True,
+        )
+    assert tracker.ui.assessment()['status'] == 'checked'
+    deliver_res = json.dumps({'path': str(pelican_file), 'verification': {
+        'status': 'passed', 'checks': [{'kind': 'file', 'passed': True, 'evidence': {'path': str(pelican_file)}}]}})
+    tracker.observe(ToolCallComplete('d-anim', 'deliver', {'path': str(pelican_file)}), Result(deliver_res), read_only=False)
+    assert tracker.assessment()['status'] == 'completed'
+    assert tracker.assessment()['unverified_operations'] == []
+
+
+def test_fullscreen_artwork_skips_duplicate_region_capture_and_keeps_artwork_metrics(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    page = tmp_path / 'fullscreen_canvas.html'
+    page.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<canvas id="stage" style="position:fixed;inset:0;width:100vw;height:100vh"></canvas>'
+        '<script>'
+        'const s=document.getElementById("stage"); s.width=innerWidth; s.height=innerHeight;'
+        'const ctx=s.getContext("2d"); const g=ctx.createLinearGradient(0,0,s.width,s.height);'
+        'g.addColorStop(0,"#102030"); g.addColorStop(1,"#f4dfc1"); ctx.fillStyle=g; ctx.fillRect(0,0,s.width,s.height);'
+        '</script></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(page) as url:
+        report = run_plan(url, _default_smoke_plan(), tmp_path / 'out')
+    desktop = report['viewports'][0]
+    assert [item['kind'] for item in desktop['screenshots']] == ['initial', 'full_page']
+    visual = next(c for c in desktop['checks'] if c['kind'] == 'visual')
+    assert 'artwork_region' in visual['metrics']
+
+
+def test_ui_test_catches_fullscreen_svg_that_collapses_on_tall_resize(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    broken = tmp_path / 'broken_resize.html'
+    broken.write_text(
+        '<!doctype html><html><body style="margin:0;background:#e9eff0;overflow:hidden">'
+        '<svg id="stage" viewBox="0 0 800 600" style="display:block;width:100vw">'
+        '<rect x="0" y="0" width="800" height="400" fill="#2c5364"/>'
+        '<rect x="0" y="400" width="800" height="200" fill="#e0a96d"/>'
+        '<circle cx="400" cy="300" r="90" fill="#f7d08a"/>'
+        '<path d="M220 400 L580 400" stroke="#1b303a" stroke-width="10"/>'
+        '</svg><script>'
+        'document.getElementById("stage").style.height = innerHeight + "px";'
+        '</script></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(broken) as url:
+        with pytest.raises(AssertionError, match='动态拉高视口'):
+            run_plan(url, _default_smoke_plan(), tmp_path / 'out-broken')
+
+
+def test_ui_test_passes_responsive_fullscreen_svg_with_resize_listener(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    good = tmp_path / 'good_resize.html'
+    good.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg id="stage" style="display:block;width:100vw;height:100dvh">'
+        '<rect id="sky" x="0" y="-1000" width="1200" height="1600" fill="#2c5364"/>'
+        '<rect id="ground" x="0" y="400" width="1200" height="1600" fill="#c98449"/>'
+        '<circle cx="500" cy="300" r="90" fill="#f7d08a"/>'
+        '<path d="M220 400 L780 400" stroke="#1b303a" stroke-width="10"/>'
+        '</svg><script>'
+        'const svg = document.getElementById("stage");'
+        'function fit(){ const w=innerWidth||1280, h=innerHeight||800; const vh=1000*(h/w); svg.setAttribute("viewBox", `0 ${400-vh*0.65} 1000 ${vh}`); }'
+        'addEventListener("resize", fit); fit();'
+        '</script></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(good) as url:
+        report = run_plan(url, _default_smoke_plan(), tmp_path / 'out-good')
+    mobile_checks = report['viewports'][1]['checks']
+    assert any(c['name'] == '动态拉高视口后主画布仍完整铺满' and c['passed'] for c in mobile_checks)

@@ -121,7 +121,9 @@ def test_dropped_documents_are_attached_sent_and_restored(window, tmp_path, monk
     monkeypatch.setattr(window, '_launch_turn', lambda: None)
     window.send()
     assert not window._attached_files
-    context = {item['path']: item['content'] for item in json.loads(window._turn_attachment_context)}
+    assert window._turn_attachment_context.startswith('用户添加的文件：\n')
+    attachment_json = window._turn_attachment_context.split('用户添加的文件：\n', 1)[1]
+    context = {item['path']: item['content'] for item in json.loads(attachment_json)}
     assert 'PDF attachment requirement' in context[str(paths[0].resolve())]
     assert '借阅期限\t14 天' in context[str(paths[1].resolve())]
     assert '研发\t800' in context[str(paths[2].resolve())]

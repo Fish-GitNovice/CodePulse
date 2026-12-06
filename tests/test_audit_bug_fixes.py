@@ -9,10 +9,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.agent.agent_worktree import run_in_worktree
 from codepulse.agent.repair_guard import RepairGuard

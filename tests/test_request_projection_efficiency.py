@@ -185,3 +185,46 @@ def test_deduplication_does_not_mutate_or_leave_missing_evidence():
     assert history == original
     # Once the first pair leaves history, the second must be full evidence.
     assert deduplicate_results(history[2:])[1].tool_results[0].content == text
+
+
+def test_gather_environment_overlaps_with_aprepare_messages(tmp_path, monkeypatch):
+    import threading
+
+    entered_env = threading.Event()
+    entered_prepare = threading.Event()
+    both_concurrent = False
+
+    class Provider:
+        name = model = 'offline'
+        context_window = 200000
+
+        async def stream(self, request):
+            yield TextDelta('完成。')
+            yield StreamEnd()
+
+    orig_gather = environment.gather_environment
+
+    def slow_gather(*args, **kwargs):
+        entered_env.set()
+        if entered_prepare.wait(timeout=0.5):
+            nonlocal both_concurrent
+            both_concurrent = True
+        return orig_gather(*args, **kwargs)
+
+    monkeypatch.setattr(agent_module, 'gather_environment', slow_gather)
+    agent = Agent(Provider(), new_default_registry(tmp_path), cwd=tmp_path)
+    orig_aprepare = agent.context_manager.aprepare_messages
+
+    async def tracked_aprepare(conv):
+        if await asyncio.to_thread(entered_env.wait, 0.5):
+            entered_prepare.set()
+        return await orig_aprepare(conv)
+
+    monkeypatch.setattr(agent.context_manager, 'aprepare_messages', tracked_aprepare)
+
+    async def run():
+        return [event async for event in agent.run(Conversation([Message('user', '测试并发')]))]
+
+    events = asyncio.run(run())
+    assert events[-1].done and events[-1].outcome == 'answered'
+    assert both_concurrent

@@ -1,7 +1,7 @@
 """Workspace geometry stays centered, bounded and fully painted during resizing."""
 from dataclasses import replace
-from types import SimpleNamespace
 
+from test_desktop_redesign import app, window, settle  # noqa: F401
 import pytest
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
@@ -9,7 +9,7 @@ from PySide6.QtGui import QImage, QMouseEvent, QPainter, QRegion
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QTabBar, QWidget
 
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import settle
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_theme as theme
 

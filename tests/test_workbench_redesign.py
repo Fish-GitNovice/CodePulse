@@ -11,7 +11,8 @@ from PySide6.QtWidgets import QApplication
 from codepulse.desktop.workspace.desktop_workspace import default_panel_width
 from codepulse.desktop.workspace.desktop_workspace_browser import browser_url
 from codepulse.desktop.workspace.desktop_workspace_terminal import TerminalScreen
-from test_desktop_workspace import qapp, terminal_ready, wait_until, window
+from test_desktop_workspace import qapp, terminal_ready, wait_until, window  # noqa: F401
+from test_desktop_workspace import terminal_ready, wait_until
 
 
 def test_full_project_tree_opens_files_and_tracks_disk_changes(window):

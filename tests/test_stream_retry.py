@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from codepulse.agent import Agent, STREAM_MAX_RETRIES, STREAM_TURN_MAX_RETRIES
+from codepulse.agent import Agent, STREAM_MAX_RETRIES
 from codepulse.conversation import Conversation
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete, ToolCallStart
 from codepulse.llm.errors import NetworkError, RateLimitError, UpstreamError

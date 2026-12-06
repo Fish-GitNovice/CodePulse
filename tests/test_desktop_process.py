@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-import queue
 import time
 from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.chat import desktop_chat
 from codepulse.desktop.workspace import desktop_diff
@@ -61,9 +60,11 @@ def feed(window, tool_event):
 
 def drain(window):
     """The UI consumes events on its scheduled batch/frame callbacks."""
-    window._drain()
+    deadline = time.monotonic() + 2
+    while not window.messages.empty() and time.monotonic() < deadline:
+        window._drain()
+        QApplication.processEvents()
     row = window.transcript.current
-    deadline = time.monotonic()+2
     while row is not None and (row.stream.pending() or row.stream.timer.isActive()) and time.monotonic() < deadline:
         QTest.qWait(5)
     QApplication.processEvents()

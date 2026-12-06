@@ -571,3 +571,60 @@ def test_cross_project_session_open_avoids_duplicate_project_and_skill_setup(win
     assert calls["new_chat"] == 0
     assert calls["refresh_projects"] == 0
     assert calls["setup_skills"] == 1
+
+
+def test_warm_back_and_forth_switch_skips_session_rescan_and_history_recomputation(
+    window, qapp, monkeypatch
+):
+    """来回切换已在侧栏列出的长会话时，不得重扫全部项目会话列表、全部历史产物或系统环境。"""
+    from codepulse import artifacts
+    from codepulse.desktop.shell import desktop_panels
+    from codepulse.prompt import environment
+
+    _open(window, qapp, "large")
+    _open(window, qapp, "paged")
+    window._refresh_sessions()
+
+    refresh_calls = []
+    orig_refresh = window._refresh_sessions
+    monkeypatch.setattr(window, "_refresh_sessions", lambda *a, **kw: (refresh_calls.append(True), orig_refresh(*a, **kw))[1])
+
+    artifact_calls = []
+    orig_artifacts = artifacts.history_artifacts
+    monkeypatch.setattr(artifacts, "history_artifacts", lambda *a, **kw: (artifact_calls.append(True), orig_artifacts(*a, **kw))[1])
+
+    window.overview_store.refresh(force=True)
+    artifact_calls.clear()
+
+    # 预热两个会话的开销估算缓存，再验证来回切换时不重复探测 Shell PATH。
+    desktop_panels._estimate_overhead_parts(window, window.conversation, include_history_tools=True)
+    _open(window, qapp, "large")
+    desktop_panels._estimate_overhead_parts(window, window.conversation, include_history_tools=True)
+
+    which_calls = []
+    orig_which = environment.shutil.which
+    monkeypatch.setattr(environment.shutil, "which", lambda name: (which_calls.append(name), orig_which(name))[1])
+
+    for target in ("paged", "large", "paged", "large"):
+        _open(window, qapp, target)
+        desktop_panels._estimate_overhead_parts(window, window.conversation, include_history_tools=True)
+
+    assert refresh_calls == []
+    assert artifact_calls == []
+    assert which_calls == []
+
+
+def test_session_page_cache_ignores_checkpoint_weight_on_save(window, qapp):
+    """大型 checkpoints 索引不该把缓存页的体积乘三算爆，导致长会话切走即被淘汰。"""
+    _open(window, qapp, "large")
+    large_key = desktop_conversations.session_key(window.project, "large")
+    fake_history = SimpleNamespace(directory=window.project)
+    window.conversation_view.remember_current_state()
+    state = window.conversation_view.session_states[large_key]
+    state.checkpoint = (lambda: fake_history, (1, 1, 60 * 1024 * 1024))
+
+    _open(window, qapp, "paged")
+    cached = window.conversation_view.session_cache.pages.get(large_key)
+    assert cached is not None
+    assert cached.cost < window.conversation_view.session_cache.max_bytes
+

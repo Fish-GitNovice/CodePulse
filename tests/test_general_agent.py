@@ -12,7 +12,7 @@ from codepulse.document_text import DocumentText
 from codepulse.llm import ImageBlock, StreamEnd, TextDelta, ToolCallComplete
 from codepulse.llm.serialization import build_chat_completion_messages
 from codepulse.permission import PermissionEngine
-from codepulse.prompt import build_system_prompt, render_capabilities
+from codepulse.prompt import render_capabilities
 from codepulse.skills import ActiveSkills, Catalog
 from codepulse.subagent import builtin_definitions
 from codepulse.tool import new_default_registry

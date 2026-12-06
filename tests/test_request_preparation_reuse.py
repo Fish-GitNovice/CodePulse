@@ -1,6 +1,5 @@
 """Reuse the budget projection only while the prepared inputs remain unchanged."""
 import asyncio
-import json
 from copy import deepcopy
 from unittest.mock import Mock
 

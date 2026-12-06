@@ -56,3 +56,22 @@ def test_assets_are_located_through_the_package_anchor() -> None:
         "资源目录请走 `from codepulse.desktop import ASSETS`："
         f"按 __file__ 反推的路径在模块换层后会静默指错：{offenders[:5]}"
     )
+
+
+def test_theme_layer_has_no_reverse_imports() -> None:
+    theme_dir = DESKTOP / "theme"
+    forbidden = ("shell", "chat", "workspace", "settings", "automation", "desktop_glass")
+    offenders = []
+    for path in sorted(theme_dir.glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("codepulse.desktop."):
+                parts = node.module.split(".")
+                if len(parts) > 2 and parts[2] in forbidden:
+                    offenders.append(f"{path.name}:{node.lineno} -> {node.module}")
+    assert not offenders, (
+        "theme/ 是底层绘制与样式原语，禁止反向依赖上层业务组："
+        f"{offenders}"
+    )

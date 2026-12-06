@@ -398,3 +398,17 @@ def test_review_visible_chars_fast_path_matches_protected_and_unprotected_tails(
     assert review_visible_chars('示例：`有需要随时找我。`后续。') == len('示例：`有需要随时找我。`后续。')
     # Mixed protected split risk still checks masked text accurately (`我是   CodePulse。` triggers review).
     assert review_visible_chars('我是`x`CodePulse。') == 0
+
+
+@pytest.mark.parametrize('draft', [
+    '这样可以缩短耗时，我会建议保持默认设置。',
+    '我可以确认全部测试都已通过。',
+    'If you set timeout=0, the limit is disabled.',
+    'I can confirm that all checks passed.',
+])
+def test_benign_technical_phrases_skip_model_review(tmp_path, draft):
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    review = Provider([])
+    agent, conv, events = collect(tmp_path, main, review)
+    assert not review.requests and agent.reply_review_status == 'not_needed'
+    assert ''.join(event.text for event in events) == conv.history[-1].content == draft

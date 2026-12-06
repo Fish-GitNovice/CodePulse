@@ -6,7 +6,6 @@ CODEPULSE_TERMINAL_SCREENSHOT_TESTS=1; headless CI still runs the boundary tests
 import asyncio
 import json
 import os
-from pathlib import Path
 import sys
 
 import pytest

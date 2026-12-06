@@ -11,7 +11,6 @@
 """
 
 import asyncio
-import pathlib
 
 from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation

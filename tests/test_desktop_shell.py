@@ -4,7 +4,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 import pytest
 
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, window, settle  # noqa: F401
+from test_desktop_redesign import settle
 
 
 def origin(widget, window):
@@ -135,7 +136,8 @@ def test_three_columns_have_independent_aligned_headers(window, mode):
     assert sidebar_header.height() == conversation.height() == files.height() == 36
     assert window.window_bar.height() == origin(files, window).y()
     assert window.window_controls.parentWidget() is window.window_bar
-    assert window.file_workspace.tabs.parentWidget() is files
+    # tabs 在可滚动包装 `_TabStripViewport` 内，仍在文件区标题栏内。
+    assert files.isAncestorOf(window.file_workspace.tabs)
     # view_modes 在重设计后住进 viewer_bar 内的 secondary_controls 子容器，
     # 这里锁"仍在查看栏内"这一语义，不锁中间容器。
     assert window.file_workspace.viewer_bar.isAncestorOf(window.file_workspace.view_modes)

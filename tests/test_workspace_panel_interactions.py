@@ -4,7 +4,8 @@ from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, window, settle  # noqa: F401
+from test_desktop_redesign import settle
 from codepulse.desktop.workspace.desktop_workspace import (
     CHAT_MIN_WIDTH, WORKSPACE_COLLAPSE_PULL, WORKSPACE_MIN_WIDTH, WorkspaceSplitter,
     WORKSPACE_SNAP_DISTANCE,

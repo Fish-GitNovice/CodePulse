@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from codepulse.llm import Request, StreamEnd, TextDelta
+from codepulse.llm import Request, StreamEnd
 from evals.harness.routing import PAGE, PNG, ROUTING_TASKS, TOKEN, URL
 from evals.harness.runner import MeteredProvider, run_task
 from evals.harness.spec import Task, TaskResult

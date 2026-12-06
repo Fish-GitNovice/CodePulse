@@ -8,8 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, Qt, QTimer
-from PySide6.QtGui import (QColor, QContextMenuEvent, QEnterEvent, QFontMetricsF,
-                           QPixmap, QTextCursor)
+from PySide6.QtGui import (QColor, QContextMenuEvent, QEnterEvent, QPixmap, QTextCursor)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout
 
@@ -20,7 +19,6 @@ from codepulse.desktop.chat.desktop_chat import ChatLineEdit, TextContextPopup, 
 from codepulse.desktop.desktop_glass import CAPABILITY_PULSE_MS
 from codepulse.desktop.theme.desktop_popup import REPLAY_GUARD_MS
 from codepulse.desktop.shell.desktop_aether import NavigationButton
-from codepulse.desktop.shell.desktop_navigation_animation import HeightDisclosure
 from codepulse.conversation import Conversation
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.sessions import load_session, save_session
@@ -1327,14 +1325,18 @@ def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
     note.write_text("具体任务", encoding="utf-8")
     window._add_files([str(note)])
     class IdleThread:
-        def __init__(self, *, target, daemon, **kwargs):
+        def __init__(self, *, target, daemon=None, **kwargs):
             self.target = target
         def start(self):
+            pass
+        def join(self, timeout=None):
             pass
     monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
     window.input.setPlainText("请处理附件")
     window.send()
-    assert json.loads(window._turn_attachment_context) == [{"path": str(note.resolve()), "content": "具体任务"}]
+    assert window._turn_attachment_context.startswith("用户添加的文件：\n")
+    payload = json.loads(window._turn_attachment_context.split("用户添加的文件：\n", 1)[1])
+    assert payload == [{"path": str(note.resolve()), "content": "具体任务"}]
     assert window.conversation.history[0].content == "请处理附件"
     window.busy = False
 
@@ -1673,8 +1675,6 @@ def test_composer_margins_stay_within_the_gutter_when_the_lane_is_squeezed(windo
     """
     window._set_chat_mode(True)
     window.file_workspace.set_open(True)
-    scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
-    gutter = desktop_glass.composer_gutter(scrollbar, scroll_gap=window.transcript.SCROLL_GAP)
     for size in ((1636, 960), (1280, 860), (1100, 820), (960, 780)):
         window.resize(*size)
         _fix_workspace_width(window)
@@ -1795,21 +1795,29 @@ def test_composer_geometry_stays_stable_through_response_and_status(window, monk
         QApplication.processEvents()
         return (
             window.composer.mapTo(window.stage, QPoint(0, 0)), window.composer.size(),
-            window.permission_menu.geometry(), window.context_ring.geometry(),
+            window.permission_menu.geometry(),
             window.provider_menu.geometry(), window.capability_menu.geometry(),
             window.send_controls.geometry(),
         )
+    def assert_ring_anchored(ring_rect, base_rect):
+        assert ring_rect.right() == base_rect.right()
+        assert abs(ring_rect.center().y() - base_rect.center().y()) <= 1
+        assert window.composer.rect().contains(ring_rect)
+
     idle = bounds()
+    idle_ring = window.context_ring.geometry()
     window._launch_turn()
     assert window.send_controls.currentWidget() is window.stop_button
     assert window.stop_button.isVisible()
     assert bounds() == idle
+    assert window.context_ring.geometry() == idle_ring
     for text in ("正在回答。", "\n```python\nprint('hello')\n```\n" * 15):
         window.messages.put(("event", SimpleNamespace(text=text, tool=None, notice=None, err=None,
                                                        input_tokens=1234, output_tokens=56)))
         window._drain()
         window._layout_stage()
         assert bounds() == idle
+        assert_ring_anchored(window.context_ring.geometry(), idle_ring)
     window._set_status("正在处理工具结果…")
     assert window.status.isHidden()
     assert bounds() == idle
@@ -1822,6 +1830,7 @@ def test_composer_geometry_stays_stable_through_response_and_status(window, monk
     assert window.send_button.isVisible()
     assert "输入" in window.status.text()
     assert bounds() == idle
+    assert_ring_anchored(window.context_ring.geometry(), idle_ring)
     window._set_status("很长的状态提示：" + "文件路径/" * 200)
     assert bounds() == idle
     window.total_input_tokens = window.total_output_tokens = 0
@@ -2154,7 +2163,6 @@ def test_streaming_keeps_manual_scroll_position(window):
 
 def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
     from PySide6.QtGui import QFont
-    from codepulse.desktop.theme.desktop_typography import FONT_STACK
     message = window._start_message("assistant", "")
     message.append("# 标题\n\n普通正文与 **加粗中文**，以及 `inline code`。\n\n```python\nvalue = 1\n```\n")
     message.append("\n- 列表正文\n\n代码后的普通中文。")
@@ -2440,6 +2448,7 @@ def test_session_title_drag_selects_and_menu_copies(window):
     flags = title.textInteractionFlags()
     assert flags & Qt.TextInteractionFlag.TextSelectableByMouse
     assert not flags & Qt.TextInteractionFlag.TextSelectableByKeyboard
+    title.clear_selection()
     _drag_select_title(title)
     assert title.hasSelectedText()
     assert title.selectedText() == TITLE_TEXT
@@ -2471,6 +2480,7 @@ def test_truncated_session_title_menu_copies_full_heading(window):
     assert QApplication.clipboard().text() == prompt
 
     # 截断标题里拖选出的是展示段；此时两条复制并存：选段、完整标题。
+    title.clear_selection()
     _drag_select_title(title)
     assert title.hasSelectedText()
     shown = title.text()
@@ -2478,10 +2488,14 @@ def test_truncated_session_title_menu_copies_full_heading(window):
     assert [row.title for row in menu.rows] == ["复制", "复制完整标题", "全选"]
     # 文案在弹层打开时就定格了：弹层抢焦点后标题选区会归零，比较要拿定格值。
     menu.rows[0].click()
+    QApplication.processEvents()
     assert QApplication.clipboard().text() == shown
 
+    title.clear_selection()
     _drag_select_title(title)
+    assert title.hasSelectedText()
     menu = _title_context_menu(title)
+    assert [row.title for row in menu.rows] == ["复制", "复制完整标题", "全选"]
     menu.rows[1].click()
     assert QApplication.clipboard().text() == prompt
 
@@ -2491,6 +2505,7 @@ def test_clicking_input_clears_title_selection(window):
     window._set_chat_title(TITLE_TEXT)
     QApplication.processEvents()
     title = window.chat_title
+    title.clear_selection()
     _drag_select_title(title)
     assert title.hasSelectedText()
 
@@ -2816,14 +2831,16 @@ def test_edit_during_a_running_turn_waits_for_the_stop(window, monkeypatch):
 def test_deferred_action_is_dropped_when_the_row_left_the_page(window, monkeypatch):
     _seed_running_turn(window, "deferred-dropped")
     monkeypatch.setattr(window, "stop", lambda: None)
-    confirms = []
-    monkeypatch.setattr(window, "_confirm", lambda *_a, **_k: confirms.append(True) or True)
+    monkeypatch.setattr(window, "_confirm", lambda *_a, **_k: True)
+    executed = []
+    monkeypatch.setattr(window, "_finish_confirmed_recall", lambda *_a, **_k: executed.append(True))
     window.transcript.messages[0].recall_button.click()
     # 停止期间页面被换掉（切会话）：行已不在当前对话里，绝不按旧下标动历史。
     window.transcript.messages.clear()
     window.busy = False
     QApplication.processEvents()
-    assert confirms == []
+    assert executed == []
+    assert window._deferred_message_action is None
     assert len(window.conversation.history) == 2
 
 

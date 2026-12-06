@@ -367,7 +367,6 @@ def test_normal_theme_settings_use_minimal_splash_not_animated_reveal(app, tmp_p
 
 def test_drag_keeps_html_preview_live_without_freeze_overlay_or_grab(window, tmp_path, monkeypatch):
     """Dragging the workspace splitter must not freeze live HTML behind LiveResizeFrame or grabFramebuffer."""
-    from PySide6.QtCore import Qt
 
     from codepulse.desktop.workspace import desktop_workspace_browser as browser_mod
     from codepulse.desktop.workspace.desktop_workspace import CanvasPane, CanvasSplitter
@@ -440,3 +439,135 @@ def test_drag_keeps_html_preview_live_without_freeze_overlay_or_grab(window, tmp
     assert page_obj.begin_expand_transition() is True
     assert len(freeze_calls) == 1
     page_obj.finish_expand_transition()
+
+
+@pytest.mark.desktop
+def test_html_preview_zoom_reset_and_file_menu(window, tmp_path):
+    """HTML preview zoom resets on reopen/switch and exposes menu/shortcut reset."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    html_a = tmp_path / "a.html"
+    html_a.write_text("<!doctype html><html><body><p>A</p></body></html>", encoding="utf-8")
+    html_b = tmp_path / "b.html"
+    html_b.write_text("<!doctype html><html><body><p>B</p></body></html>", encoding="utf-8")
+
+    ws = window.file_workspace
+    ws.set_open(True)
+    ws.open_file(html_a)
+    app = QApplication.instance()
+    assert _wait_until(
+        app,
+        lambda: ws._html_preview_page is not None
+        and ws._html_preview_page.view is not None
+        and not ws._html_preview_page.view.page().isLoading(),
+        timeout_ms=6000,
+    )
+    page_obj = ws._html_preview_page
+    assert page_obj.zoom_factor() == pytest.approx(1.0)
+
+    # Simulate accidental Ctrl+wheel zoom out, then reset via file menu action.
+    assert page_obj.set_zoom_factor(0.25) == pytest.approx(0.25)
+    menu = ws.build_file_menu()
+    reset_row = next(row for row in menu.rows if row.text() == "重置缩放 · Ctrl+0")
+    reset_row.click()
+    assert page_obj.zoom_factor() == pytest.approx(1.0)
+
+    # Ctrl+0 shortcut resets zoom even when focus is inside the preview subtree.
+    assert page_obj.set_zoom_factor(0.5) == pytest.approx(0.5)
+    target = page_obj.view.focusProxy() or page_obj.view
+    target.setFocus()
+    QTest.keyClick(target, Qt.Key.Key_0, Qt.KeyboardModifier.ControlModifier)
+    assert _wait_until(app, lambda: abs(page_obj.zoom_factor() - 1.0) < 0.01, timeout_ms=2000)
+
+    # Switching or reopening after unload resets zoom to 100% so shared profile zoom never leaks.
+    assert page_obj.set_zoom_factor(0.25) == pytest.approx(0.25)
+    assert page_obj.load(html_b)
+    assert page_obj.zoom_factor() == pytest.approx(1.0)
+    assert page_obj.set_zoom_factor(0.4) == pytest.approx(0.4)
+    page_obj.unload()
+    assert page_obj.load(html_a)
+    assert page_obj.zoom_factor() == pytest.approx(1.0)
+
+
+@pytest.mark.desktop
+def test_html_preview_ignores_wheel_zoom_from_chromium(window, tmp_path):
+    """Chromium 内建 Ctrl+滚轮缩放不该改预览倍率。
+
+    滚轮缩放的效果就是"把倍率改掉"——绕过 zoom_in / zoom_out 直接设倍率，
+    模拟的正是它。预览里的媒体撑满容器后尺寸不变，只有按钮、滑块、文字变大，
+    看起来像"只有组件被放大"，而且没有倍率读数也没有复位入口。
+    """
+    html = tmp_path / "wheel.html"
+    html.write_text(
+        "<!doctype html><html><body style='margin:0'>"
+        "<video style='display:block;width:100%;height:100%'></video></body></html>",
+        encoding="utf-8",
+    )
+    ws = window.file_workspace
+    ws.set_open(True)
+    ws.open_file(html)
+    app = QApplication.instance()
+    assert _wait_until(
+        app,
+        lambda: ws._html_preview_page is not None
+        and ws._html_preview_page.view is not None
+        and not ws._html_preview_page.view.page().isLoading(),
+        timeout_ms=6000,
+    )
+    page_obj = ws._html_preview_page
+    assert page_obj.zoom_factor() == pytest.approx(1.0)
+
+    page_obj.view.setZoomFactor(1.4)
+    assert _wait_until(app, lambda: abs(page_obj.view.zoomFactor() - 1.0) < 0.01, timeout_ms=2000)
+    page_obj.view.setZoomFactor(0.5)
+    assert _wait_until(app, lambda: abs(page_obj.view.zoomFactor() - 1.0) < 0.01, timeout_ms=2000)
+
+    # 显式入口仍然要能改倍率。
+    assert page_obj.zoom_in() == pytest.approx(1.1)
+    assert _wait_until(app, lambda: abs(page_obj.view.zoomFactor() - 1.1) < 0.01, timeout_ms=2000)
+
+    # 显式缩放要有读数：菜单里能看到当前档位，并且能一键复位。
+    from PySide6.QtWidgets import QLabel
+
+    menu = ws.build_file_menu()
+    assert "当前缩放 110%" in [label.text() for label in menu.findChildren(QLabel)]
+    next(row for row in menu.rows if row.text() == "重置缩放 · Ctrl+0").click()
+    assert page_obj.zoom_factor() == pytest.approx(1.0)
+    assert "当前缩放 110%" not in [label.text() for label in ws.build_file_menu().findChildren(QLabel)]
+
+
+def test_workspace_browser_ignores_wheel_zoom(app, tmp_path):
+    """浏览器页同样只认显式缩放：整页滚轮缩放改动会被收回。"""
+    owner = SimpleNamespace(
+        host=SimpleNamespace(project=tmp_path),
+        TAB_BROWSER="browser",
+        _find_tab=lambda *_args: -1,
+        _tool=lambda *_args: QWidget(),
+    )
+    browser = WorkspaceBrowser(owner)
+    try:
+        assert browser._ensure_view()
+        browser.resize(420, 640)
+        browser.show()
+        # 倍率信号只有在文档真正提交后才回得来：先加载一页，模拟真实使用顺序。
+        browser.view.setUrl(QUrl("data:text/html,<h1>probe</h1>"))
+        assert _wait_until(app, lambda: not browser.view.page().isLoading(), timeout_ms=4000)
+        assert browser.view.zoomFactor() == pytest.approx(1.0)
+
+        browser.view.setZoomFactor(1.4)
+        assert _wait_until(app, lambda: abs(browser.view.zoomFactor() - 1.0) < 0.01, timeout_ms=2000)
+        browser.view.setZoomFactor(0.5)
+        assert _wait_until(app, lambda: abs(browser.view.zoomFactor() - 1.0) < 0.01, timeout_ms=2000)
+
+        # 显式入口照旧可用。
+        assert browser.zoom_web(0.1) == pytest.approx(1.1)
+        assert _wait_until(app, lambda: abs(browser.view.zoomFactor() - 1.1) < 0.01, timeout_ms=2000)
+        assert browser.zoom_web(None) == pytest.approx(1.0)
+        assert _wait_until(app, lambda: abs(browser.view.zoomFactor() - 1.0) < 0.01, timeout_ms=2000)
+    finally:
+        browser.close()
+        browser.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()

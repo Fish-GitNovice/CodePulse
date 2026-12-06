@@ -265,7 +265,6 @@ def test_edit_fork_defers_launch_until_the_page_is_ready(window, qapp, monkeypat
     """编辑重试：页在分片时**不能**立刻画行/启动 turn（会被下一片 `clear()` 抹掉）。"""
     from collections import deque
 
-    from codepulse.conversation import Conversation
     from codepulse.desktop.chat import desktop_runs
 
     conversation = window.conversation

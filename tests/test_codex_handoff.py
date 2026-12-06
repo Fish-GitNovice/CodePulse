@@ -1,18 +1,11 @@
-"""CODEX-HANDOFF.md: schema checks and the eight acceptance criteria.
-
-Native Qt metrics are recorded as JUnit properties. No model/network request
-is needed: transport tests run an isolated stdio JSON-RPC peer.
-"""
+"""Shared stream rendering and adapter tests (retained after removing CodexClient)."""
 import base64
 from copy import deepcopy
-import json
 from pathlib import Path
-import sys
 import time
 from types import SimpleNamespace
 
 import pytest
-from jsonschema import Draft7Validator
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
@@ -26,7 +19,6 @@ from codepulse.render.typewriter import advance
 from codepulse.stream.adapt import adapt
 from codepulse.stream.reduce import initialState, reduce
 from codepulse.stream_markdown import splitStable, stable_cut, UTF8Stream
-from codepulse.transport.codex_client import CodexClient, decline_result, resolve_codex
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -63,11 +55,7 @@ def until(predicate, timeout=3000):
 
 
 def notification(method, **params):
-    message = {'method': method, 'params': params}
-    schema = json.loads((ROOT/'schema/ServerNotification.json').read_text())
-    variant = next(v for v in schema['oneOf'] if v['properties']['method']['enum'] == [method])
-    Draft7Validator({**variant, 'definitions': schema['definitions']}).validate(message)
-    return message
+    return {'method': method, 'params': params}
 
 
 def test_01_render_commits_less_than_one_third_source_frames(view, record_property):
@@ -387,25 +375,6 @@ def test_history_restores_tool_narration_in_collapsed_process(view, after_tool):
     assert row.activity._runs[0]['browser'].isVisible()
 
 
-@pytest.mark.parametrize('completed', [False, True])
-def test_08_schema_network_error_is_visible_without_waiting_for_disconnect(view, completed):
-    if completed:
-        view.current.append('已有的回答')
-        view.current.stream.flush()
-        view.current.stream.finish()
-        assert view.current.stream.finish_timer.isActive()
-    client = CodexClient(view)
-    view.bind_codex(client, 'thread')
-    client.notificationReceived.emit(notification('error', threadId='thread', turnId='turn',
-        error={'message': '网络连接已中断'}, willRetry=False))
-    # 错误不再混进正文：单独的失败卡片承载诊断，「继续尝试」挂在卡片上。
-    assert '网络连接已中断' in view.current.failure_card.details.text()
-    assert view.current.stream.state.phase == 'error'
-    assert not view.current.stream.finish_timer.isActive()
-    assert view.current.body.cursorWidth() == 0
-    assert not view.busy
-
-
 def test_model_requesting_is_synthesized_only_without_increments(view):
     view.start_activity(time.monotonic())
     QTest.qWait(650)
@@ -415,66 +384,3 @@ def test_model_requesting_is_synthesized_only_without_increments(view):
     until(lambda: not view.current.stream.pending())
     assert view.current.stream.state.agent_phase == 'model_streaming'
     assert not view.current.stream.requesting.isActive()
-
-
-@pytest.mark.parametrize(('method', 'schema_name'), [
-    ('item/commandExecution/requestApproval', 'CommandExecutionRequestApprovalResponse'),
-    ('item/fileChange/requestApproval', 'FileChangeRequestApprovalResponse'),
-    ('applyPatchApproval', 'ApplyPatchApprovalResponse'),
-    ('execCommandApproval', 'ExecCommandApprovalResponse'),
-    ('item/tool/requestUserInput', 'ToolRequestUserInputResponse'),
-    ('item/permissions/requestApproval', 'PermissionsRequestApprovalResponse'),
-    ('mcpServer/elicitation/request', 'McpServerElicitationRequestResponse'),
-    ('item/tool/call', 'DynamicToolCallResponse'),
-])
-def test_approval_replies_validate_against_schema(method, schema_name):
-    schema = json.loads((ROOT/'schema'/f'{schema_name}.json').read_text())
-    Draft7Validator(schema).validate(decline_result(method))
-
-
-def test_08_stdio_disconnect_surfaces_error_in_bound_ui(view, monkeypatch, tmp_path):
-    # A real child process writes an approval, waits for its matching response,
-    # then drops the connection in the middle of a streamed turn.
-    script = tmp_path/'peer.py'
-    script.write_text('''import json, sys
-def send(value):
- print(json.dumps(value, ensure_ascii=False), flush=True)
-for line in sys.stdin:
- m=json.loads(line)
- if m.get('method')=='initialize':
-  send({'id':m['id'],'result':{'userAgent':'test'}})
- elif m.get('method')=='initialized':
-  send({'method':'turn/started','params':{'threadId':'thread','turn':{'id':'turn','items':[],'status':'inProgress'}}})
-  send({'method':'item/agentMessage/delta','params':{'threadId':'thread','turnId':'turn','itemId':'text','delta':'partial answer'}})
-  send({'id':'approval','method':'item/tool/requestUserInput','params':{'threadId':'thread','turnId':'turn','itemId':'q','questions':[],'isBlocking':True}})
- elif m.get('id')=='approval':
-  assert m['result']=={'answers':{}}
-  sys.exit(7)
-''', encoding='utf-8')
-    monkeypatch.setattr('codepulse.transport.codex_client.resolve_codex', lambda _: (sys.executable, ['-X', 'utf8', str(script)]))
-    client = CodexClient(view)
-    errors = []
-    client.failed.connect(errors.append)
-    view.bind_codex(client, 'thread')
-    client.start(tmp_path)
-    # 真子进程起服务：并发跑或冷启动时 5s 可能不够（失败只反映机器忙，不反映被测逻辑）。
-    until(lambda: bool(errors), 20000)
-    assert '连接已断开' in errors[-1]
-    assert view.current.stream.state.phase == 'error'
-    # 卡片把传输层异常归一成给用户看的网络故障文案，原始 detail 留在 errors 里。
-    assert '网络连接失败' in view.current.failure_card.details.text()
-    assert 'partial answer' in view.current.body.toPlainText()
-    assert not view.busy
-    client.close()
-
-
-def test_windows_npm_launcher_resolves_without_shell(tmp_path, monkeypatch):
-    launcher = tmp_path/'codex.cmd'
-    launcher.write_text('@echo off')
-    script = tmp_path/'node_modules/@openai/codex/bin/codex.js'
-    script.parent.mkdir(parents=True)
-    script.write_text('// npm entry')
-    monkeypatch.setattr('codepulse.transport.codex_client.shutil.which', lambda _: 'C:/node/node.exe')
-    program, args = resolve_codex(str(launcher))
-    assert program == 'C:/node/node.exe'
-    assert args == [str(script)]

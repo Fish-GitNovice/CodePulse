@@ -1,12 +1,12 @@
 """Project workbench actions use real files, diffs and the existing chat draft."""
 import subprocess
-import threading
 
+from test_desktop_workspace import qapp, window, wait_until  # noqa: F401
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtTest import QTest
 
-from test_desktop_workspace import qapp, window, wait_until
+from test_desktop_workspace import wait_until
 
 # A Git diff starts several OS processes; allow startup contention on CI while
 # retaining the shorter wait for ordinary in-process workspace operations.

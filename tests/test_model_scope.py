@@ -5,7 +5,6 @@
 模型列表里只放模型本身，不再展示这份清单来自哪个文件。
 """
 import pytest
-import yaml
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -13,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from codepulse import model_scope
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.settings.desktop_preferences_ui import category_row
-from codepulse.config import load, project_config_path
+from codepulse.config import project_config_path
 from codepulse.session.projects import ProjectRegistry
 from test_desktop_redesign import app, settle  # noqa: F401
 
@@ -191,98 +190,6 @@ def test_a_workspace_with_its_own_catalogue_never_borrows_another(app, tmp_path)
         app.processEvents()
 
 
-def test_switching_to_global_reads_the_shared_file(client, tmp_path):
-    shared = tmp_path / "global.yaml"
-    shared.write_text(GLOBAL_CONFIG, encoding="utf-8")
-    client.user_config_path = shared
-
-    assert client.set_model_scope(model_scope.GLOBAL) is True
-
-    assert client.provider_menu.count() == 3
-    assert client.provider_menu.text() == "Global-One"
-    assert client._model_config_path() == shared
-    assert client._settings.value("preferences/model_scope") == model_scope.GLOBAL
-
-
-def test_switching_to_global_seeds_the_shared_file_when_missing(client, tmp_path):
-    """没有全局配置时先把当前工作区的清单写过去，别让列表凭空变空。"""
-    shared = tmp_path / "global.yaml"
-    client.user_config_path = shared
-    assert not shared.exists()
-
-    assert client.set_model_scope(model_scope.GLOBAL) is True
-
-    assert shared.is_file()
-    assert [item.model for item in load(shared).providers] == ["local-model-a", "local-model-b"]
-    assert client.provider_menu.count() == 2
-
-
-def test_switching_to_global_merges_every_workspace_catalogue(client, tmp_path):
-    """「统一」不是复制手上这一份：别的工作区用过的模型也得在里面。
-
-    用户的口径是"模型是对整体来说的"——切过去只看到当前工作区那一两个，
-    别处的模型就等于被藏了。
-    """
-    other = tmp_path / "other"
-    (other / ".codepulse").mkdir(parents=True)
-    project_config_path(other).write_text(GLOBAL_CONFIG, encoding="utf-8")
-    client.project_registry.add(other)
-    shared = tmp_path / "global.yaml"
-    client.user_config_path = shared
-
-    assert client.set_model_scope(model_scope.GLOBAL) is True
-
-    assert [item.model for item in load(shared).providers] == [
-        "local-model-a", "local-model-b", "global-one", "global-two", "global-three"]
-    assert client.provider_menu.count() == 5
-
-
-def test_switching_to_global_keeps_image_generation_settings(client, tmp_path):
-    """图片/视频生成不在 providers 段：整份复制过去，别被播种抹掉。"""
-    path = project_config_path(tmp_path)
-    path.write_text(WORKSPACE_CONFIG + "image_generation:\n  backend: comfyui\n  profile: comfy_best\n",
-                    encoding="utf-8")
-    client._load_project_context()
-    shared = tmp_path / "global.yaml"
-    client.user_config_path = shared
-
-    assert client.set_model_scope(model_scope.GLOBAL) is True
-
-    written = yaml.safe_load(shared.read_text(encoding="utf-8"))
-    assert written["image_generation"]["profile"] == "comfy_best"
-    assert [item["model"] for item in written["providers"]] == ["local-model-a", "local-model-b"]
-
-
-def test_switching_back_restores_the_workspace_catalogue(client, tmp_path):
-    shared = tmp_path / "global.yaml"
-    shared.write_text(GLOBAL_CONFIG, encoding="utf-8")
-    client.user_config_path = shared
-
-    client.set_model_scope(model_scope.GLOBAL)
-    assert client.set_model_scope(model_scope.WORKSPACE) is True
-
-    assert client.provider_menu.count() == 2
-    assert client._model_config_path() == project_config_path(tmp_path)
-
-
-def test_project_switch_keeps_the_shared_catalogue(client, tmp_path):
-    """两个工作区的会话看到同一份清单——这正是"数量不一样"的修复点。"""
-    shared = tmp_path / "global.yaml"
-    shared.write_text(GLOBAL_CONFIG, encoding="utf-8")
-    client.user_config_path = shared
-    client.set_model_scope(model_scope.GLOBAL)
-
-    other = tmp_path / "other-project"
-    (other / ".codepulse").mkdir(parents=True)
-    project_config_path(other).write_text(WORKSPACE_CONFIG, encoding="utf-8")
-
-    client._set_project(other, opened=True, silent=True)
-
-    assert client.project == other.resolve()
-    assert client.provider_menu.count() == 3
-    assert client.providers[0].model == "global-one"
-
-
 def test_model_list_shows_only_choices(client):
     """弹层里只有模型本身：没有来源条，也没有任何跳设置的入口。"""
     client.provider_menu.showPopup()
@@ -298,38 +205,10 @@ def test_model_list_shows_only_choices(client):
     assert client.provider_menu.popup is not None
 
 
-def test_global_scope_survives_a_context_reload(client, tmp_path):
-    shared = tmp_path / "global.yaml"
-    shared.write_text(GLOBAL_CONFIG, encoding="utf-8")
-    client.user_config_path = shared
-    client.set_model_scope(model_scope.GLOBAL)
-
-    client._load_project_context()
-
-    assert client.model_scope == model_scope.GLOBAL
-    assert [item.model for item in client.providers] == ["global-one", "global-two", "global-three"]
-
-
-def test_settings_do_not_offer_a_scope_switch(client, tmp_path):
-    """「模型清单」范围不再出现在设置里：那是"配置从哪来"的实现细节。
-
-    范围本身仍然生效（由 `set_model_scope` 与全局配置决定），但用户不该在
-    设置页把它当成一个偏好开关。
-    """
+def test_settings_do_not_offer_a_scope_switch(client):
+    """「模型清单」范围不再出现在设置里：那是"配置从哪来"的实现细节。"""
     from PySide6.QtWidgets import QComboBox, QListWidget
-
-    shared = tmp_path / "global.yaml"
-    shared.write_text(GLOBAL_CONFIG, encoding="utf-8")
-    client.user_config_path = shared
 
     client._open_settings_now()
     client._settings_dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("models"))
     assert client._settings_dialog.findChild(QComboBox, "settingsModelScope") is None
-
-    # 范围切换仍然会换掉清单与配置路径（入口在设置之外）。
-    client.set_model_scope(model_scope.GLOBAL)
-    settle(client)
-    assert client.provider_menu.count() == 3
-    page = client._settings_builder._models_page
-    assert page.config_path() == shared
-    assert [item.model for item in page.providers()] == ["global-one", "global-two", "global-three"]

@@ -8,16 +8,15 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QLabel, QPushButton,
+from PySide6.QtWidgets import (QApplication, QFrame, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
 from codepulse.desktop.settings import desktop_models
-from codepulse.config import ConfigError, ProviderConfig, project_config_path
+from codepulse.config import ProviderConfig, project_config_path
 from codepulse.desktop.settings.desktop_models import ModelsPage
 from codepulse.provider_catalog import CUSTOM_PROVIDER_KEY
 

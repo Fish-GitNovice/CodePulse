@@ -52,9 +52,13 @@ def window(qapp, monkeypatch, tmp_path):
 
 
 def open_chat(window, name, project=None):
+    import time
     window.conversation_view._request_session_open(
         project or window.project, name, title=name, from_sidebar=True)
-    QApplication.processEvents()
+    deadline = time.monotonic() + 5.0
+    while window.session_id != name and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
     assert window.session_id == name
 
 
@@ -780,7 +784,11 @@ def test_first_mouse_click_after_restart_opens_historical_activities(window, qap
         QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 14))
         assert activity.activities_toggle.isChecked() and activity.process_content.isVisible()
         assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
-        qapp.processEvents()
+        import time
+        deadline = time.monotonic() + 2.0
+        while activity._deferred_stream is not None and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
         assert activity.activities_toggle.isChecked()
         assert activity.isVisible() and activity.process_content.isVisible()
         assert activity._deferred_stream is None

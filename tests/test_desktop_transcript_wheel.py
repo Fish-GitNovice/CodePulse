@@ -276,7 +276,7 @@ def test_range_shrink_clamps_active_wheel_target(transcript):
 
 
 def test_reveal_scroll_area_and_settings_use_smooth_wheel(qapp):
-    from PySide6.QtWidgets import QVBoxLayout, QWidget
+    from PySide6.QtWidgets import QWidget
     from codepulse.desktop.settings.desktop_settings_widgets import CenteredSettingsPage
     from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 

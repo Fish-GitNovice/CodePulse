@@ -10,13 +10,12 @@ import pytest
 
 from codepulse.agent import Agent
 from codepulse.agent.agent_tool import AgentTool, SubAgentHost
-from codepulse.config import ProviderConfig, load, ConfigError
+from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
 from codepulse.llm import TextDelta, StreamEnd, ToolCallComplete
 from codepulse.permission import PermissionEngine
 from codepulse.subagent import load_catalog
 from codepulse.task import Manager as TaskManager
-from codepulse.task.tools import SendMessageTool as BackgroundSend
 from codepulse.team import TeamManager, FileMailbox, Member, detect_backend
 from codepulse.team.coordinator import is_enabled, COORDINATOR_TOOLS
 from codepulse.team.manager import TeamContext, current_team, sanitize_team_name

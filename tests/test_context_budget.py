@@ -20,10 +20,10 @@ def test_200k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
     try:
         manager = ContextManager(provider, new_session_runtime(tmp_path))
         assert restored.context_window == provider.context_window == manager.context_window == 200_000
-        assert manager.auto_threshold == compaction_threshold(200_000) == 175_000
-        assert manager.input_limit(4096) == 175_000
+        assert manager.auto_threshold == compaction_threshold(200_000, 4096) == 164_904
+        assert manager.input_limit(4096) == 164_904
         # Large generation budgets must reduce input space even with 200K capacity.
-        assert manager.input_limit(65_536) == 131_464
+        assert manager.input_limit(65_536) == 103_464
     finally:
         asyncio.run(provider._client.close())
 
@@ -41,11 +41,10 @@ def test_300k_configuration_reaches_provider_and_compaction(tmp_path):
         assert restored.context_window == provider.context_window == 300_000
         manager = ContextManager(provider, new_session_runtime(tmp_path))
         assert manager.context_window == 300_000
-        assert manager.auto_threshold == compaction_threshold(300_000) == 262_500
-        # 32K 输出预留仍然剩下 264,232，低于阈值，故输入上限就是阈值本身。
-        assert manager.input_limit(32_768) == 262_500
-        # 输出预留大到吃掉余量时，输入上限按窗口 − 输出 − 安全余量收窄。
-        assert manager.input_limit(150_000) == 147_000
+        assert manager.auto_threshold == compaction_threshold(300_000, 32_768) == 236_232
+        assert manager.input_limit(32_768) == 236_232
+        # 输出预留大到吃掉余量时，输入上限按窗口 − 输出 − 安全余量 − 阶段余量收窄。
+        assert manager.input_limit(150_000) == 119_000
     finally:
         asyncio.run(provider._client.close())
 
@@ -69,11 +68,11 @@ def test_512k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
         assert restored.for_background_model('qwen3.6-flash').context_window == 512_000
         manager = ContextManager(provider, new_session_runtime(tmp_path))
         assert manager.context_window == 512_000
-        assert manager.auto_threshold == compaction_threshold(512_000) == 448_000
+        assert manager.auto_threshold == compaction_threshold(512_000, 32_768) == 448_232
         assert safety_margin(512_000) == 3_000
-        assert manager.input_limit(32_768) == 448_000
-        assert manager.input_limit(65_536) == 443_464
-        assert manager.input_limit(131_072) == 377_928
+        assert manager.input_limit(32_768) == 448_232
+        assert manager.input_limit(65_536) == 415_464
+        assert manager.input_limit(131_072) == 349_928
         env = gather_environment('v5', restored.model, tmp_path, include_git=False,
                                  context_window=provider.context_window).render()
         assert '上下文窗口: 512000 tokens' in env
@@ -82,13 +81,13 @@ def test_512k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
 
 
 @pytest.mark.parametrize('window,output,expected', [
-    (200_000, 4096, 175_000), (128_000, 4096, 95_000),
-    (1_000_000, 4096, 875_000), (400_000, 4096, 350_000),
-    (262_144, 4096, 229_376), (1_000_000, 150_000, 847_000),
-    (200_000, 65_536, 131_464), (10_000, 4096, 5000),
-    (300_000, 4096, 262_500), (300_000, 32_768, 262_500), (300_000, 150_000, 147_000),
-    (512_000, 4096, 448_000), (512_000, 32_768, 448_000), (512_000, 65_536, 443_464),
-    (512_000, 131_072, 377_928),
+    (200_000, 4096, 164_904), (128_000, 4096, 92_904),
+    (1_000_000, 4096, 964_904), (400_000, 4096, 364_904),
+    (262_144, 4096, 227_048), (1_000_000, 150_000, 819_000),
+    (200_000, 65_536, 103_464), (10_000, 4096, 2_404),
+    (300_000, 4096, 264_904), (300_000, 32_768, 236_232), (300_000, 150_000, 119_000),
+    (512_000, 4096, 476_904), (512_000, 32_768, 448_232), (512_000, 65_536, 415_464),
+    (512_000, 131_072, 349_928),
     (10_000, 10_000, 0),
 ])
 def test_input_limit_reserves_output_and_safety(window, output, expected):
@@ -96,7 +95,7 @@ def test_input_limit_reserves_output_and_safety(window, output, expected):
     assert expected + output + safety_margin(window) <= window or expected == 0
 
 
-@pytest.mark.parametrize('window,used', [(200_000, 140_000), (512_000, 440_000), (1_000_000, 300_000), (1_000_000, 850_000)])
+@pytest.mark.parametrize('window,used', [(200_000, 140_000), (512_000, 440_000), (1_000_000, 300_000), (1_000_000, 900_000)])
 def test_agent_uses_available_window_without_premature_compaction(tmp_path, window, used):
     from codepulse.agent import Agent
     from codepulse.conversation import Conversation
@@ -152,7 +151,7 @@ def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
     try:
         assert win.context_window == 512_000
         assert win.context_ring.window_tokens == 512_000
-        assert win.context_ring.threshold == 448_000
+        assert win.context_ring.threshold == 476_904
 
         win.show_usage = True
         win.conversation.add_user('测试 512K 上下文')
@@ -162,10 +161,10 @@ def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
         assert win.context_ring.popup._fraction.text() == '191.1k / 512.0k'
         win.context_ring.hide_popup()
 
-        win.conversation.update_usage(448_000)
+        win.conversation.update_usage(476_904)
         win.context_ring.show_popup()
         assert '已达压缩阈值' in win.context_ring.popup.usage.text()
-        assert win.context_ring.popup._fraction.text() == '448.0k / 512.0k'
+        assert win.context_ring.popup._fraction.text() == '476.9k / 512.0k'
         win.context_ring.hide_popup()
 
         # Worker 线程先写入 context_window 后发出 TurnStateSync 时，GUI 线程仍会刷新圆环。
@@ -181,7 +180,7 @@ def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
         ))
         win.conversation_view._drain()
         assert win.context_ring.window_tokens == 512_000
-        assert win.context_ring.threshold == 448_000
+        assert win.context_ring.threshold == 476_904
     finally:
         win.close()
         win.deleteLater()

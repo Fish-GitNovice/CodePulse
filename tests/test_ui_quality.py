@@ -499,3 +499,14 @@ async def _collect_events(agent, conv):
     events = [ev async for ev in agent.run(conv)]
     assert not any(ev.err for ev in events)
     return events
+
+
+def test_read_file_suggests_skipping_oversized_single_line(tmp_path):
+    target = tmp_path / 'bundled.html'
+    target.write_text('header\n' + ('x' * 300_000) + '\nfooter\n', encoding='utf-8')
+    reg = new_default_registry(tmp_path)
+    res = asyncio.run(reg.execute('read', {'path': 'bundled.html', 'offset': 2, 'limit': 10}))
+    assert not res.is_error
+    assert 'offset=3' in res.content
+    res_next = asyncio.run(reg.execute('read', {'path': 'bundled.html', 'offset': 3, 'limit': 10}))
+    assert not res_next.is_error and 'footer' in res_next.content

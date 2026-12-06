@@ -15,6 +15,12 @@ from codepulse.background import (
 from codepulse.tool.bash import Bash
 
 
+@pytest.fixture(autouse=True)
+def _isolate_registry(tmp_path, monkeypatch):
+    """后台任务会往 CODEPULSE_HOME/run 落盘登记；测试不能写用户真实目录。"""
+    monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "home"))
+
+
 def wait_for(predicate, timeout=20.0):
     limit = time.monotonic() + timeout
     while time.monotonic() < limit:
@@ -144,6 +150,86 @@ def test_snapshot_is_scoped_and_lists_running_first(tmp_path):
 
     assert hub.kill_scope(("proj", "s1")) == 1
     assert hub.get(other.terminal_id).running
+    hub.cancel(other.terminal_id)  # 测试自己起的进程要自己收，别留给下一个测试
+
+
+def test_kill_all_terminates_every_session_not_just_one(tmp_path):
+    """关窗走的是全量清理：别的会话的后台进程也不能活下来。
+
+    `kill_scope` 只按当前会话清，切过项目/会话之后就会漏——这是窗口关了却
+    留下孤儿进程的那条路径。
+    """
+    hub = BackgroundTasks()
+    views = []
+    for index, scope in enumerate((("proj", "s1"), ("proj", "s2"), ("proj", "s3"))):
+        folder = tmp_path / f"task-{index}"
+        folder.mkdir()
+        views.append(spawn(hub, "import time\ntime.sleep(60)\n", cwd=folder, scope=scope))
+    assert wait_for(lambda: all(hub.get(view.terminal_id).running for view in views))
+
+    assert hub.kill_all() == 3
+    assert wait_for(lambda: not any(hub.get(view.terminal_id).running for view in views))
+
+
+def test_kill_all_is_concurrent_and_budgeted(tmp_path, monkeypatch):
+    """终止必须并发且受总预算约束。
+
+    串行实现里每个任务都要等自己的宽限期，3 个任务就是 3 倍关窗时间——用户看到
+    的是"点了关闭没反应"。这里把单次终止拖慢到 0.8s 并让它失败，验证总耗时被
+    budget 截断而不是叠加。
+    """
+    hub = BackgroundTasks()
+    views = []
+    for index in range(3):
+        folder = tmp_path / f"slow-{index}"
+        folder.mkdir()
+        views.append(spawn(hub, "import time\ntime.sleep(60)\n", cwd=folder))
+    assert wait_for(lambda: all(hub.get(view.terminal_id).running for view in views))
+
+    def slow_terminate(process, **_kwargs):
+        time.sleep(0.8)
+        return False  # 模拟杀不掉：调用方只能靠预算收场
+
+    monkeypatch.setattr(background, "_terminate", slow_terminate)
+    # 预算到点后的兜底硬杀也要假装失败，否则进程真被收掉，断言就测不到
+    # "不假装结束"这个行为。兜底现在是"同步发信号 + 异步回收"两段，两段都得挡。
+    monkeypatch.setattr(background, "_signal_tree", lambda process: None)
+    monkeypatch.setattr(background, "kill_process_tree_sync", lambda process, **_kw: False)
+    started = time.monotonic()
+    hub.kill_all(budget=1.0)
+    elapsed = time.monotonic() - started
+    try:
+        assert elapsed < 1.8, f"终止没有并发：耗时 {elapsed:.2f}s"
+        # 杀不掉的不能假装结束：标成 ended 会让后续清理（再次 kill_all、
+        # 面板关闭）全部跳过它，进程就变成没人认领的孤儿。
+        assert hub.active_count(("proj", "s1")) == 3
+    finally:
+        monkeypatch.undo()
+        hub.kill_all(budget=5.0)
+        for view in views:
+            hub.cancel(view.terminal_id)
+        assert all(hub.get(view.terminal_id).ended_at is not None for view in views)
+
+
+def test_force_kill_signals_before_it_returns(tmp_path):
+    """兜底硬杀必须**在返回前**把信号发出去。
+
+    关窗流程调完 ``kill_all`` 就返回，Qt 事件循环随即结束、解释器开始退出，
+    daemon 线程会被直接掐掉。如果发信号也排在线程里，"用户点关闭"这一刻恰好
+    可能还没轮到它，进程就留成了孤儿。这里不 join 任何线程，只看进程是否在
+    短时间内自己消失。
+    """
+    hub = BackgroundTasks()
+    view = spawn(hub, "import time\ntime.sleep(60)\n", cwd=tmp_path)
+    assert wait_for(lambda: hub.get(view.terminal_id).running)
+    task = hub._tasks[view.terminal_id]
+    process = task.process
+    assert process is not None
+
+    background._force_kill_async(process)
+
+    assert wait_for(lambda: process.poll() is not None, timeout=8.0), "信号没有发出，进程仍在跑"
+    assert wait_for(lambda: hub.get(view.terminal_id).ended_at is not None, timeout=8.0)
 
 
 def test_background_scope_context_binds_session(tmp_path):

@@ -12,7 +12,8 @@ from PySide6.QtTest import QTest
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_icon_spin import spinner_for
-from test_desktop_workspace import qapp, window, wait_until
+from test_desktop_workspace import qapp, window, wait_until  # noqa: F401
+from test_desktop_workspace import wait_until
 
 
 def _icon_bytes(button):

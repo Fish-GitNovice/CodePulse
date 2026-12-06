@@ -17,7 +17,7 @@ import pytest
 from PySide6.QtWidgets import QApplication, QWidget
 
 import codepulse.conversation as conversation_module
-from codepulse.conversation import Conversation, _message_units
+from codepulse.conversation import Conversation
 from codepulse.desktop.shell.desktop_panels import ContextRing
 from codepulse.llm import Message, ToolResultBlock, ToolUseBlock
 from codepulse.session import projects as project_module

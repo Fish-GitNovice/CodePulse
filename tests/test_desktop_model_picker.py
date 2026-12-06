@@ -280,7 +280,6 @@ def test_long_model_name_elides_instead_of_widening_the_popup(client):
     """一个超长模型名不该把行撑得比弹层还宽——那样 elide 永不生效，末行被硬切。"""
     from dataclasses import replace
 
-    from codepulse.config import ProviderConfig
     from codepulse.desktop.theme.desktop_ui import elide
 
     long_name = "anthropic-claude-3-5-sonnet-20241022-thinking-preview"

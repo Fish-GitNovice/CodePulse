@@ -8,7 +8,8 @@ from PySide6.QtTest import QTest
 
 from codepulse.desktop.shell import desktop_loop
 from codepulse.llm import StreamEnd, TextDelta
-from test_desktop_commands import qapp, window, wait_until
+from test_desktop_commands import qapp, window, wait_until  # noqa: F401
+from test_desktop_commands import wait_until
 
 
 def test_slow_checkpoint_does_not_block_gui_timer_or_outlive_turn(window, monkeypatch):

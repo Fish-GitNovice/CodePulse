@@ -10,7 +10,7 @@ from codepulse.background import BackgroundTasks, scope_key
 from codepulse.desktop.shell.desktop_background_tasks import (
     BackgroundTaskDetail, pill_text, short_title, status_text,
 )
-from test_desktop_glass import qapp, window
+from test_desktop_glass import qapp, window  # noqa: F401
 
 
 @pytest.fixture

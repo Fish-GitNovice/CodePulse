@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication
 
 from codepulse.agent import Agent
 from codepulse.desktop.chat.desktop_clarification import (
-    CARD_GAP, REVEAL_MS, pending_question, show_question)
+    CARD_GAP, pending_question)
 from codepulse.desktop.desktop_events import Finished, ModelEvent
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.permission import PermissionEngine

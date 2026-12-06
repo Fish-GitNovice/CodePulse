@@ -10,10 +10,9 @@
    贴到侧栏右缘。收起来之后必须有一个位置明确、能点、Esc 也认的退路。
 """
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, settle, window  # noqa: F401
 from test_workspace_drag_frames import open_workspace
 
 from codepulse.desktop.theme import desktop_theme as theme

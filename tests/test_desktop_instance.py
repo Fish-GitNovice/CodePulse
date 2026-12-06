@@ -5,11 +5,9 @@
 """
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 
-import pytest
 from PySide6.QtCore import QSettings
 
 from codepulse.desktop.shell import desktop_instance

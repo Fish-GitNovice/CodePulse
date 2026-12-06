@@ -5,7 +5,8 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, window, settle  # noqa: F401
+from test_desktop_redesign import settle
 
 
 def seed(window):

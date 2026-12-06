@@ -16,7 +16,8 @@ from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
 from codepulse.desktop.theme.desktop_theme_transition import ThemeReveal, ThemeToggleButton, toggle_theme
 from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.agent import ToolPhase, ToolEvent
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, window, settle  # noqa: F401
+from test_desktop_redesign import settle
 
 
 def complete(window, app):
@@ -287,7 +288,6 @@ def test_covered_widgets_skip_paints_during_the_reveal(window, app):
     counter.show()
     counter.raise_()
     app.processEvents()
-    baseline = counter.paints
     assert toggle_theme(window)
     # 抓旧帧的 window.grab() 会正当渲染一次（旧帧里得有这颗按钮的像素）。
     after_toggle = counter.paints

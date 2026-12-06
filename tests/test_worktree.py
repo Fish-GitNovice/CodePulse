@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from codepulse.agent import Agent
 from codepulse.agent.agent_tool import AgentTool, SubAgentHost
 from codepulse.agent.agent_worktree import build_worktree_notice, run_in_worktree
 from codepulse.conversation import Conversation
@@ -548,7 +547,6 @@ def test_auto_cleanup_branches(repo):
 
 def test_sweep_stale_three_layers(repo_with_remote):
     manager = Manager(repo_with_remote)
-    root = repo_with_remote
 
     async def prepare():
         # 1) 临时命名 + 无变更 → 应被清理
@@ -629,6 +627,15 @@ def test_six_core_tools_follow_ctx_cwd(repo):
             results["read"] = await registry.execute("read", {"path": "probe.txt"})
             results["write"] = await registry.execute("write", {"path": "new.txt", "content": "written"})
             results["edit"] = await registry.execute("edit", {"path": "probe.txt", "old_string": "in-worktree", "new_string": "edited"})
+            results["write_py"] = await registry.execute("write", {"path": "mod.py", "content": "def alpha():\n    return 1\n\ndef beta():\n    return 2\n"})
+            results["outline"] = await registry.execute("read", {"path": "mod.py", "outline": True})
+            results["edit_batch"] = await registry.execute("edit", {
+                "path": "mod.py",
+                "edits": [
+                    {"old_string": "return 1", "new_string": "return 10"},
+                    {"old_string": "return 2", "new_string": "return 20"},
+                ],
+            })
             results["find"] = await registry.execute("find", {"pattern": "*.txt"})
             results["search"] = await registry.execute("search", {"pattern": "edited"})
             results["run"] = await registry.execute("run", {"command": "cd" if os.name == "nt" else "pwd"})
@@ -640,14 +647,18 @@ def test_six_core_tools_follow_ctx_cwd(repo):
     assert (worktree / "new.txt").read_text(encoding="utf-8") == "written"
     assert not (repo / "new.txt").exists()
     assert "edited" in (worktree / "probe.txt").read_text(encoding="utf-8")
+    assert "alpha" in results["outline"].content and "beta" in results["outline"].content
+    assert not results["edit_batch"].is_error
+    assert "return 10" in (worktree / "mod.py").read_text(encoding="utf-8")
+    assert not (repo / "mod.py").exists()
     assert all("worktrees" in line for line in results["find"].content.splitlines())
     assert "edited" in results["search"].content and "worktrees" in results["search"].content
     assert "worktrees" in results["run"].content
     # ctx 注入不暴露工作目录参数；环境与退出码策略是显式执行参数。
-    # read 保留缓存控制，并提供严格的全表记录计数与数值极值查询。
+    # read 保留缓存、代码结构大纲，以及严格的全表记录计数与数值极值查询。
     # run 多两个显式参数：run_in_background 与它的显示名 description（后台任务面板）。
     assert registry.get("read").parameters["properties"].keys() == {
-        "path", "offset", "limit", "force", "count_rows", "stat", "column"}
+        "path", "offset", "limit", "force", "outline", "count_rows", "stat", "column"}
     assert registry.get("run").parameters["properties"].keys() == {
         "command", "shell", "timeout", "env", "expected_exit_codes", "run_in_background", "description"}
 
@@ -989,3 +1000,27 @@ def test_tui_degrades_without_worktree_manager(monkeypatch, repo):
             assert "功能未启用" in screen_text(app), screen_lines(app)
             assert app.effective_cwd() == str(repo)
     asyncio.run(run())
+
+
+def test_worktree_core_tools_handle_deep_paths(repo):
+    from codepulse.mutations import win_long_path
+
+    worktree = repo / ".codepulse" / "worktrees" / "deep"
+    nested = worktree / ("sub_" + "x" * max(16, 210 - len(str(worktree))))
+    win_long_path(nested).mkdir(parents=True, exist_ok=True)
+    registry = new_default_registry(repo)
+
+    async def check():
+        with with_cwd(str(worktree)):
+            rel = f"{nested.name}/deep_file.py"
+            wrote = await registry.execute("write", {"path": rel, "content": "def f():\n    return 1\n"})
+            assert not wrote.is_error
+            edited = await registry.execute("edit", {"path": rel, "old_string": "return 1", "new_string": "return 2"})
+            assert not edited.is_error
+            read_res = await registry.execute("read", {"path": rel})
+            assert not read_res.is_error and "return 2" in read_res.content
+            outline = await registry.execute("read", {"path": rel, "outline": True})
+            assert not outline.is_error and "f" in outline.content
+
+    asyncio.run(check())
+    assert "return 2" in win_long_path(nested / "deep_file.py").read_text(encoding="utf-8")

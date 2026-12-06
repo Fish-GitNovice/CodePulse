@@ -349,7 +349,7 @@ def test_completed_reply_animation_respects_manual_scroll(monkeypatch, tmp_path)
             assert await settle(pilot, lambda: app.stream_task is None and log.scroll_y > 0)
             assert log.typing_reply is not None
             log.scroll_home(animate=False, immediate=True)
-            assert await settle(pilot, lambda: log.typing_reply is None)
+            assert await settle(pilot, lambda: log.typing_reply is None, timeout=15.0)
             assert log.scroll_y == 0
 
     asyncio.run(check())

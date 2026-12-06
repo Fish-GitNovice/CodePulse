@@ -119,7 +119,6 @@ def _run_agent(tmp_path, goal, scripts, mode='bypassPermissions'):
 
     from codepulse.agent import Agent
     from codepulse.conversation import Conversation
-    from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
     from codepulse.tool import new_default_registry
 
     class Provider:

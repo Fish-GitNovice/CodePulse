@@ -3,7 +3,6 @@ import asyncio
 import base64
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 
@@ -140,7 +139,10 @@ def test_pythonw_environment_recommends_console_python_for_services(tmp_path, mo
 @pytest.mark.skipif(os.name != 'nt', reason='Windows incident and real taskkill semantics')
 def test_real_single_service_shutdown_leaves_host_running(tmp_path):
     # The target belongs to this test; never execute a broad kill in regression QA.
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+    # Use the base Python executable so a venv trampoline shim does not race
+    # ahead of `taskkill /T` and exit before taskkill terminates the parent PID.
+    python_exe = getattr(sys, '_base_executable', sys.executable)
+    child = subprocess.Popen([python_exe, '-c', 'import time; time.sleep(30)'],
                              creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         result = asyncio.run(new_default_registry(tmp_path).execute('run', {

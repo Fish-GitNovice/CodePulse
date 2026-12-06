@@ -11,8 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from codepulse.document_text import DocumentText, read_document
-from codepulse.desktop.chat.desktop_chat_code import relative_file_href, resolved_root
+from codepulse.document_text import read_document
+from codepulse.desktop.chat.desktop_chat_code import relative_file_href
 from codepulse.tool.search import _clean_relative, iter_files, ScanBudget
 
 

@@ -1,5 +1,4 @@
 """Repository content cannot approve itself or raise a delegated caller's ceiling."""
-from pathlib import Path
 
 import pytest
 import yaml

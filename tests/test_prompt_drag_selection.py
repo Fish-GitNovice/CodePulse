@@ -9,7 +9,7 @@ QPlainTextEdit 原生就有"按下-拖动-释放"的连续选区，但要防两�
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QContextMenuEvent, QCursor, QImage, QPainter, QRegion, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -83,7 +83,6 @@ def test_drag_beyond_bottom_reaches_document_end(window):
     box = window.input
     box.setPlainText("\n".join(f"第{i}行内容 abcdefghij" for i in range(3)))
     settle()
-    row = point_at(box, 0).y()
     drag_select(box, point_at(box, 0),
                 QPoint(point_at(box, 0).x(), box.viewport().height() + 60))
     assert box.textCursor().selectionEnd() == len(box.toPlainText())

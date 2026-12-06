@@ -14,8 +14,9 @@ from PySide6.QtWidgets import QApplication, QWidget
 from codepulse.desktop.workspace import desktop_document_preview as preview
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.workspace.desktop_workspace_data import read_preview
-from test_desktop_workspace import qapp, wait_until, window
-from test_document_layout import converter
+from test_document_layout import converter  # noqa: F401
+from test_desktop_workspace import qapp, wait_until, window  # noqa: F401
+from test_desktop_workspace import wait_until
 
 
 def homework(path, color='red'):

@@ -8,9 +8,7 @@ Django 侧（health 减信息、限流 IP 信任链）在 services/auth/auth_ser
 """
 import asyncio
 import hashlib
-import json
 import secrets
-import sqlite3
 import sys
 from pathlib import Path
 
@@ -24,7 +22,7 @@ from codepulse.account.web_accounts import (_HASH_PREFIX, _SCRYPT_LEGACY_N, Acco
 from codepulse.history import append as history_append, load as history_load
 from codepulse.mcp.client import MCPClient
 from codepulse.permission.engine import PermissionEngine, sensitive_config_reason
-from codepulse.permission.rule import RuleSet, secret_file_name
+from codepulse.permission.rule import secret_file_name
 from codepulse.secret_guard import register_secret, reset_registered
 from codepulse.skills.types import ToolSpec
 from codepulse.tool.skill_tool import SkillTool

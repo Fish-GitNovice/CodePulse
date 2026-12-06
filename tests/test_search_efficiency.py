@@ -1,7 +1,6 @@
 """Search freshness, reusable subprocesses, cancellation and recovery."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 import subprocess
 import threading
 import time
@@ -261,3 +260,92 @@ def test_denied_path_never_starts_a_worker(tmp_path, pool):
 def test_missing_directory_returns_next_step_without_starting_a_worker(tmp_path, pool):
     result = asyncio.run(search.Grep(tmp_path).execute({'path': str(tmp_path / 'missing'), 'pattern': 'x'}))
     assert not result.is_error and '继续' in result.content and not pool.workers
+
+
+def test_subdirectory_search_reuses_fresh_ancestor_cache(tmp_path, cached_search):
+    sub = tmp_path / 'pkg' / 'sub'
+    sub.mkdir(parents=True)
+    target = sub / 'mod.py'
+    target.write_text('needle', encoding='utf-8')
+    other = tmp_path / 'root.py'
+    other.write_text('other', encoding='utf-8')
+    assert set(search.iter_files(tmp_path, budget=search.ScanBudget())) == {target, other}
+    assert cached_search.call_count == 1
+    assert list(search.iter_files(sub, budget=search.ScanBudget())) == [target]
+    assert cached_search.call_count == 1
+
+
+def test_truncated_or_nested_git_subdirectory_does_not_reuse_ancestor_cache(tmp_path, monkeypatch):
+    cache = FileListCache(ttl=30)
+    monkeypatch.setattr(search, 'file_lists', cache)
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    a = tmp_path / 'a.txt'
+    b = sub / 'b.txt'
+    a.write_text('1', encoding='utf-8')
+    b.write_text('2', encoding='utf-8')
+    # Truncated parent listing (limit=1) must not be sliced for subdirectories.
+    listed = cache.files(tmp_path, lambda _r: [a, b], ignored=search.IGNORED_DIRS, limit=1)
+    assert listed == (a,)
+    sub_calls = Mock(return_value=[b])
+    assert cache.files(sub, sub_calls, ignored=search.IGNORED_DIRS, limit=10) == (b,)
+    assert sub_calls.call_count == 1
+
+    # Nested .git boundary must also isolate subdirectory listing.
+    nested = tmp_path / 'nested_repo'
+    (nested / '.git').mkdir(parents=True)
+    c = nested / 'c.txt'
+    c.write_text('3', encoding='utf-8')
+    cache.files(tmp_path, lambda _r: [a, b], ignored=search.IGNORED_DIRS, limit=10)
+    nested_calls = Mock(return_value=[c])
+    assert cache.files(nested, nested_calls, ignored=search.IGNORED_DIRS, limit=10) == (c,)
+    assert nested_calls.call_count == 1
+
+
+def test_grep_overlaps_worker_warm_with_collection(tmp_path, monkeypatch, pool):
+    target = tmp_path / 'a.py'
+    target.write_text('hit_token', encoding='utf-8')
+    warm_started = threading.Event()
+    collect_entered = threading.Event()
+    overlapped = False
+
+    orig_warm = pool.warm
+
+    def tracked_warm():
+        warm_started.set()
+        collect_entered.wait(timeout=1.0)
+        return orig_warm()
+
+    orig_iter = search.iter_files
+
+    def tracked_iter(*args, **kwargs):
+        collect_entered.set()
+        if warm_started.wait(timeout=1.0):
+            nonlocal overlapped
+            overlapped = True
+        return orig_iter(*args, **kwargs)
+
+    monkeypatch.setattr(pool, 'warm', tracked_warm)
+    monkeypatch.setattr(search, 'iter_files', tracked_iter)
+    result = asyncio.run(search.Grep(tmp_path).execute({'path': str(tmp_path), 'pattern': 'hit_token'}))
+    assert not result.is_error and 'hit_token' in result.content
+    assert overlapped
+
+
+def test_inspection_environment_disables_optional_git_locks_and_preserves_cache(tmp_path, cached_search):
+    import shutil
+    from codepulse.git_safety import inspection_environment
+    from codepulse.prompt.environment import gather_environment
+
+    assert inspection_environment()['GIT_OPTIONAL_LOCKS'] == '0'
+    if not shutil.which('git'):
+        pytest.skip('requires Git')
+    git(tmp_path, 'init')
+    tracked = tmp_path / 'tracked.txt'
+    tracked.write_text('hello', encoding='utf-8')
+    git(tmp_path, 'add', 'tracked.txt')
+    assert list(search.iter_files(tmp_path, budget=search.ScanBudget())) == [tracked]
+    assert cached_search.call_count == 1
+    assert gather_environment('v5', 'test', tmp_path).git_status == '1 个文件有改动'
+    assert list(search.iter_files(tmp_path, budget=search.ScanBudget())) == [tracked]
+    assert cached_search.call_count == 1

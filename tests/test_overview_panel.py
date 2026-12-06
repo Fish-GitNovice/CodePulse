@@ -15,7 +15,6 @@ from codepulse.agent_events import ToolEvent, ToolPhase
 from codepulse.background import background_scope
 from codepulse.conversation import Conversation
 from codepulse.desktop.shell.desktop_overview_state import (
-    OverviewStore,
     format_elapsed_mmss,
     format_short_model_name,
     format_tool_duration,
@@ -23,7 +22,7 @@ from codepulse.desktop.shell.desktop_overview_state import (
 from codepulse.desktop.workspace.desktop_subagent_detail import SubagentDetail
 from codepulse.task import Manager, Status, SubagentSnapshot
 from codepulse.tool.base import Result
-from test_desktop_glass import qapp, window
+from test_desktop_glass import qapp, window  # noqa: F401
 
 
 # ── 1. 后端可观测链路：_forward_event / task.Manager 快照、订阅、前台内联与持久化 ──
@@ -1352,3 +1351,64 @@ def test_overview_tracks_static_previews_and_history_bg_and_subagents(window):
 
 
 
+def test_capsule_opened_floating_pin_button_docks_on_first_click(window):
+    """通过胶囊打开未固定浮层后，首次点击图钉按钮必须立即停靠（不能空点一次）。"""
+    from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, PlanSnapshot, PlanStepItem
+
+    window.show()
+    window.resize(1280, 820)
+    window._set_chat_mode(True)
+    window.file_workspace.set_open(False)
+    ctrl = window.overview_controller
+    store = window.overview_store
+    orig_pinned = ctrl.is_pinned()
+    orig_snap = store.snapshot
+    try:
+        if not ctrl.is_pinned():
+            ctrl.toggle_pinned()
+        ctrl.close_panel()
+        store.snapshot = OverviewSnapshot(
+            plan=PlanSnapshot(
+                steps=(PlanStepItem("步骤一", "in_progress"),),
+                done_count=0,
+                total_count=1,
+                progress_pct=0,
+                source="plan",
+            ),
+            is_busy=True,
+            turn_elapsed_sec=3.0,
+            turn_elapsed_text="0:03",
+        )
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.isVisible()
+
+        # 点击右上角胶囊打开浮层：图钉应为未固定态且控制器偏好同步为 False
+        QTest.mouseClick(ctrl.capsule.pill, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert ctrl.is_floating_visible()
+        assert not ctrl.is_docked_visible()
+        assert ctrl.content.pin_button.property("pinned") is False
+        assert not ctrl.is_pinned()
+
+        # 首次点击图钉按钮：立即切换为右侧停靠，无需点第二次
+        QTest.mouseClick(ctrl.content.pin_button, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert ctrl.is_docked_visible()
+        assert not ctrl.is_floating_visible()
+        assert ctrl.content.pin_button.property("pinned") is True
+        assert ctrl.is_pinned()
+
+        # 再次点击图钉按钮：立即切回未固定浮层
+        QTest.mouseClick(ctrl.content.pin_button, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert ctrl.is_floating_visible()
+        assert not ctrl.is_docked_visible()
+        assert ctrl.content.pin_button.property("pinned") is False
+        assert not ctrl.is_pinned()
+    finally:
+        store.snapshot = orig_snap
+        ctrl.content.render(orig_snap)
+        if ctrl.is_pinned() != orig_pinned:
+            ctrl.toggle_pinned()
+        ctrl.close_panel()

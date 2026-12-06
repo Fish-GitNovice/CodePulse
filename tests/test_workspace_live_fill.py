@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, settle, window  # noqa: F401
 from test_desktop_workspace import wait_until
 from test_workspace_drag_frames import open_workspace
 from codepulse.desktop.workspace import desktop_workspace_browser as browser_module

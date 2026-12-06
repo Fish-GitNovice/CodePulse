@@ -1,7 +1,6 @@
 """Streamable HTTP handshake and bounded paginated discovery contracts."""
 import asyncio
 import io
-import json
 from types import SimpleNamespace
 
 import pytest

@@ -111,7 +111,7 @@ def test_http_hooks_are_gated_too(tmp_path):
 
 def test_fingerprint_covers_everything_that_changes_what_executes():
     from codepulse.hook.event import Event
-    from codepulse.hook.rule import Action, HttpAction, PromptAction, Rule, ShellAction
+    from codepulse.hook.rule import Action, HttpAction, Rule, ShellAction
 
     base = Rule("a", Event.STOP, Action("shell", shell=ShellAction("echo hi")))
     other_command = Rule("a", Event.STOP, Action("shell", shell=ShellAction("echo bye")))

@@ -308,7 +308,7 @@ def test_selection_palette_is_shared_across_white_panels(window):
     template = dialog.styleSheet()
     assert template
 
-    from codepulse.desktop.settings.desktop_settings_style import adapt_sheet, palette
+    from codepulse.desktop.settings.desktop_settings_style import palette
     editor = make_provider_editor(dialog)
     picker = editor.panel.styleSheet()
     for colour in (palette()["selected"], palette()["hover"]):

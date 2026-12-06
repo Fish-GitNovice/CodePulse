@@ -8,6 +8,7 @@ import pytest
 
 from codepulse.agent import Agent
 from codepulse.compact import ContextManager, new_session_runtime
+from codepulse.compact.budget import input_limit
 from codepulse.compact.const import MESSAGE_RESULT_CHARS, PREVIEW_HEAD_CHARS, PREVIEW_TAIL_CHARS, PREVIEW_LINE_LIMIT
 from codepulse.compact.layer1 import _preview_head_tail, _spill, offload_and_snip
 from codepulse.compact.manager import _summary_snippet, keep_start
@@ -45,7 +46,10 @@ def conversation_with_active_tools():
 
 
 @pytest.mark.parametrize('offset,expected', [(-1, False), (0, True), (1, True)])
-@pytest.mark.parametrize('window,threshold', [(200_000, 175_000), (1_000_000, 875_000)])
+@pytest.mark.parametrize('window,threshold', [
+    (200_000, input_limit(200_000, 4096)),
+    (1_000_000, input_limit(1_000_000, 4096)),
+])
 def test_automatic_compaction_boundary_and_exact_archive(tmp_path, offset, expected, window, threshold):
     provider = Provider([SUMMARY])
     provider.context_window = window

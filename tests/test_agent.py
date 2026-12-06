@@ -3,7 +3,7 @@ import base64
 import json
 import pytest
 
-from codepulse.agent import Agent, MAX_ITERATIONS_NOTICE, ToolPhase
+from codepulse.agent import Agent, ToolPhase
 from codepulse.conversation import Conversation
 from codepulse.llm import StreamEnd, TextComplete, TextDelta, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart
 from codepulse.tool import new_default_registry

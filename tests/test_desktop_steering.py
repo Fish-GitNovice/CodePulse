@@ -10,7 +10,7 @@ from PySide6.QtTest import QTest
 from codepulse.agent import Event
 from codepulse.agent.steering import SteerResult
 from codepulse.desktop import desktop_events as events
-from test_desktop_glass import qapp, window
+from test_desktop_glass import qapp, window  # noqa: F401
 
 
 def test_busy_send_appends_the_message_to_the_conversation(window, monkeypatch):

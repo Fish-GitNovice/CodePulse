@@ -355,3 +355,39 @@ def test_ui_workflow_reminder_omits_disabled_preview_tools(tmp_path):
     assert not any(event.err for event in events)
     assert 'start_preview' not in provider.requests[0].reminder
     assert failure_state(True, 'tool_budget_exceeded', tool_name='discover_tools') == 'notice'
+
+
+def test_multi_turn_conversation_retains_previously_used_tools(tmp_path):
+    conv = Conversation()
+    conv.add_user('先读取网页')
+    first_provider = Provider([
+        call(DISCOVERY_NAME, {'names': ['web_fetch']}),
+        call('web_fetch', {'url': 'https://example.com'}),
+        finish(),
+    ])
+    first_agent = Agent(
+        first_provider,
+        new_default_registry(tmp_path),
+        tool_loading='adaptive',
+        permission_engine=PermissionEngine(tmp_path, user_dir=tmp_path / 'user', mode='bypassPermissions'),
+    )
+    async def run_conv(agent):
+        return [event async for event in agent.run(conv, PlanMode.NORMAL)]
+
+    events1 = asyncio.run(run_conv(first_agent))
+    assert not any(e.err for e in events1)
+
+    conv.add_user('继续读取另一个页面')
+    second_provider = Provider([
+        call('web_fetch', {'url': 'https://example.org'}),
+        finish(),
+    ])
+    second_agent = Agent(
+        second_provider,
+        new_default_registry(tmp_path),
+        tool_loading='adaptive',
+        permission_engine=PermissionEngine(tmp_path, user_dir=tmp_path / 'user', mode='bypassPermissions'),
+    )
+    events2 = asyncio.run(run_conv(second_agent))
+    assert not any(e.err for e in events2)
+    assert 'web_fetch' in names(second_provider.requests[0])

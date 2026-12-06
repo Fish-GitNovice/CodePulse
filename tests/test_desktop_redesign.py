@@ -5,7 +5,7 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QListWidget, QLineEdit, QPushButton, QComboBox, QSpinBox, QLabel, QStackedWidget
+from PySide6.QtWidgets import QApplication, QListWidget, QLineEdit, QPushButton, QComboBox, QLabel, QStackedWidget
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.theme import desktop_theme as theme

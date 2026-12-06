@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 from codepulse.conversation import Conversation
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell.desktop_panels import _context_breakdown
-from codepulse.llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from codepulse.llm import ImageBlock, Message, ThinkingBlock, ToolUseBlock
 
 
 @pytest.fixture(scope="module")

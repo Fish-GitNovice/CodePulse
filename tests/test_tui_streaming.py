@@ -134,7 +134,6 @@ def test_waiting_and_final_reply_stay_below_question(monkeypatch, tmp_path, size
             assert await settle(
                 pilot, lambda: list(log.query(".transcript-block"))[-2].region.y == reply_y
             ), "回复没有落在流式时的位置上"
-            blocks = list(log.query(".transcript-block"))
             assert await settle(pilot, lambda: not active.display), "显示动画没有正常收尾"
             assert input_area.region.y == input_y
             assert app.query_one("#statusbar", Static).region.y == status_y

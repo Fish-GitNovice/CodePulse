@@ -270,3 +270,146 @@ def test_lazy_review_provider_defers_client_creation_until_stream(monkeypatch):
     asyncio.run(run())
 
 
+def test_desktop_turn_streams_immediately_without_blocking_reply_review_by_default(tmp_path, monkeypatch):
+    import queue
+    from codepulse.config import ProviderConfig
+    from codepulse.conversation import Conversation
+    from codepulse.desktop.shell import desktop_loop
+    from codepulse.permission import PermissionEngine
+
+    monkeypatch.delenv("CODEPULSE_REPLY_REVIEW", raising=False)
+    created_configs = []
+
+    class FakeProvider:
+        name = model = "qwen3.6-flash"
+        context_window = 128000
+        _max_output_tokens = 4096
+
+        async def stream(self, request):
+            yield TextDelta("已为你修复并验证完成。")
+            yield StreamEnd(stop_reason="end_turn")
+
+        async def aclose(self):
+            pass
+
+    def fake_new_provider(cfg):
+        created_configs.append(cfg)
+        return FakeProvider()
+
+    monkeypatch.setattr(desktop_loop, "new_provider", fake_new_provider)
+    monkeypatch.setattr(desktop_loop, "PermissionEngine", lambda cwd, **kw: PermissionEngine(cwd, user_dir=tmp_path / "home", **kw))
+    monkeypatch.setattr(desktop_loop, "DesktopMCP", lambda *a, **k: SimpleNamespace(
+        manager=SimpleNamespace(servers=[], clients={}, errors={}),
+        connection_key=lambda: "offline",
+        can_reuse=lambda r: True,
+        reuse=lambda r: None,
+        connect=lambda: asyncio.sleep(0),
+        close=lambda: asyncio.sleep(0),
+    ))
+    cfg = ProviderConfig("test", "openai-compat", "k", "qwen3.6-flash")
+    worker = SimpleNamespace(
+        project=tmp_path,
+        providers=[cfg],
+        provider_index=0,
+        conversation=Conversation(),
+        session_id="no-review-stall",
+        messages=queue.Queue(),
+        permission_mode="default",
+        _ask_permission=lambda _r: None,
+    )
+    worker.conversation.add_user("你好")
+    desktop_loop.TurnRunner._run_turn(worker)
+    # Ordinary replies skip _LazyReviewProvider & _LazySummaryProvider, so only 1 client is built.
+    assert len(created_configs) == 1
+    model_texts = [ev[1].text for ev in list(worker.messages.queue) if ev[0] == "event" and ev[1].text]
+    assert "".join(model_texts) == "已为你修复并验证完成。"
+
+    # Explicit opt-out CODEPULSE_REPLY_REVIEW=0 never invokes review even on TAIL_RISK suffixes.
+    monkeypatch.setenv("CODEPULSE_REPLY_REVIEW", "0")
+    created_configs.clear()
+
+    class PoliteProvider(FakeProvider):
+        async def stream(self, request):
+            yield TextDelta("有需要随时告诉我。")
+            yield StreamEnd(stop_reason="end_turn")
+
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda cfg: (created_configs.append(cfg) or PoliteProvider()))
+    worker2 = SimpleNamespace(
+        project=tmp_path,
+        providers=[cfg],
+        provider_index=0,
+        conversation=Conversation(),
+        session_id="no-review-opt-out",
+        messages=queue.Queue(),
+        permission_mode="default",
+        _ask_permission=lambda _r: None,
+    )
+    worker2.conversation.add_user("你好")
+    desktop_loop.TurnRunner._run_turn(worker2)
+    assert len(created_configs) == 1
+    model_texts2 = [ev[1].text for ev in list(worker2.messages.queue) if ev[0] == "event" and ev[1].text]
+    assert "".join(model_texts2) == "有需要随时告诉我。"
+
+
+def test_lazy_summary_provider_defers_client_until_compaction_stream(monkeypatch):
+    from codepulse.config import ProviderConfig
+    from codepulse.desktop.shell import desktop_loop
+
+    created = []
+    shared = SimpleNamespace(timeout=600.0, max_retries=0)
+
+    class FakeRaw:
+        name = model = "qwen3.6-flash"
+        context_window = 128000
+        _client = shared
+
+        async def stream(self, request):
+            yield TextDelta("summary")
+            yield StreamEnd(stop_reason="stop")
+
+    monkeypatch.setattr(desktop_loop, "summary_provider_for", lambda cfg: (created.append(cfg) or FakeRaw()))
+    monkeypatch.setattr(desktop_loop, "pool_provider_client", lambda raw, cfg, pool, leases: asyncio.sleep(0, result=False))
+
+    cfg = ProviderConfig("test", "openai-compat", "k", "qwen3.6-flash", summary_model="qwen3.6-flash-lite")
+    lazy = desktop_loop._LazySummaryProvider(cfg, cfg, pool=None, leases=[], shared_client=shared)
+    assert created == []
+    assert lazy._client is shared
+
+    async def check():
+        await lazy.aclose()
+        assert created == []
+        chunks = [ev async for ev in lazy.stream(SimpleNamespace())]
+        assert len(created) == 1 and chunks
+
+    asyncio.run(check())
+
+
+def test_desktop_tool_loading_chooses_full_for_normal_sets_and_adaptive_for_bloated(tmp_path, monkeypatch):
+    from codepulse.desktop.shell.desktop_loop import _desktop_tool_loading
+    from codepulse.tool import BaseTool, Result, new_default_registry
+
+    monkeypatch.delenv("CODEPULSE_TOOL_LOADING", raising=False)
+    reg = new_default_registry(tmp_path)
+    wide_prov = SimpleNamespace(context_window=128_000)
+    narrow_prov = SimpleNamespace(context_window=32_000)
+    assert _desktop_tool_loading(reg, wide_prov) == "full"
+    assert _desktop_tool_loading(reg, narrow_prov) == "adaptive"
+
+    monkeypatch.setenv("CODEPULSE_TOOL_LOADING", "adaptive")
+    assert _desktop_tool_loading(reg, wide_prov) == "adaptive"
+    monkeypatch.delenv("CODEPULSE_TOOL_LOADING", raising=False)
+
+    class FatTool(BaseTool):
+        def __init__(self, idx: int):
+            self.name = f"mcp__rea__fn_{idx:03}"
+            self.description = "heavy schema tool " * 5
+            self.parameters = {"type": "object", "properties": {"p": {"type": "string", "description": "x" * 1800}}}
+
+        async def execute(self, **kwargs):
+            return Result("ok")
+
+    for i in range(25):
+        reg.register(FatTool(i))
+    assert _desktop_tool_loading(reg, wide_prov) == "adaptive"
+
+

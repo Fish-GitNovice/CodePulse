@@ -9,7 +9,6 @@ CSS 的这套 loader 靠三件事成立，这里一条一条量：
 """
 import math
 
-import pytest
 
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QImage, QPainter

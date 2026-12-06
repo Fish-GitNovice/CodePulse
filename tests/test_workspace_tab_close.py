@@ -1,7 +1,7 @@
 """页签胶囊与关闭按钮：圆形胶囊、悬停才显 ×、悬停 × 出圆形底。"""
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QEnterEvent, QHoverEvent
+from PySide6.QtGui import QColor, QHoverEvent
 from PySide6.QtWidgets import QApplication, QTabBar
 
 from codepulse.desktop.theme import desktop_theme as theme

@@ -6,12 +6,13 @@
 3. ``main()`` 的接线顺序——splash 必须在单实例守卫之后创建。
 """
 from pathlib import Path
+import sys
 
 import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.shell.desktop_splash import SplashScreen
@@ -126,7 +127,6 @@ def test_main_applies_saved_theme_before_splash():
     做法：直接跑真正的 ``main()`` 里那段前置逻辑——它必须把深色档案读到之后
     立即 set_theme，使得构造 SplashScreen 之前 ``theme.current()`` 已是 dark。
     """
-    import sys
 
     from PySide6.QtCore import QSettings
 
@@ -316,5 +316,62 @@ def test_app_and_main_window_receive_codepulse_icon(app):
     window = SilverDesktopApp(Path(__file__).resolve().parents[1])
     try:
         assert not window.windowIcon().isNull(), "主窗口应显式设置窗口图标"
+        if sys.platform == "win32" and app.platformName() != "offscreen":
+            import ctypes
+            from ctypes import wintypes
+
+            window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            window.show()
+            app.processEvents()
+            hwnd = int(window.winId())
+            user32 = ctypes.windll.user32
+            user32.SendMessageW.argtypes = (
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+            )
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            get_class_long = getattr(user32, "GetClassLongPtrW", None) or user32.GetClassLongW
+            get_class_long.argtypes = (wintypes.HWND, ctypes.c_int)
+            get_class_long.restype = ctypes.c_size_t
+            user32.LoadIconW.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+            user32.LoadIconW.restype = wintypes.HICON
+            default_app_icon = int(user32.LoadIconW(None, ctypes.c_void_p(32512)) or 0)
+            WM_GETICON = 0x007F
+            assert user32.SendMessageW(hwnd, WM_GETICON, 1, 0) != 0
+            assert user32.SendMessageW(hwnd, WM_GETICON, 0, 0) != 0
+            class_icon = get_class_long(hwnd, -14)
+            assert class_icon not in (0, default_app_icon), (
+                "窗口类 GCLP_HICON 不能停留在系统默认空白窗图标"
+            )
+            from win32com.propsys import propsys, pscon
+
+            store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+            assert store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue() == "CodePulse.Desktop"
+            relaunch_icon = store.GetValue(pscon.PKEY_AppUserModel_RelaunchIconResource).GetValue()
+            assert relaunch_icon.endswith("codepulse.ico,0")
     finally:
         window.close()
+
+
+def test_isolated_splash_timeout_before_finish_still_presents_window(app, monkeypatch):
+    """隔离启动卡若在 finish() 前就超时或结束，finish() 仍必须把主窗口显露出来。"""
+    from PySide6.QtWidgets import QWidget
+
+    splash = SplashScreen()
+    splash.enable_isolated_renderer()
+    # 模拟隔离渲染子进程提前结束（_complete_isolated 在 finish 之前已执行）。
+    monkeypatch.setattr(splash, "_start_isolated_child", lambda: False)
+    splash._proc_done = True
+    splash._timer.stop()
+
+    window = QWidget()
+    window.resize(320, 240)
+    try:
+        splash.show()
+        assert not window.isVisible()
+        splash.finish(window, minimum_ms=100)
+        app.processEvents()
+        assert window.isVisible(), "隔离启动提前结束时 finish() 必须显露主窗口"
+        assert window.windowOpacity() == 1.0
+    finally:
+        window.close()
+        splash.close()

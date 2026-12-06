@@ -410,3 +410,28 @@ def test_every_adapter_stops_before_http_if_serialization_loses_an_image(monkeyp
     with pytest.raises(LLMError, match='图片未完整传入模型请求'):
         asyncio.run(drain())
     assert captured == {}
+
+
+def test_archive_images_handles_deep_project_paths(tmp_path):
+    from codepulse.mutations import win_long_path
+
+    # Make project dir ~185 chars so the nested .codepulse/sessions/.../compactions/images/...
+    # path exceeds Windows 260-char MAX_PATH on both directory/index creation and image writes.
+    deep_project = tmp_path / ('a' * max(16, 185 - len(str(tmp_path))))
+    deep_project.mkdir(parents=True)
+    runtime = new_session_runtime(deep_project)
+    encoded = base64.b64encode(PNG).decode('ascii')
+    messages = [Message('user', '深目录附图', images=[ImageBlock('image/png', encoded, 'deep.png')])]
+    recovery = archive_images(messages, runtime, runtime.session_dir / 'compactions' / 'raw.json')
+    index_path = runtime.session_dir / 'compactions' / 'images' / 'index.json'
+    rows = json.loads(win_long_path(index_path).read_text(encoding='utf-8'))
+    assert len(rows) == 1
+    assert rows[0]['name'] == 'deep.png'
+    assert Path(rows[0]['path']).name.endswith('.png')
+    assert len(Path(rows[0]['path']).stem) == 24
+    assert win_long_path(Path(rows[0]['path'])).exists()
+    assert 'deep.png' in recovery
+    registry = new_default_registry(deep_project)
+    result = asyncio.run(registry.execute('read_image', {'path': rows[0]['path']}))
+    assert not result.is_error
+    assert base64.b64decode(result.image.data) == PNG

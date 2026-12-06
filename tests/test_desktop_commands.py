@@ -15,7 +15,6 @@ from codepulse.desktop import desktop_glass
 from codepulse.agent import Event
 from codepulse.compact.manager import CompactEvent
 from codepulse.conversation import Conversation
-from codepulse.hook.loader import load_with_pending as load_hooks_with_pending
 from codepulse.hook.trust import is_trusted, load_trust, rule_fingerprint
 from codepulse.prompt import EXECUTE_DIRECTIVE
 from codepulse.sessions import new_session_id, save_session
@@ -905,3 +904,27 @@ def test_doctor_command_prints_self_check_report(window):
     assert "【MCP 工具服务" in output
     run(window, "/doctor invalid-arg")
     assert "用法：/doctor" in transcript(window)
+
+
+def test_rewind_command_warns_on_external_tools_and_refreshes_workspace(window, monkeypatch):
+    from codepulse.llm import Message, ToolUseBlock
+
+    target = window.project / "note.txt"
+    target.write_text("before\n", encoding="utf-8")
+    window.conversation.add_user("改文件并跑命令")
+    window.file_history.make_snapshot(window.conversation.messages(), "before")
+    window.file_history.track_edit(str(target))
+    target.write_text("after\n", encoding="utf-8")
+    window.conversation.history.append(
+        Message("assistant", "", tool_uses=[ToolUseBlock("t1", "run", {"command": "echo hi"})])
+    )
+    prompts = []
+    refreshed = []
+    monkeypatch.setattr(window, "_confirm", lambda title, detail, accept_text="确认": prompts.append((title, detail)) or True)
+    monkeypatch.setattr(window.file_workspace, "refresh", lambda: refreshed.append(True))
+
+    window._rewind_command("0")
+    assert prompts and "不在检查点内" in prompts[0][1]
+    assert target.read_text(encoding="utf-8") == "before\n"
+    assert refreshed == [True]
+    assert "命令行 / 外部工具副作用需手动确认" in transcript(window)

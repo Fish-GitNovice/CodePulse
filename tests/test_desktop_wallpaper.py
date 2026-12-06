@@ -71,7 +71,6 @@ def test_choosing_a_picture_applies_at_once_and_cancel_keeps_framing(qapp, monke
     """
     from codepulse.desktop import desktop_glass
     from codepulse.desktop.shell import desktop_panels
-    from PySide6.QtWidgets import QPushButton
     from types import SimpleNamespace
 
     monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(

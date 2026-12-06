@@ -14,7 +14,7 @@ from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell import desktop_panels
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
-from test_desktop_redesign import app, window
+from test_desktop_redesign import app, window  # noqa: F401
 
 
 @pytest.mark.parametrize("appearance", [theme.LIGHT, theme.DARK])
@@ -32,11 +32,15 @@ def test_full_access_dialog_has_clean_corners_without_a_second_outline(window, a
         for x, y in ((4, 4), (dialog.width()-5, 4),
                      (4, dialog.height()-5), (dialog.width()-5, dialog.height()-5)):
             assert pixels.pixelColor(round(x*ratio), round(y*ratio)).alpha() == 0
-        # The sheet reaches the straight edges, with no drawn grey stroke.
+        # The dialog paints its 1-physical-pixel border token on the outer edge and sheet inside, with no second outline.
         sheet = theme.token_color("sheet")
-        for x, y in ((dialog.width()//2, 0), (0, dialog.height()//2),
-                     (dialog.width()-1, dialog.height()//2), (dialog.width()//2, dialog.height()-1)):
-            assert pixels.pixelColor(round(x*ratio), round(y*ratio)) == sheet
+        border = theme.token_color("border")
+        for px, py in ((pixels.width()//2, 0), (0, pixels.height()//2),
+                       (pixels.width()-1, pixels.height()//2), (pixels.width()//2, pixels.height()-1)):
+            assert pixels.pixelColor(px, py) == border
+        for px, py in ((pixels.width()//2, 3), (3, pixels.height()//2),
+                       (pixels.width()-4, pixels.height()//2), (pixels.width()//2, pixels.height()-4)):
+            assert pixels.pixelColor(px, py) == sheet
         if sys.platform == "win32" and app.platformName() == "windows":
             user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
             gdi.CreateRectRgn.argtypes = [ctypes.c_int]*4
@@ -47,7 +51,9 @@ def test_full_access_dialog_has_clean_corners_without_a_second_outline(window, a
             region = gdi.CreateRectRgn(0, 0, 0, 0)
             try:
                 assert user.GetWindowRgn(int(dialog.winId()), region)
-                assert not gdi.PtInRegion(region, round(4*ratio), round(4*ratio))
+                # The native hit region uses a slightly blunter corner radius (REGION_CORNER_SCALE);
+                # verify the outer tip is clipped while the rounded interior stays inside.
+                assert not gdi.PtInRegion(region, round(1*ratio), round(1*ratio))
                 assert gdi.PtInRegion(region, round(12*ratio), round(12*ratio))
             finally:
                 gdi.DeleteObject(region)
@@ -159,7 +165,7 @@ def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, m
     from test_permission_modes import Provider
     config = ProviderConfig('offline', 'openai', 'unused', 'offline', context_window=200_000)
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
-    monkeypatch.setattr('codepulse.desktop.settings.desktop_mcp.load_mcp_servers', lambda _: [])
+    monkeypatch.setattr('codepulse.desktop.settings.desktop_mcp.load_mcp_servers', lambda *_args, **_kwargs: [])
     provider = Provider([[ToolCallComplete('weather', 'get_weather', {'province': '广西', 'city': '玉林'}),
                           StreamEnd(stop_reason='tool_calls')], [TextDelta('玉林多云'), StreamEnd()],
                          [TextDelta('{"suffix":""}'), StreamEnd()]])
@@ -388,3 +394,24 @@ def test_permission_selector_stays_clickable_and_syncs_mode_while_busy(window, a
         app.processEvents()
     assert not window.busy
     assert modes_seen == ["bypassPermissions", "default"]
+
+
+@pytest.mark.parametrize("appearance", [theme.LIGHT, theme.DARK])
+def test_full_access_compact_dialog_toggles_allow_button(window, app, appearance):
+    window.apply_theme(appearance)
+    selector = window.permission_menu
+    selector.showPopup()
+    app.processEvents()
+    selector.popup.switch.click()
+    app.processEvents()
+    dialog = selector.confirmation_dialog
+    assert dialog is not None and dialog.isVisible()
+    try:
+        assert not dialog.allow_button.isEnabled()
+        QTest.mouseClick(dialog.acknowledgement, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert dialog.acknowledgement.isChecked()
+        assert dialog.allow_button.isEnabled()
+    finally:
+        dialog.reject()
+

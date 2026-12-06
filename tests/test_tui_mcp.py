@@ -89,7 +89,6 @@ def test_mcp_command_accepts_arguments():
 
 
 def _make_app(monkeypatch, tmp_path):
-    from codepulse.tui.app import new_provider
 
     class OfflineProvider:
         name = model = "offline"

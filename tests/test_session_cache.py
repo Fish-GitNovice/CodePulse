@@ -198,7 +198,6 @@ def test_legacy_pickle_cache_is_dropped_without_deserialization(tmp_path):
     # 旧版 state.pkl 即使被植入恶意载荷也绝不反序列化：只会被清理并整档重解析。
     (entry / "state.pkl").write_bytes(b"\x80\x04\x95not-a-real-pickle")
 
-    archive = get_session_file_path(tmp_path, "chat")
     meta, _loaded = load_session(str(tmp_path), "chat")
 
     assert meta.message_count == 4
@@ -455,3 +454,21 @@ def test_cache_budget_maintenance_still_evicts_only_cached_files(tmp_path, monke
     assert not (cache / 'entry-0').exists()
     assert (cache / 'entry-1').exists() and (cache / 'entry-2').exists()
     assert archive.read_text(encoding='utf-8') == 'preserved archive'
+
+
+def test_oversized_replay_skips_state_cache_while_keeping_meta(tmp_path, monkeypatch):
+    """Oversized post-compact state skips giant state.json while still writing meta.json."""
+    monkeypatch.setattr(sessions_module, "_MAX_STATE_CACHE_BYTES", 512)
+    conv = Conversation.from_messages([
+        Message(role="user", content="title " + ("x" * 700)),
+        Message(role="assistant", content="reply"),
+    ])
+    save_session(str(tmp_path), "oversized", conv)
+    entry = _cache_entry(tmp_path, "oversized")
+    assert not (entry / "state.json").exists()
+    assert (entry / "meta.json").is_file()
+
+    listed = sessions_module.list_sessions(str(tmp_path))
+    assert any(item.session_id == "oversized" for item in listed)
+    _meta, reloaded = load_session(str(tmp_path), "oversized")
+    assert [m.content for m in reloaded.messages()] == [m.content for m in conv.messages()]

@@ -11,7 +11,7 @@ from codepulse.agent import Agent
 from codepulse.agent.context import active_agent
 from codepulse.config import MCPServerConfig, ProviderConfig
 from codepulse.conversation import Conversation
-from codepulse.execution import ExecutionJournal, RecoveryBlocked, policy_for
+from codepulse.execution import ExecutionJournal, RecoveryBlocked
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete, ToolUseBlock
 from codepulse.memory.automatic import AutomaticMemory
 from codepulse.memory.manager import MemoryManager

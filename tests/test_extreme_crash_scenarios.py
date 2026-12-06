@@ -329,7 +329,7 @@ def test_workspace_terminal_worker_finished_and_surrogate_cursor(tmp_path: Path,
 @pytest.mark.asyncio
 async def test_mcp_client_broken_pipe_and_malformed_result() -> None:
     from codepulse.config import MCPServerConfig
-    from codepulse.mcp.client import MCPClient, MCPError, _StdioTransport
+    from codepulse.mcp.client import MCPClient, _StdioTransport
 
     cfg = MCPServerConfig(name="fake", type="stdio", command="python")
     client = MCPClient(cfg)
@@ -392,7 +392,6 @@ async def test_mcp_client_broken_pipe_and_malformed_result() -> None:
 def test_sessions_corrupt_legacy_and_jsonl_and_enospc(tmp_path: Path, monkeypatch) -> None:
     from codepulse import sessions, session_cache
     from codepulse.conversation import Conversation
-    from codepulse.llm import Message
 
     monkeypatch.setenv("CODEPULSE_CACHE_DIR", str(tmp_path / "cache"))
     project = tmp_path / "proj"

@@ -9,7 +9,6 @@
 4. 结束路径幂等（EndOfMedia、错误、兜底定时器先后到达只生效一次），
    Esc/点击可跳过，离屏绘制不崩，intro.mp4 资源在包里。
 """
-from pathlib import Path
 
 import pytest
 

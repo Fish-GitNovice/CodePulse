@@ -64,7 +64,7 @@ def test_external_edit_updates_runtime_and_ring_without_resetting_chat(client):
     client.context_ring.refresh()
     used = client.context_ring.used
     client.context_ring.show_popup()
-    assert '128.0K' in client.context_ring.popup.usage.text()
+    assert '128.0k' in client.context_ring.popup._fraction.text()
     updated = row(context_window=200_000, max_output_tokens=8192)
     updated['api_key'] = 'rotated-key'
     write(project_config_path(client.project), [updated])
@@ -75,7 +75,7 @@ def test_external_edit_updates_runtime_and_ring_without_resetting_chat(client):
     assert client.skill_executor.config.max_output_tokens == 8192
     assert client.provider_menu.currentIndex() == client.provider_index
     assert client.context_ring.used == used
-    assert '200.0K' in client.context_ring.popup.usage.text()
+    assert '200.0k' in client.context_ring.popup._fraction.text()
     assert client.conversation is conversation and len(conversation.history) == 1
     assert client.input.toPlainText() == '尚未发送的草稿'
     assert client.total_input_tokens == 9000
@@ -84,7 +84,7 @@ def test_external_edit_updates_runtime_and_ring_without_resetting_chat(client):
 def test_submit_checks_disk_before_the_debounce_timer_fires(client, monkeypatch):
     picked = []
     monkeypatch.setattr(client, '_prompt_gate_events', lambda: ())
-    monkeypatch.setattr(client, '_begin_turn', lambda _prompt: picked.append(client.skill_executor.config))
+    monkeypatch.setattr(client, '_begin_turn', lambda _prompt, **_kwargs: picked.append(client.skill_executor.config))
     write(project_config_path(client.project), [row(context_window=200_000)])
     client._submit('测试新配置')
     assert picked[0].context_window == 200_000

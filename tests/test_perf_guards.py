@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtTest import QTest
 
 from codepulse.agent import ToolEvent, ToolPhase
-from codepulse.desktop.chat import desktop_chat as dc
+from codepulse.desktop.chat import desktop_chat as _dc  # noqa: F401 - ensure desktop_chat initializes before desktop_activity
 from codepulse.desktop.chat.desktop_chat import ToolGlyph, _PULSING_TOOL_GLYPHS
 from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
 from codepulse.desktop.shell.desktop_shell_frames import MainPanelShell
@@ -71,14 +71,16 @@ def test_pulsing_tool_glyphs_share_one_ticker(qapp):
     glyphs = [ToolGlyph() for _ in range(5)]
     for glyph in glyphs:
         glyph.set_pulsing(True)
-    assert dc._TOOL_PULSE_TIMER is not None and dc._TOOL_PULSE_TIMER.isActive()
-    assert dc._TOOL_PULSE_TIMER.timerType() == Qt.TimerType.CoarseTimer
+    from codepulse.desktop.chat import desktop_activity as da
+
+    assert da._TOOL_PULSE_TIMER is not None and da._TOOL_PULSE_TIMER.isActive()
+    assert da._TOOL_PULSE_TIMER.timerType() == Qt.TimerType.CoarseTimer
     for glyph in glyphs:
         assert not hasattr(glyph, "_timer")
         assert glyph in _PULSING_TOOL_GLYPHS
     for glyph in glyphs:
         glyph.set_pulsing(False)
-    assert not dc._TOOL_PULSE_TIMER.isActive()
+    assert not da._TOOL_PULSE_TIMER.isActive()
 
 
 def test_thinking_label_and_phase_bar_cache_text_metrics(qapp):

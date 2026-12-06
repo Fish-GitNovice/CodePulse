@@ -331,3 +331,13 @@ def test_trace_records_effective_routine_budget_without_contents(tmp_path):
     assert records[0]['generation']['routine_continuation'] is True
     assert records[1]['generation']['thinking_budget'] == 2048
     assert 'SECRET' not in trace.path.read_text(encoding='utf-8')
+
+
+def test_admin_receipt_tools_trigger_routine_continuation(tmp_path):
+    from codepulse.agent.progress import _routine_success
+    from codepulse.llm import ToolResultBlock
+
+    for name in ('deliver', 'update_plan', 'schedule_list', 'task_executions'):
+        call = ToolCallComplete('id-1', name, {})
+        assert _routine_success(call, ToolResultBlock('id-1', 'ok')) is True
+        assert _routine_success(call, ToolResultBlock('id-1', 'err', is_error=True)) is False

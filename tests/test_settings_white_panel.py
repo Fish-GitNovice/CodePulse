@@ -105,7 +105,7 @@ def choose_mode(dialog, mode):
 
 
 def test_theme_choices_update_the_existing_page_and_controls(window):
-    from PySide6.QtWidgets import QSpinBox, QComboBox
+    from PySide6.QtWidgets import QComboBox
     from codepulse.desktop.settings.desktop_settings_style import palette
     dialog = open_settings(window)
     from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice

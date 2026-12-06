@@ -334,7 +334,7 @@ def test_empty_mcp_card_can_add_a_service_and_returns_after_removing_the_last_on
 def test_mcp_form_resizes_its_card_and_pushes_following_cards_down(window, mode, width):
     window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'}, announce=False)
     window.resize(width, 900)
-    page = open_tools(window)
+    open_tools(window)
     mcp = window._settings_builder._mcp_tools_section
     tools = window._settings_builder._builtin_tools_section
 

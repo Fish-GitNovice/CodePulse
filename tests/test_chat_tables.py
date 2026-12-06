@@ -1,6 +1,5 @@
 """Tables reflow with real chat font preferences and viewport changes."""
 from dataclasses import replace
-import math
 import time
 
 import pytest

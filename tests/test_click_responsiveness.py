@@ -134,3 +134,82 @@ def test_terminal_close_returns_before_slow_cleanup_and_ignores_retired_output(w
         release.set()
         terminal.shutdown(wait=True)
     assert worker.cleanup_done.is_set() and not worker.thread.is_alive()
+
+
+def test_mcp_layer_and_skill_dir_caches_invalidate_on_change(tmp_path, monkeypatch):
+    import yaml
+    from codepulse import config as cfg
+    from codepulse.skills import parser as skill_parser
+    from codepulse.skills.types import SkillSource
+
+    cfg._MCP_LAYER_CACHE.clear()
+    skill_parser._SKILL_DIR_CACHE.clear()
+
+    mcp_file = tmp_path / ".codepulse.yaml"
+    mcp_file.write_text("mcp_servers:\n  alpha:\n    command: echo\n", encoding="utf-8")
+    load_calls = 0
+    orig_safe_load = yaml.safe_load
+
+    def counted_load(text):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_safe_load(text)
+
+    monkeypatch.setattr(yaml, "safe_load", counted_load)
+    assert cfg.project_mcp_server_names(tmp_path) == {"alpha"}
+    assert cfg.project_mcp_server_names(tmp_path) == {"alpha"}
+    assert load_calls == 1
+
+    mcp_file.write_text("mcp_servers:\n  alpha:\n    command: echo\n  beta:\n    command: echo\n", encoding="utf-8")
+    assert cfg.project_mcp_server_names(tmp_path) == {"alpha", "beta"}
+    assert load_calls == 2
+
+    mcp_file.unlink()
+    assert cfg.project_mcp_server_names(tmp_path) == set()
+
+    skill_dir = tmp_path / "demo-skill"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: demo-skill\ndescription: first\n---\nBody 1\n", encoding="utf-8")
+
+    s1 = skill_parser.parse_skill_dir(skill_dir, SkillSource.PROJECT)
+    assert s1.meta.description == "first"
+    before_calls = load_calls
+    s2 = skill_parser.parse_skill_dir(skill_dir, SkillSource.PROJECT)
+    assert s2.meta.description == "first"
+    assert load_calls == before_calls
+
+    skill_md.write_text("---\nname: demo-skill\ndescription: updated description\n---\nBody 2\n", encoding="utf-8")
+    s3 = skill_parser.parse_skill_dir(skill_dir, SkillSource.PROJECT)
+    assert s3.meta.description == "updated description"
+
+
+def test_first_click_lazyload_and_overview_dock_premount(window):
+    import sys
+    from codepulse.desktop.theme.desktop_scaling import controller as scaling_controller, hold_typography
+
+    # OverviewController pre-mounts content on dock_frame when pinned is default
+    ctrl = window.overview_controller
+    assert ctrl.is_pinned()
+    assert ctrl.content.parentWidget() is ctrl.dock_frame.card
+
+    # hold_typography restores eventFilter even when body raises
+    sc = scaling_controller()
+    if sc is not None:
+        assert sc._filter_installed is True
+        try:
+            with hold_typography():
+                assert sc._filter_installed is False
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        assert sc._filter_installed is True
+
+    # image_generation & comfyui_image keep httpx lazy on config/module access
+    assert "codepulse.image_generation" not in sys.modules or hasattr(sys.modules["codepulse.image_generation"], "image_config_path")
+    from codepulse import image_generation as ig
+    from codepulse import comfyui_image as ci
+    assert callable(ig.image_config_path)
+    assert callable(ci.probe)
+    assert ig.httpx is ci.httpx
+

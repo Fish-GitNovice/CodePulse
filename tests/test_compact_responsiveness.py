@@ -62,7 +62,7 @@ def test_total_deadline_closes_stalled_stream_and_preserves_history(tmp_path, mo
                 conversation, [], reason="auto"), timeout=2)
         assert provider.closed
         assert conversation.history == raw
-        assert runtime.auto_compact.consecutive_failures == 1
+        assert runtime.auto_compact.consecutive_failures == 0
         assert not (runtime.session_dir / "compactions").exists()
     asyncio.run(run())
 

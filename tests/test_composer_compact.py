@@ -13,6 +13,9 @@ from test_desktop_model_picker import app, client, settle  # noqa: F401
 
 def narrow_chat(client):
     client.resize(1440, 960)
+    # 上下文圆环只在对话态出现（空会话/欢迎页整枚收起），工具条布局按真实
+    # 对话中的控件集合来量。
+    client._set_chat_mode(True)
     client.file_workspace.set_open(True)
     settle(client)
     client.workspace_splitter.moveSplitter(-100000, 1)

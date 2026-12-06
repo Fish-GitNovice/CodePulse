@@ -140,7 +140,7 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
         assert bool(terminals) is not animated
         assert bool(chats) is not animated
         if animated:
-            callback = next(cb for delay, cb in timers if delay == 1500)
+            callback = next(cb for delay, cb in timers if delay == 250)
             callback()
             assert not warmed
             assert timers[-1][0] == 100

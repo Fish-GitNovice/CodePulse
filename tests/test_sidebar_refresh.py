@@ -687,7 +687,7 @@ def test_reused_conversation_delegate_follows_live_font_size(qapp, compact):
     from codepulse.desktop.theme import desktop_typography as typography
     listing = QListWidget()
     listing.setProperty('compactConversation', compact)
-    item = QListWidgetItem('会话字体随设置实时变化', listing)
+    QListWidgetItem('会话字体随设置实时变化', listing)
     delegate = navigation.ConversationDelegate(listing)
     option = QStyleOptionViewItem()
     option.widget = listing
@@ -900,7 +900,6 @@ def _seed_default_workspace(client):
     client.sidebar_navigation.select_project(general)
     # 选中不再自动展开空间树（展开只认点行本身）；这两个用例要量组内列表，
     # 播种后先显式把默认工作区撑开。
-    navigation = client.sidebar_navigation
     if not client.project_buttons[general].property('expanded'):
         client.project_buttons[general].click()
         QTest.qWait(HeightDisclosure.DURATION + 40)
@@ -911,7 +910,8 @@ def _seed_default_workspace(client):
 def test_default_workspace_uses_workspace_icon_and_refreshes_its_own_sessions(client, monkeypatch):
     def no_git_probe(*args):
         pytest.fail('默认工作区不需要在界面线程探测 Git 仓库')
-    monkeypatch.setattr(desktop_glass, 'open_manager', no_git_probe)
+    from codepulse import worktree_adapter
+    monkeypatch.setattr(worktree_adapter, 'open_manager', no_git_probe)
     general = _seed_default_workspace(client)
     navigation = client.sidebar_navigation
     button = client.project_buttons[general]

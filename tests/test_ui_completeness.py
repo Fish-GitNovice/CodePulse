@@ -13,7 +13,7 @@
   `READ_ON_COLLECT`，并单独断言白名单本身没变质（`_collect` 真的读了它们）。
 """
 import pytest
-from PySide6.QtCore import QEvent, QSettings
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSlider,

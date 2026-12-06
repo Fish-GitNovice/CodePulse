@@ -11,8 +11,6 @@ from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash
 from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal
 from codepulse.desktop.shell.desktop_window_border import WindowBorder
 from codepulse.desktop.shell.desktop_window_shape import (ANIMATION_BORDER_COLOR,
-                                                          clear_window_corners,
-                                                          paint_window_edge,
                                                           paint_window_frame)
 
 

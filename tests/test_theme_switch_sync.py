@@ -7,19 +7,18 @@
 * 整树重贴先写模板原文、再让 `StyleChange` 回调改写成缩放版，**每个控件写两遍**
   样式表（第二遍还会重抛光整棵子树），面板打开时一次切换要两秒。
 """
-from dataclasses import replace
 
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_theme_transition import live_media_rects, toggle_theme
 from codepulse.desktop.theme.desktop_typography import set_ui_font_size
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, window, settle  # noqa: F401
+from test_desktop_redesign import settle
 
 
 class _Screen(QWidget):

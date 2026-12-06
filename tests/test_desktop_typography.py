@@ -247,7 +247,6 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
 
 @pytest.mark.parametrize('size', [13, 15, 18])
 def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
-    from PySide6.QtGui import QFontMetricsF
     from codepulse.desktop.chat.desktop_chat import ChatMessage, RowTitle
     from codepulse.desktop.theme.desktop_scaling import apply_font_size
     from codepulse.preferences import Preferences

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QFontInfo
+from PySide6.QtGui import QFont, QFontInfo
 
 from test_desktop_workspace import qapp, window  # noqa: F401
 from codepulse.desktop.theme import desktop_theme as theme
@@ -608,3 +608,53 @@ def test_change_splitter_has_no_gap_between_divider_and_accordion_header(window,
         workspace.change_actions._hovered = False
         theme.set_theme(original)
         workspace.apply_palette()
+
+
+def test_filter_capsule_keeps_crisp_pill_proportions_and_clear_button(window, qapp):
+    """变更筛选胶囊锁定紧凑字号与饱满胶囊留白，即使调大聊天字号也不撑爆高度，且自带清晰清除钮。"""
+    from dataclasses import replace
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.show_turn_changes([('alpha.py', 2, 0, '--- /dev/null\n+++ b/alpha.py\n@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n')], title='本轮变更')
+    qapp.processEvents()
+
+    orig_prefs = window.preferences
+    orig_theme = theme.current()
+    try:
+        window._apply_settings(replace(orig_prefs, chat_font_size=20), changed_fields={'chat_font_size'})
+        workspace.change_filter_button.click()
+        qapp.processEvents()
+
+        box = workspace._change_filter_box
+        edit = workspace.change_filter
+        assert box.isVisible()
+        assert box.height() == 30
+        assert edit.font().pixelSize() == 12
+        assert box.height() - edit.fontMetrics().height() >= 10
+
+        # 输入内容时出现矢量清除钮，点击后清空并保留焦点
+        assert not box.clear_button.isVisible()
+        edit.setText('alpha')
+        qapp.processEvents()
+        assert box.clear_button.isVisible()
+        box.clear_button.click()
+        qapp.processEvents()
+        assert edit.text() == ''
+        assert not box.clear_button.isVisible()
+
+        # 深浅主题下胶囊外四角均为透明（由矢量 paint_surface 绘制纯正胶囊轮廓）
+        for mode in (theme.DARK, theme.LIGHT):
+            theme.set_theme(mode)
+            workspace.apply_palette()
+            qapp.processEvents()
+            img = box.grab().toImage()
+            assert img.pixelColor(0, 0).alpha() == 0
+            assert img.pixelColor(img.width() - 1, 0).alpha() == 0
+    finally:
+        if workspace._change_filter_wrap.isVisible():
+            workspace.change_filter_button.click()
+        window._apply_settings(orig_prefs, changed_fields={'chat_font_size'})
+        theme.set_theme(orig_theme)
+        workspace.apply_palette()
+

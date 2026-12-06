@@ -86,6 +86,9 @@ def test_context_ring_centres_on_the_model_name(window):
 
     from codepulse.desktop.theme import desktop_typography as typography
 
+    # 圆环只在对话态显示；先切进对话态，让它真的进入布局、拿到几何再量对齐。
+    window._set_chat_mode(True)
+    QApplication.processEvents()
     ring, menu = window.context_ring, window.provider_menu
     assert ring.property("composerCompact")
     # 圆环和模型选择器在同一行里各自垂直居中，两边的 y 才可比。
@@ -121,8 +124,9 @@ def test_context_ring_reports_percent_and_totals(window):
     window.cache_read_tokens = 1000
     window.context_window = 200_000
     window.context_ring.refresh()
-    assert desktop_panels.compaction_threshold(200_000) == 175_000
-    assert window.context_ring.threshold == 175_000
+    provider_cfg = window.providers[window.provider_index]
+    expected_threshold = desktop_panels.compaction_threshold(200_000, getattr(provider_cfg, "max_output_tokens", None))
+    assert window.context_ring.threshold == expected_threshold == 164_904
     assert 0 < window.context_ring.ratio() < 1
     assert not window.context_ring.toolTip()
     assert "上下文" in window.context_ring.accessibleDescription()
@@ -157,6 +161,8 @@ def test_context_ring_meters_a_swapped_conversation_on_the_next_frame(window):
     这两条路径只把 `w.conversation` 指向新对象，圆环得自己发现"读数不是这一场
     的"，否则新页面继续显示上一场的百分比。
     """
+    # 对话态圆环才可见；可见才有 paintEvent → `_sync_conversation` 的重称。
+    window._set_chat_mode(True)
     window.conversation.add_user("上一场聊了很多。" * 300)
     window.context_ring.refresh()
     assert window.context_ring.used > 0
@@ -253,9 +259,7 @@ def test_context_popup_is_glass_in_the_wallpaper_theme(window, monkeypatch):
 @pytest.mark.parametrize("theme_name", ["light", "dark"])
 def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(window, request, theme_name):
     """静态主题（浅色/深色）下气泡颜色与原生悬停提示（如「更改模型」）完全一致。"""
-    from PySide6.QtGui import QColor
     from codepulse.desktop.theme import desktop_theme as theme
-    from codepulse.desktop.theme.desktop_tooltip import TOOLTIP_BG, TOOLTIP_FG
 
     previous_theme = theme.current()
     request.addfinalizer(lambda: window.apply_theme(previous_theme))
@@ -297,14 +301,15 @@ def test_context_window_comes_from_the_provider_config(window):
 
 def test_context_window_follows_the_turn(window):
     window.context_window = 128_000
-    assert desktop_panels.compaction_threshold(128_000) == max(64_000, 128_000 - 33_000)
+    assert desktop_panels.compaction_threshold(128_000) == 92_904
 
 
 @pytest.mark.parametrize('capacity,threshold',
-                         [(200_000, 175_000), (300_000, 262_500), (1_000_000, 875_000)])
+                         [(200_000, 164_904), (300_000, 264_904), (1_000_000, 964_904)])
 def test_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path, capacity, threshold):
     from codepulse.config import ProviderConfig
     from codepulse.compact import ContextManager, new_session_runtime
+    from codepulse.reasoning import output_budget
     from types import SimpleNamespace as NS
 
     window.providers[0] = ProviderConfig('dashscope', 'openai-compat', 'offline-key',
@@ -319,7 +324,10 @@ def test_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path, capac
     ring.show_popup()
     assert "已使用 18.2%" in ring.popup.usage.text()
     assert f'{used/1000:.1f}k / {capacity/1000:.1f}k' == ring.popup._fraction.text()
-    manager = ContextManager(NS(context_window=window.context_window), new_session_runtime(tmp_path))
+    manager = ContextManager(
+        NS(context_window=window.context_window, _max_output_tokens=output_budget(window.providers[0])),
+        new_session_runtime(tmp_path),
+    )
     assert ring.threshold == manager.auto_threshold == threshold
     ring.hide_popup()
 
@@ -329,7 +337,7 @@ def test_sidebar_no_longer_holds_the_meter(window):
 
 
 @pytest.mark.parametrize('capacity,threshold',
-                         [(200_000, 175_000), (300_000, 262_500), (1_000_000, 875_000)])
+                         [(200_000, 164_904), (300_000, 264_904), (1_000_000, 964_904)])
 def test_context_popup_marks_the_adaptive_boundary(window, capacity, threshold):
     window.context_window = capacity
     window.show_usage = True
@@ -806,11 +814,11 @@ def test_hovering_the_ring_in_a_new_task_shows_nothing(window):
 
 
 def test_empty_session_shows_no_context_bubble_at_all(window):
-    """还没有任何对话时，悬停圆环不该弹任何气泡（用户截图否掉的那一下）。
+    """还没有任何对话时，圆环整枚收起、悬停也不该弹任何气泡。
 
-    之前空态会给一句"上下文尚未使用 · 窗口 200.0K"——新任务页面上既没有上下文
-    可言，也没有人会为了看一个常量去悬停，气泡只是在鼠标划过输入栏时凭空冒出来。
-    空态连气泡都不弹；圆环留在原位（隐掉会让模型名横向跳动）。
+    之前空态会画一枚空轨道圈，划过还会冒一句"上下文尚未使用 · 窗口 200.0K"
+    （用户截图否掉的两下）。现在空会话连圆环都不显示；这里直接调 `show_popup`
+    兜住程序性路径：没有用量就什么都不弹。
     """
     window.context_window = 200_000
     window.show_usage = True

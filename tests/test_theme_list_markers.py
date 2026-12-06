@@ -9,7 +9,8 @@ from PySide6.QtGui import QColor, QTextCursor, QTextListFormat
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.workspace.desktop_tables import tables
-from test_message_content_layout import qapp, window, settle
+from test_message_content_layout import qapp, window, settle  # noqa: F401
+from test_message_content_layout import settle
 
 
 SOURCE = """请选择你需要的图书管理系统形式和功能范围：

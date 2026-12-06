@@ -12,7 +12,6 @@
 
 import asyncio
 
-import pytest
 
 from codepulse.agent import Agent, ToolPhase
 from codepulse.capability import ARTIFACT_OUTPUT_FLOOR, OUTPUT_BUDGET_CEILING

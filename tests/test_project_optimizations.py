@@ -155,10 +155,25 @@ def test_vector_metrics_and_svg_artwork_quality_gate(tmp_path):
     bad_clip = judge({
         "dark_ratio": 0.1, "bright_ratio": 0.1, "contrast": 0.5,
         "saturation": 0.4, "sharpness": 0.2,
-        "vector": {"primitive_count": 6, "collapsed_primitives": 0, "severe_clips": ["path#beak 越出 viewBox 边界"], "invisible": False},
+        "vector": {
+            "has_viewbox": True, "primitive_count": 6, "rendered_primitives": 6,
+            "in_viewbox_primitives": 5, "collapsed_primitives": 0,
+            "severe_clips": ["path#beak 越出 viewBox 边界"], "invisible": False,
+        },
     })
-    assert not bad_clip["passed"]
-    assert any("viewBox" in msg for msg in bad_clip["failures"])
+    assert bad_clip["passed"]
+    assert any("viewBox" in msg for msg in bad_clip["warnings"])
+
+    all_out = judge({
+        "dark_ratio": 0.1, "bright_ratio": 0.1, "contrast": 0.5,
+        "saturation": 0.4, "sharpness": 0.2,
+        "vector": {
+            "has_viewbox": True, "primitive_count": 6, "rendered_primitives": 6,
+            "in_viewbox_primitives": 0, "collapsed_primitives": 0, "invisible": False,
+        },
+    })
+    assert not all_out["passed"]
+    assert any("viewBox" in msg for msg in all_out["failures"])
 
     clean = judge({
         "dark_ratio": 0.1, "bright_ratio": 0.1, "contrast": 0.5,
@@ -413,9 +428,9 @@ def test_ui_test_vector_facts_and_auto_region_end_to_end(tmp_path):
     clipped_html.write_text(
         "<!doctype html><html><body style='margin:0'>"
         "<svg viewBox='0 0 200 200' style='width:min(100%,520px);aspect-ratio:4/3;display:block'>"
-        "<circle cx='100' cy='100' r='40' fill='#264653'/>"
-        "<rect x='20' y='20' width='30' height='30' fill='#e76f51'/>"
-        "<rect x='40' y='40' width='30' height='30' fill='#2a9d8f'/>"
+        "<circle cx='350' cy='350' r='40' fill='#264653'/>"
+        "<rect x='320' y='320' width='30' height='30' fill='#e76f51'/>"
+        "<rect x='340' y='340' width='30' height='30' fill='#2a9d8f'/>"
         "<path d='M350 350 L420 420' stroke='#e76f51' stroke-width='10'/>"
         "</svg></body></html>",
         encoding="utf-8",

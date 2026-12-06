@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -58,14 +57,15 @@ def test_the_computer_button_reveals_a_folder_instead_of_raising(window, monkeyp
     取代，但它背后的 `_reveal_folder` 仍是同一个入口，继续在这里守行为：
     打开资源管理器 + 状态栏反馈；目录不存在时给一条状态而不是抛异常。
     """
+    from codepulse.desktop.shell import desktop_session_actions
+
     opened = []
-    monkeypatch.setattr(desktop_glass.QDesktopServices, "openUrl",
+    monkeypatch.setattr(desktop_session_actions.QDesktopServices, "openUrl",
                         staticmethod(lambda url: opened.append(url.toLocalFile())))
     assert hasattr(window, "_reveal_folder"), "「在资源管理器中打开」依赖的 _reveal_folder 不见了"
     assert not hasattr(window, "reveal"), "别再用不存在的 w.reveal"
 
     window._reveal_folder(window.selected_project or window._general_project.parent.parent)
-    from pathlib import Path
     assert opened, "调用 _reveal_folder 什么都没打开"
     assert "已在文件管理器中打开" in window.status.text()
 
@@ -133,17 +133,21 @@ def test_the_context_bubble_respects_the_show_usage_setting(window):
 
     window.show_usage = True
     ring.show_popup()
-    rich = ring.popup.usage.text()
+    rich_usage = ring.popup.usage.text()
+    rich_fraction = ring.popup._fraction.text()
     ring.hide_popup()
-    assert "/ 200.0K 上下文已使用" in rich, f"开着「显示用量」却没有具体 token 数：{rich}"
+    assert rich_usage.startswith("已使用"), rich_usage
+    assert "/ 200.0k" in rich_fraction, f"开着「显示用量」却没有具体 token 数：{rich_fraction}"
 
     window.show_usage = False
     ring.show_popup()
-    lean = ring.popup.usage.text()
+    lean_usage = ring.popup.usage.text()
+    lean_fraction = ring.popup._fraction.text()
     ring.hide_popup()
-    assert lean.endswith("上下文已使用"), lean
-    assert "200.0K" not in lean and "/" not in lean, f"关掉「显示用量」还剩着 token 数：{lean}"
-    assert "\n" not in lean, "气泡必须还是一行"
+    assert lean_usage.startswith("已使用"), lean_usage
+    assert lean_fraction == "", f"关掉「显示用量」还剩着 token 数：{lean_fraction}"
+    assert "200.0k" not in lean_usage and "/" not in lean_usage, f"关掉「显示用量」还剩着 token 数：{lean_usage}"
+    assert "\n" not in lean_usage, "气泡必须还是一行"
 
 
 # ── 缺陷 5：设置「显示耗时」不生效 ─────────────────────────────

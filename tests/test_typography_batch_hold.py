@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QLabel
 from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
-from test_font_styles import qapp, window
+from test_font_styles import qapp, window  # noqa: F401
 
 
 def test_hold_defers_scaling_until_release(window):

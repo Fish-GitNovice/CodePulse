@@ -330,3 +330,83 @@ def test_patch_message_when_units_unwarmed_invalidates_cleanly():
     conv.patch_message(-1, turn_status='completed')
     assert conv.history[-1].turn_status == 'completed'
     assert conv.units() > 0
+
+
+def test_desktop_turn_overlaps_mcp_connect_and_provider_setup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from codepulse.agent import Event
+    from codepulse.config import ProviderConfig
+    from codepulse.desktop import desktop_events
+    from codepulse.desktop.shell import desktop_loop
+
+    loop = asyncio.new_event_loop()
+    mcp_entered = asyncio.Event()
+    provider_started = asyncio.Event()
+    overlapped = False
+
+    class Client:
+        async def close(self):
+            pass
+
+        def is_closed(self):
+            return False
+
+        def with_options(self, **kwargs):
+            return self
+
+    class MCP:
+        def __init__(self, *args, **kwargs):
+            self.manager = SimpleNamespace(servers=[], clients={}, errors={})
+
+        def connection_key(self):
+            return 'k'
+
+        def can_reuse(self, resource):
+            return True
+
+        def reuse(self, resource):
+            pass
+
+        async def connect(self):
+            mcp_entered.set()
+            await asyncio.wait_for(provider_started.wait(), timeout=0.5)
+
+        async def close(self):
+            pass
+
+    def fake_provider(config):
+        nonlocal overlapped
+        if mcp_entered.is_set():
+            overlapped = True
+        loop.call_soon_threadsafe(provider_started.set)
+        return SimpleNamespace(_client=Client())
+
+    class FakeAgent:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def run(self, conversation):
+            yield Event(done=True)
+
+    pool = ConnectionPool()
+    backend = SimpleNamespace(connections=pool, background_active=lambda: False, release_resources=lambda *r: asyncio.sleep(0))
+    identity = SimpleNamespace(project=tmp_path, session_id='overlap', generation='', turn_id='')
+    config = ProviderConfig(name='test', model='main', protocol='openai', api_key='offline')
+    worker = SimpleNamespace(
+        project=tmp_path, providers=[config], provider_index=0, conversation=Conversation(),
+        session_id='overlap', messages=desktop_events.EventQueue(lambda: identity),
+        project_backend=backend, permission_mode='bypassPermissions',
+        _ask_permission=lambda request: None, _subagent_host=lambda: SimpleNamespace(),
+        _submit_worker=loop.run_until_complete,
+    )
+    worker.conversation.add_user('hello')
+    monkeypatch.setattr(desktop_loop, 'DesktopMCP', MCP)
+    monkeypatch.setattr(desktop_loop, 'Agent', FakeAgent)
+    monkeypatch.setattr(desktop_loop, 'new_provider', fake_provider)
+    monkeypatch.setattr(desktop_loop, 'summary_provider_for', lambda cfg: None)
+    try:
+        desktop_loop.TurnRunner._run_turn(worker)
+        assert overlapped
+    finally:
+        loop.run_until_complete(pool.close())
+        loop.close()

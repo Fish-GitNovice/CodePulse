@@ -1,5 +1,4 @@
 import asyncio
-from pathlib import Path
 from time import monotonic
 
 import pytest

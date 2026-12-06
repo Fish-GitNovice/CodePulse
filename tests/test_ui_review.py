@@ -6,7 +6,6 @@ from pathlib import Path
 from PIL import Image
 import pytest
 
-from codepulse.config import ProviderConfig
 from codepulse.llm import StreamEnd, TextDelta
 from codepulse.permission.engine import PermissionEngine
 from codepulse.tool.ui_review import ReviewUI
@@ -523,3 +522,118 @@ def test_review_ui_retries_transient_network_error_before_failing(tmp_path, monk
     assert not result.is_error, result.content
     assert calls == 2
     assert json.loads(result.content)['status'] == 'reviewed'
+
+
+def test_review_ui_system_prompt_covers_3d_webgl_defects(tmp_path, monkeypatch):
+    tool, shot = configured(tmp_path)
+    reviewer = Reviewer(review_reply())
+    monkeypatch.setattr('codepulse.tool.ui_review.new_provider', lambda cfg: reviewer)
+    result = asyncio.run(tool.execute({'path': str(shot), 'goal': '检查 3D 海岛小屋首屏'}))
+    assert not result.is_error, result.content
+    system_prompt = reviewer.requests[0].system.stable
+    assert '3D/WebGL' in system_prompt
+    assert 'BackSide' in system_prompt
+    assert '悬空' in system_prompt
+    assert '对比衬底' in system_prompt
+
+
+def test_review_ui_surfaces_medium_advisories_and_ui_quality_stages_reminders(tmp_path, monkeypatch):
+    from codepulse.ui_quality import UIQuality
+    from test_ui_quality import command_result, observe, receipt
+
+    tool, _ = configured(tmp_path)
+    mixed_reply = json.dumps({
+        'status': 'reviewed',
+        'summary': '整体可运行但存在明显美观瑕疵',
+        'issues': [
+            {'severity': 'medium', 'region': '天空云朵', 'problem': '白球硬拼云朵', 'suggestion': '改用软渐变贴图云'},
+            {'severity': 'low', 'region': '角落微调', 'problem': '轻微字距偏好', 'suggestion': '微调字距'},
+        ],
+    }, ensure_ascii=False)
+    monkeypatch.setattr('codepulse.tool.ui_review.new_provider', lambda _cfg: Reviewer(mixed_reply))
+
+    quality = UIQuality(tmp_path)
+    quality.request('做一个 3D 海风小屋场景')
+    quality.set_visual_tools({'run', 'review_ui'})
+    observe(quality, 'write', {'path': 'index.html', 'content': '<canvas></canvas><script>new THREE.WebGLRenderer()</script>'})
+    pre_test_reminder = quality.reminder()
+    assert '验收命令：python -m codepulse.ui_test' in pre_test_reminder
+
+    report = receipt(tmp_path)
+    for viewport in report['viewports']:
+        for check in viewport['checks']:
+            pass
+        viewport['checks'].append({'name': '画面指标', 'kind': 'visual', 'passed': True, 'metrics': {'contrast': 0.5, 'saturation': 0.4}})
+    observe(quality, 'run', result=command_result(report), tool_id='ui-run')
+    post_test_reminder = quality.reminder()
+    assert '验收命令：python -m codepulse.ui_test' not in post_test_reminder
+    assert '【图形/3D 视觉核对】' in post_test_reminder
+
+    shot_path = report['viewports'][0]['screenshot']
+    review_res = asyncio.run(tool.execute({'path': shot_path, 'goal': '检查 3D 场景'}))
+    assert not review_res.is_error and len(review_res.verification['advisory_issues']) == 1
+    observe(quality, 'review_ui', {'path': shot_path}, review_res)
+    advisory_reminder = quality.reminder()
+    assert '较明显视觉瑕疵' in advisory_reminder and '白球硬拼云朵' in advisory_reminder
+
+
+def test_previous_path_sends_regression_prompt_and_tracks_permission(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+
+    tool, shot = configured(tmp_path)
+    previous = tmp_path / 'prev.png'
+    Image.new('RGB', (320, 200), 'teal').save(previous)
+    reviewer = Reviewer(review_reply())
+    monkeypatch.setattr('codepulse.tool.ui_review.new_provider', lambda cfg: reviewer)
+    result = asyncio.run(tool.execute({'path': str(shot), 'previous_path': str(previous), 'goal': '检查脖子连接'}))
+    assert not result.is_error, result.content
+    request = reviewer.requests[0]
+    assert len(request.messages[0].images) == 2
+    assert '第 1 张是修改后的当前截图' in request.messages[0].content
+    assert '第 2 张是上一轮修改前同区域截图' in request.messages[0].content
+    assert '回归对照' in request.messages[0].content
+    assert base64.b64decode(request.messages[0].images[0].data) == shot.read_bytes()
+    assert base64.b64decode(request.messages[0].images[1].data) == previous.read_bytes()
+    assert result.verification['previous'] == {'path': str(previous),
+                                              'sha256': hashlib.sha256(previous.read_bytes()).hexdigest()}
+
+    # Permission must check previous_path independently.
+    project = tmp_path / 'proj'
+    project.mkdir()
+    engine = PermissionEngine(project, user_dir=tmp_path / 'home')
+    args = {'path': str(shot), 'previous_path': str(previous), 'goal': '检查'}
+    engine.allow_for_session('review_ui', {'path': str(shot), 'goal': '检查'})
+    assert engine.check('review_ui', args).effect == 'ask'
+    engine.allow_for_session('review_ui', args)
+    assert engine.check('review_ui', args).allowed
+
+
+def test_ui_quality_archives_previous_round_screenshot_for_regression(tmp_path):
+    from codepulse.ui_quality import UIQuality
+    from test_ui_quality import command_result, observe, receipt
+
+    html = tmp_path / 'index.html'
+    html.write_text('<svg viewBox="0 0 100 100">' + '<circle cx="10" cy="10" r="5"/>' * 14 + '</svg>', encoding='utf-8')
+    quality = UIQuality(tmp_path)
+    quality.set_visual_tools({'run', 'review_ui'})
+    observe(quality, 'write', {'path': 'index.html', 'content': html.read_text(encoding='utf-8')})
+    assert quality.figure and 'ANCHOR' in quality.reminder()
+    assert 'ANCHOR' in quality.reminder()
+
+    r1 = receipt(tmp_path)
+    region1 = tmp_path / 'r1-region.png'
+    Image.new('RGB', (320, 200), 'navy').save(region1)
+    r1['viewports'][0]['screenshots'] = [{'name': '#pelican', 'kind': 'region', 'path': str(region1)}]
+    observe(quality, 'run', result=command_result(r1), tool_id='run-1')
+
+    # Edit source -> round 1 region screenshot should be archived for round 2 regression.
+    html.write_text('<svg viewBox="0 0 100 100">' + '<circle cx="12" cy="10" r="5"/>' * 14 + '</svg>', encoding='utf-8')
+    observe(quality, 'edit', {'path': 'index.html', 'content': '<circle cx="12" cy="10" r="5"/>'})
+    r2 = receipt(tmp_path)
+    region2 = tmp_path / 'r2-region.png'
+    Image.new('RGB', (320, 200), 'maroon').save(region2)
+    r2['viewports'][0]['screenshots'] = [{'name': '#pelican', 'kind': 'region', 'path': str(region2)}]
+    observe(quality, 'run', result=command_result(r2), tool_id='run-2')
+    rem = quality.reminder()
+    assert 'previous_path' in rem and json.dumps(str(region1)) in rem

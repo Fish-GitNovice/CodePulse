@@ -515,7 +515,6 @@ def test_hover_card_syncs_steered_timestamp_image_prompt_and_font_scale(window, 
 
 
 def test_clarification_replies_are_excluded_from_navigator_entries_and_paginated_counts(window, qapp):
-    from codepulse.conversation import Conversation
     from codepulse.desktop.chat.desktop_conversations import count_user_turns
 
     history = [
@@ -569,7 +568,6 @@ def test_docked_overview_keeps_scrollbar_and_navigator_on_far_right(window, qapp
     assert nav.isVisible() and bar.isVisible()
 
     card_right = card.mapTo(window.chat_panel, QPoint(card.width(), 0)).x()
-    nav_left = nav.mapTo(window.chat_panel, QPoint(0, 0)).x()
     nav_right = nav.mapTo(window.chat_panel, QPoint(nav.width(), 0)).x()
     bar_left = bar.mapTo(window.chat_panel, QPoint(0, 0)).x()
     bar_right = bar.mapTo(window.chat_panel, QPoint(bar.width(), 0)).x()

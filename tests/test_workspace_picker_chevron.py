@@ -17,6 +17,98 @@ def _hover(picker):
     QApplication.processEvents()
 
 
+def _ink_segments(picker, band=(8, 22)):
+    """Render the resting pill and return the horizontal ink runs, in logical px.
+
+    静止态没有胶囊底，画布上只剩图标、名称、箭头三簇墨迹，按列投影就能量出
+    箭头到底离文字多远——这正是「箭头被钉在右边缘」那类问题看得见的地方。
+    """
+    ratio = picker.devicePixelRatioF() or 1.0
+    image = QImage(round(picker.width() * ratio), round(picker.height() * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    picker.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+    painter.end()
+
+    rows = range(round(band[0] * ratio), round(band[1] * ratio))
+    inked = [any(image.pixelColor(x, y).alpha() > 40 for y in rows)
+             for x in range(image.width())]
+    runs, start = [], None
+    for x, hit in enumerate(inked):
+        if hit and start is None:
+            start = x
+        elif not hit and start is not None:
+            runs.append([start, x - 1])
+            start = None
+    if start is not None:
+        runs.append([start, len(inked) - 1])
+    # 汉字之间本来就有字距，箭头前那道留白比它宽得多；按 6px 把同一簇合并。
+    segments = []
+    for run in runs:
+        if segments and run[0] - segments[-1][1] <= 6 * ratio:
+            segments[-1][1] = run[1]
+        else:
+            segments.append(run)
+    return [(left / ratio, right / ratio) for left, right in segments]
+
+
+def test_workspace_picker_chevron_hugs_a_short_title(app):
+    """短名称：胶囊按内容收身，箭头紧跟在文字后面，而不是钉在右边缘。"""
+    previous = theme.current()
+    theme.set_theme(theme.LIGHT)
+    try:
+        picker = WorkspacePicker()
+        picker.set_title("3")
+        picker.resize(picker.sizeHint())
+        picker.show()
+        app.processEvents()
+        # offscreen 下 underMouse() 恒真；显式声明静止态，量到的才是纯墨迹。
+        picker._hovered = False
+        picker._hover_suppressed = True
+        picker.clearFocus()
+
+        segments = _ink_segments(picker)
+        assert len(segments) == 3, segments
+        icon, label, chevron = segments
+        assert icon[0] < picker.TEXT_LEFT < label[0], segments
+        # 箭头起点落在文字末尾之后一个小间距内——旧实现这里差着 30 多像素。
+        assert 0 < chevron[0] - label[1] <= picker.TEXT_TO_CHEVRON + 3, segments
+        # 胶囊本身也收身了：不再是 96 的固定最小宽度。
+        assert picker.width() < 96, picker.width()
+        # 箭头右侧仍留出呼吸位，没有贴边。
+        assert picker.width() - chevron[1] >= 8, segments
+    finally:
+        theme.set_theme(previous)
+
+
+def test_workspace_picker_chevron_stays_right_when_the_title_elides(app):
+    """长名称：封顶后名称省略，箭头仍在右侧同一处、不会压到省略号。"""
+    previous = theme.current()
+    theme.set_theme(theme.LIGHT)
+    try:
+        picker = WorkspacePicker()
+        picker.set_title("一个特别特别特别长的空间名称用来检查省略号与箭头的间距")
+        picker.resize(picker.sizeHint())
+        picker.show()
+        app.processEvents()
+        picker._hovered = False
+        picker._hover_suppressed = True
+        picker.clearFocus()
+
+        assert picker.width() == picker.MAX_WIDTH
+        segments = _ink_segments(picker)
+        assert len(segments) == 3, segments
+        _icon, label, chevron = segments
+        assert 0 < chevron[0] - label[1] <= picker.TEXT_TO_CHEVRON + 3, segments
+        assert picker.width() - chevron[1] >= 8, segments
+        # 名称确实被省略了：画出来的宽度小于完整名称的排版宽度。
+        assert label[1] - label[0] < picker._text_room(picker.width())
+    finally:
+        theme.set_theme(previous)
+
+
 def test_workspace_picker_fill_only_appears_on_hover(app, monkeypatch):
     previous = theme.current()
     theme.set_theme(theme.LIGHT)

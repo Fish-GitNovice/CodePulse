@@ -1,10 +1,11 @@
 """End-to-end contracts specific to the supplied Aether layout."""
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel, QListWidget
+from PySide6.QtWidgets import QListWidget
 import pytest
 
-from test_desktop_redesign import app, window, settle
+from test_desktop_redesign import app, window, settle  # noqa: F401
+from test_desktop_redesign import settle
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch

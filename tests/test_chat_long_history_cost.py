@@ -142,3 +142,39 @@ def test_streaming_frame_measures_the_changed_row_once(window, qapp):
         view._restore_depth -= 1
         del row.updateGeometry
     assert len(calls) == 1
+
+
+
+def test_viewport_freeze_tracks_scroll_window_incrementally(window, qapp, monkeypatch):
+    """长会话滚动时，离屏行冻结只处理进出缓冲区的新增变化，不每帧全量扫描。"""
+    view = window.transcript
+    window._set_chat_mode(True)
+    _fill(view, 40)
+    settle(qapp)
+
+    freeze_calls = []
+    orig_freeze = view._freeze_live_row
+    monkeypatch.setattr(view, "_freeze_live_row", lambda msg: freeze_calls.append(msg) or orig_freeze(msg))
+
+    bar = view.verticalScrollBar()
+    bar.setValue(0)
+    settle(qapp)
+    first_pass_calls = len(freeze_calls)
+    assert first_pass_calls > 0
+    assert getattr(view.messages[-2], "_live_frozen", False)
+    assert not getattr(view.messages[0], "_live_frozen", False)
+
+    # 同一视口窗口内微调滚动：不再重复遍历或冻结已冻结行
+    freeze_calls.clear()
+    bar.setValue(min(bar.maximum(), 10))
+    qapp.processEvents()
+    assert len(freeze_calls) == 0
+
+    # 滚到底部再滚回顶部：顶部行与底部行对称解冻/冻结
+    bar.setValue(bar.maximum())
+    settle(qapp)
+    assert not getattr(view.messages[-2], "_live_frozen", False)
+    assert getattr(view.messages[0], "_live_frozen", False)
+    bar.setValue(0)
+    settle(qapp)
+    assert not getattr(view.messages[0], "_live_frozen", False)

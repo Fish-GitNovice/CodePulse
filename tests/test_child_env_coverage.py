@@ -33,11 +33,11 @@ ENV_FACTORIES = ("runtime_environment", "filtered_environment", "task_environmen
 # `test_every_subprocess_call_declares_an_environment` 保证。
 SINGLE_POLICY = {
     "terminal_capture.py": "filtered_environment",
-    "document_layout.py": "runtime_environment",
+    "documents/document_layout.py": "runtime_environment",
     "automation/runner.py": "task_environment",
     "automation/startup.py": "runtime_environment",
-    "pdf_probe.py": "filtered_environment",
-    "document_validation.py": "filtered_environment",
+    "documents/pdf_probe.py": "filtered_environment",
+    "documents/document_validation.py": "filtered_environment",
     "tool/search_worker.py": "filtered_environment",
     "tui/clipboard_image.py": "runtime_environment",
     # Hook 与 Skill 都是过了信任门的本机脚本（没确认的根本不加载），按用户
@@ -48,8 +48,6 @@ SINGLE_POLICY = {
     # MCP server 是 npm/PyPI 上的第三方包，没有信任门可过，只能给白名单；
     # 它需要的那几个由 server 自己的 `env:` 声明（支持 ${VAR} 展开）。
     "mcp/client.py": "runtime_environment",
-    # Codex CLI 同为第三方程序，凭据只按配置 ${VAR} 显式授权放行。
-    "transport/codex_client.py": "task_environment",
 }
 
 # 允许不传 env 的调用：(相对路径, 所在函数) → (允许条数, 理由)。
@@ -261,7 +259,7 @@ def test_unattended_entries_scan_both_config_layers():
     这两个入口没有确认框可问，测试也最容易漏——所以直接在源码层钉住：
     必须走 `config_search_paths`，不许自己拼路径。
     """
-    for relative in ("automation/runner.py", "transport/codex_client.py"):
+    for relative in ("automation/runner.py",):
         text = (SOURCE / relative).read_text(encoding="utf-8")
         assert "config_search_paths" in text, f"{relative} 没有扫用户级配置"
         assert '".codepulse"' not in text, f"{relative} 自己拼了项目级路径"

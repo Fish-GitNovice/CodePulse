@@ -8,7 +8,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.chat.desktop_approval import REVEAL_MS
-from test_desktop_glass import qapp, window
+from test_desktop_glass import qapp, window  # noqa: F401
 
 
 @pytest.fixture

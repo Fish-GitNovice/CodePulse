@@ -10,7 +10,6 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse.account import AccountStore, AuthAccount, AuthSession, AuthTokens
-from codepulse.account.protocol import ExternalLinkAuthProvider
 from codepulse.desktop.settings.desktop_avatar import prepare_avatar, avatar_pixmap
 from codepulse.desktop.settings.desktop_profile_page import ProfileCard, ProfileEditor
 from codepulse.desktop.theme import desktop_theme as theme

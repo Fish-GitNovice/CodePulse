@@ -10,7 +10,8 @@ from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
 from codepulse.desktop.theme.desktop_popup import refresh_popup_fonts
 from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.glass.controls import GlassSessionPopup
-from test_font_styles import qapp, window, text_fragments
+from test_font_styles import qapp, window, text_fragments  # noqa: F401
+from test_font_styles import text_fragments
 
 
 def change_size(window, size):
@@ -220,7 +221,7 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
 
 
 def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
-    from codepulse.desktop.chat.desktop_full_access import FullAccessDialog
+    from codepulse.desktop.chat.desktop_full_access import DIALOG_WIDTH, FullAccessDialog
     from codepulse.desktop.shell.desktop_panels import ContextPopup
     from PySide6.QtWidgets import QMenu, QMessageBox
     window.resize(1440, 1000)
@@ -230,7 +231,7 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
         dialog.ensurePolished()
         qapp.processEvents()
         dialog.layout().activate()
-        assert dialog.width() == typography.ui_px(520)
+        assert dialog.width() == typography.ui_px(DIALOG_WIDTH)
         assert dialog.acknowledgement.font().pixelSize() == typography.ui_px(13)
         assert dialog.acknowledgement.width() >= dialog.acknowledgement.minimumSizeHint().width()
         assert dialog.close_button.width() == typography.ui_px(26)
@@ -261,7 +262,7 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
 
 
 def test_open_confirmation_reflows_after_all_child_fonts_change(window, qapp):
-    from codepulse.desktop.chat.desktop_full_access import FullAccessDialog
+    from codepulse.desktop.chat.desktop_full_access import DIALOG_WIDTH, FullAccessDialog
     window.resize(1440, 1000)
     dialog = FullAccessDialog(window)
     dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -269,7 +270,7 @@ def test_open_confirmation_reflows_after_all_child_fonts_change(window, qapp):
     try:
         for size in (18, 13, 16, 14):
             change_size(window, size)
-            assert dialog.width() == typography.ui_px(520)
+            assert dialog.width() == typography.ui_px(DIALOG_WIDTH)
             assert dialog.acknowledgement.font().pixelSize() == typography.ui_px(13)
             assert dialog.acknowledgement.width() >= dialog.acknowledgement.minimumSizeHint().width()
             assert dialog.height() == dialog.layout().totalHeightForWidth(dialog.width())

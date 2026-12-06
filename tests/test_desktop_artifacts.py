@@ -17,7 +17,8 @@ from codepulse.desktop.workspace.desktop_artifacts import (ArtifactCard, Artifac
 from codepulse.desktop.theme.desktop_popup import popup_open
 from codepulse.llm import Message, ToolResultBlock, ToolUseBlock
 from codepulse.tool.base import Result
-from test_desktop_workspace import picture, qapp, wait_until, window
+from test_desktop_workspace import picture, qapp, wait_until, window  # noqa: F401
+from test_desktop_workspace import picture, wait_until
 
 
 def output(path, *, name='deliver', failed=False, phase=ToolPhase.END, content='ok'):
@@ -797,6 +798,41 @@ def test_file_menu_is_a_glass_popup_that_closes_from_its_own_trigger(window):
     assert QApplication.activePopupWidget() is None
 
 
+def test_file_menu_matches_compact_panel_edges_and_stays_inside_window(window):
+    """文件预览 ⋯ 菜单与概览「自定义显示项」同款紧凑面板：12px 圆角、5/6px 边距、右缘对齐主窗内。"""
+    from PySide6.QtCore import QPoint
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+    window.show()
+    window.resize(1180, 760)
+    path = window.project / 'notes.md'
+    path.write_text('# Heading\nSome content', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text')
+    QApplication.processEvents()
+
+    QTest.mouseClick(workspace.more_button, Qt.MouseButton.LeftButton)
+    menu = QApplication.activePopupWidget()
+    assert menu is not None and menu.objectName() == 'workspaceFileMenu'
+    assert menu.corner_radius == 12
+    margins = menu.layout().contentsMargins()
+    assert margins.left() == POPUP_MARGIN + typography.ui_px(5)
+    assert margins.top() == POPUP_MARGIN + typography.ui_px(6)
+    assert menu.layout().spacing() == 1
+    assert menu.rows[0].height() == typography.ui_px(26)
+    assert not any(bool(row.property('keyboardFocus')) for row in menu.rows)
+    assert (menu.width() - 2 * POPUP_MARGIN) <= typography.ui_px(216)
+
+    win_right = window.mapToGlobal(QPoint(window.width(), 0)).x()
+    card_right = menu.x() + menu.width() - POPUP_MARGIN
+    btn_right = workspace.more_button.mapToGlobal(QPoint(workspace.more_button.width(), 0)).x()
+    assert card_right <= win_right
+    assert abs(card_right - btn_right) <= typography.ui_px(8)
+    menu.close()
+
+
 def test_preview_folder_action_opens_active_files_parent(window, monkeypatch):
     path = window.project / 'report.md'
     path.write_text('# Report', encoding='utf-8')
@@ -844,3 +880,61 @@ def test_mid_turn_validation_updates_the_buffered_card(window):
     assert row._deferred_artifacts == [(path, '文件检查通过')]
     row.set_generating(False)
     assert row.artifacts.cards[0].note == '文件检查通过'
+
+
+def test_artifact_card_and_more_button_render_crisp_single_pixel_hairline(qapp, tmp_path, request):
+    """奇数位置/宽高的产物卡及其「更多」按钮描边必须严格对齐 1 物理像素，不跨行发虚。"""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QEnterEvent
+    from PySide6.QtWidgets import QWidget
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    previous = theme.current()
+    request.addfinalizer(lambda: theme.set_theme(previous))
+    theme.set_theme(theme.DARK)
+
+    path = tmp_path / 'pelican-bicycle.html'
+    path.write_text('<html></html>', encoding='utf-8')
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.setStyleSheet('background: #111113;')
+    host.resize(520, 100)
+    card = ArtifactCard(path, host)
+    card.setGeometry(11, 15, 499, ArtifactCard.COMPACT_HEIGHT)
+    host.show()
+    qapp.processEvents()
+    try:
+        qapp.sendEvent(card, QEnterEvent(QPointF(470, 24), QPointF(470, 24), QPointF(470, 24)))
+        qapp.sendEvent(card.more_button, QEnterEvent(QPointF(14, 14), QPointF(14, 14), QPointF(14, 14)))
+        card.more_button.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+        qapp.processEvents()
+
+        img = host.grab().toImage()
+        dpr = img.devicePixelRatio()
+        bg = img.pixelColor(2, 2)
+        card_fill = theme.token_color('artifact_hover')
+        btn_fill = theme.token_color('artifact_pill_hover')
+
+        mid_x = img.width() // 2
+        card_top_rows = [
+            y for y in range(round(15 * dpr) - 3, round(15 * dpr) + 5)
+            if img.pixelColor(mid_x, y) not in (bg, card_fill)
+        ]
+        card_bot_rows = [
+            y for y in range(round((15 + card.height()) * dpr) - 5, round((15 + card.height()) * dpr) + 3)
+            if img.pixelColor(mid_x, y) not in (bg, card_fill)
+        ]
+        assert len(card_top_rows) == 1
+        assert len(card_bot_rows) == 1
+
+        mb = card.more_button.geometry()
+        mb_cx = round((11 + mb.center().x()) * dpr)
+        mb_top_y = round((15 + mb.top()) * dpr)
+        btn_top_rows = [
+            y for y in range(mb_top_y - 3, mb_top_y + 4)
+            if img.pixelColor(mb_cx, y) not in (card_fill, btn_fill)
+        ]
+        assert len(btn_top_rows) == 1
+    finally:
+        host.close()
+        host.deleteLater()

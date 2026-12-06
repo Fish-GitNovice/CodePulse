@@ -994,3 +994,35 @@ def test_popup_gaussian_shadow_has_smooth_decay_and_subtle_border(qapp, popup_ow
     card.close()
     toast.hide()
 
+
+def test_session_popup_keyboard_focus_only_lights_up_on_navigation(qapp, popup_owner):
+    """鼠标打开菜单时首行不亮默认焦点底色，按方向键后才亮，鼠标进入再清回纯悬停。"""
+    popup_owner.resize(400, 300)
+    popup_owner.show()
+    menu = GlassSessionPopup(
+        popup_owner,
+        [("打开文件夹", lambda: None), ("复制文件路径", lambda: None), (None, None), ("删除", lambda: None)],
+        width=None,
+        compact=True,
+    )
+    menu.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    menu.show()
+    qapp.processEvents()
+
+    assert menu.corner_radius == 12
+    assert not any(bool(row.property("keyboardFocus")) for row in menu.rows)
+
+    QTest.keyClick(menu, Qt.Key.Key_Down)
+    qapp.processEvents()
+    assert menu.keyboard_focus is True
+    assert any(bool(row.property("keyboardFocus")) for row in menu.rows)
+
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QEnterEvent
+
+    menu.rows[0].enterEvent(QEnterEvent(QPointF(4, 4), QPointF(4, 4), QPointF(4, 4)))
+    qapp.processEvents()
+    assert menu.keyboard_focus is False
+    assert not any(bool(row.property("keyboardFocus")) for row in menu.rows)
+    menu.close()
+

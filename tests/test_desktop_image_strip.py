@@ -121,6 +121,44 @@ def test_remote_and_data_urls_are_not_treated_as_local_files():
     assert view_tool_sources(event) == []
 
 
+def test_mcp_tool_collects_embedded_image_but_ignores_path_only_or_errors():
+    with_img = ToolEvent('t1', 'mcp__vision__snap', {'path': 'ignored.png'}, ToolPhase.END,
+                         image_result())
+    sources = view_tool_sources(with_img)
+    assert len(sources) == 1
+    assert sources[0].image is not None
+    assert sources[0].label == 'book.jpeg'
+
+    text_only = ToolEvent('t2', 'mcp__fs__stat', {'path': 'shot.png'}, ToolPhase.END, Result('ok'))
+    assert view_tool_sources(text_only) == []
+
+    errored = ToolEvent('t3', 'mcp__vision__snap', {}, ToolPhase.END, image_result(error=True))
+    assert view_tool_sources(errored) == []
+
+
+def test_mcp_decoded_image_renders_non_null_pixmap_in_strip(transcript):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from codepulse.mcp.client import _decode_mcp_image
+
+    buf = BytesIO()
+    Image.new('RGB', (16, 16), color=(20, 120, 220)).save(buf, format='PNG')
+    block, _ = _decode_mcp_image(
+        {'type': 'image', 'data': base64.b64encode(buf.getvalue()).decode('ascii'), 'mimeType': 'image/png'},
+        'srv_snap',
+    )
+    assert block is not None
+    activity = transcript.activity()
+    activity._render_tool_event(
+        ToolEvent('mcp-1', 'mcp__srv__snap', {}, ToolPhase.END, Result('ok', image=block))
+    )
+    strip = activity._image_strip
+    assert strip is not None
+    assert len(strip.sources) == 1
+    assert strip.sources[0].pixmap() is not None
+
+
 # ── 触发时机与合并（对应 transformToolImagePreviewUnits 的合并口径）──
 
 
@@ -328,3 +366,57 @@ def test_source_pixmap_is_cached(transcript, tmp_path):
     first = source.pixmap()
     assert first is not None
     assert first is source.pixmap()
+
+
+def test_saved_session_with_mcp_image_replays_into_strip(qapp, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from codepulse import sessions
+    from codepulse.conversation import Conversation
+    from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
+    from codepulse.llm import Message, ToolResultBlock, ToolUseBlock
+
+    monkeypatch.setenv('CODEPULSE_HOME', str(tmp_path / 'home'))
+    project = tmp_path / 'proj'
+    project.mkdir()
+
+    block = ImageBlock('image/png', base64.b64encode(PNG_1PX).decode('ascii'), 'mcp_cap.png')
+    conv = Conversation.from_messages([
+        Message(role='user', content='截个图'),
+        Message(role='assistant', content='', tool_uses=[ToolUseBlock('mcp-call-1', 'mcp__vision__snap', {})]),
+        Message(role='user', content='', tool_results=[ToolResultBlock('mcp-call-1', '已截图', False, image=block)]),
+        Message(role='assistant', content='完成'),
+    ])
+    sid = sessions.new_session_id()
+    sessions.save_session(str(project), sid, conv)
+
+    _meta, loaded = sessions.load_session(str(project), sid)
+    view = ChatTranscript()
+    view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    fake_win = SimpleNamespace(
+        transcript=view,
+        conversation=loaded,
+        skills_registry=SimpleNamespace(is_read_only=lambda _name: False),
+        _last_stats_key=None,
+        _finish_turn=lambda *a, **k: None,
+        _set_status=lambda *a, **k: None,
+    )
+    mgr = DesktopConversationView.__new__(DesktopConversationView)
+    mgr.window = fake_win
+    mgr._closed = False
+    try:
+        mgr._build_conversation()
+        qapp.processEvents()
+        for msg in view.messages:
+            if msg.activity is not None:
+                msg.activity.ensure_history_details()
+        qapp.processEvents()
+        panels = view.findChildren(ImagePreviewStrip)
+        assert len(panels) == 1
+        assert len(panels[0].sources) == 1
+        assert panels[0].sources[0].label == 'mcp_cap.png'
+        assert panels[0].sources[0].pixmap() is not None
+    finally:
+        view.close()
+        view.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()

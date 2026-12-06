@@ -5,10 +5,10 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QPointF, QRect, QSize, Qt, QThreadPool
+from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QPointF, QSize, Qt, QThreadPool
 from PySide6.QtGui import QColor, QEnterEvent, QHoverEvent, QImage, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider, QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.theme import desktop_theme as theme
@@ -169,6 +169,8 @@ def test_workspace_is_embedded_and_chat_remains_usable(window, width):
 @pytest.mark.parametrize('plan', [False, True])
 def test_model_picker_stays_on_the_bottom_right_when_workspace_opens(window, qapp, width, plan):
     window.resize(width, 820)
+    # 对话态才显示上下文圆环；这里量的是真实对话里的工具条排布。
+    window._set_chat_mode(True)
     window.provider_menu.setText('qwen3.8-max-0902-with-a-long-model-name')
     window.plan_mode = plan
     window._layout_stage()
@@ -559,7 +561,6 @@ def test_html_preview_covers_the_chromium_lag_strip_with_canvas(window):
     自己的整个矩形上先铺实心 canvas——正常渲染时被视口完全盖住，只有滞后条
     显出来。视图不在（错误提示页）时不能铺：那一页要保持壁纸玻璃。
     """
-    from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
     workspace = window.file_workspace
     preview = workspace._html_page()
     try:
@@ -948,7 +949,7 @@ def test_document_scrollbars_overlay_content_without_edge_strips(window, qapp, m
     image = preview.grab().toImage()
     ratio = image.devicePixelRatio()
     for point in (QPoint(viewport.right() - 1, viewport.center().y()),
-                  QPoint(viewport.center().x(), viewport.bottom() - 1)):
+                  QPoint(viewport.right() - 24, viewport.bottom() - 1)):
         assert image.pixelColor(round(point.x() * ratio), round(point.y() * ratio)) == QColor(fill)
 
     for bar in (preview.verticalScrollBar(), preview.horizontalScrollBar()):

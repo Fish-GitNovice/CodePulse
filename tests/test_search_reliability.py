@@ -2,7 +2,6 @@
 import asyncio
 import json
 
-import httpx
 import pytest
 
 from codepulse.tool import new_default_registry

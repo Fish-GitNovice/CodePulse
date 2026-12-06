@@ -14,7 +14,7 @@ from dataclasses import replace
 
 import pytest
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtWidgets import QApplication, QSpinBox
+from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.chat import desktop_chat
 from codepulse.desktop import desktop_glass
@@ -97,7 +97,7 @@ def test_non_font_changes_do_not_relayout_the_transcript(window, recorded, qapp)
     """按字段裁剪：跟消息无关的调节不该顺带重排每条消息的富文本。"""
     window._start_message("assistant", "一段正文。")
     qapp.processEvents()
-    page = open_settings(window)
+    open_settings(window)
 
     recorded.clear()
     window._apply_settings(replace(window.preferences, glass_opacity=70), changed_fields={"glass_opacity"})

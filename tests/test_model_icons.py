@@ -134,7 +134,6 @@ def test_every_coloured_mark_file_exists(qapp, tmp_path):
 
 def test_coloured_mark_renders_with_its_own_palette(qapp):
     """渲染管线只替换 currentColor：彩色稿必须按官方原色落到位图上。"""
-    from codepulse.desktop.settings import desktop_model_icons as icons
     from codepulse.glass.surface import permission_icon
 
     pixmap = permission_icon('model-logos/color/claude', '#111111', 18, dpr=2.0)

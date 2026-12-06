@@ -3,7 +3,10 @@
 只放"必须对整套测试生效"的东西；单文件内的夹具仍留在各自文件里。
 """
 
+import ast
 import os
+from pathlib import Path
+import sys
 
 import pytest
 
@@ -28,8 +31,19 @@ os.environ.setdefault("CODEPULSE_SCRYPT_N", "16384")
 
 
 @pytest.fixture(autouse=True)
-def _isolate_application_typography():
+def _isolate_application_typography(request):
     """Font scale is process-wide, just like Qt's palette and application font."""
+    is_desktop = request.node.get_closest_marker("desktop") is not None
+    qt_loaded = "PySide6.QtWidgets" in sys.modules
+    if not is_desktop and not qt_loaded:
+        yield
+        if "PySide6.QtWidgets" in sys.modules:
+            from PySide6.QtWidgets import QApplication
+            from codepulse.desktop.theme import desktop_typography as typography
+            if QApplication.instance() is not None:
+                typography.set_ui_font_size(typography.BODY_SIZE)
+        return
+
     from PySide6.QtWidgets import QApplication
     from codepulse.desktop.theme import desktop_typography as typography
     app_before = QApplication.instance()
@@ -91,7 +105,7 @@ def _isolate_permission_trust(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_qsettings(tmp_path):
+def _isolate_qsettings(tmp_path, request):
     """把桌面端设置重定向到临时目录，切断跨进程残留。
 
     桌面端用 `QSettings("CodePulse", "Desktop")` 记住窗口几何、背景图、最近项目、goal 等。
@@ -104,6 +118,10 @@ def _isolate_qsettings(tmp_path):
     注册表。正确的做法是把 `SilverDesktopApp._make_settings` 这个工厂指到临时 ini 文件。
     用 `_pytest.monkeypatch` 的类而不是函数级 `monkeypatch` fixture，因为它要活整个会话。
     """
+    if request.node.get_closest_marker("desktop") is None and "codepulse.desktop.desktop_glass" not in sys.modules:
+        yield
+        return
+
     from _pytest.monkeypatch import MonkeyPatch
     from PySide6.QtCore import QSettings
 
@@ -133,6 +151,7 @@ def _isolate_session_cache(monkeypatch, tmp_path_factory):
     """
     root = tmp_path_factory.mktemp("session-cache")
     monkeypatch.setenv("CODEPULSE_CACHE_DIR", str(root))
+    monkeypatch.setenv("CODEPULSE_RENDER_CACHE", str(root / "document-layout"))
     return root
 
 
@@ -192,12 +211,159 @@ def _isolate_theme_dark():
         mod._dark = before
 
 
+_DESKTOP_IMPORT_PREFIXES = ("PySide6", "codepulse.desktop", "codepulse.glass", "test_desktop")
+_SLOW_TEST_NAMES = frozenset({
+    "test_real_renderer_and_homework_delivery",
+    "test_word_equations_and_embedded_images_survive_extraction",
+    "test_real_offline_ocr_reads_scan_and_keeps_source",
+    "test_mcp_client_broken_pipe_and_malformed_result",
+    "test_real_remote_roundtrip_and_divergence",
+    "test_literal_paths_deletion_rename_and_failure",
+    "test_real_lifecycle_and_staged_separation",
+    "test_production_default_scrypt_n_roundtrip",
+    "test_real_single_service_shutdown_leaves_host_running",
+    "test_detached_rpc_auth_single_owner_restart_and_real_date_trigger",
+    "test_failure_does_not_retry_or_publish",
+    "test_agent_end_to_end_uses_live_test_receipt_and_image_inputs",
+    "test_ui_test_cli_supports_local_html_eval_wait_and_default_smoke",
+})
+_BROWSER_TEST_NAMES = frozenset({
+    "test_agent_end_to_end_uses_live_test_receipt_and_image_inputs",
+    "test_ui_test_cli_supports_local_html_eval_wait_and_default_smoke",
+})
+
+
+def _matches_import_prefix(node: ast.AST, prefixes: tuple[str, ...]) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Import):
+            if any(alias.name.startswith(prefixes) for alias in child.names):
+                return True
+        elif isinstance(child, ast.ImportFrom) and child.module:
+            if child.module.startswith(prefixes):
+                return True
+    return False
+
+
+def _uses_browser_runtime(node: ast.AST) -> bool:
+    if _matches_import_prefix(node, ("playwright",)):
+        return True
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            fn = child.func
+            if isinstance(fn, ast.Name) and fn.id == "run_plan":
+                return True
+            if isinstance(fn, ast.Attribute) and fn.attr == "run_plan":
+                return True
+    return False
+
+
+def _uses_tui_pilot(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            fn = child.func
+            if isinstance(fn, ast.Attribute) and fn.attr == "run_test":
+                return True
+    return False
+
+
+def _scan_test_module(path: Path) -> dict[str, object]:
+    """Inspect a test file once and classify desktop, browser, and TUI Pilot tests."""
+    empty = {
+        "whole_desktop": False,
+        "whole_browser": False,
+        "desktop_names": set(),
+        "browser_names": set(),
+        "tui_pilot_names": set(),
+    }
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, SyntaxError):
+        return empty
+
+    whole_desktop = any(
+        isinstance(stmt, (ast.Import, ast.ImportFrom)) and _matches_import_prefix(stmt, _DESKTOP_IMPORT_PREFIXES)
+        for stmt in tree.body
+    )
+    whole_browser = any(
+        isinstance(stmt, (ast.Import, ast.ImportFrom)) and _matches_import_prefix(stmt, ("playwright",))
+        for stmt in tree.body
+    )
+    desktop_names: set[str] = set()
+    browser_names: set[str] = set()
+    tui_pilot_names: set[str] = set()
+
+    def scan_func(node: ast.FunctionDef | ast.AsyncFunctionDef, qual: str) -> None:
+        if not whole_desktop and _matches_import_prefix(node, _DESKTOP_IMPORT_PREFIXES):
+            desktop_names.add(qual)
+        if not whole_browser and _uses_browser_runtime(node):
+            browser_names.add(qual)
+        if _uses_tui_pilot(node):
+            tui_pilot_names.add(qual)
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scan_func(stmt, stmt.name)
+        elif isinstance(stmt, ast.ClassDef):
+            for member in stmt.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    scan_func(member, f"{stmt.name}.{member.name}")
+
+    return {
+        "whole_desktop": whole_desktop,
+        "whole_browser": whole_browser,
+        "desktop_names": desktop_names,
+        "browser_names": browser_names,
+        "tui_pilot_names": tui_pilot_names,
+    }
+
+
 def pytest_collection_modifyitems(items):
-    """自动为使用桌面 Qt 窗口/控件夹具的用例打上 ``desktop`` 标记，
-    方便日常用 ``pytest -m "not desktop"`` 跑秒级逻辑快回归，同时保持默认全量行为不变。"""
-    desktop_fixtures = {"window", "qtbot", "qapp", "desktop_window"}
+    """自动为桌面 Qt、Playwright 浏览器、Textual TUI 及重型外部集成用例打标，
+    支持 ``pytest -m "not desktop and not slow"`` 跑秒级纯逻辑快回归，同时保持全量行为不变。"""
+    desktop_fixtures = {"window", "qtbot", "qapp", "desktop_window", "app", "row", "host"}
     desktop_mark = pytest.mark.desktop
+    browser_mark = pytest.mark.browser
+    tui_mark = pytest.mark.tui
+    slow_mark = pytest.mark.slow
+    module_cache: dict[Path, dict[str, object]] = {}
+
     for item in items:
         fixturenames = set(getattr(item, "fixturenames", ()))
-        if (fixturenames & desktop_fixtures) or "desktop" in item.nodeid.lower():
+        path = Path(str(getattr(item, "path", "") or ""))
+        info = module_cache.get(path)
+        if info is None:
+            info = _scan_test_module(path) if path.is_file() else _scan_test_module(Path())
+            module_cache[path] = info
+
+        base_name = getattr(item, "originalname", None) or item.name.split("[", 1)[0]
+        cls = getattr(item, "cls", None)
+        qual_name = f"{cls.__name__}.{base_name}" if cls is not None else base_name
+
+        is_desktop = (
+            bool(fixturenames & desktop_fixtures)
+            or "desktop" in item.nodeid.lower()
+            or bool(info["whole_desktop"])
+            or bool(fixturenames & info["desktop_names"])
+            or base_name in info["desktop_names"]
+            or qual_name in info["desktop_names"]
+        )
+        if is_desktop:
             item.add_marker(desktop_mark)
+
+        is_browser = (
+            bool(info["whole_browser"])
+            or bool(fixturenames & info["browser_names"])
+            or base_name in info["browser_names"]
+            or qual_name in info["browser_names"]
+            or base_name in _BROWSER_TEST_NAMES
+        )
+        if is_browser:
+            item.add_marker(browser_mark)
+            item.add_marker(slow_mark)
+
+        is_tui_module = path.name.startswith("test_tui_")
+        is_tui_pilot = base_name in info["tui_pilot_names"] or qual_name in info["tui_pilot_names"]
+        if is_tui_module or is_tui_pilot:
+            item.add_marker(tui_mark)
+        if is_tui_pilot or base_name in _SLOW_TEST_NAMES:
+            item.add_marker(slow_mark)

@@ -233,7 +233,7 @@ def seed_old_wallpaper(window, tmp_path):
 
 
 def test_wallpaper_commit_failure_keeps_previous_file_store_and_memory(persistent_window, monkeypatch, tmp_path):
-    from codepulse.desktop.shell import desktop_panels
+    from codepulse.desktop.theme import desktop_wallpaper_host
 
     window = persistent_window
     previous_path = seed_old_wallpaper(window, tmp_path)
@@ -246,7 +246,7 @@ def test_wallpaper_commit_failure_keeps_previous_file_store_and_memory(persisten
     def fail(_settings):
         raise OSError("存储只读")
 
-    monkeypatch.setattr(desktop_panels, "_sync_settings", fail)
+    monkeypatch.setattr(desktop_wallpaper_host, "sync_settings", fail)
     assert not window._apply_background_selection(str(replacement))
     assert read_background_state(window._settings) == previous_state
     assert {name: getattr(window, name) for name in BACKGROUND_FIELDS} == previous_state
@@ -260,12 +260,12 @@ def test_wallpaper_commit_failure_keeps_previous_file_store_and_memory(persisten
 
 
 def test_wallpaper_clear_failure_restores_removed_keys(persistent_window, monkeypatch, tmp_path):
-    from codepulse.desktop.shell import desktop_panels
+    from codepulse.desktop.theme import desktop_wallpaper_host
 
     window = persistent_window
     seed_old_wallpaper(window, tmp_path)
     old = read_background_state(window._settings)
-    monkeypatch.setattr(desktop_panels, "_sync_settings", lambda _settings: (_ for _ in ()).throw(OSError("只读")))
+    monkeypatch.setattr(desktop_wallpaper_host, "sync_settings", lambda _settings: (_ for _ in ()).throw(OSError("只读")))
     assert not window._apply_background_selection("")
     assert read_background_state(window._settings) == old
     assert window.background_image_path == old["background_image_path"]
@@ -273,7 +273,7 @@ def test_wallpaper_clear_failure_restores_removed_keys(persistent_window, monkey
 
 
 def test_crop_failure_restores_only_touched_keys_and_does_not_repaint(persistent_window, monkeypatch, tmp_path):
-    from codepulse.desktop.shell import desktop_panels
+    from codepulse.desktop.theme import desktop_wallpaper_host
 
     window = persistent_window
     seed_old_wallpaper(window, tmp_path)
@@ -283,7 +283,7 @@ def test_crop_failure_restores_only_touched_keys_and_does_not_repaint(persistent
     old_keys = set(window._settings.allKeys())
     old_updates = window.update_count
     window._background_cache_key = "previous-render"
-    monkeypatch.setattr(desktop_panels, "_sync_settings", lambda _settings: (_ for _ in ()).throw(OSError("只读")))
+    monkeypatch.setattr(desktop_wallpaper_host, "sync_settings", lambda _settings: (_ for _ in ()).throw(OSError("只读")))
     assert not window._apply_background_layout("fill", "top", 3., .1, .9)
     assert read_background_state(window._settings) == old
     assert set(window._settings.allKeys()) == old_keys
@@ -294,13 +294,13 @@ def test_crop_failure_restores_only_touched_keys_and_does_not_repaint(persistent
 
 
 def test_wallpaper_is_applied_only_after_a_successful_flush(persistent_window, monkeypatch, tmp_path):
-    from codepulse.desktop.shell import desktop_panels
+    from codepulse.desktop.theme import desktop_wallpaper_host
 
     window = persistent_window
     old_path = seed_old_wallpaper(window, tmp_path)
     replacement = tmp_path / "replacement.png"
     save_picture(replacement, "red")
-    flush = desktop_panels._sync_settings
+    flush = desktop_wallpaper_host.sync_settings
     seen = []
 
     def check(settings):
@@ -309,7 +309,7 @@ def test_wallpaper_is_applied_only_after_a_successful_flush(persistent_window, m
         assert window._background_pixmap.toImage().pixelColor(0, 0) == QColor("blue")
         flush(settings)
 
-    monkeypatch.setattr(desktop_panels, "_sync_settings", check)
+    monkeypatch.setattr(desktop_wallpaper_host, "sync_settings", check)
     assert window._apply_background_selection(str(replacement))
     assert seen == [str(old_path)]
     assert window.background_image_path == window._settings.value("background_image")

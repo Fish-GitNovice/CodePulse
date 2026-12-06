@@ -218,7 +218,6 @@ def test_form_dialog_without_visible_host_skips_the_scrim(qapp, monkeypatch):
 
 def test_connector_and_form_dialogs_scale_across_small_normal_and_fullscreen_host(qapp):
     """添加连接器与表单弹窗必须随宿主缩小、常规、最大化/全屏同步缩放并保底不溢界。"""
-    from PySide6.QtCore import Qt
 
     from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
     from codepulse.glass.dialog import visible_dialog_area

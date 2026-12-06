@@ -1,6 +1,5 @@
 """Native plan events, persisted revisions, plan mode, and honest acceptance."""
 import asyncio
-import json
 
 import pytest
 

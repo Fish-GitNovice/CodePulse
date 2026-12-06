@@ -514,7 +514,6 @@ def test_fetch_is_async_and_ignores_results_for_changed_connection(qapp, tmp_pat
     page._add()
     editor = fill_custom_editor(page)
     editor._fetch_models()
-    job = editor._fetch_job
     try:
         for _ in range(50):
             QTest.qWait(10)
