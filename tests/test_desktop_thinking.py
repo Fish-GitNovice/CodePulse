@@ -730,3 +730,52 @@ def test_event_queue_retries_and_tool_rounds(qapp, monkeypatch, tmp_path):
         window.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         qapp.processEvents()
+
+
+def test_long_historical_reasoning_renders_in_scrollbox_without_expand_button(qapp, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QPushButton
+    from codepulse.desktop import desktop_glass
+    from codepulse.history_window import ASSISTANT_PREVIEW_CHARS
+    from codepulse.llm import ThinkingBlock
+
+    providers = [SimpleNamespace(name='local', model='test-model')]
+    monkeypatch.setattr(desktop_glass, 'load', lambda _path: SimpleNamespace(providers=providers))
+    window = desktop_glass.SilverDesktopApp(tmp_path)
+    window.user_config_path = tmp_path / 'user-config.yaml'
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        window.show_thinking = True
+        window.resize(960, 720)
+        window.show()
+        long_thinking = ('思考步骤。\n\n' * (ASSISTANT_PREVIEW_CHARS // 6 + 100)) + '思考结尾标记。'
+        assert len(long_thinking) > ASSISTANT_PREVIEW_CHARS
+        window.conversation.add_user('请分析这个问题。')
+        window.conversation.add_assistant('这是最终回复。', thinking_blocks=[ThinkingBlock(long_thinking)])
+        window._render_conversation()
+        window._set_chat_mode(True)
+        window._layout_stage()
+        QTest.qWait(40)
+
+        row = window.transcript.current
+        row.activity.summary_toggle.click()
+        qapp.processEvents()
+        row.activity.activities_toggle.click()
+        qapp.processEvents()
+        thought = next(iter(row.activity._thought_rows.values()))
+        assert thought.findChild(QPushButton, 'expandHistoricalReasoning') is None
+        thought.toggle.click()
+        for _ in range(5):
+            qapp.processEvents()
+        QTest.qWait(30)
+        qapp.processEvents()
+        assert thought.findChild(QPushButton, 'expandHistoricalReasoning') is None
+        assert thought.browser is not None
+        assert thought.browser.height() == thought.LIVE_HEIGHT
+        assert thought.browser.verticalScrollBar().maximum() > 0
+        assert '思考结尾标记。' in thought.browser.toPlainText()
+    finally:
+        window.close()
+        window.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()

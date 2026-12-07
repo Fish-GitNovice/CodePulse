@@ -101,11 +101,9 @@ def test_drag_beyond_bottom_autoscrolls_an_overflowing_draft(window):
     QTest.mousePress(viewport, Qt.MouseButton.LeftButton,
                      Qt.KeyboardModifier.NoModifier, start)
     try:
-        if QApplication.instance().platformName() in {"offscreen", "minimal"}:
-            # 离屏平台 QTest.mouseMove 不动真实光标，而控件几何变化补发的合成
-            # 移动报告的恰恰是真实光标位置——不把它摆到框外角落，拖动期间
-            # 补发事件会把拖点拉回 (10,10)，自动滚动就被"拖回框内"打断。
-            QCursor.setPos(viewport.mapToGlobal(corner))
+        # Windows / offscreen 下 QTest.mouseMove 不会移动真实系统光标，
+        # 拖动期间几何变化补发事件若读到陈旧 QCursor.pos() 会打断或逆转自动滚动。
+        QCursor.setPos(viewport.mapToGlobal(corner))
         QTest.mouseMove(viewport, corner)
         QApplication.processEvents()
         assert wait_until(lambda: bar.value() > 0, timeout=2.0)

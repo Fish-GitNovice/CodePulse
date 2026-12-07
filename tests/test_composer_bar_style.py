@@ -16,8 +16,8 @@ def test_empty_composer_keeps_a_visible_send_disc(client, mode, idle):
     settle(client)
     assert not client.send_button.isEnabled()
     image = client.send_button.grab().toImage()
-    # 取圆底上的点：箭头只占中间一条竖线，往左 12 个物理像素处只有底色。
-    color = image.pixelColor(image.width() // 2 - 12, image.height() // 2)
+    # 取圆底上的点：箭头只占中间一条竖线，往左取半径内侧约 1/4 宽度处只有底色。
+    color = image.pixelColor(image.width() // 2 - max(4, round(image.width() * 0.28)), image.height() // 2)
     assert abs(color.red() - idle.red()) <= 12
     assert abs(color.green() - idle.green()) <= 12
     assert abs(color.blue() - idle.blue()) <= 12
@@ -113,3 +113,39 @@ def test_composer_outline_renders_all_four_edges_and_symmetric_corners(app, mode
         assert abs(bl.red() - br.red()) <= 2
         assert abs(bl.green() - br.green()) <= 2
         assert abs(bl.blue() - br.blue()) <= 2
+
+
+def test_composer_outline_stays_uniform_at_half_pixel_origin_and_casts_soft_shadow(client):
+    """150% 缩放下控件落在 .5 物理像素时顶边不得被剪暗半格，且右缘外侧有柔和投影。"""
+    from PySide6.QtCore import QPoint
+    from theme_actions import choose_theme
+
+    choose_theme(client, theme.DARK)
+    settle(client)
+    composer = client.composer
+    tl = composer.mapTo(client, QPoint(0, 0))
+    tr = composer.mapTo(client, composer.rect().topRight())
+    image = client.grab().toImage()
+    dpr = image.devicePixelRatio()
+
+    # Locate the top border row near the middle of the composer.
+    mid_x = int((tl.x() + composer.width() * 0.5) * dpr)
+    base_y = int(tl.y() * dpr)
+    top_row = max(range(base_y - 2, base_y + 4), key=lambda y: image.pixelColor(mid_x, y).red())
+    top_border = image.pixelColor(mid_x, top_row)
+
+    right_x = max(
+        range(int((tr.x() - 2) * dpr), int((tr.x() + 4) * dpr)),
+        key=lambda x: image.pixelColor(x, int((tl.y() + composer.height() * 0.55) * dpr)).red(),
+    )
+    right_border = image.pixelColor(right_x, int((tl.y() + composer.height() * 0.55) * dpr))
+
+    # Top and right borders must share the same crisp #333333 neutral gray (no subpixel dimming or blue tint).
+    assert abs(top_border.red() - 51) <= 2 and abs(right_border.red() - 51) <= 2
+    assert abs(top_border.red() - top_border.blue()) <= 2
+    assert abs(top_border.red() - right_border.red()) <= 2
+
+    # Right outer edge must have a gentle drop shadow darker than the #111113 canvas without darkening above top.
+    mid_y = int((tl.y() + composer.height() * 0.6) * dpr)
+    assert image.pixelColor(right_x + 2, mid_y).red() < image.pixelColor(right_x + 18, mid_y).red()
+    assert image.pixelColor(mid_x, top_row - 3).red() == image.pixelColor(mid_x, top_row - 1).red()

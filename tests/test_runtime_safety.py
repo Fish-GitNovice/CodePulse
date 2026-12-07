@@ -476,8 +476,8 @@ def test_interrupted_backup_is_rebuilt_before_a_later_write(tmp_path):
 def test_unimplemented_rejecting_hook_cannot_approve_operation():
     rule = Rule("review", HookEvent.PRE_TOOL_USE, Action("subagent", subagent=SubagentAction("reviewer", "review")), reject=True)
     result = asyncio.run(Engine([rule]).dispatch(HookEvent.PRE_TOOL_USE, {}))
-    # 未实现的 subagent 动作必须按拒绝处理（fail closed）；文案见 executor.py。
-    assert result.blocked and "尚未接入运行时" in result.reason
+    # 未绑定审查运行时的 subagent 动作必须按拒绝处理（fail closed）；文案见 executor.py。
+    assert result.blocked and "尚未绑定审查运行时" in result.reason
 
 
 @pytest.mark.parametrize("timeout", [2, 2.5, "3"])

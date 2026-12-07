@@ -610,6 +610,42 @@ def test_change_splitter_has_no_gap_between_divider_and_accordion_header(window,
         workspace.apply_palette()
 
 
+def test_change_splitter_grip_stays_aligned_after_resize_and_set_sizes(window, qapp):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    patch = '--- /dev/null\n+++ b/index.html\n@@ -0,0 +1,2 @@\n+<div>ok</div>\n'
+    workspace.show_turn_changes([('525639196/spaces/55/index.html', 2, 0, patch)], title='本轮变更')
+    qapp.processEvents()
+
+    splitter = workspace.change_splitter
+    grip = splitter._grip
+    assert workspace.change_sidebar in splitter._watched_panes
+    assert workspace.change_detail in splitter._watched_panes
+
+    # Resizing the window and calling setSizes programmatically must keep the overlay grip
+    # locked to change_detail.x() instead of leaving a stray vertical line over the file list.
+    window.resize(1200, 800)
+    qapp.processEvents()
+    assert grip.x() + grip._seam_offset == workspace.change_detail.x()
+
+    window.resize(840, 800)
+    qapp.processEvents()
+    assert grip.x() + grip._seam_offset == workspace.change_detail.x()
+
+    splitter.setSizes([180, max(160, splitter.width() - 180)])
+    qapp.processEvents()
+    assert grip.x() + grip._seam_offset == workspace.change_detail.x()
+
+    # With handleWidth() == 0, the fallback QSplitterHandle must not paint a second line.
+    handle = splitter.handle(1)
+    assert handle is not None
+    handle_img = handle.grab().toImage()
+    assert all(
+        handle_img.pixelColor(x, handle_img.height() // 2).alpha() == 0
+        for x in range(handle_img.width())
+    ) or handle.width() == 0
+
+
 def test_filter_capsule_keeps_crisp_pill_proportions_and_clear_button(window, qapp):
     """变更筛选胶囊锁定紧凑字号与饱满胶囊留白，即使调大聊天字号也不撑爆高度，且自带清晰清除钮。"""
     from dataclasses import replace

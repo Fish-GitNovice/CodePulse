@@ -16,7 +16,7 @@ from codepulse.metrics import TurnMetrics
 from codepulse.config import MCPServerConfig
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.chat import desktop_chat_code
-from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript, _StagedTranscriptPage
+from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript, TranscriptBuilder, _StagedTranscriptPage
 from codepulse.desktop.shell.desktop_background_tasks import BackgroundTaskBoard
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_theme_transition import ThemeReveal, live_media_rects
@@ -106,6 +106,8 @@ def test_staged_transcript_page_avoids_reparent_and_iter_prepare_preserves_exist
     chat.apply_appearance(Preferences())
 
     stage = _StagedTranscriptPage(chat)
+    assert isinstance(chat, TranscriptBuilder)
+    assert isinstance(stage, TranscriptBuilder)
     m1 = stage.start_message("user", "Earlier prompt", historical=True)
     m2 = stage.start_message("assistant", "Earlier reply", historical=True)
     m2.stream.finish()
@@ -126,6 +128,15 @@ def test_staged_transcript_page_avoids_reparent_and_iter_prepare_preserves_exist
     chat.prepend_history(stage)
     assert set_parent_calls == []
     assert chat.messages == [m1, m2, tail]
+
+    from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
+
+    owner = SimpleNamespace(window=SimpleNamespace(show_thinking=True))
+    with pytest.raises(TypeError, match="TranscriptBuilder"):
+        list(DesktopConversationView._iter_build_conversation(
+            owner, transcript=SimpleNamespace(), conversation=SimpleNamespace(history=[]),
+        ))
+
     chat.close()
     chat.deleteLater()
 
@@ -140,7 +151,9 @@ def test_gc_freeze_and_theme_transition_skip_deferred_subtrees(qapp):
     win = QWidget()
     deferred = QWidget(win)
     deferred.setProperty("_codepulseDeferredTheme", True)
+    deferred.hide()
     inside = QWidget(deferred)
+    inside.setGeometry(0, 0, 100, 30)
     inside.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
     inside.theme_live_surface = lambda: True
 
@@ -159,6 +172,11 @@ def test_gc_freeze_and_theme_transition_skip_deferred_subtrees(qapp):
         reveal._refresh_opaque_children()
         assert live_chrome in reveal._opaque_children
         assert inside not in reveal._opaque_children
+        deferred.show()
+        qapp.processEvents()
+        assert len(live_media_rects(win)) == 2
+        reveal._refresh_opaque_children()
+        assert inside in reveal._opaque_children
         reveal.close()
     finally:
         win.close()

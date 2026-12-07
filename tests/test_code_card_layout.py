@@ -261,7 +261,8 @@ def test_code_card_uses_a_white_surface_and_reference_syntax_colours(window, qap
     )
     settle(qapp)
 
-    assert desktop_theme.token("code_bg") == "#ffffff"
+    assert desktop_theme.token("code_bg") == "#f7f7f7"
+    assert desktop_theme.token("code_bg") != desktop_theme.token("canvas")
     cards, _ = cards_and_buttons(message)
     assert len(cards) == 1
     assert cards[0].top() >= 0

@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import (QColor, QContextMenuEvent, QEnterEvent, QPixmap, QTextCursor)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout
@@ -16,7 +16,6 @@ from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell import desktop_loop
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.chat.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
-from codepulse.desktop.desktop_glass import CAPABILITY_PULSE_MS
 from codepulse.desktop.theme.desktop_popup import REPLAY_GUARD_MS
 from codepulse.desktop.shell.desktop_aether import NavigationButton
 from codepulse.conversation import Conversation
@@ -1503,16 +1502,16 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
     QApplication.processEvents()
     after = window.composer.mapTo(window.stage, QPoint(0, 0))
     lane = window.stage.width()
-    expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * .78),
+    expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
                    lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
-    assert window.composer.width() == expected, "对话态按聊天区 78% 收窄，宽屏封顶"
+    assert window.composer.width() == expected, "对话态按聊天区比例收窄，宽屏封顶"
     assert abs(after.x() - (lane - expected) / 2) <= 1, "对话态输入框必须居中"
     assert after.y() > before.y()
 
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
 def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appearance):
-    """缩窗时输入卡占聊天区约 78%，宽屏封顶 900，并始终居中。"""
+    """缩窗时输入卡按参考比例收窄，宽屏封顶，并始终居中。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     window._set_chat_mode(True)
@@ -1525,7 +1524,7 @@ def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appe
         QApplication.processEvents()
         widths.append(window.composer.width())
         lane = window.stage.width()
-        expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * .78),
+        expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
                        lane - 2 * desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
         assert abs(window.composer.width() - expected) <= 1, f"{size}: 车道 {lane} 宽度不符"
         assert window.composer.width() < window.stage.width()
@@ -1543,7 +1542,7 @@ def test_empty_session_keeps_the_old_composer_width_and_centering(window):
     对话中则是面板收起 900 / 展开 780，两种状态都居中。
     """
     from dataclasses import replace
-    assert desktop_glass.COMPOSER_EMPTY_WIDTH == 780
+    assert desktop_glass.COMPOSER_EMPTY_WIDTH == 702
     assert window._apply_settings(replace(window.preferences, theme="light"), changed_fields={"theme"})
     assert window.showing_chat is False
     window.resize(1636, 960)
@@ -1569,7 +1568,7 @@ def test_empty_session_keeps_the_old_composer_width_and_centering(window):
     window._layout_stage()
     QApplication.processEvents()
     lane = window.stage.width()
-    assert window.compose_group.width() == min(desktop_glass.COMPOSER_WIDTH, round(lane * .78), lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+    assert window.compose_group.width() == min(desktop_glass.COMPOSER_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO), lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
     # 对话态面板关着时仍居中。
     left = window.compose_group.x()
     assert abs(left - (lane - left - window.compose_group.width())) <= 1
@@ -1655,13 +1654,13 @@ def test_opening_the_workspace_narrows_the_composer_but_keeps_it_centered(window
             cap = desktop_glass.COMPOSER_PANEL_WIDTH if opened else desktop_glass.COMPOSER_WIDTH
             assert abs(left - right) <= 1, f"侧栏={sidebar} 面板={opened}: 左 {left} / 右 {right} 不居中"
             assert min(left, right) >= gutter - 1, f"侧栏={sidebar} 面板={opened}: 留白侵入 gutter"
-            expected = min(cap, lane - 2*gutter) if opened else min(cap, round(lane * .78), lane - 2*gutter)
+            expected = min(cap, lane - 2*gutter) if opened else min(cap, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO), lane - 2*gutter)
             assert window.compose_group.width() == expected
             widths[(sidebar, opened)] = (window.compose_group.width(), lane)
     # 车道够宽时，面板展开必须看得见地收窄；挤到触底后两者都等于 车道-2*gutter。
     closed_width, closed_lane = widths[(True, False)]
     open_width, open_lane = widths[(True, True)]
-    if min(round(closed_lane * .78), closed_lane - 2*gutter) >= desktop_glass.COMPOSER_WIDTH:
+    if min(round(closed_lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO), closed_lane - 2*gutter) >= desktop_glass.COMPOSER_WIDTH:
         assert closed_width == desktop_glass.COMPOSER_WIDTH
         assert open_width == min(desktop_glass.COMPOSER_PANEL_WIDTH, open_lane - 2*gutter)
         assert open_width < closed_width, "面板展开后卡片必须比收起时窄"
@@ -2180,7 +2179,7 @@ def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
     assert any("代码后的普通中文" in text for text, _ in fragments)
     for text, fmt in fragments:
         if fmt.fontFixedPitch():
-            assert fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, "Consolas"]
+            assert fmt.fontFamilies()[:2] == [typography.CODE_FONT_FAMILY, "Consolas"]
         else:
             assert fmt.fontFamilies() == typography.font_families(message.font_family)
             # 粗体与正文共用同一套 raster 设置（emphasis_font 只钉原生生字面与字重，
@@ -2622,7 +2621,7 @@ def test_messages_are_right_and_left_with_regular_sans_font(window):
     assert style.font().weight() == typography.font_weight()
     assert style.font().pixelSize() == window.preferences.chat_font_size
     assert style.font().hintingPreference() == QFont.HintingPreference.PreferFullHinting
-    assert style.foreground().color().name() == "#202124"
+    assert style.foreground().color().name() == typography.LIGHT_INK
     assert style.foreground().color().alpha() == 255
     assert window.input.font().pixelSize() == window.preferences.chat_font_size
     # QFontInfo 报告的是"实际解析到的字体"：英文主字族固定解析到随包 Google Sans Code。
@@ -4767,222 +4766,41 @@ def test_composer_is_strictly_horizontally_centered(window, qapp):
     window.plan_mode = False
 
 
-# ---- 顶栏底部状态线：空闲静态 / 工作彩虹脉动 ---------------------------
+# ---- 顶栏：仅保留静态分割线，不渲染忙时流光条 ---------------------------
 
 
-def test_busy_line_idle_is_static_and_costs_nothing(window, qapp):
-    """空闲时线是静态的，且动画定时器不跑（不工作不烧 CPU）。"""
+def test_topbar_has_no_busy_shimmer_animation(window, qapp):
+    """对话忙碌期间顶部栏不应启动流光定时器或绘制流光条。"""
+    from PySide6.QtCore import QTimer
+
     bar = window.topbar
-    assert not bar.is_busy()
-    assert bar._busy_spread == 0.0
-    assert not bar._timer.isActive(), "空闲时不应有动画定时器在跑"
-    assert bar._busy_target_spread == 0.0, "空闲时彩度目标应停在 0"
-
-    # 空闲态下推进时间，彩度也不应自己涨起来
-    for _ in range(30):
-        bar._on_busy_tick()
-    assert bar._busy_spread == 0.0
-
-    # 关键：**空闲态下调用 set_busy 不能启动定时器**。
-    # 仅断言 isActive() 不够——构造函数里本来就没 start 过，那个断言恒真。
-    # 这里从"干净空闲"出发显式调一次 set_busy(False)，才验得出启动条件
-    # 有没有同时看 busy。
-    bar.set_busy(False)
-    assert not bar._timer.isActive(), \
-        "空闲态下 set_busy(False) 不应启动定时器（启动条件必须同时看 busy）"
-
-    # 走完一个完整的忙→闲循环：淡出结束后必须停表
-    bar.set_busy(True)
-    assert bar._timer.isActive(), "置忙应启动定时器"
-    bar.set_busy(False)
-    # 置闲后定时器还要继续跑一会儿（淡出需要计时），这是设计如此
-    for _ in range(200):
-        bar._on_busy_tick()
-    assert bar._busy_spread == 0.0
-    assert not bar._timer.isActive(), "淡回静态线后必须停表"
-
-    # 停表后再置一次空闲：不应被重新拉起
-    bar.set_busy(False)
-    assert not bar._timer.isActive(), \
-        "空闲态重复赋值不应重新启动定时器（否则空闲也在白烧 CPU）"
-
-
-def test_busy_line_starts_animating_when_working(window, qapp):
-    """进入工作态：定时器启动，彩虹彩度爬升。"""
-    bar = window.topbar
+    assert not bar.findChildren(QTimer)
     window.busy = True
     try:
-        assert bar.is_busy()
-        assert bar._timer.isActive(), "工作时应启动动画定时器"
-        for _ in range(60):
-            bar._on_busy_tick()
-        assert bar._busy_spread > 0.6, "工作态彩度应明显抬升"
+        qapp.processEvents()
+        assert not bar.findChildren(QTimer)
+        assert not hasattr(bar, "_paint_busy_line")
     finally:
         window.busy = False
 
 
-def test_busy_line_fades_back_and_stops(window, qapp):
-    """停止工作：彩度平滑归零（不是瞬间断掉），随后定时器自动停表。"""
-    bar = window.topbar
-    window.busy = True
-    for _ in range(60):
-        bar._on_busy_tick()
-    peak = bar._busy_spread
-    assert peak > 0.6
+def test_capability_mode_persists_across_menu_and_preference_restore(window, qapp):
+    """切换与恢复能力模式仍正常更新窗口的 capability_mode。"""
+    from dataclasses import replace
 
-    window.busy = False
-    bar._on_busy_tick()
-    # 刚切回时只是"开始回落"，不是立刻归零 —— 这就是平滑淡出
-    assert 0.0 < bar._busy_spread < peak, "停止工作应是平滑淡出而非瞬间断掉"
-
-    for _ in range(200):
-        bar._on_busy_tick()
-    assert bar._busy_spread == 0.0
-    assert not bar._timer.isActive(), "淡回静态线后应停表"
-
-
-def test_busy_property_syncs_to_topbar(window, qapp):
-    """self.busy 的赋值必须自动同步到状态线（property 拦截，不靠各赋值点自觉）。"""
-    bar = window.topbar
-    window.busy = True
-    try:
-        assert bar.is_busy(), "self.busy = True 应同步到 TopBar"
-    finally:
-        window.busy = False
-    assert not bar.is_busy(), "self.busy = False 应同步回 TopBar"
-
-
-def test_working_line_samples_stay_orange_yellow():
-    """工作色带保持橙黄色，色表首尾同色以便无缝循环。"""
-    from codepulse.desktop.desktop_glass import TopBar
-
-    samples = set()
-    for i in range(12):
-        r, g, b = TopBar._work_color_at(i / 12)
-        assert 240 <= r <= 255 and 150 <= g <= 210 and 0 <= b <= 50
-        samples.add((r, g, b))
-    assert len(samples) >= 3
-
-    # 直接查色表首尾两项 —— 这才是"色表真的闭环"。
-    # （不能只断言 _work_color_at(0.0) == _work_color_at(1.0)：如果实现里对 t 取模，
-    #  1.0 会被折成 0.0，那个断言恒真，抓不到色表本身没闭环。）
-    band = TopBar._WORK_BAND
-    assert band[0][0] == 0.0, "色带应从 0.0 起"
-    assert band[-1][0] == 1.0, "色带应到 1.0 止"
-    assert band[0][1:] == band[-1][1:], \
-        f"色带首尾必须同色才能无缝循环，实际 {band[0][1:]} vs {band[-1][1:]}"
-
-
-def test_busy_line_breath_is_smooth_not_blinking():
-    """呼吸曲线必须柔和：不能是开关式闪烁。
-
-    直接调用源码里的 ``_breath_brightness``——不能用测试内重写的公式，
-    否则源码改成闪烁测试也发现不了。
-    """
-    from codepulse.desktop.desktop_glass import TopBar
-
-    samples = [TopBar._breath_brightness(i / 240) for i in range(241)]
-
-    # ① 全程保持可见：谷底不为 0，不会"灭掉"
-    assert min(samples) > 0.5, "呼吸谷底仍应清晰可见，不能熄到黑"
-    # ② 峰值接近满亮
-    assert max(samples) > 0.95, "呼吸峰值应接近满亮"
-    # ③ 相邻步长足够小 —— 没有突变
-    steps = [abs(samples[i + 1] - samples[i]) for i in range(len(samples) - 1)]
-    assert max(steps) < 0.01, "呼吸应连续平滑，不应有开关式跳变"
-
-    # ④ 必须真的在起伏（不是一条直线），且一个周期内先升后降
-    assert max(samples) - min(samples) > 0.3, "呼吸幅度应明显可感"
-    peak = samples.index(max(samples))
-    assert 0 < peak < len(samples) - 1, "峰值应在周期中间，说明是先升后降"
-
-
-def test_pulse_speed_tiers_are_distinct_and_monotonic():
-    """三档脉动周期必须互不相同，且"快 → 均匀 → 极致"节奏依次变慢。"""
-    from codepulse.desktop.desktop_glass import CAPABILITY_PULSE_MS
-
-    values = [CAPABILITY_PULSE_MS[mode] for mode in ("fast", "balanced", "thorough")]
-    assert len(set(values)) == 3, f"三档周期必须互不相同，实际 {values}"
-    assert values[0] < values[1] < values[2], \
-        f"快速档应最急促（周期最小）、极致档最沉稳（周期最大），实际 {values}"
-
-
-def test_topbar_pulse_speed_changes_phase_advance_rate(qapp):
-    """改周期必须真的改变相位推进速度 —— 光存个字段不算实现。
-
-    驱动**真实的** ``_on_busy_tick``，用 ``bar._last_tick_ms`` 制造固定
-    间隔：每次调用前把它拨到 ``now - 16``，tick 读到的 dt 就恒为 16ms。
-    不 monkeypatch ``QDateTime``（动 Qt 元类会把解释器搞崩），也不照抄
-    ``dt / pulse_ms`` 的公式——源码把 tick 改回类常量的话，这个测试会红。
-    """
-    from codepulse.desktop.desktop_glass import TopBar
-
-    bar = TopBar()
-    bar._busy = True
-    try:
-        phases = {}
-        for mode in ("fast", "balanced", "thorough"):
-            bar.set_pulse_speed(CAPABILITY_PULSE_MS[mode])
-            assert bar.pulse_speed() == CAPABILITY_PULSE_MS[mode]
-            bar._busy_phase = 0.0
-            for _ in range(20):
-                bar._last_tick_ms = QDateTime.currentMSecsSinceEpoch() - 16
-                bar._on_busy_tick()
-            phases[mode] = bar._busy_phase
-        assert phases["fast"] > phases["balanced"] > phases["thorough"], \
-            f"相位推进速度应随档位递减，实际 {phases}"
-        # 快慢两档必须有可感差距，不能只是舍入噪声
-        assert phases["fast"] - phases["thorough"] > 0.05, \
-            f"快慢两档要有可感差距，实际 {phases}"
-    finally:
-        bar._busy = False
-        bar.deleteLater()
-
-
-def test_topbar_pulse_speed_ignores_invalid_values(qapp):
-    """非法周期（0/负数/非数字）必须被忽略，不能把动画搞成除以零。
-
-    必须带上 ``qapp``：``TopBar`` 是 QWidget，没有 QApplication 就构造
-    会直接把进程搞崩（实测：无夹具时 pytest 进程静默死掉、退出码 127）。
-    """
-    from codepulse.desktop.desktop_glass import TopBar
-
-    bar = TopBar()
-    try:
-        bar.set_pulse_speed(2000)
-        good = bar.pulse_speed()
-        assert good == 2000
-        for bad in (0, -1, None, "abc"):
-            bar.set_pulse_speed(bad)
-            assert bar.pulse_speed() == good, f"{bad!r} 不应改变已有周期"
-    finally:
-        bar.deleteLater()
-
-
-def test_capability_change_updates_pulse_speed(window, qapp):
-    """切换能力模式必须把对应节奏推给顶栏 —— 走真实的下拉信号路径。"""
-    for mode, expected in CAPABILITY_PULSE_MS.items():
+    for mode in ("fast", "balanced", "thorough"):
         for row in range(window.capability_menu.count()):
             if window.capability_menu.itemData(row) == mode:
                 window.capability_menu.setCurrentIndex(row)
                 break
         qapp.processEvents()
         assert window.capability_mode == mode
-        assert window.topbar.pulse_speed() == expected, \
-            f"切到 {mode} 后状态线周期应为 {expected}，实际 {window.topbar.pulse_speed()}"
-
-
-def test_pulse_speed_survives_preference_restore(window, qapp):
-    """保存后重载偏好，节奏必须跟着能力模式一起恢复（不能退回默认档）。"""
-    from dataclasses import replace
 
     target = "thorough"
     assert window._apply_settings(replace(window.preferences, capability_mode=target),
                                   changed_fields={"capability_mode"})
     qapp.processEvents()
     assert window.capability_mode == target
-    assert window.topbar.pulse_speed() == CAPABILITY_PULSE_MS[target], \
-        "恢复偏好后节奏应跟随 capability_mode，而不是停在构造默认值"
 
 
 def test_add_menu_reflects_plan_mode_and_goal(window):

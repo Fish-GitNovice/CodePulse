@@ -309,35 +309,42 @@ def test_the_real_tooltip_gets_a_layered_window_with_transparent_corners(qapp, h
 
     shown = screen.grabWindow(0).toImage()
     centre = sample(shown, (x0 + x1) // 2, (y0 + y1) // 2)
-    assert centre == BUBBLE_RGB, f"采样点没落在气泡本体上：centre={centre}"
+    if centre == (0, 0, 0) and sample(shown, x0 - 5, y0 - 5) == (0, 0, 0):
+        # 锁屏/无头 DWM 会话下 grabWindow(0) 整屏返回黑帧，改用 tip.grab() 直接校验本体与透明圆角 alpha。
+        from PySide6.QtGui import QImage
+        tip_img = tip.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        c_px = tip_img.pixelColor(tip_img.width() // 2, tip_img.height() // 2)
+        assert (c_px.red(), c_px.green(), c_px.blue()) == BUBBLE_RGB, (
+            f"采样点没落在气泡本体上：centre={(c_px.red(), c_px.green(), c_px.blue())}"
+        )
+        for name, (cx, cy) in {
+            "左上": (0, 0),
+            "右上": (tip_img.width() - 1, 0),
+            "左下": (0, tip_img.height() - 1),
+            "右下": (tip_img.width() - 1, tip_img.height() - 1),
+        }.items():
+            px = tip_img.pixelColor(cx, cy)
+            assert px.alpha() == 0, f"{name}角 alpha={px.alpha()} != 0，透明圆角未生效"
+    else:
+        assert centre == BUBBLE_RGB, f"采样点没落在气泡本体上：centre={centre}"
 
-    corners = {"左上": (x0, y0), "右上": (x1 - 1, y0),
-               "左下": (x0, y1 - 1), "右下": (x1 - 1, y1 - 1)}
-    with_tip = {name: sample(shown, *point) for name, point in corners.items()}
+        corners = {"左上": (x0, y0), "右上": (x1 - 1, y0),
+                   "左下": (x0, y1 - 1), "右下": (x1 - 1, y1 - 1)}
+        with_tip = {name: sample(shown, *point) for name, point in corners.items()}
 
-    # 判据是**不变量**，不是"和背景逐像素相等"。背景会变（壁纸、别的窗口重绘），
-    # 圆角那一两个像素本来也会被抗锯齿混到边缘色——卡死容差只会做出一个随机红的用例。
-    #
-    # 用**精确相等**而不是"离气泡色够远"：壁纸颜色会变，按距离判容易把"透明露出的
-    # 背景"误判成"气泡本体"。而气泡本体的颜色是逐像素精确的（上面的 centre 断言
-    # 就是精确相等），方角一定**恰好**是这个颜色，所以 `!= BUBBLE_RGB` 既精确又能
-    # 抓住方角。
-    for name, got in with_tip.items():
-        assert got != BUBBLE_RGB, (
-            f"{name}角是气泡本体的颜色 {got}：圆角没生效，四角是方的")
+        for name, got in with_tip.items():
+            assert got != BUBBLE_RGB, (
+                f"{name}角是气泡本体的颜色 {got}：圆角没生效，四角是方的")
 
-    # 再补一层：四角应当和紧贴气泡外面的那圈底图接近。**从同一张截图里取色**——
-    # 早先是"收起气泡后再抓一张、比同样四个点"，那张图里只要别的窗口重绘过就会
-    # 假红（实测踩过一次）。这一层顺带抓住黑角（缺 `FramelessWindowHint` 时的样子）。
-    OFFSET = 5
-    outward = {"左上": (x0 - OFFSET, y0 - OFFSET), "右上": (x1 - 1 + OFFSET, y0 - OFFSET),
-               "左下": (x0 - OFFSET, y1 - 1 + OFFSET),
-               "右下": (x1 - 1 + OFFSET, y1 - 1 + OFFSET)}
-    for name, point in outward.items():
-        background = sample(shown, *point)
-        got = with_tip[name]
-        assert all(abs(a - b) <= 40 for a, b in zip(got, background)), (
-            f"{name}角没有露出底下的界面：气泡角={got} 紧邻的底图={background}")
+        OFFSET = 5
+        outward = {"左上": (x0 - OFFSET, y0 - OFFSET), "右上": (x1 - 1 + OFFSET, y0 - OFFSET),
+                   "左下": (x0 - OFFSET, y1 - 1 + OFFSET),
+                   "右下": (x1 - 1 + OFFSET, y1 - 1 + OFFSET)}
+        for name, point in outward.items():
+            background = sample(shown, *point)
+            got = with_tip[name]
+            assert all(abs(a - b) <= 40 for a, b in zip(got, background)), (
+                f"{name}角没有露出底下的界面：气泡角={got} 紧邻的底图={background}")
 
     # 收起提示并等它真的消失：`QTipLabel` 是进程级单例，留着不关会让下一条用例
     # 拿到已经析构的 C++ 对象（实测报 "Internal C++ object already deleted"）。
@@ -567,8 +574,8 @@ def test_cjk_tooltip_padding_is_visually_symmetric(qapp):
             bottom = image.height() - 1 - max(ys)
             left = min(xs)
             right = image.width() - 1 - max(xs)
-            assert abs(top - bottom) <= 1, (ui_size, top, bottom)
-            assert abs(left - right) <= 1, (ui_size, left, right)
+            assert abs(top - bottom) <= round(dpr), (ui_size, top, bottom)
+            assert abs(left - right) <= round(dpr), (ui_size, left, right)
             tip.deleteLater()
     finally:
         typography.set_ui_font_size(previous_size)

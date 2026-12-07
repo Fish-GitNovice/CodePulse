@@ -87,7 +87,8 @@ def test_markdown_render_flags_survive_stream_deltas_without_losing_emphasis(win
             expected = typography.emphasis_font(18, family=family)
         assert fmt.fontHintingPreference() == expected.hintingPreference()
         assert fmt.fontStyleStrategy() == expected.styleStrategy()
-        assert fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, ("Consolas" if code else family)]
+        assert fmt.fontFamilies()[:2] == [(typography.CODE_FONT_FAMILY if code else typography.LATIN_FONT_FAMILY),
+                                          ("Consolas" if code else family)]
         if inline_code:
             assert fmt.fontWeight() == typography.font_weight(family, mono=False)
             assert fmt.font().pixelSize() == 18
@@ -126,7 +127,7 @@ def test_tool_output_keeps_regular_monospace_under_rounded_parent_qss(window):
     record = ToolRecord(ToolEvent("font-check", "run", {"command": "echo test"}, ToolPhase.START), window)
     record.content.ensurePolished()
     font = record.content.font()
-    assert font.families()[0] == typography.LATIN_FONT_FAMILY
+    assert font.families()[0] == typography.CODE_FONT_FAMILY
     assert "Consolas" in font.families()
     assert font.weight() == 400
     assert font.styleStrategy() == typography.text_font(14, mono=True).styleStrategy()
@@ -157,7 +158,8 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
             assert window.input.font().families()[:2] == [typography.LATIN_FONT_FAMILY, family]
             assert window.input.font().pixelSize() == size
             fragments = list(text_fragments(message.body))
-            assert all(fmt.fontFamilies()[:2] == [typography.LATIN_FONT_FAMILY, ('Consolas' if fmt.fontFixedPitch() else family)]
+            assert all(fmt.fontFamilies()[:2] == [(typography.CODE_FONT_FAMILY if fmt.fontFixedPitch() else typography.LATIN_FONT_FAMILY),
+                                                  ('Consolas' if fmt.fontFixedPitch() else family)]
                        for _, fmt in fragments)
             assert any(fmt.fontFixedPitch() for _, fmt in fragments)
             assert any(fmt.fontWeight() == 700 for _, fmt in fragments)

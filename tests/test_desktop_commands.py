@@ -161,7 +161,9 @@ def test_clear_command_starts_a_new_session(window):
     run(window, "/clear")
     assert window.conversation.history == []
     assert window.session_id is None
-    assert "已开始新会话" in transcript(window)
+    assert window.showing_chat is False
+    assert window.status_toast.isVisible()
+    assert "已开始新会话" in window.status_toast._text
 
 
 def test_teams_command_opens_the_team_window(window):
@@ -741,10 +743,33 @@ def test_rewind_lists_and_restores_checkpoints(window, monkeypatch):
     run(window, "/rewind")
     assert "第一轮" in transcript(window) and "第二轮" in transcript(window)
     monkeypatch.setattr(window, "_confirm", lambda *args, **kwargs: True)
+    run(window, "/rewind 1")
+    assert "已回滚到检查点 1" in transcript(window)
+    assert window.showing_chat is True
+    assert window.transcript.messages[-1].suppress_footer is True
+    assert window.transcript.messages[-1].footer.isHidden()
+
     run(window, "/rewind 0")
-    assert "已回滚到检查点 0" in transcript(window)
+    assert transcript(window) == ""
+    assert window.showing_chat is False
+    assert window.status_toast.isVisible()
+    assert "已回滚到检查点 0" in window.status_toast._text
     assert window.conversation.history == []
     assert window.session_id is not None
+    assert window.chat_title.text() == "新会话"
+
+    window.input.setPlainText("你好")
+    window.send()
+    window.busy = False
+    window._refresh_sessions()
+    assert "已回滚到检查点 0" not in transcript(window)
+    assert window.chat_title.text() == "你好"
+    sidebar_titles = [
+        window.sessions_box.item(i).text()
+        for i in range(window.sessions_box.count())
+        if window.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) == window.session_id
+    ]
+    assert sidebar_titles == ["你好"]
 
 
 def test_rewind_without_checkpoints_reports(window):

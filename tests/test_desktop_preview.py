@@ -86,7 +86,7 @@ def frontend(frontend_gate):
     thread.join(timeout=2)
 
 
-def pump(window, condition, timeout=15):
+def pump(window, condition, timeout=30):
     deadline = time.monotonic()+timeout
     while not condition() and time.monotonic() < deadline:
         window._drain()

@@ -1908,8 +1908,9 @@ def test_hovering_a_session_row_puts_the_card_on_the_right(client, qapp):
     assert card.project.accessibleName() == client.project.name
     assert client.project.name.startswith(card.project.text().removesuffix("…"))
     assert "\\" not in card.project.text() and "/" not in card.project.text()
-    assert card.preview.isVisible()
-    assert card.preview.text().startswith("回答 ")
+    assert card.meta.isVisible()
+    assert card.time.isVisible()
+    assert not hasattr(card, "preview")
 
 
 def test_clicking_the_hover_card_opens_and_follows_the_session(client, qapp, monkeypatch):
@@ -2521,16 +2522,20 @@ def test_project_list_row_syncs_fresh_timestamp_without_order_change(client, qap
     assert navigation.ConversationDelegate.stamp_text(listing.item(0).data(navigation.TIP_ROLE)[1]) == "刚刚"
 
 
-def test_project_list_row_enables_running_spinner_matching_recent(client, qapp, monkeypatch):
-    """空间下的会话子列表与「最近」列表一样开启行尾运行态加载环。"""
+def test_project_list_row_disables_running_spinner_while_recent_keeps_it(client, qapp, monkeypatch):
+    """空间下的会话子列表不显示行尾加载环，仅「最近」列表保留运行态加载环。"""
     from pathlib import Path
 
     expand_default_workspace(client, qapp)
     nav = client.sidebar_navigation
     listing = nav.project_lists[client.project]
-    assert listing.property("runningIndicator") is True
+    assert not listing.property("runningIndicator")
     item = listing.item(0)
     sid = item.data(Qt.ItemDataRole.UserRole)
+
+    recent_item = navigation.SidebarNavigation._session_row(client.recent_box, client.project, sid)
+    assert recent_item is not None
+    assert client.recent_box.property("runningIndicator") is True
 
     running = True
 
@@ -2547,10 +2552,18 @@ def test_project_list_row_enables_running_spinner_matching_recent(client, qapp, 
         assert bool(item.data(navigation.RUNNING_ROLE)) is True
         delegate = listing.itemDelegate()
         assert isinstance(delegate, navigation.ConversationDelegate)
-        assert delegate._shows_running(listing.indexFromItem(item)) is True
-        assert delegate._spin_timer.isActive() is True
+        assert delegate._shows_running(listing.indexFromItem(item)) is False
+        assert delegate._spin_timer.isActive() is False
+
+        recent_delegate = client.recent_box.itemDelegate()
+        assert isinstance(recent_delegate, navigation.ConversationDelegate)
+        assert bool(recent_item.data(navigation.RUNNING_ROLE)) is True
+        assert recent_delegate._shows_running(client.recent_box.indexFromItem(recent_item)) is True
+        assert recent_delegate._spin_timer.isActive() is True
 
         running = False
         client.conversation_view._sync_running_rows()
         assert bool(item.data(navigation.RUNNING_ROLE)) is False
         assert delegate._spin_timer.isActive() is False
+        assert bool(recent_item.data(navigation.RUNNING_ROLE)) is False
+        assert recent_delegate._spin_timer.isActive() is False

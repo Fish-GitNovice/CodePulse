@@ -6,7 +6,6 @@
 """
 import pytest
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse import model_scope
@@ -195,13 +194,11 @@ def test_model_list_shows_only_choices(client):
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
     QApplication.processEvents()
-    QTest.mouseClick(root.rows[0], Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
 
     page = root.choice_page
     assert page is not None
     assert not hasattr(page, "header")
-    assert not page.findChildren(QWidget, "modelCatalogueManage")
+    assert not root.findChildren(QWidget, "modelCatalogueManage")
     assert client.provider_menu.popup is not None
 
 

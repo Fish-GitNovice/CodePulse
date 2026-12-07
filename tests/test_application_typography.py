@@ -64,7 +64,7 @@ def test_repeated_changes_do_not_accumulate_and_new_popups_match(window):
 def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qapp, tmp_path):
     from codepulse.desktop.workspace.desktop_artifacts import ArtifactCard
     from codepulse.desktop.theme.desktop_combo_popup import ComboPopup
-    from codepulse.desktop.chat.desktop_model_picker import CompactModelChoices, ModelReasoningSelector, ModelSettingsPopup
+    from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector, ModelSettingsPopup
     from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
 
     card = ArtifactCard(tmp_path / '项目说明.md', window)
@@ -77,7 +77,7 @@ def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qa
     for index in range(100):
         selector.addItem(f'model-{index}', index)
     model_popup = ModelSettingsPopup(selector)
-    model_choices = CompactModelChoices(model_popup, selector)
+    model_choices = model_popup.choice_page
     menu.ensurePolished()
     choices.ensurePolished()
     try:
@@ -88,8 +88,9 @@ def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qa
             assert menu.rows[0].height() >= menu.rows[0].fontMetrics().height()
             assert all(font.pixelSize() == size for font in choices._delegate.fonts.values())
             assert choices._delegate.metrics[False].height() == choices._delegate.metrics[True].height()
-            assert model_popup.width() == typography.ui_px(280)
-            assert all(font.pixelSize() == size for font in model_choices.view.itemDelegate().fonts)
+            assert model_popup.width() == typography.ui_px(ModelSettingsPopup.MIN_CARD_WIDTH)
+            assert all(font.pixelSize() == typography.ui_px(12.5)
+                       for font in model_choices.view.itemDelegate().fonts)
     finally:
         menu.close()
         choices.close()
@@ -129,6 +130,8 @@ def test_tooltip_style_is_idempotent_at_a_large_font_size(window):
 
 
 def test_conversation_hover_card_follows_size_after_reopening_and_theme_changes(window, qapp):
+    from codepulse.desktop.theme.desktop_popup import CARD_MAX_TITLE_W
+
     card = window.sidebar_navigation.hover_card
     title = "帮我生成一张图片，要求：傍晚时分的日本郊外街道，电影级摄影，低机位中近景"
     preview = "本轮执行失败，已保留当前对话历史。"
@@ -139,11 +142,11 @@ def test_conversation_hover_card_follows_size_after_reopening_and_theme_changes(
             window.apply_theme(mode)
             card.show_for(title, "1 天前", "默认工作区", QRect(30, 120, 180, 30), preview)
             qapp.processEvents()
-            for label, base in ((card.title, typography.SIDEBAR_TITLE_SIZE), (card.preview, 13),
-                                (card.project, 13), (card.time, 12)):
+            for label, base in ((card.title, typography.SIDEBAR_TITLE_SIZE),
+                                (card.project, 12), (card.separator, 12), (card.time, 12)):
                 assert label.font().pixelSize() == typography.ui_px(base)
                 assert label.height() >= label.fontMetrics().height()
-            assert card.title.width() == typography.ui_px(280)
+            assert card.title.width() == typography.ui_px(CARD_MAX_TITLE_W)
             card.hide()
 
 
@@ -155,7 +158,8 @@ def test_new_hover_card_uses_the_current_scale(window, qapp):
     qapp.processEvents()
     assert card.title.font().pixelSize() == typography.ui_px(typography.SIDEBAR_TITLE_SIZE)
     assert card.title.font().weight() == 500
-    assert card.preview.font().pixelSize() == typography.ui_px(13)
+    assert card.project.font().pixelSize() == typography.ui_px(12)
+    assert card.time.font().pixelSize() == typography.ui_px(12)
     card.hide()
 
 

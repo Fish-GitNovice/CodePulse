@@ -118,7 +118,6 @@ def test_confirming_already_displayed_fallback_remembers_it(clients, tmp_path, q
     assert first.preferences.provider_key != model_key(first.providers[0])
     first.provider_menu.showPopup()
     root = first.provider_menu.popup
-    root.open_choices(root.rows[0])
     qapp.processEvents()
     root.choice_page.choose(0)
     assert first.preferences.provider_key == model_key(first.providers[0])
@@ -146,7 +145,6 @@ def test_explicitly_reconfirming_old_window_model_is_a_new_selection(clients, tm
     current.provider_menu.setCurrentIndex(1)
     old.provider_menu.showPopup()
     root = old.provider_menu.popup
-    root.open_choices(root.rows[0])
     qapp.processEvents()
     root.choice_page.choose(0)
     assert old._settings.value('preferences/provider_key') == model_key(old.providers[0])

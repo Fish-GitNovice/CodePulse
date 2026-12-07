@@ -54,6 +54,7 @@ def suspend(window, monkeypatch):
     while window.busy and time.monotonic() < deadline:
         QTest.qWait(10)
     assert not window.busy
+    QApplication.processEvents()
     return window._clarification_card
 
 
@@ -126,6 +127,7 @@ def suspend_in_prose(window, monkeypatch):
     while window.busy and time.monotonic() < deadline:
         QTest.qWait(10)
     assert not window.busy
+    QApplication.processEvents()
     return window._clarification_card
 
 

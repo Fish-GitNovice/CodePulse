@@ -409,7 +409,9 @@ def test_downward_wheel_near_bottom_preserves_follow_mode_during_streaming(qapp)
         for step in range(10):
             view.reasoning(f'更多思考 {step}...\n' * 4)
             reply.stream.flush()
-        QTest.qWait(30)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and (bar.value() != bar.maximum() or view._wheel_scroll.applying):
+            QTest.qWait(20)
 
         assert view.follow_bottom
         assert bar.value() == bar.maximum()
@@ -417,3 +419,140 @@ def test_downward_wheel_near_bottom_preserves_follow_mode_during_streaming(qapp)
         view.close()
         view.deleteLater()
         qapp.processEvents()
+
+
+def _dispatch_wheel_tree(receiver, point, *, angle_x=0, angle_y=-120, pixel_x=0, pixel_y=0):
+    """Send a wheel event to ``receiver`` and propagate up parents until accepted, like Qt."""
+    global_pos = QPointF(receiver.mapToGlobal(point))
+    target = receiver
+    while target is not None:
+        local_pos = QPointF(target.mapFromGlobal(global_pos.toPoint()))
+        event = QWheelEvent(
+            local_pos, global_pos,
+            QPoint(pixel_x, pixel_y), QPoint(angle_x, angle_y),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate, False,
+        )
+        event.setAccepted(False)
+        QApplication.sendEvent(target, event)
+        if event.isAccepted():
+            return target
+        target = target.parentWidget()
+    return None
+
+
+def test_scrollable_edit_preview_contains_boundary_wheel_without_scrolling_transcript(transcript, qapp):
+    from codepulse.desktop.workspace.desktop_edit_preview import FileEditPreview
+
+    old_lines = '\n'.join(f'old_{i} = {i}' for i in range(40))
+    new_lines = '\n'.join(f'new_{i} = {i}' for i in range(40))
+    preview = FileEditPreview('edit', {'path': 'src/demo.py', 'old_string': old_lines, 'new_string': new_lines}, transcript.content)
+    transcript.rows.insertWidget(0, preview)
+    transcript._scroll_timer.stop()
+    QTest.qWait(40)
+
+    code = preview.code
+    inner = code.verticalScrollBar()
+    outer = transcript.verticalScrollBar()
+    assert inner.maximum() > 0
+
+    for target_widget in (code.viewport(), code.gutter, code.verticalScrollBar()):
+        pos = target_widget.rect().center()
+        for inner_pos, angle_y, pixel_y in (
+            (inner.maximum(), -120, 0),
+            (inner.maximum(), 0, -24),
+            (inner.minimum(), 120, 0),
+            (inner.minimum(), 0, 24),
+        ):
+            middle = outer.maximum() // 2
+            outer.setValue(middle)
+            transcript._wheel_scroll.stop()
+            inner.setValue(inner_pos)
+            accepted_by = _dispatch_wheel_tree(target_widget, pos, angle_y=angle_y, pixel_y=pixel_y)
+            QTest.qWait(40)
+            assert accepted_by in (code, target_widget)
+            assert inner.value() == inner_pos
+            assert outer.value() == middle
+            assert not transcript._wheel_scroll.timer.isActive()
+
+
+def test_short_non_scrollable_edit_preview_passes_wheel_to_transcript(transcript, qapp):
+    from codepulse.desktop.workspace.desktop_edit_preview import FileEditPreview
+
+    preview = FileEditPreview('edit', {'path': 'src/small.py', 'old_string': 'a = 1', 'new_string': 'a = 2'}, transcript.content)
+    transcript.rows.insertWidget(0, preview)
+    transcript._scroll_timer.stop()
+    QTest.qWait(40)
+
+    code = preview.code
+    assert code.verticalScrollBar().maximum() == 0
+    outer = transcript.verticalScrollBar()
+    middle = outer.maximum() // 2
+    outer.setValue(middle)
+    accepted_by = _dispatch_wheel_tree(code.viewport(), code.viewport().rect().center(), angle_y=-120)
+    QTest.qWait(180)
+    assert accepted_by in (transcript, transcript.viewport())
+    assert outer.value() > middle
+
+
+def test_nested_read_shell_and_thought_views_contain_boundary_wheel_only_when_scrollable(transcript, qapp):
+    import json
+    from codepulse.desktop.chat.desktop_activity_records import ActivityThought
+    from codepulse.desktop.chat.desktop_tool_details import shell_tool_card
+    from codepulse.desktop.workspace.desktop_file_preview import FileReadPreview
+
+    long_read = '\n'.join(f'{i + 1}\tline_{i} = {i}' for i in range(60))
+    read_card = FileReadPreview({'path': 'long.py'}, long_read, transcript.content)
+    wide_read = FileReadPreview({'path': 'wide.py'}, '1\t' + ('x' * 400) + '\n2\ty', transcript.content)
+    shell_output = json.dumps({'stdout': '\n'.join(f'line {i}' for i in range(50)), 'exit_code': 0})
+    shell_card = shell_tool_card({'command': 'cat log.txt'}, shell_output, failed=False, state='end', parent=transcript.content)
+    shell_text = shell_card.findChild(QPlainTextEdit, 'shellToolOutput')
+    thought = ActivityThought(transcript.content)
+    thought.append('\n\n'.join(f'第 {i} 段：思考过程。' for i in range(80)))
+    thought.set_completed()
+    thought.show()
+    thought.toggle.click()
+
+    for widget in (read_card, wide_read, shell_card, thought):
+        transcript.rows.insertWidget(0, widget)
+    msg = transcript.start_message('assistant', '普通正文回复 ' * 15)
+    msg.stream.flush()
+    transcript._scroll_timer.stop()
+    QTest.qWait(50)
+
+    outer = transcript.verticalScrollBar()
+    # 1. Scrollable FileReadPreview, ShellOutput, and ActivityThought.browser contain boundary wheels.
+    for box in (read_card.code, shell_text, thought.browser):
+        inner = box.verticalScrollBar()
+        assert inner.maximum() > 0
+        for boundary, angle_y in ((inner.maximum(), -120), (inner.minimum(), 120)):
+            middle = outer.maximum() // 2
+            outer.setValue(middle)
+            transcript._wheel_scroll.stop()
+            inner.setValue(boundary)
+            accepted_by = _dispatch_wheel_tree(box.viewport(), box.viewport().rect().center(), angle_y=angle_y)
+            QTest.qWait(40)
+            assert accepted_by in (box, box.viewport())
+            assert outer.value() == middle
+
+    # 2. Horizontal-only FileReadPreview lets vertical wheel scroll transcript, while containing horizontal wheel.
+    assert wide_read.code.verticalScrollBar().maximum() == 0
+    assert wide_read.code.horizontalScrollBar().maximum() > 0
+    middle = outer.maximum() // 2
+    outer.setValue(middle)
+    accepted_by = _dispatch_wheel_tree(wide_read.code.viewport(), wide_read.code.viewport().rect().center(), angle_y=-120)
+    QTest.qWait(180)
+    assert accepted_by in (transcript, transcript.viewport())
+    assert outer.value() > middle
+
+    wide_read.code.horizontalScrollBar().setValue(wide_read.code.horizontalScrollBar().maximum())
+    accepted_h = _dispatch_wheel_tree(wide_read.code.viewport(), wide_read.code.viewport().rect().center(), angle_x=-120, angle_y=0)
+    assert accepted_h in (wide_read.code, wide_read.code.viewport())
+
+    # 3. Non-scrollable ChatMessage.body passes vertical wheel to transcript.
+    assert msg.body.verticalScrollBar().maximum() == 0
+    outer.setValue(middle)
+    accepted_msg = _dispatch_wheel_tree(msg.body.viewport(), msg.body.viewport().rect().center(), angle_y=-120)
+    QTest.qWait(180)
+    assert accepted_msg in (transcript, transcript.viewport())
+    assert outer.value() > middle

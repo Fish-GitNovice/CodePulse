@@ -185,11 +185,11 @@ def test_light_field_styles_differ_from_the_glass_variant():
 def test_labels_use_light_literals_so_white_panels_keep_contrast():
     """`row_label` 的模板存浅色档字面量：深色档靠 css() 翻，白面板上原样贴。"""
     from PySide6.QtWidgets import QLabel
-    from codepulse.desktop.theme.desktop_typography import LIGHT_MUTED
+    from codepulse.desktop.theme.desktop_typography import LIGHT_INK, LIGHT_MUTED
 
     plain = desktop_panels.row_label("标题")
     muted = desktop_panels.row_label("说明", muted=True)
-    for label, ink in ((plain, "#202124"), (muted, LIGHT_MUTED)):
+    for label, ink in ((plain, LIGHT_INK), (muted, LIGHT_MUTED)):
         assert isinstance(label, QLabel)
         template = label.property(theme.STYLE_TEMPLATE_PROPERTY)
         assert ink in template, f"模板应当是浅色字面量，实际 {template!r}"

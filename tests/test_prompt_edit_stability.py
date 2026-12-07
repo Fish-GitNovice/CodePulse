@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QFont, QInputMethodEvent, QTextCursor
+from PySide6.QtGui import QFont, QImage, QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
@@ -145,7 +145,7 @@ def test_growing_paste_never_paints_the_editor_outside_its_card(window, qapp):
 
     assert frames, "粘贴期间舞台一帧都没画"
     assert all(editor <= card for editor, card in frames), frames
-    assert frames[-1][0] == box.height() > 43
+    assert frames[-1][0] == box.height() > box.BASE_HEIGHT
 
     # 反方向同样要同一拍：换成一行短文本，卡片不能在"还很矮的一行字"下面
     # 多留一帧空位。
@@ -160,7 +160,7 @@ def test_growing_paste_never_paints_the_editor_outside_its_card(window, qapp):
     finally:
         qapp.removeEventFilter(watch)
     assert frames
-    assert frames[-1][0] == box.height() == 43, frames
+    assert frames[-1][0] == box.height() == box.BASE_HEIGHT, frames
     assert all(card == card_height for _editor, card in frames), frames
 
 
@@ -207,3 +207,78 @@ def test_narrow_editor_does_not_bounce_when_typing_starts_the_scrollbar(editor):
     assert changes == sorted(changes)
     assert len(changes) == 1
     assert box.viewport().rect().contains(box.cursorRect().center())
+
+
+def _placeholder_ink_center(box) -> float:
+    """占位文字在输入框坐标里的墨迹中线——离屏渲染后扫像素，不套公式。"""
+    viewport = box.viewport()
+    image = QImage(viewport.size(), QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.white)
+    box._caret_on = False          # 只量文字，别把光标条算进墨迹
+    viewport.render(image)
+    box._caret_on = True
+    rows = [y for y in range(image.height())
+            if any(image.pixelColor(x, y).lightness() < 240 for x in range(image.width()))]
+    assert rows, "占位文字没画出来"
+    # 行号是像素下标，墨迹占的是 [首, 尾+1)，中线按这个取才和光标条的连续坐标对得上。
+    return box.viewport().geometry().top() + (rows[0] + rows[-1] + 1) / 2
+
+
+def test_single_line_caret_sits_centered_in_the_input(editor):
+    """空输入时内容与光标条都要落在输入框垂直中线（用户反馈「光标条不在中间」）。
+
+    2026-12-07 追加：用户对着截图要求「光标条和文字中心对着中心」——只把整块
+    内容压到中线还不够，原生光标画的是整行行盒，比 CJK 字形高出一截、看着顶在
+    上沿。所以这里量的是真画出来的像素：光标条中线要压在占位文字墨迹的中线上。
+    """
+    _, box = editor
+    box.setPlaceholderText("有什么我可以帮你的吗？")
+    box.setFocus()
+    settle()
+
+    # 单行内容不再顶在上沿：视口上边距必须把首行压下去。
+    assert box.viewport().geometry().top() > 0
+    assert box.verticalScrollBar().maximum() == 0
+
+    rect = box._caret_rect()
+    assert rect is not None
+    # 高度沿用所在行盒，多行时不与相邻行交叠。
+    assert rect.height() == box.cursorRect().height()
+    # 中线是量控件自己画出来的像素得到的，不是拿字体度量推的（两者会差一两像素）。
+    assert box._ink_center is not None
+
+    caret_center = box.viewport().geometry().top() + rect.top() + rect.height() / 2
+    # 光标条中线压在占位文字墨迹的中线上（±1px 是像素取整的余量）。
+    assert abs(caret_center - _placeholder_ink_center(box)) <= 1.0
+    # 整块内容仍然落在输入框中线附近。留 3px 余量：`_sync_content_inset` 居中的是
+    # 「文档边距 + 行盒」这一整块，而 CJK 字形的墨迹落在行盒偏下的位置，所以墨迹
+    # 中线会比行盒中线低一两像素——光标条跟的是墨迹，不是行盒。
+    assert abs(caret_center - box.height() / 2) <= 3
+
+
+def test_ime_cursor_rectangle_tracks_editor_instead_of_window_origin(window, qapp):
+    """输入法查询的光标矩形必须非空且映射到输入框内，避免系统候选框跑到窗口左上角。"""
+    from PySide6.QtGui import QGuiApplication
+
+    window._set_chat_mode(False)
+    box = window.input
+    box.setPlainText("")
+    box.setFocus()
+    settle()
+
+    im = QGuiApplication.inputMethod()
+    expected = box.viewport().mapTo(window, box.cursorRect().topLeft())
+    cursor_rect = im.cursorRectangle()
+    assert not cursor_rect.isEmpty()
+    assert cursor_rect.width() >= 1.0 and cursor_rect.height() > 0.0
+    assert abs(cursor_rect.left() - expected.x()) <= 1.0
+    assert abs(cursor_rect.top() - expected.y()) <= 1.0
+
+    QApplication.sendEvent(box, QInputMethodEvent("s'f'd'f's", []))
+    settle()
+    preedit_expected = box.viewport().mapTo(window, box.cursorRect().topLeft())
+    preedit_rect = im.cursorRectangle()
+    assert not preedit_rect.isEmpty()
+    assert abs(preedit_rect.left() - preedit_expected.x()) <= 1.0
+    assert abs(preedit_rect.top() - preedit_expected.y()) <= 1.0
+    assert preedit_rect.left() > cursor_rect.left()

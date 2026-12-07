@@ -47,12 +47,39 @@ def test_tool_title_adds_reason_only_to_failed_operations():
 
 
 def test_builtin_tools_match_the_tool_registry():
-    """名单必须和工具层真正注册的内置工具一致，否则设置里勾不上。"""
+    """名单必须和工具层真正注册的内置工具一致（含核心精简配置与权限集合）。"""
+    from codepulse.agent import META_TOOL_NAMES, types as agent_types
+    from codepulse.permission import engine as perm_engine
     from codepulse.tool import new_default_registry
+    from codepulse.toolnames import (
+        AUTOMATION_TOOLS,
+        BUILTIN_TOOL_NAMES,
+        COMMAND_TOOLS,
+        FILE_TOOLS,
+        NETWORK_TOOLS,
+        SKILL_TOOLS,
+    )
+
+    assert agent_types.META_TOOL_NAMES is META_TOOL_NAMES
+    assert perm_engine.AUTOMATION_TOOLS is AUTOMATION_TOOLS
+    assert perm_engine.FILE_TOOLS is FILE_TOOLS
+    assert perm_engine.COMMAND_TOOLS is COMMAND_TOOLS
+    assert perm_engine.NETWORK_TOOLS is NETWORK_TOOLS
+    assert perm_engine.SKILL_TOOLS is SKILL_TOOLS
 
     registry = new_default_registry(".")
     for name in desktop_tools.BUILTIN_TOOLS:
         assert registry.get(name) is not None, name
+    assert set(registry.names()) <= BUILTIN_TOOL_NAMES
+    assert set(desktop_tools.BUILTIN_TOOLS) <= BUILTIN_TOOL_NAMES
+    assert "open_preview" in BUILTIN_TOOL_NAMES
+
+    # 非默认配置（仅保留核心工具）下按 BUILTIN_TOOLS 启停不应抛 KeyError。
+    core_only = new_default_registry(".", include_vertical_tools=False)
+    for name in desktop_tools.BUILTIN_TOOLS:
+        if core_only.has_registered(name):
+            core_only.disable(name)
+            core_only.enable(name)
 
 
 def test_builtin_labels_follow_the_naming_policy():

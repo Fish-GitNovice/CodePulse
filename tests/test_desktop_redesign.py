@@ -76,6 +76,9 @@ def test_composer_lifts_in_empty_state_and_controls_stay_inside_bounds(window, m
     settle(window)
     assert window.composer.mapTo(window.stage, QPoint()).y() < chat.y()
     assert window.compose_group.geometry().bottom() < window.stage.height()
+    bottom_gap = window.stage.height() - (window.compose_group.geometry().bottom() + 1)
+    assert bottom_gap == desktop_glass.COMPOSER_BOTTOM_MARGIN
+    assert window.window_resize.BORDER < bottom_gap < 24
 
 
 def test_composer_toolbar_matches_the_bare_reference_look(window):
@@ -278,10 +281,12 @@ def test_tool_selection_cannot_silently_enable_a_disabled_tool_on_save(window):
     page.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('tools'))
     switches = [box for box in page.findChildren(SettingsSwitch)
                 if box.objectName().startswith("settingsTool_")]
-    for box in switches[1:]:
-        box.setChecked(False)
+    read_box = next(box for box in switches if box.objectName() == "settingsTool_read")
+    for box in switches:
+        if box is not read_box:
+            box.setChecked(False)
     remaining = [box for box in switches if box.isChecked()]
-    assert len(remaining) == 1 and not remaining[0].isEnabled()
+    assert len(remaining) == 1 and remaining[0] is read_box and not remaining[0].isEnabled()
     assert window._settings_builder.result().enabled_tools == ("read",)
 
 
@@ -440,7 +445,7 @@ def test_appearance_text_remains_readable_after_both_theme_transitions(window):
         choose_theme(window, mode)
         settle(window)
         labels = [label for label in page.findChildren(QLabel)
-                  if label.isVisible() and label.text() in {"通用设置", "调整常用的界面与会话偏好。", "字号大小"}]
+                  if label.isVisible() and label.text() in {"通用设置", "界面与会话偏好", "字号大小"}]
         assert len(labels) >= 3
         for label in labels:
             ink = label.palette().color(label.foregroundRole())

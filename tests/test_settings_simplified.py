@@ -114,7 +114,13 @@ def test_section_end_rows_do_not_repeat_the_divider(window):
         提示"下面还有"，见 `CenteredSettingsPage.EDGE_FADE_HEIGHT`），行末落在
         那 34px 里会被淡淡染一层，读数就不再是行自己的底色。
         """
-        scroll.ensureWidgetVisible(row, 0, 40)
+        scroll.ensureWidgetVisible(row, 0, 80)
+        vp = scroll.viewport()
+        bar = scroll.verticalScrollBar()
+        row_bottom_vp = row.mapTo(vp, QPoint(0, row.height())).y()
+        safe_margin = 52
+        if row_bottom_vp > vp.height() - safe_margin and bar.value() < bar.maximum():
+            bar.setValue(min(bar.maximum(), bar.value() + row_bottom_vp - (vp.height() - safe_margin)))
         settle(window)
         image = page.grab().toImage()
         bottom = row.mapTo(page, QPoint(0, row.height() - 1))

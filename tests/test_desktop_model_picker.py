@@ -1,21 +1,23 @@
-"""Single-popup navigation, model changes and persisted reasoning effort."""
+"""Single-level model list popup with cascading reasoning-effort submenu."""
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QEnterEvent, QImage, QPainter, QRegion
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
+from codepulse.config import Config, ProviderConfig
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.config import Config, ProviderConfig
 from test_desktop_redesign import app, settle  # noqa: F401
 
 
 @pytest.fixture
 def client(app, monkeypatch, tmp_path):
-    providers = [ProviderConfig("deepseek", "openai-compat", "offline-key", "deepseek-v4-pro"),
-                 ProviderConfig("openai", "openai", "offline-key", "gpt-5.1"),
-                 ProviderConfig("plain", "openai-compat", "offline-key", "gpt-4o")]
+    providers = [
+        ProviderConfig("deepseek", "openai-compat", "offline-key", "deepseek-v4-pro"),
+        ProviderConfig("openai", "openai", "offline-key", "gpt-5.1"),
+        ProviderConfig("plain", "openai-compat", "offline-key", "gpt-4o"),
+    ]
     monkeypatch.setattr(desktop_glass, "load", lambda _: Config(providers=providers))
     window = desktop_glass.SilverDesktopApp(tmp_path)
     window.user_config_path = tmp_path / "unused-config.yaml"
@@ -29,91 +31,103 @@ def client(app, monkeypatch, tmp_path):
     app.processEvents()
 
 
-def open_effort(client):
+def open_effort(client, model_index=None):
     client.activateWindow()
     QTest.qWait(40)
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
     QApplication.processEvents()
-    original_geometry = root.geometry()
-    QTest.mouseClick(root.rows[1], Qt.MouseButton.LeftButton)
+    idx = client.provider_index if model_index is None else model_index
+    opened = root.open_submenu(idx)
     QApplication.processEvents()
-    assert root.isVisible()
-    assert root.choice_page is not None and root.choice_page.isVisible()
+    assert opened and root.isVisible()
+    submenu = root.submenu
+    assert submenu is not None and submenu.isVisible()
     assert client.provider_menu.popup is root
-    assert root.choice_page.window() is root
-    assert QApplication.activePopupWidget() is root
-    assert not root.main_page.isVisible()
-    assert root.geometry().bottomRight() == original_geometry.bottomRight()
-    assert root.width() == original_geometry.width()
-    return root, root.choice_page
+    assert QApplication.activePopupWidget() is submenu
+    return root, submenu
 
 
-@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
 def test_dated_model_keeps_a_short_title_and_distinct_release_choices(client, mode, monkeypatch):
     from dataclasses import replace
     from codepulse.desktop.chat import desktop_model_picker as picker
 
-    raw = 'deepseek-v4.1-flash-1017'
+    raw = "deepseek-v4.1-flash-1017"
     first = replace(client.providers[0], model=raw)
-    client.providers = [first, replace(first, name='new-release', model='deepseek-v4.1-flash-1024'),
-                        replace(first, name='alias', model_label='我的主模型')]
+    client.providers = [
+        first,
+        replace(first, name="new-release", model="deepseek-v4.1-flash-1024"),
+        replace(first, name="alias", model_label="我的主模型"),
+    ]
     client._rebuild_provider_menu()
     client._sync_reasoning_picker()
     client.apply_theme(mode)
     selector = client.provider_menu
-    assert selector.text() == 'DeepSeek-V4.1-Flash'
-    assert selector.full_title() == 'DeepSeek-V4.1-Flash-1017'
+    assert selector.text() == "DeepSeek-V4.1-Flash"
+    assert selector.full_title() == "DeepSeek-V4.1-Flash-1017"
     assert raw not in selector.toolTip() and raw in selector.accessibleName()
     assert selector.full_title() in selector.accessibleName()
-    assert selector.toolTip() == '更改模型'
-    assert selector.level_text() == 'High'
+    assert selector.toolTip() == "更改模型"
+    assert selector.level_text() == "High"
     assert client._effective_provider_config(client.providers[0]).model == raw
 
     painted = []
+
     class RecordingPainter(QPainter):
         def drawText(self, *args):
             if len(args) == 3:
                 painted.append(args[2])
             return super().drawText(*args)
-    monkeypatch.setattr(picker, 'QPainter', RecordingPainter)
+
+    monkeypatch.setattr(picker, "QPainter", RecordingPainter)
     selector.set_compact(False)
     selector.setFixedWidth(280)
     selector.grab()
-    assert 'DeepSeek-V4.1-Flash' in painted and raw not in painted
+    assert "DeepSeek-V4.1-Flash" in painted and raw not in painted
 
     selector.showPopup()
     root = selector.popup
-    root.open_choices(root.rows[0])
-    rows = root.choice_page.rows
-    assert [row.text() for row in rows] == ['DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash-1024', '我的主模型']
-    assert rows[2].icon_name.endswith('/deepseek')
+    rows = root.rows
+    assert [row.text() for row in rows] == ["DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1024", "我的主模型"]
+    assert rows[2].icon_name.endswith("/deepseek")
     QTest.mouseClick(rows[1], Qt.MouseButton.LeftButton)
     assert client.provider_index == 1
-    assert client._effective_provider_config(client.providers[1]).model == 'deepseek-v4.1-flash-1024'
-    assert selector.full_title() == 'DeepSeek-V4.1-Flash-1024'
-    assert '1024' in selector.accessibleName()
-    assert selector.toolTip() == '更改模型'
+    assert client._effective_provider_config(client.providers[1]).model == "deepseek-v4.1-flash-1024"
+    assert selector.full_title() == "DeepSeek-V4.1-Flash-1024"
+    assert "1024" in selector.accessibleName()
+    assert selector.toolTip() == "更改模型"
     selector.set_compact(True)
-    assert selector.toolTip() == '更改模型：DeepSeek-V4.1-Flash · High'
+    assert selector.toolTip() == "更改模型"
+    assert "High" in selector.accessibleName()
     selector.set_compact(False)
-    assert selector.toolTip() == '更改模型'
+    assert selector.toolTip() == "更改模型"
     # The same presentation is restored after a settings/workspace refresh.
     client._rebuild_provider_menu()
     selector.setCurrentIndex(2)
-    assert selector.text() == '我的主模型'
-    assert selector._icon.endswith('/deepseek')
+    assert selector.text() == "我的主模型"
+    assert selector._icon.endswith("/deepseek")
 
 
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
-def test_in_place_effort_menu_selects_max_and_updates_the_combined_entry(client, mode):
+def test_cascading_effort_submenu_selects_max_and_updates_the_combined_entry(client, mode):
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
     client.apply_theme(mode)
     assert client.provider_menu.level_text() == "High"
-    root, choice_page = open_effort(client)
-    assert [row.text() for row in root.rows] == ["模型", "推理等级"]
-    assert [row.text() for row in choice_page.rows] == ["Low", "High", "Max"]
-    assert choice_page.rows[1].checked
-    QTest.mouseClick(choice_page.rows[2], Qt.MouseButton.LeftButton)
+    root, submenu = open_effort(client)
+    assert [row.text() for row in root.rows] == ["DeepSeek-V4-Pro", "GPT-5.1", "GPT-4o"]
+    assert [row.text() for row in submenu.rows] == ["Low", "High", "Max"]
+    assert submenu.rows[1].checked
+
+    # 子卡贴在主卡左侧或右侧，绝不重叠压在主卡卡面上。
+    root_left = root.x() + POPUP_MARGIN
+    root_right = root.x() + root.width() - POPUP_MARGIN
+    sub_left = submenu.x() + POPUP_MARGIN
+    sub_right = submenu.x() + submenu.width() - POPUP_MARGIN
+    assert sub_left >= root_right or sub_right <= root_left
+
+    QTest.mouseClick(submenu.rows[2], Qt.MouseButton.LeftButton)
     settle(client)
     assert client.provider_menu.popup is None
     assert client.provider_menu.level_text() == "Max"
@@ -124,14 +138,124 @@ def test_in_place_effort_menu_selects_max_and_updates_the_combined_entry(client,
     assert client.providers[0].params == {}
 
 
-@pytest.mark.parametrize('width', [85, 320])
+def test_hovering_another_model_opens_its_reasoning_submenu_and_applies_both(client):
+    client.provider_menu.showPopup()
+    root = client.provider_menu.popup
+    QApplication.processEvents()
+    # 悬停第二个模型（GPT-5.1）：侧边子卡展示它支持的 Low / High。
+    root.on_row_hovered(1)
+    QApplication.processEvents()
+    submenu = root.submenu
+    assert submenu is not None and submenu.isVisible()
+    assert [row.text() for row in submenu.rows] == ["Low", "High"]
+
+    QTest.mouseClick(submenu.rows[0], Qt.MouseButton.LeftButton)
+    settle(client)
+    assert client.provider_menu.popup is None
+    assert client.provider_index == 1
+    assert client.provider_menu.text() == "GPT-5.1"
+    assert client.provider_menu.level_text() == "Low"
+    assert client.preferences.reasoning_level == "low"
+
+
+def test_hovering_reasoning_submenu_row_paints_hover_fill(client):
+    """鼠标移入推理等级子卡各行时，必须稳定点亮悬停底色并在移出后消退。"""
+    from PySide6.QtGui import QMouseEvent
+
+    root, submenu = open_effort(client, model_index=0)
+    target = submenu.rows[0]
+    QApplication.processEvents()
+
+    def sample_corner(row):
+        image = _render(row)
+        return image.pixelColor(6, row.height() // 2)
+
+    assert sample_corner(target).alpha() == 0
+    global_pos = QPointF(target.mapToGlobal(target.rect().center()))
+    local_pos = QPointF(submenu.mapFromGlobal(global_pos.toPoint()))
+    move = QMouseEvent(
+        QEvent.Type.MouseMove,
+        local_pos,
+        global_pos,
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(submenu, move)
+    QApplication.processEvents()
+    assert submenu.hovered_index == 0
+    assert sample_corner(target).alpha() > 0, "悬停到推理等级行时应画出底色"
+
+    submenu.set_hovered(None)
+    QApplication.processEvents()
+    assert sample_corner(target).alpha() == 0
+    root.close()
+
+
+def test_hovering_row_brightens_text_color_relative_to_resting_row(client):
+    """未选中的静止行字体偏柔（ink_soft），悬停或选中行提亮为 ink。"""
+    from codepulse.desktop.chat import desktop_model_picker as picker
+
+    client.apply_theme(theme.DARK)
+    client.provider_menu.showPopup()
+    root = client.provider_menu.popup
+    QApplication.processEvents()
+    row = root.rows[1]  # 非当前选中行
+
+    captured = []
+
+    class RecordingPainter(QPainter):
+        def drawText(self, *args):
+            if len(args) == 3 and args[2] == row.text():
+                captured.append(self.pen().color().name())
+            return super().drawText(*args)
+
+    orig_painter = picker.QPainter
+    picker.QPainter = RecordingPainter
+    try:
+        _render(row)
+        root.on_row_hovered(1)
+        QApplication.processEvents()
+        captured_after_hover_start = len(captured)
+        _render(row)
+    finally:
+        picker.QPainter = orig_painter
+        root.close()
+
+    assert captured[0] == theme.token("ink_soft")
+    assert captured[captured_after_hover_start:] == [theme.token("ink")]
+
+
+def test_hovering_unsupported_model_closes_open_submenu(client):
+    root, submenu = open_effort(client, model_index=0)
+    assert submenu.isVisible()
+    root.on_row_hovered(2)  # GPT-4o 不支持推理调节
+    QApplication.processEvents()
+    assert root.submenu is None
+    assert root.isVisible()
+    root.close()
+
+
+def test_clicking_main_card_while_submenu_is_open_selects_model(client):
+    root, submenu = open_effort(client, model_index=0)
+    target = root.rows[1]
+    pos = target.mapTo(root, target.rect().center())
+    QTest.mouseClick(root.windowHandle(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+    settle(client)
+    assert client.provider_menu.popup is None
+    assert client.provider_index == 1
+    assert client.provider_menu.text() == "GPT-5.1"
+
+
+@pytest.mark.parametrize("width", [85, 320])
 def test_narrow_picker_keeps_the_model_name_visible(app, monkeypatch, width):
     from codepulse.desktop.chat import desktop_model_picker as picker
     from codepulse.glass.controls import GlassSelector
+
     selector = picker.ModelReasoningSelector()
-    selector.addItem('qwen3.8-max-0902', 'qwen')
-    effort = GlassSelector('effort')
-    effort.addItem('Max', 'max')
+    selector.addItem("qwen3.8-max-0902", "qwen")
+    effort = GlassSelector("effort")
+    effort.addItem("Max", "max")
     selector.bind_reasoning(effort)
     selector.setFixedSize(width, 32)
     selector.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -143,14 +267,14 @@ def test_narrow_picker_keeps_the_model_name_visible(app, monkeypatch, width):
                 drawn.append(args[2])
             return super().drawText(*args)
 
-    monkeypatch.setattr(picker, 'QPainter', RecordingPainter)
+    monkeypatch.setattr(picker, "QPainter", RecordingPainter)
     try:
         selector.show()
         selector.grab()
-        assert any(text.startswith('qw') for text in drawn)
-        assert ('Max' in drawn) == (width == 320)
-        assert selector.level_text() == 'Max'
-        assert 'Max' in selector.accessibleName()
+        assert any(text.startswith("qw") for text in drawn)
+        assert ("Max" in drawn) == (width == 320)
+        assert selector.level_text() == "Max"
+        assert "Max" in selector.accessibleName()
     finally:
         selector.close()
         selector.deleteLater()
@@ -159,60 +283,101 @@ def test_narrow_picker_keeps_the_model_name_visible(app, monkeypatch, width):
 
 
 def test_model_choice_page_switches_model_and_uses_its_supported_effort_levels(client):
-    client.reasoning_menu.setCurrentIndex(2)
+    from codepulse.desktop.chat.desktop_model_selection import model_key
+
+    client.reasoning_menu.setCurrentIndex(2)  # DeepSeek-V4-Pro -> Max
+    assert client.preferences.reasoning_levels[model_key(client.providers[0])] == "max"
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
-    root.open_choices(root.rows[0])
     QApplication.processEvents()
-    assert [row.text() for row in root.choice_page.rows] == ['DeepSeek-V4-Pro', 'GPT-5.1', 'GPT-4o']
-    QTest.mouseClick(root.choice_page.rows[1], Qt.MouseButton.LeftButton)
+    assert [row.text() for row in root.rows] == ["DeepSeek-V4-Pro", "GPT-5.1", "GPT-4o"]
+    QTest.mouseClick(root.rows[1], Qt.MouseButton.LeftButton)
     settle(client)
     assert client.provider_index == 1
     assert client.provider_menu.text() == "GPT-5.1"
-    assert client.provider_menu.level_text() == "High"
+    # 切换模型时保持各自独立的推理等级，未显式选择时不显示虚构的 "Default" 档位。
+    assert client.provider_menu.level_text() == ""
+    assert client.provider_menu.reasoning_info(1)[0] == ""
     assert [item[0] for item in client.reasoning_menu.items] == ["Low", "High"]
-    assert client.preferences.reasoning_level == "max"
+    client.reasoning_menu.setCurrentIndex(0)  # GPT-5.1 -> Low
+    assert client.provider_menu.level_text() == "Low"
     client.provider_menu.setCurrentIndex(0)
     assert client.provider_menu.level_text() == "Max"
+    client.provider_menu.setCurrentIndex(1)
+    assert client.provider_menu.level_text() == "Low"
+
+
+def test_model_reasoning_levels_are_independent_across_models_and_restarts(client):
+    """每个模型的推理等级独立存储：改一个不会连带改变其他模型，且重启后仍各自保留。"""
+    root, submenu = open_effort(client, model_index=0)
+    QTest.mouseClick(submenu.rows[0], Qt.MouseButton.LeftButton)  # DeepSeek-V4-Pro -> Low
+    settle(client)
+
+    root, submenu = open_effort(client, model_index=1)
+    QTest.mouseClick(submenu.rows[1], Qt.MouseButton.LeftButton)  # GPT-5.1 -> High
+    settle(client)
+
+    client.provider_menu.showPopup()
+    root = client.provider_menu.popup
+    QApplication.processEvents()
+    assert client.provider_menu.reasoning_info(0)[0] == "Low"
+    assert client.provider_menu.reasoning_info(1)[0] == "High"
+    root.close()
+
+    restored = desktop_glass.SilverDesktopApp(client.project)
+    try:
+        assert restored.provider_menu.reasoning_info(0)[0] == "Low"
+        assert restored.provider_menu.reasoning_info(1)[0] == "High"
+        assert restored.provider_menu.level_text() == "High"
+        restored.provider_menu.setCurrentIndex(0)
+        assert restored.provider_menu.level_text() == "Low"
+    finally:
+        restored.close()
+        restored.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_explicit_off_disables_effort_picker_without_erasing_saved_preference(client):
     from dataclasses import replace
-    client.preferences.reasoning_level = 'max'
+
+    client.preferences.reasoning_level = "max"
     client.providers[0] = replace(client.providers[0], thinking=False)
     client._sync_reasoning_picker()
     assert not client.reasoning_menu.isEnabled()
-    assert client.provider_menu.level_text() == 'Off'
+    assert client.provider_menu.level_text() == "Off"
     cfg = client._effective_provider_config(client.providers[0])
     assert cfg.thinking is False
     client.provider_menu.showPopup()
     popup = client.provider_menu.popup
-    assert not popup.rows[1].isEnabled()
+    assert not popup.open_submenu(0)
+    assert popup.submenu is None
     popup.close()
-    assert client.preferences.reasoning_level == 'max'
+    assert client.preferences.reasoning_level == "max"
     client.providers[0] = replace(client.providers[0], thinking=None)
     client._sync_reasoning_picker()
-    assert client.reasoning_menu.isEnabled() and client.provider_menu.level_text() == 'Max'
+    assert client.reasoning_menu.isEnabled() and client.provider_menu.level_text() == "Max"
 
 
-def test_keyboard_can_open_choose_and_back_out_of_choice_pages(client):
+def test_keyboard_can_open_choose_and_back_out_of_reasoning_submenu(client):
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
     QApplication.processEvents()
-    QTest.keyClick(root.rows[0], Qt.Key.Key_Down)
-    QTest.keyClick(root.rows[1], Qt.Key.Key_Right)
-    child = root.choice_page
-    assert child is not None
-    QTest.keyClick(child.rows[1], Qt.Key.Key_Escape)
-    assert root.choice_page is None and root.isVisible()
-    assert root.main_page.isVisible()
+    QTest.keyClick(root.rows[0], Qt.Key.Key_Right)
+    submenu = root.submenu
+    assert submenu is not None and submenu.isVisible()
+    QTest.keyClick(submenu.rows[1], Qt.Key.Key_Left)
+    assert root.submenu is None and root.isVisible()
     assert client.provider_menu.popup is root
     assert QApplication.activePopupWidget() is root
-    QTest.keyClick(root.rows[1], Qt.Key.Key_Right)
-    child = root.choice_page
-    QTest.keyClick(child.rows[1], Qt.Key.Key_End)
-    QTest.keyClick(child.rows[2], Qt.Key.Key_Return)
+
+    QTest.keyClick(root.rows[0], Qt.Key.Key_Right)
+    submenu = root.submenu
+    assert submenu is not None
+    QTest.keyClick(submenu.rows[1], Qt.Key.Key_End)
+    QTest.keyClick(submenu.rows[2], Qt.Key.Key_Return)
     assert client.preferences.reasoning_level == "max"
+    assert client.provider_menu.popup is None
+
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
     QTest.keyClick(root.rows[0], Qt.Key.Key_Escape)
@@ -225,7 +390,7 @@ def test_disabling_the_entry_closes_the_popup_and_blocks_a_late_choice(client):
     client.provider_menu.setEnabled(False)
     assert client.provider_menu.popup is None
     assert not root.isVisible() and not child.isVisible()
-    child.choose(2)
+    child.choose("max")
     assert client.preferences.reasoning_level == ""
     client.busy = False
 
@@ -235,9 +400,9 @@ def test_unsupported_model_does_not_offer_or_send_fake_effort_controls(client):
     assert client.provider_menu.level_text() == ""
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
-    assert not root.rows[1].isEnabled()
-    root.open_choices(root.rows[1])
-    assert root.choice_page is None
+    assert not root.open_submenu(2)
+    assert root.submenu is None
+    root.close()
     assert client._effective_provider_config(client.providers[2]) is client.providers[2]
 
 
@@ -245,20 +410,17 @@ def test_clicking_the_model_chip_closed_drops_the_hover_fill(app, monkeypatch):
     from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
 
     chip = ModelReasoningSelector()
-    # offscreen 平台不跟踪鼠标位置，underMouse() 恒为真；收起后的静止态只能显式声明。
     monkeypatch.setattr(chip, "underMouse", lambda: False)
     try:
         chip.addItem("qwen3.6-flash", "qwen")
         chip.resize(chip.sizeHint())
         chip.show()
         app.processEvents()
-        QApplication.sendEvent(chip, QEnterEvent(
-            QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
+        QApplication.sendEvent(chip, QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
         app.processEvents()
 
         def sample():
-            image = QImage(chip.width(), chip.height(),
-                           QImage.Format.Format_ARGB32_Premultiplied)
+            image = QImage(chip.width(), chip.height(), QImage.Format.Format_ARGB32_Premultiplied)
             image.fill(Qt.GlobalColor.transparent)
             painter = QPainter(image)
             chip.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
@@ -279,23 +441,23 @@ def test_clicking_the_model_chip_closed_drops_the_hover_fill(app, monkeypatch):
 def test_long_model_name_elides_instead_of_widening_the_popup(client):
     """一个超长模型名不该把行撑得比弹层还宽——那样 elide 永不生效，末行被硬切。"""
     from dataclasses import replace
-
+    from codepulse.desktop.chat.desktop_model_picker import ROW_RIGHT_RESERVE
     from codepulse.desktop.theme.desktop_ui import elide
 
     long_name = "anthropic-claude-3-5-sonnet-20241022-thinking-preview"
     client.providers = list(client.providers) + [
-        replace(client.providers[0], name="long", model=long_name)]
+        replace(client.providers[0], name="long", model=long_name)
+    ]
     client._rebuild_provider_menu()
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
-    root.open_choices(root.rows[0])
     QApplication.processEvents()
     page = root.choice_page
     row = page.rows[-1]
-    assert row.text() == 'Anthropic-Claude-3-5-Sonnet-20241022-Thinking-Preview'
+    assert row.text() == "Anthropic-Claude-3-5-Sonnet-20241022-Thinking-Preview"
     assert not row.toolTip()
     assert row.width() <= page.width(), "行宽应跟随弹层，而不是被模型名撑开"
-    text_width = row.width() - 10 - row.LOGO - row.LOGO_GAP - 42
+    text_width = row.width() - 10 - row.LOGO - row.LOGO_GAP - ROW_RIGHT_RESERVE
     shown = elide(row.text(), row.label_font, text_width)
     assert shown != row.text() and shown.endswith("…")
     root.close()
@@ -303,8 +465,12 @@ def test_long_model_name_elides_instead_of_widening_the_popup(client):
 
 def _ink_pixels(image, width):
     """数一数图标区域里真正画上去的像素，用来区分「有标识」和「空着」。"""
-    return sum(1 for x in range(width) for y in range(image.height())
-               if image.pixelColor(x, y).alpha() > 20)
+    return sum(
+        1
+        for x in range(width)
+        for y in range(image.height())
+        if image.pixelColor(x, y).alpha() > 20
+    )
 
 
 def _render(widget):
@@ -320,47 +486,40 @@ def _render(widget):
 def test_only_the_model_page_draws_brand_marks(client, monkeypatch):
     """推理等级不是模型：Low/High/Max 行不画图案（否则会落回通用芯片图）。"""
     from PySide6.QtGui import QPixmap
-
     from codepulse.desktop.chat import desktop_model_picker as picker
 
     drawn = []
-    monkeypatch.setattr(picker, "permission_icon",
-                        lambda name, *args, **kwargs: drawn.append(name) or QPixmap(1, 1))
+    monkeypatch.setattr(
+        picker,
+        "permission_icon",
+        lambda name, *args, **kwargs: drawn.append(name) or QPixmap(1, 1),
+    )
 
-    root, effort_page = open_effort(client)
-    assert not effort_page.show_logo
-    # 打开弹层时胶囊自己会重绘一次（它上面确实有品牌标识），只数行内画的。
+    root, submenu = open_effort(client)
     drawn.clear()
-    for row in effort_page.rows:
+    for row in submenu.rows:
         _render(row)
-    assert drawn == [], "推理等级行不该画品牌标识"
+    assert drawn == [], "推理等级子卡不该画品牌标识"
 
-    root.show_main_page()
-    root.open_choices(root.rows[0])
-    QApplication.processEvents()
-    assert root.choice_page.show_logo
     drawn.clear()
-    for row in root.choice_page.rows:
+    for row in root.rows:
         _render(row)
     assert drawn, "模型清单仍要保留品牌标识"
+    root.close()
 
 
 def test_model_choice_rows_carry_the_brand_mark(client):
     """展开的模型清单每一行都带品牌标识，和胶囊上那枚是同一个来源。"""
     client.provider_menu.showPopup()
     root = client.provider_menu.popup
-    root.open_choices(root.rows[0])
     QApplication.processEvents()
-    row = root.choice_page.rows[0]
-    assert row.text() == 'DeepSeek-V4-Pro'
-    assert row.icon_name.endswith('/deepseek'), "行图标应与胶囊一致地按模型名解析"
+    row = root.rows[0]
+    assert row.text() == "DeepSeek-V4-Pro"
+    assert row.icon_name.endswith("/deepseek"), "行图标应与胶囊一致地按模型名解析"
 
-    image = QImage(row.size(), QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    row.render(painter, QPoint())
-    painter.end()
+    image = _render(row)
     assert _ink_pixels(image, 10 + row.LOGO) > 20, "logo 区域应画出图形，而不是留白"
+    root.close()
 
 
 def test_large_catalog_delegate_carries_the_same_brand_mark(app):
@@ -373,13 +532,14 @@ def test_large_catalog_delegate_carries_the_same_brand_mark(app):
         class _Selector:
             def currentIndex(self):
                 return -1
+
         selector = _Selector()
 
     choices = _Choices()
     delegate = _ModelChoiceDelegate(choices, choices)
-    model = QStringListModel(['qwen3.6-flash', 'acme-private-v1'], choices)
-    assert delegate.icon_for(model.index(0, 0)).endswith('/qwen')
-    assert delegate.icon_for(model.index(1, 0)) == 'model-logos/generic'
+    model = QStringListModel(["qwen3.6-flash", "acme-private-v1"], choices)
+    assert delegate.icon_for(model.index(0, 0)).endswith("/qwen")
+    assert delegate.icon_for(model.index(1, 0)) == "model-logos/generic"
 
     option = QStyleOptionViewItem()
     option.rect = QRect(0, 0, 240, 30)
@@ -416,36 +576,136 @@ def test_switching_effort_while_busy_is_saved_for_the_next_turn(client):
 
 
 def test_unsupported_level_is_reported_instead_of_silently_downgraded(client):
-    """gpt-5.1 只有低/高：偏好里的“最高”被降档时必须解释清楚。"""
-    client.reasoning_menu.setCurrentIndex(2)
+    """gpt-5.1 只有低/高：其自身保存的“最高”被降档时必须解释清楚。"""
+    from codepulse.desktop.chat.desktop_model_selection import model_key
+
+    client.preferences.reasoning_levels[model_key(client.providers[1])] = "max"
     client.provider_menu.setCurrentIndex(1)
     settle(client)
     assert client.provider_menu.level_text() == "High"
     assert "不支持" in client.reasoning_menu.toolTip()
 
 
-@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
-@pytest.mark.parametrize('model', ['qwen3.8-max-0902', 'qwen3.8-omni-flash'])
+@pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize("model", ["qwen3.8-max-0902", "qwen3.8-omni-flash"])
 def test_reasoning_labels_stay_consistent_across_models_with_distinct_api_values(client, mode, model):
     client.apply_theme(mode)
-    client.providers.append(ProviderConfig('qwen', 'openai-compat', 'offline',
-                                           model, provider='dashscope'))
-    client.provider_menu.addItem(model, 'qwen')
+    client.providers.append(ProviderConfig("qwen", "openai-compat", "offline", model, provider="dashscope"))
+    client.provider_menu.addItem(model, "qwen")
+    client.provider_menu.setCurrentIndex(0)
+    client.reasoning_menu.setCurrentIndex(0)  # DeepSeek-V4-Pro 固定为 Low
     client.provider_menu.setCurrentIndex(3)
-    root, choices = open_effort(client)
-    assert [row.text() for row in choices.rows] == ['Low', 'High', 'Max']
+    root, submenu = open_effort(client, model_index=3)
+    assert [row.text() for row in submenu.rows] == ["Low", "High", "Max"]
     root.close()
     for index, (title, key, api_value) in enumerate([
-        ('Low', 'low', 'low'), ('High', 'high', 'medium'), ('Max', 'max', 'xhigh'),
+        ("Low", "low", "low"),
+        ("High", "high", "medium"),
+        ("Max", "max", "xhigh"),
     ]):
         client.reasoning_menu.setCurrentIndex(index)
         assert client.provider_menu.level_text() == title
         assert client.preferences.reasoning_level == key
-        assert client._effective_provider_config(client.providers[3]).params['reasoning_effort'] == api_value
+        assert client._effective_provider_config(client.providers[3]).params["reasoning_effort"] == api_value
         client.provider_menu.setCurrentIndex(0)
-        assert client.provider_menu.level_text() == title
-        assert [item[0] for item in client.reasoning_menu.items] == ['Low', 'High', 'Max']
-        assert client._effective_provider_config(client.providers[0]).params['reasoning_effort'] == key
+        assert client.provider_menu.level_text() == "Low"
+        assert client._effective_provider_config(client.providers[0]).params["reasoning_effort"] == "low"
         client.provider_menu.setCurrentIndex(3)
         assert client.provider_menu.level_text() == title
     assert client.providers[0].params == client.providers[3].params == {}
+
+
+def _send_global_mouse_move(target: QWidget, global_pos: QPoint) -> None:
+    from PySide6.QtGui import QMouseEvent
+
+    local = QPointF(target.mapFromGlobal(global_pos))
+    event = QMouseEvent(
+        QEvent.Type.MouseMove,
+        local,
+        QPointF(global_pos),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(target, event)
+
+
+def test_moving_mouse_away_closes_reasoning_submenu_without_flickering_across_gap(client):
+    from codepulse.desktop.chat.desktop_model_picker import SUBMENU_HOVER_CLOSE_MS, _card_global_rect
+
+    root, submenu = open_effort(client, model_index=0)
+    try:
+        # 1. Cross the gap between root row and submenu quickly -> submenu stays open.
+        root_rect = _card_global_rect(root)
+        sub_rect = _card_global_rect(submenu)
+        if sub_rect.left() >= root_rect.right():
+            card_gap = sub_rect.left() - (root_rect.right() + 1)
+            gap_pos = QPoint((root_rect.right() + sub_rect.left()) // 2, sub_rect.center().y())
+        else:
+            card_gap = root_rect.left() - (sub_rect.right() + 1)
+            gap_pos = QPoint((sub_rect.right() + root_rect.left()) // 2, sub_rect.center().y())
+        assert 1 <= card_gap <= 4
+        _send_global_mouse_move(submenu, gap_pos)
+        _send_global_mouse_move(submenu, sub_rect.center())
+        QTest.qWait(SUBMENU_HOVER_CLOSE_MS + 40)
+        QApplication.processEvents()
+        assert root.submenu is submenu and submenu.isVisible()
+
+        # 2. Move mouse completely away outside both cards -> submenu closes, parent stays open.
+        outside_pos = root_rect.topLeft() - QPoint(40, 20)
+        _send_global_mouse_move(submenu, outside_pos)
+        QTest.qWait(SUBMENU_HOVER_CLOSE_MS + 40)
+        QApplication.processEvents()
+        assert root.submenu is None
+        assert root.hovered_index is None
+        assert root.isVisible()
+        assert QApplication.activePopupWidget() is root
+
+        # 3. Hovering a model row again re-opens submenu; moving onto "模型" header closes it again.
+        row0 = root.rows[0]
+        row0_global = row0.mapToGlobal(row0.rect().center())
+        _send_global_mouse_move(root, row0_global)
+        root.on_row_hovered(0)
+        QApplication.processEvents()
+        submenu2 = root.submenu
+        assert submenu2 is not None and submenu2.isVisible()
+
+        header_pos = QPoint(root_rect.center().x(), root_rect.top() + 10)
+        _send_global_mouse_move(submenu2, header_pos)
+        QTest.qWait(SUBMENU_HOVER_CLOSE_MS + 40)
+        QApplication.processEvents()
+        assert root.submenu is None
+        assert root.hovered_index is None
+        assert root.isVisible()
+    finally:
+        if root.isVisible():
+            root.close()
+
+
+def test_model_popup_and_submenu_never_exceed_window_or_screen(client):
+    """非最大化窗口下，模型主卡和推理等级子卡都必须留在主窗口与屏幕范围内。"""
+    from codepulse.desktop.chat.desktop_model_picker import _card_global_rect
+
+    client.setGeometry(40, 40, 740, 480)
+    settle(client)
+    screen = client.screen().availableGeometry()
+    win_rect = client.geometry()
+
+    client.provider_menu.showPopup()
+    QApplication.processEvents()
+    root = client.provider_menu.popup
+    try:
+        assert screen.contains(root.frameGeometry())
+        assert win_rect.contains(_card_global_rect(root))
+
+        # 悬停最底行时，推理等级子卡既不准超出主窗口右缘/下缘，也不准超出屏幕。
+        last_idx = len(root.rows) - 2  # DeepSeek-V4-Pro / GPT-5.1
+        assert root.open_submenu(last_idx)
+        QApplication.processEvents()
+        sub = root.submenu
+        assert sub is not None
+        assert screen.contains(sub.frameGeometry())
+        assert win_rect.contains(_card_global_rect(sub))
+    finally:
+        if root.isVisible():
+            root.close()

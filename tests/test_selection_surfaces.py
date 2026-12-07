@@ -3,6 +3,7 @@
 `selected` / `session_selected` 这些"面上的选中态"不许带蓝；
 `text_selection` 则是用户点名的蓝色高亮，两者不能互相顶替。
 """
+import sys
 import pytest
 
 from PySide6.QtCore import QPoint, Qt
@@ -42,17 +43,36 @@ def render(widget):
     return image
 
 
-def assert_no_blue_selection(image):
+def _is_blue_pixel(color) -> bool:
+    return (color.alpha() > 200 and color.blue() - color.red() > 25
+            and color.blue() - color.green() > 8)
+
+
+def assert_no_blue_selection(image, *, allow_cleartype_fringe: bool = False):
     """面上的选中态不许带蓝。
 
     文字选区是实心蓝（`text_selection`），那是另一回事——这个断言只量列表行、
     开关、勾选这类"面上的选中态"，别把带选区的文本框塞进来。
+    Windows DirectWrite 对不透明底色上的文字固定走 ClearType 亚像素渲染，
+    字形竖笔画右缘会带 1-2px 青蓝彩边，因此带真实文字的断言允许 1-2px 离散
+    水平碎点，再叠加无文字控件的逐像素严格校验（捕捉 1px 蓝边/蓝钩/蓝图标）。
     """
+    tolerate_fringe = allow_cleartype_fringe and sys.platform == 'win32'
     for y in range(image.height()):
-        for x in range(image.width()):
+        x = 0
+        while x < image.width():
             color = image.pixelColor(x, y)
-            assert not (color.alpha() > 200 and color.blue() - color.red() > 25
-                        and color.blue() - color.green() > 8), (x, y, color.name())
+            if not _is_blue_pixel(color):
+                x += 1
+                continue
+            if not tolerate_fringe:
+                raise AssertionError((x, y, color.name()))
+            end = x
+            while end + 1 < image.width() and _is_blue_pixel(image.pixelColor(end + 1, y)):
+                end += 1
+            if end - x + 1 >= 3:
+                raise AssertionError((x, y, color.name()))
+            x = end + 1
 
 
 def test_selected_transcript_is_blue_with_white_text(qapp):
@@ -178,7 +198,17 @@ def test_checked_navigation_matches_space_background(qapp, mode, compact):
         # 深一级——侧栏底色本身已经是 #f2f2f2，用通用档会淡到看不见。
         assert expected == theme.token_color('session_selected')
         assert button_image.pixelColor(200, button.height() // 2) == expected
-        assert_no_blue_selection(button_image)
+        assert_no_blue_selection(button_image, allow_cleartype_fringe=True)
+        blank = NavigationButton('', 'settings', compact=compact)
+        try:
+            blank.resize(300, blank.height())
+            blank.setCheckable(True)
+            blank.underMouse = lambda: False
+            blank.setChecked(True)
+            qapp.processEvents()
+            assert_no_blue_selection(render(blank))
+        finally:
+            blank.close()
     finally:
         button.close()
         space.close()
@@ -188,12 +218,15 @@ def test_checked_navigation_matches_space_background(qapp, mode, compact):
 def test_checked_menu_mark_stays_neutral(qapp, mode):
     theme.set_theme(mode)
     button = MenuRow('选项')
+    blank = MenuRow('')
     try:
-        button.resize(220, 32)
-        button.setCheckable(True)
-        button.setChecked(True)
-        assert_no_blue_selection(render(button))
+        for row, allow_fringe in ((button, True), (blank, False)):
+            row.resize(220, 32)
+            row.setCheckable(True)
+            row.setChecked(True)
+            assert_no_blue_selection(render(row), allow_cleartype_fringe=allow_fringe)
     finally:
+        blank.close()
         button.close()
 
 
@@ -201,11 +234,14 @@ def test_checked_menu_mark_stays_neutral(qapp, mode):
 def test_selected_theme_preview_has_neutral_border_icon_and_check(qapp, mode):
     theme.set_theme(mode)
     tile = ThemePreview('浅色', theme.LIGHT)
+    blank = ThemePreview('', theme.LIGHT)
     try:
-        tile.resize(140, tile.height())
-        tile.setChecked(True)
-        assert_no_blue_selection(render(tile))
+        for preview, allow_fringe in ((tile, True), (blank, False)):
+            preview.resize(140, preview.height())
+            preview.setChecked(True)
+            assert_no_blue_selection(render(preview), allow_cleartype_fringe=allow_fringe)
     finally:
+        blank.close()
         tile.close()
 
 
@@ -220,24 +256,35 @@ def test_cached_settings_selection_survives_theme_round_trip(qapp, initial):
     listing.addItems(['常规', '显示'])
     listing.setCurrentRow(0)
     listing.setFixedHeight(100)
+    blank_listing = QListWidget()
+    blank_listing.setObjectName('settingsCategories')
+    blank_listing.addItems(['  ', '  '])
+    blank_listing.setCurrentRow(0)
+    blank_listing.setFixedHeight(100)
     tabs = QTabBar()
     tabs.setObjectName('appearanceTabs')
     tabs.addTab('浅色')
     tabs.addTab('深色')
+    blank_tabs = QTabBar()
+    blank_tabs.setObjectName('appearanceTabs')
+    blank_tabs.addTab('   ')
+    blank_tabs.addTab('   ')
     switch = SettingsSwitch()
     switch.setChecked(True)
     checkbox = QCheckBox('启用')
     checkbox.setChecked(True)
-    for widget in (listing, tabs, switch, checkbox):
+    for widget in (listing, blank_listing, tabs, blank_tabs, switch, checkbox):
         layout.addWidget(widget)
-    root.resize(340, 240)
+    root.resize(340, 360)
     try:
         root.show()
         for mode in (initial, theme.DARK if initial == theme.LIGHT else theme.LIGHT, initial):
             theme.set_theme(mode)
             theme.refresh_widgets(root)
             qapp.processEvents()
-            for widget in (listing, tabs, switch, checkbox):
+            for widget in (listing, tabs):
+                assert_no_blue_selection(render(widget), allow_cleartype_fringe=True)
+            for widget in (blank_listing, blank_tabs, switch, checkbox):
                 assert_no_blue_selection(render(widget))
     finally:
         root.close()
@@ -264,3 +311,327 @@ def test_native_selection_covers_existing_and_new_controls(qapp, initial):
             fresh.deleteLater()
     finally:
         root.close()
+
+
+@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize('font_size', [14, 15, 18])
+def test_ordered_list_markers_not_clipped_and_keep_baseline_on_selection(qapp, mode, font_size):
+    """有序列表序号左缘不得被视口裁切，选中后基线与字色必须保持不变。"""
+    from PySide6.QtGui import QColor, QTextCursor
+
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    theme.set_theme(mode)
+    row = ChatMessage('assistant', '')
+    row.font_size = font_size
+    row._sync_body_stylesheet()
+    row.append(
+        '这样看：\n\n'
+        '1. 关掉旧页面。\n'
+        '2. 打开新卡片。\n'
+        '3. 检查序号与选中态。\n'
+    )
+    row.stream.finish()
+    row.set_width(560)
+    row.resize(560, 260)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+
+        body = row.body
+        canvas = QColor(theme.token('canvas'))
+
+        def render_vp():
+            img = QImage(body.viewport().size(), QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(canvas)
+            with QPainter(img) as painter:
+                body.viewport().render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+            return img
+
+        unsel = render_vp()
+        cursor = QTextCursor(body.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        body.setTextCursor(cursor)
+        qapp.processEvents()
+        sel = render_vp()
+
+        doc_layout = body.document().documentLayout()
+        block = body.document().begin()
+        while block.isValid():
+            if block.textList() is not None:
+                rect = doc_layout.blockBoundingRect(block)
+                y0 = max(0, int(rect.top()))
+                y1 = min(unsel.height(), int(rect.bottom()) + 2)
+                layout = block.layout()
+                text_left = int((layout.position() + layout.lineAt(0).naturalTextRect().topLeft()).x())
+                # 左边界 x=0 不得出现被裁切的列表墨迹，且编号左右均有留白。
+                for y in range(y0, y1):
+                    assert unsel.pixelColor(0, y) == canvas
+                    assert sel.pixelColor(0, y) == canvas
+                unsel_ys = [y for y in range(y0, y1) for x in range(1, text_left - 2)
+                            if unsel.pixelColor(x, y) != canvas]
+                sel_ys = [y for y in range(y0, y1) for x in range(1, text_left - 2)
+                          if sel.pixelColor(x, y) != canvas]
+                assert unsel_ys and sel_ys
+                assert abs(min(unsel_ys) - min(sel_ys)) <= 1
+                assert abs(max(unsel_ys) - max(sel_ys)) <= 1
+                assert unsel.copy(0, y0, text_left - 2, y1 - y0) == sel.copy(0, y0, text_left - 2, y1 - y0)
+                for y in range(y0, y1):
+                    for x in range(0, text_left - 2):
+                        assert not _is_blue_pixel(sel.pixelColor(x, y))
+            block = block.next()
+
+        # 仅在列表项中间拖选几个字时，序号也必须保持原样。
+        list_block = body.document().begin().next()
+        partial = QTextCursor(body.document())
+        partial.setPosition(list_block.position() + 1)
+        partial.setPosition(list_block.position() + 3, QTextCursor.MoveMode.KeepAnchor)
+        body.setTextCursor(partial)
+        qapp.processEvents()
+        part_img = render_vp()
+        rect = doc_layout.blockBoundingRect(list_block)
+        layout = list_block.layout()
+        text_left = int((layout.position() + layout.lineAt(0).naturalTextRect().topLeft()).x())
+        y0 = max(0, int(rect.top()))
+        y1 = min(unsel.height(), int(rect.bottom()) + 2)
+        list_unsel_ys = [y for y in range(y0, y1) for x in range(1, text_left - 2)
+                         if unsel.pixelColor(x, y) != canvas]
+        part_ys = [y for y in range(y0, y1) for x in range(1, text_left - 2)
+                   if part_img.pixelColor(x, y) != canvas]
+        assert part_ys
+        assert abs(min(list_unsel_ys) - min(part_ys)) <= 1
+        assert abs(max(list_unsel_ys) - max(part_ys)) <= 1
+        assert_no_blue_selection(part_img.copy(0, y0, text_left - 2, y1 - y0), allow_cleartype_fringe=True)
+    finally:
+        row.close()
+
+
+def test_selecting_across_thematic_break_does_not_paint_tall_blue_bar(qapp):
+    """全选跨过隐藏分隔线 `---` 时，左侧不应出现空行高的蓝色竖条。"""
+    from PySide6.QtGui import QColor, QTextCursor
+
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    theme.set_theme(theme.DARK)
+    row = ChatMessage('assistant', '')
+    row.append('上一段。\n\n---\n\n下一段。')
+    row.stream.finish()
+    row.set_width(500)
+    row.resize(500, 180)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+        cursor = QTextCursor(row.body.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        row.body.setTextCursor(cursor)
+        qapp.processEvents()
+
+        sep = row.body.document().begin().next()
+        assert not sep.text()
+        assert row.body.document().documentLayout().blockBoundingRect(sep).height() <= 2.0
+
+        img = QImage(row.body.viewport().size(), QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QColor(theme.token('canvas')))
+        with QPainter(img) as painter:
+            row.body.viewport().render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        highlight = theme.token_color('text_selection')
+        sep_rect = row.body.document().documentLayout().blockBoundingRect(sep)
+        next_rect = row.body.document().documentLayout().blockBoundingRect(sep.next())
+        blue_rows = [y for y in range(int(sep_rect.top()), int(next_rect.top()))
+                     if img.pixelColor(1, y) == highlight]
+        assert len(blue_rows) <= 2
+    finally:
+        row.close()
+
+
+def test_shift_click_and_triple_click_preserve_selection_on_links(qapp):
+    """含链接段落上的 Shift+Click 扩选与三击选整段不得被单击清环逻辑吞掉。"""
+    from PySide6.QtGui import QTextCursor
+    from PySide6.QtTest import QTest
+
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    theme.set_theme(theme.DARK)
+    row = ChatMessage('assistant', '')
+    row.append('请打开 https://example.com/a/b.html 查看详情。')
+    row.stream.finish()
+    row.set_width(500)
+    row.resize(500, 120)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+        br = row.body
+        doc = br.document()
+        link_pos = doc.toPlainText().index('example.com')
+        c = QTextCursor(doc)
+        c.setPosition(link_pos)
+        pt = br.cursorRect(c).center()
+
+        c0 = QTextCursor(doc)
+        c0.setPosition(0)
+        br.setTextCursor(c0)
+        QTest.mouseClick(br.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pt)
+        qapp.processEvents()
+        assert br.textCursor().hasSelection()
+        assert 'https://' in br.textCursor().selectedText()
+
+        QTest.mouseDClick(br.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt)
+        qapp.processEvents()
+        QTest.mousePress(br.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt)
+        QTest.mouseRelease(br.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt)
+        qapp.processEvents()
+        assert br.textCursor().hasSelection()
+        assert '查看详情' in br.textCursor().selectedText()
+    finally:
+        row.close()
+
+
+@pytest.mark.parametrize('dpr', [1.0, 1.5])
+def test_selection_does_not_shift_list_markers_or_cleartype_unselected_lines(qapp, dpr):
+    """局部拖选时，同消息内未选中的首行正文与序号不得发生 ClearType 彩边切换或亚像素横移。"""
+    from PySide6.QtGui import QColor, QTextCursor
+
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    theme.set_theme(theme.DARK)
+    row = ChatMessage('assistant', '')
+    row.font_size = 15
+    row._sync_body_stylesheet()
+    row.append(
+        '这样看：\n\n'
+        '1. 关掉旧页面。\n'
+        '2. 打开新卡片。\n'
+        '3. 检查序号与选中态。\n'
+    )
+    row.stream.finish()
+    row.set_width(560)
+    row.resize(560, 260)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+        body = row.body
+        doc = body.document()
+        canvas = QColor(theme.token('canvas'))
+
+        def render_dpr():
+            sz = body.viewport().size()
+            img = QImage(
+                int(round(sz.width() * dpr)),
+                int(round(sz.height() * dpr)),
+                QImage.Format.Format_ARGB32_Premultiplied,
+            )
+            img.setDevicePixelRatio(dpr)
+            img.fill(canvas)
+            with QPainter(img) as painter:
+                body.viewport().render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+            return img
+
+        unsel = render_dpr()
+
+        first_block = doc.begin()
+        third_item = first_block.next().next().next()
+        partial = QTextCursor(doc)
+        partial.setPosition(third_item.position() + 1)
+        partial.setPosition(third_item.position() + 4, QTextCursor.MoveMode.KeepAnchor)
+        body.setTextCursor(partial)
+        qapp.processEvents()
+        part_sel = render_dpr()
+
+        doc_layout = doc.documentLayout()
+        top_rect = doc_layout.blockBoundingRect(first_block)
+        top_h = max(1, int(top_rect.bottom() * dpr))
+        assert unsel.copy(0, 0, unsel.width(), top_h) == part_sel.copy(0, 0, part_sel.width(), top_h)
+
+        # 全选跨过列表时，每个序号槽位也必须与未选中时逐像素一致（零左右/上下跳动）。
+        full = QTextCursor(doc)
+        full.select(QTextCursor.SelectionType.Document)
+        body.setTextCursor(full)
+        qapp.processEvents()
+        full_sel = render_dpr()
+
+        block = first_block.next()
+        while block.isValid():
+            if block.textList() is not None:
+                rect = doc_layout.blockBoundingRect(block)
+                layout = block.layout()
+                text_left = int(((layout.position() + layout.lineAt(0).naturalTextRect().topLeft()).x() - 2) * dpr)
+                y0 = max(0, int(rect.top() * dpr))
+                y1 = min(unsel.height(), int((rect.bottom() + 2) * dpr))
+                assert unsel.copy(0, y0, text_left, y1 - y0) == full_sel.copy(0, y0, text_left, y1 - y0)
+            block = block.next()
+    finally:
+        row.close()
+
+
+def test_ordered_marker_matches_inline_digit_baseline_and_partial_dirty_is_seam_free(qapp):
+    """有序列表数字编号不得因空白符字体回退而下沉；奇偶局部重绘在 150% DPI 下不得错位。"""
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QColor
+
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    theme.set_theme(theme.DARK)
+    row = ChatMessage('assistant', '')
+    row.font_size = 15
+    row._sync_body_stylesheet()
+    row.append('3. 等约 23 秒，加载层消失。\n')
+    row.stream.finish()
+    row.set_width(560)
+    row.resize(560, 120)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+        body = row.body
+        canvas = QColor(theme.token('canvas'))
+        dpr = 1.5
+        sz = body.viewport().size()
+
+        full_img = QImage(
+            int(round(sz.width() * dpr)),
+            int(round(sz.height() * dpr)),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        full_img.setDevicePixelRatio(dpr)
+        full_img.fill(canvas)
+        with QPainter(full_img) as painter:
+            body.viewport().render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+
+        block = body.document().begin()
+        line = block.layout().lineAt(0)
+        text_left = int((block.layout().position() + line.naturalTextRect().topLeft()).x() * dpr) - 2
+        marker_ys = [
+            y for y in range(full_img.height())
+            for x in range(1, text_left)
+            if full_img.pixelColor(x, y) != canvas
+        ]
+        # 行尾或行中“23”的像素垂直范围：编号与行内数字必须处于同一基线高度。
+        inline_pos = body.document().toPlainText().index('23')
+        c = body.textCursor()
+        c.setPosition(inline_pos)
+        x_start = max(text_left + 4, int((body.cursorRect(c).left() - 2) * dpr))
+        c.setPosition(inline_pos + 2)
+        x_end = min(full_img.width(), int((body.cursorRect(c).right() + 2) * dpr))
+        inline_ys = [
+            y for y in range(full_img.height())
+            for x in range(x_start, x_end)
+            if full_img.pixelColor(x, y) != canvas
+        ]
+        assert marker_ys and inline_ys
+        assert abs(min(marker_ys) - min(inline_ys)) <= 1
+        assert abs(max(marker_ys) - max(inline_ys)) <= 1
+
+        # 模拟鼠标点击在奇偶 x 位置触发的局部重绘区域：像素必须与整帧完全一致。
+        for dirty_x in (35, 36, 37, 38, 45, 46):
+            dirty = QRect(dirty_x, 0, 22, sz.height())
+            part_img = full_img.copy()
+            with QPainter(part_img) as painter:
+                painter.fillRect(dirty, canvas)
+                body.viewport().render(painter, dirty.topLeft(), QRegion(dirty), QWidget.RenderFlag.DrawChildren)
+            assert part_img == full_img
+    finally:
+        row.close()

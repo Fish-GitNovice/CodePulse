@@ -533,3 +533,37 @@ def test_chat_topbar_to_panel_seam_stays_solid_at_fractional_dpi(window):
     for py in range(round((seam_y - 3) * dpr), round((seam_y + 4) * dpr)):
         assert shot.pixelColor(px_x, py) == expected
 
+
+def test_topbar_controls_align_horizontally_with_window_buttons(window):
+    """窗口控制按钮（− / □ / ×）与下方顶栏三枚工具图标保持紧凑的逐列居中对齐。"""
+    window._set_chat_mode(True)
+    window.file_workspace.set_open(False)
+    window.resize(1200, 800)
+    settle(window)
+
+    def center_x(widget):
+        return origin(widget, window).x() + widget.width() / 2
+
+    top_centers = [center_x(b) for b in (window.min_button, window.max_button, window.close_button)]
+    bot_centers = [center_x(b) for b in (
+        window.theme_toggle,
+        window.overview_controller.topbar_button,
+        window.file_workspace.toggle_button,
+    )]
+    assert top_centers == bot_centers
+    assert top_centers[1] - top_centers[0] == top_centers[2] - top_centers[1] == 34
+
+    # 展开右侧工作台时，顶栏右边距恢复到 8px 避免贴近分栏线。
+    window.file_workspace.set_open(True)
+    settle(window)
+    assert window.topbar.layout().contentsMargins().right() == 8
+
+    # 收起右侧工作台后恢复紧致对齐边距。
+    window.file_workspace.set_open(False)
+    settle(window)
+    assert [center_x(b) for b in (
+        window.theme_toggle,
+        window.overview_controller.topbar_button,
+        window.file_workspace.toggle_button,
+    )] == top_centers
+

@@ -851,7 +851,7 @@ def test_copying_and_expanding_long_answer_keeps_deferred_process_available(wind
     open_chat(window, 'cold-process')
     row = window.transcript.messages[-1]
     assert isinstance(row, ChatMessage) and row._full_body_text is not None
-    assert row.copy_text() == '完整答复。' * 3500
+    assert row.copy_text() == '先读取项目文件。\n\n再搜索调用。\n\n' + '完整答复。' * 3500
     assert not row.activity._records
     row.expand_body()
     assert row.body.toPlainText() == '完整答复。' * 3500

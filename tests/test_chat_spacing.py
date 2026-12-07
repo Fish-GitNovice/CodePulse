@@ -237,12 +237,12 @@ def test_nested_ordered_list_starting_after_two_stays_nested():
         block = block.next()
 
     assert items == [
-        ('高优先级', '1.\u2002', 1),
-        ('第一项', '1.\u2002', 2),
-        ('第二项', '2.\u2002', 2),
-        ('中优先级', '2.\u2002', 1),
-        ('第三项', '3.\u2002', 2),
-        ('第四项', '4.\u2002', 2),
+        ('高优先级', '1. ', 1),
+        ('第一项', '1. ', 2),
+        ('第二项', '2. ', 2),
+        ('中优先级', '2. ', 1),
+        ('第三项', '3. ', 2),
+        ('第四项', '4. ', 2),
     ]
     row.close()
     row.deleteLater()
@@ -314,9 +314,9 @@ def test_cross_section_chained_ordered_lists_reset_under_priority_headings(strea
         block = block.next()
 
     assert [mark for _txt, mark, _start in items] == [
-        '1.\u2002', '2.\u2002',
-        '1.\u2002', '2.\u2002', '3.\u2002',
-        '1.\u2002', '2.\u2002',
+        '1. ', '2. ',
+        '1. ', '2. ', '3. ',
+        '1. ', '2. ',
     ]
     assert all(start == 1 for _txt, _mark, start in items)
     assert row._md_text == source
@@ -499,7 +499,104 @@ def test_unindented_sub_bullets_and_document_markdown_parity():
 
     assert seen['高优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'high'
     assert seen['中优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'medium'
-    assert seen['弱口令'].textList().itemText(seen['弱口令']) == '1.\u2002'
+    assert seen['弱口令'].textList().itemText(seen['弱口令']) == '1. '
+
+
+@pytest.mark.parametrize('size', [13, 15, 18])
+def test_ordered_list_marker_gap_and_two_digit_alignment_in_chat_and_preview(size):
+    from PySide6.QtGui import QFontMetricsF, QTextDocument
+    from codepulse.desktop.chat.desktop_markdown import style_markdown
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    app = QApplication.instance() or QApplication([])
+    short_src = "这样看：\n\n1. 第一步\n2. 第二步\n3. 第三步\n"
+    long_src = "\n".join(f"{i}. 第 {i} 项" for i in range(1, 11)) + "\n"
+
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(720)
+    row.apply_appearance(replace(Preferences(), chat_font_size=size))
+    row.append(short_src)
+    row.stream.finish()
+    for _ in range(4):
+        app.processEvents()
+
+    doc = row.body.document()
+    first = doc.findBlock(doc.find('第一步').position())
+    marker_text = first.textList().itemText(first)
+    assert marker_text == '1. '
+    metrics = QFontMetricsF(first.charFormat().font())
+    marker_left = doc.indentWidth() - metrics.horizontalAdvance(' ') - metrics.horizontalAdvance(marker_text)
+    assert marker_left >= 1.0
+    assert first.blockFormat().leftMargin() == 0
+
+    row.close()
+    row.deleteLater()
+
+    ten_row = ChatMessage('assistant', '')
+    ten_row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    ten_row.show()
+    ten_row.set_width(720)
+    ten_row.apply_appearance(replace(Preferences(), chat_font_size=size))
+    ten_row.append(long_src)
+    ten_row.stream.finish()
+    for _ in range(4):
+        app.processEvents()
+
+    ten_doc = ten_row.body.document()
+    tenth = ten_doc.findBlock(ten_doc.find('第 10 项').position())
+    ten_metrics = QFontMetricsF(tenth.charFormat().font())
+    ten_gutter = tenth.blockFormat().leftMargin()
+    ten_left = ten_doc.indentWidth() + ten_gutter - ten_metrics.horizontalAdvance(' ') - ten_metrics.horizontalAdvance('10. ')
+    assert ten_left >= 1.5
+    ten_row.close()
+    ten_row.deleteLater()
+
+    preview = QTextDocument()
+    preview.setMarkdown("> 引用第一段\n\n> 引用第二段\n\n" + long_src)
+    typography.set_ui_font_size(size)
+    try:
+        style_markdown(preview)
+    finally:
+        typography.set_ui_font_size(typography.BODY_SIZE)
+    q1 = preview.findBlock(preview.find('引用第一段').position())
+    assert q1.blockFormat().bottomMargin() == round(q1.begin().fragment().charFormat().font().pixelSize() * typography.CHAT_QUOTE_GAP_RATIO)
+    p10 = preview.findBlock(preview.find('第 10 项').position())
+    assert p10.textList().itemText(p10) == '10. '
+    p10_metrics = QFontMetricsF(p10.charFormat().font())
+    p10_left = preview.indentWidth() + p10.blockFormat().leftMargin() - p10_metrics.horizontalAdvance(' ') - p10_metrics.horizontalAdvance('10. ')
+    assert p10_left >= 1.5
+
+
+def test_contiguous_quote_rule_is_uniform_without_overlap_spot():
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    app = QApplication.instance() or QApplication([])
+    theme.set_theme(theme.DARK)
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(720)
+    row.apply_appearance(replace(Preferences(), theme='dark', chat_font_size=15))
+    row.append("> 引用第一段用于检查左侧竖线。\n>\n> 引用第二段用于检查中间连接处。\n")
+    row.stream.finish()
+    for _ in range(5):
+        app.processEvents()
+    row.body.setStyleSheet(row.body.styleSheet() + " background:#111113;")
+    img = row.body.viewport().grab().toImage()
+    dpr = img.devicePixelRatio()
+    # Scan the vertical bar column (x in 1..6 logical px) across the quote height.
+    bar_lumas = []
+    for y in range(round(6 * dpr), img.height() - round(6 * dpr)):
+        col_max = max(img.pixelColor(x, y).red() for x in range(round(1 * dpr), round(7 * dpr)))
+        if col_max > 35:
+            bar_lumas.append(col_max)
+    assert len(bar_lumas) > 10
+    # A seamless opaque quote rule must not spike brighter at the inter-block join.
+    assert max(bar_lumas) - min(bar_lumas) <= 6
+    row.close()
+    row.deleteLater()
 
 
 

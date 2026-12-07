@@ -556,17 +556,20 @@ def test_edit_preview_uses_thicker_shared_overlay_without_a_bottom_scrollbar(rec
         assert horizontal.sizeHint().height() == 0 and horizontal.isHidden()
         assert code.toPlainText() == source
 
-    assert vertical.reveal_target() == 0.0
-    point = QPointF(vertical.handle_rect().center())
-    QApplication.sendEvent(vertical, QEnterEvent(point, point, point))
     assert vertical.reveal_target() == 1.0
-    vertical._fade.setCurrentTime(vertical.FADE_MS)
+    assert vertical._reveal >= 0.99
     image = vertical.grab().toImage()
     ratio = image.devicePixelRatio()
     center = vertical.handle_rect().center()
     assert image.pixelColor(round(center.x() * ratio), round(center.y() * ratio)).alpha() > 0
+    assert vertical.ink_token() == 'scrollbar'
+    point = QPointF(vertical.handle_rect().center())
+    QApplication.sendEvent(vertical, QEnterEvent(point, point, point))
+    assert vertical.reveal_target() == 1.0
+    assert vertical.ink_token() == 'scrollbar_hover'
     QApplication.sendEvent(vertical, QEvent(QEvent.Type.Leave))
-    assert vertical.reveal_target() == 0.0
+    assert vertical.reveal_target() == 1.0
+    assert vertical.ink_token() == 'scrollbar'
 
 
 @pytest.mark.parametrize('name,arguments', [

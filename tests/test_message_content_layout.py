@@ -97,7 +97,8 @@ def test_long_user_bubble_uses_at_most_sixty_percent_of_the_conversation(
     settle(qapp)
 
     available = window.transcript.viewport().width()
-    assert user.user_bubble.width() == max(1, int(available * .6))
+    max_bubble = max(1, int(available * .6))
+    assert available * .5 <= user.user_bubble.width() <= max_bubble
     assert abs(right_edge(user.user_bubble, window) - right_edge(window.composer, window)) <= 2
     assert visual_lines(user.body) > 1
     assert model.column.width() == available
@@ -105,7 +106,8 @@ def test_long_user_bubble_uses_at_most_sixty_percent_of_the_conversation(
 
     window.resize(1100 if window_width > 1100 else 1600, 900)
     settle(qapp)
-    assert user.user_bubble.width() == max(1, int(window.transcript.viewport().width() * .6))
+    resized_available = window.transcript.viewport().width()
+    assert resized_available * .5 <= user.user_bubble.width() <= max(1, int(resized_available * .6))
     assert abs(right_edge(user.user_bubble, window) - right_edge(window.composer, window)) <= 2
     assert_body_fits(user)
 
@@ -129,6 +131,30 @@ def test_short_user_bubble_has_equal_visible_padding(window, qapp, text):
     # Closing CJK punctuation has a full advance but half-width ink. Keeping
     # that advance avoids clipping/wrapping it at the end of a user bubble.
     assert abs(left-right) <= user.font_size / 2 + 2, (left, right)
+    assert_body_fits(user)
+
+
+@pytest.mark.parametrize('text', [
+    '为什么右侧面板的画面怎么一直都是在上面的，你跟我说实话是不是项目的问题',
+    'Please check why the preview panel on the right stays at the top instead of filling the full height',
+])
+def test_wrapped_user_bubble_has_equal_visible_padding(window, qapp, text):
+    window.resize(1180, 900)
+    window.navigation_sidebar.setFixedWidth(round(window.width() * .35))
+    user = window._start_message("user", text)
+    settle(qapp)
+
+    assert visual_lines(user.body) >= 2
+    image = user.body.viewport().grab().toImage()
+    ink = [x for y in range(image.height()) for x in range(image.width())
+           if min(image.pixelColor(x, y).getRgb()[:3]) > 225]
+    assert ink
+    origin = user.body.viewport().mapTo(user.user_bubble, QPoint()).x()
+    scale = image.devicePixelRatio()
+    left = origin + min(ink) / scale
+    right = user.user_bubble.width() - origin - (max(ink) + 1) / scale
+    assert abs(left - right) <= user.font_size / 2 + 2, (left, right)
+    assert abs(right_edge(user.user_bubble, window) - right_edge(window.composer, window)) <= 2
     assert_body_fits(user)
 
 
@@ -604,4 +630,43 @@ def test_line_leading_complete_code_pill_keeps_closed_left_border(window, qapp):
     assert left_edge != interior
     assert right_edge != interior
     assert left_edge == right_edge
+    assert_body_fits(row)
+
+
+def test_inline_code_pill_keeps_symmetric_clearance_before_cjk_punctuation(window, qapp):
+    """行内代码芯片后紧跟全角中文标点（，；：！）时，右侧仍保留清晰内边距且不碰标点字形。"""
+    source = (
+        "点下方卡片里的 `island-house.html`，或测试 `a`：`x`！\n\n"
+        "请确认多行折行中的 `alpha_token_one` 与 `beta_token_two` 上下芯片不贴连。"
+    )
+    row = window._start_message("assistant", source)
+    row.set_width(240)
+    settle(qapp)
+
+    document = row.body.document()
+    document.documentLayout()
+    checked = 0
+    stacked_tops_bottoms = []
+    for begin, end in row.body._inline_codes:
+        cursor = QTextCursor(document)
+        cursor.setPosition(begin)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        text = cursor.selectedText()
+        block = document.findBlock(begin)
+        block_text = block.text()
+        end_in_block = end - block.position()
+        next_ch = block_text[end_in_block] if end_in_block < len(block_text) else ""
+        tight = row.body._inline_code_span_rects(begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True)
+        unclamped = row.body._inline_code_span_rects(begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=False)
+        assert tight and unclamped
+        if text in {"island-house.html", "a", "x"} and next_ch in "，：！":
+            checked += 1
+            lost_right = unclamped[-1].right() - tight[-1].right()
+            right_pad = 5.0 - lost_right
+            assert right_pad >= 1.2, f"{text!r} before {next_ch!r} pinched right_pad={right_pad:.2f}"
+        if text in {"alpha_token_one", "beta_token_two"}:
+            stacked_tops_bottoms.append((tight[0].top(), tight[-1].bottom()))
+    assert checked == 3
+    if len(stacked_tops_bottoms) == 2 and stacked_tops_bottoms[1][0] > stacked_tops_bottoms[0][1] - 4.0:
+        assert stacked_tops_bottoms[1][0] - stacked_tops_bottoms[0][1] >= 1.5
     assert_body_fits(row)

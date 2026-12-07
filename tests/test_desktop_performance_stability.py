@@ -188,3 +188,212 @@ def test_frozen_markdown_inline_code_prefix_scan_anchors_incrementally(qapp):
     assert anchor.text() == scan[2] and scan[2] != ''
     assert scan[3] > 0
     message.deleteLater()
+
+
+def test_send_defers_context_overhead_and_skips_sync_sidebar_rescan_on_followup(window, qapp, monkeypatch):
+    from codepulse.agent.steering import SteerResult
+    from codepulse.desktop.shell import desktop_panels
+    from codepulse.desktop.shell.desktop_navigation import RUNNING_ROLE
+
+    overhead_calls = []
+    monkeypatch.setattr(
+        desktop_panels,
+        "_estimate_overhead_parts",
+        lambda *a, **kw: overhead_calls.append(1) or {
+            "system": 0, "instructions_memory": 0, "skills": 0, "builtin_tools": 0, "mcp_tools": 0,
+        },
+    )
+    refresh_calls = []
+    orig_refresh = window._refresh_sessions
+    monkeypatch.setattr(window, "_refresh_sessions", lambda: (refresh_calls.append(1), orig_refresh())[1])
+
+    class IdleThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr("codepulse.desktop.chat.desktop_runs.threading.Thread", IdleThread)
+
+    window.input.setPlainText("第一条消息")
+    window.send()
+    assert overhead_calls == [], "_sync_context_ring must defer overhead estimation out of send()"
+    assert refresh_calls == [], "first turn sidebar refresh should be deferred off the send frame"
+
+    qapp.processEvents()
+    assert len(refresh_calls) == 1
+
+    # Simulate second turn in the same already-listed session.
+    sid = window.session_id
+    window.busy = False
+    window.session_controller.running = False
+    refresh_calls.clear()
+    window.input.setPlainText("第二条追问")
+    window.send()
+    qapp.processEvents()
+    assert refresh_calls == [], "follow-up turn in an existing sidebar session must use _sync_running_rows()"
+    row = next(
+        window.sessions_box.item(i)
+        for i in range(window.sessions_box.count())
+        if window.sessions_box.item(i).data(0x0100) == sid
+    )
+    assert bool(row.data(RUNNING_ROLE)) is True
+
+    # Busy immediate send must not build and discard a PendingMessageRow before steering.
+    sync_calls = []
+    orig_sync = window._pending_queue.sync_pending_messages
+    monkeypatch.setattr(
+        window._pending_queue,
+        "sync_pending_messages",
+        lambda: (sync_calls.append(1), orig_sync())[1],
+    )
+    monkeypatch.setattr(window.session_runs, "steer", lambda text, **kw: SteerResult(True, steering_id="s-fast"))
+    window.input.setPlainText("忙时补充")
+    window.send()
+    assert len(sync_calls) == 1
+    window._drop_pending_guidance()
+    window.busy = False
+    window.session_runs.runs.clear()
+
+
+def test_single_message_creation_holds_typography_controller(window, qapp, monkeypatch):
+    from codepulse.desktop.theme.desktop_scaling import controller as scaling_controller
+
+    scaling = scaling_controller()
+    assert scaling is not None
+    filter_calls = []
+    orig_filter = scaling.eventFilter
+    monkeypatch.setattr(scaling, "eventFilter", lambda w, e: (filter_calls.append(1), orig_filter(w, e))[1])
+
+    row = window.transcript.start_message("assistant")
+    row.add_activity(time.monotonic())
+    # Without holding TypographyController during construction, creating a row + activity
+    # fires ~450+ eventFilter crossings; holding cuts it down to post-release layout events.
+    assert len(filter_calls) < 50
+    assert scaling._holds == 0
+    assert scaling.busy is False
+    row.deleteLater()
+
+
+def test_first_send_skips_live_archive_rescan_and_idle_project_scans(window, qapp, monkeypatch, tmp_path):
+    from codepulse import sessions as sessions_module
+    from codepulse.conversation import Conversation
+    from codepulse.desktop.chat import desktop_conversations_sessions as conv_sessions
+
+    other_proj = tmp_path / "other_project"
+    other_proj.mkdir()
+    other_conv = Conversation()
+    other_conv.add_user("旧任务")
+    other_conv.add_assistant("已完成")
+    sessions_module.save_session(str(other_proj), "other-1", other_conv)
+
+    window.project_registry.add(other_proj)
+    window._refresh_sessions()
+    qapp.processEvents()
+
+    scans = []
+    orig_scan = sessions_module._scan_jsonl_meta
+    monkeypatch.setattr(
+        sessions_module,
+        "_scan_jsonl_meta",
+        lambda path, sid: (scans.append(sid), orig_scan(path, sid))[1],
+    )
+    listed_cwds = []
+    orig_list = conv_sessions.list_sessions
+    monkeypatch.setattr(
+        conv_sessions,
+        "list_sessions",
+        lambda cwd, *a, **kw: (listed_cwds.append(str(cwd)), orig_list(cwd, *a, **kw))[1],
+    )
+
+    class IdleThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr("codepulse.desktop.chat.desktop_runs.threading.Thread", IdleThread)
+
+    window.input.setPlainText("首条消息不重扫")
+    window.send()
+    qapp.processEvents()
+
+    assert scans == [], "brand-new live session must be seeded in memory without _scan_jsonl_meta"
+    assert str(other_proj) not in listed_cwds, "idle projects must be reused from cache during send sidebar refresh"
+    assert window.overview_controller._content_dirty is True, "closed overview panel should defer render on turn start"
+
+    window.busy = False
+    window.session_runs.runs.clear()
+
+
+def test_context_ring_deferred_overhead_computes_off_gui_thread(window, qapp, monkeypatch):
+    from codepulse.desktop.shell import desktop_panels
+
+    window.conversation.add_user("测试后台计算上下文开销")
+    window._context_overhead_cache = None
+
+    worker_threads = []
+    orig_compute = desktop_panels._compute_overhead_from_snapshot
+
+    def spy_compute(snapshot):
+        worker_threads.append(threading.current_thread().name)
+        return orig_compute(snapshot)
+
+    monkeypatch.setattr(desktop_panels, "_compute_overhead_from_snapshot", spy_compute)
+    ring = window.context_ring
+    ring.refresh(defer_overhead=True)
+    ring._refresh_deferred_overhead()
+
+    deadline = time.monotonic() + 3.0
+    while (not worker_threads or ring._overhead_job_key is not None) and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+
+    assert worker_threads and worker_threads[0] == "codepulse-overhead"
+    assert ring.used > window.conversation.estimate_tokens()
+    # Verify fast constBits alpha alignment produces valid center within widget bounds.
+    baseline_y, center_y = ring._percent_alignment("12.3%", 1.0, 0.0)
+    assert 0.0 < baseline_y < ring.height()
+    assert 0.0 < center_y < ring.height()
+
+
+def test_sidebar_navigation_updates_project_sessions_in_place(window, qapp, monkeypatch):
+    from codepulse import sessions as sessions_module
+    from codepulse.conversation import Conversation
+
+    for idx in range(2):
+        conv = Conversation()
+        conv.add_user(f"历史问题 {idx}")
+        sessions_module.save_session(str(window.project), f"seed-{idx}", conv)
+    window._refresh_sessions()
+    qapp.processEvents()
+
+    nav = window.sidebar_navigation
+    existing_row = window.project_buttons[window.project]
+    existing_group = nav.project_groups[window.project]
+    rebuilds = []
+    orig_rebuild = nav._rebuild_projects
+    monkeypatch.setattr(nav, "_rebuild_projects", lambda grouped: (rebuilds.append(1), orig_rebuild(grouped))[1])
+
+    class IdleThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr("codepulse.desktop.chat.desktop_runs.threading.Thread", IdleThread)
+
+    window.input.setPlainText("新增会话")
+    window.send()
+    qapp.processEvents()
+
+    assert rebuilds == []
+    assert window.project_buttons[window.project] is existing_row
+    assert nav.project_groups[window.project] is existing_group
+    assert existing_row.count == 3
+    window.busy = False
+    window.session_runs.runs.clear()

@@ -571,3 +571,121 @@ def test_workspace_browser_ignores_wheel_zoom(app, tmp_path):
         browser.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+@pytest.mark.desktop
+def test_transcript_scroll_pauses_and_resumes_live_html_preview_raf(window, tmp_path):
+    """Scrolling the chat transcript pauses live HTML/WebGL rAF and resumes cleanly afterward."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+
+    html = tmp_path / "loop.html"
+    html.write_text(
+        "<!doctype html><html><body><canvas id='c'></canvas><script>"
+        "window.__frames = 0;"
+        "function tick(){ window.__frames++; requestAnimationFrame(tick); }"
+        "requestAnimationFrame(tick);"
+        "</script></body></html>",
+        encoding="utf-8",
+    )
+    app = QApplication.instance()
+    window.resize(1400, 900)
+    window._set_chat_mode(True)
+    tr = window.transcript
+    with tr.restore_batch():
+        for i in range(6):
+            tr.start_message("user").append(f"Turn {i}")
+            assistant = tr.start_message("assistant")
+            assistant.append("Paragraph content.\n\n" * 16)
+            assistant.stream.finish()
+
+    ws = window.file_workspace
+    ws.set_open(True)
+    ws.open_file(html)
+    assert _wait_until(
+        app,
+        lambda: ws._html_preview_page is not None
+        and ws._html_preview_page.view is not None
+        and not ws._html_preview_page.view.page().isLoading(),
+        timeout_ms=6000,
+    )
+    page_obj = ws._html_preview_page
+    assert _wait_until(
+        app,
+        lambda: (_run_js(app, page_obj.view.page(), "window.__frames") or 0) > 0,
+        timeout_ms=3000,
+    )
+
+    vp = tr.viewport()
+    center = QPointF(vp.width() / 2, vp.height() / 2)
+    global_center = QPointF(vp.mapToGlobal(center.toPoint()))
+    ev = QWheelEvent(
+        center,
+        global_center,
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(vp, ev)
+    app.processEvents()
+
+    from codepulse.desktop.theme.desktop_smooth_scroll import SmoothWheelScroll
+
+    assert getattr(page_obj.view, "_scroll_raf_paused", False) is True
+    assert tr._wheel_scroll._frame_interval() == SmoothWheelScroll._frame_interval(tr._wheel_scroll)
+    assert _wait_until(
+        app,
+        lambda: bool(_run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused")),
+        timeout_ms=1500,
+    )
+
+    assert _wait_until(
+        app,
+        lambda: not getattr(page_obj.view, "_scroll_raf_paused", False),
+        timeout_ms=2500,
+    )
+    assert _wait_until(
+        app,
+        lambda: _run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused") is False,
+        timeout_ms=1500,
+    )
+
+
+@pytest.mark.desktop
+def test_solid_theme_stage_uses_opaque_backdrop_and_navigator_clears_viewport(window):
+    """In solid themes with the right panel open, stage paints opaquely and navigator stays outside viewport."""
+    app = QApplication.instance()
+    window.resize(1280, 820)
+    window._set_chat_mode(True)
+    tr = window.transcript
+    with tr.restore_batch():
+        for i in range(4):
+            tr.start_message("user", f"Question {i}")
+            assistant = tr.start_message("assistant")
+            assistant.append("Detailed reply body.\n\n" * 10)
+            assistant.stream.finish()
+
+    ws = window.file_workspace
+    ws.set_open(True)
+    assert _wait_until(
+        app,
+        lambda: ws.isVisible() and window.chat_panel.isVisible() and window.stage.isVisible() and tr.height() > 0,
+        timeout_ms=2000,
+    )
+    if window.main_panel_frame.isVisible():
+        assert window.stage.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) is True
+
+    nav = window.message_navigator
+    nav.refresh()
+    assert _wait_until(
+        app,
+        lambda: nav.has_entries and nav.isVisible() and nav.width() < 30 and window.stage.pos() == QPoint(0, 0),
+        timeout_ms=2000,
+    )
+    nav_right_in_panel = nav.mapTo(window.chat_panel, QPoint(nav.width(), 0)).x()
+    vp_left_in_panel = tr.viewport().mapTo(window.chat_panel, QPoint(0, 0)).x()
+    assert nav_right_in_panel <= vp_left_in_panel
+

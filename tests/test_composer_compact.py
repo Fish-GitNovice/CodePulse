@@ -9,6 +9,7 @@ from codepulse.desktop.theme.desktop_scaling import apply_font_size
 from codepulse.desktop.workspace.desktop_workspace import CHAT_MIN_WIDTH
 from codepulse.config import ProviderConfig
 from test_desktop_model_picker import app, client, settle  # noqa: F401
+from test_desktop_tooltip import has_real_windowing
 
 
 def narrow_chat(client):
@@ -54,9 +55,10 @@ def test_narrow_toolbar_uses_icons_and_restores_labels(client, mode, size, plan)
             assert abs(bounds.center().y() - client.send_controls.geometry().center().y()) <= 1
             previous_right = bounds.right()
         assert client.context_ring._compact_offset() == 0
-    assert client.permission_menu.text() in client.permission_menu.toolTip()
-    assert client.provider_menu.text() in client.provider_menu.toolTip()
-    assert 'Max' in client.provider_menu.toolTip()
+    # 图标态的气泡只说这个胶囊干什么，不拼当前值（拼值的版本会变成横贯输入卡
+    # 的长条，用户截图否掉过）；值仍在 accessibleName 里。
+    assert client.permission_menu.toolTip() == '更改权限'
+    assert client.provider_menu.toolTip() == '更改模型'
     assert 'Max' in client.provider_menu.accessibleName()
 
     # Expanding and shrinking repeatedly must not lose choices or get stuck
@@ -88,14 +90,12 @@ def test_compact_icons_open_real_menus_and_update_tooltips(client):
     settle(client)
     popup = client.provider_menu.popup
     assert popup is not None and popup.isVisible()
-    popup.open_choices(popup.rows[0])
-    settle(client)
     QTest.mouseClick(popup.choice_page.rows[1], Qt.MouseButton.LeftButton)
     settle(client)
     assert client.provider_menu.popup is None
     assert client.provider_menu.currentIndex() == 1
     assert client.provider_menu.compact
-    assert 'GPT-5.1' in client.provider_menu.toolTip()
+    assert client.provider_menu.toolTip() == '更改模型'
     assert 'GPT-5.1' in client.provider_menu.accessibleName()
     client.input.setPlainText('继续处理项目')
     settle(client)
@@ -150,7 +150,7 @@ def test_compact_mark_follows_the_model_even_on_a_relay(client, monkeypatch, mod
     settle(client)
     client.provider_menu.grab()
     assert rendered[-1] == 'model-logos/color/qwen'
-    assert 'Qwen/Qwen3-32B' in client.provider_menu.toolTip()
+    assert 'Qwen/Qwen3-32B' in client.provider_menu.accessibleName()
 
 
 @pytest.mark.parametrize('window_size', [(940, 780), (1280, 820), (1920, 1080)])
@@ -184,3 +184,43 @@ def test_composer_right_edge_stays_clear_of_the_scrollbar(client, window_size, s
     # 挤压时两侧留白仍然相等，卡片没有单边贴边。
     left = composer.mapTo(stage, QPoint(0, 0)).x()
     assert abs(left - (stage.width() - right)) <= 1
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_compact_chip_tip_is_a_short_pill_that_stays_on_its_anchor(client):
+    """图标态胶囊的气泡必须是**贴着锚点的一枚小药丸**。
+
+    用户截图里的那条「更改模型：DeepSeek-V4.1-Flash · Max」横贯整张输入卡：锚点
+    只有 32px，气泡却撑到几百像素，被窗口左缘一夹就彻底脱离锚点，看起来像另一块
+    悬浮面板。这里量三件事：文案只剩动作、宽度不再横贯卡片、位置既不出窗口也还
+    压在锚点正上方。
+    """
+    from PySide6.QtCore import QEvent, QRect
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QApplication, QToolTip
+
+    narrow_chat(client)
+    chip = client.provider_menu
+    assert chip.compact and chip.width() == 32
+
+    local = chip.rect().center()
+    QApplication.sendEvent(chip, QHelpEvent(QEvent.Type.ToolTip, local, chip.mapToGlobal(local)))
+    QTest.qWait(400)
+    tip = next((widget for widget in QApplication.topLevelWidgets()
+                if widget.windowType() == Qt.WindowType.ToolTip
+                and type(widget).__name__ == 'QLabel'), None)
+    assert tip is not None, "胶囊提示没弹出来，用例无从断言"
+    try:
+        assert tip.text() == '更改模型', f"气泡还拼着当前值：{tip.text()!r}"
+        assert tip.width() <= chip.width() * 3, (
+            f"气泡宽 {tip.width()}，32px 的锚点撑出了横贯卡片的长条")
+        window = QRect(client.mapToGlobal(QPoint(0, 0)), client.size())
+        assert window.contains(tip.geometry()), (
+            f"气泡探出了窗口：tip={tip.geometry()} 窗口={window}")
+        chip_top = chip.mapToGlobal(QPoint(0, 0)).y()
+        assert tip.geometry().bottom() < chip_top, "气泡没有落在胶囊上方"
+        assert abs(tip.geometry().center().x() - chip.mapToGlobal(local).x()) <= 2, (
+            "气泡被窗口边缘夹走了，没有压在锚点正上方")
+    finally:
+        QToolTip.hideText()
+        QTest.qWait(150)

@@ -70,7 +70,7 @@ def test_context_ring_sits_next_to_the_model_selector(window):
     widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
     assert window.context_ring in widgets
     assert widgets.index(window.context_ring) < widgets.index(window.provider_menu)
-    assert window.context_ring.width() == window.context_ring.height() == 22
+    assert window.context_ring.width() == window.context_ring.height() == desktop_panels.ContextRing.DIAMETER
 
 
 def test_context_ring_centres_on_the_model_name(window):
@@ -1270,4 +1270,41 @@ def test_context_cache_breakdown_uses_single_step_uncached_input(window):
         ("缓存复用上下文", 132_200, "#5B8DEF"),
         ("本步新增输入", 3_800, "#E69B5C"),
     ]
+
+
+def test_context_ring_arc_and_percentage_share_vertical_center(window):
+    """54.0% 等百分比数字与左侧圆环在奇偶窗口高度及缩放相位下保持垂直中心对齐。"""
+    from PySide6.QtCore import QPoint
+
+    window._set_chat_mode(True)
+    window.context_window = 200_000
+    ring = window.context_ring
+    ring.refresh(used=108_000)
+    assert ring._percent_text() == "54.0%"
+
+    dpr = float(window.devicePixelRatioF() or 1.0)
+    for win_h in (820, 821):
+        window.resize(1280, win_h)
+        QApplication.processEvents()
+        pos = ring.mapTo(window, QPoint(0, 0))
+        shot = window.grab().toImage().copy(
+            round(pos.x() * dpr),
+            round(pos.y() * dpr),
+            round(ring.width() * dpr),
+            round(ring.height() * dpr),
+        )
+        split_x = round(22 * dpr)
+        ring_ys = [
+            y for y in range(shot.height())
+            if any(shot.pixelColor(x, y).blue() > 120 for x in range(min(split_x, shot.width())))
+        ]
+        text_ys = [
+            y for y in range(shot.height())
+            if any(shot.pixelColor(x, y).blue() > 120 for x in range(split_x, shot.width()))
+        ]
+        assert ring_ys and text_ys
+        ring_mid = (min(ring_ys) + max(ring_ys)) / 2.0
+        text_mid = (min(text_ys) + max(text_ys)) / 2.0
+        assert abs(ring_mid - text_mid) <= 0.5, (win_h, ring_ys[0], ring_ys[-1], text_ys[0], text_ys[-1])
+
 

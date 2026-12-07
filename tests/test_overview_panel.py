@@ -354,7 +354,7 @@ def test_tool_call_row_supports_text_selection_and_topbar_icon_multidpr(qapp):
     qapp.processEvents()
     try:
         lbl = row.name_label
-        QTest.mousePress(lbl, Qt.MouseButton.LeftButton, pos=QPoint(2, lbl.height() // 2))
+        QTest.mousePress(lbl, Qt.MouseButton.LeftButton, pos=QPoint(1, lbl.height() // 2))
         QTest.mouseMove(lbl, pos=QPoint(48, lbl.height() // 2))
         QTest.mouseRelease(lbl, Qt.MouseButton.LeftButton, pos=QPoint(48, lbl.height() // 2))
         assert lbl.selected_text()
@@ -1411,4 +1411,147 @@ def test_capsule_opened_floating_pin_button_docks_on_first_click(window):
         ctrl.content.render(orig_snap)
         if ctrl.is_pinned() != orig_pinned:
             ctrl.toggle_pinned()
+        ctrl.close_panel()
+
+
+def test_capsule_hides_historical_tasks_uses_muted_done_dot_and_auto_dismisses(window, monkeypatch):
+    """历史任务不再常驻右上角胶囊；实时任务结束后转灰点并延时自动收起，点开概览仍可查看。"""
+    from codepulse.background import TerminalView, completed, running
+    from codepulse.desktop.shell import desktop_overview_controller as ov_ctrl
+    from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, SubagentItem
+
+    window.show()
+    window.resize(1280, 820)
+    window._set_chat_mode(True)
+    ctrl = window.overview_controller
+    store = window.overview_store
+    orig_snap = store.snapshot
+    drawn_colors = []
+
+    class RecordingPainter(ov_ctrl.QPainter):
+        def setBrush(self, brush):
+            try:
+                drawn_colors.append(brush.color().rgb())
+            except Exception:
+                pass
+            super().setBrush(brush)
+
+    try:
+        ctrl.close_panel()
+        # 1. 历史还原会话：面板可查历史后台任务，但右上角胶囊保持隐藏
+        hist_snap = OverviewSnapshot(
+            session_id="hist-sess-1",
+            background_tasks=(
+                TerminalView(
+                    terminal_id="hist_bg:term_1",
+                    command="python -m http.server 8123",
+                    cwd=".",
+                    description="本地静态服务",
+                    status="historical",
+                    started_at=100.0,
+                    ended_at=100.0,
+                    exit_code=0,
+                    signal="",
+                    output_bytes=0,
+                    truncated=False,
+                ),
+            ),
+            subagents=(
+                SubagentItem(
+                    id="hist_sub:1",
+                    title="代码审查",
+                    role="research",
+                    status="completed",
+                    running=False,
+                    context_pct=None,
+                    model_label="Pro",
+                    model_full="Pro",
+                    tool_count=2,
+                    last_activity="",
+                    elapsed_sec=3.0,
+                    is_inline=True,
+                    cancellable=False,
+                    session_id="hist-sess-1",
+                ),
+            ),
+        )
+        store.snapshot = hist_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert not hist_snap.has_any_capsule_activity
+        assert not ctrl.capsule.isVisible()
+
+        # 2. 实时后台任务运行中 -> 胶囊可见，运行状态为 running
+        live_snap = OverviewSnapshot(
+            session_id="live-sess-2",
+            background_tasks=(
+                TerminalView(
+                    terminal_id="term_live_1",
+                    command="npm run dev",
+                    cwd=".",
+                    description="dev",
+                    status=running,
+                    started_at=200.0,
+                    ended_at=None,
+                    exit_code=None,
+                    signal="",
+                    output_bytes=0,
+                    truncated=False,
+                ),
+            ),
+            running_background=1,
+        )
+        store.snapshot = live_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.isVisible()
+        assert ctrl.capsule.pill._state == "running"
+        assert "1 个后台任务运行中" in ctrl.capsule.pill.toolTip()
+
+        # 3. 实时任务结束 -> 圆点改为 muted 灰调（非 positive 绿），文案「已结束」，且延时到期后自动收起
+        done_snap = OverviewSnapshot(
+            session_id="live-sess-2",
+            background_tasks=(
+                TerminalView(
+                    terminal_id="term_live_1",
+                    command="npm run dev",
+                    cwd=".",
+                    description="dev",
+                    status=completed,
+                    started_at=200.0,
+                    ended_at=215.0,
+                    exit_code=0,
+                    signal="",
+                    output_bytes=0,
+                    truncated=False,
+                ),
+            ),
+            running_background=0,
+        )
+        store.snapshot = done_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.isVisible()
+        assert ctrl.capsule.pill._state == "done"
+        assert ctrl.capsule.pill.toolTip() == "1 个后台任务已完成"
+        assert ctrl.capsule._linger_timer.isActive()
+
+        monkeypatch.setattr(ov_ctrl, "QPainter", RecordingPainter)
+        ctrl.capsule.pill.grab()
+        positive_rgb = ov_ctrl.theme.token_color("positive").rgb()
+        assert positive_rgb not in drawn_colors
+
+        ctrl.capsule._on_linger_timeout()
+        QApplication.processEvents()
+        assert not ctrl.capsule.isVisible()
+
+        # 4. 新任务再度运行时胶囊立即恢复可见
+        store.snapshot = live_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.isVisible()
+    finally:
+        store.snapshot = orig_snap
+        ctrl.content.render(orig_snap)
+        ctrl.capsule.sync()
         ctrl.close_panel()

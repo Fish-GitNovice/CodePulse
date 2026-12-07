@@ -90,7 +90,8 @@ def test_reflow_preserves_the_visible_line_inside_a_long_reply(window):
     transcript = seed(window)
     browser = transcript.messages[19].body
     bar = transcript.verticalScrollBar()
-    bar.setValue(browser.viewport().mapTo(transcript.content, QPoint()).y()+65)
+    intra_offset = min(65, max(20, browser.viewport().height() // 2))
+    bar.setValue(browser.viewport().mapTo(transcript.content, QPoint()).y() + intra_offset)
     settle(window)
     origin = browser.viewport().mapTo(transcript.viewport(), QPoint()).y()
     cursor = browser.cursorForPosition(QPoint(0, -origin))

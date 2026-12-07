@@ -193,7 +193,8 @@ def _blue_rows(row):
             if pixel.blue() > 120 and pixel.blue() - pixel.red() > 40:
                 count += 1
         if count:
-            result[round(y / scale)] = count
+            logical_y = round(y / scale)
+            result[logical_y] = max(result.get(logical_y, 0), count)
     return result
 
 

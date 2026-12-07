@@ -51,12 +51,14 @@ def test_radius_stays_inside_the_header():
     assert 0 < WORKSPACE_CORNER_RADIUS <= 24
 
 
-def render_edge(height=120, hovered=False, background='#000000'):
+def render_edge(height=120, hovered=False, dragging=False, background='#000000'):
     """把会话列/面板之间那条 1px 分隔线单独画到一张图上。"""
     QApplication.instance() or QApplication([])
     parent = QWidget()  # 留住引用：父控件被回收会连子控件一起删掉
     edge = WorkspaceEdge(parent)
     edge._hovered = hovered
+    if dragging:
+        edge._drag_x = 0
     # 真实场景里它是透明浮层（露出面板底色）；不关掉自动填背景，render 会先
     # 铺一层白底，采样全成 243。
     edge.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -98,11 +100,12 @@ def test_idle_divider_is_a_solid_line(monkeypatch):
     assert lightness(image, 0, 1198) == middle
 
 
-def test_hovered_divider_only_softens_at_both_ends(monkeypatch):
-    """悬停：中段提亮，两端在固定一小段里变浅——只是变浅，线还在。
+def test_hovered_divider_keeps_one_shade_end_to_end(monkeypatch):
+    """悬停：整条线同亮度，两端不再渐隐。
 
-    渐隐长度按物理像素钉住（`EDGE_FADE_PX`），不随面板高度按比例拉长；两端保底
-    `EDGE_HOVER_KEEP`，不会淡到透明。悬停色是半透明黑，所以铺白底量"变深"。
+    用户截图反馈"这条白线两端变细了"——其实是 1 物理像素的线在两端淡出，读起来
+    就是线头收细。分隔线亮起来时也必须从上到下每个像素一样亮，只允许整体换亮度档。
+    悬停色是半透明黑，所以铺白底量"变深"。
     """
     monkeypatch.setattr(theme, "animation_enabled", lambda: False)
     white = dict(background='#ffffff')
@@ -110,10 +113,17 @@ def test_hovered_divider_only_softens_at_both_ends(monkeypatch):
     image = render_edge(height=1200, hovered=True, **white)
     middle = lightness(image, 0, 600)
     assert middle < idle_middle  # 悬停中段比静息深
-    assert lightness(image, 0, 1) >= middle + 35  # 两端变浅
-    # 保底：两端仍比静息线深，不是透明（透明 = 白底 lightness 255）。
-    assert lightness(image, 0, 1) < idle_middle
-    assert lightness(image, 0, 1198) < idle_middle
-    # 过渡带只在两端一小段：离端点 EDGE_FADE_PX 之外就已经是满深。
-    assert lightness(image, 0, 100) == middle
-    assert lightness(image, 0, 1100) == middle
+    for y in (1, 2, 60, 300, 900, 1140, 1198):
+        assert lightness(image, 0, y) == middle
+
+
+def test_dragging_divider_is_also_uniform(monkeypatch):
+    """拖动时同理：只是更亮，两端不淡出。"""
+    monkeypatch.setattr(theme, "animation_enabled", lambda: False)
+    white = dict(background='#ffffff')
+    hover = render_edge(height=1200, hovered=True, **white)
+    image = render_edge(height=1200, dragging=True, **white)
+    middle = lightness(image, 0, 600)
+    assert middle < lightness(hover, 0, 600)  # 拖动比悬停更亮（更不透明）
+    assert lightness(image, 0, 1) == middle
+    assert lightness(image, 0, 1198) == middle

@@ -1,4 +1,4 @@
-"""Right-edge message outline: rich turn preview card, chain sync, and click-to-jump."""
+"""Left-edge message outline: rich turn preview card, chain sync, scrubbing, and click-to-jump."""
 
 from dataclasses import replace
 from datetime import datetime
@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
-from PySide6.QtGui import QEnterEvent, QImage, QMouseEvent
+from PySide6.QtGui import QEnterEvent, QImage, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -86,36 +86,42 @@ def seed_turns(window, qapp, count=5):
     return users
 
 
-def test_rail_sits_beside_the_window_edge_scrollbar(window, qapp):
+def test_rail_sits_on_left_edge_clear_of_resize_handle_and_scrollbar(window, qapp):
     seed_turns(window, qapp)
     nav = window.message_navigator
     assert nav.isVisible()
     assert nav.has_entries
     assert len(nav._entries) == 5
+
+    from codepulse.desktop.chat.desktop_chat_navigator import NAV_DASH_ACTIVE_W, NAV_DASH_LEFT_INSET, NAV_RAIL_EDGE_GAP
+
+    for sidebar_open in (True, False):
+        if window.navigation_sidebar.isHidden() == sidebar_open:
+            window._toggle_sidebar()
+            settle(qapp)
+        nav_left_in_panel = nav.mapTo(window.chat_panel, QPoint(0, 0)).x()
+        assert nav_left_in_panel == NAV_RAIL_EDGE_GAP
+
+        nav_left_in_win = nav.mapTo(window, QPoint(0, 0)).x()
+        resize_handle = window.navigation_resize
+        resize_right_in_win = resize_handle.x() + resize_handle.width()
+        assert nav_left_in_win >= resize_right_in_win
+
+        dash_right_in_panel = nav_left_in_panel + NAV_DASH_LEFT_INSET + NAV_DASH_ACTIVE_W
+        compose_left_in_panel = window.compose_group.mapTo(window.chat_panel, QPoint(0, 0)).x()
+        assert dash_right_in_panel <= compose_left_in_panel
+
     bar = window.transcript.verticalScrollBar()
     scrollbar_left = bar.mapTo(window, QPoint(0, 0)).x()
     rail_right = nav.mapTo(window, QPoint(nav.width(), 0)).x()
-    # The rail tucks into the transparent left gutter of the scrollbar so it
-    # reads as flush with the window edge, but it must never cover the 5px
-    # handle that fades in on hover.
-    handle_left = (scrollbar_left + bar.width()
-                   - window.transcript.HANDLE_WIDTH - window.transcript.HANDLE_RIGHT_GAP)
-    assert rail_right <= handle_left
-    # Anchor to the visible 5px handle, not the full (often transparent)
-    # scrollbar slot, so the strip actually reads as flush with the right edge.
-    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN
-
-    stage_right = window.stage.mapTo(window, QPoint(window.stage.width(), 0)).x()
-    assert 0 < stage_right - rail_right <= 12
-    assert abs(scrollbar_left + bar.width() - (window.width() - MAIN_PANEL_MARGIN)) <= 1
+    assert rail_right < scrollbar_left
 
 
 def test_hovering_a_dash_opens_the_prompt_card(window, qapp):
     seed_turns(window, qapp)
     nav = window.message_navigator
     nav.refresh()
-    nav.place(window.transcript.height(),
-              window.stage.width() - window.transcript.verticalScrollBar().width() - 8)
+    nav.place(window.transcript.height())
     settle(qapp)
     hover_dash(nav, 1)
     QTest.qWait(120)
@@ -125,6 +131,12 @@ def test_hovering_a_dash_opens_the_prompt_card(window, qapp):
     assert nav._card.position_text == "2 / 5"
     assert nav._card.time_text == "14:20"
     assert "第 1 项检查" in nav._card.summary_text
+
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+    card_visual_left = nav._card.x() + POPUP_MARGIN
+    nav_right = nav.x() + nav.width()
+    assert abs(card_visual_left - (nav_right + 8)) <= 1
+
     width = nav._card.width()
     active = nav._active
     scroll_value = window.transcript.verticalScrollBar().value()
@@ -170,8 +182,7 @@ def test_preview_cards_keep_a_uniform_width(window, qapp):
     seed_turns(window, qapp)
     nav = window.message_navigator
     nav.refresh()
-    nav.place(window.transcript.height(),
-              window.stage.width() - window.transcript.verticalScrollBar().width() - 8)
+    nav.place(window.transcript.height())
     settle(qapp)
     hover_dash(nav, 0)
     QTest.qWait(120)
@@ -218,7 +229,7 @@ def test_rail_click_jumps_without_opening_the_card(window, qapp):
     users = seed_turns(window, qapp)
     nav = window.message_navigator
     nav.refresh()
-    nav.place(window.transcript.height(), window.stage.width() - 10 - 8)
+    nav.place(window.transcript.height())
     settle(qapp)
     point = QPoint(nav.width() // 2, nav._spacing + nav._spacing // 2)
     QTest.mouseClick(nav, Qt.MouseButton.LeftButton, pos=point)
@@ -265,6 +276,7 @@ def test_hover_card_displays_prompt_summary_count_and_full_timestamp(window, qap
     assert card.isVisible()
     assert card.prompt_text == "帮我彻底实现好"
     assert card.title_lines == ["帮我彻底实现好"]
+    assert desktop_chat.NAV_SUMMARY_MAX_LINES == 2
     assert len(card.summary_lines) == desktop_chat.NAV_SUMMARY_MAX_LINES
     assert card.summary_lines[-1].endswith("…")
     assert "**" not in card.summary_text
@@ -272,6 +284,8 @@ def test_hover_card_displays_prompt_summary_count_and_full_timestamp(window, qap
     assert card.position_text == "2 / 3"
     assert card.time_text == "2026年11月21日 22:03"
     assert not card._summary_muted
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+    assert card.height() - 2 * POPUP_MARGIN <= 125
 
 
 def test_hover_card_tracks_earlier_turns_across_tail_restore_and_prepend(window, qapp):
@@ -291,14 +305,24 @@ def test_hover_card_tracks_earlier_turns_across_tail_restore_and_prepend(window,
     assert nav.isVisible()
     assert window.transcript._earlier_count > 0
     assert window.transcript._earlier_turn_count > 0
+    assert len(nav._entries) == total_turns
     earlier = window.transcript._earlier_turn_count
-    first_loaded_msg = nav._entries[0][0]
+    first_loaded_msg = nav._entries[earlier][0]
+    assert first_loaded_msg is not None
     expected_turn = earlier + 1
 
+    # 未加载的早期轮次也必须出现在导航条中并支持预览
     hover_dash(nav, 0)
     QTest.qWait(120)
     settle(qapp)
     assert nav._card.isVisible()
+    assert nav._card.prompt_text == "第 1 轮问题"
+    assert "第 1 轮回复" in nav._card.summary_text
+    assert nav._card.position_text == f"1 / {total_turns}"
+
+    # 已加载尾部第一条轮次定位准确
+    hover_dash(nav, earlier)
+    settle(qapp)
     assert nav._card.prompt_text == f"第 {expected_turn} 轮问题"
     assert nav._card.position_text == f"{expected_turn} / {total_turns}"
 
@@ -309,12 +333,94 @@ def test_hover_card_tracks_earlier_turns_across_tail_restore_and_prepend(window,
         window.conversation_view._advance_earlier_restore()
     settle(qapp)
 
+    assert len(nav._entries) == total_turns
     new_index = [msg for msg, _text in nav._entries].index(first_loaded_msg)
-    assert new_index > 0
+    assert new_index == earlier
     hover_dash(nav, new_index)
     settle(qapp)
     assert nav._card.prompt_text == f"第 {expected_turn} 轮问题"
     assert nav._card.position_text == f"{expected_turn} / {total_turns}"
+
+
+def test_paginated_tail_shows_all_17_dashes_and_clicking_earlier_dash_jumps_to_turn(window, qapp):
+    """复现 17 轮会话仅加载尾部 2 轮的场景：导航条必须显示全量 17 条且支持预览与跨页跳转。"""
+    total_turns = 17
+    messages = []
+    base = datetime(2026, 11, 21, 19, 0).timestamp()
+    for index in range(total_turns):
+        ts = base + index * 60
+        messages.append(Message(role="user", content=f"第 {index + 1} 轮提问", created_at=ts))
+        messages.append(Message(role="assistant", content=f"第 {index + 1} 轮回答摘要。\n\n" * 18, created_at=ts + 8))
+
+    # 强制从最后 2 轮（记录索引 30）开始恢复尾部页，模拟截图里 17/17 仅加载最后 2 轮的状态
+    window.conversation.replace_messages(messages)
+    window.conversation_view._render_conversation(start_index=30)
+    window._set_chat_mode(True)
+    settle(qapp)
+
+    nav = window.message_navigator
+    assert nav.isVisible()
+    assert window.transcript._earlier_turn_count == 15
+    assert len(nav._entries) == 17
+    assert sum(1 for msg, _t in nav._entries if msg is not None) == 2
+
+    # 悬停未加载的第 3 轮（index=2）与最后第 17 轮（index=16）
+    hover_dash(nav, 2)
+    QTest.qWait(120)
+    settle(qapp)
+    assert nav._card.isVisible()
+    assert nav._card.prompt_text == "第 3 轮提问"
+    assert "第 3 轮回答摘要" in nav._card.summary_text
+    assert nav._card.position_text == "3 / 17"
+
+    hover_dash(nav, 16)
+    settle(qapp)
+    assert nav._card.prompt_text == "第 17 轮提问"
+    assert nav._card.position_text == "17 / 17"
+
+    # 点击未加载的第 3 轮短横线，应自动补全历史并滚动定位到第 3 轮
+    QTest.mouseClick(nav, Qt.MouseButton.LeftButton,
+                     pos=QPoint(nav.width() // 2, 2 * nav._spacing + nav._spacing // 2))
+    settle(qapp)
+    assert len(nav._entries) == 17
+    target_row = nav._entries[2][0]
+    assert target_row is not None
+    assert nav._active == 2
+    bar = window.transcript.verticalScrollBar()
+    top = target_row.mapTo(window.transcript.content, QPoint(0, 0)).y()
+    assert abs(bar.value() - max(0, min(bar.maximum(), top - 10))) <= 2
+
+
+def test_single_loaded_tail_turn_still_shows_all_17_dashes_and_jumps(window, qapp):
+    """即使尾部页仅实例化了最后 1 轮，左侧纲要条也必须显示全部 17 条且支持跳转。"""
+    total_turns = 17
+    messages = []
+    base = datetime(2026, 11, 21, 19, 30).timestamp()
+    for index in range(total_turns):
+        ts = base + index * 60
+        messages.append(Message(role="user", content=f"单尾测试问题 {index + 1}", created_at=ts))
+        repeat = 45 if index == total_turns - 1 else 10
+        messages.append(Message(role="assistant", content=f"单尾测试回答 {index + 1}。\n\n" * repeat, created_at=ts + 8))
+
+    window.conversation.replace_messages(messages)
+    window.conversation_view._render_conversation(start_index=32)
+    window._set_chat_mode(True)
+    settle(qapp)
+
+    nav = window.message_navigator
+    assert nav.isVisible()
+    assert window.transcript._earlier_turn_count == 16
+    assert sum(1 for msg, _t in nav._entries if msg is not None) == 1
+    assert len(nav._entries) == 17
+    assert nav._active == 16
+
+    # 直接点击第 1 轮（index=0），跨 16 轮跳转并验证延迟水合路径
+    QTest.mouseClick(nav, Qt.MouseButton.LeftButton,
+                     pos=QPoint(nav.width() // 2, nav._spacing // 2))
+    settle(qapp)
+    assert len(nav._entries) == 17
+    assert nav._entries[0][0] is not None
+    assert nav._active == 0
 
 
 def test_hover_card_handles_pending_streaming_sealed_deferred_and_failed_turns(window, qapp, monkeypatch):
@@ -553,8 +659,8 @@ def test_clarification_replies_are_excluded_from_navigator_entries_and_paginated
     assert nav._card.position_text == "1 / 2"
 
 
-def test_docked_overview_keeps_scrollbar_and_navigator_on_far_right(window, qapp):
-    """概览面板停靠右侧时，滚动条与消息纲要条（图二）必须在概览面板右侧、紧贴窗口右缘。"""
+def test_docked_overview_keeps_scrollbar_on_right_and_navigator_on_left(window, qapp):
+    """概览面板停靠右侧时，滚动条紧贴右缘，消息纲要条稳居左侧不与概览抢占右缘。"""
     window.resize(1360, 860)
     users = seed_turns(window, qapp, count=5)
     ctrl = window.overview_controller
@@ -567,26 +673,28 @@ def test_docked_overview_keeps_scrollbar_and_navigator_on_far_right(window, qapp
     card = ctrl.dock_frame.card
     assert nav.isVisible() and bar.isVisible()
 
+    card_left = card.mapTo(window.chat_panel, QPoint(0, 0)).x()
     card_right = card.mapTo(window.chat_panel, QPoint(card.width(), 0)).x()
+    nav_left = nav.mapTo(window.chat_panel, QPoint(0, 0)).x()
     nav_right = nav.mapTo(window.chat_panel, QPoint(nav.width(), 0)).x()
     bar_left = bar.mapTo(window.chat_panel, QPoint(0, 0)).x()
     bar_right = bar.mapTo(window.chat_panel, QPoint(bar.width(), 0)).x()
 
-    # 纲要条最长横线（NAV_DASH_ACTIVE_W=18）与滚动条把手均位于概览卡面右侧，不重合也不越界
-    from codepulse.desktop.chat.desktop_chat_navigator import NAV_DASH_ACTIVE_W
-    dash_left = nav_right - NAV_DASH_ACTIVE_W
-    assert dash_left > card_right - 8  # card host 包含 8px 投影留白，实际卡面右缘还要再左 8px
-    assert nav_right <= bar_left + bar.width() - window.transcript.HANDLE_WIDTH - window.transcript.HANDLE_RIGHT_GAP
+    from codepulse.desktop.chat.desktop_chat_navigator import NAV_RAIL_EDGE_GAP
+    assert nav_left == NAV_RAIL_EDGE_GAP
+    assert nav_right < card_left
+    assert card_right - 8 <= bar_left + bar.width() - window.transcript.HANDLE_WIDTH - window.transcript.HANDLE_RIGHT_GAP
     assert abs(bar_right - window.chat_panel.width()) <= 1
     assert bar.height() == window.transcript.height()
     assert bar.geometry().bottom() <= window.compose_group.y() + 1
 
-    # 在停靠状态下悬停、点击纲要条与滚动条均可正常联动
+    # 在停靠状态下悬停、点击纲要条与滚动条均可正常联动，卡片向右侧展开
     hover_dash(nav, 1)
     QTest.qWait(120)
     settle(qapp)
     assert nav._card.isVisible()
     assert nav._card.position_text == "2 / 5"
+    assert nav._card.x() > nav.x()
 
     QTest.mouseClick(nav, Qt.MouseButton.LeftButton,
                      pos=QPoint(nav.width() // 2, 2 * nav._spacing + nav._spacing // 2))
@@ -602,3 +710,123 @@ def test_docked_overview_keeps_scrollbar_and_navigator_on_far_right(window, qapp
     assert bar.parentWidget() is not window.chat_panel
     assert bar.isVisible()
     assert abs(bar.mapTo(window.chat_panel, QPoint(bar.width(), 0)).x() - window.chat_panel.width()) <= 1
+
+
+def test_many_turns_compress_within_stage_height_without_overflow(window, qapp):
+    """大量对话轮次下纲要条自适应压缩在可视高度内，不溢出裁切，且首尾均可精准跳转。"""
+    window.resize(1180, 620)
+    count = 160
+    messages = []
+    base = datetime(2026, 11, 21, 18, 0).timestamp()
+    for index in range(count):
+        ts = base + index * 30
+        messages.append(Message(role="user", content=f"第 {index + 1} 轮测试消息", created_at=ts))
+        messages.append(Message(role="assistant", content=f"第 {index + 1} 轮简短回复。", created_at=ts + 5))
+    window.conversation.replace_messages(messages)
+    window.conversation_view._render_conversation(start_index=0)
+    window._set_chat_mode(True)
+    settle(qapp)
+
+    nav = window.message_navigator
+    assert nav.isVisible()
+    assert len(nav._entries) == count
+    assert nav._compressed
+    assert nav.y() >= 12
+    assert nav.y() + nav.height() <= window.transcript.height() - 10
+
+    visible_indices = nav._visible_dash_indices()
+    assert len(visible_indices) < count
+    assert nav._active in visible_indices
+
+    # 悬停与点击顶部区域应定位到第 1 轮
+    top_pt = QPointF(nav.width() // 2, 2)
+    g_top = QPointF(nav.mapToGlobal(top_pt.toPoint()))
+    QApplication.sendEvent(nav, QEnterEvent(top_pt, top_pt, g_top))
+    QApplication.sendEvent(nav, QMouseEvent(QEvent.Type.MouseMove, top_pt, g_top,
+                                            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+                                            Qt.KeyboardModifier.NoModifier))
+    QTest.qWait(120)
+    settle(qapp)
+    assert nav._card.isVisible()
+    assert nav._card.position_text == f"1 / {count}"
+
+    QTest.mouseClick(nav, Qt.MouseButton.LeftButton, pos=QPoint(nav.width() // 2, 2))
+    settle(qapp)
+    assert nav._active == 0
+
+
+def test_drag_scrubbing_updates_preview_and_scroll_live(window, qapp):
+    users = seed_turns(window, qapp, count=5)
+    nav = window.message_navigator
+    nav.refresh()
+    settle(qapp)
+
+    start_pt = QPointF(nav.width() // 2, nav._spacing // 2)
+    end_pt = QPointF(nav.width() // 2, 3 * nav._spacing + nav._spacing // 2)
+    QApplication.sendEvent(nav, QMouseEvent(
+        QEvent.Type.MouseButtonPress, start_pt, QPointF(nav.mapToGlobal(start_pt.toPoint())),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    ))
+    QApplication.sendEvent(nav, QMouseEvent(
+        QEvent.Type.MouseMove, end_pt, QPointF(nav.mapToGlobal(end_pt.toPoint())),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    ))
+    settle(qapp)
+    assert nav._dragging
+    assert nav._card.isVisible()
+    assert nav._card.position_text == "4 / 5"
+    bar = window.transcript.verticalScrollBar()
+    target_top = users[3].mapTo(window.transcript.content, QPoint(0, 0)).y()
+    assert abs(bar.value() - max(0, min(bar.maximum(), target_top - 10))) <= 2
+
+    QApplication.sendEvent(nav, QMouseEvent(
+        QEvent.Type.MouseButtonRelease, end_pt, QPointF(nav.mapToGlobal(end_pt.toPoint())),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+    ))
+    settle(qapp)
+    assert not nav._dragging
+    assert not nav._card.isVisible()
+
+
+def test_wheel_over_navigator_scrolls_transcript(window, qapp):
+    seed_turns(window, qapp, count=6)
+    nav = window.message_navigator
+    bar = window.transcript.verticalScrollBar()
+    assert bar.maximum() > 100
+    middle = bar.maximum() // 2
+    bar.setValue(middle)
+    settle(qapp)
+
+    center = nav.rect().center()
+    wheel_event = QWheelEvent(
+        QPointF(center), QPointF(nav.mapToGlobal(center)),
+        QPoint(0, 0), QPoint(0, 240), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False,
+    )
+    QApplication.sendEvent(nav, wheel_event)
+    QTest.qWait(180)
+    settle(qapp)
+    assert bar.value() != middle
+
+
+def test_hover_card_stays_clear_of_conversation_column_in_wide_windows(window, qapp):
+    """桌面宽屏下悬浮卡应留在左侧空白区，不压到对话正文区域。"""
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+    seed_turns(window, qapp, count=3)
+    nav = window.message_navigator
+    body = next(m.body for m in window.transcript.messages if m.role == "assistant" and m.body is not None)
+    for win_w in (1680, 1920):
+        window.resize(win_w, 850)
+        settle(qapp)
+        nav.refresh()
+        nav.place(window.transcript.height())
+        settle(qapp)
+        hover_dash(nav, 1)
+        QTest.qWait(120)
+        settle(qapp)
+        card = nav._card
+        assert card.isVisible()
+        card_visual_right = card.x() + card.width() - POPUP_MARGIN
+        body_left = body.mapTo(window.chat_panel, QPoint(0, 0)).x()
+        assert card_visual_right <= body_left - 12

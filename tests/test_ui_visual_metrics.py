@@ -1068,3 +1068,140 @@ def test_ui_test_browser_blocks_cylinder_svg_and_passes_closed_contour_and_chart
     with _serve_local_html(chart_html) as url:
         chart_report = run_plan(url, _default_smoke_plan(), tmp_path / 'out-chart')
     assert all(c['passed'] for c in chart_report['viewports'][0]['checks'])
+
+
+def test_angular_closed_polygon_planks_emit_advisory_warning():
+    verdict = judge({
+        'contrast': 0.5, 'saturation': 0.3, 'dark_ratio': 0.0, 'bright_ratio': 0.0,
+        'luma_p5': 0.2, 'luma_p95': 0.8, 'sharpness': 0.1,
+        'vector': {
+            'has_viewbox': True, 'content_fill': 0.7, 'figure': True,
+            'primitive_count': 20, 'rendered_primitives': 20, 'in_viewbox_primitives': 20,
+            'stroke_only': 2, 'thick_stroke_only': 1, 'filled_shapes': 18,
+            'curved_paths': 4, 'angular_closed_paths': 5, 'simple_primitives': 4,
+            'unique_fills': 6, 'gradient_count': 2, 'texture_layers': 0, 'text_count': 0,
+        },
+    })
+    assert verdict['passed']
+    assert any('纯折线闭合多边形' in w for w in verdict['warnings'])
+
+
+def test_bordered_cutout_stacking_blocked_while_seamless_silhouette_passes(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    cutout_html = tmp_path / 'cutout_figure.html'
+    cutout_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<rect x="0" y="0" width="800" height="420" fill="#8ecae6"/>'
+        '<rect x="0" y="420" width="800" height="180" fill="#1d3557"/>'
+        '<path d="M230,300 Q180,280 160,310 Q190,325 235,315 Z" fill="#f7eed9" stroke="#d4c09e" stroke-width="2.5"/>'
+        '<ellipse cx="320" cy="310" rx="105" ry="70" fill="#fffaf0" stroke="#d4c09e" stroke-width="2.5"/>'
+        '<path d="M365,280 C375,230 395,210 430,205 L445,235 C425,260 410,285 395,310 Z" fill="#fffaf0" stroke="#d4c09e" stroke-width="2.5"/>'
+        '<path d="M290,275 C350,255 430,275 470,310 C420,335 330,330 290,275 Z" fill="#f8f2e4" stroke="#d4c09e" stroke-width="2.5"/>'
+        '<ellipse cx="435" cy="210" rx="46" ry="42" fill="#fffaf0" stroke="#d4c09e" stroke-width="2.5"/>'
+        '<path d="M455,195 C515,195 570,210 600,225 C550,235 495,232 455,222 Z" fill="#f4a241" stroke="#cf7f24" stroke-width="2.2"/>'
+        '<path d="M455,216 C470,265 535,280 595,228 C550,238 490,234 455,216 Z" fill="#e98a2b" stroke="#cf7f24" stroke-width="2.2"/>'
+        '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(cutout_html) as url:
+        with pytest.raises(AssertionError, match='剪纸硬盖接缝感'):
+            run_plan(url, {**_default_smoke_plan(), 'figure': True}, tmp_path / 'out-cutout')
+
+    seamless_html = tmp_path / 'seamless_figure.html'
+    seamless_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<rect x="0" y="0" width="800" height="420" fill="#8ecae6"/>'
+        '<rect x="0" y="420" width="800" height="180" fill="#1d3557"/>'
+        '<g transform="translate(260 410)"><circle r="64" fill="none" stroke="#1e293b" stroke-width="10"/>'
+        '<g stroke="#cbd5e1" stroke-width="2.5"><line x1="-58" y1="-20" x2="58" y2="20"/>'
+        '<line x1="-20" y1="-58" x2="20" y2="58"/><line x1="-58" y1="20" x2="58" y2="-20"/>'
+        '<line x1="-20" y1="58" x2="20" y2="-58"/></g></g>'
+        '<path d="M230,300 Q180,280 160,310 Q190,325 235,315 Z" fill="#f2e6cf"/>'
+        '<ellipse cx="320" cy="310" rx="105" ry="70" fill="#fffaf0"/>'
+        '<path d="M290,275 C350,255 430,275 470,310 C420,335 330,330 290,275 Z" fill="#f3e9d4"/>'
+        '<ellipse cx="425" cy="215" rx="46" ry="42" fill="#fffaf0"/>'
+        '<path d="M455,195 C515,195 570,210 600,225 C550,235 495,232 455,222 Z" fill="#f4a241"/>'
+        '<path d="M455,216 C470,265 535,280 595,228 C550,238 490,234 455,216 Z" fill="#e98a2b"/>'
+        '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(seamless_html) as url:
+        report = run_plan(url, {**_default_smoke_plan(), 'figure': True}, tmp_path / 'out-seamless')
+    vec = next(c for c in report['viewports'][0]['checks'] if c['kind'] == 'visual')['metrics']['vector']
+    assert vec['bordered_overlap_pairs'] == 0
+
+
+def test_ui_quality_surfaces_structural_metric_warnings(tmp_path):
+    from codepulse.ui_quality import UIQuality
+
+    html = tmp_path / 'pelican.html'
+    html.write_text('<!doctype html><html><body><svg viewBox="0 0 800 600"></svg><canvas></canvas></body></html>', encoding='utf-8')
+    shot = tmp_path / '1280x800.png'
+    shot.write_bytes(b'png')
+    quality = UIQuality(tmp_path)
+    quality.request('SVG绘制鹈鹕骑自行车2D动画')
+    quality.sources[str(html.resolve())] = quality._stamp(str(html.resolve()))
+    quality.changed = True
+    quality.active = True
+    quality.figure = True
+    quality.revision = 1
+    quality._record_ui_evidence({
+        'viewports': [{
+            'width': 1280,
+            'height': 800,
+            'screenshot': str(shot),
+            'screenshots': [{'name': '首屏', 'kind': 'initial', 'path': str(shot)}],
+            'checks': [{
+                'kind': 'visual',
+                'passed': True,
+                'metrics': {'contrast': 0.5},
+                'warnings': ['检测到 3 组带描边闭合形状重叠拼贴，确认主体交界处未呈现剪纸贴片接缝感'],
+            }],
+        }]
+    }, source=2)
+    reminder = quality.reminder()
+    assert 'DOM/SVG 结构预警' in reminder
+    assert '剪纸贴片接缝感' in reminder
+
+
+def test_duplicate_ids_and_mega_pipe_strokes_blocked_in_figure_mode(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    dup_html = tmp_path / 'dup_id.html'
+    dup_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<defs><linearGradient id="pouch" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" stop-color="#ffd166"/><stop offset="1" stop-color="#e38c26"/></linearGradient></defs>'
+        '<rect x="0" y="0" width="800" height="420" fill="#8ecae6"/>'
+        '<rect x="0" y="420" width="800" height="180" fill="#1d3557"/>'
+        '<path id="pouch" d="M320,240 C350,310 470,320 510,250 C440,260 360,255 320,240 Z" fill="url(#pouch)"/>'
+        '<ellipse cx="290" cy="280" rx="80" ry="50" fill="#fffaf0"/>'
+        '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(dup_html) as url:
+        with pytest.raises(AssertionError, match='重复的 DOM/SVG id'):
+            run_plan(url, {**_default_smoke_plan(), 'figure': True}, tmp_path / 'out-dup')
+
+    pipe_html = tmp_path / 'mega_pipe.html'
+    bg_items = ''.join(f'<rect x="{40 + i * 35}" y="440" width="22" height="12" fill="#e2e8f0"/>' for i in range(20))
+    pipe_html.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<svg viewBox="0 0 800 600" style="display:block;width:100vw;height:100vh">'
+        '<rect x="0" y="0" width="800" height="420" fill="#8ecae6"/>'
+        '<rect x="0" y="420" width="800" height="180" fill="#1d3557"/>'
+        + bg_items +
+        '<path d="M280,290 C285,240 315,205 350,185" fill="none" stroke="#d8c3a3" stroke-width="34" stroke-linecap="round"/>'
+        '<path d="M280,290 C285,240 315,205 350,185" fill="none" stroke="#fffaf0" stroke-width="29" stroke-linecap="round"/>'
+        '<ellipse cx="250" cy="310" rx="75" ry="55" fill="#fffaf0"/>'
+        '<ellipse cx="365" cy="180" rx="35" ry="30" fill="#fffaf0"/>'
+        '</svg></body></html>',
+        encoding='utf-8',
+    )
+    with _serve_local_html(pipe_html) as url:
+        with pytest.raises(AssertionError, match='超粗圆头空心管线'):
+            run_plan(url, {**_default_smoke_plan(), 'figure': True}, tmp_path / 'out-pipe')

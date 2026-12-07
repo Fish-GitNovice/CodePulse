@@ -397,3 +397,29 @@ def test_minimalist_table_paints_clean_header_row_and_inline_code_pills(app, pal
     assert pill_edge != canvas
     row.close()
     row.deleteLater()
+
+
+def test_table_after_fenced_code_aligns_header_cells(app):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(640)
+    row.show()
+    row.append(
+        '```python\nx = 1\n```\n\n'
+        '| 模块 | 职责 | 状态 |\n'
+        '| --- | --- | --- |\n'
+        '| `a.py` | 排版 | 已就绪 |\n'
+    )
+    row.stream.finish()
+    settle(app)
+    doc = row.body.document()
+    layout = doc.documentLayout()
+    table, = tables(doc)
+    tops = [
+        layout.blockBoundingRect(table.cellAt(0, col).firstCursorPosition().block()).top()
+        for col in range(table.columns())
+    ]
+    assert max(tops) - min(tops) <= 0.5
+    assert table.cellAt(0, 0).firstCursorPosition().block().text().strip() == '模块'
+    row.close()
+    row.deleteLater()

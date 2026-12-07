@@ -56,13 +56,19 @@ def _ink_segments(picker, band=(8, 22)):
 
 def test_workspace_picker_chevron_hugs_a_short_title(app):
     """短名称：胶囊按内容收身，箭头紧跟在文字后面，而不是钉在右边缘。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QWidget
+
     previous = theme.current()
     theme.set_theme(theme.LIGHT)
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.resize(240, 80)
     try:
-        picker = WorkspacePicker()
+        picker = WorkspacePicker(host)
         picker.set_title("3")
         picker.resize(picker.sizeHint())
-        picker.show()
+        host.show()
         app.processEvents()
         # offscreen 下 underMouse() 恒真；显式声明静止态，量到的才是纯墨迹。
         picker._hovered = False
@@ -80,6 +86,7 @@ def test_workspace_picker_chevron_hugs_a_short_title(app):
         # 箭头右侧仍留出呼吸位，没有贴边。
         assert picker.width() - chevron[1] >= 8, segments
     finally:
+        host.close()
         theme.set_theme(previous)
 
 

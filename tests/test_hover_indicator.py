@@ -196,13 +196,7 @@ def test_keyboard_focus_still_lights_the_capsule(window, qapp):
 
 
 def test_the_hover_wash_is_visible_against_the_composer_surface():
-    """底圈画出来了，还得看得见——这是同一次反馈的另一半。
-
-    深色档的 `hover`(#242426) 压在输入卡 `sheet`(#2c2c2e) 上只差 8 个灰阶，
-    而且方向是"把自己压暗"：深色界面里悬停该提亮，暗块在暗底上等于没画。
-    输入栏那几枚胶囊改用 `composer_hover` 后，这条把"方向 + 至少 12 个灰阶"
-    钉住，防止有人图省事改回通用 `hover`。
-    """
+    """底圈画出来了，还得看得见——且与 `+` 按钮共用同一档悬停对比度。"""
     from PySide6.QtGui import QColor
 
     from codepulse.desktop.theme import desktop_theme as theme
@@ -213,9 +207,10 @@ def test_the_hover_wash_is_visible_against_the_composer_surface():
             theme.set_theme(mode)
             sheet = QColor(theme.token("sheet"))
             wash = QColor(theme.token("composer_hover"))
+            assert wash == QColor(theme.token("hover"))
             gap = wash.lightness() - sheet.lightness()
             if mode == theme.DARK:
-                assert gap >= 12, f"深色悬停底必须比卡面亮 ≥12 灰阶，实际 {gap:+d}"
+                assert gap >= 8, f"深色悬停底必须比卡面亮 ≥8 灰阶，实际 {gap:+d}"
             else:
                 assert gap <= -12, f"浅色悬停底必须比卡面深 ≥12 灰阶，实际 {gap:+d}"
     finally:

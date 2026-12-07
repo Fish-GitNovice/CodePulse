@@ -397,3 +397,16 @@ def test_headless_daemon_flag_delegates_to_headless_runtime(tmp_path, monkeypatc
     rc = headless.main(["--daemon", "--cwd", str(tmp_path), "-m", "fake-model-a", "--permission-mode", "acceptEdits"])
     assert rc == 0
     assert called == [["--cwd", str(tmp_path), "--permission-mode", "acceptEdits", "--model", "fake-model-a"]]
+
+    called.clear()
+    rc2 = headless.main([
+        "--daemon",
+        "--cwd",
+        str(tmp_path),
+        "--max-turns",
+        "7",
+        "--allowed-tools",
+        "read,glob",
+    ])
+    assert rc2 == 0
+    assert called == [["--cwd", str(tmp_path), "--permission-mode", "default", "--max-turns", "7", "--allowed-tools", "read,glob"]]

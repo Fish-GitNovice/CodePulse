@@ -806,6 +806,9 @@ def test_file_menu_matches_compact_panel_edges_and_stays_inside_window(window):
 
     window.show()
     window.resize(1180, 760)
+    avail = (window.screen() or QApplication.primaryScreen()).availableGeometry()
+    if window.x() + window.width() - 1 > avail.right():
+        window.move(avail.right() - window.width() + 1, window.y())
     path = window.project / 'notes.md'
     path.write_text('# Heading\nSome content', encoding='utf-8')
     workspace = window.file_workspace

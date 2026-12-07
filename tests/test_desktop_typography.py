@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QImage, QPain
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.font_catalog import BUNDLED_FAMILY, FONT_FAMILY, LATIN_FONT_FAMILY
+from codepulse.font_catalog import BUNDLED_FAMILY, CODE_FONT_FAMILY, FONT_FAMILY, LATIN_FONT_FAMILY
 
 
 @pytest.fixture(scope="module")
@@ -20,8 +20,10 @@ def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
     families = typography.load_bundled_fonts()
     assert BUNDLED_FAMILY in families
     assert LATIN_FONT_FAMILY in families
+    assert CODE_FONT_FAMILY in families
     assert set(QFontDatabase.styles(BUNDLED_FAMILY)) >= {"Medium", "Bold"}
-    assert set(QFontDatabase.styles(LATIN_FONT_FAMILY)) >= {"Regular", "Medium", "Bold"}
+    assert set(QFontDatabase.styles(LATIN_FONT_FAMILY)) >= {"Regular", "Medium", "SemiBold", "Bold"}
+    assert set(QFontDatabase.styles(CODE_FONT_FAMILY)) >= {"Regular", "Medium", "Bold"}
     font = typography.text_font(family=BUNDLED_FAMILY)
     info = QFontInfo(font)
     assert info.family() == LATIN_FONT_FAMILY and info.styleName() == "Medium"
@@ -30,6 +32,8 @@ def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
     assert QFontInfo(font).styleName() == "Bold"
     latin_raw = QRawFont.fromFont(font)
     assert all(latin_raw.supportsCharacter(ord(character)) for character in "CodePulse0123")
+    code_font = typography.text_font(family=BUNDLED_FAMILY, mono=True)
+    assert QFontInfo(code_font).family() == CODE_FONT_FAMILY
     cjk_font = QFont(BUNDLED_FAMILY)
     cjk_font.setWeight(QFont.Weight.Medium)
     cjk_raw = QRawFont.fromFont(cjk_font)
@@ -65,7 +69,7 @@ def test_sidebar_uses_bundled_medium_without_changing_reading_fonts(qapp):
     assert typography.text_font(13).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
 
 
-def test_all_project_fonts_render_english_in_google_sans_code_and_chinese_in_bundled_cjk(qapp):
+def test_all_project_fonts_render_ui_in_inter_code_in_google_sans_code_and_chinese_in_bundled_cjk(qapp):
     from PySide6.QtGui import QTextLayout
     from codepulse.desktop.theme.desktop_ui import display_font, mono_font, navigation_font, ui_font
 
@@ -79,16 +83,19 @@ def test_all_project_fonts_render_english_in_google_sans_code_and_chinese_in_bun
 
     for font in (
         typography.text_font(14),
-        typography.text_font(14, mono=True),
         typography.control_font(14),
         typography.emphasis_font(14),
-        typography.workspace_mono_font(14),
         ui_font(14),
         display_font(20),
         navigation_font(13),
-        mono_font(12),
     ):
         assert families_for("Java Web 3.2.0", font) == {LATIN_FONT_FAMILY}
+    for font in (
+        typography.text_font(14, mono=True),
+        typography.workspace_mono_font(14),
+        mono_font(12),
+    ):
+        assert families_for("Java Web 3.2.0", font) == {CODE_FONT_FAMILY}
     for font in (
         typography.text_font(14),
         typography.control_font(14),
@@ -212,7 +219,7 @@ def test_text_renders_antialiased_outlines_at_target_pixel_ratio(qapp, ratio):
 
 def test_code_keeps_regular_monospace_and_same_rendering_strategy(qapp):
     font = typography.text_font(16, mono=True)
-    assert font.families()[0] == LATIN_FONT_FAMILY
+    assert font.families()[0] == CODE_FONT_FAMILY
     assert "Consolas" in font.families()
     assert font.fixedPitch() and font.weight() == QFont.Weight.Normal
     assert font.styleStrategy() == typography.TEXT_STRATEGY
@@ -261,6 +268,7 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
         fragment = message.body.document().find('RiskGuard').charFormat()
         assert fragment.fontFixedPitch()
         body_font = fragment.font()
+        assert body_font.families()[0] == CODE_FONT_FAMILY
         for tool_font in (title.verb_font, title.argument_font):
             assert not tool_font.fixedPitch()
             assert QFontInfo(tool_font).family() == QFontInfo(typography.text_font(size, scaled=False)).family()

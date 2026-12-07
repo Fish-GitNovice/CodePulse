@@ -4,13 +4,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse.conversation import Conversation
 from codepulse.desktop import desktop_glass
-from codepulse.desktop.shell.desktop_panels import _context_breakdown
+from codepulse.desktop.shell.desktop_panels import _context_breakdown, _context_breakdown_grouped
 from codepulse.llm import ImageBlock, Message, ThinkingBlock, ToolUseBlock
 
 
@@ -82,33 +82,38 @@ def test_complete_breakdown_covers_all_prompt_tool_and_history_layers(window, tm
     used = window.context_ring.used
     assert used > conv.units(), "无服务端锚点时，用量应计入系统提示与工具定义开销"
 
-    rows, _ = _context_breakdown(window, used, 200_000)
-    by_name = {name: (tokens, is_rem) for name, tokens, _, is_rem in rows}
+    groups, _ = _context_breakdown_grouped(window, used, 200_000)
+    by_name = {name: (tokens, is_rem, children) for name, tokens, _, is_rem, children in groups}
 
-    for required in (
-        "系统提示词",
-        "项目指令与记忆",
-        "技能目录与激活",
-        "内置工具定义",
-        "MCP 工具定义",
-        "对话消息",
-        "思考过程",
-        "工具调用与结果",
-        "附件与图片",
-        "剩余空间",
-    ):
+    for required in ("消息", "系统提示", "系统工具", "技能", "MCP 工具", "剩余空间"):
         assert required in by_name
         assert by_name[required][0] > 0, f"{required} 应为正数"
 
-    assert sum(tokens for tokens, _ in by_name.values()) == 200_000
+    assert sum(tokens for tokens, _, _ in by_name.values()) == 200_000
+    msg_children = {name: tokens for name, tokens, _ in by_name["消息"][2]}
+    for sub in ("对话消息", "思考过程", "工具调用与结果", "附件与图片"):
+        assert msg_children[sub] > 0
+    prompt_children = {name: tokens for name, tokens, _ in by_name["系统提示"][2]}
+    for sub in ("系统提示词", "项目指令与记忆"):
+        assert prompt_children[sub] > 0
 
     window.context_ring.show_popup()
     popup = window.context_ring.popup
     assert popup.isVisible()
     assert not hasattr(popup, "_cache_title")
-    assert len(popup._row_widgets) == 10
+    # 默认仅显示 6 条精简分组，不再一次铺开 10 行。
+    assert len(popup._row_widgets) == 6
+    assert all(not sub.isVisible() for sub in popup._sub_containers)
 
-    # Displayed percentages across used categories must match the header usage % and total 100.0%.
+    # 点击「消息」可就地展开其 4 条子明细，弹窗仍保持打开且不超出窗口。
+    msg_row = popup._row_widgets[0]
+    QTest.mouseClick(msg_row, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert popup.isVisible()
+    assert popup._sub_containers[0].isVisible()
+    assert len(popup._row_widgets) == 6
+
+    # Displayed percentages across top-level categories must match the header usage % and total 100.0%.
     row_pcts = []
     for row in popup._row_widgets:
         labels = row.findChildren(type(popup.usage))
@@ -148,7 +153,7 @@ def test_offloaded_tool_results_do_not_inflate_ring_or_breakdown(window):
     rows, _ = _context_breakdown(window, window.context_ring.used, 200_000)
     by_name = {name: tokens for name, tokens, _, _ in rows}
     assert sum(t for _, t, _, is_rem in rows if not is_rem) == 25_500
-    assert by_name["工具调用与结果"] < 1_000
+    assert by_name["消息"] < 1_000
 
 
 def test_anchored_session_separates_overhead_without_double_counting(window):
@@ -170,10 +175,10 @@ def test_anchored_session_separates_overhead_without_double_counting(window):
     assert sum(non_rem) + rem == 200_000
 
     by_name = {name: tokens for name, tokens, _, _ in rows}
-    assert by_name["系统提示词"] > 0
-    assert by_name["内置工具定义"] > 0
-    assert by_name["对话消息"] > 0
-    assert by_name["MCP 工具定义"] == 0
+    assert by_name["系统提示"] > 0
+    assert by_name["系统工具"] > 0
+    assert by_name["消息"] > 0
+    assert by_name["MCP 工具"] == 0
 
 
 def test_cache_block_renders_clean_without_title_and_hides_without_stats(window):
@@ -220,3 +225,26 @@ def test_refresh_caches_overhead_and_avoids_history_walk(window, monkeypatch):
     window.context_ring.refresh()
     assert calls == []
     assert getattr(window, "_context_overhead_cache", None) is cache_before
+
+
+def test_100_percent_label_never_clips_right_edge(window):
+    import math
+    from PySide6.QtGui import QFontMetricsF
+    from PySide6.QtWidgets import QLabel
+
+    window.conversation.add_user("检查 100.0% 右侧是否被固定列宽裁剪")
+    window.context_window = 200_000
+    window.cache_read_tokens = 0
+    window.last_input_tokens = 1100
+
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.show_popup()
+    assert len(ring.popup._cache_widgets) == 2
+
+    pct_lbl = ring.popup._cache_widgets[1].findChildren(QLabel)[-1]
+    assert pct_lbl.text() == "100.0%"
+    fm = QFontMetricsF(pct_lbl.font())
+    needed = max(fm.horizontalAdvance("100.0%"), fm.boundingRect("100.0%").width())
+    assert pct_lbl.width() >= math.ceil(needed) + 2
+    ring.hide_popup()

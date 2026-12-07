@@ -373,15 +373,17 @@ def test_hover_card_sits_to_the_right_of_its_row_top_aligned(qapp, popup_owner):
 
 
 def test_hover_card_previews_the_reply_and_activates_on_click(qapp, popup_owner):
-    """The card is not just information: preview first, then click to follow."""
+    """Simplified hover card omits verbose reply preview and activates the session on click."""
     popup_owner.resize(900, 500)
     card = HoverCard(popup_owner)
     spy = QSignalSpy(card.activated)
     card.show_for("继续完善侧栏", "刚刚", "CodePulse", QRect(30, 120, 180, 28),
                   preview="这次换成中性桌面工具的语言，不再靠换色和圆角冒充重设计。")
     qapp.processEvents()
-    assert not card.preview.isHidden()
-    assert card.preview.text().startswith("这次换成")
+    assert not hasattr(card, "preview")
+    assert card.title.text() == "继续完善侧栏"
+    assert card.project.text() == "CodePulse"
+    assert card.time.text() == "刚刚"
     QTest.mouseClick(card, Qt.MouseButton.LeftButton)
     qapp.processEvents()
     assert spy.count() == 1
@@ -938,18 +940,31 @@ def test_skill_panel_reports_the_smallest_card_it_can_still_use(popup_owner):
     QApplication.processEvents()
 
 
-def test_hover_card_stacks_folder_and_time_rows(qapp, popup_owner):
-    """悬停卡对齐参考设计：标题中等字重，下方依次叠放工作区行和时钟时间行。"""
+def test_hover_card_combines_project_and_time_into_single_meta_row(qapp, popup_owner):
+    """悬停卡简化为两层：标题中等字重，下方合并工作区与时间为一行元信息。"""
     popup_owner.resize(640, 420)
     theme.set_theme(theme.LIGHT)
     card = HoverCard(popup_owner)
     card.show_for("Fix Rounded Fullscreen UI", "Updated 19:24", "CodePulse", QRect(20, 40, 180, 30))
     qapp.processEvents()
     assert card.title.font().weight() == 500
-    assert card.title.geometry().bottom() < card.project_bar.geometry().top()
-    assert card.project_bar.geometry().bottom() < card.meta.geometry().top()
-    assert not card.folder.pixmap().isNull()
-    assert not card.device.pixmap().isNull()
+    assert card.title.geometry().bottom() < card.meta.geometry().top()
+    assert not card.project.isHidden()
+    assert not card.separator.isHidden()
+    assert not card.time.isHidden()
+    assert card.project.geometry().right() < card.separator.geometry().left()
+    assert card.separator.geometry().right() < card.time.geometry().left()
+
+    card.show_for("只有工作区", "", "CodePulse", QRect(20, 40, 180, 30))
+    qapp.processEvents()
+    assert not card.meta.isHidden()
+    assert not card.project.isHidden()
+    assert card.separator.isHidden()
+    assert card.time.isHidden()
+
+    card.show_for("无元信息", "", "", QRect(20, 40, 180, 30))
+    qapp.processEvents()
+    assert card.meta.isHidden()
     card.close()
 
 
@@ -1025,4 +1040,19 @@ def test_session_popup_keyboard_focus_only_lights_up_on_navigation(qapp, popup_o
     assert menu.keyboard_focus is False
     assert not any(bool(row.property("keyboardFocus")) for row in menu.rows)
     menu.close()
+
+
+def test_white_popup_clamps_to_screen_when_positioned_outside(qapp, popup_owner):
+    """任何 WhitePopup 子类即使被定位到屏幕边缘外，显示时也会被夹回可用屏幕内。"""
+    from codepulse.desktop.theme.desktop_popup import WhitePopup
+
+    popup = WhitePopup(popup_owner)
+    popup.setFixedSize(180, 120)
+    area = qapp.primaryScreen().availableGeometry()
+    popup.move(area.right() + 50, area.bottom() + 50)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    qapp.processEvents()
+    assert area.contains(popup.frameGeometry())
+    popup.close()
 

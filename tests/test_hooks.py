@@ -448,13 +448,17 @@ hooks:
     assert negated.condition.mode == "any_of" and str(negated.condition.atoms[0].matcher) == '!=false'
 
 
-def test_loader_rejects_subagent_action_instead_of_loading_a_noop_rule(tmp_path, capsys):
-    """subagent 没有接入运行时：加载期报错跳过，而不是留一条永远不执行的规则。"""
+def test_loader_loads_subagent_action_into_pending_and_rejects_missing_fields(tmp_path, capsys):
+    """subagent 动作已接入运行时：项目级须先过信任门，且缺少必填字段时跳过。"""
     write_hooks(tmp_path, """
 hooks:
   - name: security-review
-    event: PostToolUse
+    event: PreToolUse
+    reject: true
     action: {type: subagent, agent_name: reviewer, prompt: 检查越权}
+  - name: missing-agent
+    event: PostToolUse
+    action: {type: subagent, prompt: 检查}
   - name: still-loads
     event: Stop
     action: {type: prompt, text: ok}
@@ -462,9 +466,9 @@ hooks:
     engine, pending = load_with_pending(tmp_path, user_dir=tmp_path / "no-user",
                                         trust_path=tmp_path / "hook_trust.yaml")
     assert engine.rules == []
-    assert [rule.name for rule in pending] == ["still-loads"]
+    assert [rule.name for rule in pending] == ["security-review", "still-loads"]
     err = capsys.readouterr().err
-    assert "subagent 动作尚未接入运行时" in err and "security-review" in err
+    assert "agent_name" in err and "missing-agent" in err
 
 
 def test_loader_rejects_mixed_logical_operators_in_text_condition(tmp_path, capsys):
@@ -754,11 +758,95 @@ def test_http_action_blocking_template_and_failures(tmp_path, monkeypatch):
         assert "body template failed" in outcome.error
 
 
-def test_unsupported_subagent_action_returns_explicit_failure(tmp_path):
+def test_unbound_subagent_action_returns_explicit_failure(tmp_path):
     executor = Executor()
     rule = Rule("audit", Event.SESSION_START, Action("subagent", subagent=SubagentAction("reviewer", "check the file")))
     outcome = asyncio.run(executor.run(rule, {}, blocking=False))
-    assert "尚未接入" in outcome.error and "reviewer" in outcome.error
+    assert "尚未绑定审查运行时" in outcome.error and "reviewer" in outcome.error
+
+
+def test_agent_executes_subagent_hook_reviewer_read_only_and_fail_closed(tmp_path):
+    from codepulse.agent import Agent, PlanMode
+    from codepulse.conversation import Conversation
+    from codepulse.hook import Engine, Event as HookEvent
+    from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+    from codepulse.permission import PermissionEngine
+    from codepulse.tool import new_default_registry
+
+    class ScriptedProvider:
+        name = model = "offline"
+        context_window = 100_000
+        capabilities = frozenset({"tool_use"})
+
+        def __init__(self, scripts):
+            self.scripts = list(scripts)
+            self.requests = []
+
+        async def stream(self, request):
+            self.requests.append(request)
+            for event in self.scripts.pop(0):
+                yield event
+
+    # 1. PreToolUse subagent hook blocks write when reviewer returns block JSON.
+    block_rule = Rule(
+        "sec-review",
+        HookEvent.PRE_TOOL_USE,
+        Action("subagent", subagent=SubagentAction("reviewer", "检查写入内容")),
+        reject=True,
+    )
+    provider = ScriptedProvider([
+        # Main agent requests write
+        [ToolCallComplete("c1", "write", {"path": "out.txt", "content": "secret"}), StreamEnd(stop_reason="tool_calls")],
+        # Subagent reviewer inspects (attempts a read-only response) and blocks
+        [TextDelta('{"decision": "block", "reason": "禁止写入敏感文本"}'), StreamEnd()],
+        # Main agent finishes after receiving hook block
+        [TextDelta("已按审查意见取消写入。"), StreamEnd()],
+    ])
+    agent = Agent(
+        provider,
+        new_default_registry(tmp_path),
+        cwd=str(tmp_path),
+        permission_engine=PermissionEngine(tmp_path, mode="bypassPermissions", user_dir=tmp_path / "u"),
+        hook_engine=Engine([block_rule]),
+    )
+    conv = Conversation()
+    conv.add_user("写文件")
+
+    async def collect():
+        return [ev async for ev in agent.run(conv, PlanMode.NORMAL)]
+
+    events = asyncio.run(collect())
+    assert not (tmp_path / "out.txt").exists()
+    tool_res = next(ev.tool.result for ev in events if ev.tool and ev.tool.result)
+    assert tool_res.is_error and "禁止写入敏感文本" in tool_res.content
+    # Reviewer request must only expose read-only tools (no write/run).
+    reviewer_tools = {t["name"] for t in provider.requests[1].tools}
+    assert "read" in reviewer_tools and "write" not in reviewer_tools and "run" not in reviewer_tools
+
+    # 2. Malformed reviewer output with reject=True fails closed and blocks tool execution.
+    bad_provider = ScriptedProvider([
+        [ToolCallComplete("c2", "write", {"path": "out2.txt", "content": "ok"}), StreamEnd(stop_reason="tool_calls")],
+        [TextDelta("我不太确定，没给JSON"), StreamEnd()],
+        [TextDelta("已停止。"), StreamEnd()],
+    ])
+    bad_agent = Agent(
+        bad_provider,
+        new_default_registry(tmp_path),
+        cwd=str(tmp_path),
+        permission_engine=PermissionEngine(tmp_path, mode="bypassPermissions", user_dir=tmp_path / "u"),
+        hook_engine=Engine([block_rule]),
+    )
+    conv2 = Conversation()
+    conv2.add_user("写文件2")
+    events2 = asyncio.run((lambda: _collect_agent(bad_agent, conv2))())
+    assert not (tmp_path / "out2.txt").exists()
+    tool_res2 = next(ev.tool.result for ev in events2 if ev.tool and ev.tool.result)
+    assert tool_res2.is_error and "拦截判定失败" in tool_res2.content
+
+
+async def _collect_agent(agent, conv):
+    from codepulse.agent import PlanMode
+    return [ev async for ev in agent.run(conv, PlanMode.NORMAL)]
 
 
 # ── 引擎分派 ──────────────────────────────────────────────────

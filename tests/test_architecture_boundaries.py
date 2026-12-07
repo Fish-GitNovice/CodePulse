@@ -34,24 +34,26 @@ NON_DESKTOP_ROOT_MODULES = (
     "cli.py",
     "config.py",
     "conversation.py",
+    "headless.py",
     "preferences.py",
     "runtime_services.py",
     "sessions.py",
     "sessions_codec.py",
+    "terminal_text.py",
     "tool_catalog.py",
 )
 
 
-def _imports_desktop(path: Path) -> list[str]:
+def _imports_module(path: Path, prefix: str) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     offenders: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module == "codepulse.desktop" or node.module.startswith("codepulse.desktop."):
+            if node.module == prefix or node.module.startswith(prefix + "."):
                 offenders.append(f"{path.relative_to(PACKAGE)}:{node.lineno} -> {node.module}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "codepulse.desktop" or alias.name.startswith("codepulse.desktop."):
+                if alias.name == prefix or alias.name.startswith(prefix + "."):
                     offenders.append(f"{path.relative_to(PACKAGE)}:{node.lineno} -> {alias.name}")
     return offenders
 
@@ -60,12 +62,28 @@ def test_core_and_tui_do_not_import_desktop() -> None:
     offenders: list[str] = []
     for pkg in NON_DESKTOP_PACKAGES:
         for file in sorted((PACKAGE / pkg).rglob("*.py")):
-            offenders.extend(_imports_desktop(file))
+            offenders.extend(_imports_module(file, "codepulse.desktop"))
     for name in NON_DESKTOP_ROOT_MODULES:
         file = PACKAGE / name
         if file.exists():
-            offenders.extend(_imports_desktop(file))
+            offenders.extend(_imports_module(file, "codepulse.desktop"))
     assert not offenders, f"Core/TUI modules must not depend on codepulse.desktop: {offenders}"
+
+
+def test_core_packages_and_headless_do_not_import_tui() -> None:
+    offenders: list[str] = []
+    for pkg in NON_DESKTOP_PACKAGES:
+        if pkg == "tui":
+            continue
+        for file in sorted((PACKAGE / pkg).rglob("*.py")):
+            offenders.extend(_imports_module(file, "codepulse.tui"))
+    for name in NON_DESKTOP_ROOT_MODULES:
+        if name == "cli.py":
+            continue
+        file = PACKAGE / name
+        if file.exists():
+            offenders.extend(_imports_module(file, "codepulse.tui"))
+    assert not offenders, f"Core/headless modules must not depend on codepulse.tui: {offenders}"
 
 
 def test_glass_does_not_import_desktop_feature_groups() -> None:
@@ -108,11 +126,9 @@ def test_check_types_fails_loudly_when_mypy_is_missing(monkeypatch) -> None:
 
 def test_desktop_only_imports_agent_through_contracts() -> None:
     desktop_root = PACKAGE / "desktop"
-    # desktop_loop.py constructs the live Agent bridge; desktop_panels.py is excluded
-    # temporarily until its pending UI refactor migrates ToolLoading to contracts.
+    # desktop_loop.py constructs the live Agent bridge.
     allowed_bridge_exceptions = {
         Path("shell/desktop_loop.py"),
-        Path("shell/desktop_panels.py"),
     }
     offenders: list[str] = []
     for file in sorted(desktop_root.rglob("*.py")):

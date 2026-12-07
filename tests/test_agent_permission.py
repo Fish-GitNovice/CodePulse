@@ -160,3 +160,45 @@ def test_cancel_streamed_text_persists_recoverable_partial_reply(tmp_path):
         _, restored = load_session(str(tmp_path), "partial-stop")
         assert restored.history[-1].turn_status == "cancelled"
     asyncio.run(check())
+
+
+def test_agent_options_and_runtime_configure_agent_and_keep_open_preview_builtin(tmp_path):
+    from queue import Queue
+    from codepulse.agent import AgentOptions, AgentRuntime
+    from codepulse.tool.preview import OpenPreview
+
+    registry = new_default_registry(tmp_path)
+    registry.register(OpenPreview(tmp_path, Queue(), sandbox=registry.sandbox))
+    engine = PermissionEngine(tmp_path, mode="default", user_dir=tmp_path / "user", sandbox=registry.sandbox)
+
+    async def prompt(_req):
+        return "deny"
+
+    agent = Agent(
+        Provider([]),
+        registry,
+        options=AgentOptions(
+            cwd=str(tmp_path),
+            max_iterations=7,
+            origin="definition",
+            dont_ask=True,
+            allowed_tools=["read", "open_preview"],
+            denied_tools=["write"],
+            tool_loading="full",
+        ),
+        runtime=AgentRuntime(
+            permission_engine=engine,
+            permission_prompt=prompt,
+        ),
+    )
+
+    assert agent.max_iterations == 7
+    assert agent.origin == "definition"
+    assert agent.dont_ask is True
+    assert agent.allowed_tools == ["read", "open_preview"]
+    assert agent.denied_tools == frozenset({"write"})
+    assert agent.tool_loading == "full"
+    assert agent.permission_engine is engine
+    assert agent.permission_prompt is prompt
+    assert "open_preview" not in engine.skill_tools
+    assert engine.check("open_preview", {"url": "http://localhost:5173"}).code == "automation_confirmation"

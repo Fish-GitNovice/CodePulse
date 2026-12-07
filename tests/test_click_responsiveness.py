@@ -23,7 +23,6 @@ def test_large_model_picker_uses_visible_rows_and_keeps_keyboard_selection(windo
     selector.setCurrentIndex(900)
     selector.showPopup()
     root = selector.popup
-    root.open_choices(root.rows[0])
     page = root.choice_page
     assert page.view is not None and page.model.rowCount() == 1000
     assert len(page.findChildren(QPushButton)) == 0
@@ -33,15 +32,15 @@ def test_large_model_picker_uses_visible_rows_and_keeps_keyboard_selection(windo
     QTest.keyClick(page.view, Qt.Key.Key_Down)
     assert page.view.currentIndex().row() == 0
     QTest.keyClick(page.view, Qt.Key.Key_Escape)
-    assert root.choice_page is None and root.isVisible()
-    root.open_choices(root.rows[0])
-    page = root.choice_page
+    assert selector.popup is None and not root.isVisible()
+    QTest.qWait(40)
+    selector.showPopup()
+    page = selector.popup.choice_page
     QTest.keyClick(page.view, Qt.Key.Key_End)
     QTest.keyClick(page.view, Qt.Key.Key_Return)
     assert selector.currentIndex() == 999 and selector.popup is None
     QTest.qWait(40)
     selector.showPopup()
-    selector.popup.open_choices(selector.popup.rows[0])
     page = selector.popup.choice_page
     QApplication.processEvents()
     first = page.model.index(0, 0)

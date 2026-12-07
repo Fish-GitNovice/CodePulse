@@ -99,12 +99,28 @@ def test_windows_restricted_token_strips_privileges_and_runs_dev_tools(tmp_path,
     monkeypatch.delenv(os_sandbox.OS_SANDBOX_ENV, raising=False)
     assert os_sandbox.restricted_token_enabled() is True
 
+    bundle = os_sandbox.create_restricted_token()
+    assert bundle is not None, "create_restricted_token must not silently return None on Windows"
+    bundle[1].CloseHandle(bundle[0])
+
+    # Prove run_process uses spawn_restricted_windows directly without falling back.
+    loop_cls = asyncio.ProactorEventLoop if hasattr(asyncio, "ProactorEventLoop") else None
+    if loop_cls is not None:
+        def _forbid(*_a, **_kw):
+            raise AssertionError("fell back to unrestricted asyncio subprocess")
+        monkeypatch.setattr(loop_cls, "subprocess_exec", _forbid)
+        monkeypatch.setattr(loop_cls, "subprocess_shell", _forbid)
+
     priv = asyncio.run(run_process(argv=["whoami", "/priv"], cwd=str(tmp_path), timeout=5.0, output_limit=8192))
     assert priv.exit_code == 0
     out_text = priv.stdout.decode("utf-8", errors="replace")
     assert "SeChangeNotifyPrivilege" in out_text
     assert "SeDebugPrivilege" not in out_text
     assert "SeImpersonatePrivilege" not in out_text
+
+    cmd_res = asyncio.run(run_process(command="echo restricted_cmd", cwd=str(tmp_path), timeout=5.0, output_limit=4096))
+    assert cmd_res.exit_code == 0
+    assert "restricted_cmd" in cmd_res.stdout.decode("utf-8", errors="replace")
 
     py_res = asyncio.run(
         run_process(

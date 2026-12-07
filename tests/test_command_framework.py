@@ -272,3 +272,11 @@ def test_completion_scrolling_filtering_and_boundaries():
     # 这里改成直接断言真实索引，避免再给死代码养一条测试。
     assert reg.lookup(parse("/Help")[0]).name == "help"
     assert reg.lookup(parse("/history")[0]).name == "resume"
+
+
+def test_tui_and_desktop_share_one_command_dispatcher():
+    from codepulse.command import dispatch
+    from codepulse.desktop.chat.desktop_commands import dispatch as desktop_dispatch
+
+    assert dispatch_slash is dispatch
+    assert desktop_dispatch is dispatch

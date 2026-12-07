@@ -127,7 +127,7 @@ def test_reading_previous_message_does_not_jump_when_reply_grows(rows, app):
     row = rows(scroll=True)
     view = row._scroll_view
     view.start_activity(time.monotonic())
-    row.append('已有正文。'*300)
+    row.append('已有正文。'*600)
     row.stream.flush()
     settle(app)
     bar = view.verticalScrollBar()
@@ -140,6 +140,7 @@ def test_reading_previous_message_does_not_jump_when_reply_grows(rows, app):
     assert not view.follow_bottom
     assert abs(bar.value()-before) <= 1
     anchor = view._reading_anchor()
+    assert anchor[0] is row.body
     row.stream.tool(ToolEvent('reading-tool', 'read', {'path': 'a'}, ToolPhase.START))
     row.stream.flush()
     settle(app)

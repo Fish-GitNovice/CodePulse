@@ -417,3 +417,35 @@ def test_windows_cmd_rejects_multiline_command_while_powershell_runs(tmp_path):
     assert not ok.is_error
     stdout = json.loads(ok.content)['stdout']
     assert 'line1' in stdout and 'line2' in stdout
+
+
+def test_base_tool_validates_number_and_union_schema_types(tmp_path):
+    from codepulse.tool.base import BaseTool, Result
+
+    class MixedTool(BaseTool):
+        name = 'mixed_schema'
+        description = 'test number and union schema types'
+        parameters = {
+            'type': 'object',
+            'properties': {
+                'ratio': {'type': 'number', 'minimum': 0.0, 'maximum': 1.0},
+                'target': {'type': ['string', 'integer']},
+            },
+            'required': ['ratio', 'target'],
+        }
+
+        async def _execute(self, args):
+            return Result(content=f"{args['ratio']}:{args['target']}")
+
+    tool = MixedTool(tmp_path)
+    ok_float = asyncio.run(tool.execute({'ratio': 0.5, 'target': 42}))
+    assert not ok_float.is_error and ok_float.content == '0.5:42'
+    ok_int_as_number = asyncio.run(tool.execute({'ratio': 1, 'target': 'abc'}))
+    assert not ok_int_as_number.is_error and ok_int_as_number.content == '1:abc'
+
+    bad_bool = asyncio.run(tool.execute({'ratio': True, 'target': 'abc'}))
+    assert bad_bool.is_error and bad_bool.code == 'invalid_arguments'
+    bad_range = asyncio.run(tool.execute({'ratio': 1.5, 'target': 'abc'}))
+    assert bad_range.is_error and bad_range.code == 'invalid_arguments'
+    bad_union = asyncio.run(tool.execute({'ratio': 0.5, 'target': ['bad']}))
+    assert bad_union.is_error and bad_union.code == 'invalid_arguments'

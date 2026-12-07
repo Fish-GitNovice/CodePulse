@@ -16,8 +16,8 @@ from codepulse.tool import Result
 from test_message_content_layout import qapp, window, settle  # noqa: F401
 
 
-def test_busy_topbar_tick_does_not_repaint_window_or_shell_with_wallpaper(window, qapp, monkeypatch):
-    """Busy top-bar flow ticks must stay local to TopBar and reuse cached wallpaper backdrop."""
+def test_busy_topbar_does_not_repaint_window_or_shell_with_wallpaper(window, qapp, monkeypatch):
+    """Busy top-bar must not run shimmer ticks or repaint TopBar/window/shell during turns."""
     pixmap = QPixmap(1350, 850)
     pixmap.fill(QColor("#2c3e50"))
     window._background_pixmap = pixmap
@@ -30,10 +30,12 @@ def test_busy_topbar_tick_does_not_repaint_window_or_shell_with_wallpaper(window
 
     window_paints = 0
     shell_paints = 0
+    topbar_paints = 0
     backdrop_renders = 0
 
     orig_window_paint = type(window).paintEvent
     orig_shell_paint = MainPanelShell.paintEvent
+    orig_topbar_paint = type(window.topbar).paintEvent
     orig_backdrop = type(window.topbar)._paint_header_backdrop
 
     def count_window_paint(self, event):
@@ -46,6 +48,11 @@ def test_busy_topbar_tick_does_not_repaint_window_or_shell_with_wallpaper(window
         shell_paints += 1
         return orig_shell_paint(self, event)
 
+    def count_topbar_paint(self, event):
+        nonlocal topbar_paints
+        topbar_paints += 1
+        return orig_topbar_paint(self, event)
+
     def count_backdrop(self, *args, **kwargs):
         nonlocal backdrop_renders
         backdrop_renders += 1
@@ -53,6 +60,7 @@ def test_busy_topbar_tick_does_not_repaint_window_or_shell_with_wallpaper(window
 
     monkeypatch.setattr(type(window), "paintEvent", count_window_paint)
     monkeypatch.setattr(MainPanelShell, "paintEvent", count_shell_paint)
+    monkeypatch.setattr(type(window.topbar), "paintEvent", count_topbar_paint)
     monkeypatch.setattr(type(window.topbar), "_paint_header_backdrop", count_backdrop)
 
     try:
@@ -61,9 +69,10 @@ def test_busy_topbar_tick_does_not_repaint_window_or_shell_with_wallpaper(window
         window.busy = False
         settle(qapp)
 
-    assert window_paints == 0, f"TopBar busy ticks repainted SilverDesktopApp {window_paints}x"
-    assert shell_paints == 0, f"TopBar busy ticks repainted MainPanelShell {shell_paints}x"
-    assert backdrop_renders == 0, f"TopBar busy ticks rebuilt wallpaper backdrop {backdrop_renders}x"
+    assert topbar_paints == 0, f"TopBar repainted {topbar_paints}x during idle busy state"
+    assert window_paints == 0, f"TopBar busy state repainted SilverDesktopApp {window_paints}x"
+    assert shell_paints == 0, f"TopBar busy state repainted MainPanelShell {shell_paints}x"
+    assert backdrop_renders == 0, f"TopBar busy state rebuilt wallpaper backdrop {backdrop_renders}x"
 
 
 def test_pulsing_tool_glyphs_share_one_ticker(qapp):

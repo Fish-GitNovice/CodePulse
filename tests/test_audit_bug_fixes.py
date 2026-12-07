@@ -812,6 +812,7 @@ def test_skill_and_connector_rows_handle_both_navigation_and_activation_keys(qap
 
 def test_prewarm_web_engine_keeps_profile_alive_across_gc(qapp):
     import gc
+    from PySide6.QtCore import QEvent
     from codepulse.desktop.workspace import desktop_workspace_browser as browser
 
     browser.discard_prewarmed_view()
@@ -826,11 +827,222 @@ def test_prewarm_web_engine_keeps_profile_alive_across_gc(qapp):
     assert profile is not None
     host = QWidget()
     view.setParent(host)
-    profile.setParent(host)
+    if hasattr(view, "_owned_profile"):
+        del view._owned_profile
+    gc.collect()
     assert view.page().profile() is profile
+    view.close()
     host.close()
     host.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
+
+
+def test_text_context_popup_supports_return_activation_and_preserves_owner_focus(qapp):
+    from codepulse.glass.editors import TextContextPopup
+
+    editor = PromptEdit()
+    editor.resize(260, 80)
+    editor.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    editor.show()
+    called = []
+    popup = TextContextPopup(editor, [("复制", "Ctrl+C", lambda: called.append("copy"), True)])
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    assert popup.trigger is None
+    popup.show()
+    qapp.processEvents()
+    popup.rows[0].setFocus()
+    QTest.keyClick(popup.rows[0], Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert called == ["copy"]
+    editor.close()
+
+
+def test_chat_browser_shift_drag_over_link_and_table_paint_cache_hit(qapp):
+    from PySide6.QtGui import QTextCursor
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    row = ChatMessage("assistant", "")
+    row.append("打开 https://example.com/path/to/page 查看后面的文字。\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n")
+    row.stream.finish()
+    row.set_width(520)
+    row.resize(520, 240)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+        br = row.body
+        doc = br.document()
+        p_start = QTextCursor(doc)
+        p_start.setPosition(0)
+        br.setTextCursor(p_start)
+        link_pos = doc.toPlainText().index("example.com")
+        c_link = QTextCursor(doc)
+        c_link.setPosition(link_pos)
+        pt_link = br.cursorRect(c_link).center()
+        end_pos = doc.toPlainText().index("文字") + 2
+        c_end = QTextCursor(doc)
+        c_end.setPosition(end_pos)
+        pt_end = br.cursorRect(c_end).center()
+
+        QTest.mousePress(br.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pt_link)
+        QTest.mouseMove(br.viewport(), pt_end)
+        QTest.mouseRelease(br.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pt_end)
+        qapp.processEvents()
+        assert "查看后面的文字" in br.textCursor().selectedText()
+
+        c_clear = QTextCursor(doc)
+        c_clear.clearSelection()
+        br.setTextCursor(c_clear)
+        qapp.processEvents()
+        first = br._cached_browser_pixmap()
+        second = br._cached_browser_pixmap()
+        assert first is not None and second is first
+    finally:
+        row.close()
+
+
+def test_summary_card_rehydration_keeps_body_above_summary_and_finishes_activity_cards(qapp):
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    row = ChatMessage("assistant", "")
+    row.append("这是正文内容，不应跑到编辑总结卡下面。")
+    row.stream.finish()
+    row.add_change_summary([("foo.py", 3, 1)])
+    row.set_width(520)
+    row.resize(520, 220)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+        assert row.dehydrate() is True
+        row.ensure_hydrated()
+        body_idx = row.column_layout.indexOf(row.body)
+        card_idx = row.column_layout.indexOf(row.summary_card)
+        assert 0 <= body_idx < card_idx
+
+        panel = row.add_activity()
+        panel.seal_run("第一段过程说明较长会被部分截断", preview_limit=6)
+        assert panel._runs[0]["button"] is not None
+        assert not panel._runs[0]["button"].isHidden()
+
+        panel._render_tool_event(ToolEvent(tool_id="run-1", name="run", phase=ToolPhase.START, arguments={"command": "echo hi"}))
+        rec = panel.records["run-1"]
+        rec.user_toggled = True
+        rec.toggle.setChecked(True)
+        panel.finish(stopped=True)
+        assert "等待执行结果…" not in rec._card_output
+        assert "已停止" in rec._card_output
+    finally:
+        row.close()
+
+
+def test_transcript_small_upward_touchpad_wheel_clears_follow_bottom(qapp):
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QWheelEvent
+    from codepulse.desktop.chat.desktop_transcript import ChatTranscript
+
+    transcript = ChatTranscript()
+    transcript.resize(540, 260)
+    for i in range(8):
+        m = transcript.start_message("assistant", f"第 {i} 条较长的测试消息。\n" * 4)
+        m.stream.finish()
+    transcript.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        transcript.show()
+        qapp.processEvents()
+        bar = transcript.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        transcript.follow_bottom = True
+        event = QWheelEvent(
+            QPointF(100, 100),
+            QPointF(100, 100),
+            QPoint(0, 8),
+            QPoint(0, 8),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        transcript.wheelEvent(event)
+        qapp.processEvents()
+        assert transcript.follow_bottom is False
+    finally:
+        transcript.close()
+
+
+def test_turn_summary_card_wraps_actions_cleanly_without_clipping_at_narrow_widths(qapp):
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    msg = ChatMessage("assistant", "完成变更")
+    msg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    msg.show()
+    card = msg.add_change_summary([("src/a.py", 124, 18), ("src/b.py", 10, 2)])
+    changed_events = []
+    card.changed.connect(lambda: changed_events.append(card.height()))
+    try:
+        msg.set_width(600)
+        qapp.processEvents()
+        wide_h = card.height()
+        assert wide_h >= card.minimumSizeHint().height()
+        assert card.diff_button.mapTo(card, card.diff_button.rect().topRight()).x() + 1 <= card.width()
+
+        msg.set_width(300)
+        qapp.processEvents()
+        assert changed_events
+        assert card._compact_rows is True
+        assert card.height() > wide_h
+        assert card.height() >= card.minimumSizeHint().height()
+        diff_right = card.diff_button.mapTo(card, card.diff_button.rect().topRight()).x() + 1
+        undo_top = card.undo_button.mapTo(card, card.undo_button.rect().topLeft()).y()
+        assert diff_right <= card.width()
+        assert undo_top >= card.heading.geometry().bottom()
+    finally:
+        msg.close()
+        msg.deleteLater()
+
+
+def test_activity_width_does_not_materialize_collapsed_history_records(qapp):
+    from codepulse.agent.contracts import ToolEvent, ToolPhase
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    msg = ChatMessage("assistant", "")
+    msg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    msg.stream.begin_history()
+    msg.stream.tool(ToolEvent("t-1", "read_file", {"path": "a.py"}, ToolPhase.REQUESTED), immediate=True)
+    msg.stream.tool(ToolEvent("t-1", "read_file", {"path": "a.py"}, ToolPhase.END, None, "ok"), immediate=True)
+    msg.stream.text("已读取文件。")
+    msg.stream.replaying_history = False
+    msg.stream.flush()
+    msg.activity.finish(elapsed_seconds=5)
+    msg.show()
+    qapp.processEvents()
+    try:
+        assert msg.activity is not None
+        assert msg.activity._deferred_stream is msg.stream
+        assert len(msg.activity._records) == 0
+        width = msg._activity_width()
+        assert width > 0
+        assert len(msg.activity._records) == 0
+    finally:
+        msg.close()
+        msg.deleteLater()
+
+
+def test_compact_chat_vertical_rhythm_bounds():
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    assert typography.CHAT_LINE_HEIGHT_RATIO <= 1.45
+    assert typography.CHAT_PARAGRAPH_GAP_RATIO <= 0.65
+    assert typography.CHAT_LIST_ITEM_GAP_RATIO <= 0.35
+    assert (
+        typography.CHAT_HEADING_SUB_LIFT_RATIO
+        > typography.CHAT_PARAGRAPH_GAP_RATIO
+        > typography.CHAT_LIST_ITEM_GAP_RATIO
+        > typography.CHAT_HEADING_DROP_RATIO
+    )
+    assert typography.CHAT_LIST_ITEM_GAP_RATIO > typography.CHAT_NESTED_LIST_GAP_RATIO
 
 
 

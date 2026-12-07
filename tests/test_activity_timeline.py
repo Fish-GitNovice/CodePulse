@@ -674,3 +674,119 @@ def test_discovery_timeout_folds_into_aggregate_row(row, app):
     app.processEvents()
     assert activity.records['f1']._aggregated and activity.records['f1'].isHidden()
     assert activity.activities_toggle.text() == '已读取文件，另有 1 项未成功'
+
+
+def test_read_row_shortens_absolute_path_and_shows_scope(row, app):
+    """绝对路径的 read 行只显示文件名与范围，完整路径留在悬停提示。"""
+    full_path = r'C:\Users\admin\.codepulse\users\0db0f9\chats\island-house.html'
+    row.add_activity(time.monotonic())
+    row.stream.tool(
+        ToolEvent('r1', 'read', {'path': full_path, 'offset': 292, 'limit': 48}, ToolPhase.END, Result('292\t<div>')),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent('r2', 'read', {'path': 'src/app.py', 'outline': True}, ToolPhase.END, Result('outline')),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent('r3', 'read', {'path': 'data.csv', 'count_rows': True}, ToolPhase.END, Result('42')),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent('r4', 'read', {'path': 'data2.csv', 'stat': 'max', 'column': 'price'}, ToolPhase.END, Result('99')),
+        immediate=True,
+    )
+    activity = row.activity
+    r1, r2, r3, r4 = (activity.records[k] for k in ('r1', 'r2', 'r3', 'r4'))
+    assert r1.toggle.verb == '已读取'
+    assert r1.toggle.arguments == 'island-house.html · L292–339'
+    assert r1.toggle.toolTip() == full_path
+    assert r2.toggle.arguments == 'src/app.py · 结构大纲'
+    assert not r2.toggle.toolTip()
+    assert r3.toggle.arguments == 'data.csv · 行数统计'
+    assert r4.toggle.arguments == 'data2.csv · price (max)'
+
+
+def test_consecutive_same_file_reads_group_and_expand_cleanly(row, app):
+    """同一文件的连续多次分段读取折叠为一行，中间夹了思考或其它操作时分开分组，点击可展开预览。"""
+    from codepulse.desktop.chat.desktop_activity import ReadGroupRow
+
+    full_path = r'C:\Users\admin\.codepulse\users\0db0f9\chats\island-house.html'
+    row.add_activity(time.monotonic())
+    for idx, (offset, limit) in enumerate([(292, 48), (1538, 22), (835, 24), (1820, 100)]):
+        row.stream.tool(
+            ToolEvent(f'a{idx}', 'read', {'path': full_path, 'offset': offset, 'limit': limit},
+                      ToolPhase.START if idx == 3 else ToolPhase.END,
+                      None if idx == 3 else Result(f'{offset}\tline')),
+            immediate=True,
+        )
+    activity = row.activity
+    assert len(activity._read_groups) == 1
+    group1 = activity._read_groups['a0']
+    assert isinstance(group1, ReadGroupRow)
+    assert group1.toggle.verb == '正在读取'
+    assert group1.toggle.arguments == 'island-house.html · 4 个片段（L292–339 等）'
+    assert full_path in group1.toggle.toolTip()
+    assert 'L1538–1559' in group1.toggle.toolTip()
+    assert all(activity.records[f'a{i}'].isHidden() for i in range(4))
+
+    row.stream.tool(
+        ToolEvent('a3', 'read', {'path': full_path, 'offset': 1820, 'limit': 100},
+                  ToolPhase.END, Result('1820\tdone')),
+        immediate=True,
+    )
+    assert group1.toggle.verb == '已读取'
+
+    # 思考或编辑后的新一轮同文件读取独立成第二组，不会跨段落合并。
+    row.stream.feed([{'t': 'thought.delta', 'itemId': 't1', 'text': '核对行号。'}])
+    row.stream.flush()
+    row.stream.tool(
+        ToolEvent('b0', 'read', {'path': full_path, 'offset': 521, 'limit': 18},
+                  ToolPhase.END, Result('521\tline')),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent('b1', 'read', {'path': full_path, 'offset': 844, 'limit': 10}, ToolPhase.START),
+        immediate=True,
+    )
+    assert set(activity._read_groups) == {'a0', 'b0'}
+
+    # 若同组最后一条随后失败且只剩一条有效读取，分组自动撤回并恢复单行展示。
+    row.stream.tool(
+        ToolEvent('b1', 'read', {'path': full_path, 'offset': 844, 'limit': 10},
+                  ToolPhase.END, Result('文件不存在', True, 'file_not_found'), 'failed'),
+        immediate=True,
+    )
+    assert 'b0' not in activity._read_groups
+    assert not activity.records['b0'].isHidden()
+    assert activity.records['b0'].layout().contentsMargins().left() == 0
+
+    for idx, (offset, limit) in enumerate([(1036, 12), (1104, 16)]):
+        row.stream.tool(
+            ToolEvent(f'c{idx}', 'read', {'path': full_path, 'offset': offset, 'limit': limit},
+                      ToolPhase.END, Result(f'{offset}\tline')),
+            immediate=True,
+        )
+    row.activity.finish(elapsed_seconds=3)
+    row.activity.summary_toggle.click()
+    row.activity.activities_toggle.click()
+    app.processEvents()
+
+    # b1 失败折进末尾计数后，相邻的 b0/c0/c1 合并为一组（b0 为组头）。
+    assert set(activity._read_groups) == {'a0', 'b0'}
+    group2 = activity._read_groups['b0']
+    assert group2.toggle.arguments == 'island-house.html · 3 个片段（L521–538 等）'
+    assert all(activity.records[f'a{i}'].isHidden() for i in range(4))
+    assert activity.records['b0'].isHidden()
+    assert all(activity.records[f'c{i}'].isHidden() for i in range(2))
+
+    # 展开第一组后子行可见并缩进，且仍可点击打开代码预览。
+    group1.toggle.click()
+    app.processEvents()
+    assert all(not activity.records[f'a{i}'].isHidden() for i in range(4))
+    assert all(activity.records[f'a{i}'].layout().contentsMargins().left() == 20 for i in range(4))
+    assert activity.records['b0'].isHidden()
+    assert all(activity.records[f'c{i}'].isHidden() for i in range(2))
+    activity.records['a0'].toggle.click()
+    app.processEvents()
+    assert not activity.records['a0'].details.isHidden()

@@ -671,3 +671,36 @@ def test_compaction_count_ignores_broken_sidecar(tmp_path):
     _, loaded = load_session(str(tmp_path), "brokecount")
     assert loaded.compactions == 0
     assert loaded.history[0].content == "你好"
+
+
+def test_rewind_to_empty_resets_title_and_adopts_next_prompt(tmp_path):
+    """回滚到空会话会清掉旧标题，再发新消息后列表和重开都同步为新首句。"""
+    with sessions_module.Writer(str(tmp_path), "rewound") as writer:
+        writer.mark_created()
+        writer.append(Message(role="user", content="创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画"))
+        writer.append(Message(role="assistant", content="已完成"))
+        assert list_sessions(str(tmp_path))[0].title.startswith("创建一个HTML")
+
+        writer.snapshot([], "未命名会话")
+        sessions_module.forget_session_meta(str(tmp_path), "rewound")
+        assert list_sessions(str(tmp_path))[0].title == "未命名会话"
+
+        next_msg = Message(role="user", content="你好")
+        writer.append(next_msg)
+        assert list_sessions(str(tmp_path), live={"rewound": [next_msg]})[0].title == "你好"
+
+    meta, loaded = load_session(str(tmp_path), "rewound")
+    assert meta.title == "你好"
+    assert [m.content for m in loaded.history] == ["你好"]
+    assert list_sessions(str(tmp_path))[0].title == "你好"
+
+
+def test_compact_still_preserves_original_title(tmp_path):
+    """上下文压缩写入 compact 记录后，列表和重开仍保留原始首句标题。"""
+    with sessions_module.Writer(str(tmp_path), "compact-keep") as writer:
+        writer.append(Message(role="user", content="原始首句标题"))
+        writer.append(Message(role="assistant", content="原始回答"))
+        writer.replace_all([Message(role="user", content="<context-summary>\n摘要内容\n</context-summary>")])
+
+    assert list_sessions(str(tmp_path))[0].title == "原始首句标题"
+    assert load_session(str(tmp_path), "compact-keep")[0].title == "原始首句标题"

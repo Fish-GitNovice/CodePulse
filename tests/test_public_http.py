@@ -98,3 +98,22 @@ def test_the_short_row_reason_keeps_the_whole_sentence(tmp_path, monkeypatch):
     assert "198.18.0.187" in row_reason and "关掉代理" in row_reason and not row_reason.endswith("…")
     # 只读尝试的失败折成计数，不逐条占行；但展开后这句原因必须能指向修法。
     assert failure_presentation("web_fetch", result.code) == "aggregate"
+
+
+def test_ipv6_fake_ip_classification_and_problem_message(monkeypatch):
+    from codepulse.public_http import classify_browser_host
+
+    problem = address_problem("2001:2::6c")
+    assert "2001:2::6c" in problem and "fake-ip" in problem
+    assert not is_public_address("2001:2::6c")
+    assert classify_browser_host("2001:2::6c") == "metadata"
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.132", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 17, "", ("2001:2::6c", 0, 0, 0)),
+        ],
+    )
+    assert classify_browser_host("example.com") == "public"

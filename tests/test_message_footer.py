@@ -545,3 +545,26 @@ def test_automation_task_rows_can_opt_out_of_the_recall_button(qapp):
     message = ChatMessage('user', '', historical=True, history_index=0, with_recall=False)
     assert message.recall_button is None
     assert message.edit_button is not None
+
+
+@pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
+def test_footer_action_icons_render_muted_at_rest_and_brighten_on_copy(make_message, chosen):
+    from codepulse.desktop.chat.desktop_chat_widgets import _render_action_icon_pixmap
+    from PySide6.QtGui import QColor
+
+    message = make_message("user", chosen, historical=True, history_index=0)
+    expected_muted = QColor(theme.token("muted")).getRgb()[:3]
+    expected_ink = QColor(theme.token("ink")).getRgb()[:3]
+    for button in (message.copy_button, message.recall_button, message.edit_button):
+        assert button.ink == "muted"
+        pix = _render_action_icon_pixmap(button.action, button.ink, False, False, True, 1.5, 26, 26)
+        img = pix.toImage()
+        opaque = [img.pixelColor(x, y) for y in range(img.height()) for x in range(img.width())
+                  if img.pixelColor(x, y).alpha() > 0]
+        assert opaque
+        assert any(c.getRgb()[:3] == expected_muted for c in opaque)
+    # 确认态（已复制对勾）与悬停态一样切到主墨色。
+    copied_pix = _render_action_icon_pixmap("copy", "ink", True, False, True, 1.5, 26, 26)
+    copied_img = copied_pix.toImage()
+    assert any(copied_img.pixelColor(x, y).alpha() > 0 and copied_img.pixelColor(x, y).getRgb()[:3] == expected_ink
+               for y in range(copied_img.height()) for x in range(copied_img.width()))
