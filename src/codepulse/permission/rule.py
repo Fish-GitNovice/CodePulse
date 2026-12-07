@@ -393,6 +393,10 @@ class RuleSet:
         candidates = [value]
         if resolved is not None:
             candidates.extend(resolved[0])
+        elif normalized in _SECRET_READ_TOOLS and resolved_path is not None:
+            secret_resolved = self._resolved_path(str(resolved_path), resolved_path)
+            if secret_resolved is not None:
+                candidates.extend(secret_resolved[0])
         for candidate in candidates:
             blocked = secret_file_reason(normalized, candidate)
             if blocked is not None:

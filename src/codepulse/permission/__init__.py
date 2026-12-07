@@ -5,7 +5,8 @@ adapters.  It can therefore be used by the CLI, the terminal UI, and tests
 without giving any of those layers a way to bypass the hard safety checks.
 """
 
-from .engine import FILE_TOOLS, PermissionEngine, PermissionPrompt
+from ..toolnames import FILE_TOOLS as FILE_TOOLS
+from .engine import PermissionEngine, PermissionPrompt
 from .engine import PermissionRequest as PermissionRequest
 from .models import PermissionDecision, PermissionEffect, PermissionMode
 

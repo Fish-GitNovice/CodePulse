@@ -99,15 +99,18 @@ class MessageStore:
         最新链就能顺带回答更早快照的条数。_read 自带哈希校验，损坏链在
         这里抛 ValueError，由调用方决定降级。
         """
-        counts: dict[str, int] = {}
+        order: list[str] = []
+        seen: set[str] = set()
         node = tail
         while node is not None:
-            if node in counts:
+            if node in seen:
                 raise ValueError("检查点消息链存在循环")
+            seen.add(node)
             parent = self._read(node).get("parent")
-            counts[node] = len(counts) + 1
+            order.append(node)
             node = parent
-        return counts
+        total = len(order)
+        return {item: total - idx for idx, item in enumerate(order)}
 
     def collect(self, tails):
         """Remove only our hash-named, no-longer-referenced immutable objects."""

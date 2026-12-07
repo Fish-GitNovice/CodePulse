@@ -36,7 +36,7 @@ from ..task import Manager, Status
 from ..tool import Registry, Result, cwd_from_ctx
 from ..tool.filter import FilterParams, apply_agent_tool_filter, background_denied_tools
 from ..worktree import Manager as WorktreeManager, random_agent_name
-from . import MAX_ITERATIONS, Agent, Event, MaxTurnsReached
+from . import MAX_ITERATIONS, Agent, AgentOptions, AgentRuntime, Event, MaxTurnsReached
 from .agent_worktree import run_in_worktree
 from .context import current_caller
 from .fork import build_forked_messages, is_fork_context
@@ -386,20 +386,24 @@ class AgentTool:
             host.registry,
             system_prompt=compose_role_prompt(base_prompt, definition.system_prompt,
                                               source=definition.file_path),
-            version=host.version,
-            cwd=cwd or host.cwd or None,
-            max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
-            file_history=history,
-            permission_engine=engine,
-            # Background work without an approval channel fails closed on ask.
-            approval_upgrader=upgrader,
-            hook_engine=host.hook_engine,
-            allowed_tools=allowed,
-            denied_tools=denied,
-            dont_ask=definition.dont_ask,
-            origin="fork" if is_fork else "definition",
-            summary_provider=child_summary,
-            tool_loading=caller[0].tool_loading if caller is not None else None,
+            options=AgentOptions(
+                version=host.version,
+                cwd=cwd or host.cwd or None,
+                max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
+                allowed_tools=allowed,
+                denied_tools=denied,
+                dont_ask=definition.dont_ask,
+                origin="fork" if is_fork else "definition",
+                tool_loading=caller[0].tool_loading if caller is not None else None,
+            ),
+            runtime=AgentRuntime(
+                file_history=history,
+                permission_engine=engine,
+                # Background work without an approval channel fails closed on ask.
+                approval_upgrader=upgrader,
+                hook_engine=host.hook_engine,
+                summary_provider=child_summary,
+            ),
         )
 
     @staticmethod
@@ -485,7 +489,10 @@ class AgentTool:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
             await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED)
-            raise
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            return Result("子 Agent 任务已被停止。", True, "subagent_cancelled")
         except MaxTurnsReached as exc:
             await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, result=exc.final_text, err=exc)
             return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")

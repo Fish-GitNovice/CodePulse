@@ -333,12 +333,57 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
 class Glob(BaseTool):
     name = "find"
     read_only = True
-    description = "按 glob 模式查找文件（如 **/*.py），最多返回 100 项，路径相对当前工作目录。Git 项目遵循忽略规则；跳过依赖、缓存和 CodePulse 运行目录。"
-    parameters = schema(["pattern"], pattern="相对于搜索根目录的 glob 模式", path="可选搜索目录，默认为当前工作目录")
+    description = (
+        "按 glob 查找文件（如 **/*.py，最多 100 项，相对工作目录）。"
+        "设 repo_map=true 返回受字符预算控制的跨文件符号地图（按引用度与 focus 排序）。"
+        "遵循 Git 忽略规则并跳过依赖缓存。"
+    )
+    parameters = schema(["pattern"], pattern="glob 模式（repo_map=true 时可传 **/* 或 src/**/*.py）", path="可选搜索目录，默认工作目录")
+    parameters["properties"]["repo_map"] = {
+        "type": "boolean",
+        "description": "设为 true 返回跨文件符号地图（Repo Map）。",
+    }
+    parameters["properties"]["focus"] = {
+        "type": "string",
+        "description": "repo_map=true 时的关键词焦点（模块/符号名）。",
+    }
+    parameters["properties"]["max_chars"] = {
+        "type": "integer",
+        "minimum": 500,
+        "maximum": 32000,
+        "description": "repo_map=true 时的字符预算（500–32000，默认 12000）。",
+    }
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         root = self.path(args.get("path", "."))
+        if args.get("repo_map"):
+            return await asyncio.to_thread(
+                self._repo_map,
+                root,
+                str(args["pattern"]),
+                str(args.get("focus") or ""),
+                int(args.get("max_chars") or 12000),
+            )
         return await asyncio.to_thread(self._search, root, args["pattern"])
+
+    def _repo_map(self, root: Path, pattern: str, focus: str, max_chars: int) -> Result:
+        from .repo_map import build_repo_map
+
+        budget = ScanBudget()
+        directory = root.is_dir()
+        if not directory and not root.is_file():
+            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
+        matched_files: list[tuple[Path, str]] = []
+        match_all = pattern in ("", "**/*")
+        for count, file in enumerate(iter_files(root, budget=budget), 1):
+            relative = file.relative_to(root).as_posix() if directory else file.name
+            if match_all or matches(relative, pattern):
+                matched_files.append((file, display_path(file, self.cwd)))
+            if count >= MAX_SCAN_FILES:
+                budget.reasons.add('文件数量上限')
+                break
+        res = build_repo_map(matched_files, focus=focus, max_chars=max_chars)
+        return budget.annotate(res)
 
     def _search(self, root: Path, pattern: str) -> Result:
         results: list[str] = []
@@ -369,11 +414,15 @@ class Glob(BaseTool):
 class Grep(BaseTool):
     name = "search"
     read_only = True
-    description = "用 Python 正则搜索文本，返回 相对路径:行号:内容。可选 path、glob 过滤与 symbols=true（仅匹配类/函数/接口等声明行）。最多 100 条，每文件扫描前 256 KiB；Git 项目遵循忽略规则，跳过二进制、依赖和运行目录。"
-    parameters = schema(["pattern"], pattern="Python 正则表达式", path="可选文件或目录，默认工作目录", glob="可选文件名过滤，如 **/*.py")
+    description = "用 Python 正则搜索文本，返回 相对路径:行号:内容。支持 path、glob、symbols=true（仅声明行）或 references=true（按 [def]/[import]/[ref] 排序）。最多 100 条，遵循忽略规则。"
+    parameters = schema(["pattern"], pattern="Python 正则（references=true 可直接传符号名）", path="可选文件或目录", glob="可选文件名过滤，如 **/*.py")
     parameters["properties"]["symbols"] = {
         "type": "boolean",
-        "description": "可选：设为 true 时仅保留类、函数、方法、接口、类型、结构体等符号定义行，过滤普通调用与导入噪音。",
+        "description": "设为 true 时仅匹配类/函数/接口等符号定义行。",
+    }
+    parameters["properties"]["references"] = {
+        "type": "boolean",
+        "description": "设为 true 时按跨文件定义/导入/引用分类并优先返回定义处。",
     }
 
     async def _execute(self, args: dict[str, Any]) -> Result:
@@ -424,11 +473,17 @@ class Grep(BaseTool):
 def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Result:
     """仅由有超时保护的独立进程调用。"""
     try:
+        raw_pattern = str(args["pattern"])
+        references_mode = bool(args.get("references"))
+        if references_mode and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", raw_pattern):
+            compiled_pattern = rf"\b{re.escape(raw_pattern)}\b"
+        else:
+            compiled_pattern = raw_pattern
         try:
-            expression = re.compile(args["pattern"])
+            expression = re.compile(compiled_pattern)
         except re.error as exc:
             return Result(f"正则表达式错误：{exc}", True, "invalid_regex")
-        if len(args["pattern"]) > 1000:
+        if len(raw_pattern) > 1000:
             return Result("正则表达式超过 1000 字符上限", True, "size_limit")
         root = Path(args["path"])
         # 结果路径的展示基准（当前工作目录）；直接调用 grep_sync 的测试与
@@ -479,8 +534,11 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             candidates_str = _iter_passed_files()
         utf8_decoder_factory = codecs.getincrementaldecoder("utf-8-sig")
         symbols_only = bool(args.get("symbols"))
-        if symbols_only:
+        ref_buckets: dict[str, list[str]] = {"def": [], "import": [], "ref": []}
+        if symbols_only or references_mode:
             from .symbols import symbol_definition_lines
+        if references_mode:
+            from .repo_map import classify_reference_line
         for count, (file_str, rel_posix) in enumerate(candidates_str, 1):
             if match_all:
                 matched_glob = True
@@ -510,25 +568,34 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                             continue
                         shown_path: str | None = rel_posix if (same_base and rel_posix is not None) else None
                         def_lines: set[int] | None = None
-                        if symbols_only:
+                        if symbols_only or references_mode:
                             if not expression.search(text):
                                 continue
                             def_lines = symbol_definition_lines(Path(file_str), text)
-                            if not def_lines:
+                            if symbols_only and not def_lines:
                                 continue
                         for line_number, line in enumerate(text.splitlines(), 1):
                             if len(line) > 2000:
                                 clipped = True
-                            if def_lines is not None and line_number not in def_lines:
+                            if symbols_only and def_lines is not None and line_number not in def_lines:
                                 continue
                             if expression.search(line[:2000]):
-                                if len(results) == MAX_RESULTS:
+                                if len(results) == MAX_RESULTS and not references_mode:
+                                    clipped = True
+                                    break
+                                if references_mode and sum(len(v) for v in ref_buckets.values()) >= MAX_RESULTS * 3:
                                     clipped = True
                                     break
                                 if shown_path is None:
                                     shown_path = display_path(Path(file_str), base)
-                                results.append(f"{shown_path}:{line_number}:{line[:2000]}")
-                        if len(results) == MAX_RESULTS:
+                                if references_mode:
+                                    tag = classify_reference_line(
+                                        line[:2000], is_def=(def_lines is not None and line_number in def_lines)
+                                    )
+                                    ref_buckets[tag].append(f"{shown_path}:{line_number}: [{tag}] {line[:2000]}")
+                                else:
+                                    results.append(f"{shown_path}:{line_number}:{line[:2000]}")
+                        if len(results) == MAX_RESULTS and not references_mode:
                             clipped = True
                             break
                 except OSError:
@@ -538,6 +605,11 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             if count >= MAX_SCAN_FILES:
                 clipped = True
                 break
+        if references_mode:
+            combined = [*ref_buckets["def"], *ref_buckets["import"], *ref_buckets["ref"]]
+            if len(combined) > MAX_RESULTS:
+                clipped = True
+            results = combined[:MAX_RESULTS]
         content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
         if skipped:
             content += f'\n[truncated: 已跳过 {skipped} 个无法读取的文件；以上仅为可读部分，请换其他相关文件继续查找。]'

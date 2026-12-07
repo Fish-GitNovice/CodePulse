@@ -1,36 +1,34 @@
-"""三类动作执行器：shell / prompt / http（subagent 在加载期即被拒绝）。
+"""四类动作执行器：shell / prompt / http / subagent。
 
 设计上只有一个约定值得记住：**shell 动作的退出码 2 表达拦截**，stderr（或
 stdout）就是拒绝原因。其余一切失败——非零退出、超时、HTTP 报错、模板渲染
-失败——都只算「这条 Hook 没干成」，记一行日志，绝不影响 Agent 主流程。
+失败、subagent 审查超时或未返回结构化判定——都只算「这条 Hook 没干成」，
+记一行日志，绝不影响 Agent 主流程（`reject: true` 闸门除外）。
 
 唯一的例外在引擎侧：声明了 `reject: true` 的规则是显式的「否决闸门」，它跑不出
 判定结果时会被 engine.dispatch 按拦截处理（见该处注释）。执行器本身不区分这点，
 它只负责如实报告 blocked / error。
-
-shell 与工具层共用 `process_runtime.py`：有界捕获输出、超时/取消时
-终止整个进程组并回收，避免孤儿进程和无限增长的输出缓冲。
-
-HTTP 用标准库 urllib 放到线程里跑：Hook 是辅助机制，不值得为它引入一个
-运行时依赖，而且它本来就只发一条 JSON 通知。
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import json
 import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Coroutine, Any
+from typing import Any, Coroutine
 
 from .matcher import lookup_path
-from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, HttpAction, Payload, Rule
+from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, HttpAction, Payload, Rule, SubagentAction
 from ..process_runtime import kill_process_tree, run_process
 from ..process_guard import ProcessProtectionError
 from ..child_env import filtered_environment
 from ..http_redirects import open_authenticated
+
+SubagentRunner = Callable[[SubagentAction, Payload, float, bool], Awaitable["ExecutionResult"]]
 
 DEFAULT_TIMEOUT = 30.0
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -104,8 +102,50 @@ async def _spawn_protected(spawn_coro: Coroutine[Any, Any, asyncio.subprocess.Pr
         raise
 
 
+def parse_subagent_decision(text: str, *, blocking: bool) -> ExecutionResult:
+    """Parse structured JSON allow/block output from a review subagent."""
+    raw = (text or "").strip()
+    decision_obj: dict[str, Any] | None = None
+    fenced = re.findall(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw, re.I)
+    candidates = [*reversed(fenced)]
+    for idx in range(len(raw) - 1, -1, -1):
+        if raw[idx] == "{":
+            candidates.append(raw[idx:])
+            break
+    if raw.startswith("{"):
+        candidates.append(raw)
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            parsed, _ = decoder.raw_decode(candidate.lstrip())
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict) and "decision" in parsed:
+            decision_obj = parsed
+            break
+    if decision_obj is None:
+        if blocking:
+            return ExecutionResult(error="subagent 审查未返回合法的 JSON decision（allow/block）")
+        return ExecutionResult(prompt=_tail(raw)) if raw else ExecutionResult()
+    verdict = str(decision_obj.get("decision") or "").strip().lower()
+    reason = str(decision_obj.get("reason") or decision_obj.get("note") or "").strip()
+    if verdict in {"block", "deny", "reject"}:
+        if blocking:
+            return ExecutionResult(blocked=True, reason=_tail(reason) or "blocked by subagent hook")
+        return ExecutionResult(prompt=_tail(reason)) if reason else ExecutionResult()
+    if verdict in {"allow", "approve", "pass"}:
+        note = str(decision_obj.get("note") or "").strip()
+        return ExecutionResult(prompt=_tail(note)) if note else ExecutionResult()
+    if blocking:
+        return ExecutionResult(error=f"subagent 返回未知 decision：{verdict!r}")
+    return ExecutionResult()
+
+
 class Executor:
     """把一条规则的 action 跑掉，返回结果而不是抛异常。"""
+
+    def __init__(self, *, subagent_runner: SubagentRunner | None = None) -> None:
+        self.subagent_runner = subagent_runner
 
     async def run(self, rule: Rule, payload: Payload, *, blocking: bool) -> ExecutionResult:
         action = rule.action
@@ -117,9 +157,15 @@ class Executor:
         if action.type == ACTION_HTTP and action.http is not None:
             return await self._run_http(action.http, rule.timeout, payload, blocking, rule.reject)
         if action.type == ACTION_SUBAGENT and action.subagent is not None:
-            # 加载期已经拒绝这类规则；这里是构造 Rule 直接调用时的兜底，
-            # 保持"明确失败"而不是静默放行。
-            return ExecutionResult(error=f"subagent 动作尚未接入运行时，未执行审查：{action.subagent.agent_name}")
+            if self.subagent_runner is None:
+                return ExecutionResult(error=f"subagent 动作尚未绑定审查运行时，未执行审查：{action.subagent.agent_name}")
+            try:
+                return await asyncio.wait_for(
+                    self.subagent_runner(action.subagent, payload, rule.timeout, blocking),
+                    timeout=rule.timeout,
+                )
+            except asyncio.TimeoutError:
+                return ExecutionResult(error=f"subagent timed out after {rule.timeout:g}s")
         return ExecutionResult(error=f"unsupported action type {action.type!r}")
 
     async def _run_shell(self, command: str, timeout: float, payload: Payload, blocking: bool, reject: bool) -> ExecutionResult:
@@ -187,4 +233,12 @@ class Executor:
         return ExecutionResult()
 
 
-__all__ = ["DEFAULT_TIMEOUT", "ExecutionResult", "Executor", "marshal_payload", "render_template"]
+__all__ = [
+    "DEFAULT_TIMEOUT",
+    "ExecutionResult",
+    "Executor",
+    "SubagentRunner",
+    "marshal_payload",
+    "parse_subagent_decision",
+    "render_template",
+]

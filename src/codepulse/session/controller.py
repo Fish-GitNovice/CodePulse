@@ -5,7 +5,7 @@ import asyncio
 import logging
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -15,6 +15,7 @@ from ..filehistory import FileHistory
 from .. import sessions
 
 if TYPE_CHECKING:
+    from ..agent import AgentOptions, AgentRuntime
     from ..execution import ExecutionJournal
     from ..llm import ImageBlock, Message
 
@@ -149,7 +150,21 @@ class SessionController:
 
     def append(self, message: Message) -> None:
         try:
-            self.ensure_writer().append(message)
+            writer = self.ensure_writer()
+            writer.append(message)
+            if (
+                not writer.had_records
+                and self.session_id
+                and sessions._get_remembered_meta(str(self.project), self.session_id) is None
+            ):
+                sessions.seed_live_meta(
+                    str(self.project),
+                    self.session_id,
+                    self.conversation.history,
+                    model=writer.model,
+                    provider=writer.provider,
+                    explicitly_created=True,
+                )
         except Exception as exc:
             self.persistence_error = exc
             raise
@@ -279,7 +294,7 @@ class SessionController:
         self._pending_checkpoints.append((self.conversation.messages(), label))
         await self.flush_checkpoints()
 
-    async def run(self, agent: Any, *, mode: Any = None) -> AsyncIterator[Any]:
+    async def run(self, agent: Any, *, mode: Any = None, service: Any = None) -> AsyncIterator[Any]:
         """Both clients consume this stream; persistence is always finalized."""
         if self.running:
             raise RuntimeError("当前回复尚未结束")
@@ -296,9 +311,10 @@ class SessionController:
                 model=getattr(provider, "model", ""),
                 provider=getattr(provider, "name", ""),
             )
-            from ..agent.headless_runtime import CoreSessionService
+            if service is None:
+                from ..agent.headless_runtime import CoreSessionService
 
-            service = CoreSessionService(agent, self.conversation)
+                service = CoreSessionService(agent, self.conversation)
             events = service.run_turn(mode=mode)
             async for event in events:
                 yield event
@@ -335,14 +351,31 @@ class SessionController:
         system: Any,
         *,
         agent_factory: Any = None,
-        **options: Any,
+        options: AgentOptions | None = None,
+        runtime: AgentRuntime | None = None,
+        **legacy_options: Any,
     ) -> Any:
         from ..agent import Agent
-        permission = options.get('permission_engine')
+        if runtime is not None:
+            runtime = replace(
+                runtime,
+                context_runtime=runtime.context_runtime or self.runtime,
+                file_history=runtime.file_history or self.file_history,
+            )
+            permission = runtime.permission_engine
+        else:
+            permission = legacy_options.get('permission_engine')
         if permission is not None:
             permission.bind_session_grants(self.permission_grants)
-        agent = (agent_factory or Agent)(provider, registry, system,
-                                        context_runtime=self.runtime, file_history=self.file_history, **options)
+        if options is not None or runtime is not None:
+            agent = (agent_factory or Agent)(
+                provider, registry, system, options=options, runtime=runtime, **legacy_options
+            )
+        else:
+            agent = (agent_factory or Agent)(
+                provider, registry, system,
+                context_runtime=self.runtime, file_history=self.file_history, **legacy_options
+            )
         agent.turn_id = self.turn_id
         from ..execution import ExecutionJournal
         journal_root = str(Path(getattr(agent, 'cwd', registry.cwd)).resolve())

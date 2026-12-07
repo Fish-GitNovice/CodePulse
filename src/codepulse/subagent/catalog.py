@@ -39,6 +39,10 @@ class Catalog:
         with self._lock:
             bucket = self._by_source.setdefault(source, [])
             for definition in definitions:
+                lowered = definition.name.strip().lower()
+                for existing in [key for key in self._defs if key.strip().lower() == lowered]:
+                    if existing != definition.name:
+                        del self._defs[existing]
                 self._defs[definition.name] = definition
                 bucket.append(definition)
 

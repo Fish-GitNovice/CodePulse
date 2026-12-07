@@ -99,8 +99,9 @@ def adapt(notification: dict[str, Any], state: Any = None, *, decoded_output: st
         status, title = _status(item, completed), _title(item)
         events: list[CanonicalEvent] = []
         if previous is None:
+            start_status = 'in_progress' if status in {'completed', 'failed'} else status
             events.append(ToolStart(t='tool.start', id=item_id_str, title=title,
-                                    kind=TOOL_KINDS[kind], status=status))
+                                    kind=TOOL_KINDS[kind], status=start_status))
         patch: ToolUpdate = {'t': 'tool.update', 'id': item_id_str, 'title': title, 'status': status}
         if completed:
             output = _output(item)

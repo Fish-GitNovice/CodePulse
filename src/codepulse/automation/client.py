@@ -112,12 +112,16 @@ def _endpoint_stamp(home: Path) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
-def ensure_service(*, home=None):
+def ensure_service(*, home=None, cancel_event: threading.Event | None = None):
+    if cancel_event is not None and cancel_event.is_set():
+        raise AutomationUnavailable('自动化后台启动已取消')
     home = ensure_home(Path(home or automation_home()))
     stamp_before = _endpoint_stamp(home)
     if health := _reuse_live_service(home):
         return health
     with _START_LOCK:
+        if cancel_event is not None and cancel_event.is_set():
+            raise AutomationUnavailable('自动化后台启动已取消')
         if _endpoint_stamp(home) != stamp_before:
             if health := _reuse_live_service(home):
                 return health
@@ -134,10 +138,16 @@ def ensure_service(*, home=None):
                    stdout=output, stderr=output, cwd=str(home), **kwargs)
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AutomationUnavailable('自动化后台启动已取消')
             try:
                 health = request('health', home, home=home, timeout=.5)
             except AutomationUnavailable:
-                time.sleep(.1)
+                if cancel_event is not None:
+                    if cancel_event.wait(.1):
+                        raise AutomationUnavailable('自动化后台启动已取消')
+                else:
+                    time.sleep(.1)
             else:
                 _resume_legacy_scheduler(home)
                 return health

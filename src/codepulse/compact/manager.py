@@ -513,6 +513,7 @@ class ContextManager:
                        and not _is_summary_message(source[i])), None)
         anchors = [raw_source[active]] if active is not None and active < start else []
         prefix = [m for i, m in enumerate(source[:start]) if not anchors or i != active]
+        raw_prefix = [m for i, m in enumerate(raw_source[:start]) if not anchors or i != active]
         if not prefix:
             if reason == "auto":
                 self.runtime.auto_compact.failed()
@@ -571,7 +572,7 @@ class ContextManager:
             if not _verify_archive_json(path, raw_history):
                 win_long_path(path).unlink(missing_ok=True)
                 raise ValueError('压缩前历史归档校验失败，已保留原始会话')
-            return str(path), archive_images(prefix, self.runtime, path)
+            return str(path), archive_images(raw_prefix, self.runtime, path)
         archive_path, image_recovery = await asyncio.to_thread(archive)
         attachment += image_recovery
         replacement = Message(role='user', content=(

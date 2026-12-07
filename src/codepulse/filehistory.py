@@ -21,7 +21,7 @@ MAX_SNAPSHOTS = 100
 
 
 class Snapshot:
-    def __init__(self, label, messages=None, backups=None, *, message_ref=None, message_count=None, store=None):
+    def __init__(self, label, messages=None, backups=None, *, message_ref=None, message_count=None, store=None, compacted=False):
         self.label = label
         self.backups = dict(backups or {})
         self._messages = messages
@@ -31,6 +31,7 @@ class Snapshot:
         # 加入），保持 None，由 FileHistory._message_count 延迟补算。
         self.message_count = len(messages) if messages is not None else message_count
         self.store = store
+        self.compacted = bool(compacted)
 
     @property
     def messages(self):
@@ -253,6 +254,17 @@ class FileHistory:
         self.tracked[name] = backup
         self.save()
 
+    def mark_compacted(self) -> None:
+        """Mark existing snapshots as pre-compaction so post-compaction edit/recall indices don't collide."""
+        with self._lock:
+            changed = False
+            for snapshot in self.snapshots:
+                if not snapshot.compacted:
+                    snapshot.compacted = True
+                    changed = True
+            if changed:
+                self.save()
+
     def snapshot_for_history_index(self, index: int) -> int | None:
         """定位“第 index 条历史消息发出前”的那个检查点，找不到返回 None。
 
@@ -264,6 +276,8 @@ class FileHistory:
         with self._lock:
             fallback = None
             for idx, snapshot in enumerate(self.snapshots):
+                if getattr(snapshot, "compacted", False):
+                    continue
                 count = self._message_count(snapshot)
                 if count is None:
                     continue
@@ -394,7 +408,10 @@ class FileHistory:
                 if snapshot._messages is not None:
                     snapshot.message_ref = self.store.save(snapshot._messages)
                     snapshot._messages = None
-                records.append({"label": snapshot.label, "message_ref": snapshot.message_ref,
-                                "message_count": snapshot.message_count, "backups": snapshot.backups})
+                record = {"label": snapshot.label, "message_ref": snapshot.message_ref,
+                          "message_count": snapshot.message_count, "backups": snapshot.backups}
+                if snapshot.compacted:
+                    record["compacted"] = True
+                records.append(record)
             atomic_write(self.directory / "checkpoints.json", json.dumps(
                 {"version": 2, "tracked": self.tracked, "snapshots": records}, ensure_ascii=False))

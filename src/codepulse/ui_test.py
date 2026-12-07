@@ -191,8 +191,9 @@ _VECTOR_FACTS = r'''() => {
         if (rootCtm) rootCtmInv = rootCtm.inverse();
     } catch (e) {}
     let collapsed = 0, collapsedExpanded = 0, renderedCount = 0, inViewboxCount = 0, expandedRendered = 0;
-    let strokeOnly = 0, thickStrokeOnly = 0, roundCapThick = 0, filledShapes = 0;
-    let curvedPaths = 0, simplePrimitives = 0;
+    let strokeOnly = 0, thickStrokeOnly = 0, roundCapThick = 0, megaRoundStrokes = 0, filledShapes = 0;
+    let curvedPaths = 0, angularClosedPaths = 0, simplePrimitives = 0, borderedOverlapPairs = 0;
+    const borderedBoxes = [];
     const fillColors = new Set();
     const ctmScale = (hasVb && rect.width > 0 && rect.height > 0)
         ? Math.min(rect.width / vb.width, rect.height / vb.height) : 1;
@@ -315,14 +316,61 @@ _VECTOR_FACTS = r'''() => {
                     strokeOnly++;
                     if (isThickStroke) {
                         thickStrokeOnly++;
-                        if (strokeCap === 'round') roundCapThick++;
+                        if (strokeCap === 'round') {
+                            roundCapThick++;
+                            const isMegaPipe = swPx >= 18 && (
+                                (hasVb && !nonScaling && vbMinSide > 0)
+                                    ? (swRaw / vbMinSide >= 0.036)
+                                    : (swPx >= 26)
+                            );
+                            if (isMegaPipe) megaRoundStrokes++;
+                        }
                     }
                 } else if (hasFill && !leafBackdrop) {
                     filledShapes++;
                     fillColors.add(fillPaint);
                     const leafTag = (el.tagName || '').toLowerCase();
+                    const dAttr = leafTag === 'path' ? (el.getAttribute('d') || '') : '';
+                    const isClosedCutout = leafTag !== 'line' && leafTag !== 'polyline'
+                        && (leafTag !== 'path' || /[Zz]\s*$/.test(dAttr) || el.hasAttribute('fill'));
+                    if (hasStroke && swPx >= 1.0 && isClosedCutout && borderedBoxes.length < 120) {
+                        let lx0 = x0, ly0 = y0, lx1 = x1, ly1 = y1;
+                        if (host && rootCtmInv) {
+                            try {
+                                const lb = el.getBBox();
+                                const hCtm = typeof host.getScreenCTM === 'function' ? host.getScreenCTM() : null;
+                                if (lb && hCtm) {
+                                    const hm = rootCtmInv.multiply(hCtm);
+                                    lx0 = Infinity; ly0 = Infinity; lx1 = -Infinity; ly1 = -Infinity;
+                                    for (const [cx, cy] of [[lb.x, lb.y], [lb.x + lb.width, lb.y], [lb.x, lb.y + lb.height], [lb.x + lb.width, lb.y + lb.height]]) {
+                                        const pt = best.createSVGPoint();
+                                        pt.x = cx; pt.y = cy;
+                                        const q = pt.matrixTransform(hm);
+                                        if (q.x < lx0) lx0 = q.x;
+                                        if (q.y < ly0) ly0 = q.y;
+                                        if (q.x > lx1) lx1 = q.x;
+                                        if (q.y > ly1) ly1 = q.y;
+                                    }
+                                }
+                            } catch (e) {}
+                        }
+                        const bw = lx1 - lx0, bh = ly1 - ly0;
+                        const minEdge = Math.max(12, vbMinSide * 0.035);
+                        const minArea = hasVb ? vb.width * vb.height * 0.002 : 900;
+                        const maxW = hasVb ? vb.width * 0.72 : innerWidth * 0.72;
+                        const maxH = hasVb ? vb.height * 0.72 : innerHeight * 0.72;
+                        if (bw >= minEdge && bh >= minEdge && bw * bh >= minArea && bw < maxW && bh < maxH) {
+                            borderedBoxes.push({x0: lx0, y0: ly0, x1: lx1, y1: ly1, area: bw * bh});
+                        }
+                    }
                     if (leafTag === 'path') {
-                        if (/[CcSsQqTtAa]/.test(el.getAttribute('d') || '')) curvedPaths++;
+                        const dStr = el.getAttribute('d') || '';
+                        if (/[CcSsQqTtAa]/.test(dStr)) {
+                            curvedPaths++;
+                        } else if (/[Zz]\s*$/.test(dStr)) {
+                            const lineCmds = dStr.match(/[LlHhVv]/g);
+                            if (lineCmds && lineCmds.length >= 6) angularClosedPaths++;
+                        }
                     } else if (leafTag === 'circle' || leafTag === 'ellipse' || leafTag === 'rect') {
                         simplePrimitives++;
                     }
@@ -341,6 +389,17 @@ _VECTOR_FACTS = r'''() => {
             }
         } catch (e) {}
     }
+    for (let i = 0; i < borderedBoxes.length; i++) {
+        const a = borderedBoxes[i];
+        for (let j = i + 1; j < borderedBoxes.length; j++) {
+            const b = borderedBoxes[j];
+            const ix = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+            const iy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+            if (ix >= 4 && iy >= 4 && (ix * iy) >= Math.min(a.area, b.area) * 0.14) {
+                borderedOverlapPairs++;
+            }
+        }
+    }
     const contentFill = !hasVb ? null : (
         renderedCount > 0 && inViewboxCount === 0 ? 0
         : (isFinite(minX) && maxX > minX && maxY > minY
@@ -357,6 +416,15 @@ _VECTOR_FACTS = r'''() => {
             const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
             if (ox > 4 && oy > 4) overlaps++;
         }
+    }
+    const idCounts = new Map();
+    for (const elem of best.ownerDocument.querySelectorAll('[id]')) {
+        const idVal = (elem.getAttribute('id') || '').trim();
+        if (idVal) idCounts.set(idVal, (idCounts.get(idVal) || 0) + 1);
+    }
+    const duplicateIds = [];
+    for (const [idVal, cnt] of idCounts.entries()) {
+        if (cnt >= 2) duplicateIds.push(idVal);
     }
     const gradientCount = best.querySelectorAll('linearGradient, radialGradient').length;
     const textureLayers = best.querySelectorAll('filter, mask').length;
@@ -375,8 +443,11 @@ _VECTOR_FACTS = r'''() => {
         stroke_only: strokeOnly,
         thick_stroke_only: thickStrokeOnly,
         round_cap_strokes: roundCapThick,
+        mega_round_strokes: megaRoundStrokes,
         filled_shapes: filledShapes,
         curved_paths: curvedPaths,
+        angular_closed_paths: angularClosedPaths,
+        bordered_overlap_pairs: borderedOverlapPairs,
         simple_primitives: simplePrimitives,
         unique_fills: fillColors.size,
         gradient_count: gradientCount,
@@ -384,6 +455,7 @@ _VECTOR_FACTS = r'''() => {
         text_count: texts.length,
         content_fill: contentFill,
         severe_clips: severeClips.slice(0, 6),
+        duplicate_ids: duplicateIds.slice(0, 6),
         text_overlaps: overlaps,
         invisible: style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0,
     };

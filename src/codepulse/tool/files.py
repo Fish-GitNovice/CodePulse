@@ -115,6 +115,7 @@ class ReadFile(BaseTool):
                     file_snapshot=cached.get('snapshot'),
                     data_version=f"{stamp[0]}:{stamp[1]}",
                 )
+            skipped = 0
             with io_path.open("rb") as handle:
                 for _ in range(offset - 1):
                     part = handle.readline(MAX_READ_BYTES + 1)
@@ -122,6 +123,7 @@ class ReadFile(BaseTool):
                         part = handle.readline(MAX_READ_BYTES + 1)
                     if not part:
                         break
+                    skipped += 1
                 data = handle.read(MAX_READ_BYTES + 1)
             byte_truncated = len(data) > MAX_READ_BYTES
             truncated = byte_truncated
@@ -158,7 +160,7 @@ class ReadFile(BaseTool):
             if truncated:
                 # 总行数只在非字节截断时可知（lines 即全文）。标注它让模型能判断
                 # "再翻一两页就读完" 还是 "该换 search 定位"，少走盲翻页的往返。
-                total_hint = f"共 {len(lines)} 行，" if not byte_truncated else ""
+                total_hint = f"共 {skipped + len(lines)} 行，" if not byte_truncated else ""
                 content += f"\n[truncated] {total_hint}下一页：offset={next_offset}，limit={limit}"
                 if next_offset == offset:
                     content += f"（单行超过字节上限，跳过此行可从 offset={offset + 1} 继续读取，或用命令工具定向处理）"

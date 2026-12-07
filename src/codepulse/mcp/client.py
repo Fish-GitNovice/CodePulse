@@ -636,7 +636,7 @@ class MCPClient:
         if isinstance(self.transport, _HTTPTransport):
             http_client = getattr(self.transport, "_client", None)
             is_closed = getattr(http_client, "is_closed", None)
-            if callable(is_closed) and is_closed():
+            if (is_closed() if callable(is_closed) else bool(is_closed)):
                 return False
         return True
 

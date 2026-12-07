@@ -499,7 +499,7 @@ class Manager:
         bt = self.by_name(name)
         if bt is None:
             raise TaskNotFound(f"没有名为 {name} 的后台任务")
-        if bt.status is not Status.COMPLETED:
+        if bt.status is not Status.COMPLETED or not bt.finalized:
             raise TaskBusy(f"任务 {bt.id} 当前是 {bt.status}，无法接收新消息")
         if bt.sub_agent is None:
             raise TaskBusy("该任务来自上次运行；请依据保存的结果新建任务，不自动重放外部操作。")
@@ -509,6 +509,7 @@ class Manager:
             raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
         bt.conv.add_user(message)
         bt.status = Status.QUEUED
+        bt.finalized = False
         bt.end_time = 0.0
         bt.events = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
         bt.work = asyncio.create_task(self._run(bt, ""))
@@ -646,6 +647,7 @@ class Manager:
 
     async def _observe(self, bt: BackgroundTask) -> None:
         """等跑动结束 → 写终态 → 收干净事件 → 发完成通知。"""
+        current_handle = asyncio.current_task()
         aggregator = asyncio.create_task(self._aggregate(bt))
         try:
             bt.result = await bt.work
@@ -658,6 +660,10 @@ class Manager:
             bt.status = Status.FAILED
             bt.err = exc
         finally:
+            if bt.handle is not current_handle:
+                aggregator.cancel()
+                await asyncio.gather(aggregator, return_exceptions=True)
+                return
             bt.end_time = time.monotonic()
             if bt.events is not None:
                 try:
@@ -665,6 +671,8 @@ class Manager:
                 except asyncio.CancelledError:
                     aggregator.cancel()
             await asyncio.gather(aggregator, return_exceptions=True)
+            if bt.handle is not current_handle:
+                return
             try:
                 async with self._lock:
                     await self._persist(bt)

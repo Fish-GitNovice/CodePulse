@@ -3,7 +3,8 @@ import asyncio
 from rich.text import Text
 from rich.padding import Padding
 
-from ..command import AgentSummary, Command, HookSummary, Kind, Registry, SkillSummary, TaskSummary, parse, register_builtins
+from ..command import AgentSummary, Command, HookSummary, Kind, Registry, SkillSummary, TaskSummary, register_builtins
+from ..command import dispatch as dispatch_slash  # noqa: F401
 from .transcript import Transcript
 from .view import assistant_block, error_block
 
@@ -28,25 +29,6 @@ def new_command_registry() -> Registry:
             ui.extension(command_name, args)
         registry.register(Command(name, description, Kind.UI, handler, aliases, accepts_arguments=arguments))
     return registry
-
-
-async def dispatch_slash(text: str, registry: Registry, ui) -> bool:
-    name, arguments, slash = parse(text)
-    if not slash:
-        return False
-    command = registry.lookup(name or ("help" if not arguments else ""))
-    if command is None:
-        ui.error(f"未知命令：/{name}。输入 /help 查看可用命令。")
-    elif arguments and not command.accepts_arguments:
-        ui.error(f"/{command.name} 不接受参数；输入 /help 查看可用命令。")
-    elif command.execution_kind(arguments) != Kind.LOCAL and not ui.idle():
-        ui.error("请等待当前任务完成。")
-    else:
-        try:
-            await command.handler(ui, arguments)
-        except Exception as exc:
-            ui.error(f"命令 /{command.name} 执行失败：{exc}")
-    return True
 
 
 class CommandUI:
@@ -223,6 +205,9 @@ class CommandUI:
 
     def list_agents(self) -> list[AgentSummary]:
         return self.app.list_agents()
+
+    def agent_catalog(self):
+        return self.app.agent_catalog()
 
     def task_summaries(self) -> list[TaskSummary]:
         return self.app.task_summaries()

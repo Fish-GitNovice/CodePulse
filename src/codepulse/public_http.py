@@ -96,7 +96,10 @@ def classify_browser_host(hostname: str, *, resolve: bool = True, empty_kind: st
 
 # 本机 TUN 代理（Clash / Surge / sing-box 等）把域名解析成这个段的虚拟地址，
 # 连接本身能通，但地址不是真实主机，且会让"公网/内网"的判定失真。
-_FAKE_IP_NETWORKS = (ipaddress.ip_network("198.18.0.0/15"),)
+_FAKE_IP_NETWORKS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("2001:2::/48"),
+)
 # 运营商级 NAT 段：不是公网可达地址，部分代理也会从这里取虚拟地址。
 _SHARED_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"),)
 # 云厂商元数据服务：拒绝是安全要求，不是网络问题。

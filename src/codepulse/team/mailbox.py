@@ -161,22 +161,34 @@ class FileMailbox:
                 _EMPTY_MAILBOX_STAMPS.pop(self.path, None)
             return unread
 
-    def receive(self) -> list[MailMessage]:
+    def receive(self, *, exclude_types: tuple[str, ...] | set[str] = ()) -> list[MailMessage]:
         cached_stamp = _EMPTY_MAILBOX_STAMPS.get(self.path)
         if cached_stamp is not None and _mailbox_stat(self.path) == cached_stamp:
             return []
+        excluded = set(exclude_types)
         with file_lock(self.lock):
             messages = self._read()
-            unread = [MailMessage.from_dict(m) for m in messages if not m.get("read")]
-            if unread:
-                for message in messages:
-                    message["read"] = True
+            unread: list[MailMessage] = []
+            still_unread = False
+            changed = False
+            for message in messages:
+                if not message.get("read"):
+                    if excluded and message.get("type", "text") in excluded:
+                        still_unread = True
+                    else:
+                        unread.append(MailMessage.from_dict(message))
+                        message["read"] = True
+                        changed = True
+            if changed:
                 if len(messages) > 256:
                     messages = messages[-128:]
                 atomic_json(self.path, messages)
-            stamp = _mailbox_stat(self.path)
-            if stamp is not None:
-                if len(_EMPTY_MAILBOX_STAMPS) >= 256:
-                    _EMPTY_MAILBOX_STAMPS.clear()
-                _EMPTY_MAILBOX_STAMPS[self.path] = stamp
+            if still_unread:
+                _EMPTY_MAILBOX_STAMPS.pop(self.path, None)
+            else:
+                stamp = _mailbox_stat(self.path)
+                if stamp is not None:
+                    if len(_EMPTY_MAILBOX_STAMPS) >= 256:
+                        _EMPTY_MAILBOX_STAMPS.clear()
+                    _EMPTY_MAILBOX_STAMPS[self.path] = stamp
             return unread

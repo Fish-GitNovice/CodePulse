@@ -292,7 +292,7 @@ def check_limits(constraint: Constraint, answer: str, artifacts: list[Path]) -> 
             detail = '、'.join(f'第 {page} 页 {count} 条' for page, count in over[:4])
             return f'「{constraint.text}」未满足：{detail} 超过上限 {constraint.limit}{constraint.unit}'
         return ''
-    if constraint.unit in {'页', '张'}:
+    if constraint.unit in {'页', '张', 'page', 'pages', 'slide', 'slides'}:
         # 页数上限只在有 pptx 成品时可测。
         deck = next((path for path in artifacts if path.suffix.lower() == '.pptx'), None)
         if deck is None:

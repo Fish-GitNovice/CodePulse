@@ -18,15 +18,16 @@ from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 from .scope import TaskScope, gate as scope_gate
 from ..git_specs import GIT_TOOL_NAMES, GIT_READ_TOOLS, validate_git
-
-PATH_READ_TOOLS = {"read", "read_image", "review_ui", "read_document_image", "validate_file"}
-READ_TOOLS = PATH_READ_TOOLS | {"find", "search", "load_skill"}
-WRITE_TOOLS = {"write", "edit", "generate_image", "generate_video"}
-COMMAND_TOOLS = {"run", "terminal_screenshot", *GIT_TOOL_NAMES}
-NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
-AUTOMATION_TOOLS = {"browser", "browser_snapshot", "open_preview", "start_preview", "schedule", "schedule_list"}
-SKILL_TOOLS = {"load_skill", "install_skill"}
-FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
+from ..toolnames import (
+    AUTOMATION_TOOLS,
+    COMMAND_TOOLS,
+    FILE_TOOLS,
+    NETWORK_TOOLS,
+    PATH_READ_TOOLS,
+    READ_TOOLS,
+    SKILL_TOOLS,
+    WRITE_TOOLS,
+)
 
 # 这些文件的内容决定"之后的哪些操作可以免确认"：写入它们本身就是一次授权
 # 变更。规则层（新 allow 规则进 pending、config.yaml 路由过信任门）保证写入
@@ -130,8 +131,8 @@ _BUILTIN_REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
 
 _BUILTIN_OPTIONAL_ARGS: dict[str, set[str]] = {
     "review_ui": {"model"},
-    "search": {"path", "glob", "symbols"},
-    "find": {"path"},
+    "search": {"path", "glob", "symbols", "references"},
+    "find": {"path", "repo_map", "focus", "max_chars"},
     "edit": {"edits"},
     "generate_video": {"size", "duration_seconds", "preset", "audio", "steps"},
     "generate_image": {"size", "preset", "steps"},
@@ -222,7 +223,7 @@ class PermissionEngine:
 
     def _grant_value(self, tool: str, args: dict[str, Any]) -> str:
         """会话与持久化授权共用的键；MCP 工具以工具名为键（参数随调用变化）。"""
-        if tool in self.external_tools or tool in self.agent_tools:
+        if tool in self.external_tools or tool in self.agent_tools or tool in self.skill_tools:
             return tool
         if tool in GIT_TOOL_NAMES:
             from ..tool.ctx import resolve_path
@@ -504,10 +505,15 @@ class PermissionEngine:
                     return PermissionDecision("deny", "stat 必须为 max 或 min", "invalid_arguments")
                 continue
             if ((tool == "read" and key in {"force", "count_rows", "outline"})
-                    or (tool == "search" and key == "symbols")
+                    or (tool == "find" and key == "repo_map")
+                    or (tool == "search" and key in {"symbols", "references"})
                     or (tool == "run" and key == "run_in_background")):
                 if type(item) is not bool:
                     return PermissionDecision("deny", f"{key} 必须是布尔值", "invalid_arguments")
+                continue
+            if tool == "find" and key == "max_chars":
+                if isinstance(item, bool) or not isinstance(item, int) or not 500 <= item <= 32000:
+                    return PermissionDecision("deny", "max_chars 必须是 500–32000 的整数", "invalid_arguments")
                 continue
             if tool == "run" and key in {"env", "expected_exit_codes"}:
                 continue  # Validated together at both execution boundaries.

@@ -1,6 +1,6 @@
 from .command import Command, Handler, Kind
 from .registry import Registry
-from .dispatch import parse
+from .dispatch import dispatch, parse
 from .ui import AgentSummary, HookSummary, SkillSummary, TaskSummary, UI, WorktreeAccessor, WorktreeSummary
 from .builtins import register_builtins
 from .builtin_agent import handle_agents, handle_task, handle_tasks
@@ -21,6 +21,7 @@ __all__ = [
     "UI",
     "WorktreeAccessor",
     "WorktreeSummary",
+    "dispatch",
     "handle_agents",
     "handle_hooks",
     "handle_skill",

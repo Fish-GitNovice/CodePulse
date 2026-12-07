@@ -360,12 +360,12 @@ def create_restricted_token() -> tuple[int, Any, Any, Any] | None:
         kernel32.CloseHandle.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
 
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+        kernel32.LocalFree.argtypes = (wintypes.HLOCAL,)
         advapi32.OpenProcessToken.restype = wintypes.BOOL
         advapi32.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
         advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
         advapi32.ConvertStringSidToSidW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID))
-        advapi32.LocalFree.restype = wintypes.HLOCAL
-        advapi32.LocalFree.argtypes = (wintypes.HLOCAL,)
         advapi32.CreateRestrictedToken.restype = wintypes.BOOL
         advapi32.CreateRestrictedToken.argtypes = (
             wintypes.HANDLE,
@@ -412,7 +412,7 @@ def create_restricted_token() -> tuple[int, Any, Any, Any] | None:
         finally:
             kernel32.CloseHandle(current_token)
             for ptr in sid_ptrs:
-                advapi32.LocalFree(ptr)
+                kernel32.LocalFree(ptr)
     except (OSError, AttributeError, TypeError):
         return None
 
@@ -595,9 +595,12 @@ def spawn_restricted_windows(
     spawn_ok = False
 
     def _safe_close_handle(handle: Any) -> None:
-        val = int(handle.value) if hasattr(handle, "value") else int(handle or 0)
+        raw = handle.value if hasattr(handle, "value") else handle
+        val = int(raw or 0)
         if val and val != -1:
             kernel32.CloseHandle(ctypes.c_void_p(val))
+            if hasattr(handle, "value"):
+                handle.value = None
 
     try:
         if not kernel32.CreatePipe(ctypes.byref(r_out), ctypes.byref(w_out), ctypes.byref(sa), 0):

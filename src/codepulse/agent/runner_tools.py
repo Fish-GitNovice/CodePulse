@@ -702,8 +702,10 @@ class _AgentToolsMixin:
                 # 中止必须留痕：结果逐个补齐（历史里 tool_use 与 tool_result 仍然
                 # 成对），模型下一条请求就能看到"哪一步被补充打断、可能留下半成品"，
                 # 而不是看到一条凭空消失的步骤。
-                self._steering_interrupted.extend(call.tool_name for call in calls[index:]
-                                                  if call.tool_id in started_ids)
+                self._steering_interrupted.extend(
+                    call.tool_name for call in calls[index:]
+                    if call.tool_id in started_ids and call.tool_id not in completed_ids
+                )
                 for pending_call in calls[index:]:
                     if pending_call.tool_id in completed_ids:
                         if pending_call.tool_id not in yielded_end_ids:

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import threading
@@ -60,6 +61,7 @@ class Preferences:
     queue_send_mode: str = "immediate"
     # Empty preserves the model's configured/default effort until explicitly chosen.
     reasoning_level: str = ""
+    reasoning_levels: dict[str, str] = field(default_factory=dict)
     glass_opacity: int = 40
     # 已废弃：用户消息的底框（气泡）已经移除，这个值不再参与任何绘制。
     # 保留字段只为兼容旧配置文件——读进来会被忽略，写回时按默认值落盘。
@@ -90,7 +92,7 @@ PREFERENCE_FIELDS = (
     "show_thinking", "stream_animation", "startup_animation", "startup_animation_style",
     "wallpaper_effects_enabled",
     "enabled_tools", "permission_mode",
-    "capability_mode", "queue_send_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
+    "capability_mode", "queue_send_mode", "reasoning_level", "reasoning_levels", "glass_opacity", "bubble_opacity", "chat_font_size",
     "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version", "ui_tools_version", "terminal_tools_version", "git_tools_version",
 )
 
@@ -224,6 +226,21 @@ def preferences_from_mapping(
         capability_mode = str(value("capability_mode"))
         queue_send_mode = str(value("queue_send_mode"))
         reasoning_level = str(value("reasoning_level"))
+        raw_levels = value("reasoning_levels")
+        if isinstance(raw_levels, str):
+            try:
+                raw_levels = json.loads(raw_levels)
+            except ValueError:
+                raw_levels = {}
+        reasoning_levels = (
+            {
+                str(k): str(v)
+                for k, v in raw_levels.items()
+                if isinstance(k, str) and k and str(v) in {"low", "high", "max"}
+            }
+            if isinstance(raw_levels, dict)
+            else dict(base.reasoning_levels)
+        )
         appearance = {}
         for name in APPEARANCE_BOUNDS:
             low, high = APPEARANCE_BOUNDS[name]
@@ -286,6 +303,7 @@ def preferences_from_mapping(
         capability_mode=capability_mode,
         queue_send_mode=queue_send_mode,
         reasoning_level=reasoning_level if reasoning_level in {"low", "high", "max"} else "",
+        reasoning_levels=reasoning_levels,
         **appearance,
     )
 
@@ -319,6 +337,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "capability_mode": preferences.capability_mode,
         "queue_send_mode": preferences.queue_send_mode,
         "reasoning_level": preferences.reasoning_level,
+        "reasoning_levels": dict(preferences.reasoning_levels),
         "glass_opacity": preferences.glass_opacity,
         "bubble_opacity": preferences.bubble_opacity,
         "chat_font_size": preferences.chat_font_size,

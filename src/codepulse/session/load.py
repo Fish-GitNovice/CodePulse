@@ -1,6 +1,7 @@
 from pathlib import Path
 from ..llm import Message
 from ..sessions import _load_jsonl, load_session as _load_legacy, rebuild_from_session
+from .list import project_of
 
 
 def load_session(session_dir: str | Path, session_id: str | None = None) -> list[Message]:
@@ -9,7 +10,6 @@ def load_session(session_dir: str | Path, session_id: str | None = None) -> list
         return _load_jsonl(path / "conversation.jsonl", path.name)[1].messages()
     if session_id is None:
         session_id = path.name
-        path = path.parent.parent.parent
-    return _load_legacy(str(path), session_id)[1].messages()
+    return _load_legacy(str(project_of(path)), session_id)[1].messages()
 
 __all__ = ["load_session", "rebuild_from_session"]

@@ -28,11 +28,11 @@ from ..conversation import Conversation
 from ..compact import ContextManager, SessionRuntime, new_session_runtime
 from ..compact.token import estimate_request
 _DEFAULT_ESTIMATE_REQUEST = estimate_request
-from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
+from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, ExecutionResult, SubagentAction, is_blocking, parse_subagent_decision
 from ..llm import ImageBlock, Message, Provider, Request, ToolCallComplete, ToolResultBlock
 from ..llm.output import OutputContract, infer_output_contract
 from ..permission.models import PermissionMode
-from ..prompt import build_system_prompt, plan_reminder, reply_reminder, system_reminder
+from ..prompt import build_system_prompt, compose_role_prompt, plan_reminder, reply_reminder, system_reminder
 from ..prompt.scoped import ScopedInstructions
 from ..tool import Registry
 from ..tool.ask_user import MAX_QUESTION_CHAIN, asked_in_chain
@@ -252,6 +252,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
         # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
         self.hook_engine = hook_engine
+        if hook_engine is not None and not self.is_subagent and hasattr(hook_engine, "set_subagent_runner"):
+            hook_engine.set_subagent_runner(self._run_hook_subagent)
         session_runtime = context_runtime or new_session_runtime(self.cwd)
         session_runtime.hook_engine = hook_engine
         self.context_manager = ContextManager(provider, session_runtime, summary_provider=summary_provider)
@@ -393,6 +395,78 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         }
         payload.update(extra)
         return payload
+
+    async def _run_hook_subagent(
+        self,
+        action: SubagentAction,
+        payload: dict[str, Any],
+        timeout: float,
+        blocking: bool,
+    ) -> ExecutionResult:
+        """Execute a bounded, read-only review subagent for a ``subagent`` hook rule."""
+        from ..conversation import Conversation
+        from ..secret_guard import redact
+        from ..subagent import load_catalog
+
+        if self.is_subagent:
+            return ExecutionResult(error="nested subagent hook is disallowed")
+
+        role_prompt = (
+            "你是一个只读安全与规范审查子 Agent。仅使用只读工具核查上下文，禁止任何修改。\n"
+            "最后必须输出一行 JSON 判定：{\"decision\": \"allow\" | \"block\", \"reason\": \"简明原因\"}。"
+        )
+        try:
+            catalog = load_catalog(self.cwd)
+            definition = catalog.resolve(action.agent_name)
+            if definition is not None and definition.system_prompt:
+                role_prompt = f"{definition.system_prompt}\n\n{role_prompt}"
+        except Exception:
+            pass
+
+        try:
+            review_system = compose_role_prompt(self.system, role_prompt, source=f"hook:{action.agent_name}")
+        except ValueError:
+            review_system = self.system
+
+        read_only_tools = ["read", "find", "search", "read_image", "git_status", "git_diff", "git_log"]
+        user_dir = self.permission_engine.rules.user_dir if self.permission_engine is not None else None
+        sandbox = self.permission_engine.sandbox if self.permission_engine is not None else None
+        review_engine = PermissionEngine(
+            self.cwd,
+            mode="plan",
+            user_dir=user_dir,
+            sandbox=sandbox,
+            parent=self.permission_engine,
+        )
+        reviewer = Agent(
+            self.provider,
+            self.registry,
+            system_prompt=review_system,
+            options=AgentOptions(
+                cwd=self.cwd,
+                max_turns=4,
+                allowed_tools=read_only_tools,
+                dont_ask=True,
+                origin="definition",
+                tool_loading="full",
+            ),
+            runtime=AgentRuntime(
+                permission_engine=review_engine,
+                hook_engine=None,
+                summary_provider=self.context_manager.summary_provider,
+            ),
+        )
+        safe_payload, _ = redact(json.dumps(payload, ensure_ascii=False, sort_keys=True)[:12000])
+        review_task = (
+            f"审查要求（来自 Hook 角色 {action.agent_name}）：\n{action.prompt}\n\n"
+            f"事件负载：\n```json\n{safe_payload}\n```\n\n"
+            "请先用只读工具核实必要上下文，最后严格输出 JSON：{\"decision\": \"allow\" 或 \"block\", \"reason\": \"...\"}。"
+        )
+        reply = await asyncio.wait_for(
+            reviewer.run_to_completion(Conversation(), review_task),
+            timeout=max(0.1, float(timeout)),
+        )
+        return parse_subagent_decision(reply, blocking=blocking)
 
     async def _dispatch_hook(self, event: HookEvent, **extra: Any) -> DispatchResult:
         """派发一个生命周期事件；prompt 动作的文本进入下一轮 reminder 队列。
@@ -690,7 +764,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 active_response.end = replace(active_response.end, response_items=[])
             yield Event(text=suffix)
         if violations:
-            remaining = self._spec_audit(active_response.text, artifacts)
+            remaining = await asyncio.to_thread(self._spec_audit, active_response.text, artifacts)
             self.spec_violations = remaining
             if remaining:
                 suffix = '\n\n规格核对：' + '；'.join(remaining) + '。'
@@ -879,6 +953,13 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                                   and state.completion.assessment()['status'] == 'completed')
                 if final_round and not verified_final:
                     assert state.request is not None
+                    if (state.active_response is not None
+                            and state.turn_contract is None
+                            and state.active_response.visible_chars < len(state.active_response.text)):
+                        tail = state.active_response.text[state.active_response.visible_chars:]
+                        state.active_response.visible_chars = len(state.active_response.text)
+                        yield Event(text=tail)
+                        yield Event(text_done=True)
                     state.termination_reason, done_event = self._apply_final_round_block(
                         conv, state.active_response, state.request,
                         deadline_closing=deadline_closing, stalled=state.stalled,

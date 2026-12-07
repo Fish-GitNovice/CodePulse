@@ -189,6 +189,10 @@ class ProjectRegistry:
 
     def forget_session(self, project: str | Path, session_id: str) -> None:
         """会话被删除后清掉它的索引项：最近活动时间（含旧版访问时间），以及指向它的「上次停留」。"""
+        resolved = resolved_path(project)
+        view = self.views.get(resolved)
+        if view is not None and view.session_id == session_id:
+            self.views.pop(resolved, None)
         key = self.session_key(project)
         self.settings.remove("activity/" + key + "/" + session_id)
         self.settings.remove("recent/" + key + "/" + session_id)

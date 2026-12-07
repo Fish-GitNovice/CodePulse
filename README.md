@@ -124,10 +124,12 @@ flowchart LR
 
 | 档位 | 读取 / 搜索 | 写入 / 编辑 | 命令执行 | 可用端 |
 | --- | :---: | :---: | :---: | :---: |
-| `default` 默认权限 | 自动允许 | 需确认 | 需确认 | 桌面 / 终端 |
-| `acceptEdits` 帮我批准 | 自动允许 | 自动允许 | 需确认 | 终端 |
-| `plan` 规划模式 | 自动允许 | 仅允许 `.codepulse/plans/` | 拒绝 | 终端 |
-| `bypassPermissions` 完全访问 | 自动允许 | 自动允许 | 自动允许 | 桌面 / 终端 |
+| `default` 默认权限 | 自动允许 | 需确认 | 需确认 | 桌面 / 终端 / 定时任务 |
+| `acceptEdits` 帮我批准 / 允许编辑 | 自动允许 | 自动允许 | 需确认（项目测试/构建等任务自动允许） | 终端 / 定时任务 |
+| `plan` 规划模式 | 自动允许 | 仅允许 `.codepulse/plans/` | 拒绝 | 桌面 / 终端 |
+| `bypassPermissions` 完全访问 | 自动允许 | 自动允许 | 自动允许 | 桌面 / 终端 / 定时任务 |
+
+> 桌面对话仅提供 `default` 与 `bypassPermissions`（及规划模式开关），历史配置或 `/permission mode acceptEdits` 会安全降级为 `default` 并明确提示；定时任务与终端保留 `acceptEdits`，用于在无需开放任意命令的前提下自动完成项目内文件编辑与构建检查。
 
 > [!IMPORTANT]
 > **必须知晓的真实边界**：

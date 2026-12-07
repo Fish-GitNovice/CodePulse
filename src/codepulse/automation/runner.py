@@ -110,7 +110,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
 
 
 async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: str | None = None):
-    from ..agent import Agent
+    from ..agent import Agent, AgentOptions, AgentRuntime
     from ..config import ConfigError
     from ..model_scope import load_execution_config, validate_execution_source
     from ..conversation import Conversation
@@ -222,11 +222,24 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         system = build_system_prompt(instructions=load_instructions(project),
                                      memory=MemoryManager(project).build_system_reminder(),
                                      skills_catalog=render_skills_catalog(catalog.to_prompt_records()))
-        agent = Agent(provider, registry, system, cwd=project, active_skills=active,
-                      permission_engine=engine, permission_prompt=no_interactive_approval,
-                      allowed_tools=allowed, denied_tools=denied,
-                      max_iterations=30, summary_provider=summary_provider,
-                      tool_loading='adaptive' if len(allowed) > 16 else 'full')
+        agent = Agent(
+            provider,
+            registry,
+            system,
+            options=AgentOptions(
+                cwd=project,
+                allowed_tools=allowed,
+                denied_tools=denied,
+                max_iterations=30,
+                tool_loading='adaptive' if len(allowed) > 16 else 'full',
+            ),
+            runtime=AgentRuntime(
+                active_skills=active,
+                permission_engine=engine,
+                permission_prompt=no_interactive_approval,
+                summary_provider=summary_provider,
+            ),
+        )
         agent.execution_journal, agent.requested_execution_id = journal, run_id
         if resume_from:
             agent.resume_execution_id = resume_from

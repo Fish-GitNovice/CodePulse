@@ -24,19 +24,34 @@ LEGACY_TOOL_NAMES: dict[str, str] = {
     "grep": "search",
 }
 
-# 系统自带工具与元工具的注册名。集中在这里，Skill 工具名校验与 Agent 的
-# 权限注册共用同一份名单，避免两处各写一份后悄悄漂移。
-BUILTIN_TOOL_NAMES = frozenset({
-    *GIT_TOOL_NAMES, "start_preview",
-    "terminal_screenshot",
-    "read_document_image", "validate_file", "review_ui",
-    "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
-    "deliver",
-    "verify_task", "task_executions", "continue_task", "update_plan",
-    "web_search", "web_fetch", "get_weather",
-    "browser", "browser_snapshot", "schedule", "schedule_list",
-    "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user",
-})
+# 权限语义分组与元工具名单：全局唯一来源，permission.engine / agent.types 共用。
+PATH_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file"})
+READ_TOOLS = PATH_READ_TOOLS | frozenset({"find", "search", "load_skill"})
+WRITE_TOOLS = frozenset({"write", "edit", "generate_image", "generate_video"})
+COMMAND_TOOLS = frozenset({"run", "terminal_screenshot", *GIT_TOOL_NAMES})
+NETWORK_TOOLS = frozenset({"web_search", "web_fetch", "get_weather"})
+AUTOMATION_TOOLS = frozenset({"browser", "browser_snapshot", "open_preview", "start_preview", "schedule", "schedule_list"})
+SKILL_TOOLS = frozenset({"load_skill", "install_skill"})
+FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
+
+# 元工具：注册进 registry 后要自动被权限引擎认识，否则会掉进「未知工具」被硬拒。
+META_TOOL_NAMES = (
+    "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage",
+    "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams",
+    "TaskCreate", "TaskUpdate", "ask_user", "verify_task",
+    "task_executions", "continue_task", "update_plan",
+)
+
+# 系统自带工具与元工具的注册名。由上述分类集合与元工具名单派生，避免多处维护后悄悄漂移。
+BUILTIN_TOOL_NAMES = frozenset(
+    FILE_TOOLS
+    | COMMAND_TOOLS
+    | SKILL_TOOLS
+    | NETWORK_TOOLS
+    | AUTOMATION_TOOLS
+    | frozenset(META_TOOL_NAMES)
+    | frozenset({"deliver"})
+)
 
 # Skill 不得占用的名字：内置/元工具、旧注册名，以及权限层的命令与文件别名。
 # 注册表本身会拒绝同名覆盖，但桌面端先在不含内置工具的临时注册表里登记
@@ -55,8 +70,17 @@ def canonical_tool_name(name: str) -> str:
 
 
 __all__ = [
+    "AUTOMATION_TOOLS",
     "BUILTIN_TOOL_NAMES",
+    "COMMAND_TOOLS",
+    "FILE_TOOLS",
     "LEGACY_TOOL_NAMES",
+    "META_TOOL_NAMES",
+    "NETWORK_TOOLS",
+    "PATH_READ_TOOLS",
+    "READ_TOOLS",
     "RESERVED_SKILL_TOOL_NAMES",
+    "SKILL_TOOLS",
+    "WRITE_TOOLS",
     "canonical_tool_name",
 ]

@@ -29,7 +29,11 @@ def check(directory: Path) -> None:
         packaged = set(archive.namelist())
     assets = {'codepulse/assets/fonts/ResourceHanRoundedCN-Medium.ttf',
               'codepulse/assets/fonts/ResourceHanRoundedCN-Bold.ttf',
-              'codepulse/assets/fonts/OFL-License.txt', 'codepulse/assets/boot/intro.mp4',
+              'codepulse/assets/fonts/OFL-License.txt',
+              'codepulse/assets/fonts/Inter-Variable.ttf',
+              'codepulse/assets/fonts/Inter-Italic-Variable.ttf',
+              'codepulse/assets/fonts/Inter-OFL.txt',
+              'codepulse/assets/boot/intro.mp4',
               'codepulse/account/web/authorize.html', 'codepulse/account/web/auth.js'}
     if missing := assets - packaged:
         raise ValueError(f'Wheel is missing assets: {sorted(missing)}')

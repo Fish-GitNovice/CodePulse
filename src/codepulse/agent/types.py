@@ -77,11 +77,7 @@ CLARIFICATION_REJECTIONS = {
     'repeated_clarification': "模型在同一件事上重复追问，本轮已停止；已有内容已保留。",
     'clarification_budget': "本任务的追问次数已到上限，模型仍在追问，本轮已停止；已有内容已保留。",
 }
-# 这些是系统自带工具，不走「Skill 专属工具」的自动注册——否则 Agent 与任务
-# 管理元工具的审批理由会被说成「Skill 专属工具」。名单定义在 toolnames，
-# Skill 解析器共用同一份（见 RESERVED_SKILL_TOOL_NAMES）。
-# 元工具：注册进 registry 后要自动被权限引擎认识，否则会掉进「未知工具」被硬拒。
-META_TOOL_NAMES = ("Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user", "verify_task", "task_executions", "continue_task", "update_plan")
+from ..toolnames import META_TOOL_NAMES as META_TOOL_NAMES
 # 这些是循环自己写进历史的提示语，取子 Agent 最终文本时要跳过它们。
 _SYNTHETIC_TEXTS = frozenset({MAX_ITERATIONS_NOTICE, UNKNOWN_TOOL_NOTICE, CANCELLED_NOTICE, ERROR_NOTICE, NO_PROGRESS_NOTICE, TURN_LIMIT_NOTICE})
 # 工具依赖的模型能力。未声明对应能力时不暴露、也拒绝执行：把本地图片塞进

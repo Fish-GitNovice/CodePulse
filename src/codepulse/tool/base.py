@@ -74,6 +74,35 @@ class Tool(Protocol):
     async def execute(self, args: str | dict[str, Any]) -> Result: ...
 
 
+def _matches_schema_type(value: Any, kind: str) -> bool:
+    if kind == "integer":
+        return not isinstance(value, bool) and isinstance(value, int)
+    if kind == "number":
+        return not isinstance(value, bool) and isinstance(value, (int, float))
+    if kind == "array":
+        return isinstance(value, list)
+    if kind == "object":
+        return isinstance(value, dict)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "null":
+        return value is None
+    if kind == "string":
+        return isinstance(value, str)
+    return True
+
+
+_TYPE_LABELS = {
+    "integer": "整数",
+    "number": "数字",
+    "array": "数组",
+    "object": "对象",
+    "boolean": "布尔值",
+    "null": "空值",
+    "string": "字符串",
+}
+
+
 class BaseTool:
     name = ""
     description = ""
@@ -110,27 +139,17 @@ class BaseTool:
             for name, value in args.items():
                 if name not in properties:
                     raise ValueError(f"未知参数：{name}")
-                kind = properties[name].get("type", "string")
-                if kind == "integer":
-                    if isinstance(value, bool) or not isinstance(value, int):
-                        raise ValueError(f"{name} 必须是整数")
-                    if value < properties[name].get("minimum", value) or value > properties[name].get("maximum", value):
+                prop_schema = properties[name]
+                raw_type = prop_schema.get("type", "string")
+                kinds = [str(k) for k in raw_type] if isinstance(raw_type, (list, tuple)) else [str(raw_type)]
+                if not any(_matches_schema_type(value, k) for k in kinds):
+                    expected = " 或 ".join(_TYPE_LABELS.get(k, k) for k in kinds)
+                    raise ValueError(f"{name} 必须是{expected}")
+                if not isinstance(value, bool) and isinstance(value, (int, float)) and ("integer" in kinds or "number" in kinds):
+                    if value < prop_schema.get("minimum", value) or value > prop_schema.get("maximum", value):
                         raise ValueError(f"{name} 超出允许范围")
-                elif kind == 'array':
-                    if not isinstance(value, list):
-                        raise ValueError(f'{name} 必须是数组')
-                elif kind == 'object':
-                    if not isinstance(value, dict):
-                        raise ValueError(f'{name} 必须是对象')
-                elif kind == 'boolean':
-                    # 注意 bool 是 int 的子类：这里必须判 bool 类型本身，
-                    # 不能用排除 int 的写法，否则 True/False 会被误拒。
-                    if not isinstance(value, bool):
-                        raise ValueError(f'{name} 必须是布尔值')
-                elif not isinstance(value, str):
-                    raise ValueError(f"{name} 必须是字符串")
             for name in ("path", "command", "pattern"):
-                if name in args and not args[name].strip():
+                if name in args and isinstance(args[name], str) and not args[name].strip():
                     raise ValueError(f"{name} 不能为空")
             result = await self._execute(args)
             pre_truncate_len = len(result.content)

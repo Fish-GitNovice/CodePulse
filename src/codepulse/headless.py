@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence, cast
 
 from . import __version__, sessions
-from .agent import Agent, CoreSessionService, Event, PlanMode
+from .agent import Agent, AgentOptions, AgentRuntime, CoreSessionService, Event, PlanMode
 from .agent.agent_tool import SubAgentHost
 from .config import ConfigError, ProviderConfig, load_effective
 from .conversation import Conversation
@@ -344,21 +344,27 @@ async def run_headless_async(
         allowed_tools = list(options.allowed_tools) if options.allowed_tools is not None else None
         mode = PlanMode.PLAN if options.permission_mode == "plan" else PlanMode.NORMAL
 
+        agent_options = AgentOptions(
+            cwd=str(cwd),
+            max_iterations=options.max_turns,
+            allowed_tools=allowed_tools,
+            denied_tools=denied_tools,
+        )
+        agent_runtime = AgentRuntime(
+            permission_engine=engine,
+            permission_prompt=no_interactive_approval,
+            active_skills=active_skills,
+            summary_provider=summary_provider,
+            hook_engine=hook_engine,
+        )
         turn_start_index = len(conversation.history)
         if controller is not None:
             agent = controller.create_agent(
                 provider,
                 registry,
                 system,
-                cwd=str(cwd),
-                max_iterations=options.max_turns,
-                permission_engine=engine,
-                permission_prompt=no_interactive_approval,
-                active_skills=active_skills,
-                allowed_tools=allowed_tools,
-                denied_tools=denied_tools,
-                summary_provider=summary_provider,
-                hook_engine=hook_engine,
+                options=agent_options,
+                runtime=agent_runtime,
             )
             controller.submit_user(
                 options.prompt,
@@ -370,15 +376,8 @@ async def run_headless_async(
                 provider,
                 registry,
                 system,
-                cwd=str(cwd),
-                max_iterations=options.max_turns,
-                permission_engine=engine,
-                permission_prompt=no_interactive_approval,
-                active_skills=active_skills,
-                allowed_tools=allowed_tools,
-                denied_tools=denied_tools,
-                summary_provider=summary_provider,
-                hook_engine=hook_engine,
+                options=agent_options,
+                runtime=agent_runtime,
             )
             conversation.add_user(options.prompt, images=image_blocks or None)
 
@@ -515,6 +514,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         daemon_args = ["--cwd", parsed_raw.cwd, "--permission-mode", parsed_raw.permission_mode]
         if parsed_raw.model:
             daemon_args.extend(["--model", parsed_raw.model])
+        if parsed_raw.max_turns != MAX_AGENT_ITERATIONS:
+            daemon_args.extend(["--max-turns", str(parsed_raw.max_turns)])
+        if parsed_raw.allowed_tools.strip():
+            daemon_args.extend(["--allowed-tools", parsed_raw.allowed_tools.strip()])
         return daemon_main(daemon_args)
     try:
         options = parse_args(raw)
@@ -538,7 +541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.output_format == "json":
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     elif options.output_format == "text":
-        from .tui.view import strip_terminal_escapes
+        from .terminal_text import strip_terminal_escapes
         if result.answer:
             print(strip_terminal_escapes(result.answer))
         if result.error:

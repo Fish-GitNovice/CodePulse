@@ -120,6 +120,11 @@ def vector_failure(vector) -> str | None:
         return None
     if vector.get('invisible'):
         return '主 SVG 图形整体不可见（opacity=0 或 visibility=hidden）'
+    dup_ids = vector.get('duplicate_ids') or []
+    if dup_ids:
+        sample = '、'.join(str(item) for item in dup_ids[:4])
+        return (f'检测到重复的 DOM/SVG id（{sample}），会导致渐变/遮罩引用与脚本动画绑定错乱'
+                '（如 getElementById 误抓渐变节点而非图形）；请确保每个 id 全局唯一')
     total = vector.get('primitive_count') or 0
     instances = vector.get('instance_count', total)
     collapsed = vector.get('collapsed_primitives') or 0
@@ -153,6 +158,15 @@ def vector_failure(vector) -> str | None:
     simple = vector.get('simple_primitives') or 0
     grads = vector.get('gradient_count') or 0
     tex = vector.get('texture_layers') or 0
+    mega_pipes = vector.get('mega_round_strokes') or 0
+    if figure_mode and mega_pipes >= 2:
+        return (f'角色/插画主体使用了 {mega_pipes} 条超粗圆头空心管线（fill="none" 充当颈部/躯干），'
+                '即使背景图元较多仍明显呈现拼装管道感；生物躯干、脖颈与四肢应改用平滑闭合轮廓填充（<path fill="...">）或 cap() 胶囊')
+    bordered_overlaps = vector.get('bordered_overlap_pairs') or 0
+    if figure_mode and (bordered_overlaps >= 4 or (bordered_overlaps >= 3 and round_caps >= 6)):
+        return (f'角色/插画存在 {bordered_overlaps} 组带完整外框线的闭合部件直接叠压拼贴（产生剪纸硬盖接缝感）；'
+                '禁止给头/颈/躯干/翅/尾每个部件单独加描边后层层硬叠，请改为无内部交叉描边的色阶渐变融合'
+                '（或底层统一外轮廓、顶层 <g stroke="none"> 填色融合），四肢改用 cap() 半圆封口胶囊')
     if (figure_mode and curved is not None and curved == 0 and simple >= 10
             and filled_shapes > 0 and simple / filled_shapes >= 0.80
             and grads == 0 and tex == 0):
@@ -212,9 +226,11 @@ def judge(metrics: dict) -> dict:
             texts = vector.get('text_count') or 0
             denom = max(1, vector.get('rendered_primitives') or total)
             if thick_strokes >= 6 and texts < 6:
+                hint = ('建议改用两端半圆封口渐细填充胶囊 capsule() 替代粗描边直线/折线肢体'
+                        if vector.get('figure') else '确认肢体与体块未退化为管线拼接')
                 warnings.append(
                     f'SVG 结构偏粗描边（粗描边空心 {thick_strokes}/{denom}、闭合填充 {filled_shapes}、'
-                    f'渐变 {grads}、滤镜/遮罩 {tex}），确认肢体与体块未退化为管线拼接'
+                    f'渐变 {grads}、滤镜/遮罩 {tex}），{hint}'
                 )
             elif vector.get('figure') and filled_shapes >= 6 and grads == 0 and tex == 0 and (vector.get('unique_fills') or 0) < 3:
                 warnings.append(
@@ -226,6 +242,17 @@ def judge(metrics: dict) -> dict:
                 warnings.append(
                     f'角色/插画未检测到贝塞尔曲线 <path>（基础几何 {vector.get("simple_primitives")}/{filled_shapes}），'
                     '确认主体轮廓并非简单几何堆砌'
+                )
+            angular_closed = vector.get('angular_closed_paths') or 0
+            if vector.get('figure') and angular_closed >= 4:
+                warnings.append(
+                    f'检测到 {angular_closed} 个纯折线闭合多边形 <path>（无贝塞尔曲线），'
+                    '确认生物躯干、四肢或羽翼未退化为直尺切角木板'
+                )
+            bordered_overlaps = vector.get('bordered_overlap_pairs') or 0
+            if vector.get('figure') and bordered_overlaps >= 2:
+                warnings.append(
+                    f'检测到 {bordered_overlaps} 组带描边闭合形状重叠拼贴，确认主体交界处未呈现剪纸贴片接缝感'
                 )
     if metrics['saturation'] < 0.10:
         warnings.append(f"平均饱和度很低（{metrics['saturation']:.2f}），确认是有意的单色调设计")

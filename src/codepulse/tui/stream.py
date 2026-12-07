@@ -14,7 +14,7 @@ import asyncio
 from contextlib import aclosing
 import time
 
-from ..agent import Agent, ToolPhase
+from ..agent import Agent, AgentOptions, AgentRuntime, ToolPhase
 from ..background import background_scope
 from ..tool import with_cwd
 from .transcript import Transcript
@@ -48,16 +48,20 @@ async def consume_stream(app) -> None:
             app.provider,
             app.registry,
             system,
-            version=app.version,
-            cwd=app.effective_cwd(),
-            max_iterations=app.preferences.max_iterations,
-            permission_engine=app.permission_engine,
-            permission_prompt=app.permission_prompt,
-            on_loop_complete=app.on_loop_complete,
-            active_skills=app.active_skills,
-            hook_engine=app.hook_engine,
-            tool_filter=app.team_tool_filter,
-            summary_provider=getattr(app, "summary_provider", None),
+            options=AgentOptions(
+                version=app.version,
+                cwd=app.effective_cwd(),
+                max_iterations=app.preferences.max_iterations,
+            ),
+            runtime=AgentRuntime(
+                permission_engine=app.permission_engine,
+                permission_prompt=app.permission_prompt,
+                on_loop_complete=app.on_loop_complete,
+                active_skills=app.active_skills,
+                hook_engine=app.hook_engine,
+                tool_filter=app.team_tool_filter,
+                summary_provider=getattr(app, "summary_provider", None),
+            ),
             agent_factory=Agent,
         )
         from ..model_scope import execution_source

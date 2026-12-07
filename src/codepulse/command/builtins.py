@@ -105,7 +105,7 @@ def register_builtins(reg: Registry) -> None:
         # 项目级 shell / http 动作（hook/trust.py 的信任门）。
         Command("hooks", "列出或确认生命周期 Hook", Kind.LOCAL, handle_hooks, accepts_arguments=True),
         # 子 Agent 角色与后台任务。
-        Command("agents", "列出或确认子 Agent 角色", Kind.LOCAL, handle_agents),
+        Command("agents", "列出或确认子 Agent 角色", Kind.LOCAL, handle_agents, accepts_arguments=True),
         Command("teams", "打开团队窗口（Ctrl+T）", Kind.UI, teams, aliases=("team",)),
         Command("tasks", "列出后台任务", Kind.LOCAL, handle_tasks),
         Command("task", "查看或取消后台任务", Kind.LOCAL, handle_task, accepts_arguments=True),

@@ -625,6 +625,8 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         if previous_provider is not self.provider or previous_summary is not self.summary_provider:
             self._schedule_close_providers(previous_provider, previous_summary)
         self.memory_extractor = MemoryExtractor(self.provider, self.memory_manager)
+        if getattr(self, "skill_executor", None) is not None:
+            self.skill_executor.config = cfg
         if self.writer is not None:
             self.writer.model, self.writer.provider = self.provider.model, self.provider.name
         # 记下新 provider 出厂时的输出预算，再按当前性能挡位覆盖（均匀档恢复原值）。
@@ -939,6 +941,8 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         enabled = set(self.preferences.enabled_tools)
         from ..tool_catalog import BUILTIN_TOOLS
         for name in BUILTIN_TOOLS:
+            if not self.registry.has_registered(name):
+                continue
             if name in enabled:
                 self.registry.enable(name)
             else:

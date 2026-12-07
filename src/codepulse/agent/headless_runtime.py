@@ -551,6 +551,8 @@ def _build_daemon_service(
     model: str = "",
     permission_mode: str = "default",
     permission_prompt: Callable[[Any], Awaitable[str]] | None = None,
+    max_turns: int | None = None,
+    allowed_tools: list[str] | None = None,
 ) -> tuple[CoreSessionService, Callable[[], Any]]:
     from typing import cast
 
@@ -560,6 +562,7 @@ def _build_daemon_service(
     from ..permission.models import PermissionMode
     from ..tool import new_default_registry
     from .runner import Agent
+    from .types import AgentOptions, AgentRuntime, MAX_ITERATIONS
 
     providers = load_effective(cwd).providers
     if not providers:
@@ -584,9 +587,15 @@ def _build_daemon_service(
     agent = Agent(
         provider,
         registry,
-        cwd=str(cwd),
-        permission_engine=engine,
-        permission_prompt=permission_prompt or _deny_prompt,
+        options=AgentOptions(
+            cwd=str(cwd),
+            max_iterations=max_turns if max_turns is not None and max_turns > 0 else MAX_ITERATIONS,
+            allowed_tools=allowed_tools,
+        ),
+        runtime=AgentRuntime(
+            permission_engine=engine,
+            permission_prompt=permission_prompt or _deny_prompt,
+        ),
     )
     service = CoreSessionService(agent, conv)
 
@@ -603,8 +612,10 @@ def _build_daemon_service(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CodePulse Core Agent headless stdio JSONL daemon")
     parser.add_argument("--cwd", default=".", help="Workspace root directory")
-    parser.add_argument("--model", default="", help="Optional provider/model name")
+    parser.add_argument("-m", "--model", default="", help="Optional provider/model name")
     parser.add_argument("--permission-mode", default="default", help="Permission mode")
+    parser.add_argument("--max-turns", type=int, default=None, help="Optional max tool turns per request")
+    parser.add_argument("--allowed-tools", default="", help="Optional comma-separated allowed tool whitelist")
     parser.add_argument(
         "--echo-only",
         action="store_true",
@@ -644,11 +655,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return "deny"
         return await server_holder[0].request_permission(req)
 
+    allowed = [t.strip() for t in args.allowed_tools.split(",") if t.strip()] or None
     service, cleanup = _build_daemon_service(
         cwd,
         model=args.model,
         permission_mode=args.permission_mode,
         permission_prompt=_rpc_permission if args.interactive_permissions else None,
+        max_turns=args.max_turns,
+        allowed_tools=allowed,
     )
 
     async def _serve() -> None:

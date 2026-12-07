@@ -336,7 +336,7 @@ class _AgentPhasesMixin:
         active_response.calls.clear()
         if active_response.end is not None:
             active_response.end = replace(active_response.end, response_items=[])
-        if active_response.visible_chars < len(active_response.text):
+        if request.output_contract is None and active_response.visible_chars < len(active_response.text):
             tail = active_response.text[active_response.visible_chars:]
             active_response.visible_chars = len(active_response.text)
             emitted.append(Event(text=tail))

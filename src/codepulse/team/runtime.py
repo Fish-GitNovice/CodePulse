@@ -8,7 +8,7 @@ from dataclasses import replace
 _LOG = logging.getLogger(__name__)
 
 from .. import sessions
-from ..agent import Agent
+from ..agent import Agent, AgentOptions, AgentRuntime
 from ..agent.agent_tool import AgentArgs, AgentTool
 from ..conversation import Conversation
 from ..task import Status
@@ -109,15 +109,28 @@ class TeamRuntime:
         # 已经完整限定真实工具集合；多套一层只认已注册名的 tool_filter 会把虚拟的
         # discover_tools 一起过滤掉，迫使队友把全部 MCP schema 一次性塞进首轮请求而爆窗。
         agent = TeammateAgent(
-            base.provider, registry, system_prompt=system, cwd=cwd, version=host.version,
-            permission_engine=base.permission_engine, approval_upgrader=base.approval_upgrader,
-            hook_engine=host.hook_engine, max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
-            file_history=base.file_history,
-            allowed_tools=allowed, denied_tools=list(definition.disallowed_tools),
-            dont_ask=definition.dont_ask, origin="team", team_context=TeamContext(team.name, member.name),
-            notification_fn=lambda: self.manager.drain(team.name, member.name),
-            summary_provider=host.summary_provider if base.provider is host.provider else None,
-            tool_loading=base.tool_loading,
+            base.provider,
+            registry,
+            system_prompt=system,
+            options=AgentOptions(
+                cwd=cwd,
+                version=host.version,
+                max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
+                allowed_tools=allowed,
+                denied_tools=list(definition.disallowed_tools),
+                dont_ask=definition.dont_ask,
+                origin="team",
+                tool_loading=base.tool_loading,
+            ),
+            runtime=AgentRuntime(
+                permission_engine=base.permission_engine,
+                approval_upgrader=base.approval_upgrader,
+                hook_engine=host.hook_engine,
+                file_history=base.file_history,
+                notification_fn=lambda: self.manager.drain(team.name, member.name),
+                summary_provider=host.summary_provider if base.provider is host.provider else None,
+            ),
+            team_context=TeamContext(team.name, member.name),
         )
         return agent
 
@@ -264,6 +277,23 @@ class TeamRuntime:
         self.watchers.add(watcher)
         watcher.add_done_callback(self.watchers.discard)
 
+    def validate_wake(self, member, message_type):
+        if member.backend_type != "in-process" or message_type == "shutdown_request":
+            return
+        if member.status == "stopped":
+            raise ValueError("队员已经终止，请重新创建队员")
+        bt = self.tasks.get(member.task_id)
+        if message_type == "plan_approval_response" and bt and not bt.terminated:
+            raise ValueError("队员仍在生成计划")
+        if bt and not bt.terminated:
+            return
+        if member.plan_mode_required and message_type != "plan_approval_response":
+            return
+        if bt is not None and bt.status is not Status.COMPLETED:
+            raise ValueError(f"队员任务状态为 {bt.status}，请重新启动队员")
+        if message_type == "plan_approval_response" and not member.plan_mode_required:
+            raise ValueError("队员没有待审批的计划")
+
     async def wake(self, team, member, message_type, payload):
         if message_type == "shutdown_request":
             if member.backend_type != "in-process":
@@ -296,29 +326,40 @@ class TeamRuntime:
             return
         if bt is not None and bt.status is not Status.COMPLETED:
             raise ValueError(f"队员任务状态为 {bt.status}，请重新启动队员")
+        prev_plan_mode = member.plan_mode_required
         if message_type == "plan_approval_response":
             if not member.plan_mode_required:
                 raise ValueError("队员没有待审批的计划")
-            if bt and not bt.terminated:
-                raise ValueError("队员仍在生成计划")
             member.plan_mode_required = not bool(payload.get("approve", False))
-        if bt is None:
+        next_status = "planning" if member.plan_mode_required else "running"
+        if bt is None or bt.sub_agent is None:
             agent = self._make_agent(team, member)
             conv = self._conversation(member)
             if not member.plan_mode_required and message_type == "plan_approval_response":
                 host = self.agent_tool.host()
                 agent.permission_engine.set_mode(host.permission_engine.mode if host and host.permission_engine else "default")
-            member.status = "planning" if member.plan_mode_required else "running"
-            member.task_id = await self.tasks.launch(agent, conv, self._task_name(team, member), "处理团队邮箱中的新指令。")
+            try:
+                member.task_id = await self.tasks.launch(agent, conv, self._task_name(team, member), "处理团队邮箱中的新指令。")
+            except BaseException:
+                member.plan_mode_required = prev_plan_mode
+                raise
+            member.status = next_status
         else:
+            prev_mode = bt.sub_agent.permission_engine.mode
             if message_type == "plan_approval_response":
                 host = self.agent_tool.host()
                 target_mode = "plan" if member.plan_mode_required else (
                     host.permission_engine.mode if host and host.permission_engine else "default"
                 )
                 bt.sub_agent.permission_engine.set_mode(target_mode)
-            member.status = "planning" if member.plan_mode_required else "running"
-            await self.tasks.send_message(self._task_name(team, member), "处理团队邮箱中的新指令。")
+            try:
+                await self.tasks.send_message(self._task_name(team, member), "处理团队邮箱中的新指令。")
+            except BaseException:
+                member.plan_mode_required = prev_plan_mode
+                if message_type == "plan_approval_response":
+                    bt.sub_agent.permission_engine.set_mode(prev_mode)
+                raise
+            member.status = next_status
         team.save()
         self._watch(team, member)
 

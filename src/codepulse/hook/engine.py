@@ -22,7 +22,7 @@ import sys
 from collections.abc import Iterable
 
 from .event import Event, is_blocking, parse_event
-from .executor import ExecutionResult, Executor
+from .executor import ExecutionResult, Executor, SubagentRunner
 from .matcher import eval_condition
 from .rule import DispatchResult, Payload, Rule
 
@@ -36,6 +36,10 @@ class Engine:
         self._pending: set[asyncio.Task] = set()
         # async 动作的结果没有调用方在等，先攒起来，下一次 dispatch 时一起交出去。
         self._deferred_prompts: list[str] = []
+
+    def set_subagent_runner(self, runner: SubagentRunner | None) -> None:
+        """Bind or clear the runtime callback used for ``subagent`` hook actions."""
+        self.executor.subagent_runner = runner
 
     # ── 查询（/hooks 用）───────────────────────────────────────
 

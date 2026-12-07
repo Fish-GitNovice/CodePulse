@@ -266,6 +266,32 @@ def _title_metadata_path(cwd: str | Path, session_id: str) -> Path:
     return path
 
 
+def has_title_override(cwd: str | Path, session_id: str) -> bool:
+    """Return whether *session_id* carries an explicit user-renamed title."""
+    try:
+        return bool(_read_title_override(_title_metadata_path(cwd, session_id)))
+    except ValueError:
+        return False
+
+
+def forget_session_meta(cwd: str | Path, session_id: str) -> None:
+    """Drop cached listing metadata for *session_id* after history rewind."""
+    if not session_id:
+        return
+    try:
+        archive = get_session_file_path(cwd, session_id)
+    except ValueError:
+        archive = None
+    if archive is not None:
+        with _META_MEMO_LOCK:
+            _LOADED_META_CACHE.pop((str(archive), session_id), None)
+    with _META_CACHE_LOCK:
+        for base in {str(cwd), str(Path(cwd).resolve())}:
+            key = (base, session_id)
+            _LAST_META.pop(key, None)
+            _LAST_META_FINGERPRINT.pop(key, None)
+
+
 
 
 
@@ -1149,19 +1175,61 @@ def _live_title(cwd: str, session_id: str, messages: list[Message], cached: str)
     override = _read_title_override(_title_metadata_path(cwd, session_id))
     if override:
         return override
+    if not messages:
+        return "未命名会话"
     if cached not in PLACEHOLDER_TITLES:
         return cached
     candidate = title_from_messages(messages)
     return candidate if candidate not in PLACEHOLDER_TITLES else cached
 
 
+def seed_live_meta(
+    cwd: str,
+    session_id: str,
+    messages: list[Message],
+    *,
+    model: str = "",
+    provider: str = "",
+    size_bytes: int = 0,
+    explicitly_created: bool = True,
+) -> SessionMeta:
+    """Populate the in-memory live meta cache without re-reading the archive from disk."""
+    title = title_from_messages(messages) if messages else "未命名会话"
+    updated = max((float(m.created_at) for m in messages if m.created_at), default=0.0)
+    preview = _last_assistant_preview(messages)
+    meta = SessionMeta(
+        session_id=session_id,
+        title=title,
+        updated_at=updated,
+        message_count=len(messages),
+        model=model,
+        provider=provider,
+        size_bytes=size_bytes,
+        explicitly_created=explicitly_created,
+        preview=preview,
+    )
+    return _remember_meta(cwd, session_id, meta)
+
+
 def _live_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMeta:
     """Summarise an open conversation without re-reading its archive."""
     meta = _get_remembered_meta(cwd, session_id)
     if meta is None:
-        # Never listed before (rare): pay one scan, then reuse it from here on.
+        # Never listed before: inspect the archive in memory if it exists, without
+        # writing synchronous disk meta caches on the GUI thread for an active session.
         path = get_session_file_path(str(cwd), session_id)
-        meta = _scan_jsonl_meta(path, session_id)
+        if path.exists():
+            replay = _ArchiveReplay(keep_messages=False)
+            replay.feed_file(path)
+            meta = replay.meta(path, session_id)
+        else:
+            meta = SessionMeta(
+                session_id=session_id,
+                title=title_from_messages(messages) if messages else "未命名会话",
+                updated_at=0.0,
+                message_count=len(messages),
+                explicitly_created=bool(messages),
+            )
     updated = max((float(m.created_at) for m in messages if m.created_at), default=0.0)
     preview = _last_assistant_preview(messages) or meta.preview
     return _remember_meta(cwd, session_id, replace(
@@ -1208,8 +1276,12 @@ def _fast_jsonl_meta_preview(archive: Path, session_id: str, size: int) -> Sessi
     except OSError:
         _LOG.debug("快速预览扫描大 JSONL 会话失败: %s", archive, exc_info=True)
     stat = archive.stat()
-    title = (_read_title_override(archive.with_name("metadata.json")) or replay.saved_title
-             or replay.fallback_title or "未命名会话")
+    saved = replay.saved_title if replay.saved_title not in PLACEHOLDER_TITLES else None
+    title = (_read_title_override(archive.with_name("metadata.json"))
+             or saved
+             or replay.fallback_title
+             or replay.active_title
+             or "未命名会话")
     return SessionMeta(
         session_id,
         title,
@@ -1278,6 +1350,7 @@ def list_sessions(
     ``sessions/desktop/``，两端的记录因此互不出现。
     """
     directory = sessions_dir(cwd)
+    resolved_dir = directory.resolve()
     try:
         scanner = os.scandir(directory)
     except (FileNotFoundError, NotADirectoryError, OSError):
@@ -1289,7 +1362,7 @@ def list_sessions(
             name = entry.name
             try:
                 entry_path = Path(entry.path)
-                if _is_reparse_or_symlink(entry_path) or not entry_path.resolve().is_relative_to(directory):
+                if _is_reparse_or_symlink(entry_path) or not entry_path.resolve().is_relative_to(resolved_dir):
                     continue
                 if entry.is_dir(follow_symlinks=False) and re.fullmatch(r"[A-Za-z0-9_-]+", name):
                     session_dirs.append((name, entry.path))

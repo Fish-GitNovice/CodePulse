@@ -385,6 +385,7 @@ class _ArchiveReplay:
         self.stopped = False
         self.saved_title: str | None = None
         self.fallback_title: str | None = None
+        self.active_title: str | None = None
         self.preview = ""
         self.original_seen = False
         self.updated = 0.0
@@ -477,7 +478,11 @@ class _ArchiveReplay:
                         item.created_at = timestamp
                 self._replace(replacement)
                 if kind == "snapshot" and isinstance(record.get("title"), str):
-                    self.saved_title = record["title"]
+                    raw_title = record["title"]
+                    self.saved_title = raw_title
+                    if raw_title in PLACEHOLDER_TITLES:
+                        # 回滚到空会话会写入占位标题快照；清掉回滚前遗留的首句回退标题。
+                        self.fallback_title = None
             elif kind != "metadata":
                 message = _sessions_symbol('_valid_message', _valid_message)(record)
                 if message.created_at is None and timestamp > 0:
@@ -498,6 +503,7 @@ class _ArchiveReplay:
         self.pending = set()
         self.stopped = False
         self.preview = ""
+        self.active_title = None
         for message in replacement:
             self._accept(message)
         if not self.original_seen:
@@ -523,6 +529,10 @@ class _ArchiveReplay:
                 return
             self.pending.update(use_ids)
         self.count += 1
+        if self.active_title is None:
+            candidate = _title_candidate(message)
+            if candidate:
+                self.active_title = candidate
         if message.role == "assistant" and message.content.strip():
             self.preview = _preview_text(message.content)
         if self.keep_messages:
@@ -543,8 +553,12 @@ class _ArchiveReplay:
 
     def meta(self, path: Path, session_id: str) -> SessionMeta:
         stat = path.stat()
-        title = (_read_title_override(path.with_name("metadata.json")) or self.saved_title
-                 or self.fallback_title or "未命名会话")
+        saved = self.saved_title if self.saved_title not in PLACEHOLDER_TITLES else None
+        title = (_read_title_override(path.with_name("metadata.json"))
+                 or saved
+                 or self.fallback_title
+                 or self.active_title
+                 or "未命名会话")
         return SessionMeta(session_id, title, self.updated or stat.st_mtime, self.last_valid,
                            self.model, self.provider, stat.st_size, self.explicitly_created,
                            self.preview)
@@ -560,6 +574,7 @@ class _ArchiveReplay:
             "stopped": self.stopped,
             "saved_title": self.saved_title,
             "fallback_title": self.fallback_title,
+            "active_title": self.active_title,
             "original_seen": self.original_seen,
             "updated": self.updated,
             "model": self.model,
@@ -611,6 +626,7 @@ class _ArchiveReplay:
         replay.stopped = bool(payload["stopped"])
         replay.saved_title = payload["saved_title"]
         replay.fallback_title = payload["fallback_title"]
+        replay.active_title = payload.get("active_title")
         replay.original_seen = bool(payload["original_seen"])
         replay.updated = float(payload["updated"])
         replay.model = payload["model"] or ""

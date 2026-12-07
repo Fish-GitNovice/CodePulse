@@ -172,7 +172,8 @@ class TeamManager:
             slug = base
             suffix = 2
             while (self.root / slug).exists():
-                slug = f"{base}-{suffix}"
+                tag = f"-{suffix}"
+                slug = f"{base[:64 - len(tag)]}{tag}"
                 suffix += 1
             directory = self.root / slug
             team = Team(slug, directory, backend)
@@ -218,6 +219,8 @@ class TeamManager:
                 raise ValueError("队员已经终止，请重新创建队员")
             if type == "plan_approval_response" and (not member.plan_mode_required or member.active):
                 raise ValueError("队员没有已完成且待审批的计划")
+            if self.runtime and member.name != "lead" and type != "shutdown_request":
+                self.runtime.validate_wake(member, type)
         for member in recipients:
             team.mailbox(member.name).send(sender, text, summary=summary, type=type, payload=payload)
             if self.runtime and member.name != "lead":
@@ -225,7 +228,8 @@ class TeamManager:
         return [m.name for m in recipients]
 
     def _drain_team(self, team: Team, member: str = "lead") -> list[str]:
-        messages = team.mailbox(member).receive()
+        exclude = ("shutdown_request",) if member != "lead" else ()
+        messages = team.mailbox(member).receive(exclude_types=exclude)
         if not messages:
             return []
         # JSON envelope avoids unescaped XML attributes from user content.

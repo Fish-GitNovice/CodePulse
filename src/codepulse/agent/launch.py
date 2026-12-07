@@ -21,7 +21,7 @@ from ..hook import Engine as HookEngine
 from ..llm import Provider
 from ..permission import PermissionEngine, PermissionPrompt
 from ..tool import Registry
-from . import MAX_ITERATIONS, Agent, Event, Origin
+from . import MAX_ITERATIONS, Agent, AgentOptions, AgentRuntime, Event, Origin
 from .context import current_caller
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -72,17 +72,21 @@ async def launch_fork(opts: ForkLaunchOpts) -> str:
         opts.provider,
         opts.registry,
         system_prompt=opts.system_prompt or None,
-        version=opts.version,
-        cwd=opts.cwd,
-        max_turns=limit,
-        file_history=history,
-        permission_engine=opts.permission_engine,
-        permission_prompt=opts.permission_prompt,
-        context_runtime=runtime,
-        hook_engine=opts.hook_engine,
-        allowed_tools=opts.allowed_tools,
-        denied_tools=list(opts.denied_tools),
-        origin=opts.origin,
+        options=AgentOptions(
+            version=opts.version,
+            cwd=opts.cwd,
+            max_turns=limit,
+            allowed_tools=opts.allowed_tools,
+            denied_tools=list(opts.denied_tools),
+            origin=opts.origin,
+        ),
+        runtime=AgentRuntime(
+            file_history=history,
+            permission_engine=opts.permission_engine,
+            permission_prompt=opts.permission_prompt,
+            context_runtime=runtime,
+            hook_engine=opts.hook_engine,
+        ),
     )
     return await agent.run_to_completion(opts.conversation, "", events=opts.events)
 

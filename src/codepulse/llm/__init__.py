@@ -27,7 +27,7 @@ from __future__ import annotations
 import inspect
 import logging
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Literal, Protocol, Union, cast
 
 _LOG = logging.getLogger(__name__)
@@ -317,6 +317,8 @@ def stream_request(
             Conversation(request.messages), system=system,
             tools=request.tools if tools is None else tools,
         ))
+    if tools is not None and tools != request.tools:
+        request = replace(request, tools=tools)
     return cast(AsyncGenerator[StreamEvent, None], provider.stream(request))
 
 

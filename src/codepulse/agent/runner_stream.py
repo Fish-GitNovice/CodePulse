@@ -256,6 +256,7 @@ class _AgentStreamMixin:
                                 'type': 'message', 'role': 'assistant',
                                 'content': [{'type': 'output_text', 'text': validated, 'annotations': []}]}])
                 response.text = validated
+                response.visible_chars = len(validated)
                 yield Event(text=validated)
                 yield Event(text_done=True)
         except asyncio.CancelledError:
@@ -308,9 +309,8 @@ class _AgentStreamMixin:
             _wake_consumer()
 
         def _push_nowait(value: Any) -> None:
-            if len(buf) < 64:
-                buf.append(value)
-                _wake_consumer()
+            buf.append(value)
+            _wake_consumer()
 
         async def pump() -> None:
             cancelled = False

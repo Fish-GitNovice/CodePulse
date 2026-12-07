@@ -163,27 +163,15 @@ def graphics_reminder():
 
 
 def figure_reminder():
-    """2D 角色/插画的验收口径：判的是造型，不是渲染。
-
-    这类任务反复出现的失败不是"没画"，而是"每一轮都更正确、没有一轮更好看"：
-    模型把"不好看"翻译成一串能命名的缺陷，然后逐条打补丁，骨架一直没换。
-    根因是口径里没有目标表征（想画成什么样）与判据（怎么算画对了）。
-    """
-    return ('【2D 角色/插画造型验收】\n'
-            '截图全绿只证明"画出来了"，不证明"像"。这一项必须按造型判据单独过：\n'
-            '① 先定目标表征再代码联动：在 JS 中定义共享锚点表 ANCHOR（地面线、轮心、坐垫、曲柄、手把、颈根、头心、喙根、篮筐等），'
-            '由同一套坐标函数或父 <g transform> 驱动相连部件的路径与挂载，严禁各部位单独硬写脱离锚点的死坐标（避免改头断颈、腿穿车架、道具飘出容器）；'
-            '同时定 5 个明度值（主体亮面/主体暗面/次级块面/深色端点/背景）。没有参照图就先找 1 张侧视参考'
-            '（web_search / web_fetch 取原图并 read_image 看），按比例换算。\n'
-            '② 三条硬判据，任一条不过就改骨架，不许只挪坐标：\n'
-            '   构造方式——严禁使用粗描边空心线段（fill="none" + stroke-width + stroke-linecap="round"）拼装躯干、四肢、颈喙等体积部件（线框/圆柱拼接会被 ui_metrics 直接拦截）；体积部件必须用闭合轮廓填充（<path fill="...">）配合明暗分层或渐变塑造，描边只用于 1~2px 细节线或轮廓收边；\n'
-            '   体块比例——主体长宽比、头宽/体长、喙长/头宽是否接近参照；\n'
-            '   部件衔接——顶线是否一条顺下来（禁"球上插一根管""一刀直切糊在球上"）、颈-头-喙有无台阶或断开间隙、手脚与车把/踏板/篮筐内道具是否实接；\n'
-            '   明暗分界——相邻部件至少差一个明度台阶（喙与喉囊、翼与体、颈与胸），不能全白糊成一团。\n'
-            '③ 验收只看特写：ui_test 计划里传 "figure": true 并用 screenshot_selectors 指定角色组（如 ["#pelican"]）。'
-            '整屏图 1 个坐标单位≈1 像素，看不出 3~5 像素的改动，会把"没生效"读成"到位"。\n'
-            '④ 同一处连续 2 轮只改数字坐标而轮廓节点没变，判定"方案无效"，必须换构造方式'
-            '（重定体块 / 换参照 / 换分层），再收尾。\n')
+    """2D 角色/插画的验收口径：整体轮廓流畅、无内部拼贴接缝、动画灵动、快速收敛。"""
+    return ('【2D 角色/插画造型要点】\n'
+            '① 无接缝一体造型：保持 400~800 行精简结构，主体用平滑贝塞尔闭合曲线（`C`/`Q`）与半圆封口胶囊 `cap()` 塑造；'
+            '**禁止给头/颈/躯干/翅/尾每个部件单独加完整外框线后叠压拼贴（产生剪纸硬盖感）**——'
+            '改为**无内描边色阶渐变融合**（相邻交界不描边，只用明暗色差、暖象牙柔和阴影或仅在最外缘加开放弧线），避免纯线框火柴人或硬折线多边形。\n'
+            '② 舒展姿态与生动动态：通过共享锚点 ANCHOR（轮心、曲柄、车把、髋点）对齐联动；'
+            '蹬踏/步态保持微前倾动势与自然屈膝幅度（大腿+小腿略长于髋到踏心落差），并加入随风波浪飘带、头部微颠、眨眼等次级随动，避免僵硬贴片感。\n'
+            '③ 协调细节与直接交付：兼顾画面细节（12+ 细辐条双层轮圈、镂空齿盘、明亮眼神光与自然配景）与构图纯净（不裁切主体，不额外加角落标牌）；'
+            '直接跑 1 次 `ui_test` 看图核对，无明显穿帮即收敛交付。\n')
 
 
 def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has_open_preview=True,
@@ -222,11 +210,11 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             compact_anchors += ('【2D/游戏视觉核对】深度优先于广度：核对桌面与窄屏完整网格列数、角色部件连接与接地投影、'
                                 '前景背景风格统一、无粗黑贴纸框/斑马投影/惨白受击穿帮与 HUD 压字。\n')
         if figure:
-            compact_anchors += ('【2D 角色造型核对】只看特写：体块比例 / 部件衔接 / 明暗分界三条逐条过；'
-                                '轮廓节点没变就说明这轮没改到造型，不要以"已收敛"收尾。\n')
+            compact_anchors += ('【2D 角色看图三点核对】① 无拼贴接缝：头/颈/躯干/翅/喙交界不能各自带一圈外框硬盖拼贴，白羽不压冷灰脏块；'
+                                '② 穿戴与胶囊肢体：围巾贴合颈部不浮空成圈，四肢用平滑胶囊无粗线棒/膝盖圆点或硬木板；'
+                                '③ 方向与细节：行进时地面/背景相对主体朝反方向移动，12+ 辐条与镂空齿盘清晰；无明显穿帮即收敛交付。\n')
         return ('【交互成品视觉验收】\n'
-                + ('造型判据（体块比例 / 部件衔接 / 明暗分界）逐条过之前，不算收敛；'
-                   '通过之后才按"不为轻微主观细节无限返工"收尾。\n' if figure else
+                + ('无明显阻塞缺陷即可直接收尾交付，不为轻微主观细节多轮返工；\n' if figure else
                    '集中修清阻塞问题与明显视觉差距（2~3 轮改查内收敛，不为轻微主观细节无限返工）；\n')
                 + '若修改了源码须重跑 ui_test，全部就绪后调用 deliver 登记主入口 HTML（并可用 open_preview 展示）。\n'
                 + recreate_block
@@ -237,8 +225,9 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             + ('、game-2d' if game else '')
             + ('、graphics' if graphics else '')
             + ' Skill 落实构图、层级、色彩与质感，不套同一种默认模板；'
-              '纯 2D/SVG/Canvas 动画让全屏画布做主角并配紧凑悬浮控制栏，禁止擅自加杂志刊号/大标题卡框；'
-              '用户要求的动画须默认播放（paused=false，禁因 reduced-motion 首帧锁死暂停），SVG rotate() 用角度制（弧度×180/π）。\n'
+              '纯 2D/SVG/Canvas 动画让全屏画布做主角并配紧凑悬浮控制栏，禁止擅自加杂志刊号/大标题卡框或角落心情标牌；'
+              '用户要求的动画须默认播放（paused=false，禁因 reduced-motion 首帧锁死暂停），SVG rotate() 用角度制（弧度×180/π）；'
+              '朝右行进时路面/前景向左移（用 translate(-dx,0)，若对从左向右 <path> 用 stroke-dashoffset 须正向递增 +v*t，禁负值导致路面倒着走）。\n'
             '实现后在真实浏览器验证桌面与窄屏的布局、交互、失败/重开流程，分别检查首屏、关键区域与活跃交互状态。'
             '有 read_image 时直接看图；主模型无视觉但有 review_ui 时调用视觉模型审查；用户有参考图时用 reference_path 或 read_image 对照相近视口与区域。'
             '发现缺陷后集中修清所有阻塞问题与明显可见差距（不要人为限制每轮只改两三项），复查截图如仍有明显硬伤则在同一回合继续收敛，不要改一半就列出“还剩几项”停下；'
@@ -266,8 +255,7 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(kind=ui, tool_id=该 run ID) 并读取截图。'
             '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。'
             '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。'
-            + ('角色/插画任务例外：plan.json 须传 "figure": true 与 screenshot_selectors（指向角色组），验收只认这张特写——'
-               '整屏图分辨不出造型改动，等于没验收。' if figure else ''))
+            + ('（角色/插画可直接跑 1 次 `ui_test` 看整屏与窄屏图确认，无需自写额外裁图脚本，无硬伤即 1 轮交付。）' if figure else ''))
 
 
 class UIQuality:
@@ -313,6 +301,8 @@ class UIQuality:
         self.region_screenshots = set()
         # 保留上一轮关键截图（优先局部特写 + 桌面主图），供多轮修改做回归对照，防止修好 A 却改断 B。
         self.previous_round_screenshots = []
+        # 保留本轮 ui_metrics 返回的 SVG 结构告警（避免只在回执日志里被主模型忽略）。
+        self.metric_warnings = []
 
     def set_reference_images(self, records):
         self.reference_images = list(records or ())
@@ -565,6 +555,7 @@ class UIQuality:
         self.screenshot_groups.clear()
         self.visual_issues.clear()
         self.visual_advisories.clear()
+        self.metric_warnings.clear()
         self.metrics_ready = False
 
     def _refresh_sources(self):
@@ -685,6 +676,14 @@ class UIQuality:
             self.screenshot_stamps = {path: self._stamp(path) for path in captures}
             self.screenshot_hashes = {path: self._file_hash(path) for path in captures}
             self.screenshot_groups = self._build_screenshot_groups(evidence)
+        warnings = []
+        structural_keys = ('带描边闭合形状', '带完整外框线', '偏粗描边', '纯折线闭合多边形', '未检测到贝塞尔曲线')
+        for viewport in evidence.get('viewports', []):
+            for item in viewport.get('checks', []):
+                for msg in item.get('warnings', ()) or ():
+                    if isinstance(msg, str) and any(key in msg for key in structural_keys) and msg not in warnings:
+                        warnings.append(msg)
+        self.metric_warnings = warnings[:3]
         self.screenshots = captures
         self._test_position = source
 
@@ -700,9 +699,6 @@ class UIQuality:
             elif self.graphics and not self.metrics_ready:
                 missing.append('画面指标未测：重跑 ui_test 并保留 kind=visual 断言'
                                '（饱和度、亮度分布、canvas 后备缓冲），没有数字不算验收')
-            elif self.figure and not self.region_screenshots:
-                missing.append('角色/插画缺局部特写：ui_test 计划里加 "figure": true 与 screenshot_selectors（指向角色组）。'
-                               '整屏图分辨不出 3~5px 的造型改动，造型判据必须在特写上核对')
             elif not (self.metrics_ready and self.visual_tools == set()) and (
                     not self.screenshots
                     or any(self.viewed.get(path, -1) <= self._test_position for path in self.screenshots)):
@@ -766,6 +762,9 @@ class UIQuality:
         if advisories:
             details.append('当前截图的较明显视觉瑕疵（建议一并修复后重测）：'
                            + json.dumps(advisories, ensure_ascii=False))
+        if self.metric_warnings:
+            details.append('本次 DOM/SVG 结构预警（请消除剪纸拼贴描边与粗线肢体）：'
+                           + json.dumps(self.metric_warnings, ensure_ascii=False))
         tested = bool(self.changed and self.tested_revision == self.revision and self.screenshots)
         return (workflow_reminder(self.game, self.graphics,
                                   has_start_preview=self.has_start_preview,
