@@ -89,7 +89,7 @@ QLabel#muted { color: @muted; font-size:14px; }
 QLabel#sideHeading {
     color: @muted; font-size:12px; font-weight: 500; letter-spacing: 0.3px;
 }
-QPlainTextEdit#promptInput { font-size:15px; color: #202124; }
+QPlainTextEdit#promptInput { font-size:15px; color: @ink; }
 QLabel#composerKicker { color: @faint; font-size:12px; font-weight: 700; }
 QLabel#navigationEmpty { color: @muted; font-size:13px; padding: 24px 6px; }
 QLabel#modeBadge {
@@ -104,9 +104,9 @@ QPushButton:focus { background: @hover; }
 QPushButton#newChat { background: @ink; color: @canvas; border: none; border-radius: 8px; }
 QPushButton#projectButton { background: transparent; font-weight: 500; padding: 0; text-align: left; }
 QPushButton#projectButton[projectActive="true"] { font-weight: 700; }
-QPushButton#addAttachment { background: @field; border-radius: 17px; padding: 0; font-size: 25px; }
+QPushButton#addAttachment { background: @field; border-radius: 14px; padding: 0; font-size: 21px; }
 QPushButton#attachmentRemove { background: transparent; border: none; padding: 0; font-size: 17px; }
-QPushButton#send { background: @accent; border: 1px solid @accent; color: #ffffff; border-radius: 17px; font-size: 23px; padding: 0; }
+QPushButton#send { background: @accent; border: 1px solid @accent; color: #ffffff; border-radius: 14px; font-size: 19px; padding: 0; }
 QPushButton#send:hover { background: @accent_strong; }
 QPushButton#send:disabled { background: @border; border-color: @border; color: rgba(255,255,255,220); }
 QPushButton#windowButton { border: none; border-radius: 0; padding: 0; color: @muted; font-size: 17px; }

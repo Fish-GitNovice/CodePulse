@@ -126,6 +126,9 @@ class WallpaperMotion(QObject):
         self.job.connect(self._composer.compose)
         self._composer.published.connect(self._composed)
         self._thread.start()
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.stop)
         window.installEventFilter(self)
         self.sync_source()
 
@@ -513,17 +516,21 @@ class WallpaperMotion(QObject):
         self._active = False
         self._player.stop()
 
+    def stop(self) -> None:
+        self._closed = True
+        self._active = False
+        self._player.stop()
+        if self._stream is not None:
+            stream, self._stream = self._stream, None
+            stream.stop_stream()
+        if self._thread.isRunning():
+            self._thread.quit()
+            self._thread.wait(2000)
+
     def eventFilter(self, watched, event):
         kind = event.type()
         if kind == QEvent.Type.Close:
-            self._closed = True
-            self._active = False
-            self._player.stop()
-            if self._stream is not None:
-                stream, self._stream = self._stream, None
-                stream.stop_stream()
-            self._thread.quit()
-            self._thread.wait(2000)
+            self.stop()
         elif kind in _INPUT_EVENTS:
             self.note_input(kind, buttons=event.buttons() if kind == QEvent.Type.MouseMove
                             else Qt.MouseButton.NoButton)

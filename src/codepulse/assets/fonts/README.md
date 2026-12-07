@@ -1,16 +1,19 @@
 # Bundled fonts
 
-All Latin/English text across the project (UI, chat, code, terminal, diff viewer,
-and web sign-in) uses the unmodified Google Sans Code variable TrueType font,
+Surface UI and reading Latin/English text across the project uses the unmodified
+Inter variable TrueType fonts (`Inter-Variable.ttf` and `Inter-Italic-Variable.ttf`,
+SIL OFL 1.1 in `Inter-OFL.txt`, [Google Fonts source](https://github.com/google/fonts/tree/main/ofl/inter)),
 falling back to CJK families for Chinese characters.
-Its copyright notice and SIL Open Font License are in `GoogleSansCode-OFL.txt`.
-[Google Fonts source](https://github.com/google/fonts/tree/main/ofl/googlesanscode)
 
-## UI fonts
+Code, inline code chips, terminal, diff viewer, and monospace technical text use
+the unmodified Google Sans Code variable TrueType font (`GoogleSansCode-Variable.ttf`,
+SIL OFL 1.1 in `GoogleSansCode-OFL.txt`,
+[Google Fonts source](https://github.com/google/fonts/tree/main/ofl/googlesanscode)).
+
+## Additional assets
 
 `GoogleSans-Variable.ttf` and its license (`GoogleSans-OFL.txt`) remain bundled
-as an unmodified Google Fonts asset ([source](https://github.com/google/fonts/tree/main/ofl/googlesans));
-active UI/code/reading Latin stacks use `Google Sans Code`.
+as an unmodified Google Fonts asset ([source](https://github.com/google/fonts/tree/main/ofl/googlesans)).
 
 Resource Han Rounded CN 0.990 is the Simplified Chinese variant of
 [Resource Han Rounded](https://github.com/CyanoHao/Resource-Han-Rounded).

@@ -47,10 +47,18 @@ SEND_QUEUE_DARK_PRESSED = QColor("#3b58e8")
 SEND_IDLE_DARK = QColor("#2d2d30")
 SEND_IDLE_LIGHT = QColor("#ebebeb")
 
-# composer 卡片那一圈 1px 细线。深色档取比卡面亮一档的精致中性灰并从上沿微高光自然过渡；
+# composerFlat 胶囊的设计高，GlassSelector._sync_selector_height 与发送圆钮共用
+# 这一个数：圆钮要跟胶囊同高，两处必须同源。
+FLAT_PILL_HEIGHT = 28
+# 发送/停止圆钮的盒子边长：圆面绘制时四周各内缩 1.5×档位（按下 2×档位）留抗锯齿
+# 余量，所以盒子按「胶囊设计高 + 3」登记，圆面直径才正好等于胶囊高度——
+# 默认档 27 盒 → 24 圆面 vs 24 胶囊；18 号档 35 盒 → 31 圆面 vs 31 胶囊。
+SEND_ROUND_BUTTON = FLAT_PILL_HEIGHT + 3
+
+# composer 卡片那一圈 1px 细线。深色档对齐参考图走纯中性灰 #333333，四边一致且无偏蓝渐变；
 # 浅色档取轻盈清晰的中性冷灰，勾出细腻的浮层轮廓。
-COMPOSER_OUTLINE_DARK = QColor("#38383d")
-COMPOSER_OUTLINE_DARK_BOTTOM = QColor("#2c2c30")
+COMPOSER_OUTLINE_DARK = QColor("#333333")
+COMPOSER_OUTLINE_DARK_BOTTOM = QColor("#333333")
 COMPOSER_OUTLINE_LIGHT = QColor("#dcdce1")
 COMPOSER_OUTLINE_LIGHT_BOTTOM = QColor("#d0d0d6")
 
@@ -60,33 +68,36 @@ def composer_outline() -> QColor:
     return COMPOSER_OUTLINE_DARK if theme.is_dark() else COMPOSER_OUTLINE_LIGHT
 
 
-def _composer_outline_brush(rect: QRectF) -> QLinearGradient:
-    """细腻的顶部微光 1px 描边画刷，令圆角输入卡轮廓自然柔和而不生硬。"""
-    grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
+def _composer_outline_brush(rect: QRectF) -> QColor | QLinearGradient:
+    """composer 1px 轮廓画刷：深色档保持四边均匀的纯中性灰，浅色档保留柔和微光。"""
     if theme.is_dark():
-        grad.setColorAt(0.0, COMPOSER_OUTLINE_DARK)
-        grad.setColorAt(0.45, QColor("#323237"))
-        grad.setColorAt(1.0, COMPOSER_OUTLINE_DARK_BOTTOM)
-    else:
-        grad.setColorAt(0.0, COMPOSER_OUTLINE_LIGHT)
-        grad.setColorAt(0.5, QColor("#d6d6dc"))
-        grad.setColorAt(1.0, COMPOSER_OUTLINE_LIGHT_BOTTOM)
+        return COMPOSER_OUTLINE_DARK
+    grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
+    grad.setColorAt(0.0, COMPOSER_OUTLINE_LIGHT)
+    grad.setColorAt(0.5, QColor("#d6d6dc"))
+    grad.setColorAt(1.0, COMPOSER_OUTLINE_LIGHT_BOTTOM)
     return grad
 
 
 def _widget_device_bounds(painter: QPainter, rect: QRectF) -> tuple[QRectF, float]:
-    """把控件矩形对齐到设备像素网格**内侧**，避免 125%/150% 缩放下底边和右边被剪掉半格。"""
+    """把控件矩形对齐到设备像素网格**内侧**，避免 125%/150% 缩放下四边被剪掉半格。"""
     from codepulse.desktop.theme.desktop_ui import paint_device_ratio
 
     ratio = paint_device_ratio(painter)
-    xform = painter.combinedTransform()
+    # 必须优先读 deviceTransform：paintEvent 中 combinedTransform 不含控件相对后备缓冲的偏移，
+    # 150% 缩放下控件落在 .5 物理像素时会导致顶边被半剪、边线发暗且拐角跳变。
+    xform = painter.deviceTransform()
+    if xform.isRotating() or xform.m11() <= 0 or xform.m22() <= 0:
+        xform = painter.combinedTransform()
+    sx = float(xform.m11()) or ratio
+    sy = float(xform.m22()) or ratio
     tl = xform.map(rect.topLeft())
     br = xform.map(rect.bottomRight())
     eps = 1e-4
-    left = (math.ceil(tl.x() - eps) - tl.x()) / ratio
-    top = (math.ceil(tl.y() - eps) - tl.y()) / ratio
-    right = rect.width() - (br.x() - math.floor(br.x() + eps)) / ratio
-    bottom = rect.height() - (br.y() - math.floor(br.y() + eps)) / ratio
+    left = rect.left() + (math.ceil(tl.x() - eps) - tl.x()) / sx
+    top = rect.top() + (math.ceil(tl.y() - eps) - tl.y()) / sy
+    right = rect.right() - (br.x() - math.floor(br.x() + eps)) / sx
+    bottom = rect.bottom() - (br.y() - math.floor(br.y() + eps)) / sy
     return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top)), ratio
 
 
@@ -109,12 +120,12 @@ def send_fill(hover: bool = False, *, pressed: bool = False, queue: bool = False
 
 # composer 工具条上的裸选择器统一用同一套内边距。文字/图标作为一组在胶囊里
 # 居中，避免「均匀」「完全访问」这类短标签贴着左边、看上去歪歪扭扭。
-FLAT_SELECTOR_PAD = 10
-FLAT_SELECTOR_ICON = 16
-FLAT_SELECTOR_ICON_GAP = 6
-FLAT_SELECTOR_ARROW = 16
+FLAT_SELECTOR_PAD = 8
+FLAT_SELECTOR_ICON = 14
+FLAT_SELECTOR_ICON_GAP = 5
+FLAT_SELECTOR_ARROW = 13
 # 字宽取整/字距会让「刚好等于 sizeHint」的文本被省略号截掉，留几像素余量。
-FLAT_SELECTOR_SLACK = 4
+FLAT_SELECTOR_SLACK = 3
 
 
 class LiquidPanel(QFrame):
@@ -177,8 +188,9 @@ class LiquidPanel(QFrame):
         # 拆成「左圆角 + 拉伸中段 + 右圆角」三段贴图后，面板拖动改宽时不再每像素
         # 重算 24 层高斯模糊（零位图重建）。
         from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
-        card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 2)
-        pad = 7
+        dark = theme.is_dark()
+        card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 5 if dark else 2)
+        pad = 18
         dpr = paint_device_ratio(painter)
         cap = pad + math.ceil(self.radius) + pad
         mid = 4
@@ -187,11 +199,11 @@ class LiquidPanel(QFrame):
             tpl_h = card.height() + 2 * pad
             image = cached_overlay_pixmap(
                 ('composerGlow3', round(card.height()), self.radius,
-                 theme.is_dark(), round(dpr, 3)),
+                 dark, round(dpr, 3)),
                 QSize(math.ceil(tpl_w), math.ceil(tpl_h)), dpr,
                 lambda p: _paint_glow_layers(
                     p, QRectF(pad, pad, tpl_w - 2 * pad, card.height()),
-                    self.radius, theme.is_dark()))
+                    self.radius, dark))
             left = card.left() - pad
             top = card.top() - pad
             total_w = card.width() + 2 * pad
@@ -225,11 +237,11 @@ class LiquidPanel(QFrame):
 
 
 def _paint_glow_layers(painter, card, radius, dark):
-    """输入卡外围的一圈贴边柔光，与弹层共用同一高斯衰减（不露阶梯色带）。"""
+    """输入卡外围的一圈柔和环境投影（深色档向右下微沉，顶边保持干净无暗晕）。"""
     theme.paint_gaussian_shadow_layers(
-        painter, card, float(radius), 6.5,
-        16.0 if dark else 15.0, dy=0.0 if dark else 0.8,
-        sigma=2.2 if dark else 2.4, steps=24,
+        painter, card, float(radius), 15.0 if dark else 7.0,
+        88.0 if dark else 15.0, dy=3.7 if dark else 0.8,
+        sigma=4.8 if dark else 2.4, steps=24,
     )
 
 
@@ -490,11 +502,14 @@ class LiquidButton(QPushButton):
                 return
             if name in {"send", "stop"}:
                 # 内缩 1.5px 留出完整抗锯齿余量，彻底避免圆缘在控件四边被裁平。
+                # 内缩量与内部图形都按 UI 档位缩放：盒子按「胶囊设计高 + 3」登记，
+                # 圆面直径 = 盒边 - 3×档位，才正好和旁边的模型胶囊一样高。
                 dark = theme.is_dark()
                 enabled = self.isEnabled()
                 hovered = enabled and self.underMouse()
                 pressed = enabled and self.isDown()
-                inset = 2.0 if pressed else 1.5
+                unit = typography.ui_scale()
+                inset = (2.0 if pressed else 1.5) * unit
                 side = min(self.width(), self.height()) - inset * 2.0
                 cx, cy = self.width() / 2.0, self.height() / 2.0
                 disc = QRectF(cx - side / 2.0, cy - side / 2.0, side, side)
@@ -530,31 +545,31 @@ class LiquidButton(QPushButton):
                     painter.setPen(QPen(rim, 1.0))
                     painter.drawEllipse(disc.adjusted(0.5, 0.5, -0.5, -0.5))
                 if name == "stop":
-                    sq = 8.6 if pressed else 9.2
+                    sq = (7.4 if pressed else 8.0) * unit
                     painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(glyph_color)
-                    painter.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 2.2, 2.2)
+                    painter.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 2.0, 2.0)
                 elif not enabled and send_state == "preparing":
                     # 附件导入/解析中的三点等待标识
                     painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(glyph_color)
-                    for dx in (-4.4, 0.0, 4.4):
-                        painter.drawEllipse(QPointF(cx + dx, cy), 1.35, 1.35)
+                    for dx in (-3.8 * unit, 0.0, 3.8 * unit):
+                        painter.drawEllipse(QPointF(cx + dx, cy), 1.2 * unit, 1.2 * unit)
                 else:
                     # 单条连续 QPainterPath 绘制向上箭头，线帽与折角全圆滑，高分屏无接头毛刺。
-                    pen = QPen(glyph_color, 1.7, Qt.PenStyle.SolidLine,
+                    pen = QPen(glyph_color, 1.5 * unit, Qt.PenStyle.SolidLine,
                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
                     painter.setPen(pen)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    arrow_y = cy - (0.3 if hovered and not pressed else 0.0)
+                    arrow_y = cy - (0.3 * unit if hovered and not pressed else 0.0)
                     shaft = QPainterPath()
-                    shaft.moveTo(cx, arrow_y + 5.2)
-                    shaft.lineTo(cx, arrow_y - 5.0)
+                    shaft.moveTo(cx, arrow_y + 4.4 * unit)
+                    shaft.lineTo(cx, arrow_y - 4.2 * unit)
                     painter.drawPath(shaft)
                     head = QPainterPath()
-                    head.moveTo(cx - 4.1, arrow_y - 1.1)
-                    head.lineTo(cx, arrow_y - 5.2)
-                    head.lineTo(cx + 4.1, arrow_y - 1.1)
+                    head.moveTo(cx - 3.5 * unit, arrow_y - 0.9 * unit)
+                    head.lineTo(cx, arrow_y - 4.4 * unit)
+                    head.lineTo(cx + 3.5 * unit, arrow_y - 0.9 * unit)
                     painter.drawPath(head)
                 return
             elif name == "addAttachment":
@@ -564,18 +579,18 @@ class LiquidButton(QPushButton):
                 menu_open = bool(self.property("menuOpen"))
                 active = self._clicked_hover or self.underMouse() or menu_open
                 if active:
-                    # 悬停底也吸到设备像素网格上：圆边才不会出现半格灰。
-                    area = theme.inside_stroke_rect(painter, self.rect(), 0)
-                    radius = min(area.width(), area.height()) / 2
-                    theme.paint_surface(painter, area, radius, border=None,
-                                        fill=theme.token_color("selected" if (self._clicked_hover or menu_open)
-                                                               else "hover"))
-                pen = QPen(theme.token_color("ink" if self.isEnabled() else "faint"), 1.55)
+                    # 悬停底与其它输入栏胶囊共用同一套 2.0 描边内缩与圆角绘制，保证高度严格一致。
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(theme.token_color("selected" if (self._clicked_hover or menu_open)
+                                                       else "composer_hover", theme.token("hover")))
+                    area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
+                    radius = min(area.width(), area.height()) / 2.0
+                    painter.drawRoundedRect(area, radius, radius)
+                pen = QPen(theme.token_color("ink" if self.isEnabled() else "faint"), 1.4)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
                 # ＋ 和 × 是同一对笔画：绕中心转 `_glyph_angle`（0°→45° 缓动）。
-                # 转到位时端点落 5.5/√2 ≈ 3.9，与旧版「×」完全重合，动画两端
-                # 都没有跳变。
+                # 转到位时端点落 4.8/√2 ≈ 3.4，与「×」完全重合，动画两端都没有跳变。
                 painter.save()
                 ratio = painter.device().devicePixelRatioF() or 1.0
                 if abs(self._glyph_angle) < 0.01:
@@ -585,8 +600,8 @@ class LiquidButton(QPushButton):
                     cx, cy = self.width() / 2, self.height() / 2
                 painter.translate(cx, cy)
                 painter.rotate(self._glyph_angle)
-                painter.drawLine(QPointF(-5.5, 0), QPointF(5.5, 0))
-                painter.drawLine(QPointF(0, -5.5), QPointF(0, 5.5))
+                painter.drawLine(QPointF(-4.8, 0), QPointF(4.8, 0))
+                painter.drawLine(QPointF(0, -4.8), QPointF(0, 4.8))
                 painter.restore()
                 return
             elif name == "sidebarNewChat" or name == "sidebarUtility" \
@@ -2552,14 +2567,13 @@ class _SessionMenuRule(QWidget):
         from codepulse.desktop.theme.desktop_ui import draw_hairline
 
         inset = ui_px(4) if self._compact else 0
-        col = QColor(255, 255, 255, 28) if theme.is_dark() else QColor(0, 0, 0, 26)
         with QPainter(self) as painter:
             draw_hairline(
                 painter,
                 float(inset),
                 self.height() / 2.0,
                 max(float(inset + 1), float(self.width() - inset)),
-                color=col,
+                color=theme.token("divider"),
             )
 
 
@@ -2835,7 +2849,6 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         self.popup = None
         self._chevron = ChevronAnimator(self)
         self._chevron.changed.connect(self.update)
-        self.setFixedHeight(32)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(heading)
         # 气泡固定在胶囊**正上方**（用户给的参考图四）。不写这一句的话走默认规则
@@ -2846,6 +2859,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         # 「再点一次就收起」交给 PopupToggle：键盘/重放/直接投递三种路径行为一致。
         self.popup_toggle = PopupToggle.attach(
             self, lambda: popup_open(self.popup), self._dismiss_popup)
+        self._sync_selector_height()
 
     def _dismiss_popup(self):
         if self.popup is not None:
@@ -2898,46 +2912,64 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         self.update()
         self.currentIndexChanged.emit(index)
 
+    def _sync_selector_height(self):
+        """Keep fixed height aligned with the current compact/flat pill design height."""
+        flat = bool(self.property("composerFlat") or getattr(self, "_composer_pill", False))
+        design_height = FLAT_PILL_HEIGHT if flat else (32 if self.compact else 30)
+        self.setProperty("_typographyControlHeight", design_height)
+        self.setFixedHeight(typography.ui_px(design_height))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.DynamicPropertyChange and bytes(event.propertyName()) == b"composerFlat":
+            self._sync_selector_height()
+            self.updateGeometry()
+
     def set_compact(self, compact):
         """Change presentation without changing selection or popup behavior."""
         compact = bool(compact)
         if compact == self.compact:
             return
         self.compact = compact
+        self._sync_selector_height()
         self._update_selection_tip()
         self.updateGeometry()
         self.update()
 
-    def _selection_summary(self):
-        return self.text()
-
     def _update_selection_tip(self):
-        summary = self._selection_summary()
-        self.setToolTip(f"{self.hover_tip}：{summary}" if self.compact and summary else self.hover_tip)
-        self.setAccessibleDescription(summary)
+        """悬停提示只说这个胶囊**干什么**，不把当前值拼进去。
+
+        拼值的那版是「更改模型：DeepSeek-V4.1-Flash · Max」——图标态下锚点只有
+        32px，气泡却有一整行那么长，被窗口左边缘一夹就横贯整张输入卡（用户截图
+        反馈"悬浮窗口太长了"）。当前值仍在 `accessibleDescription` 里，读屏照拿。
+        """
+        self.setToolTip(self.hover_tip)
+        self.setAccessibleDescription(self.text())
 
     def sizeHint(self):
-        return QSize(32, 32) if self.compact else self.expanded_size_hint()
+        if self.compact:
+            flat = bool(self.property("composerFlat") or getattr(self, "_composer_pill", False))
+            return QSize(32, FLAT_PILL_HEIGHT if flat else 32)
+        return self.expanded_size_hint()
 
     def expanded_size_hint(self):
         """Measure labels independently of the current responsive state."""
         if self.property("composerFlat"):
-            # 宽度用实际绘制字体（14px）计算，和 paintEvent 保持一致；否则
-            # sizeHint 多出来的几十像素会全部堆在文字右边，看起来像没对齐。
-            font = ui_font(14, 500)
-            text = round(QFontMetricsF(font).horizontalAdvance(self.text()))
+            # 宽度用实际绘制字体（12.5px）计算，并按与上下文胶囊相同的 8px 对称留白。
+            font = ui_font(12.5, 500)
+            text = math.ceil(QFontMetricsF(font).horizontalAdvance(self.text()))
             icon = FLAT_SELECTOR_ICON + FLAT_SELECTOR_ICON_GAP if self._icon else 0
             if self.property("composerSuffix"):
                 # 能力档位是模型名后的灰色后缀：不画箭头，左右留白对称。
                 extra = FLAT_SELECTOR_PAD * 2
-                minimum = 56
+                minimum = 52
             elif self.property("hideArrow"):
                 extra = FLAT_SELECTOR_PAD * 2 + icon
-                minimum = 85
+                minimum = 78
             else:
                 extra = FLAT_SELECTOR_PAD * 2 + icon + FLAT_SELECTOR_ARROW
-                minimum = 85
-            return QSize(min(300, max(minimum, text + extra + FLAT_SELECTOR_SLACK)), 30)
+                minimum = 78
+            return QSize(min(300, max(minimum, text + extra)), ui_px(FLAT_PILL_HEIGHT))
         # 带图标时左侧要多留图标与间距；箭头那侧本来就含在余量里。
         extra = 66 if self._icon else 44
         return QSize(min(300, max(85, self.fontMetrics().horizontalAdvance(self.text()) + extra)), 30)
@@ -2964,19 +2996,17 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                 paint_lens(painter, self.rect(), 8, strength=1.08 if hover else .94,
                            hover=self.paints_keyboard_focus())
             elif active:
-                # 参考图的工具栏是裸文字/裸图标：静止时不画胶囊底，只留悬停反馈。
-                # 底用的是输入卡专用档 `composer_hover`：卡面是 `sheet`，通用
-                # `hover` 压上去在深色档只差 8 个灰阶且方向是变暗，等于没画。
+                # 与上下文用量胶囊、模型选择器共用同一款 28px 紧凑圆角胶囊悬停底色。
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("composer_hover", theme.token("hover")))
                 area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
-                painter.drawRoundedRect(area, area.height()/2, area.height()/2)
+                painter.drawRoundedRect(area, area.height() / 2.0, area.height() / 2.0)
             # 带图标的选择器（权限档位）只在「完全访问权限」档走强调色，与弹层规则一致；
             # 其余档位普通黑，避免用户误以为橙=选中态。
             # 计划模式禁用切换仅锁定操作，当前权限档位的强调色仍需保留。
             accent = self.currentData() == "bypassPermissions"
             hide_arrow = bool(self.property("hideArrow"))
-            label_font = ui_font(14, 500)
+            label_font = ui_font(12.5 if flat else 14, 500)
             painter.setFont(label_font)
             metrics = QFontMetricsF(label_font)
             if accent:
@@ -3037,11 +3067,11 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             typography.draw_text_centred(painter, QRectF(text_left, 0, max(1, text_width), self.height()), text)
             if suffix or hide_arrow:
                 return
-            x = self.width() - FLAT_SELECTOR_PAD - 5 if flat else self.width() - 13
+            x = self.width() - FLAT_SELECTOR_PAD - 4.5 if flat else self.width() - 13
             y = self.height() / 2
             from codepulse.desktop.theme.desktop_ui import draw_chevron
 
-            draw_chevron(painter, QPointF(x, y), size=3.2,
+            draw_chevron(painter, QPointF(x, y), size=2.8 if flat else 3.2,
                          color=theme.token_color("faint"), direction="down",
                          angle=self._chevron.angle)
 

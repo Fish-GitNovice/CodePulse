@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 from weakref import WeakSet
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 from shiboken6 import isValid
@@ -24,12 +24,12 @@ LIVE_RECT_PROBE = 'theme_live_rect'
 
 
 def _iter_theme_widgets(root):
-    """Yield descendant QWidgets while skipping deferred chat/panel subtrees."""
+    """Yield non-hidden descendant QWidgets, keeping visible deferred subtrees."""
     pending = [child for child in root.children() if child.isWidgetType()]
     while pending:
         widget = pending.pop()
         yield widget
-        if widget.property('_codepulseDeferredTheme'):
+        if widget.isHidden():
             continue
         for child in widget.children():
             if child.isWidgetType():
@@ -372,9 +372,7 @@ class ThemeReveal(QWidget):
             if not delta.isEmpty():
                 dirty += delta.boundingRect().adjusted(-4, -4, 4, 4)
             if self.live and self._indicator_timer.isActive():
-                topbar_entry, labels, spinners = self._indicator_entries()
-                if topbar_entry is not None:
-                    dirty += topbar_entry[1]
+                labels, spinners = self._indicator_entries()
                 for _label, rect in labels:
                     dirty += rect
                 for _delegate, _spin_win, cell, _area_right in spinners:
@@ -482,18 +480,9 @@ class ThemeReveal(QWidget):
         """Return active turn indicator rectangles still covered by the old snapshot."""
         window = self.parentWidget()
         if window is None:
-            return None, (), ()
+            return (), ()
         if not self._indicator_targets_ready:
             self._refresh_indicator_targets()
-        topbar = getattr(window, 'topbar', None)
-        topbar_entry = None
-        if topbar is not None and topbar.isVisible() and (topbar._timer.isActive() or topbar._busy_spread > .004):
-            strip = QRect(
-                topbar.mapTo(window, QPoint(0, max(0, topbar.height() - 4))),
-                QSize(topbar.width(), 4),
-            ).intersected(self.rect())
-            if not strip.isEmpty() and self.covered.intersects(strip):
-                topbar_entry = (topbar, strip)
 
         labels = []
         transcript = getattr(window, 'transcript', None)
@@ -516,7 +505,7 @@ class ThemeReveal(QWidget):
             if stale:
                 self._refresh_indicator_targets()
         spinners = self._sidebar_spinner_entries(window)
-        return topbar_entry, tuple(labels), spinners
+        return tuple(labels), spinners
 
     def _tick_indicators(self):
         if self._finished or not self.isVisible() or not self.live or self.covered.isEmpty():
@@ -525,58 +514,30 @@ class ThemeReveal(QWidget):
         if (self.animation.state() == QVariantAnimation.State.Running
                 and (time.monotonic() - self._last_radius_tick) < 0.014):
             return
-        topbar_entry, labels, spinners = self._indicator_entries()
-        if topbar_entry is not None:
-            self.update(topbar_entry[1])
+        labels, spinners = self._indicator_entries()
         for _label, rect in labels:
             self.update(rect)
         for _delegate, _spin_win, cell, _area_right in spinners:
             self.update(cell)
-        if topbar_entry is None and not labels and not spinners:
+        if not labels and not spinners:
             self._indicator_timer.stop()
 
     def _paint_live_indicators(self, painter, dirty_rect):
         if not self.live:
             return
-        topbar_entry, labels, spinners = self._indicator_entries()
-        if topbar_entry is None and not labels and not spinners:
+        labels, spinners = self._indicator_entries()
+        if not labels and not spinners:
             return
         window = self._host
         old_tokens = theme.DESIGN_TOKENS.get(self._old_theme, theme.DESIGN_TOKENS[theme.LIGHT])
         old_ink = QColor(old_tokens['ink'])
         old_muted = QColor(old_tokens['muted'])
-        old_topbar = QColor(old_tokens['topbar'])
         old_canvas = QColor(old_tokens['canvas'])
         old_sidebar = QColor(old_tokens['sidebar'])
-        old_border = old_tokens['sidebar_border']
         bg = getattr(window, '_background_pixmap', None)
         solid = bg is None or bg.isNull()
         dpr = self.snapshot.devicePixelRatioF() or 1.0
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-
-        if topbar_entry is not None:
-            topbar, strip = topbar_entry
-            if dirty_rect.intersects(strip):
-                snapped_strip = snap_frame(QRectF(strip), dpr)
-                if solid:
-                    painter.fillRect(snapped_strip, old_topbar)
-                else:
-                    src = snapped_strip.translated(0, -min(3.0, snapped_strip.top()))
-                    painter.drawPixmap(
-                        snapped_strip,
-                        self.snapshot,
-                        QRectF(src.x() * dpr, src.y() * dpr, src.width() * dpr, src.height() * dpr),
-                    )
-                painter.save()
-                painter.setClipRect(snapped_strip, Qt.ClipOperation.IntersectClip)
-                painter.translate(topbar.mapTo(window, QPoint(0, 0)))
-                topbar._paint_busy_line(
-                    painter,
-                    divider=not topbar._shows_chat_panel(),
-                    ink=old_ink,
-                    divider_color=old_border,
-                )
-                painter.restore()
 
         for label, rect in labels:
             if not dirty_rect.intersects(rect):
@@ -798,14 +759,7 @@ def toggle_theme(window):
     # 切片不会让半新半旧的状态露出来。
     workspace = getattr(window, 'file_workspace', None)
     panel_open = workspace is not None and workspace.isVisible()
-    topbar = getattr(window, 'topbar', None)
-    if topbar is not None:
-        topbar._suppress_busy_grab = True
-    try:
-        snapshot = window.grab() if window.isVisible() else None
-    finally:
-        if topbar is not None:
-            topbar._suppress_busy_grab = False
+    snapshot = window.grab() if window.isVisible() else None
     reveal = None
     if snapshot is not None and not snapshot.isNull():
         origin = window.rect().topRight()

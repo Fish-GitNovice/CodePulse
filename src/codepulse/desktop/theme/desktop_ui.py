@@ -16,13 +16,13 @@ from PySide6.QtWidgets import QComboBox, QPushButton, QStyle, QStyleOptionButton
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, visual_centre_shift  # noqa: F401  (re-export)
-from codepulse.font_catalog import LATIN_FONT_FAMILY, UI_FONT_STACK, NAVIGATION_FONT_STACK
+from codepulse.font_catalog import CODE_FONT_FAMILY, UI_FONT_STACK, NAVIGATION_FONT_STACK
 
 UI_STACK = UI_FONT_STACK
 DISPLAY_STACK = UI_STACK
 # 技术信息：时间、计数、快捷键、分类编号、设置页 eyebrow。
 MONO_STACK = (
-    LATIN_FONT_FAMILY,
+    CODE_FONT_FAMILY,
     "Cascadia Mono",
     "Consolas",
     "SF Mono",
@@ -171,7 +171,10 @@ class HoverSuppressionMixin:
         self._hovered = False
         # Enter is not the reset point: closing the popup can make Qt deliver a
         # synthetic Enter while the pointer never actually left the trigger.
-        self._hover_suppressed = False
+        # Likewise, settle_popup_trigger sends a synthetic Leave that must not
+        # reset a suppression already armed by PopupToggle.
+        if not getattr(self, "_settling_hover_leave", False):
+            self._hover_suppressed = False
         super().leaveEvent(event)
         self.update()
 
@@ -605,10 +608,10 @@ class StatusToast(QWidget):
 
     @staticmethod
     def tone_for(text: str) -> str:
-        if any(word in text for word in ("失败", "无法", "错误", "不存在", "不可用", "只读", "拒绝")):
+        if any(word in text for word in ("失败", "未能", "无法", "错误", "不存在", "不可用", "只读", "拒绝")):
             return "danger"
         if any(word in text for word in ("已保存", "已完成", "已复制", "已删除", "移除", "已恢复",
-                                          "已导出", "已重命名", "已置顶", "成功")):
+                                          "已撤回", "已回滚", "已导出", "已重命名", "已置顶", "成功")):
             return "positive"
         return "accent"
 
@@ -620,7 +623,11 @@ class StatusToast(QWidget):
         self._tone = tone or self.tone_for(text)
         font = ui_font(13, 500, tracking=.1)
         metrics = QFontMetricsF(font)
-        card_width = min(560, max(150, round(metrics.horizontalAdvance(text)) + 58))
+        parent = self.parentWidget()
+        max_card_width = 720
+        if parent is not None and parent.width() > 200:
+            max_card_width = min(max_card_width, parent.width() - 32)
+        card_width = min(max_card_width, max(150, round(metrics.horizontalAdvance(text)) + 58))
         self.resize(card_width + self.SHADOW_PAD * 2, self.CARD_HEIGHT + self.SHADOW_PAD * 2)
         self._reposition()
         self._timer.stop()

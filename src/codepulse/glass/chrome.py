@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QDateTime, QEvent, QPoint, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPalette, QPixmap, QTextCursor
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPalette, QPixmap, QTextCursor, QTextLayout
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -81,6 +81,44 @@ class SessionList(QListWidget):
         return super().viewportEvent(event)
 
 
+class CaretLayer(QWidget):
+    """光标条的透明浮层。
+
+    视口（viewport）是编辑器的子控件，先于父控件绘制：画在父控件上的光标会被
+    文字整块盖掉；画在视口的 Paint 事件里（事件过滤器）又是在文字之前落笔，字形
+    的抗锯齿边缘——Windows 的 ClearType 还会带一圈彩色——正好啃在光标条右边，
+    放大看就是毛边。挂一个铺满视口的透明子控件，它永远最后画，光标条才是干净的
+    一整条。
+    """
+
+    def __init__(self, editor):
+        super().__init__(editor.viewport())
+        self._editor = editor
+        # 只负责画一根线：不接鼠标、不抢焦点、不铺底色，底下的文字照常透出来。
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.hide()
+
+    def paintEvent(self, event):
+        editor = self._editor
+        # 量占位文字墨迹的那一遍要干净，不能把光标条画进去。
+        if editor._measuring or not editor._caret_should_show():
+            return
+        rect = editor._caret_rect()
+        if rect is None:
+            return
+        left, top, width, height, ratio = editor._caret_device_rect(rect)
+        painter = QPainter(self)
+        if not painter.isActive():
+            return
+        # 反缩放之后按物理像素整数坐标画：四个边都压在像素边界上，不产生半格。
+        painter.scale(1.0 / ratio, 1.0 / ratio)
+        painter.fillRect(QRectF(left, top, width, height),
+                         editor.palette().color(QPalette.ColorRole.Text))
+
+
 class PromptEdit(ChatPlainTextEdit):
     submitted = Signal()
     filesAttached = Signal(list)
@@ -89,8 +127,8 @@ class PromptEdit(ChatPlainTextEdit):
     # 自己长高不会自动把 composer 往上顶。
     heightChanged = Signal()
 
-    # 单行时的高度，和改前的 `setFixedHeight(43)` 一致 —— 空态外观不能变。
-    BASE_HEIGHT = 43
+    # 单行时的基础高度（整体长宽缩窄 10%，由 43 调整为 39）。
+    BASE_HEIGHT = 39
     # 最多长到这么多行，再多就交给滚动条。取 12 行是按参考界面（约 10 行仍完整可见）
     # 留一点余量；真正的上限还受窗口高度 45% 约束，小窗口不会把对话区挤没。
     MAX_VISIBLE_LINES = 12
@@ -109,6 +147,9 @@ class PromptEdit(ChatPlainTextEdit):
         self._history_index = None
         self._history_draft = ""
         self._height = self.BASE_HEIGHT
+        # 单行时给视口加的上留白：把光标条和文字推到输入框的垂直中线（见
+        # `_sync_content_inset`）。0 表示顶部对齐（多行/滚动时就是这样）。
+        self._content_inset = 0
         # Text changes and IME preedit can invalidate block layouts several
         # times in one input event. Measure once after Qt has settled them;
         # changing geometry inside those notifications makes the composer jump.
@@ -123,6 +164,7 @@ class PromptEdit(ChatPlainTextEdit):
         self.textChanged.connect(self.sync_height)
         # 自动换行折出来的行不会触发 textChanged，只会让文档尺寸变，得单独听。
         self.document().documentLayout().documentSizeChanged.connect(self.sync_height)
+        self._init_caret()
         self._init_drag_selection()
         self._app_filter_installed = False
         self._window_watched = None
@@ -157,11 +199,15 @@ class PromptEdit(ChatPlainTextEdit):
     def showEvent(self, event):
         super().showEvent(event)
         self._sync_window_filter()
+        # 首次显示时才拿到真实宽度/高度，居中留白在这里补一次。
+        self._sync_content_inset()
+        self._sync_caret_layer()
         if self.hasFocus():
             self._set_app_filter(True)
 
     def hideEvent(self, event):
         self._set_app_filter(False)
+        self._caret_timer.stop()
         super().hideEvent(event)
 
     def changeEvent(self, event):
@@ -172,6 +218,7 @@ class PromptEdit(ChatPlainTextEdit):
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self._set_app_filter(True)
+        self._restart_caret()
 
     # ── 左键拖选：框外自动滚动 ────────────────────────────────
     # 按下-拖动-释放的连续选区由 QPlainTextEdit 原生完成（单选词、三击选行也是它）。
@@ -208,6 +255,8 @@ class PromptEdit(ChatPlainTextEdit):
             # 双击时它是被选中那个词的起点，随后的拖动仍从词首延伸。
             self._drag_anchor = self.textCursor().anchor()
             self._drag_point = event.position().toPoint()
+            # 原生光标在同一批事件里重置闪烁节拍，这里跟一下，两边才同相。
+            self._restart_caret()
 
     def mouseMoveEvent(self, event):
         via_viewport = self._drag_via_viewport
@@ -326,14 +375,292 @@ class PromptEdit(ChatPlainTextEdit):
             self._height = wanted
             self.setFixedHeight(wanted)
             self.heightChanged.emit()
+        self._sync_content_inset()
+
+    # ── 内容垂直居中 ──────────────────────────────────────────
+    # 固定高度按「一行 43→39」留的余量比一行字高出一截，而 QPlainTextEdit 默认
+    # 把首行顶在文档上沿：光标条贴着输入框上边，下面空一大块，看着就不在中间。
+    # 把多出来的高度对半分，用视口上边距把整块文字压到中线；多行按整块算，
+    # 内容一旦超过可用高度（该出滚动条了）就退回顶部对齐，不留假留白。
+    def _content_height(self, budget: int) -> int:
+        """文档实际占高（含上下文档边距），累计到 ``budget`` 就停。
+
+        不能拿 ``fontMetrics().lineSpacing()`` 乘行数：CJK 走回退字体，
+        行高会比西文基线高一两像素，按标称行距算会把内容高度估小。
+        """
+        document = self.document()
+        document_layout = document.documentLayout()
+        pitch = max(1, self.fontMetrics().height(), self.fontMetrics().lineSpacing())
+        total = 0
+        block = document.firstBlock()
+        while block.isValid() and total < budget:
+            document_layout.ensureBlockLayout(block)
+            layout = block.layout()
+            count = (layout.lineCount() if layout is not None else 0) or 1
+            for index in range(count):
+                total += int(layout.lineAt(index).height()) if layout is not None else pitch
+                if total >= budget:
+                    break
+            block = block.next()
+        return total + int(document.documentMargin() * 2)
+
+    def _sync_content_inset(self) -> None:
+        # 视口高度已经扣掉了当前上边距，加回来才是这块区域的总高度。
+        available = self.viewport().height() + self._content_inset
+        if available <= 0:
+            return
+        content = self._content_height(available + 1)
+        slack = available - content
+        inset = max(0, slack // 2)
+        if inset == self._content_inset:
+            return
+        self._content_inset = inset
+        self.setViewportMargins(0, inset, 0, 0)
+        if self.hasFocus():
+            # 边距一改，光标在视口里的位置就变了，别让它停在可视区外。
+            self.ensureCursorVisible()
+            if (method := QGuiApplication.inputMethod()) is not None:
+                method.update(Qt.InputMethodQuery.ImCursorRectangle)
 
     def resizeEvent(self, event):
         # 宽度变了，自动换行的折行数就变了，高度要跟着重算。
         super().resizeEvent(event)
+        self._sync_caret_layer()
         if event.size().width() != event.oldSize().width():
             self.sync_height()
-        if event.size().height() != event.oldSize().height() and self.hasFocus():
-            self.ensureCursorVisible()
+        if event.size().height() != event.oldSize().height():
+            self._sync_content_inset()
+            if self.hasFocus():
+                self.ensureCursorVisible()
+
+    # ── 自绘光标 ──────────────────────────────────────────────
+    # 原生光标画的是整行行盒：西文上伸部把行盒撑高，CJK 字形只落在行盒下半截，
+    # 空输入时那根白杠就顶着上沿、比占位字高出一截（用户反馈「光标条不在中间」）。
+    # 按字形墨迹的中线自绘一根同样高的细条，盖住原生那根。
+    CARET_WIDTH = 1.0
+    # 取不到所在字时用它量墨迹：CJK 方块字的字形盒最稳定。
+    CARET_PROBE_GLYPH = "国"
+    # 原生光标关不掉（`setCursorWidth(0)` 仍会画 1 个物理像素，见下），只能盖住。
+    # 自绘条照常闪，但节拍必须和 Qt 那根对齐：两边都在同一个事件里重置（focusIn /
+    # 按键 / 鼠标按下 / 光标移动），间隔同为 cursorFlashTime/2，才能同亮同灭——
+    # 错相的话，灭的那半拍会露出原生那根细线。
+    CARET_BLINKS = True
+
+    def _init_caret(self):
+        self.setCursorWidth(0)
+        self._caret_on = True
+        self._caret_layout_key = None
+        self._caret_layout_ascent = 0.0
+        # 占位文字的墨迹中线（视口坐标），量一次缓存；见 `_measure_placeholder_ink`。
+        self._ink_center = None
+        self._ink_key = None
+        self._measuring = False
+        self._ink_timer = QTimer(self)
+        self._ink_timer.setSingleShot(True)
+        self._ink_timer.setInterval(0)
+        self._ink_timer.timeout.connect(self._measure_placeholder_ink)
+        self._caret_timer = QTimer(self)
+        self._caret_timer.timeout.connect(self._toggle_caret)
+        self.cursorPositionChanged.connect(self._restart_caret)
+        self.textChanged.connect(self._restart_caret)
+        self._caret_layer = CaretLayer(self)
+        self._sync_caret_layer()
+        # 滚动只改 cursorRect、不发 cursorPositionChanged：不跟着刷，光标条会僵在
+        # 原来的位置，文字从它底下滚过去。
+        self.verticalScrollBar().valueChanged.connect(lambda *_: self._caret_layer.update())
+
+    def _caret_flash_interval(self) -> int:
+        if not self.CARET_BLINKS:
+            return 0
+        hints = QGuiApplication.styleHints()
+        flash = hints.cursorFlashTime() if hints is not None else 0
+        # 系统关掉闪烁（0）时保持常亮；半周期就是「亮/灭」各一半。
+        return max(200, flash // 2) if flash > 0 else 0
+
+    def _restart_caret(self):
+        """光标移动/输入后重新亮起，并从头计时——和原生光标的节奏一致。"""
+        self._caret_on = True
+        interval = self._caret_flash_interval()
+        if interval:
+            self._caret_timer.start(interval)
+        else:
+            self._caret_timer.stop()
+        self._caret_layer.update()
+
+    def _toggle_caret(self):
+        self._caret_on = not self._caret_on
+        # 浮层是自己的控件，整块重画即可：不存在"只刷旧位置、新位置留残影"的问题。
+        self._caret_layer.update()
+
+    def _caret_should_show(self) -> bool:
+        if not self._caret_on or not self.hasFocus() or self.isReadOnly() or not self.isEnabled():
+            return False
+        # 有选区或正在输入法组字时不画：前者原生也不画，后者由输入法自己定位。
+        return not self.textCursor().hasSelection() and not self._is_composing
+
+    def _caret_line_ascent(self) -> float:
+        """光标所在行的基线高度（含 CJK 回退字体，可能高于 fontMetrics）。"""
+        if self.document().isEmpty() and self.placeholderText():
+            return self._placeholder_ascent()
+        layout = self.textCursor().block().layout()
+        if layout is not None and layout.lineCount():
+            line = layout.lineForTextPosition(self.textCursor().positionInBlock())
+            if line.isValid():
+                return float(line.ascent())
+        return float(self.fontMetrics().ascent())
+
+    def _placeholder_ascent(self) -> float:
+        """占位串按控件字体排版后的行基线：它比空文档的行盒高（CJK 回退字体）。"""
+        text = self.placeholderText() or self.CARET_PROBE_GLYPH
+        key = (self.font().toString(), text)
+        if key != self._caret_layout_key:
+            layout = QTextLayout(text, self.font())
+            layout.beginLayout()
+            line = layout.createLine()
+            if line.isValid():
+                line.setLineWidth(1e6)
+            layout.endLayout()
+            self._caret_layout_key = key
+            self._caret_layout_ascent = (float(line.ascent()) if line.isValid()
+                                         else float(self.fontMetrics().ascent()))
+        return self._caret_layout_ascent
+
+    def _caret_glyph(self) -> str:
+        """取光标旁的字符来量墨迹；空文档用占位串首字。"""
+        if self.document().isEmpty():
+            text = self.placeholderText()
+            return text[0] if text else self.CARET_PROBE_GLYPH
+        position = self.textCursor().position()
+        text = self.toPlainText()
+        for index in (position - 1, position):
+            if 0 <= index < len(text) and not text[index].isspace():
+                return text[index]
+        return self.CARET_PROBE_GLYPH
+
+    def _caret_ink_center(self) -> float:
+        """字形墨迹的垂直中线相对行顶的偏移（行顶由 cursorRect 给出）。"""
+        metrics = self.fontMetrics()
+        ink = metrics.tightBoundingRect(self._caret_glyph())
+        if ink.isEmpty():
+            ink = metrics.tightBoundingRect(self.CARET_PROBE_GLYPH)
+        return self._caret_line_ascent() + (ink.top() + ink.bottom()) / 2.0
+
+    # ── 占位文字的墨迹中线（量出来，不靠推）─────────────────────
+    # 空输入时那行字是 Qt 按样式表里的字体自己画的：`self.font()` 拿到的是控件
+    # 字体，两者未必同一个（QSS 的 font-family/font-size 落到绘制上，控件字体却
+    # 可能还是旧的），于是 `tightBoundingRect` 推出来的墨迹中线会和真画出来的差
+    # 一两像素——用户看到的就是"光标条比文字高半截"。
+    # 所以这里直接把控件画一遍，扫像素求墨迹中线；结果按「字体+占位串+视口尺寸」
+    # 缓存，只在状态变化时重量一次。
+    def _ink_measure_key(self):
+        viewport = self.viewport()
+        return (self.font().toString(), self.placeholderText(), viewport.width(),
+                viewport.height(), self._content_inset, self.devicePixelRatioF())
+
+    @staticmethod
+    def _ink_rows(image) -> list[int]:
+        """扫出一张图里"和底色不同"的行号。"""
+        raw = bytes(image.constBits())
+        stride = image.bytesPerLine()
+        span = image.width() * 4
+        # 整行整行地比，前提是底色是平的：背景一旦有渐变，每一行都会被算成墨迹。
+        corner = image.pixel(0, 0)
+        probes = [(x, y) for x in (0, image.width() // 2, image.width() - 2)
+                  for y in (0, image.height() - 1)]
+        if any(image.pixel(x, y) != corner for x, y in probes):
+            return []
+        background = raw[:4] * image.width()   # 左上角像素当底色
+        return [y for y in range(image.height())
+                if raw[y * stride:y * stride + span] != background]
+
+    def _measure_placeholder_ink(self) -> None:
+        previous = self._ink_center
+        self._ink_key = self._ink_measure_key()
+        self._ink_center = None
+        if not self.document().isEmpty() or not self.placeholderText():
+            return
+        viewport = self.viewport()
+        if viewport.width() <= 1 or viewport.height() <= 1:
+            return
+        # 按逻辑像素画一遍就够：Qt 的 render 不跟 DPR 缩放，放大画布只会把内容
+        # 留在左上角，量出来的行号还得再除回去——多此一举，反而引入半像素误差。
+        image = QImage(viewport.size(), QImage.Format.Format_ARGB32)
+        image.fill(Qt.GlobalColor.black)
+        # 量的这一遍不能把光标条自己画进去，否则整列墨迹会把行范围撑满。
+        self._measuring = True
+        try:
+            viewport.render(image)
+        finally:
+            self._measuring = False
+        rows = self._ink_rows(image)
+        if not rows:
+            return
+        # 行号是像素下标，墨迹占的是 [rows[0], rows[-1]+1) 这一段，中线要按这个取；
+        # 直接 (首+尾)/2 会系统性地偏低半像素。
+        self._ink_center = (rows[0] + rows[-1] + 1) / 2.0
+        if self._ink_center != previous:
+            # 量完立刻重画一帧，别等下一次闪烁才把光标条挪到位。
+            self._caret_layer.update()
+
+    def _schedule_ink_measure(self) -> None:
+        if not self._ink_timer.isActive():
+            self._ink_timer.start()
+
+    def _caret_rect(self):
+        if not self._caret_should_show():
+            return None
+        box = self.cursorRect()
+        if box.height() <= 0:
+            return None
+        height = float(box.height())
+        center = box.top() + self._caret_ink_center()
+        # 空输入时以占位文字真画出来的墨迹中线为准；还没量到就先按度量画，
+        # 量完的那一帧再对齐（计时器 0ms，肉眼看不到跳）。
+        if self.document().isEmpty() and self.placeholderText():
+            if self._ink_key != self._ink_measure_key():
+                self._schedule_ink_measure()
+            elif self._ink_center is not None:
+                center = self._ink_center
+        return QRectF(float(box.x()), center - height / 2.0, self.CARET_WIDTH, height)
+
+    def _caret_device_rect(self, rect: QRectF):
+        """把光标条换算成物理像素整数格：`(left, top, width, height)`，单位是设备像素。
+
+        1 逻辑像素在 1.5x / 2.25x 屏上是 1.5 / 2.25 个物理像素，边缘落在半格上
+        就会被摊成一列满、一列半亮，上下端还可能差一行——放大看就是"毛边"。
+        按设备像素取整之后再画，才是齐的整两列。
+
+        左边再退一格：原生光标关不掉（`setCursorWidth(0)` 时 Qt 仍按最小 1 个
+        物理像素画，而且常画在 `cursorRect.x()` 偏左半格的位置），退这一格才能把
+        它整个盖在自绘条下面，不会在旁边露出第二根。
+        """
+        ratio = self.devicePixelRatioF() or 1.0
+        left = round(rect.left() * ratio) - 1
+        width = max(1, round(rect.width() * ratio))
+        center = (rect.top() + rect.height() / 2.0) * ratio
+        half = max(0.5, round(rect.height() * ratio) / 2.0)
+        # 原生光标从行盒顶开始画，有时还比行盒再高出一两格。自绘条按墨迹中线摆，
+        # 顶边常常落在原生光标下面，顶上就露出一小截（用户截图里那道台阶）。
+        # 顶边不够高就在**两头对称**补长：既盖住原生那根，中线又不动。
+        line_top = round(self.cursorRect().top() * ratio) - 1
+        if line_top < center - half:
+            half = center - line_top
+        height = max(1, round(half * 2))
+        # 中线落在半格上时高度取奇数、落在整格上时取偶数，`top` 才能是整数，
+        # 光标条的中线才会和墨迹中线严丝合缝（否则总要差半像素）。
+        if (height % 2 == 1) != (abs(center - round(center)) > 0.25):
+            height += 1
+        top = round(center - height / 2.0)
+        return left, top, width, height, ratio
+
+    def _sync_caret_layer(self):
+        """浮层铺满视口；每次都 raise 一下，免得被别的子控件压到下面。"""
+        layer = getattr(self, "_caret_layer", None)
+        if layer is None:
+            return
+        layer.setGeometry(self.viewport().rect())
+        layer.raise_()
+        layer.show()
 
     def set_attachment_drop_surface(self, surface):
         """Let the entire composer, including its margins and toolbar, receive files."""
@@ -437,7 +764,10 @@ class PromptEdit(ChatPlainTextEdit):
         self._set_app_filter(False)
         self._end_drag_selection()
         self._is_composing = False
+        self._caret_timer.stop()
+        self._caret_on = False
         self._sync_placeholder()
+        self._caret_layer.update()
 
     def eventFilter(self, watched, event):
         kind = event.type()
@@ -472,6 +802,22 @@ class PromptEdit(ChatPlainTextEdit):
                 and watched is not self and not self.isAncestorOf(watched)):
             self.clearFocus()
         return super().eventFilter(watched, event) if watched is viewport else False
+
+    def inputMethodQuery(self, query):
+        result = super().inputMethodQuery(query)
+        if query == Qt.InputMethodQuery.ImCursorRectangle and isinstance(result, (QRect, QRectF)):
+            # `setCursorWidth(0)` keeps Qt's native caret minimal, but leaves
+            # `ImCursorRectangle` empty (`width == 0`), so Qt skips mapping it
+            # through `inputItemTransform()` and anchors the OS IME popup at
+            # the window top-left. Include `viewport().pos()` for `_content_inset`.
+            offset = self.viewport().pos()
+            return QRectF(
+                result.x() + offset.x(),
+                result.y() + offset.y(),
+                max(1.0, float(result.width())),
+                max(1.0, float(result.height())),
+            )
+        return result
 
     def inputMethodEvent(self, event):
         # IME preedit is not document text yet, but is already visible input.
@@ -511,6 +857,9 @@ class PromptEdit(ChatPlainTextEdit):
             return
         else:
             super().keyPressEvent(event)
+        # 原生光标在按键时重置闪烁节拍（哪怕光标没动），自绘条要跟着重置，
+        # 否则两边错相——灭的那半拍会露出原生那根细线。
+        self._restart_caret()
 
     def _at_history_edge(self, key):
         cursor = QTextCursor(self.textCursor())
@@ -570,43 +919,6 @@ class TopBar(QWidget):
         super().__init__(parent)
         self.setFixedHeight(TOP_BAR_HEIGHT)
         self._header_backdrop_cache = None
-        self._init_busy_line()
-
-    # ---- 底部状态线（空闲=静态线；模型工作=橙黄色脉动）----------------
-
-    # 静止色：深色档是暗金，浅色档是中性灰（与旧观感一致）
-    _IDLE_DARK = QColor(181, 138, 23, 235)
-    _IDLE_LIGHT = QColor(193, 198, 205)
-
-    # 橙黄暖色色带，首尾同色以便无缝循环。
-    _WORK_BAND = (
-        (0.00, 245, 158, 11),
-        (0.25, 255, 181, 46),
-        (0.50, 250, 204, 21),
-        (0.75, 255, 181, 46),
-        (1.00, 245, 158, 11),
-    )
-
-    _PULSE_MS = 2600          # 一次呼吸的默认周期（心跳感，约 23 次/分）
-    _HUE_LOOP = 2             # 色相在可视宽度内循环的圈数
-    # 横向流动与呼吸共用同一个相位推进量，但走速不同：流走一整轮彩色
-    # （色相循环一圈）需要 FLOW_RATIO 倍的呼吸周期。取 1.0 即"一呼一吸
-    # 正好让暖色色带流过一轮"，节奏统一且不会快得晃眼。
-    _FLOW_RATIO = 1.0
-
-    def _init_busy_line(self):
-        """初始化状态线的动画状态。默认静止，避免未工作时空烧 CPU。"""
-        self._busy = False
-        self._busy_phase = 0.0        # 0..1 呼吸相位
-        self._busy_spread = 0.0       # 当前彩度（0=暗金 → 1=亮橙黄）
-        self._busy_target_spread = 0.0
-        self._pulse_ms = self._PULSE_MS   # 当前脉动周期（可随能力模式调整）
-        self._timer = QTimer(self)
-        self._timer.setInterval(16)   # ~60fps
-        self._timer.timeout.connect(self._on_busy_tick)
-        self._last_tick_ms = 0
-        self._last_beam_span = None
-        self._last_busy_paint_ms = 0
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -617,143 +929,21 @@ class TopBar(QWidget):
         self._header_backdrop_cache = None
         self._sync_opaque_attribute()
 
-    def set_busy(self, busy: bool) -> None:
-        """模型是否处于工作状态。切到 True 启动动效，切回 False 平滑淡回静态线。"""
-        busy = bool(busy)
-        if busy == self._busy:
-            return
-        self._busy = busy
-        self._busy_target_spread = 1.0 if busy else 0.0
-        self._sync_opaque_attribute()
-        if busy and not self._timer.isActive():
-            self._last_tick_ms = QDateTime.currentMSecsSinceEpoch()
-            self._timer.start()
-        self.update()
-
-    def set_pulse_speed(self, pulse_ms: int) -> None:
-        """调整脉动周期（毫秒）。越小越快。
-
-        只改周期、不重置相位，所以切换档位时线上的呼吸是"继续往下走、
-        只是变快/变慢"，不会突然跳一下。非法值（<=0）忽略。
-        """
-        try:
-            pulse_ms = int(pulse_ms)
-        except (TypeError, ValueError):
-            return
-        if pulse_ms <= 0 or pulse_ms == self._pulse_ms:
-            return
-        self._pulse_ms = pulse_ms
-
-    def pulse_speed(self) -> int:
-        """当前脉动周期（毫秒），供测试与外部读取。"""
-        return self._pulse_ms
-
-    def is_busy(self) -> bool:
-        return self._busy
-
-    def _on_busy_tick(self):
-        """推进呼吸与流动。刻意挂在自己身上，窗口销毁随之停止，无需外部清理。"""
-        now = QDateTime.currentMSecsSinceEpoch()
-        dt = now - self._last_tick_ms
-        self._last_tick_ms = now
-        if dt <= 0:
-            dt = self._timer.interval()
-        # 相位推进：用真实时间差而不是"每帧加固定量"，掉帧时节奏不漂
-        self._busy_phase = (self._busy_phase + dt / self._pulse_ms) % 1.0
-
-        # 彩度指数缓动：淡入稍慢、淡出稍快
-        k = 0.12 if self._busy_target_spread > self._busy_spread else 0.16
-        self._busy_spread += (self._busy_target_spread - self._busy_spread) * k
-
-        if not self._busy and self._busy_spread < 0.004:
-            # 已经淡回静态线，停表省电
-            self._busy_spread = 0.0
-            self._timer.stop()
-        window = self.window()
-        if (self.parentWidget() is not None and not self.isVisible()) or (
-            window is not None and window is not self and window.isMinimized()
-        ):
-            return
-        # When scrolled/live HTML preview is running and shimmer opacity has
-        # settled, pace divider repaints to ~30Hz and invalidate only the moving
-        # beam span (inset from outer 2px borders when possible) so parent glass
-        # frames and adjacent WorkspaceEdge do not repaint every 16ms.
-        transcript = getattr(window, "transcript", None) if window is not None else None
-        scrolling = bool(transcript is not None and hasattr(transcript, "is_scrolling") and transcript.is_scrolling())
-        preview_page = getattr(getattr(window, "file_workspace", None), "_html_preview_page", None) if window is not None else None
-        live_html = bool(preview_page is not None and preview_page.isVisible() and not getattr(preview_page, "_unloaded", True))
-        if (scrolling or live_html) and abs(self._busy_target_spread - self._busy_spread) < 0.02 and self._busy:
-            if self._last_busy_paint_ms and (now - self._last_busy_paint_ms) < (48 if scrolling else 30):
-                return
-        self._last_busy_paint_ms = now
-        w = self.width()
-        y_top = max(0, self.height() - 4)
-        length = min(140.0, w * 0.16)
-        x = (self._busy_phase % 1.0) * (w + length) - length
-        new_left = max(0, int(x) - 2)
-        new_right = min(w, int(x + length) + 3)
-        prev = getattr(self, "_last_beam_span", None)
-        self._last_beam_span = (new_left, new_right)
-        if prev is not None and not (new_left == 0 and prev[0] == 0 and new_right == w):
-            dirty_left = max(0, min(prev[0], new_left))
-            dirty_right = min(w, max(prev[1], new_right))
-            # Avoid touching MainPanelFrame's 2px side borders when beam is clear inside.
-            if dirty_left > 2 and dirty_right < w - 2:
-                self.update(dirty_left, y_top, max(1, dirty_right - dirty_left), 4)
-                return
-        # Only the bottom divider moves. Repainting the whole header at 60 Hz
-        # also redraws its wallpaper and child controls during a long task.
-        self.update(0, y_top, w, 4)
-
-    @staticmethod
-    def _breath_brightness(phase: float) -> float:
-        """呼吸亮度曲线：0..1 的余弦，谷底仍保持可见。
-
-        抽成静态方法是为了能被测试直接调用——否则测试只能照抄一遍公式，
-        源码改了测试也不知道（那种测试等于没有）。
-        """
-        breath = 0.5 - 0.5 * math.cos(phase * 2 * math.pi)
-        return 0.62 + 0.38 * breath
-
-    @staticmethod
-    def _work_color_at(t: float) -> tuple[int, int, int]:
-        """在橙黄色带上按 t 取样（线性插值）。
-
-        ``t`` 不加取模——1.0 必须落在色带**末尾那一档**（与 0.0 同色，
-        靠色表本身闭环），这样"首尾闭合"才是色表真的做到了，而不是
-        被取模掩盖。调用方自行传入想要的 t。
-        """
-        band = TopBar._WORK_BAND
-        for i in range(len(band) - 1):
-            p0, *c0 = band[i]
-            p1, *c1 = band[i + 1]
-            if p0 <= t <= p1:
-                span = p1 - p0
-                k = 0.0 if span <= 0 else (t - p0) / span
-                return tuple(round(a + (b - a) * k) for a, b in zip(c0, c1))
-        # 越界时退回端点，避免抛异常
-        return band[-1][1:] if t >= band[-1][0] else band[0][1:]
-
     def _shows_chat_panel(self) -> bool:
         window = self.window()
         stack = getattr(window, "main_stack", None)
         chat = getattr(window, "chat_panel", None)
         return stack is not None and chat is not None and stack.currentWidget() is chat
 
-    def _paint_busy_line(self, painter, *, divider: bool = True, ink=None, divider_color=None):
-        """A fine divider with a short, monochrome running indicator."""
+    def _paint_divider(self, painter, *, divider: bool = True, divider_color=None):
+        """Draw the static bottom hairline divider when outside the chat stage."""
+        if not divider:
+            return
+        from codepulse.desktop.theme.desktop_ui import draw_hairline
+
         painter.save()
-        if divider:
-            from codepulse.desktop.theme.desktop_ui import draw_hairline
-            ratio = painter.device().devicePixelRatioF() or 1.0
-            draw_hairline(painter, 0, self.height() - 1 / ratio, self.width(), color=divider_color)
-        if self._busy_spread > .004 and not getattr(self, "_suppress_busy_grab", False):
-            tone = QColor(ink) if ink is not None else theme.token_color("ink")
-            tone.setAlpha(round(180 * self._busy_spread))
-            length = min(140, self.width() * .16)
-            x = (self._busy_phase % 1) * (self.width() + length) - length
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            painter.fillRect(QRectF(x, max(0.0, self.height() - 2.0), length, 2.0), tone)
+        ratio = painter.device().devicePixelRatioF() or 1.0
+        draw_hairline(painter, 0, self.height() - 1 / ratio, self.width(), color=divider_color)
         painter.restore()
 
     def _sync_opaque_attribute(self) -> bool:
@@ -820,7 +1010,7 @@ class TopBar(QWidget):
         with QPainter(self) as painter:
             if not effects_active and not has_wallpaper and not curved:
                 painter.fillRect(event.rect(), QColor(theme.token("topbar")))
-                self._paint_busy_line(painter, divider=divider)
+                self._paint_divider(painter, divider=divider)
                 return
 
             fading = bool(getattr(window, "_background_fade_start", 0.0))
@@ -868,7 +1058,7 @@ class TopBar(QWidget):
                     src = QRectF(dirty.x() * dpr, dirty.y() * dpr,
                                  dirty.width() * dpr, dirty.height() * dpr)
                     painter.drawPixmap(QRectF(dirty), cached_pixmap, src)
-                self._paint_busy_line(painter, divider=divider)
+                self._paint_divider(painter, divider=divider)
                 return
 
             self._paint_header_backdrop(
@@ -877,5 +1067,5 @@ class TopBar(QWidget):
                 has_wallpaper=has_wallpaper,
                 curved=curved,
             )
-            self._paint_busy_line(painter, divider=divider)
+            self._paint_divider(painter, divider=divider)
 

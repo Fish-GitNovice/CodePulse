@@ -35,6 +35,7 @@ from .controls import (
     GlassSessionPopup,
     LiquidButton,
     LiquidPanel,
+    SEND_ROUND_BUTTON,
     button,
     flat_button,
 )
@@ -51,6 +52,8 @@ from .editors import (
     TextContextRow,
     editors_with_selection,
     open_text_context_popup,
+    set_clipboard_mime,
+    set_clipboard_text,
     show_text_context_popup,
 )
 from .form import (
@@ -73,6 +76,8 @@ __all__ = [
     "TextContextRow",
     "editors_with_selection",
     "open_text_context_popup",
+    "set_clipboard_mime",
+    "set_clipboard_text",
     "show_text_context_popup",
     "FormCard",
     "FormDialog",
@@ -90,6 +95,7 @@ __all__ = [
     "LiquidPanel",
     "OutlineLabel",
     "PromptEdit",
+    "SEND_ROUND_BUTTON",
     "STYLE",
     "SessionList",
     "TOP_BAR_HEIGHT",

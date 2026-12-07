@@ -55,7 +55,7 @@ _LIGHT_TEXT_SELECTION = '#3367d1'
 # 深色档同一支蓝（色相不变）压深一档：压在 #202022 的卡面上读得出边界，
 # 白字对比约 6:1，也不会像浅色档那个蓝一样在暗底上发光。
 _DARK_TEXT_SELECTION = '#2f5cb8'
-# 选区上的字一律翻白。蓝底不能再用 `ink`：浅色档 #1a1a1a 压在 #3367d1 上只有
+# 选区上的字一律翻白。蓝底不能再用 `ink`：浅色档 #363636 压在 #3367d1 上只有
 # 2.4:1，读起来比不选还费力。
 _LIGHT_TEXT_SELECTION_INK = '#ffffff'
 _DARK_TEXT_SELECTION_INK = '#ffffff'
@@ -108,10 +108,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'artifact_hover': '#efefef',
            'artifact_pressed': '#eaeaea',
            'hover': '#efefef',
-           # 输入栏胶囊（权限 / 模型 / 上下文百分比）与非会话区选中底色统一为
-           # 图二那枚百分比胶囊的浅灰 #f1f1f1：底色更淡，压在输入卡面上几乎只
-           # 剩一个轮廓，文字才是主角。
-           'composer_hover': '#f1f1f1',
+           # 输入栏胶囊（权限 / 模型 / 上下文百分比）与 + 按钮共用同一档浅灰 #efefef。
+           'composer_hover': '#efefef',
            'window_hover': '#efefef',
            'selected': _LIGHT_SELECTION,
            # 文字选区底：实心蓝（浏览器习惯），配 `text_selection_ink` 的白字。
@@ -142,11 +140,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'danger_ink': '#e5484d',
            # 画布内卡片（工作台、插件、定时任务、设置卡等）的纯中性浅灰底：镜像深色主题的抬起卡面。
            'wash': '#f7f7f7',
-           'ink': '#1a1a1a',
-           'ink_soft': '#484848',
+           'ink': '#363636',
+           'ink_soft': '#545454',
            'muted': LIGHT_MUTED,
            'activity_ink': LIGHT_MUTED,
-           'activity_hover': '#1a1a1a',
+           'activity_hover': '#363636',
            'faint': '#969696',
            'accent': '#2563eb',
            'accent_strong': '#1d4ed8',
@@ -165,7 +163,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'focus': '#707070',
            'code_bg': '#f7f7f7',
            'code_border': '#e6e6e6',
-           'code_ink': '#1a1a1a',
+           'code_ink': '#363636',
            'inline_code': '#383838',
            'inline_code_accent': '#2f62ab',
            'shadow': '#000000',
@@ -178,19 +176,19 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'code_method': '#205ca8',
            'code_type': '#176678'},
  # 主界面背景按参考色样统一为中性深灰 RGB(20, 20, 20)。
- 'dark': {'user_bg': '#2c2c2e', 'page': '#141414',
+ 'dark': {'user_bg': '#1b1b1c', 'page': '#141414',
           'page_veil': '#141414',
           # 菜单条、左侧栏与主画布外围外壳共用一层底色，把圆角卡片衬出来。
-          'window_bar': '#1f1f1f',
+          'window_bar': '#1b1b1c',
           'window_menu_hover': '#262628',
           'window_menu_pressed': '#323234',
-          'topbar': '#111113',
-          'canvas_shell': '#1f1f1f',
+          'topbar': '#0e0e10',
+          'canvas_shell': '#1b1b1c',
           'canvas_border': '#27272a',
           # 侧栏比画布亮一档（2026-11-03 用户色样：画布 #141414、侧栏 #1f1f1f）。
           # 层次靠"面抬起来"而不是靠一条描边，所以侧栏分隔线也压到几乎看不见。
-          'sidebar': '#1f1f1f',
-          'sidebar_veil': '#1f1f1f',
+          'sidebar': '#1b1b1c',
+          'sidebar_veil': '#1b1b1c',
           'sidebar_hover': '#282828',
           # 胶囊悬停色压在与列表同色的账号栏（sidebar #1f1f1f）上：底色更暗，
           # #3e3e40 的灰阶差足够读出「悬停在这条上」。
@@ -203,12 +201,12 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'session_title': '#dedede',
           'session_meta': '#929292',
           'sidebar_border': '#272727',
-          'canvas': '#111113',
-          'canvas_veil': '#111113',
+          'canvas': '#0e0e10',
+          'canvas_veil': '#0e0e10',
           # 抬起来的那张纸：输入卡、弹层、卡片都是它。2026-11-20 用户反馈
           # 整体偏亮，从参考稿的 #2c2c2e 压深 12 个灰阶到 #202022；家族里
           # 的相对灰阶差（field/sheet_alt/hairline 等）跟着平移，没动。
-          'sheet': '#202022',
+          'sheet': '#1b1b1c',
           'sheet_alt': '#19191b',
           'field': '#1a1a1c',
           'artifact_bg': '#19191b',
@@ -225,12 +223,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'artifact_hover': '#222225',
           'artifact_pressed': '#2d2d32',
           'hover': '#2a2a2c',
-          # 深色档的输入卡面是 #202022，通用 `hover`(#2a2a2c) 压上去只亮
-          # 10 个灰阶——方向对了但偏弱；输入栏的胶囊悬停走专用的
-          # `composer_hover`（见下），这里是弹层行/画布行的通用悬停底。
-          # 取 #313134：比卡面亮 17 个灰阶，与开关关闭轨 `switch_off`(#303032)
-          # 同一档，说明这个亮度在卡面上是被设计认可的可读层次。
-          'composer_hover': '#313134',
+          # 输入栏胶囊与 `+` 按钮共用同一档中性悬停底色 #2a2a2c。
+          'composer_hover': '#2a2a2c',
           'window_hover': '#2a2a2c',
           'selected': _DARK_SELECTION,
           # 深色档的文字选区底：同一支蓝压深一档，配白字；压在 #202022 的
@@ -929,6 +923,7 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
 # 那个控件在深色档就会保持浅色（语法高亮与上下文环的状态色就栽过这个跟头）。
 _TEXT_DARK = {
     LIGHT_INK: DARK_INK,
+    "#202124": DARK_INK,
     LIGHT_MUTED: DARK_MUTED,
     "#747577": DARK_MUTED,
     LIGHT_ERROR: DARK_ERROR,

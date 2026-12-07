@@ -4,14 +4,15 @@ The bundled default retains its SIL OFL license in assets/fonts.
 System fallback fonts are resolved locally; no font download is required.
 """
 
-LATIN_FONT_FAMILY = "Google Sans Code"
+LATIN_FONT_FAMILY = "Inter"
+CODE_FONT_FAMILY = "Google Sans Code"
 BUNDLED_FAMILY = "Resource Han Rounded CN"
 FONT_FAMILY = BUNDLED_FAMILY
 LEGACY_FONT_FAMILY = "Noto Sans SC"
 # Native UI styles use 400/500/700. Intermediate weights must go through
 # desktop_typography.apply_font_weight; Windows can misrender inferred VF faces.
-# Google Sans Code covers Latin/ASCII/digits only, so placing it first renders
-# all English text in Google Sans Code while CJK falls back cleanly.
+# Inter covers Latin/ASCII/digits for prose and UI, while CJK falls back cleanly;
+# code, inline code, terminal, and diff stacks lead with Google Sans Code.
 FONT_STACK = (
     LATIN_FONT_FAMILY,
     FONT_FAMILY,
@@ -43,12 +44,12 @@ UI_SIZE = 14
 CHAT_FONT_BOUNDS = (13, 18)
 
 # Terminal transcripts use a quieter face than the file/code editor.
-TERMINAL_FONT_STACK = tuple(dict.fromkeys((LATIN_FONT_FAMILY, 'Cascadia Mono', 'Cascadia Code', 'Consolas', *FONT_STACK)))
+TERMINAL_FONT_STACK = tuple(dict.fromkeys((CODE_FONT_FAMILY, 'Cascadia Mono', 'Cascadia Code', 'Consolas', *FONT_STACK)))
 TERMINAL_FONT_STACK_CSS = ', '.join(f"'{name}'" for name in TERMINAL_FONT_STACK)
 
 # Right-panel code preview, terminal, and Markdown code.
 WORKSPACE_MONO_FONT_STACK = tuple(dict.fromkeys((
-    LATIN_FONT_FAMILY, 'Cascadia Mono', 'Consolas', 'DejaVu Sans Mono', 'Cascadia Code', *FONT_STACK,
+    CODE_FONT_FAMILY, 'Cascadia Mono', 'Consolas', 'DejaVu Sans Mono', 'Cascadia Code', *FONT_STACK,
 )))
 WORKSPACE_MONO_FONT_STACK_CSS = ', '.join(f"'{name}'" for name in WORKSPACE_MONO_FONT_STACK)
 
@@ -63,7 +64,7 @@ def font_weight(family=None, *, mono=False):
 
 def font_families(family=None, *, mono=False):
     if mono:
-        return list(dict.fromkeys((LATIN_FONT_FAMILY, "Consolas", *FONT_STACK)))
+        return list(dict.fromkeys((CODE_FONT_FAMILY, "Consolas", *FONT_STACK)))
     if isinstance(family, (list, tuple)):
         return list(dict.fromkeys((LATIN_FONT_FAMILY, *family, *FONT_STACK)))
     if family:

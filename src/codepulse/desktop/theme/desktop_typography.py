@@ -19,10 +19,10 @@ from math import ceil, floor
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
-                          QGuiApplication, QImage, QLinearGradient, QPainter, QPen)
+                          QGuiApplication, QImage, QLinearGradient, QPainter, QPen, QTextListFormat)
 
 from codepulse.font_catalog import (
-    BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK as FONT_STACK,
+    BODY_SIZE, CHAT_FONT_BOUNDS, CODE_FONT_FAMILY, FONT_FAMILY, FONT_STACK as FONT_STACK,
     FONT_STACK_CSS as FONT_STACK_CSS, LATIN_FONT_FAMILY, UI_SIZE,
     WORKSPACE_MONO_FONT_STACK, font_css as font_css, font_families, font_weight,
 )
@@ -34,20 +34,18 @@ TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferA
                  | QFont.StyleStrategy.NoSubpixelAntialias)
 
 CHAT_LETTER_SPACING = 100.
-CHAT_LINE_HEIGHT_RATIO = 1.65
-# 阅读节奏靠这组比例撑起来，都以正文字号为基准（15px 下：行高 25、顶级列表项
-# 间距 8、段间 14、h1/h2 上方 22、h3 上方 20、标题下方 8）。列表项间距必须明显大于
-# 项内折行余量（约 9px 的字面外空隙，Qt 垂直盒下需 >= 8px margin 才读出独立分条），
-# 否则多行审核/诊断条目会糊成一整堵文字；小节标题（含 h3 / 独立加粗小节名）上方也
-# 必须与段间距拉开明显差距，否则标题会贴在上一段末尾。
-CHAT_PARAGRAPH_GAP_RATIO = .95
-CHAT_HEADING_LIFT_RATIO = 1.5
-CHAT_HEADING_SUB_LIFT_RATIO = 1.35
-CHAT_HEADING_TAIL_LIFT_RATIO = 1.2
-CHAT_HEADING_DROP_RATIO = .45
-CHAT_LIST_ITEM_GAP_RATIO = .55
-CHAT_NESTED_LIST_GAP_RATIO = .34
-CHAT_QUOTE_GAP_RATIO = .45
+CHAT_LINE_HEIGHT_RATIO = 1.45
+# 阅读节奏靠这组比例撑起来，都以正文字号为基准（15px 下：行高 22、顶级列表项
+# 间距 5、段间 10、h1/h2 上方 17、h3 上方 14、标题下方 4）：在紧凑稳重的同时保持
+# `行间余量 * 1.3 < 段间 < 标题上距` 与 `标题下距 < 列表项间距` 清晰层级。
+CHAT_PARAGRAPH_GAP_RATIO = .64
+CHAT_HEADING_LIFT_RATIO = 1.12
+CHAT_HEADING_SUB_LIFT_RATIO = .96
+CHAT_HEADING_TAIL_LIFT_RATIO = .84
+CHAT_HEADING_DROP_RATIO = .28
+CHAT_LIST_ITEM_GAP_RATIO = .34
+CHAT_NESTED_LIST_GAP_RATIO = .18
+CHAT_QUOTE_GAP_RATIO = .34
 # 正文标题相对正文字号的倍数（h1/h2/h3；h4 及以下统一取 tail）。
 #
 # 克制阶梯（参考成熟桌面工作区排版）：章节层级主要靠 700 字重、上方 LIFT 留白
@@ -57,7 +55,7 @@ CHAT_HEADING_SCALES = {1: 1.32, 2: 1.22, 3: 1.12}
 CHAT_HEADING_TAIL_SCALE = 1.05
 # 行内代码芯片（`permissions.yaml`、`index.html`）相对正文的缩放。
 #
-# 正文拉丁字形与行内代码现在共用 Google Sans Code；取 1.0 保持二者字号一致，
+# 正文拉丁字形使用 Inter，行内代码使用 Google Sans Code；取 1.0 保持二者字号一致，
 # 避免同一句里的 `index.html` 比紧邻的裸文件名 `styles.css` 小一圈。
 INLINE_CODE_SCALE = 1.0
 # 侧栏会话行的标题字号。会话悬浮卡（`HoverCard`）的标题也是**同一段文字**，
@@ -124,9 +122,64 @@ def chat_heading_lift_ratio(level):
     return CHAT_HEADING_TAIL_LIFT_RATIO
 
 
+UNORDERED_LIST_STYLES = frozenset({
+    QTextListFormat.Style.ListDisc,
+    QTextListFormat.Style.ListCircle,
+    QTextListFormat.Style.ListSquare,
+})
+
+
 def list_indent_width(size):
-    """统一 1~2 位编号与圆点列表的缩进宽度，避免十位编号把整块右推。"""
-    return max(30, round(size * 2.05))
+    """统一 1~2 位编号与圆点列表的缩进宽度（约 2.0em），兼具紧凑层级与左缘对齐。"""
+    return max(28, round(size * 2.0))
+
+
+def ordered_marker_font(size, *, family=None, bold=False):
+    """有序列表编号字体：采用无斜杠零、与中文笔画协调的圆体数字，保持原生字重与零基线偏差。"""
+    scaled = max(12, round(size))
+    marker = text_font(scaled, family=BUNDLED_FAMILY, scaled=False)
+    marker.setFamilies([BUNDLED_FAMILY, "Microsoft YaHei UI", "Segoe UI"])
+    apply_font_weight(marker, 700 if bold else 500)
+    return marker
+
+
+def unordered_marker_font(size, *, family=None):
+    """无序列表圆点与间距字体：按正文 0.85 倍缩放并拉伸单空格以保持清晰呼吸感。"""
+    marker = text_font(max(11, round(size * .85)), family=family, scaled=False)
+    space = QFontMetricsF(marker).horizontalAdvance(" ")
+    marker.setStretch(round(100 * max(10, size * .66) / max(1, space)))
+    return marker
+
+
+def format_list_container(listing, marker_font, indent_width, *, unordered):
+    """统一列表容器样式（圆点层级 / 编号后缀）并计算多位数编号所需的左补充留白。"""
+    fmt = listing.format()
+    if unordered:
+        fmt.setStyle(
+            QTextListFormat.Style.ListDisc
+            if fmt.indent() == 1
+            else QTextListFormat.Style.ListCircle
+        )
+        listing.setFormat(fmt)
+        return 0
+    # 圆体比例数字的单个空格仅约 3~4px，在后缀保留一个 ASCII 空格（共约 6~8px 间隙）；
+    # 若未来切换回等宽编号字体（单空格已 >= 7px），则自动去掉后缀空格避免双倍空隙。
+    metrics = QFontMetricsF(marker_font)
+    gap_space = metrics.horizontalAdvance(" ")
+    base_suffix = fmt.numberSuffix().rstrip()
+    target_suffix = base_suffix if gap_space >= 6.5 else base_suffix + " "
+    if target_suffix != fmt.numberSuffix():
+        fmt.setNumberSuffix(target_suffix)
+        listing.setFormat(fmt)
+    widest = max(
+        (metrics.horizontalAdvance(listing.itemText(listing.item(index)))
+         for index in range(listing.count())),
+        default=0.0,
+    )
+    # Qt draws the marker at `block_left - space_width - marker_width`.
+    # Reserve that trailing space plus 2px clearance so single-digit and
+    # multi-digit numbers never clip at the left edge of the viewport.
+    return max(0, ceil(widest + gap_space + 2 - indent_width * fmt.indent()))
 
 
 def quote_indent_width(size):
@@ -178,21 +231,31 @@ def _ink_row_bounds(image: QImage, threshold: int) -> tuple[int, int] | None:
     return first, last
 
 
-def visual_centre_shift(font: QFont) -> float:
-    """``AlignVCenter`` 居中后，文字还要上移多少才算视觉居中。
+_LATIN_CAP_SHIFT: dict[str, float] = {}
+_LATIN_DESC_SHIFT: dict[str, float] = {}
 
-    Qt 的垂直居中居的是整行的合成行盒（主字族 + CJK 回退字族的 max ascent +
-    max descent）。主字族为拉丁字体（如 ``Google Sans Code``）而实际渲染回退到
-    中文字族（如 ``Resource Han Rounded CN``）时，``QFontMetricsF(font)`` 只反映
-    主字族度量、与 ``QPainter.drawText(..., AlignVCenter, ...)`` 真实落笔基线偏差
-    可达 1~1.5 逻辑像素，按纯度量公式甚至会算出负值把中文进一步往下推。
 
-    这里按字体实绘一枚固定探针（``"中H"``，4× 超采样，每字体仅测一次并缓存），
-    量出真实可见墨迹中线相对盒心的偏移量。**只跟字体走、不跟文本内容走**：
-    同一个列表里的中英文行保持同一条基线，不会高低跳动。
-    """
+def _has_wide_script(text: str) -> bool:
+    """Return True when text contains CJK/kana/hangul/fullwidth glyphs."""
+    for ch in text:
+        code = ord(ch)
+        if (
+            0x3040 <= code <= 0x30FF
+            or 0x3400 <= code <= 0x4DBF
+            or 0x4E00 <= code <= 0x9FFF
+            or 0xAC00 <= code <= 0xD7AF
+            or 0xFF00 <= code <= 0xFFEF
+        ):
+            return True
+    return False
+
+
+_LATIN_DESCENDERS = frozenset("gjpqy")
+
+
+def _probe_centre_shift(font: QFont, probe_text: str, cache: dict[str, float]) -> float:
     key = font.key()
-    shift = _CENTRE_SHIFT.get(key)
+    shift = cache.get(key)
     if shift is None:
         if QGuiApplication.instance() is not None:
             scale = 4.0
@@ -211,7 +274,7 @@ def visual_centre_shift(font: QFont) -> float:
                 probe.setRenderHint(QPainter.RenderHint.TextAntialiasing)
                 probe.setFont(font)
                 probe.setPen(QColor(255, 255, 255))
-                probe.drawText(QRectF(0, 0, box_w, box_h), Qt.AlignmentFlag.AlignCenter, "中H")
+                probe.drawText(QRectF(0, 0, box_w, box_h), Qt.AlignmentFlag.AlignCenter, probe_text)
             bounds = _ink_row_bounds(image, 48)
             if bounds is not None:
                 ink_mid = (bounds[0] + bounds[1] + 1) / 2.0
@@ -222,8 +285,33 @@ def visual_centre_shift(font: QFont) -> float:
             if cap <= 0:  # 少数字体没有 cap height，按字号的常规比例兜底。
                 cap = metrics.ascent() * .72
             shift = (metrics.ascent() - metrics.descent() - cap) / 2
-        _CENTRE_SHIFT[key] = shift
+        cache[key] = shift
     return shift
+
+
+def _shift_for_text(font: QFont, text: str) -> float:
+    """Choose the cached vertical centering probe matching text script/descenders."""
+    if _has_wide_script(text):
+        return visual_centre_shift(font)
+    if any(ch in _LATIN_DESCENDERS for ch in text):
+        return _probe_centre_shift(font, "Hp", _LATIN_DESC_SHIFT)
+    return _probe_centre_shift(font, "Hx", _LATIN_CAP_SHIFT)
+
+
+def visual_centre_shift(font: QFont) -> float:
+    """``AlignVCenter`` 居中后，文字还要上移多少才算视觉居中。
+
+    Qt 的垂直居中居的是整行的合成行盒（主字族 + CJK 回退字族的 max ascent +
+    max descent）。主字族为拉丁字体（如 ``Inter`` / ``Google Sans Code``）而实际渲染回退到
+    中文字族（如 ``Resource Han Rounded CN``）时，``QFontMetricsF(font)`` 只反映
+    主字族度量、与 ``QPainter.drawText(..., AlignVCenter, ...)`` 真实落笔基线偏差
+    可达 1~1.5 逻辑像素，按纯度量公式甚至会算出负值把中文进一步往下推。
+
+    这里按字体实绘一枚固定探针（``"中H"``，4× 超采样，每字体仅测一次并缓存），
+    量出真实可见墨迹中线相对盒心的偏移量。**只跟字体走、不跟文本内容走**：
+    同一个列表里的中英文行保持同一条基线，不会高低跳动。
+    """
+    return _probe_centre_shift(font, "中H", _CENTRE_SHIFT)
 
 
 def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
@@ -237,7 +325,7 @@ def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
     if font is not None:
         painter.setFont(font)
     painter.save()
-    painter.translate(0.0, -visual_centre_shift(painter.font()))
+    painter.translate(0.0, -_shift_for_text(painter.font(), text))
     painter.drawText(QRectF(rect), flags, text)
     painter.restore()
 
@@ -363,7 +451,7 @@ def glyph_centred_baseline(font: QFont, glyph: str, dpr: float,
     _GLYPH_BASELINES[key] = best
     return best
 
-LIGHT_INK = "#202124"
+LIGHT_INK = "#363636"
 LIGHT_MUTED = "#707070"
 LIGHT_ERROR = "#b4233b"
 DARK_INK = "#e7e9ea"
@@ -415,7 +503,7 @@ def apply_font_weight(font: QFont, weight: int) -> QFont:
             # Bundled faces resolve by their native weight. A named style would
             # also be inherited by a child declaring a different family in QSS,
             # breaking weight or fallback resolution.
-            if font.families()[0] not in (BUNDLED_FAMILY, LATIN_FONT_FAMILY):
+            if font.families()[0] not in (BUNDLED_FAMILY, LATIN_FONT_FAMILY, CODE_FONT_FAMILY):
                 font.setStyleName(name)
     return remember_font(font, base) if base is not None else font
 
@@ -474,7 +562,7 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None, families=None, scaled=
     # Controls constructed outside main() must resolve the same bundled face.
     load_bundled_fonts()
     resolved_families = list(families) if families is not None else font_families(family, mono=mono)
-    primary = resolved_families[0] if resolved_families else (LATIN_FONT_FAMILY if mono else family or FONT_FAMILY)
+    primary = resolved_families[0] if resolved_families else (CODE_FONT_FAMILY if mono else family or FONT_FAMILY)
     font = QFont(primary)
     font.setFamilies(resolved_families)
     font.setPixelSize(ui_px(size) if scaled else round(size))

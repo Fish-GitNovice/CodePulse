@@ -184,9 +184,10 @@ class RevealScrollBar(QScrollBar):
     REST_INK = "scrollbar"
     HOVER_INK = "scrollbar_hover"
 
-    def __init__(self, parent=None, *, orientation=Qt.Orientation.Vertical, thumb_length_scale=1.):
+    def __init__(self, parent=None, *, orientation=Qt.Orientation.Vertical, thumb_length_scale=1., always_visible=False):
         super().__init__(orientation, parent)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self._always_visible = bool(always_visible)
         self._thumb_length_scale = thumb_length_scale
         self._thumb_base_style = ''
         self._syncing_thumb = False
@@ -200,7 +201,7 @@ class RevealScrollBar(QScrollBar):
         self._hovered = False
         self._handle_hovered = False
         self._hover_control = QStyle.SubControl.SC_None
-        self._reveal_alpha = 0.0
+        self._reveal_alpha = 1.0 if self._always_visible else 0.0
         # 没有按键时也要收到 mouseMoveEvent，才能判断光标有没有压在把手上。
         self.setMouseTracking(True)
         self._fade = QVariantAnimation(self)
@@ -211,7 +212,7 @@ class RevealScrollBar(QScrollBar):
         self.valueChanged.connect(self._sync_handle_hover_from_cursor)
         # 隐身期停掉重绘请求，防止 QAbstractSlider::setValue 在每次滚轮步进时
         # 连带把外层透明祖先整链标脏。
-        self.setUpdatesEnabled(False)
+        self.setUpdatesEnabled(self._always_visible)
 
     @property
     def _reveal(self) -> float:
@@ -349,9 +350,25 @@ class RevealScrollBar(QScrollBar):
         return (QRect(left, slider.y(), thickness, slider.height()) if vertical else
                 QRect(slider.x(), left, slider.width(), thickness))
 
+    def set_always_visible(self, always_visible: bool) -> None:
+        """Toggle persistent visibility for this scrollbar without changing its hover ink."""
+        always_visible = bool(always_visible)
+        if always_visible == self._always_visible:
+            return
+        self._always_visible = always_visible
+        if always_visible:
+            self._fade.stop()
+            self._flush_pending_thumb_length()
+            self._reveal = 1.0
+            if not self.updatesEnabled():
+                self.setUpdatesEnabled(True)
+            self.update()
+        else:
+            self.sync_reveal()
+
     def reveal_target(self) -> float:
-        """当前应有的显形度：悬停（或拖动中）为 1，否则 0。"""
-        return 1.0 if (self._hovered or self.isSliderDown()) else 0.0
+        """当前应有的显形度：常显、悬停或拖动中为 1，否则 0。"""
+        return 1.0 if (self._always_visible or self._hovered or self.isSliderDown()) else 0.0
 
     def handle_hit_rect(self) -> QRect:
         """把手的命中区：可见把手左右各放宽 1px，细线也好压中。"""
@@ -453,16 +470,19 @@ class RevealScrollBar(QScrollBar):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self.reveal_target() > 0.01 and not self.updatesEnabled():
-            self.setUpdatesEnabled(True)
+        if self.reveal_target() > 0.01:
+            if self._always_visible and self._reveal_alpha < 0.99:
+                self._reveal = 1.0
+            if not self.updatesEnabled():
+                self.setUpdatesEnabled(True)
 
     def hideEvent(self, event):
         self._fade.stop()
         self._hovered = False
         self._handle_hovered = False
         self._hover_control = QStyle.SubControl.SC_None
-        self._reveal_alpha = 0.0
-        self.setUpdatesEnabled(False)
+        self._reveal_alpha = 1.0 if self._always_visible else 0.0
+        self.setUpdatesEnabled(self._always_visible)
         super().hideEvent(event)
 
     def paintEvent(self, event):
@@ -604,15 +624,18 @@ class ScrollBarOverlay(QObject):
             self._syncing = False
 
 
-def install_reveal_scrollbars(area, width=10, *, handle_width=None):
+def install_reveal_scrollbars(area, width=10, *, handle_width=None, always_visible_vertical=False):
     """Install before connecting application signals to an area's scrollbars."""
     for orientation, getter, setter in (
             (Qt.Orientation.Vertical, area.verticalScrollBar, area.setVerticalScrollBar),
             (Qt.Orientation.Horizontal, area.horizontalScrollBar, area.setHorizontalScrollBar)):
+        always_visible = always_visible_vertical and orientation == Qt.Orientation.Vertical
         bar = getter()
         if not isinstance(bar, RevealScrollBar):
-            bar = RevealScrollBar(area, orientation=orientation)
+            bar = RevealScrollBar(area, orientation=orientation, always_visible=always_visible)
             setter(bar)
+        else:
+            bar.set_always_visible(always_visible)
         bar.HANDLE_WIDTH = RevealScrollBar.HANDLE_WIDTH if handle_width is None else handle_width
         style = reveal_scrollbar_style(width, orientation, handle_width=handle_width)
         if bar.styleSheet() != style:
@@ -621,6 +644,76 @@ def install_reveal_scrollbars(area, width=10, *, handle_width=None):
         area._scrollbar_overlay = ScrollBarOverlay(area)
     else:
         area._scrollbar_overlay.schedule()
+
+
+def _axis_scrollable(area, orientation: Qt.Orientation) -> bool:
+    """Return True when ``area`` has an active scrollbar along ``orientation``."""
+    if orientation == Qt.Orientation.Vertical:
+        policy = area.verticalScrollBarPolicy()
+        bar = area.verticalScrollBar()
+    else:
+        policy = area.horizontalScrollBarPolicy()
+        bar = area.horizontalScrollBar()
+    return (
+        policy != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        and bar is not None
+        and bar.maximum() > bar.minimum()
+    )
+
+
+def contain_boundary_wheel(area, event) -> bool:
+    """Accept an unaccepted wheel event when ``area`` owns scrolling on that axis.
+
+    Nested scrollable previews sit inside :class:`ChatTranscript`. Once an inner
+    scrollbar reaches its top or bottom, Qt ignores the wheel event so it bubbles
+    up and scrolls the outer conversation. Accepting boundary wheel events keeps
+    scrolling contained inside the hovered scrollable box while still letting
+    non-scrollable boxes pass wheel events to the transcript.
+    """
+    if event.isAccepted() or (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+        return False
+    angle = event.angleDelta()
+    pixel = event.pixelDelta()
+    dx = pixel.x() if pixel.x() else angle.x()
+    dy = pixel.y() if pixel.y() else angle.y()
+    if not dx and not dy:
+        return False
+    if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+        dx, dy = dy, dx
+    contain = (
+        (bool(dy) and _axis_scrollable(area, Qt.Orientation.Vertical))
+        or (bool(dx) and abs(dx) > abs(dy) and _axis_scrollable(area, Qt.Orientation.Horizontal))
+    )
+    if contain:
+        event.accept()
+        return True
+    return False
+
+
+class ContainWheelMixin:
+    """Contain boundary wheel events within a scrollable child widget.
+
+    Routes wheel events from non-viewport regions (gutters, overlay scrollbars)
+    through ``wheelEvent`` and accepts boundary wheel events when this widget
+    owns scrolling along that axis, preventing scroll chaining into outer views.
+    """
+
+    def event(self, event):
+        if event.type() == QEvent.Type.Wheel:
+            point = event.position().toPoint()
+            if self.rect().contains(point):
+                on_bar = any(
+                    bar is not None and bar.isVisible() and bar.geometry().contains(point)
+                    for bar in (self.verticalScrollBar(), self.horizontalScrollBar())
+                )
+                if on_bar or not self.viewport().geometry().contains(point):
+                    self.wheelEvent(event)
+                    return event.isAccepted()
+        return super().event(event)
+
+    def wheelEvent(self, event):
+        super().wheelEvent(event)
+        contain_boundary_wheel(self, event)
 
 
 class RevealScrollAreaMixin:

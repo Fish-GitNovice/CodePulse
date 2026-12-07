@@ -1,9 +1,10 @@
 """Selectable text editors and localized context menus for glass controls."""
 from __future__ import annotations
 
+import time
 import weakref
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QEventLoop, QMimeData, QRectF, Qt
 from PySide6.QtGui import QFontMetricsF, QKeySequence, QPainter
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,6 +19,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup
+from codepulse.desktop.theme.desktop_scrollbars import ContainWheelMixin
 
 
 class TextContextRow(QPushButton):
@@ -35,15 +37,16 @@ class TextContextRow(QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 0.0), 6, 6)
+            inset = typography.ui_px(9)
             painter.setFont(typography.text_font(13))
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
-            typography.draw_text_centred(painter, QRectF(9, 0, self.width() - 18, self.height()), self.title)
+            typography.draw_text_centred(painter, QRectF(inset, 0, self.width() - inset * 2, self.height()), self.title)
             if self.shortcut:
                 painter.setFont(ui.mono_font(10.5, 500))
                 painter.setPen(theme.token_color("muted" if self.isEnabled() else "faint"))
                 typography.draw_text_centred(
                     painter,
-                    QRectF(9, 0, self.width() - 18, self.height()),
+                    QRectF(inset, 0, self.width() - inset * 2, self.height()),
                     self.shortcut,
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                 )
@@ -56,6 +59,8 @@ class TextContextPopup(WhitePopup):
 
     def __init__(self, owner, actions):
         super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        # 右键菜单不是下拉按钮：避免被 WhitePopup 当作 trigger 而在点击正文收起时吞掉按下并清焦点。
+        self.trigger = None
         title_fm = QFontMetricsF(typography.text_font(13))
         short_fm = QFontMetricsF(ui.mono_font(10.5, 500))
         row_widths = [
@@ -108,6 +113,16 @@ class TextContextPopup(WhitePopup):
                 if row is not None:
                     row.click()
                 return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            focused = self.focusWidget()
+            if isinstance(focused, TextContextRow) and focused.isEnabled():
+                focused.click()
+            else:
+                for row in self.rows:
+                    if row.isEnabled():
+                        row.click()
+                        break
+            return
         if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             enabled = [row for row in self.rows if row.isEnabled()]
             if enabled:
@@ -115,6 +130,88 @@ class TextContextPopup(WhitePopup):
                 enabled[(current + (1 if event.key() == Qt.Key.Key_Down else -1)) % len(enabled)].setFocus()
             return
         super().keyPressEvent(event)
+
+
+def set_clipboard_text(text: str, *, retries: int = 8) -> bool:
+    """Write text to the OS clipboard cleanly, retrying briefly on Windows OpenClipboard contention."""
+    clipboard = QApplication.clipboard()
+    if clipboard is None:
+        return False
+    read_back = getattr(clipboard, "text", None)
+    for attempt in range(max(1, retries)):
+        clipboard.setText(text)
+        if not callable(read_back) or read_back() == text:
+            return True
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        if read_back() == text:
+            return True
+        time.sleep(0.005 * (attempt + 1))
+    return read_back() == text
+
+
+def _snapshot_mime_factory(source: QMimeData):
+    """Capture QMimeData payloads before setMimeData transfers C++ ownership to Qt."""
+    raw_urls = list(source.urls()) if source.hasUrls() else None
+    raw_image = source.imageData() if source.hasImage() else None
+    raw_text = source.text() if source.hasText() else None
+    raw_html = source.html() if source.hasHtml() else None
+    standard = {"text/plain", "text/html", "text/uri-list", "application/x-qt-image"}
+    raw_pairs = [
+        (fmt, bytes(source.data(fmt)))
+        for fmt in source.formats()
+        if fmt not in standard
+    ]
+
+    def _rebuild() -> QMimeData:
+        cloned = QMimeData()
+        for fmt, payload in raw_pairs:
+            cloned.setData(fmt, payload)
+        if raw_text is not None:
+            cloned.setText(raw_text)
+        if raw_html is not None:
+            cloned.setHtml(raw_html)
+        if raw_urls is not None:
+            cloned.setUrls(raw_urls)
+        if raw_image is not None:
+            cloned.setImageData(raw_image)
+        return cloned
+
+    return _rebuild
+
+
+def set_clipboard_mime(source_or_factory, *, retries: int = 8) -> bool:
+    """Write QMimeData to the OS clipboard with fresh instances per retry under Windows lock contention."""
+    clipboard = QApplication.clipboard()
+    if clipboard is None:
+        return False
+    factory = source_or_factory if callable(source_or_factory) else _snapshot_mime_factory(source_or_factory)
+
+    def _committed(expected_formats: list[str], expected_text: str | None,
+                   expect_urls: bool, expect_image: bool) -> bool:
+        if not expected_formats:
+            return True
+        current = clipboard.mimeData()
+        if current is None or not any(fmt in current.formats() for fmt in expected_formats):
+            return False
+        text_ok = expected_text is None or clipboard.text() == expected_text
+        urls_ok = (not expect_urls) or current.hasUrls()
+        image_ok = (not expect_image) or current.hasImage()
+        return text_ok and urls_ok and image_ok
+
+    for attempt in range(max(1, retries)):
+        mime = factory()
+        expected_formats = list(mime.formats())
+        expected_text = mime.text() if mime.hasText() else None
+        expect_urls = mime.hasUrls()
+        expect_image = mime.hasImage()
+        clipboard.setMimeData(mime)
+        if _committed(expected_formats, expected_text, expect_urls, expect_image):
+            return True
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        if _committed(expected_formats, expected_text, expect_urls, expect_image):
+            return True
+        time.sleep(0.005 * (attempt + 1))
+    return False
 
 
 def show_text_context_popup(editor, event, *, link=""):
@@ -130,12 +227,12 @@ def show_text_context_popup(editor, event, *, link=""):
             ("重做", "Ctrl+Y", editor.redo, editor.isRedoAvailable() if line_edit else editor.document().isRedoAvailable()),
             ("剪切", "Ctrl+X", editor.cut, selected),
         ])
-    actions.append(("复制", "Ctrl+C", lambda: editor.copy() if selected else QApplication.clipboard().setText(text), bool(text)))
+    actions.append(("复制", "Ctrl+C", lambda: editor.copy() if selected else set_clipboard_text(text), bool(text)))
     extra = getattr(editor, "context_actions", None)
     if callable(extra):
         actions.extend(extra(event))
     if link:
-        actions.append(("复制链接地址", "", lambda: QApplication.clipboard().setText(link), True))
+        actions.append(("复制链接地址", "", lambda: set_clipboard_text(link), True))
     if writable:
         can_paste = bool(QApplication.clipboard().text()) if line_edit else editor.canPaste()
         actions.append(("粘贴", "Ctrl+V", editor.paste, can_paste))
@@ -193,7 +290,7 @@ class _SelectableEditor:
         raise NotImplementedError
 
 
-class ChatPlainTextEdit(_SelectableEditor, QPlainTextEdit):
+class ChatPlainTextEdit(ContainWheelMixin, _SelectableEditor, QPlainTextEdit):
     def contextMenuEvent(self, event):
         show_text_context_popup(self, event)
 

@@ -14,7 +14,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.desktop.theme.svg_icon import render_svg
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
-from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_MUTED, SIDEBAR_TITLE_SIZE, apply_font_weight, control_font, ui_px, ui_scale, remember_font
+from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_INK, LIGHT_MUTED, SIDEBAR_TITLE_SIZE, apply_font_weight, control_font, ui_px, ui_scale, remember_font
 
 
 # 窗口边缘到卡片的透明环 = 投影的可用宽度。参考稿（2026-11-21）的浮层边缘是
@@ -52,7 +52,7 @@ def _popup_shadow_layers(painter, card, radius, ring, peak):
 # 只用来兜住 Qt 的重放（实测比收起晚不止一轮事件循环），远短于用户再点一次
 # 的正常间隔，不会让人"点了没反应"。
 REPLAY_GUARD_MS = 250
-POPUP_INK = "#202124"
+POPUP_INK = LIGHT_INK
 POPUP_MUTED = LIGHT_MUTED
 POPUP_HOVER = "#f0f2f5"
 POPUP_RULE = "#e4e9f1"
@@ -147,6 +147,47 @@ def white_palette(widget):
     widget.setPalette(palette)
 
 
+def popup_screen_area(widget: QWidget | None) -> QRect:
+    """Return available screen geometry for *widget*, falling back to primary screen."""
+    screen = widget.screen() if widget is not None else None
+    if screen is None:
+        screen = QApplication.primaryScreen()
+    return screen.availableGeometry() if screen is not None else QRect()
+
+
+def popup_window_bounds(owner: QWidget | None) -> QRect:
+    """Return usable bounds constrained to the owning main window and screen."""
+    area = popup_screen_area(owner)
+    if owner is None:
+        return area
+    win = owner.window()
+    frame = win.geometry() if win is not None else QRect()
+    if area.isNull() or not frame.isValid():
+        return area if not area.isNull() else frame
+    overlap = area.intersected(frame)
+    if overlap.width() < 320 or overlap.height() < 260:
+        return area
+    return overlap
+
+
+def clamp_popup_to_screen(popup: QWidget) -> None:
+    """Ensure a popup never overflows outside the available screen geometry."""
+    area = popup_screen_area(popup)
+    if area.isNull():
+        return
+    x, y = popup.x(), popup.y()
+    if popup.width() <= area.width():
+        x = max(area.left(), min(x, area.right() + 1 - popup.width()))
+    else:
+        x = area.left()
+    if popup.height() <= area.height():
+        y = max(area.top(), min(y, area.bottom() + 1 - popup.height()))
+    else:
+        y = area.top()
+    if x != popup.x() or y != popup.y():
+        popup.move(x, y)
+
+
 def popup_open(popup) -> bool:
     """弹层还开着吗？
 
@@ -204,7 +245,11 @@ def settle_popup_trigger(trigger, *, mouse_dismissed: bool = True) -> None:
     try:
         # underMouse() 本身就是坏掉的那个属性，不能拿它做判断；这里无条件归位。
         trigger.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
-        QApplication.sendEvent(trigger, QEvent(QEvent.Type.Leave))
+        trigger._settling_hover_leave = True
+        try:
+            QApplication.sendEvent(trigger, QEvent(QEvent.Type.Leave))
+        finally:
+            trigger._settling_hover_leave = False
         if mouse_dismissed and QApplication.focusWidget() is trigger:
             trigger.clearFocus()
         trigger.update()
@@ -404,10 +449,8 @@ class WhitePopup(QWidget):
                 self.setFixedHeight(height if height >= 0 else layout.totalSizeHint().height())
             else:
                 self.adjustSize()
-        if self.isVisible() and self.screen() is not None:
-            bounds = self.screen().availableGeometry()
-            self.move(max(bounds.left(), min(self.x(), bounds.right() + 1 - self.width())),
-                      max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height())))
+        if self.isVisible():
+            clamp_popup_to_screen(self)
         return True
 
     def showEvent(self, event):
@@ -417,6 +460,7 @@ class WhitePopup(QWidget):
         self._dismissed_by_mouse = False
         super().showEvent(event)
         self._refresh_fonts()
+        clamp_popup_to_screen(self)
 
     def hideEvent(self, event):
         """收起时把触发器拉回静止态（设计说明见 `settle_popup_trigger`）。
@@ -535,12 +579,12 @@ def style_combo_popup(combo):
 # * 卡片本身可点击：悬停先看摘要，点一下直接打开对应会话并跟到最新消息。列表和
 #   工作区按钮（包括「默认工作区」）共用这一张卡，鼠标沿项目移过时只切换内容和位置。
 
-CARD_MAX_TITLE_W = 280
-CARD_PAD_X = 16
-CARD_PAD_Y = 14
+CARD_MAX_TITLE_W = 256
+CARD_PAD_X = 14
+CARD_PAD_Y = 11
 CARD_ROW_GAP = 6
-CARD_TITLE_MIN_W = 160
-CARD_RADIUS = 14
+CARD_TITLE_MIN_W = 136
+CARD_RADIUS = 12
 # 卡片与锚点（会话行）之间的缝。跟原生提示的 `TIP_GAP` 同源：两处都是"贴着锚点
 # 留一口气"，数值一致才不会看起来是两套东西。
 CARD_GAP = 10
@@ -566,7 +610,7 @@ def glyph_pixmap(name: str, colour: str, size: int = 14, dpr: float = 1.0) -> QP
 
 
 class HoverCard(QWidget):
-    """一张固定在锚点旁边的白色信息卡；位置由锚点几何算出，不跟光标。"""
+    """一张固定在锚点旁边的简约信息卡；仅呈现完整标题与单行元信息，位置由锚点算出。"""
 
     entered = Signal()
     left = Signal()
@@ -595,35 +639,24 @@ class HoverCard(QWidget):
         theme.style_widget(self.title, f"color:@ink; font-size:{SIDEBAR_TITLE_SIZE}px; font-weight:500;")
         layout.addWidget(self.title)
 
-        self.preview = QLabel("")
-        self.preview.setWordWrap(True)
-        self.preview.setTextFormat(Qt.TextFormat.PlainText)
-        self.preview.setFont(control_font(13))
-        theme.style_widget(self.preview, "color:@activity_ink; font-size:13px;")
-        self.preview.setVisible(False)
-        layout.addWidget(self.preview)
-
-        self.project_bar = QWidget()
-        project_row = QHBoxLayout(self.project_bar)
-        project_row.setContentsMargins(0, 0, 0, 0)
-        project_row.setSpacing(6)
-        self.folder = QLabel()
-        project_row.addWidget(self.folder)
-        self.project = QLabel("")
-        self.project.setTextFormat(Qt.TextFormat.PlainText)
-        self.project.setFont(control_font(13))
-        theme.style_widget(self.project, "color:@muted; font-size:13px; font-weight:400;")
-        project_row.addWidget(self.project)
-        project_row.addStretch(1)
-        layout.addWidget(self.project_bar)
-
         self.meta = QWidget()
         meta = QHBoxLayout(self.meta)
         meta.setContentsMargins(0, 0, 0, 0)
-        meta.setSpacing(6)
-        self.device = QLabel()
-        meta.addWidget(self.device)
+        meta.setSpacing(5)
+        self.project = QLabel("")
+        self.project.setTextFormat(Qt.TextFormat.PlainText)
+        self.project.setFont(control_font(12))
+        theme.style_widget(self.project, "color:@muted; font-size:12px; font-weight:400;")
+        meta.addWidget(self.project)
+
+        self.separator = QLabel("·")
+        self.separator.setTextFormat(Qt.TextFormat.PlainText)
+        self.separator.setFont(control_font(12))
+        theme.style_widget(self.separator, "color:@faint; font-size:12px; font-weight:400;")
+        meta.addWidget(self.separator)
+
         self.time = QLabel("")
+        self.time.setTextFormat(Qt.TextFormat.PlainText)
         self.time.setFont(control_font(12))
         theme.style_widget(self.time, "color:@muted; font-size:12px; font-weight:400;")
         meta.addWidget(self.time)
@@ -631,34 +664,29 @@ class HoverCard(QWidget):
         layout.addWidget(self.meta)
 
         # The card itself owns the click; labels must not swallow it.
-        for child in (self.title, self.time, self.device, self.preview,
-                      self.project, self.folder, self.project_bar, self.meta):
+        for child in (self.title, self.project, self.separator, self.time, self.meta):
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def show_for(self, title: str, meta: str, project: str, anchor: QRect,
                  preview: str = "") -> None:
         """填内容、按锚点摆好再显示。`anchor` 是锚点在**父控件坐标**里的矩形。"""
-        self.title.setText(title)
-        self.title.setAccessibleName(title)
-        self.time.setText(meta)
-        self.project.setText(project)
-        self.project.setAccessibleName(project)
-        self._refresh_theme_palette()
-        self.preview.setText(preview or "")
-        self.preview.setAccessibleName(preview or "")
-        self.preview.setVisible(bool(preview))
+        del preview
+        clean_title = " ".join(title.split())
+        clean_project = " ".join(project.split())
+        clean_time = " ".join(meta.split())
+        self.title.setText(clean_title)
+        self.title.setAccessibleName(clean_title)
+        self.project.setText(clean_project)
+        self.project.setAccessibleName(clean_project)
+        self.time.setText(clean_time)
+        self.time.setAccessibleName(clean_time)
         # Polish fonts before measuring: stylesheet/inherited fonts can otherwise
         # reserve several lines that disappear after the card is shown.
         refresh_popup_fonts(self)
-        self._fit(title, preview)
+        self._fit(clean_title, clean_project, clean_time)
         self._place(anchor)
         self.raise_()
         self.show()
-
-    def _refresh_theme_palette(self):
-        dpr = self.devicePixelRatioF()
-        self.device.setPixmap(glyph_pixmap("card-clock", theme.token("muted"), 14, dpr))
-        self.folder.setPixmap(glyph_pixmap("card-folder", theme.token("muted"), 15, dpr))
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -685,35 +713,52 @@ class HoverCard(QWidget):
             return
         super().mouseReleaseEvent(event)
 
-    def _fit(self, title: str, preview: str | None = None) -> None:
+    def _fit(self, title: str, project: str = "", time_text: str = "") -> None:
         """Bound the card width and measure just the visible lines, without stretch."""
-        natural = QFontMetrics(self.title.font()).horizontalAdvance(title)
+        title_metrics = QFontMetrics(self.title.font())
+        proj_metrics = QFontMetrics(self.project.font())
+        time_metrics = QFontMetrics(self.time.font())
+        sep_metrics = QFontMetrics(self.separator.font())
+
+        has_project = bool(project)
+        has_time = bool(time_text)
+        has_meta = has_project or has_time
+        self.project.setVisible(has_project)
+        self.separator.setVisible(has_project and has_time)
+        self.time.setVisible(has_time)
+        self.meta.setVisible(has_meta)
+
+        sep_w = sep_metrics.horizontalAdvance("·") + 10 if (has_project and has_time) else 0
+        time_w = time_metrics.horizontalAdvance(time_text) if has_time else 0
+        proj_natural = proj_metrics.horizontalAdvance(project) if has_project else 0
+        meta_natural = proj_natural + sep_w + time_w
+
+        natural = max(title_metrics.horizontalAdvance(title), meta_natural)
         content_width = max(ui_px(CARD_TITLE_MIN_W), min(natural, ui_px(CARD_MAX_TITLE_W)))
         title_height = self._fit_text(self.title, title, content_width)
 
-        project_width = max(1, content_width - self.folder.sizeHint().width() - 6)
-        project = self.project.text()
-        self.project.setText(self.project.fontMetrics().elidedText(project, Qt.TextElideMode.ElideRight, project_width))
-        self.project.setMaximumWidth(project_width)
-        if preview is None:
-            preview = self.preview.text()
-        preview_block = 0
-        if preview:
-            preview_height = self._fit_text(self.preview, preview, content_width)
-            preview_block = CARD_ROW_GAP + preview_height
+        if has_project:
+            project_max = max(1, content_width - sep_w - time_w)
+            elided_project = proj_metrics.elidedText(project, Qt.TextElideMode.ElideRight, project_max)
+            self.project.setText(elided_project)
+            self.project.setMaximumWidth(project_max)
+        else:
+            self.project.setMaximumWidth(content_width)
 
-        project_height = max(self.folder.sizeHint().height(),
-                             self.project.sizeHint().height(),
-                             self.project.fontMetrics().height())
-        meta_height = max(self.device.sizeHint().height(),
-                          self.time.sizeHint().height(),
-                          self.time.fontMetrics().height())
-        self.project_bar.setFixedHeight(project_height)
-        self.meta.setFixedHeight(meta_height)
+        if has_meta:
+            meta_height = max(
+                self.project.fontMetrics().height() if has_project else 0,
+                self.time.fontMetrics().height() if has_time else 0,
+                self.separator.fontMetrics().height() if (has_project and has_time) else 0,
+            )
+            self.meta.setFixedHeight(meta_height)
+            meta_block = CARD_ROW_GAP + meta_height
+        else:
+            self.meta.setFixedHeight(0)
+            meta_block = 0
+
         self.setFixedSize(POPUP_MARGIN * 2 + CARD_PAD_X * 2 + content_width,
-                          POPUP_MARGIN * 2 + CARD_PAD_Y * 2 + title_height
-                          + preview_block + CARD_ROW_GAP + project_height
-                          + CARD_ROW_GAP + meta_height)
+                          POPUP_MARGIN * 2 + CARD_PAD_Y * 2 + title_height + meta_block)
 
     @staticmethod
     def _fit_text(label: QLabel, text: str, width: int) -> int:
