@@ -14,7 +14,7 @@ from PySide6.QtGui import (
     QTextCursor, QTextFormat, QTextOption,
 )
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QTextBrowser, QVBoxLayout, QWidget,
 )
 

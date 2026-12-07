@@ -22,7 +22,6 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, QRunnable, QThreadPool, Qt, 
 from PySide6.QtGui import (
     QBrush, QCursor, QFont, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
 )
-from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
