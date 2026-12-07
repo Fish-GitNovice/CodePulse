@@ -16,8 +16,9 @@ PERMISSION_CHOICES = (
 )
 PERMISSION_SHORT_TITLES = {"default": "默认权限", "bypassPermissions": "完全访问"}
 
-# 旧版本存在过、现在已经没有入口的档位。保留解析是为了不因为一个旧字段报错，
-# 但一律降到「默认」——绝不因为读到 acceptEdits 就放开写文件。
+# 桌面对话已简化为「默认 / 完全访问」（另加规划模式开关），不再提供「允许编辑」；
+# 保留旧档位解析并安全降级为「默认」，绝不因读到历史 acceptEdits 配置就放开写文件。
+# （定时任务与终端仍支持 acceptEdits，用于允许编辑项目文件而不放开任意命令。）
 LEGACY_PERMISSION_MODES = frozenset({"acceptEdits"})
 
 # 弹层文案区约 228px（每行约 17 字）：两档说明都收在三行内、末行接近写满。
@@ -32,13 +33,13 @@ PERMISSION_HINTS = {
 
 
 def desktop_permission_mode(mode):
-    # Older desktop profiles used a third, edit-only mode. Fall back to the
-    # default approval policy rather than silently granting full access.
+    # Older desktop chat profiles used an edit-only mode. Fall back to the
+    # default approval policy rather than silently granting write access.
     return "default" if mode in LEGACY_PERMISSION_MODES else mode
 
 
 def legacy_permission_notice(mode) -> str:
-    """旧档位被降级时给用户的一句实话；不是旧档位就返回空串。
+    """旧档位在桌面对话中被降级时给用户的一句实话；不是旧档位就返回空串。
 
     以前这里只是悄悄换成「默认」：下拉框自己变回去、`/permission mode
     acceptEdits` 还会回一句"已切换为 acceptEdits"，用户看到的是"设置没生效"。
@@ -46,7 +47,7 @@ def legacy_permission_notice(mode) -> str:
     """
     if mode not in LEGACY_PERMISSION_MODES:
         return ""
-    return ("旧版本的「允许编辑」权限已不可用，当前按「默认」权限运行（改动仍会先确认）；"
+    return ("桌面对话中「允许编辑」权限已不可用，当前按「默认」权限运行（改动仍会先确认）；"
             "需要直接改文件请在权限菜单选择「完全访问」。")
 
 
@@ -144,6 +145,8 @@ class PermissionPopup(WhitePopup):
 
 
 class PermissionSelector(GlassSelector):
+    _composer_pill = True
+
     def __init__(self):
         super().__init__("工具权限")
         self.confirmation_dialog = None
@@ -207,7 +210,7 @@ class PermissionSelector(GlassSelector):
         if isinstance(scope, str):
             policies = [item for item in policies if item.scope == scope]
         if not policies:
-            self.window()._set_status("当前项目没有可查看的权限配置文件。")
+            self.window()._set_status("当前项目没有可查看的权限配置文件。", timeout_ms=3600)
             return
         if self.policy_dialog is not None:
             self.policy_dialog.raise_()

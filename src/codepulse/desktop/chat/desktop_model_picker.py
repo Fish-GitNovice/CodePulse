@@ -1,88 +1,334 @@
-"""One composer entry for model selection and real reasoning effort."""
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QStringListModel, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractItemView, QListView, QPushButton, QScrollArea,
-                               QSizePolicy, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
+"""One composer entry for model selection with cascading reasoning-effort submenu."""
+from math import ceil
 
-from codepulse.desktop.theme import desktop_theme as theme
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QFontMetricsF, QPainter, QPen
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QFrame,
+    QListView,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStyledItemDelegate,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
+
 from codepulse.desktop.settings.desktop_model_icons import model_icon_name
-from codepulse.provider_catalog import model_selector_labels
-from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
-from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, POPUP_ROW_HEIGHT
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_popup import (
+    POPUP_MARGIN,
+    POPUP_ROW_HEIGHT,
+    arm_trigger_replay_guard,
+    popup_font,
+    popup_screen_area,
+    popup_window_bounds,
+)
+from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import draw_chevron, draw_text_centred, elide, ui_font
 from codepulse.glass.controls import (
-    FLAT_SELECTOR_ARROW, FLAT_SELECTOR_PAD, FLAT_SELECTOR_SLACK,
-    GlassPopup, GlassSelector,
+    FLAT_PILL_HEIGHT,
+    FLAT_SELECTOR_ARROW,
+    FLAT_SELECTOR_ICON,
+    FLAT_SELECTOR_ICON_GAP,
+    FLAT_SELECTOR_PAD,
+    FLAT_SELECTOR_SLACK,
+    GlassPopup,
+    GlassSelector,
+    label,
 )
 from codepulse.glass.surface import permission_icon
+from codepulse.provider_catalog import model_selector_labels
+from codepulse.reasoning import effective_reasoning_level, reasoning_options, reasoning_title
 
 
-def _choice_fill(checked):
-    color = theme.token_color('selected' if checked else 'hover')
-    if checked and theme.animation_enabled():
-        color.setAlpha(180)
-    return color
+ROW_RADIUS = 6.5
+ROW_HOVER_INSET_X = 3.0
+ROW_HOVER_INSET_Y = 2.5
+ROW_LOGO = FLAT_SELECTOR_ICON
+ROW_LOGO_GAP = 8
+ROW_SUFFIX_GAP = 6
+ROW_RIGHT_RESERVE = 28
+SUBMENU_GAP = 3
+SUBMENU_HOVER_CLOSE_MS = 120
+LIST_MAX_HEIGHT = 270
+HEADING_HEIGHT = 18
+FONT_SIZE = 12.5
+
+
+def _draw_checkmark(painter, x: float, y: float, color) -> None:
+    pen = QPen(color, 1.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.drawLine(QPointF(x - 4, y), QPointF(x - 1, y + 3))
+    painter.drawLine(QPointF(x - 1, y + 3), QPointF(x + 5, y - 4))
+
+
+def _paint_hover_pill(painter: QPainter, area: QRectF) -> None:
+    """Draw a compact hover highlight inset slightly from the row edges."""
+    pill = area.adjusted(ROW_HOVER_INSET_X, ROW_HOVER_INSET_Y, -ROW_HOVER_INSET_X, -ROW_HOVER_INSET_Y)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(theme.token_color("hover"))
+    painter.drawRoundedRect(pill, ROW_RADIUS, ROW_RADIUS)
+
+
+def _paint_model_row(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    title: str,
+    level_text: str,
+    icon_name: str,
+    show_logo: bool,
+    checked: bool,
+    highlighted: bool,
+    has_submenu: bool,
+    submenu_open: bool,
+    title_font,
+    suffix_font,
+    dpr: float,
+) -> None:
+    """Shared painting for both QPushButton rows and large-catalog delegate rows."""
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    area = theme.inside_stroke_rect(painter, rect, 2.0)
+    if highlighted:
+        _paint_hover_pill(painter, area)
+
+    logo_space = ROW_LOGO + ROW_LOGO_GAP if show_logo else 0
+    left_pad = area.left() + 10.0
+    text_left = left_pad + logo_space
+    available = max(1.0, area.right() - ROW_RIGHT_RESERVE - text_left)
+    if show_logo:
+        icon_tone = theme.token("ink" if (checked or highlighted) else "ink_soft")
+        painter.drawPixmap(
+            QPointF(left_pad, area.center().y() - ROW_LOGO / 2.0),
+            permission_icon(icon_name, icon_tone, ROW_LOGO, dpr=dpr),
+        )
+
+    painter.setFont(title_font)
+    title_metrics = QFontMetricsF(title_font)
+    suffix_metrics = QFontMetricsF(suffix_font)
+    suffix = level_text or ""
+    suffix_width = suffix_metrics.horizontalAdvance(suffix) if suffix else 0.0
+    if suffix and available - suffix_width - ROW_SUFFIX_GAP < min(64.0, title_metrics.horizontalAdvance(title)):
+        suffix, suffix_width = "", 0.0
+
+    title_budget = max(1.0, available - (suffix_width + ROW_SUFFIX_GAP if suffix else 0.0))
+    shown_title = elide(title, title_font, title_budget)
+    lit = checked or highlighted or submenu_open
+    painter.setPen(theme.token_color("ink" if lit else "ink_soft"))
+    draw_text_centred(
+        painter,
+        QRectF(text_left, area.top(), title_budget, area.height()),
+        shown_title,
+    )
+    if suffix:
+        suffix_left = text_left + title_metrics.horizontalAdvance(shown_title) + ROW_SUFFIX_GAP
+        painter.setFont(suffix_font)
+        painter.setPen(theme.token_color("ink_soft" if highlighted or submenu_open else "muted"))
+        draw_text_centred(
+            painter,
+            QRectF(suffix_left, area.top(), suffix_width + 2.0, area.height()),
+            suffix,
+        )
+
+    indicator_x = area.right() - 12.0
+    indicator_y = area.center().y()
+    if has_submenu and (highlighted or submenu_open or not checked):
+        draw_chevron(
+            painter,
+            QPointF(indicator_x, indicator_y),
+            size=2.5,
+            color=theme.token_color("ink" if (highlighted or submenu_open) else "faint"),
+            direction="right",
+        )
+    elif checked:
+        _draw_checkmark(painter, indicator_x - 2.0, indicator_y, theme.token_color("ink"))
+
+
+def _card_global_rect(popup: QWidget) -> QRect:
+    """Global rect of the visible card inside a WhitePopup's shadow ring."""
+    origin = popup.mapToGlobal(QPoint(0, 0))
+    return QRect(
+        origin.x() + POPUP_MARGIN,
+        origin.y() + POPUP_MARGIN,
+        max(1, popup.width() - 2 * POPUP_MARGIN),
+        max(1, popup.height() - 2 * POPUP_MARGIN),
+    )
 
 
 class ModelReasoningSelector(GlassSelector):
     """Retain the model selector's data contract, with one trailing effort label."""
+
     activated = Signal(int)
 
-    # 模型名前的品牌标识。尺寸取 16（和收起态那枚图标一样），换档时不会「长大」。
-    LOGO = 16
-    LOGO_GAP = 6
+    # 模型名前的品牌标识（紧凑尺寸，与权限/上下文控件共用统一工具条标尺）。
+    LOGO = FLAT_SELECTOR_ICON
+    LOGO_GAP = FLAT_SELECTOR_ICON_GAP
+    PAD = FLAT_SELECTOR_PAD
+    ARROW = FLAT_SELECTOR_ARROW
+    SLACK = FLAT_SELECTOR_SLACK
+    SUFFIX_GAP = 5
+    FONT_SIZE = 12.5
     # 留给模型名的净宽小于这个数就收起品牌标识，只保证名字可读。
-    MIN_TEXT = 40
+    MIN_TEXT = 36
+
+    _composer_pill = True
 
     def __init__(self):
         super().__init__("选择模型")
         self.reasoning_selector = None
+        self._providers = []
+        self._provider_lookup = None
+        self._requested_level_getter = None
         self.setObjectName("modelReasoningPicker")
         self.setToolTip(self.hover_tip)
 
-    def bind_reasoning(self, selector):
+    def bind_reasoning(self, selector, *, provider_lookup=None, level_getter=None):
         self.reasoning_selector = selector
+        self._provider_lookup = provider_lookup
+        self._requested_level_getter = level_getter
         selector.currentIndexChanged.connect(self.refresh_summary)
         self.refresh_summary()
 
+    def addItem(self, title, data=None, description="", icon="", short=""):
+        self._providers.append(None)
+        super().addItem(title, data, description, icon, short)
+
     def add_provider(self, provider, *, data=None):
-        short, title = model_selector_labels(getattr(provider, 'provider', ''), provider.model,
-                                             getattr(provider, 'model_label', ''))
+        short, title = model_selector_labels(
+            getattr(provider, "provider", ""),
+            provider.model,
+            getattr(provider, "model_label", ""),
+        )
         # Selection still uses the connection identity; API calls use ProviderConfig.model.
-        self.addItem(title, provider.name if data is None else data, description=provider.model,
-                     icon=model_icon_name(provider.model), short=short)
+        self.addItem(
+            title,
+            provider.name if data is None else data,
+            description=provider.model,
+            icon=model_icon_name(provider.model),
+            short=short,
+        )
+        self._providers[-1] = provider
+
+    def clear(self):
+        self._providers.clear()
+        super().clear()
+
+    def _provider_at(self, index: int):
+        if callable(self._provider_lookup):
+            live = self._provider_lookup(index)
+            if live is not None:
+                return live
+        if 0 <= index < len(self._providers) and self._providers[index] is not None:
+            return self._providers[index]
+        return None
+
+    def _requested_level(self, config=None) -> str:
+        if callable(self._requested_level_getter):
+            return str(self._requested_level_getter(config) or "")
+        selector = self.reasoning_selector
+        if selector is not None and selector.isEnabled():
+            return str(selector.currentData() or "")
+        return ""
+
+    def reasoning_info(self, index: int) -> tuple[str, tuple[tuple[str, str], ...], str, bool]:
+        """Return ``(level_text, submenu_options, active_key, enabled)`` for model row *index*."""
+        selector = self.reasoning_selector
+        if selector is None or not 0 <= index < len(self.items):
+            return "", (), "", False
+        config = self._provider_at(index)
+        if config is not None:
+            options = reasoning_options(config)
+            if getattr(config, "thinking", None) is False:
+                return "Off", (), "", False
+            if not options:
+                return "", (), "", False
+            level = effective_reasoning_level(config, self._requested_level(config))
+            text = reasoning_title(config, level) if level else ""
+            sub_options = tuple((reasoning_title(config, key), key) for key, _ in options)
+            return text, sub_options, level, True
+        if index == self.currentIndex() and selector.count() > 0:
+            if not selector.isEnabled():
+                return self.level_text(), (), "", False
+            sub_options = tuple((str(item[0]), str(item[1])) for item in selector.items)
+            return self.level_text(), sub_options, str(selector.currentData() or ""), True
+        return "", (), "", False
+
+    def apply_selection(self, model_index: int, effort_key: str | None = None) -> None:
+        """Apply a model choice and optionally a reasoning effort choice."""
+        if not self.isEnabled() or not 0 <= model_index < len(self.items):
+            return
+        if effort_key is None:
+            self.setCurrentIndex(model_index)
+            # Confirming a temporary fallback is user intent even when the
+            # displayed index is unchanged. Rebuilding controls never emits it.
+            self.activated.emit(model_index)
+            self.setFocus()
+            return
+        if model_index != self.currentIndex():
+            self.setCurrentIndex(model_index)
+            self.activated.emit(model_index)
+        selector = self.reasoning_selector
+        if selector is not None and selector.isEnabled():
+            effort_index = next(
+                (i for i, item in enumerate(selector.items) if item[1] == effort_key),
+                -1,
+            )
+            if effort_index >= 0:
+                if effort_index != selector.currentIndex():
+                    selector.setCurrentIndex(effort_index)
+                else:
+                    # Explicit user click must still persist when the effective
+                    # default previously matched without a saved preference.
+                    selector.currentIndexChanged.emit(effort_index)
+        self.setFocus()
 
     def level_text(self):
         selector = self.reasoning_selector
         if selector is None:
             return ""
         if not selector.isEnabled():
-            return 'Off' if selector.text() == 'Off' else ''
-        return selector.text() or "Default"
+            return "Off" if selector.text() == "Off" else ""
+        return selector.text() or ""
 
     def refresh_summary(self, *_args):
-        raw = self.items[self._current][2] if self._current >= 0 else ''
-        self.setAccessibleName(f"模型：{self.full_title()}，推理等级：{self.level_text() or 'Not supported'}"
-                               + (f'，模型 ID：{raw}' if raw else ''))
+        raw = self.items[self._current][2] if self._current >= 0 else ""
+        self.setAccessibleName(
+            f"模型：{self.full_title()}，推理等级：{self.level_text() or 'Not supported'}"
+            + (f"，模型 ID：{raw}" if raw else "")
+        )
         self._update_selection_tip()
         self.updateGeometry()
         self.update()
-
-    def _selection_summary(self):
-        level = self.level_text()
-        title = self.text()
-        return f"{title} · {level}" if level else title
 
     def full_title(self):
         return self.items[self._current][0] if self._current >= 0 else self.text()
 
     def expanded_size_hint(self):
-        metrics = QFontMetrics(ui_font(14, 500))
-        suffix = metrics.horizontalAdvance(self.level_text()) + 6 if self.level_text() else 0
-        return QSize(min(360, max(85, metrics.horizontalAdvance(self.text()) + suffix
-                                 + self.LOGO + self.LOGO_GAP
-                                 + FLAT_SELECTOR_PAD * 2 + FLAT_SELECTOR_ARROW
-                                 + FLAT_SELECTOR_SLACK)), 32)
+        metrics = QFontMetricsF(ui_font(self.FONT_SIZE, 500))
+        suffix_text = self.level_text()
+        suffix = ceil(metrics.horizontalAdvance(suffix_text)) + self.SUFFIX_GAP if suffix_text else 0
+        return QSize(
+            min(
+                320,
+                max(
+                    78,
+                    ceil(metrics.horizontalAdvance(self.text()))
+                    + suffix
+                    + self.LOGO
+                    + self.LOGO_GAP
+                    + self.PAD * 2
+                    + self.ARROW,
+                ),
+            ),
+            ui_px(FLAT_PILL_HEIGHT),
+        )
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -91,49 +337,59 @@ class ModelReasoningSelector(GlassSelector):
             if hover or self.paints_keyboard_focus() or self.popup is not None:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("composer_hover"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 15, 15)
+                area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
+                painter.drawRoundedRect(area, area.height() / 2.0, area.height() / 2.0)
             if self.compact:
-                painter.drawPixmap((self.width() - 18) // 2, (self.height() - 18) // 2,
-                                   permission_icon(self._icon or model_icon_name(self.text()),
-                                                   theme.token("ink_soft" if self.isEnabled() else "faint"),
-                                                   18, dpr=self.devicePixelRatioF()))
+                painter.drawPixmap(
+                    (self.width() - 16) // 2,
+                    (self.height() - 16) // 2,
+                    permission_icon(
+                        self._icon or model_icon_name(self.text()),
+                        theme.token("ink_soft" if self.isEnabled() else "faint"),
+                        16,
+                        dpr=self.devicePixelRatioF(),
+                    ),
+                )
                 return
-            font = ui_font(14, 500)
+            font = ui_font(self.FONT_SIZE, 500)
             painter.setFont(font)
             metrics = QFontMetrics(font)
             suffix = self.level_text()
             suffix_width = metrics.horizontalAdvance(suffix) if suffix else 0
-            # 模型名和推理等级是一组内容：左右留白一致，箭头单独占右侧。
-            # 旧版把模型名钉在 x=6、右侧留 32，短名字看起来整体偏左。
-            # 品牌标识固定贴左边距，文字整组右移 LOGO+间距——和收起态那枚图标
-            # 是同一个位置关系，展开/收起不会左右跳。
             logo_space = self.LOGO + self.LOGO_GAP
-            # 挤到极限宽度时先把品牌标识让出去：85px 里「qw…」比一枚看不清的
-            # 图标有用（模型名才是用户要读的东西）。
-            if self.width() - FLAT_SELECTOR_PAD * 2 - FLAT_SELECTOR_ARROW - logo_space < self.MIN_TEXT:
+            if self.width() - self.PAD * 2 - self.ARROW - logo_space < self.MIN_TEXT:
                 logo_space = 0
-            text_width = max(1, self.width() - FLAT_SELECTOR_PAD * 2 - FLAT_SELECTOR_ARROW - logo_space)
-            # Preserve an identifiable model name when the pane is narrow.
-            # The selected effort remains available in the popup and accessibility label.
-            if suffix and text_width-suffix_width-6 < min(64, metrics.horizontalAdvance(self.text())):
-                suffix, suffix_width = '', 0
-            model_width = max(1, text_width - suffix_width - (6 if suffix else 0))
+            text_width = max(1, self.width() - self.PAD * 2 - self.ARROW - logo_space)
+            if suffix and text_width - suffix_width - self.SUFFIX_GAP < min(64, metrics.horizontalAdvance(self.text())):
+                suffix, suffix_width = "", 0
+            model_width = max(1, text_width - suffix_width - (self.SUFFIX_GAP if suffix else 0))
             model = elide(self.text(), font, model_width)
-            left = FLAT_SELECTOR_PAD + logo_space
+            left = self.PAD + logo_space
             if logo_space:
-                painter.drawPixmap(FLAT_SELECTOR_PAD, (self.height() - self.LOGO) // 2,
-                                   permission_icon(self._icon or model_icon_name(self.text()),
-                                                   theme.token("ink_soft" if self.isEnabled() else "faint"),
-                                                   self.LOGO, dpr=self.devicePixelRatioF()))
+                painter.drawPixmap(
+                    self.PAD,
+                    (self.height() - self.LOGO) // 2,
+                    permission_icon(
+                        self._icon or model_icon_name(self.text()),
+                        theme.token("ink_soft" if self.isEnabled() else "faint"),
+                        self.LOGO,
+                        dpr=self.devicePixelRatioF(),
+                    ),
+                )
             painter.setPen(theme.token_color("ink_soft" if self.isEnabled() else "faint"))
             draw_text_centred(painter, QRectF(left, 0, model_width, self.height()), model)
             if suffix:
-                suffix_left = left + metrics.horizontalAdvance(model) + 6
+                suffix_left = left + metrics.horizontalAdvance(model) + self.SUFFIX_GAP
                 painter.setPen(theme.token_color("faint"))
                 draw_text_centred(painter, QRectF(suffix_left, 0, suffix_width + 1, self.height()), suffix)
-            draw_chevron(painter, QPointF(self.width() - FLAT_SELECTOR_PAD - 5, self.height()/2),
-                         size=3.2, color=theme.token_color("faint"), direction="down",
-                         angle=self.arrowAngle)
+            draw_chevron(
+                painter,
+                QPointF(self.width() - self.PAD - 4.5, self.height() / 2),
+                size=2.8,
+                color=theme.token_color("faint"),
+                direction="down",
+                angle=self.arrowAngle,
+            )
 
     def showPopup(self):
         if not self.isEnabled() or not self.items:
@@ -147,206 +403,438 @@ class ModelReasoningSelector(GlassSelector):
         self._set_popup_open(True)
 
     def position_popup(self):
-        """Keep every page in the same menu anchored to the combined entry."""
+        """Anchor the popup directly above the model pill within window & screen bounds."""
         origin = self.mapToGlobal(QPoint(0, 0))
-        bounds = self.screen().availableGeometry()
-        # 卡面对齐入口右缘、卡面缝隙 6px：坐标都按窗口矩形算，先把弹窗自带的
-        # POPUP_MARGIN 透明投影环补偿掉，卡面才不会随环宽漂移。
-        x = max(bounds.left()+4, min(origin.x()+self.width()-self.popup.width()+POPUP_MARGIN,
-                                     bounds.right()-self.popup.width()-4))
-        y = origin.y()-self.popup.height()-6+POPUP_MARGIN
-        if y < bounds.top()+4:
-            y = origin.y()+self.height()+6-POPUP_MARGIN
-        self.popup.move(x, max(bounds.top()+4, min(y, bounds.bottom()-self.popup.height()-4)))
+        screen_area = popup_screen_area(self)
+        win_bounds = popup_window_bounds(self)
+        min_x = max(screen_area.left() + 4, win_bounds.left() + 4 - POPUP_MARGIN)
+        max_x = min(
+            screen_area.right() + 1 - self.popup.width() - 4,
+            win_bounds.right() + 1 - self.popup.width() - 4 + POPUP_MARGIN,
+        )
+        x = origin.x() + self.width() - self.popup.width() + POPUP_MARGIN
+        x = max(min_x, x) if max_x < min_x else max(min_x, min(x, max_x))
+
+        min_y = max(screen_area.top() + 4, win_bounds.top() + 4 - POPUP_MARGIN)
+        max_y = min(
+            screen_area.bottom() + 1 - self.popup.height() - 4,
+            win_bounds.bottom() + 1 - self.popup.height() - 4 + POPUP_MARGIN,
+        )
+        y = origin.y() - self.popup.height() - 6 + POPUP_MARGIN
+        if y < min_y:
+            y = origin.y() + self.height() + 6 - POPUP_MARGIN
+        y = max(min_y, y) if max_y < min_y else max(min_y, min(y, max_y))
+        self.popup.move(x, y)
 
 
-class ModelSettingsRow(QPushButton):
-    HEIGHT = 32
+class _ModelCascadeGuard(QObject):
+    """Keep parent model popup interactive and hover-synced while reasoning submenu holds grab."""
 
-    def __init__(self, popup, title, value, selector):
-        super().__init__(title, popup)
-        self.popup, self.value, self.selector = popup, value, selector
-        set_ui_height(self, self.HEIGHT)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName(f"{title}：{value}")
-        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
-        self.clicked.connect(lambda: popup.open_choices(self))
+    def __init__(self, root: "ModelSettingsPopup"):
+        super().__init__(root)
+        self.root = root
+        self._installed = False
+        self._pressed_index = None
+        self._last_pointer_pos: QPoint | None = None
+        self._close_timer = QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.setInterval(SUBMENU_HOVER_CLOSE_MS)
+        self._close_timer.timeout.connect(self._on_close_timeout)
 
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if self.underMouse() or self.hasFocus():
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 12, 12)
-            font = ui_font(14, 400)
-            painter.setFont(font)
-            painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
-            draw_text_centred(painter, QRectF(12, 0, ui_px(83), self.height()), self.text())
-            painter.setPen(theme.token_color("muted" if self.isEnabled() else "faint"))
-            value_width = max(1, self.width()-ui_px(122))
-            draw_text_centred(painter, QRectF(ui_px(96), 0, value_width, self.height()),
-                              elide(self.value, font, value_width),
-                              Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
-            draw_chevron(painter, QPointF(self.width()-13, self.height()/2), size=3,
-                         color=theme.token_color("muted"), direction="right")
-
-    def keyPressEvent(self, event):
-        self.popup.keyPressEvent(event)
-
-
-class ModelSettingsPopup(GlassPopup):
-    corner_radius = 14
-
-    def __init__(self, selector):
-        super().__init__(selector)
-        self.selector = selector
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.choice_page = None
-        self.active_row = None
-        self.setFixedWidth(ui_px(280))
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+5, POPUP_MARGIN+5, POPUP_MARGIN+5, POPUP_MARGIN+5)
-        layout.setSpacing(0)
-        self.main_page = QWidget(self)
-        main_layout = QVBoxLayout(self.main_page)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-        layout.addWidget(self.main_page)
-        effort = selector.reasoning_selector
-        title = selector.items[selector.currentIndex()][0] if selector.currentIndex() >= 0 else selector.text()
-        self.rows = [ModelSettingsRow(self, "模型", title, selector),
-                     ModelSettingsRow(self, "推理等级", selector.level_text() or "Not supported", effort)]
-        self.rows[1].setEnabled(effort is not None and effort.isEnabled() and effort.count() > 0)
-        for row in self.rows:
-            main_layout.addWidget(row)
-        self.setFixedHeight(2*(POPUP_MARGIN+5) + ui_px(ModelSettingsRow.HEIGHT)*len(self.rows))
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.setFocus(Qt.FocusReason.PopupFocusReason)
-
-    def open_choices(self, row):
-        if not self.isVisible() or not row.isEnabled() or not self.selector.isEnabled():
+    def attach(self):
+        self._close_timer.stop()
+        self._last_pointer_pos = None
+        if self._installed:
             return
-        if self.choice_page is not None:
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._installed = True
+
+    def detach(self):
+        self._close_timer.stop()
+        self._last_pointer_pos = None
+        if not self._installed:
             return
-        self.active_row = row
-        self.main_page.hide()
-        # 品牌标识只属于模型清单：推理等级（Low/High/Max）不是模型，套上去
-        # 只会落回 `generic` 那枚芯片图，用户报过「这里不用加上图案」。
-        self.choice_page = CompactModelChoices(self, row.selector,
-                                               show_logo=row.selector is self.selector)
-        self.layout().addWidget(self.choice_page)
-        self.setFixedHeight(2*(POPUP_MARGIN+5) + self.choice_page.sizeHint().height())
-        self.layout().activate()
-        self.selector.position_popup()
-        self.choice_page.show()
-        self.choice_page.focus_current()
+        self._installed = False
+        self._pressed_index = None
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
 
-    def show_main_page(self):
-        if self.choice_page is None:
+    def schedule_close(self) -> None:
+        if not self._close_timer.isActive():
+            self._close_timer.start()
+
+    def cancel_close(self) -> None:
+        self._close_timer.stop()
+
+    def _on_close_timeout(self) -> None:
+        submenu = self.root.submenu
+        if submenu is None or not self.root.isVisible() or submenu.keyboard_focus:
             return
-        page, self.choice_page = self.choice_page, None
-        self.layout().removeWidget(page)
-        page.hide()
-        page.deleteLater()
-        self.main_page.show()
-        self.setFixedHeight(2*(POPUP_MARGIN+5) + ui_px(ModelSettingsRow.HEIGHT)*len(self.rows))
-        self.layout().activate()
-        self.selector.position_popup()
-        self.active_row.setFocus(Qt.FocusReason.PopupFocusReason)
+        pos = self._last_pointer_pos
+        if pos is not None:
+            if _card_global_rect(submenu).contains(pos):
+                return
+            if _card_global_rect(self.root).contains(pos):
+                idx = self.root.row_index_at(pos)
+                if idx is not None and idx == self.root.submenu_row_index:
+                    _, sub_options, _active, enabled = self.root.selector.reasoning_info(idx)
+                    if sub_options and enabled:
+                        return
+        self.root._set_hovered(None)
+        self.root.close_submenu(silent=True)
 
-    def keyPressEvent(self, event):
-        if self.choice_page is not None:
-            self.choice_page.keyPressEvent(event)
-            return
-        key = event.key()
-        rows = [row for row in self.rows if row.isEnabled()]
-        current = next((i for i, row in enumerate(rows) if row.hasFocus()), 0)
-        if key == Qt.Key.Key_Escape:
-            self.close()
-            self.selector.setFocus()
-        elif key in {Qt.Key.Key_Down, Qt.Key.Key_Up}:
-            rows[(current+(1 if key == Qt.Key.Key_Down else -1)) % len(rows)].setFocus()
-        elif key in {Qt.Key.Key_Right, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
-            self.open_choices(rows[current])
-        else:
-            super().keyPressEvent(event)
-            return
-        event.accept()
+    def eventFilter(self, watched, event):
+        submenu = self.root.submenu
+        if submenu is None or not self.root.isVisible():
+            self._close_timer.stop()
+            self._pressed_index = None
+            return False
+        if QApplication.activePopupWidget() is not submenu:
+            return False
+        etype = event.type()
+        if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+            global_pos = event.globalPosition().toPoint()
+            if _card_global_rect(submenu).contains(global_pos):
+                self._close_timer.stop()
+                self._last_pointer_pos = global_pos
+                submenu.handle_hover(global_pos)
+                return False
+            submenu.set_hovered(None)
+            if _card_global_rect(self.root).contains(global_pos):
+                self._last_pointer_pos = global_pos
+                self.root.handle_cascade_hover(global_pos)
+                return False
+            moved = (
+                etype == QEvent.Type.MouseMove
+                or (self._last_pointer_pos is not None and global_pos != self._last_pointer_pos)
+            )
+            if moved and not submenu.keyboard_focus:
+                self.root._set_hovered(None)
+                self.schedule_close()
+            if etype == QEvent.Type.MouseMove:
+                self._last_pointer_pos = global_pos
+            return False
+        if etype not in (
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.MouseButtonDblClick,
+            QEvent.Type.MouseButtonRelease,
+        ):
+            return False
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        global_pos = event.globalPosition().toPoint()
+        if _card_global_rect(submenu).contains(global_pos):
+            return False
+        if _card_global_rect(self.root).contains(global_pos):
+            if etype == QEvent.Type.MouseButtonRelease:
+                idx, self._pressed_index = self._pressed_index, None
+                if idx is not None and self.root.row_index_at(global_pos) == idx:
+                    self.root.choose_model(idx)
+                return True
+            self._pressed_index = self.root.row_index_at(global_pos)
+            return True
+        if etype == QEvent.Type.MouseButtonRelease:
+            self._pressed_index = None
+            return False
+        selector = self.root.selector
+        trigger_rect = QRect(selector.mapToGlobal(QPoint(0, 0)), selector.size())
+        if trigger_rect.contains(global_pos):
+            arm_trigger_replay_guard(selector)
+        self.root.dismiss_from_outside()
+        return False
 
-    def closeEvent(self, event):
-        if self.selector.popup is self:
-            self.selector.popup = None
-            self.selector._set_popup_open(False)
-            self.selector.update()
-        super().closeEvent(event)
 
+class ReasoningOptionRow(QPushButton):
+    """Single reasoning effort choice in the side submenu."""
 
-class CompactModelChoiceRow(QPushButton):
-    # 模型名前的品牌标识。比胶囊上那枚大 2px：列表是逐行比对的地方，logo
-    # 要一眼能分出「哪几行是同一家」，缩到胶囊尺寸反而要凑近才认得出。
-    LOGO = 18
-    LOGO_GAP = 8
-
-    def __init__(self, popup, index, title, checked, show_logo=True):
-        super().__init__(title, popup)
-        self.popup, self.index, self.checked = popup, index, checked
-        self.show_logo = show_logo
-        self.icon_name = model_icon_name(title)
-        if show_logo:
-            item = popup.selector.items[index]
-            self.icon_name = item[3] or self.icon_name
-        # 行宽只能由弹层决定，不能由模型名长度决定：QPushButton 的 sizeHint 跟着
-        # 文本走，一个 `anthropic/claude-…-20241022` 就能把滚动内容撑得比弹层还宽，
-        # 于是 elide 按撑宽后的宽度算、永远不生效，末行直接被窗口硬切掉。
+    def __init__(self, submenu, index: int, title: str, key: str, checked: bool):
+        super().__init__(title, submenu)
+        self.submenu = submenu
+        self.index = index
+        self.key = key
+        self.checked = checked
+        self.hovered = False
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.label_font = ui_font(14, 500 if checked else 400, tracking=0)
+        self.label_font = ui_font(FONT_SIZE, 500 if checked else 400, tracking=0)
         set_ui_height(self, POPUP_ROW_HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
-        self.clicked.connect(lambda: popup.choose(index))
+        self.setMouseTracking(True)
+        self.clicked.connect(lambda: submenu.choose(key))
+
+    def enterEvent(self, event):
+        self.hovered = True
+        self.submenu.set_hovered(self.index)
+        self.update()
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self.hovered or self.submenu.hovered_index != self.index:
+            self.hovered = True
+            self.submenu.set_hovered(self.index)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovered = False
+        if self.submenu.hovered_index == self.index:
+            self.submenu.set_hovered(None)
+        self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if self.checked or self.underMouse() or self.hasFocus():
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(_choice_fill(self.checked))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 15, 15)
-            font = self.label_font
-            painter.setFont(font)
-            # logo 占掉左侧一段，文字整体右移同样宽度；右侧 42 是勾选标记的地盘。
-            logo_space = self.LOGO + self.LOGO_GAP if self.show_logo else 0
-            text_left = 10 + logo_space
-            text_width = max(1, self.width() - text_left - 42)
-            if logo_space:
-                painter.drawPixmap(10, (self.height()-self.LOGO)//2,
-                                   permission_icon(self.icon_name, theme.token("ink"),
-                                                   self.LOGO, dpr=self.devicePixelRatioF()))
-            painter.setPen(theme.token_color("ink"))
-            draw_text_centred(painter, QRectF(text_left, 0, text_width, self.height()),
-                              elide(self.text(), font, text_width))
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            area = theme.inside_stroke_rect(painter, QRectF(self.rect()), 2.0)
+            keyboard = getattr(self.submenu, "keyboard_focus", False)
+            highlighted = (
+                self.hovered
+                or self.submenu.hovered_index == self.index
+                or (self.hasFocus() and keyboard)
+            )
+            if highlighted:
+                _paint_hover_pill(painter, area)
+            painter.setFont(self.label_font)
+            painter.setPen(theme.token_color("ink" if (self.checked or highlighted) else "ink_soft"))
+            text_width = max(1.0, area.width() - 36.0)
+            draw_text_centred(
+                painter,
+                QRectF(area.left() + 10.0, area.top(), text_width, area.height()),
+                elide(self.text(), self.label_font, text_width),
+            )
             if self.checked:
-                pen = QPen(theme.token_color("ink_soft"), 1.4)
-                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                painter.setPen(pen)
-                x, y = self.width()-19, self.height()/2
-                painter.drawLine(QPointF(x-4, y), QPointF(x-1, y+3))
-                painter.drawLine(QPointF(x-1, y+3), QPointF(x+5, y-4))
+                _draw_checkmark(painter, area.right() - 14.0, area.center().y(), theme.token_color("ink"))
 
     def keyPressEvent(self, event):
         if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
-            self.popup.choose(self.index)
+            self.submenu.choose(self.key)
+            event.accept()
         else:
-            self.popup.keyPressEvent(event)
+            self.submenu.keyPressEvent(event)
+
+
+class ReasoningSubmenuPopup(GlassPopup):
+    """Side card showing reasoning levels for the hovered/focused model row."""
+
+    corner_radius = 14
+    MIN_WIDTH = 148
+    MAX_WIDTH = 220
+
+    def __init__(self, root: "ModelSettingsPopup", model_index: int, options: tuple[tuple[str, str], ...], active_key: str):
+        super().__init__(root.selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.root = root
+        self.model_index = model_index
+        self.hovered_index: int | None = None
+        self.keyboard_focus = False
+        self._closing_silently = False
+        self._back_to_parent = False
+        self.setMouseTracking(True)
+
+        layout = QVBoxLayout(self)
+        pad = POPUP_MARGIN + 6
+        bottom_pad = POPUP_MARGIN + 2
+        layout.setContentsMargins(pad, pad, pad, bottom_pad)
+        layout.setSpacing(2)
+
+        heading = label("推理等级", "muted")
+        heading.setContentsMargins(11, 0, 0, 0)
+        theme.style_widget(heading, "color:@muted; font-size:11px; font-weight:400;")
+        set_ui_height(heading, HEADING_HEIGHT)
+        layout.addWidget(heading)
+
+        self.rows: list[ReasoningOptionRow] = []
+        metrics = QFontMetricsF(popup_font(FONT_SIZE, 500))
+        widest = max(
+            [QFontMetricsF(popup_font(11)).horizontalAdvance("推理等级")]
+            + [metrics.horizontalAdvance(title) for title, _key in options],
+            default=0.0,
+        )
+        width = int(max(ui_px(self.MIN_WIDTH), min(ui_px(self.MAX_WIDTH), 2 * pad + widest + 52)))
+        self.setFixedWidth(width)
+
+        for index, (title, key) in enumerate(options):
+            row = ReasoningOptionRow(self, index, title, key, key == active_key)
+            layout.addWidget(row)
+            self.rows.append(row)
+
+        items = 1 + len(self.rows)
+        self.setFixedHeight(
+            pad
+            + bottom_pad
+            + ui_px(HEADING_HEIGHT)
+            + ui_px(POPUP_ROW_HEIGHT) * len(self.rows)
+            + 2 * max(0, items - 1)
+        )
+
+    def set_hovered(self, index: int | None) -> None:
+        if index is not None:
+            self.keyboard_focus = False
+        if self.hovered_index == index:
+            return
+        previous, self.hovered_index = self.hovered_index, index
+        if previous is not None and 0 <= previous < len(self.rows):
+            self.rows[previous].hovered = False
+            self.rows[previous].update()
+        if index is not None and 0 <= index < len(self.rows):
+            self.rows[index].update()
+
+    def handle_hover(self, global_pos: QPoint) -> None:
+        for index, row in enumerate(self.rows):
+            if row.isVisible() and row.rect().contains(row.mapFromGlobal(global_pos)):
+                self.set_hovered(index)
+                return
+        self.set_hovered(None)
+
+    def mouseMoveEvent(self, event):
+        self.handle_hover(event.globalPosition().toPoint())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.set_hovered(None)
+        super().leaveEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.keyboard_focus and self.rows:
+            target = next((row for row in self.rows if row.checked), self.rows[0])
+            target.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def choose(self, key: str):
+        if (
+            not self.root.isVisible()
+            or not self.root.selector.isEnabled()
+            or self.root.submenu is not self
+        ):
+            return
+        self._closing_silently = True
+        self.root.choose_reasoning(self.model_index, key)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in {Qt.Key.Key_Escape, Qt.Key.Key_Left}:
+            self._back_to_parent = True
+            self._closing_silently = True
+            self.close()
+            self.root.on_submenu_backed_out()
+            event.accept()
+            return
+        if not self.rows:
+            super().keyPressEvent(event)
+            return
+        if key in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
+            self.keyboard_focus = True
+            current = next((i for i, row in enumerate(self.rows) if row.hasFocus()), -1)
+            if key == Qt.Key.Key_Home:
+                target = 0
+            elif key == Qt.Key.Key_End:
+                target = len(self.rows) - 1
+            elif current < 0:
+                target = 0 if key == Qt.Key.Key_Down else len(self.rows) - 1
+            else:
+                target = (current + (1 if key == Qt.Key.Key_Down else -1)) % len(self.rows)
+            self.rows[target].setFocus(Qt.FocusReason.PopupFocusReason)
+            for row in self.rows:
+                row.update()
+            event.accept()
+            return
+        if key in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
+            current = next((row for row in self.rows if row.hasFocus()), None)
+            if current is not None:
+                self.choose(current.key)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if not self._closing_silently and not self._back_to_parent:
+            self.root.on_submenu_dismissed(self)
+
+    def closeEvent(self, event):
+        self._closing_silently = True
+        super().closeEvent(event)
+
+
+class CompactModelChoiceRow(QPushButton):
+    """Single model row in the main popup card."""
+
+    LOGO = ROW_LOGO
+    LOGO_GAP = ROW_LOGO_GAP
+
+    def __init__(self, choices: "CompactModelChoices", index: int, title: str, checked: bool, show_logo: bool = True):
+        super().__init__(title, choices)
+        self.choices = choices
+        self.popup = choices.root
+        self.index = index
+        self.checked = checked
+        self.show_logo = show_logo
+        item = choices.selector.items[index]
+        self.icon_name = item[3] or model_icon_name(title)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.label_font = ui_font(FONT_SIZE, 500 if checked else 400, tracking=0)
+        self.suffix_font = ui_font(FONT_SIZE, 400, tracking=0)
+        set_ui_height(self, POPUP_ROW_HEIGHT)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(title)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setMouseTracking(True)
+        self.clicked.connect(lambda: choices.choose(index))
+
+    def enterEvent(self, event):
+        self.popup.on_row_hovered(self.index)
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.popup.hovered_index != self.index:
+            self.popup.on_row_hovered(self.index)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.popup.on_row_left(self.index)
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        level_text, sub_options, _active, enabled = self.choices.selector.reasoning_info(self.index)
+        submenu_open = self.popup.submenu_row_index == self.index and self.popup.submenu is not None
+        keyboard = self.popup.keyboard_focus
+        highlighted = (
+            self.popup.hovered_index == self.index
+            or submenu_open
+            or (self.hasFocus() and keyboard)
+        )
+        with QPainter(self) as painter:
+            _paint_model_row(
+                painter,
+                QRectF(self.rect()),
+                title=self.text(),
+                level_text=level_text,
+                icon_name=self.icon_name,
+                show_logo=self.show_logo,
+                checked=self.checked,
+                highlighted=highlighted,
+                has_submenu=bool(sub_options and enabled),
+                submenu_open=submenu_open,
+                title_font=self.label_font,
+                suffix_font=self.suffix_font,
+                dpr=self.devicePixelRatioF(),
+            )
+
+    def keyPressEvent(self, event):
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
+            self.choices.choose(self.index)
+            event.accept()
+        else:
+            self.choices.keyPressEvent(event)
 
 
 class _ModelChoiceDelegate(QStyledItemDelegate):
-    LOGO = CompactModelChoiceRow.LOGO
-    LOGO_GAP = CompactModelChoiceRow.LOGO_GAP
+    LOGO = ROW_LOGO
+    LOGO_GAP = ROW_LOGO_GAP
 
     def __init__(self, choices, parent):
         super().__init__(parent)
@@ -355,70 +843,95 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
         self.refresh_typography()
 
     def refresh_typography(self):
-        self.fonts = [ui_font(14, 400), ui_font(14, 500)]
+        self.fonts = [ui_font(FONT_SIZE, 400), ui_font(FONT_SIZE, 500)]
 
     def icon_for(self, index):
-        """与按钮行同一套解析，列表长短两张皮不该有两种品牌标识。"""
-        items = getattr(self.choices.selector, 'items', [])
+        """Resolve brand icon consistently with button rows."""
+        items = getattr(self.choices.selector, "items", [])
         if 0 <= index.row() < len(items) and items[index.row()][3]:
             return items[index.row()][3]
-        return model_icon_name(str(index.data() or ''))
+        return model_icon_name(str(index.data() or ""))
 
     def sizeHint(self, option, index):
         return QSize(100, ui_px(POPUP_ROW_HEIGHT))
 
     def paint(self, painter, option, index):
+        row = index.row()
+        selector = self.choices.selector
+        checked = row == selector.currentIndex()
+        reasoning_info = getattr(selector, "reasoning_info", None)
+        if callable(reasoning_info):
+            level_text, sub_options, _active, enabled = reasoning_info(row)
+        else:
+            level_text, sub_options, enabled = "", (), False
+
+        root = getattr(self.choices, "root", None)
+        submenu_open = root is not None and root.submenu_row_index == row and root.submenu is not None
+        hovered = (
+            (root is not None and root.hovered_index == row)
+            or bool(option.state & QStyle.StateFlag.State_MouseOver)
+        )
+        keyboard = bool(getattr(root, "keyboard_focus", False))
+        selected_focus = keyboard and bool(option.state & QStyle.StateFlag.State_Selected)
+        highlighted = hovered or submenu_open or selected_focus
+
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = theme.inside_stroke_rect(painter, QRectF(option.rect), 2.0)
-        checked = index.row() == self.choices.selector.currentIndex()
-        if checked or option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected):
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(_choice_fill(checked))
-            painter.drawRoundedRect(rect, 15, 15)
-        font = self.fonts[checked]
-        painter.setFont(font)
-        logo_space = self.LOGO + self.LOGO_GAP if self.show_logo else 0
-        if logo_space:
-            painter.drawPixmap(QPointF(rect.left()+9, rect.center().y() - self.LOGO/2),
-                               permission_icon(self.icon_for(index), theme.token('ink'),
-                                               self.LOGO, dpr=self.choices.devicePixelRatioF()))
-        painter.setPen(theme.token_color('ink'))
-        draw_text_centred(painter, rect.adjusted(10+logo_space, 0, -32, 0),
-                          elide(str(index.data() or ''), font,
-                                max(1, int(rect.width())-42-logo_space)))
-        if checked:
-            pen = QPen(theme.token_color('ink_soft'), 1.4)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen)
-            x, y = rect.right()-19, rect.center().y()
-            painter.drawLine(QPointF(x-4, y), QPointF(x-1, y+3))
-            painter.drawLine(QPointF(x-1, y+3), QPointF(x+5, y-4))
+        _paint_model_row(
+            painter,
+            QRectF(option.rect),
+            title=str(index.data() or ""),
+            level_text=level_text,
+            icon_name=self.icon_for(index),
+            show_logo=self.show_logo,
+            checked=checked,
+            highlighted=highlighted,
+            has_submenu=bool(sub_options and enabled),
+            submenu_open=submenu_open,
+            title_font=self.fonts[1 if checked else 0],
+            suffix_font=self.fonts[0],
+            dpr=self.choices.devicePixelRatioF(),
+        )
         painter.restore()
 
 
 class _ModelChoiceList(QListView):
+    def __init__(self, choices: "CompactModelChoices"):
+        super().__init__(choices)
+        self.choices = choices
+
+    def mouseMoveEvent(self, event):
+        idx = self.indexAt(event.position().toPoint())
+        if idx.isValid():
+            self.choices.root.on_row_hovered(idx.row())
+        else:
+            self.choices.root.on_row_left(None)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.choices.root.on_row_left(None)
+        super().leaveEvent(event)
+
     def keyPressEvent(self, event):
-        self.parentWidget().keyPressEvent(event)
+        self.choices.keyPressEvent(event)
         if not event.isAccepted():
             super().keyPressEvent(event)
 
 
 class CompactModelChoices(QWidget):
-    """Embedded choice page; the owning popup remains the only window."""
+    """Embedded model list page inside ModelSettingsPopup."""
 
-    def __init__(self, root, selector, show_logo=True):
+    def __init__(self, root: "ModelSettingsPopup", selector: ModelReasoningSelector, show_logo: bool = True):
         super().__init__(root)
-        self.root, self.selector = root, selector
-        # 品牌标识只对模型清单有意义；推理等级没有品牌，画出来会落回通用芯片图。
+        self.root = root
+        self.selector = selector
         self.show_logo = bool(show_logo)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.rows = []
-        self.view = None
+        layout.setSpacing(0)
+        self.rows: list[CompactModelChoiceRow] = []
+        self.view: _ModelChoiceList | None = None
+        self.model: QStringListModel | None = None
         if len(selector.items) > 80:
-            # A model/view list paints visible rows rather than constructing a
-            # button, font and layout item for every configured model.
             self.view = view = _ModelChoiceList(self)
             self.model = QStringListModel([item[0] for item in selector.items], view)
             view.setModel(self.model)
@@ -428,7 +941,7 @@ class CompactModelChoices(QWidget):
             view.setMouseTracking(True)
             view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-            view.setStyleSheet('QListView { background:transparent; border:0; padding:0; outline:none; }')
+            view.setStyleSheet("QListView { background:transparent; border:0; padding:0; outline:none; }")
             view.viewport().setAutoFillBackground(False)
             view.clicked.connect(lambda index: self.choose(index.row()))
             view.activated.connect(lambda index: self.choose(index.row()))
@@ -436,16 +949,25 @@ class CompactModelChoices(QWidget):
             view.setFixedHeight(self._list_height(len(selector.items)))
             layout.addWidget(view)
             return
-        scroll = QScrollArea()
+
+        scroll = QScrollArea(self)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.viewport().setAutoFillBackground(False)
         content = QWidget()
+        content.setAutoFillBackground(False)
         choices = QVBoxLayout(content)
         choices.setContentsMargins(0, 0, 0, 0)
         choices.setSpacing(0)
         for index, item in enumerate(selector.items):
-            row = CompactModelChoiceRow(self, index, item[0], index == selector.currentIndex(),
-                                        show_logo=self.show_logo)
+            row = CompactModelChoiceRow(
+                self,
+                index,
+                item[0],
+                index == selector.currentIndex(),
+                show_logo=self.show_logo,
+            )
             choices.addWidget(row)
             self.rows.append(row)
         self.scroll = scroll
@@ -453,55 +975,375 @@ class CompactModelChoices(QWidget):
         scroll.setFixedHeight(self._list_height(len(self.rows)))
         layout.addWidget(scroll)
 
-    def _list_height(self, count):
-        """列表最多占 270px，弹层不会忽高忽低。"""
-        return min(ui_px(270), count * ui_px(POPUP_ROW_HEIGHT))
+    def _list_height(self, count: int) -> int:
+        return min(ui_px(LIST_MAX_HEIGHT), count * ui_px(POPUP_ROW_HEIGHT))
 
-    def focus_current(self):
+    def sync_height(self) -> None:
+        count = self.model.rowCount() if self.model is not None else len(self.rows)
+        self.scroll.setFixedHeight(self._list_height(count))
+
+    def refresh_typography(self) -> None:
         if self.view is not None:
-            index = self.model.index(max(0, self.selector.currentIndex()), 0)
+            delegate = self.view.itemDelegate()
+            if hasattr(delegate, "refresh_typography"):
+                delegate.refresh_typography()
+        for row in self.rows:
+            row.label_font = ui_font(FONT_SIZE, 500 if row.checked else 400, tracking=0)
+            row.suffix_font = ui_font(FONT_SIZE, 400, tracking=0)
+        self.sync_height()
+
+    def current_row_index(self) -> int:
+        if self.view is not None:
+            return self.view.currentIndex().row()
+        return next((i for i, row in enumerate(self.rows) if row.hasFocus()), max(0, self.selector.currentIndex()))
+
+    def focus_row(self, target: int) -> None:
+        if self.view is not None:
+            index = self.model.index(max(0, target), 0)
             self.view.setCurrentIndex(index)
             self.view.scrollTo(index)
             self.view.setFocus(Qt.FocusReason.PopupFocusReason)
+            self.view.viewport().update()
             return
         if self.rows:
-            self.rows[max(0, self.selector.currentIndex())].setFocus(Qt.FocusReason.PopupFocusReason)
+            row = self.rows[max(0, min(target, len(self.rows) - 1))]
+            row.setFocus(Qt.FocusReason.PopupFocusReason)
+            self.scroll.ensureWidgetVisible(row)
 
-    def choose(self, index):
-        if (not self.root.isVisible() or not self.root.selector.isEnabled()
-                or self.root.choice_page is not self or not self.selector.isEnabled()):
+    def focus_current(self) -> None:
+        self.focus_row(max(0, self.selector.currentIndex()))
+
+    def row_rect_global(self, index: int) -> QRect:
+        if self.view is not None:
+            rect = self.view.visualRect(self.model.index(index, 0))
+            return QRect(self.view.viewport().mapToGlobal(rect.topLeft()), rect.size())
+        if 0 <= index < len(self.rows):
+            row = self.rows[index]
+            return QRect(row.mapToGlobal(QPoint(0, 0)), row.size())
+        return QRect()
+
+    def row_index_at(self, global_pos: QPoint) -> int | None:
+        if self.view is not None:
+            local = self.view.viewport().mapFromGlobal(global_pos)
+            if not self.view.viewport().rect().contains(local):
+                return None
+            idx = self.view.indexAt(local)
+            return idx.row() if idx.isValid() else None
+        for i, row in enumerate(self.rows):
+            if row.isVisible() and row.rect().contains(row.mapFromGlobal(global_pos)):
+                return i
+        return None
+
+    def repaint_row(self, index: int | None) -> None:
+        if index is None:
             return
-        self.root.close()
-        self.selector.setCurrentIndex(index)
-        if self.selector is self.root.selector:
-            # Confirming a temporary fallback is user intent even when the
-            # displayed index is unchanged. Rebuilding controls never emits it.
-            self.selector.activated.emit(index)
-        self.root.selector.setFocus()
+        if self.view is not None:
+            self.view.viewport().update()
+        elif 0 <= index < len(self.rows):
+            self.rows[index].update()
+
+    def choose(self, index: int) -> None:
+        self.root.choose_model(index)
 
     def keyPressEvent(self, event):
         key = event.key()
-        if key in {Qt.Key.Key_Escape, Qt.Key.Key_Left}:
-            self.root.show_main_page()
-        elif self.view is not None and key in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
+        if key == Qt.Key.Key_Escape:
+            self.root.close()
+            self.selector.setFocus()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Right:
+            target = self.current_row_index()
+            if 0 <= target < len(self.selector.items):
+                self.root.keyboard_focus = True
+                if self.root.open_submenu(target, keyboard=True):
+                    event.accept()
+                    return
+        if self.view is not None and key in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
             self.choose(self.view.currentIndex().row())
-        elif key in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
+            event.accept()
+            return
+        if key in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
             count = self.model.rowCount() if self.view is not None else len(self.rows)
             if not count:
                 event.accept()
                 return
-            current = (self.view.currentIndex().row() if self.view is not None else
-                       next((i for i, row in enumerate(self.rows) if row.hasFocus()), 0))
-            target = (0 if key == Qt.Key.Key_Home else count-1 if key == Qt.Key.Key_End
-                      else (current+(1 if key == Qt.Key.Key_Down else -1)) % count)
-            if self.view is not None:
-                index = self.model.index(target, 0)
-                self.view.setCurrentIndex(index)
-                self.view.scrollTo(index)
-            else:
-                self.rows[target].setFocus()
-                self.scroll.ensureWidgetVisible(self.rows[target])
-        else:
-            event.ignore()
+            self.root.keyboard_focus = True
+            self.root.close_submenu(silent=True)
+            current = self.current_row_index()
+            target = (
+                0
+                if key == Qt.Key.Key_Home
+                else count - 1
+                if key == Qt.Key.Key_End
+                else (current + (1 if key == Qt.Key.Key_Down else -1)) % count
+            )
+            self.focus_row(target)
+            for row in self.rows:
+                row.update()
+            event.accept()
             return
-        event.accept()
+        event.ignore()
+
+
+class ModelSettingsPopup(GlassPopup):
+    """Single model list popup with a cascading reasoning-effort side submenu."""
+
+    corner_radius = 14
+    MIN_CARD_WIDTH = 272
+    MAX_CARD_WIDTH = 368
+
+    def _compute_card_width(self) -> int:
+        pad = POPUP_MARGIN + 5
+        title_metrics = QFontMetricsF(ui_font(FONT_SIZE, 500, tracking=0))
+        suffix_metrics = QFontMetricsF(ui_font(FONT_SIZE, 400, tracking=0))
+        widest_row = 0.0
+        for index, item in enumerate(self.selector.items):
+            title = str(item[0] or "")
+            level_text, _, _, _ = self.selector.reasoning_info(index)
+            text_w = title_metrics.horizontalAdvance(title)
+            if level_text:
+                text_w += ROW_SUFFIX_GAP + suffix_metrics.horizontalAdvance(level_text)
+            row_w = 10 + ROW_LOGO + ROW_LOGO_GAP + text_w + ROW_RIGHT_RESERVE
+            if row_w > widest_row:
+                widest_row = row_w
+        needed = 2 * pad + 4 + ceil(widest_row)
+        return max(ui_px(self.MIN_CARD_WIDTH), min(ui_px(self.MAX_CARD_WIDTH), needed))
+
+    def __init__(self, selector: ModelReasoningSelector):
+        super().__init__(selector)
+        self.selector = selector
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.submenu: ReasoningSubmenuPopup | None = None
+        self.submenu_row_index: int | None = None
+        self.hovered_index: int | None = None
+        self.keyboard_focus = False
+        self._cascade_guard = _ModelCascadeGuard(self)
+
+        pad = POPUP_MARGIN + 5
+        self.setFixedWidth(self._compute_card_width())
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(pad, pad, pad, pad)
+        layout.setSpacing(2)
+
+        heading = label("模型", "muted")
+        heading.setContentsMargins(11, 0, 0, 0)
+        theme.style_widget(heading, "color:@muted; font-size:11px; font-weight:400;")
+        set_ui_height(heading, HEADING_HEIGHT)
+        layout.addWidget(heading)
+
+        self.choice_page = CompactModelChoices(self, selector, show_logo=True)
+        layout.addWidget(self.choice_page)
+        self.setFixedHeight(2 * pad + ui_px(HEADING_HEIGHT) + 2 + self.choice_page.sizeHint().height())
+
+    @property
+    def rows(self) -> list[CompactModelChoiceRow]:
+        return self.choice_page.rows
+
+    def set_hovered(self, index: int | None) -> None:
+        if index is not None:
+            self.keyboard_focus = False
+        if self.hovered_index == index:
+            return
+        previous, self.hovered_index = self.hovered_index, index
+        if previous is not None and 0 <= previous < len(self.rows):
+            self.rows[previous].hovered = False
+            self.rows[previous].update()
+        if index is not None and 0 <= index < len(self.rows):
+            self.rows[index].update()
+
+    def handle_hover(self, global_pos: QPoint) -> None:
+        for index, row in enumerate(self.rows):
+            if row.isVisible() and row.rect().contains(row.mapFromGlobal(global_pos)):
+                self.set_hovered(index)
+                return
+        self.set_hovered(None)
+
+    def mouseMoveEvent(self, event):
+        self.handle_hover(event.globalPosition().toPoint())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.set_hovered(None)
+        super().leaveEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.keyboard_focus = False
+        self.choice_page.focus_current()
+
+    def refresh_typography(self) -> bool:
+        changed = super().refresh_typography()
+        if getattr(self, "choice_page", None) is not None:
+            self.choice_page.refresh_typography()
+            pad = POPUP_MARGIN + 5
+            self.setFixedWidth(self._compute_card_width())
+            self.setFixedHeight(2 * pad + ui_px(HEADING_HEIGHT) + 2 + self.choice_page.sizeHint().height())
+        return changed
+
+    def _set_hovered(self, index: int | None) -> None:
+        if self.hovered_index == index:
+            return
+        previous, self.hovered_index = self.hovered_index, index
+        self.choice_page.repaint_row(previous)
+        self.choice_page.repaint_row(index)
+
+    def on_row_hovered(self, index: int) -> None:
+        if not self.isVisible() or not self.selector.isEnabled():
+            return
+        self.keyboard_focus = False
+        self._set_hovered(index)
+        _, sub_options, _active, enabled = self.selector.reasoning_info(index)
+        if sub_options and enabled:
+            self._cascade_guard.cancel_close()
+            if self.submenu is None or self.submenu_row_index != index:
+                self.open_submenu(index, keyboard=False)
+        else:
+            self.close_submenu(silent=True)
+
+    def on_row_left(self, index: int | None) -> None:
+        if self.hovered_index is None:
+            return
+        if index is not None and self.hovered_index != index:
+            return
+        if self.submenu is not None and self.submenu_row_index == self.hovered_index:
+            return
+        self._set_hovered(None)
+
+    def handle_cascade_hover(self, global_pos: QPoint) -> None:
+        idx = self.row_index_at(global_pos)
+        if idx is None:
+            self._set_hovered(None)
+            if self.submenu is not None and not self.submenu.keyboard_focus:
+                self._cascade_guard.schedule_close()
+            return
+        self.on_row_hovered(idx)
+
+    def row_index_at(self, global_pos: QPoint) -> int | None:
+        return self.choice_page.row_index_at(global_pos)
+
+    def _submenu_origin(self, submenu: ReasoningSubmenuPopup, row_index: int) -> QPoint:
+        gap = ui_px(SUBMENU_GAP)
+        card = _card_global_rect(self)
+        row_rect = self.choice_page.row_rect_global(row_index)
+        screen_area = popup_screen_area(self.selector)
+        win_bounds = popup_window_bounds(self.selector)
+
+        sub_card_w = submenu.width() - 2 * POPUP_MARGIN
+        sub_card_h = submenu.height() - 2 * POPUP_MARGIN
+
+        right_card_x = card.right() + 1 + gap
+        fits_right_win = right_card_x + sub_card_w <= win_bounds.right() + 1 - 6
+        fits_right_screen = right_card_x + sub_card_w + POPUP_MARGIN <= screen_area.right() + 1 - 4
+        if fits_right_win and fits_right_screen:
+            sub_card_x = right_card_x
+        else:
+            left_card_x = card.left() - gap - sub_card_w
+            min_card_x = max(win_bounds.left() + 6, screen_area.left() + 4 + POPUP_MARGIN)
+            sub_card_x = max(min_card_x, left_card_x)
+
+        anchor_y = row_rect.top() if row_rect.isValid() else card.top()
+        sub_card_y = anchor_y - ui_px(4)
+        min_card_y = max(win_bounds.top() + 6, screen_area.top() + 4 + POPUP_MARGIN)
+        max_card_y = min(
+            win_bounds.bottom() + 1 - sub_card_h - 6,
+            screen_area.bottom() + 1 - sub_card_h - 4 - POPUP_MARGIN,
+        )
+        sub_card_y = max(min_card_y, sub_card_y) if max_card_y < min_card_y else max(min_card_y, min(sub_card_y, max_card_y))
+        return QPoint(sub_card_x - POPUP_MARGIN, sub_card_y - POPUP_MARGIN)
+
+    def open_submenu(self, index: int, *, keyboard: bool = False) -> bool:
+        if not self.isVisible() or not self.selector.isEnabled():
+            return False
+        _, sub_options, active_key, enabled = self.selector.reasoning_info(index)
+        if not sub_options or not enabled:
+            return False
+        if self.submenu is not None and self.submenu_row_index == index:
+            return True
+        self.close_submenu(silent=True)
+        submenu = ReasoningSubmenuPopup(self, index, sub_options, active_key)
+        submenu.keyboard_focus = keyboard
+        self.submenu = submenu
+        previous_row, self.submenu_row_index = self.submenu_row_index, index
+        self.choice_page.repaint_row(previous_row)
+        self.choice_page.repaint_row(index)
+        submenu.move(self._submenu_origin(submenu, index))
+        self._cascade_guard.attach()
+        submenu.show()
+        return True
+
+    def close_submenu(self, *, silent: bool = True) -> None:
+        submenu, self.submenu = self.submenu, None
+        previous_row, self.submenu_row_index = self.submenu_row_index, None
+        self._cascade_guard.detach()
+        if submenu is not None:
+            if silent:
+                submenu._closing_silently = True
+            try:
+                submenu.close()
+            except RuntimeError:
+                pass
+        self.choice_page.repaint_row(previous_row)
+
+    def on_submenu_backed_out(self) -> None:
+        row_index = self.submenu_row_index
+        self.submenu = None
+        self.submenu_row_index = None
+        self._cascade_guard.detach()
+        if self.isVisible():
+            self.keyboard_focus = True
+            if row_index is not None:
+                self.choice_page.focus_row(row_index)
+            self.choice_page.repaint_row(row_index)
+
+    def on_submenu_dismissed(self, submenu: ReasoningSubmenuPopup) -> None:
+        if self.submenu is not submenu:
+            return
+        self.submenu = None
+        self.submenu_row_index = None
+        self._cascade_guard.detach()
+        if self.isVisible():
+            self.close()
+
+    def dismiss_from_outside(self) -> None:
+        self.close_submenu(silent=True)
+        if self.isVisible():
+            self.close()
+
+    def choose_model(self, index: int) -> None:
+        if not self.isVisible() or not self.selector.isEnabled():
+            return
+        self.close_submenu(silent=True)
+        self.close()
+        self.selector.apply_selection(index)
+
+    def choose_reasoning(self, model_index: int, effort_key: str) -> None:
+        if not self.isVisible() or not self.selector.isEnabled():
+            return
+        self.close_submenu(silent=True)
+        self.close()
+        self.selector.apply_selection(model_index, effort_key=effort_key)
+
+    def keyPressEvent(self, event):
+        if self.submenu is not None and self.submenu.isVisible():
+            self.submenu.keyPressEvent(event)
+            return
+        self.choice_page.keyPressEvent(event)
+        if not event.isAccepted():
+            super().keyPressEvent(event)
+
+    def _clear_selector_ref(self) -> None:
+        if self.selector.popup is self:
+            self.selector.popup = None
+            self.selector._set_popup_open(False)
+            self.selector.update()
+
+    def hideEvent(self, event):
+        self.close_submenu(silent=True)
+        self._clear_selector_ref()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self.close_submenu(silent=True)
+        self._clear_selector_ref()
+        super().closeEvent(event)

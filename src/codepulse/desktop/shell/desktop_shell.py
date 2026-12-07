@@ -47,7 +47,7 @@ class WindowCommandBar(QFrame):
         self.setObjectName('windowCommandBar')
         set_ui_height(self, WINDOW_BAR_HEIGHT)
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 0, 0, 0)
+        row.setContentsMargins(8, 0, 8, 0)
         row.setSpacing(10)
         window.side_toggle.setParent(self)
         row.addWidget(window.side_toggle)
@@ -96,9 +96,9 @@ class WindowCommandBar(QFrame):
         return menu
 
     def refresh_typography(self):
-        # Preserve edge-to-edge caption button hit areas at every font size.
+        # Keep caption buttons compact (34px) and aligned with the topbar's 34px icon pitch.
         for button in (self.w.min_button, self.w.max_button, self.w.close_button):
-            button.setFixedSize(46, ui_px(WINDOW_BAR_HEIGHT))
+            button.setFixedSize(34, ui_px(WINDOW_BAR_HEIGHT))
 
     def prepare_edit(self):
         self.remember_editor(None, self.w.focusWidget())

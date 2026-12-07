@@ -279,6 +279,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._deferred_cache_timer.setSingleShot(True)
         self._deferred_cache_timer.timeout.connect(self._flush_deferred_cache_async)
         self._request_extras: dict[int, tuple[dict[str, tuple[str, str]], list]] = {}
+        self._project_metas_cache: dict[Path, list] = {}
+        self._reuse_idle_projects_once: bool = False
 
     def close(self):
         self._closed = True
@@ -432,6 +434,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         else:
             for name, value in _TURN_RESET_DEFAULTS:
                 setattr(w, name, value)
+            w._overview_tool_calls = []
+            w._overview_plan = None
+            w._overview_last_elapsed_sec = 0.0
             if w.conversation.history:
                 from codepulse.agent.contracts import CANCELLED_NOTICE, ERROR_NOTICE
                 last = w.conversation.history[-1]
@@ -629,6 +634,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.transcript.set_earlier_count(
                 self._history_start,
                 earlier_turns=count_user_turns(conversation.history, self._history_start),
+                history=conversation.history,
             )
         if self._connected_transcript is not w.transcript:
             # A cached page already has this connection. Keep one per page.
@@ -676,10 +682,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             if w.navigation_sidebar.isHidden():
                 w._set_sidebar_visible(True)
             if w.sessions_box.count():
-                w._set_status("在左侧空间中选择要恢复的会话")
+                w._set_status("在左侧空间中选择要恢复的会话", timeout_ms=3600)
                 w.sessions_box.setFocus()
             else:
-                w._set_status("当前项目还没有历史会话")
+                w._set_status("当前项目还没有历史会话", timeout_ms=3600)
             return
         w._open_session_by_id(session_id)
 
@@ -804,7 +810,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._apply_permission_mode(item.value)
         elif item.action is events.Action.CLEAR:
             w.new_chat()
-            w._command_output("已开始新会话；旧会话仍保留在左侧空间。")
+            w._set_status("已开始新会话；旧会话仍保留在左侧空间。", timeout_ms=4200)
         elif item.action is events.Action.QUIT:
             w.close()
         elif item.action is events.Action.RESUME:
@@ -819,6 +825,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
     def _handle_assistant_message_item(self, item):
         w = self.window
         w.conversation.add_assistant(item.text)
+        if w.session_id is None:
+            w.session_id = w.context_runtime.session_id
+        if not getattr(w, "showing_chat", True):
+            w._set_chat_mode(True)
         active = w.transcript.current if w.busy else None
         # 外挂说明行：它不接管本轮输出（下面会把 current 还回去），所以
         # 不能走"接替上一段"的收口逻辑，否则会把还在跑的回合腰斩。
@@ -1048,8 +1058,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
 
     def _handle_finished_item(self, runs):
         w = self.window
+        compacting = bool(getattr(w, "_compacting", False))
+        w._compacting = False
         try:
-            self._finish_reply()
+            if not compacting:
+                self._finish_reply()
         finally:
             if runs is not None:
                 run = runs.current()
@@ -1060,7 +1073,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                     w._pending_prompt = None
                     w._sync_pending_messages()
                 runs.finished()
-                if w.session_id is not None:
+                if run is not None and w.session_id is not None:
                     w.project_registry.touch_activity(w.project, w.session_id)
             w._persist_usage(async_write=True)
             w.busy = False
@@ -1073,7 +1086,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._sync_provider_runtime(close_popup=False)
         w.send_controls.setCurrentWidget(w.send_button)
         w._input_changed()
-        w._set_status("请求失败" if w._last_error else "已停止" if w._stopped else w._usage_text())
+        w._set_status("请求失败" if w._last_error else "已停止" if w._stopped else w._usage_text(),
+                      timeout_ms=4000 if (w._last_error or w._stopped) else 0)
         w._refresh_sessions()
         ring = getattr(w, "context_ring", None)
         if ring is not None:
@@ -1084,9 +1098,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         w._turn_finished = None
         if w._settings_dialog is None:
             w.input.setFocus()
+        if compacting:
+            return
         if w._turn_outcome == 'needs_input' and not w._last_error and not w._stopped:
             from codepulse.desktop.chat.desktop_clarification import show_question
-            w._set_status('等待你补充信息，提交后继续执行')
+            w._set_status('等待你补充信息，提交后继续执行', timeout_ms=4000)
             show_question(w)
         w._continue_pending_guidance()
         if w._turn_outcome != 'needs_input':
@@ -1304,7 +1320,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 on_failure(error)
             except Exception:
                 logging.getLogger(__name__).warning("会话打开失败回调出错", exc_info=True)
-        self.window._set_status(f"无法打开会话：{error}")
+        self.window._set_status(f"无法打开会话：{error}", timeout_ms=4200)
 
     def _enqueue_deferred_cache(self, pending: list) -> None:
         if not pending or self._closed:

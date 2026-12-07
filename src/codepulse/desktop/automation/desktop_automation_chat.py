@@ -18,10 +18,10 @@ from codepulse.desktop.chat.desktop_chat import ChatTranscript
 from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
-from codepulse.desktop.theme.desktop_typography import text_font, ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_size, text_font, ui_px
 from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.glass import LiquidPanel, PromptEdit, button as chat_button, label
-from codepulse.glass.controls import GlassSelector, GlassSessionPopup
+from codepulse.glass.controls import SEND_ROUND_BUTTON, GlassSelector, GlassSessionPopup
 from codepulse.preferences import Preferences
 from codepulse.provider_catalog import model_display_name, model_selector_labels
 
@@ -161,14 +161,14 @@ class TaskConversation(QWidget):
         bottom = QHBoxLayout()
         bottom.setContentsMargins(24, 8, 24, 20)
         bottom.addStretch(1)
-        composer = self.composer = LiquidPanel(radius=24, strength=.8)
+        composer = self.composer = LiquidPanel(radius=22, strength=.8)
         composer.setObjectName('composer')
-        composer.setMaximumWidth(820)
+        composer.setMaximumWidth(738)
         composer.setMinimumWidth(0)
         composer.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         compose = QVBoxLayout(composer)
-        compose.setContentsMargins(18, 14, 16, 11)
-        compose.setSpacing(8)
+        compose.setContentsMargins(16, 12, 14, 9)
+        compose.setSpacing(7)
         self.input = PromptEdit()
         self.input.setObjectName('promptInput')
         self.input.setFont(text_font(16))
@@ -201,8 +201,9 @@ class TaskConversation(QWidget):
         self.model.currentIndexChanged.connect(self.model_changed)
         toolbar.addWidget(self.model)
 
-        self.send_button = chat_button('↑', send, 'send', 34)
-        self.send_button.setFixedHeight(34)
+        # 与主输入卡同一套圆钮：盒子按「胶囊设计高 + 3」登记，圆面和模型胶囊同高。
+        self.send_button = chat_button('↑', send, 'send', SEND_ROUND_BUTTON)
+        set_ui_size(self.send_button, SEND_ROUND_BUTTON)
         self.send_button.setAccessibleName('保存补充要求')
         toolbar.addWidget(self.send_button)
         compose.addLayout(toolbar)

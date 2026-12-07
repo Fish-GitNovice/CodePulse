@@ -151,12 +151,17 @@ class ProjectActions:
         if monitor is not None and hasattr(monitor, "unwatch_project"):
             monitor.unwatch_project(project)
         ws = getattr(self.w, "file_workspace", None)
-        terminal = getattr(ws, "terminal", None) if ws is not None else None
-        if terminal is not None:
+        terminals = list(getattr(ws, "_terminal_pages", ()) or ()) if ws is not None else []
+        if not terminals and ws is not None:
+            single = getattr(ws, "terminal_page", None) or getattr(ws, "terminal", None)
+            if single is not None:
+                terminals = [single]
+        target_project = Path(project).resolve()
+        for terminal in terminals:
             try:
-                term_root = Path(getattr(terminal, "root", "")).resolve()
-                if term_root.is_relative_to(Path(project).resolve()):
-                    terminal.shutdown()
+                term_dir = getattr(terminal, "cwd", None) or getattr(terminal, "root", "")
+                if term_dir and Path(term_dir).resolve().is_relative_to(target_project):
+                    terminal.shutdown(wait=True)
             except (OSError, ValueError):
                 pass
         deleted, failed = self.w.conversation_view.delete_project_sessions(project)

@@ -22,7 +22,7 @@ class DesktopPendingQueue:
         """Stage drafts that are not in the conversation yet; never as history."""
         w = self.window
         if len(w._pending_prompt_queue) >= PROMPT_QUEUE_LIMIT:
-            w._set_status(f"待处理消息已达 {PROMPT_QUEUE_LIMIT} 条上限。")
+            w._set_status(f"待处理消息已达 {PROMPT_QUEUE_LIMIT} 条上限。", timeout_ms=3600)
             return
         resolved_images = w._resolve_images_dict(w._attached_images)
         if resolved_images is None:
@@ -34,11 +34,14 @@ class DesktopPendingQueue:
         w._attached_images.clear()
         w._refresh_attachments()
         w._input_changed()
-        w._sync_pending_messages()
         if getattr(w.preferences, "queue_send_mode", "immediate") == "immediate":
+            # 直接先尝试引导提交，成功时无需为暂存区构造并立即销毁一行 PendingMessageRow。
             w._guide_pending_message(message)
+            if message in w._pending_prompt_queue and message.kind != "pending":
+                w._sync_pending_messages()
         else:
-            w._set_status("消息已暂存；点击“引导”可立即补充当前任务，或等待本轮结束后发送。")
+            w._sync_pending_messages()
+            w._set_status("消息已暂存；点击“引导”可立即补充当前任务，或等待本轮结束后发送。", timeout_ms=3600)
 
     def sync_pending_messages(self) -> None:
         w = self.window
@@ -120,13 +123,13 @@ class DesktopPendingQueue:
             message.steering_id = getattr(result, "steering_id", "")
             w._sync_pending_messages()
             w._cut_for_steering(message)
-            w._set_status("补充已提交：模型会先读懂它，正在跑的步骤会尽快让路。")
+            w._set_status("补充已提交：模型会先读懂它，正在跑的步骤会尽快让路。", timeout_ms=3600)
         else:
             if getattr(result, "reason", "") == "invalid":
                 message.kind = "held"
-                w._set_status("消息未能提交，请编辑后重试。")
+                w._set_status("消息未能提交，请编辑后重试。", timeout_ms=4200)
             else:
-                w._set_status("当前任务正在准备或结束，消息已保留，将在本轮结束后发送。")
+                w._set_status("当前任务正在准备或结束，消息已保留，将在本轮结束后发送。", timeout_ms=3600)
 
     def cut_for_steering(self, message):
         """Keep mid-turn steering within one continuous turn by splitting subsequent activity."""
@@ -210,10 +213,10 @@ class DesktopPendingQueue:
                     if w.session_id is not None:
                         w.session_controller.save()
                 except (OSError, sqlite3.Error):
-                    w._set_status("消息未能撤回，请稍后重试。")
+                    w._set_status("消息未能撤回，请稍后重试。", timeout_ms=4200)
                     return False
             elif not message.steering_id or not w.session_runs.unsteer(message.steering_id):
-                w._set_status("这条补充已开始读取，请在输入框继续补充修改。")
+                w._set_status("这条补充已开始读取，请在输入框继续补充修改。", timeout_ms=4200)
                 return False
             seg = w._steering_rows.pop(message.steering_id, None)
             w._steering_cut.discard(message.steering_id)
@@ -221,14 +224,26 @@ class DesktopPendingQueue:
                 chain = [seg.turn_head, *seg.turn_head.turn_segments]
                 idx = chain.index(seg) if seg in chain else -1
                 prev = chain[idx - 1] if idx > 0 else seg.turn_head
-                w.transcript.remove_message(seg)
-                if prev in w.transcript.messages:
+                prev_pos = w.transcript.messages.index(prev) if prev in w.transcript.messages else -1
+                seg_pos = w.transcript.messages.index(seg) if seg in w.transcript.messages else -1
+                between = (
+                    [m for m in w.transcript.messages[prev_pos + 1:seg_pos] if m is not message.row]
+                    if 0 <= prev_pos < seg_pos else [None]
+                )
+                if not between and prev in w.transcript.messages:
+                    w.transcript.remove_message(seg)
                     w.transcript.current = prev
                     prev.suppress_footer = False
                     prev.set_generating(w.busy)
                     prev._refresh_footer()
                     if prev.activity is not None and prev.activity.running:
-                        if any(r.state in {"requested", "start"} for r in prev.activity._records.values()):
+                        has_waiting = any(r.state == "waiting" for r in prev.activity._records.values())
+                        has_running = any(r.state in {"requested", "start"} for r in prev.activity._records.values())
+                        if has_waiting:
+                            prev.activity._response_kind = "tool"
+                            prev.activity.phase_label.start("等待你的授权")
+                        elif has_running:
+                            prev.activity._response_kind = "tool"
                             prev.activity.phase_label.start("正在执行工具…")
                         else:
                             prev.activity.begin_waiting()
@@ -240,8 +255,10 @@ class DesktopPendingQueue:
     def edit_pending_message(self, message) -> None:
         w = self.window
         if w._document_imports.pending_paths():
-            w._set_status("正在读取当前草稿的附件，请完成后再编辑消息。")
+            w._set_status("正在读取当前草稿的附件，请完成后再编辑消息。", timeout_ms=3600)
             return
+        if getattr(w, "_editing_message", None) is not None:
+            w._cancel_message_edit(restore=False)
         draft = w.input.toPlainText()
         replacement = (
             PendingMessage(draft, dict(w._attached_files), dict(w._attached_images), kind="held")
@@ -309,17 +326,24 @@ class DesktopPendingQueue:
         w = self.window
         if w.busy or message not in w._pending_prompt_queue or message.kind == "pending":
             return
+        if getattr(w, "_editing_message", None) is not None:
+            w._cancel_message_edit(restore=False)
         draft = w.input.toPlainText()
         files, images = w._attached_files, w._attached_images
         w._attached_files, w._attached_images = dict(message.files), dict(message.images)
         w._pending_prompt_queue.remove(message)
         w._sync_pending_messages()
+        started = False
         try:
-            w._submit(message.text or "请查看我添加的图片或文件。", draft=message.text)
+            res = w._submit(message.text or "请查看我添加的图片或文件。", draft=message.text)
+            started = res is not False
             run = w.session_runs.current()
             if run is not None and run.gate is not None:
                 run.gate["staged_message"] = message
         finally:
+            if not started:
+                w._pending_prompt_queue.appendleft(message)
+                w._sync_pending_messages()
             w.input.setPlainText(draft)
             w._attached_files, w._attached_images = files, images
             w._refresh_attachments()
@@ -351,7 +375,21 @@ class DesktopPendingQueue:
                 w._remove_pending_row(message)
         w._sync_pending_messages()
         if resume and not w.busy and not w._last_error and not w._stopped:
-            prev = next((m for m in reversed(w.transcript.messages) if m.role == "assistant"), None)
+            provisional = next(
+                (seg for seg in w._steering_rows.values()
+                 if seg in w.transcript.messages and seg.is_blank()),
+                None,
+            )
+            if provisional is not None:
+                head = provisional.turn_head or provisional
+                w.transcript.current = provisional
+                w._launch_turn(resuming_head=head)
+                return
+            prev = next(
+                (m for m in reversed(w.transcript.messages)
+                 if m.role == "assistant" and not getattr(m, "literal", False)),
+                None,
+            )
             head = (prev.turn_head or prev) if prev is not None else None
             if head is not None:
                 w._start_message("assistant", supersede=False, continuation=True, turn_head=head)

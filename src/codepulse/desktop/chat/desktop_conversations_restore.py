@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
 
 from codepulse.agent.contracts import CANCELLED_NOTICE, ERROR_NOTICE, ToolEvent, ToolPhase
-from codepulse.desktop.chat.desktop_chat import _StagedTranscriptPage
+from codepulse.desktop.chat.desktop_chat import TranscriptBuilder, _StagedTranscriptPage
 from codepulse.desktop.chat.desktop_session_cache import (
     SessionPage,
     archive_version,
@@ -188,11 +188,16 @@ class _ConversationRestoreMixin:
             discarded = bool(w._discard_blank_session())
         state = self.session_states.get(session_key(project, session_id))
         if not from_sidebar:
+            w._cancel_message_edit()
             self._activate_page(conv, session_key(project, session_id), cached)
             w.conversation = conv
             w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
             w._adopt_session(session_id)
             self._view_metadata = metadata
+            w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
+            w.tool_count = 0
+            w.mcp_summary = []
+            w.context_window = w._provider_window()
             # 模型是会话级的：这个会话上次用什么，打开就选回什么。
             w._select_session_model(metadata, refresh_ring=False)
             if cached is None:
@@ -213,8 +218,10 @@ class _ConversationRestoreMixin:
                 self._restore_cached_scroll(cached)
             navigation = getattr(w, "sidebar_navigation", None)
             w._set_chat_title(navigation.title(metadata) if navigation is not None else metadata.title)
+            if discarded:
+                w._refresh_sessions()
             if announce:
-                w._set_status(f"已恢复会话 {session_id}")
+                w._set_status(f"已恢复会话 {session_id}", timeout_ms=3200)
             from codepulse.desktop.chat.desktop_clarification import show_question
             show_question(w)
             background = getattr(w, "background_board", None)
@@ -248,6 +255,10 @@ class _ConversationRestoreMixin:
                 w.conversation = conv
                 w._adopt_session(session_id, synced=True)
                 self._view_metadata = metadata
+                w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
+                w.tool_count = 0
+                w.mcp_summary = []
+                w.context_window = w._provider_window()
                 # 模型是会话级的：这个会话上次用什么，打开就选回什么。
                 w._select_session_model(metadata, refresh_ring=False)
                 w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
@@ -382,6 +393,7 @@ class _ConversationRestoreMixin:
         page.set_earlier_count(
             job["start"],
             earlier_turns=_dc().count_user_turns(job["conversation"].history, job["start"]),
+            history=job["conversation"].history,
         )
         # 扩页会让起点比初始值更小（一直往前补到铺满视口）；`history_start`
         # 必须跟着走，否则激活后"更早的消息"会漏掉中间那一段。
@@ -527,14 +539,97 @@ class _ConversationRestoreMixin:
             w.transcript.set_earlier_count(
                 job['start'],
                 earlier_turns=_dc().count_user_turns(w.conversation.history, job['start']),
+                history=w.conversation.history,
             )
             w.transcript.prepend_history(page, replace_leading=job['leading'])
             return
+        except (AttributeError, TypeError):
+            self._cancel_earlier_restore()
+            raise
         except Exception:
             self._cancel_earlier_restore()
             logging.getLogger(__name__).exception('历史消息加载失败')
             return
         self._earlier_timer.start(8)
+
+    def jump_to_history_index(self, history_index: int) -> bool:
+        """Load any unloaded prefix up to *history_index* and scroll to that turn."""
+        w = self.window
+        transcript = getattr(w, "transcript", None)
+        conversation = getattr(w, "conversation", None)
+        if transcript is None or conversation is None:
+            return False
+        history = conversation.history
+        if not (0 <= history_index < len(history)):
+            return False
+
+        existing = next(
+            (m for m in transcript.messages
+             if m.role == "user" and getattr(m, "history_index", None) == history_index),
+            None,
+        )
+        if existing is not None:
+            transcript.scroll_to_message(existing)
+            return True
+
+        if self._history_conversation is not conversation:
+            return False
+
+        self._cancel_earlier_restore()
+        self._cancel_staged_restore()
+        target_start = self._turn_start(history, history_index)
+
+        leading = 0
+        for row in transcript.messages:
+            if row.role == "user" and row.history_index is not None:
+                break
+            leading += 1
+        end = (transcript.messages[leading].history_index
+               if leading < len(transcript.messages) else len(history))
+
+        if target_start < end:
+            page = _StagedTranscriptPage(transcript)
+            try:
+                with _dc()._sliced_restore_guards(w):
+                    iterator = self._iter_build_conversation(
+                        target_start,
+                        transcript=page,
+                        conversation=conversation,
+                        end_index=end,
+                        defer_after=target_start + 14 if (end - target_start > 18) else None,
+                    )
+                    for _ in iterator:
+                        pass
+            except (AttributeError, TypeError):
+                page.deleteLater()
+                raise
+            except Exception:
+                page.deleteLater()
+                logging.getLogger(__name__).exception("跳转到历史消息失败")
+                return False
+            self._history_start = target_start
+            transcript.set_earlier_count(
+                target_start,
+                earlier_turns=_dc().count_user_turns(history, target_start),
+                history=history,
+            )
+            transcript.prepend_history(page, replace_leading=leading)
+
+        target_row = next(
+            (m for m in transcript.messages
+             if m.role == "user" and getattr(m, "history_index", None) == history_index),
+            None,
+        )
+        if target_row is None:
+            target_row = next(
+                (m for m in transcript.messages
+                 if m.role == "user" and getattr(m, "history_index", None) == target_start),
+                None,
+            )
+        if target_row is None:
+            return False
+        transcript.scroll_to_message(target_row)
+        return True
 
     def _render_conversation(self, *, start_index=None, preserve_scroll=False):
         self._cancel_earlier_restore()
@@ -575,6 +670,7 @@ class _ConversationRestoreMixin:
             w.transcript.set_earlier_count(
                 self._history_start,
                 earlier_turns=_dc().count_user_turns(w.conversation.history, self._history_start),
+                history=w.conversation.history,
             )
         if restored_state is not None:
             self._restore_session_state(restored_state, rebuilt=True)
@@ -645,7 +741,11 @@ class _ConversationRestoreMixin:
                     end_index=built_start,
                     predecoded_tools=predecoded_tools,
                 )
-                transcript.set_earlier_count(start, earlier_turns=_dc().count_user_turns(history, start))
+                transcript.set_earlier_count(
+                    start,
+                    earlier_turns=_dc().count_user_turns(history, start),
+                    history=history,
+                )
                 transcript.prepend_history(stage)
                 built_start = start
             if not fill_viewport or start == 0:
@@ -675,10 +775,13 @@ class _ConversationRestoreMixin:
             except StopIteration as finished:
                 return finished.value
 
-    def _iter_build_conversation(self, start_index=0, *, transcript=None, conversation=None, end_index=None,
-                                 predecoded_tools=None):
+    def _iter_build_conversation(self, start_index=0, *, transcript: TranscriptBuilder | None = None,
+                                 conversation=None, end_index=None,
+                                 predecoded_tools=None, defer_after=None):
         w = self.window
         transcript = w.transcript if transcript is None else transcript
+        if not isinstance(transcript, TranscriptBuilder):
+            raise TypeError(f"{type(transcript).__name__} does not implement TranscriptBuilder")
         conversation = w.conversation if conversation is None else conversation
         transcript.clear()
         decoded_cache = predecoded_tools if predecoded_tools is not None else {}
@@ -738,7 +841,7 @@ class _ConversationRestoreMixin:
         stop_index = len(history) if end_index is None else end_index
         defer_before = (stop_index - 14) if (end_index is None and stop_index - start_index > 18) else start_index
         for index in range(start_index, stop_index):
-            defer_row = index < defer_before
+            defer_row = index < defer_before or (defer_after is not None and index >= defer_after)
             message = history[index]
             if message.turn_status == 'steering_pending':
                 continue
@@ -798,7 +901,7 @@ class _ConversationRestoreMixin:
                     assistant_visible_chars = 0
                 if message.thinking_blocks and w.show_thinking:
                     for block in message.thinking_blocks:
-                        assistant_row.activity.add_reasoning(block.thinking, preview_limit=ASSISTANT_PREVIEW_CHARS)
+                        assistant_row.activity.add_reasoning(block.thinking)
                 # Tool boundaries seal public progress into the timeline;
                 # the final response remains in the independent answer body.
                 if message.content and message.content != ERROR_NOTICE and message.content not in cancelled_notices:
@@ -874,4 +977,5 @@ class _ConversationRestoreMixin:
         transcript.set_earlier_count(
             start_index,
             earlier_turns=_dc().count_user_turns(history, start_index),
+            history=history,
         )

@@ -17,6 +17,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 import json
 import logging
+from pathlib import Path
 import re
 import threading
 import time
@@ -149,19 +150,32 @@ class OverviewSnapshot:
     show_all_project_subagents: bool = False
 
     @property
+    def live_background_tasks(self) -> tuple[Any, ...]:
+        return tuple(
+            task for task in self.background_tasks
+            if not str(getattr(task, "terminal_id", "")).startswith(("hist_bg:", "hist_preview:"))
+            and getattr(task, "status", "") != "historical"
+        )
+
+    @property
+    def live_subagents(self) -> tuple[SubagentItem, ...]:
+        return tuple(
+            sub for sub in self.subagents
+            if not str(getattr(sub, "id", "")).startswith("hist_sub:")
+        )
+
+    @property
     def has_active_work(self) -> bool:
         return bool(self.is_busy or self.running_subagents > 0 or self.running_background > 0)
 
     @property
     def has_any_capsule_activity(self) -> bool:
+        incomplete_plan = self.plan.has_steps and self.plan.done_count < self.plan.total_count
         return bool(
-            self.is_busy
-            or self.running_subagents > 0
-            or self.running_background > 0
-            or len(self.background_tasks) > 0
-            or len(self.subagents) > 0
-            or len(self.artifacts) > 0
-            or self.plan.has_steps
+            self.has_active_work
+            or self.live_background_tasks
+            or self.live_subagents
+            or incomplete_plan
         )
 
 
@@ -326,6 +340,7 @@ class OverviewStore(QObject):
         self._last_non_tick_sig: Any = None
         self._last_change_tick_only: bool = False
         self._last_change_session_switch: bool = False
+        self._last_change_turn_started: bool = False
         self._is_panel_open: Callable[[], bool] | None = None
         self._busy_fallback_started: float | None = None
         self._stage_text: str = ""
@@ -413,7 +428,7 @@ class OverviewStore(QObject):
         self._stage_started_at = 0.0
         self._live_retry_pending.clear()
         self._bind_task_manager()
-        self.refresh(force=True)
+        self.refresh(force=True, use_cache=True, from_turn_start=True)
 
     @staticmethod
     def _retry_key(name: str, arguments: Any) -> tuple[str, str]:
@@ -515,8 +530,35 @@ class OverviewStore(QObject):
 
     def on_turn_finished(self) -> None:
         turn_started = getattr(self.window, "_turn_started", None)
+        now = time.monotonic()
+        end_time = getattr(self.window, "_turn_finished", None)
+        effective_end = float(end_time) if isinstance(end_time, (int, float)) else now
         if isinstance(turn_started, (int, float)) and turn_started > 0:
-            self.window._overview_last_elapsed_sec = max(0.0, time.monotonic() - float(turn_started))
+            self.window._overview_last_elapsed_sec = max(0.0, effective_end - float(turn_started))
+        raw_tools = list(getattr(self.window, "_overview_tool_calls", ()) or ())
+        if raw_tools:
+            stopped = bool(getattr(self.window, "_stopped", False))
+            terminal_status = "stopped" if stopped else "error"
+            updated_tools = []
+            changed_tools = False
+            for item in raw_tools:
+                if item.status == "running":
+                    dur = item.duration_ms
+                    if dur is None and item.started_at > 0.0:
+                        dur = max(0, int((effective_end - item.started_at) * 1000))
+                    updated_tools.append(ToolCallItem(
+                        tool_id=item.tool_id,
+                        name=item.name,
+                        summary=item.summary,
+                        status=terminal_status,
+                        started_at=item.started_at,
+                        duration_ms=dur,
+                    ))
+                    changed_tools = True
+                else:
+                    updated_tools.append(item)
+            if changed_tools:
+                self.window._overview_tool_calls = updated_tools
         if self._is_panel_open is None or self._is_panel_open():
             self.request_diff_refresh()
         self.refresh(force=True)
@@ -639,7 +681,15 @@ class OverviewStore(QObject):
 
     def _sync_scope_from_workspace(self) -> None:
         fw = getattr(self.window, "file_workspace", None)
-        ws_scope = getattr(fw, "_change_scope", "") if fw is not None else ""
+        if fw is None:
+            return
+        controller = getattr(self.window, "session_controller", None)
+        if controller is not None:
+            expected = (Path(self.window.project).resolve(), controller.runtime.session_id, controller.generation)
+            if getattr(fw, "_context", None) != expected:
+                self._diff_scope = "session"
+                return
+        ws_scope = getattr(fw, "_change_scope", "")
         if ws_scope in ("session", "git"):
             self._diff_scope = ws_scope
 
@@ -1213,8 +1263,17 @@ class OverviewStore(QObject):
             self._hist_turn_sig = None
             self._hist_turn_cache = (False, 0.0, "")
             return self._hist_turn_cache
+        from codepulse.agent.contracts import CANCELLED_NOTICE, ERROR_NOTICE
+
         last_msg = history[-1]
-        sig = (id(conv), id(history), len(history), id(last_msg), getattr(last_msg, "turn_status", ""), getattr(last_msg, "created_at", None))
+        is_busy = bool(getattr(self.window, "busy", False))
+        win_stopped = bool(getattr(self.window, "_stopped", False)) if not is_busy else False
+        win_error = str(getattr(self.window, "_last_error", "") or "") if not is_busy else ""
+        sig = (
+            id(conv), id(history), len(history), id(last_msg),
+            getattr(last_msg, "turn_status", ""), getattr(last_msg, "created_at", None),
+            win_stopped, bool(win_error),
+        )
         if sig == self._hist_turn_sig:
             return self._hist_turn_cache
         if self._hist_turn_sig is not None and sig in self._hist_turn_lru:
@@ -1246,6 +1305,17 @@ class OverviewStore(QObject):
                 st = str(getattr(msg, "turn_status", "") or "")
                 if st in ("failed", "cancelled"):
                     last_status = st
+                elif not st:
+                    content = str(getattr(msg, "content", "") or "")
+                    if content == ERROR_NOTICE:
+                        last_status = "failed"
+                    elif content in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}:
+                        last_status = "cancelled"
+        if not last_status and not is_busy:
+            if win_error:
+                last_status = "failed"
+            elif win_stopped:
+                last_status = "cancelled"
         elapsed = (
             max(0.0, turn_ended - turn_started)
             if (turn_started is not None and turn_ended is not None and turn_ended >= turn_started)
@@ -1354,7 +1424,15 @@ class OverviewStore(QObject):
             return
         self.refresh(force=False, from_tick=True)
 
-    def refresh(self, *, force: bool = False, from_tick: bool = False, session_switch: bool = False) -> None:
+    def refresh(
+        self,
+        *,
+        force: bool = False,
+        from_tick: bool = False,
+        session_switch: bool = False,
+        from_turn_start: bool = False,
+        use_cache: bool = False,
+    ) -> None:
         if self._closed:
             return
         now = time.monotonic()
@@ -1364,7 +1442,11 @@ class OverviewStore(QObject):
             (project, session_id, self._diff_scope),
             DiffSummary(scope=self._diff_scope, loading=False, available=False),
         )
-        extensions = self._collect_extensions(project, from_tick=from_tick, use_cache=from_tick or session_switch)
+        extensions = self._collect_extensions(
+            project,
+            from_tick=from_tick,
+            use_cache=use_cache or from_tick or session_switch,
+        )
         subagents, running_subagents = self._collect_subagents(session_id, now)
 
         bg_board = getattr(self.window, "background_board", None)
@@ -1471,6 +1553,7 @@ class OverviewStore(QObject):
             return
         self._last_change_tick_only = bool(from_tick and non_tick_sig == self._last_non_tick_sig)
         self._last_change_session_switch = bool(session_switch)
+        self._last_change_turn_started = bool(from_turn_start)
         self._last_non_tick_sig = non_tick_sig
         self._last_sig = sig
         self.snapshot = snap

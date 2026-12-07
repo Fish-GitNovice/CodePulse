@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QDialog, QFileDialog
 
 from codepulse import model_scope
 from codepulse.config import ConfigError
@@ -126,6 +126,8 @@ class ProjectSwitchController:
         settings = getattr(self._app, "_settings_dialog", None)
         if settings is not None:
             settings.reject()
+            if getattr(self._app, "_settings_dialog", None) is settings and isinstance(settings, QDialog):
+                QDialog.done(settings, QDialog.DialogCode.Rejected)
 
     def change_project(self):
         selected = QFileDialog.getExistingDirectory(self._app, "选择工作目录", str(self._app.selected_project or Path.home()))
@@ -245,7 +247,10 @@ class ProjectSwitchController:
         改过名的空会话不动：那是用户有意留下的草稿。
         """
         session_id = self._app.session_id
-        if not session_id or self._app.conversation.history:
+        if not session_id or self._app.conversation.history or self._app.busy:
+            return False
+        runs = getattr(self._app, "session_runs", None)
+        if runs is not None and runs.find(self._app.project, session_id) is not None:
             return False
         # 标题只有被截断时才挂在 tooltip 上（`_set_chat_title`），短标题必须回落到
         # 文字本身——只看 tooltip 会把「新任务」读成空串，空会话就再也丢不掉了。
@@ -307,15 +312,18 @@ class ProjectSwitchController:
             self._app.conversation = view.conversation
             if view.session_id:
                 self._app._adopt_session(view.session_id)
-            self._app._render_conversation()
-            self._app._set_chat_mode(bool(self._app.conversation.history))
             self._app._set_chat_title(view.title)
             self._app._attached_files = dict(view.files)
             self._app._attached_images = dict(view.images)
             self._app.total_input_tokens, self._app.total_output_tokens, self._app.cache_read_tokens, self._app.cache_write_tokens = view.usage
             self._app.last_input_tokens = view.last_input
             self._app.input.setPlainText(view.draft)
+            self._app._set_chat_mode(bool(self._app.conversation.history))
+            self._app._render_conversation()
             self._app._refresh_attachments()
+            ring = getattr(self._app, "context_ring", None)
+            if ring is not None:
+                ring.refresh()
             self._app._set_status("")
             self._finish_project_restore()
             return
@@ -381,11 +389,13 @@ class ProjectSwitchController:
 
         def _warm_env():
             try:
+                from codepulse.desktop.shell import desktop_panels
                 from codepulse.prompt import build_system_prompt
 
                 prompt_env._system_name()
                 prompt_env._available_shells()
                 build_system_prompt()
+                desktop_panels._default_tool_definition_map()
             except Exception:
                 logging.getLogger(__name__).debug("预热运行环境探测失败", exc_info=True)
 

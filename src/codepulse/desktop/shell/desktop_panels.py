@@ -10,16 +10,19 @@ import json
 import logging
 import math
 import os
+import sys
+import threading
 import weakref
 from dataclasses import replace
 from pathlib import Path
 
 from codepulse.desktop import ASSETS
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFontMetricsF,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -172,12 +175,12 @@ class _Swatch(QWidget):
     #: 采样点数。10 逻辑像素的块每段折线不到 0.4 物理像素，抗锯齿后与真曲线无差。
     _SQUIRCLE_STEPS = 64
 
-    def __init__(self, colour: str, *, dot: bool = False, parent=None):
+    def __init__(self, colour: str, *, dot: bool = False, size: int = SIZE, parent=None):
         super().__init__(parent)
         self._colour = QColor(colour)
         self._dot = dot
         self._path: tuple[tuple[float, float, float], QPainterPath] | None = None
-        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setFixedSize(size, size)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         # 只画色块本身，其余像素留给卡片底色，不要系统先刷一层。
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
@@ -340,6 +343,43 @@ def _has_prompt_context_source(window) -> bool:
     ) or bool(getattr(window, "instruction_text", ""))
 
 
+def _extra_tool_definitions(window) -> tuple[dict[str, dict], set[str]]:
+    defs_by_name: dict[str, dict] = {}
+    sys_tools: set[str] = set()
+    for attr, is_skill_group in (("skill_tools", True), ("agent_tools", False), ("team_tools", False)):
+        for tool in getattr(window, attr, ()) or ():
+            definition = getattr(tool, "definition", None)
+            if not callable(definition):
+                continue
+            item = definition()
+            name = str(item.get("name", ""))
+            if not name:
+                continue
+            defs_by_name.setdefault(name, item)
+            if is_skill_group or name in {"load_skill", "install_skill", "discover_tools"}:
+                sys_tools.add(name)
+    return defs_by_name, sys_tools
+
+
+def _merge_default_tool_definitions(
+    enabled_set: frozenset[str] | None,
+    extra_defs: dict[str, dict],
+    extra_sys: set[str],
+) -> tuple[list[dict], set[str]]:
+    builtin_set = set(BUILTIN_TOOLS)
+    defs_by_name: dict[str, dict] = {}
+    for name, item in _default_tool_definition_map().items():
+        if enabled_set is not None:
+            if name == "open_preview" and "browser" not in enabled_set:
+                continue
+            if name in builtin_set and name not in enabled_set:
+                continue
+        defs_by_name[name] = item
+    for name, item in extra_defs.items():
+        defs_by_name.setdefault(name, item)
+    return list(defs_by_name.values()), set(extra_sys)
+
+
 def _resolve_tool_definitions(window) -> tuple[list[dict], set[str]]:
     """获取当前窗口有效工具定义列表与系统核心工具名集合。"""
     live_registry = getattr(window, "live_registry", None)
@@ -356,31 +396,9 @@ def _resolve_tool_definitions(window) -> tuple[list[dict], set[str]]:
         return [], set()
 
     enabled = getattr(window, "enabled_tools", None)
-    enabled_set = set(enabled) if enabled is not None else None
-    builtin_set = set(BUILTIN_TOOLS)
-    defs_by_name: dict[str, dict] = {}
-    for name, item in _default_tool_definition_map().items():
-        if enabled_set is not None:
-            if name == "open_preview" and "browser" not in enabled_set:
-                continue
-            if name in builtin_set and name not in enabled_set:
-                continue
-        defs_by_name[name] = item
-
-    sys_tools: set[str] = set()
-    for attr, is_skill_group in (("skill_tools", True), ("agent_tools", False), ("team_tools", False)):
-        for tool in getattr(window, attr, ()) or ():
-            definition = getattr(tool, "definition", None)
-            if not callable(definition):
-                continue
-            item = definition()
-            name = str(item.get("name", ""))
-            if not name:
-                continue
-            defs_by_name.setdefault(name, item)
-            if is_skill_group or name in {"load_skill", "install_skill", "discover_tools"}:
-                sys_tools.add(name)
-    return list(defs_by_name.values()), sys_tools
+    enabled_set = frozenset(enabled) if enabled is not None else None
+    extra_defs, sys_tools = _extra_tool_definitions(window)
+    return _merge_default_tool_definitions(enabled_set, extra_defs, sys_tools)
 
 
 def _select_effective_tools(
@@ -394,7 +412,7 @@ def _select_effective_tools(
     loading = os.getenv("CODEPULSE_TOOL_LOADING", "adaptive")
     if loading != "adaptive":
         return all_defs, ""
-    from codepulse.agent.tool_loading import ToolLoading
+    from codepulse.agent.contracts import ToolLoading
 
     loader = ToolLoading()
     loader.loaded.update(sys_tools)
@@ -546,20 +564,14 @@ def _effective_unit_breakdown(conversation, projected: list | None) -> tuple[int
     return text, thinking, tool, attach
 
 
-def _estimate_overhead_parts(
+def _overhead_snapshot(
     window,
     conversation=None,
     *,
     include_history_tools: bool = True,
-) -> dict[str, int]:
-    """估算当前窗口的系统提示词、指令/记忆、技能与工具定义 token 开销。
-
-    结果按状态签名缓存在窗口对象上，确保上下文环刷新维持在亚毫秒级且绝不在 GUI
-    线程扫描工作区 git 状态或对话全历史。
-    """
-    zero = {"system": 0, "instructions_memory": 0, "skills": 0, "builtin_tools": 0, "mcp_tools": 0}
+):
     if not _has_prompt_context_source(window):
-        return zero
+        return None, None
 
     live_reg = getattr(window, "live_registry", None)
     live_reg_sig = (
@@ -582,7 +594,8 @@ def _estimate_overhead_parts(
     active_names = tuple(active_sk.names()) if active_sk is not None and hasattr(active_sk, "names") else ()
 
     team_mgr = getattr(window, "team_manager", None)
-    team_count = len(team_mgr.list()) if team_mgr is not None and hasattr(team_mgr, "list") else 0
+    team_snapshots = [item.snapshot() for item in team_mgr.list()] if team_mgr is not None else None
+    team_count = len(team_snapshots) if team_snapshots is not None else -1
     extra_counts = tuple(len(getattr(window, k, ()) or ()) for k in ("skill_tools", "agent_tools", "team_tools"))
 
     providers = getattr(window, "providers", None) or ()
@@ -604,17 +617,51 @@ def _estimate_overhead_parts(
         hash(mem_text),
         catalog_sig,
         active_names,
-        team_count if team_mgr is not None else -1,
+        team_count,
         extra_counts,
         model_name,
         getattr(model_caps, "vision", None) if model_caps is not None else None,
         os.getenv("CODEPULSE_TOOL_LOADING", "adaptive"),
         history_tools,
     )
-    cached = _lru_window_cache_get(window, "_context_overhead_cache", cache_key)
-    if cached is not _LRU_MISS:
-        return dict(cached)
+    if live_reg is not None and hasattr(live_reg, "definitions"):
+        live_defs = list(live_reg.definitions())
+        live_sys = {
+            str(d.get("name", ""))
+            for d in live_defs
+            if hasattr(live_reg, "is_system_tool") and live_reg.is_system_tool(d.get("name", ""))
+        }
+        tool_source = ("live", live_defs, live_sys)
+    else:
+        extra_defs, extra_sys = _extra_tool_definitions(window)
+        tool_source = ("default", enabled_sig, extra_defs, extra_sys)
 
+    worktree_mgr = getattr(window, "worktree_manager", None)
+    if worktree_mgr is None:
+        worktree_mgr = getattr(getattr(window, "agent_tool", None), "worktree_mgr", None)
+    active_entries = ()
+    if active_sk is not None:
+        active_entries = (
+            active_sk.prompt_entries() if hasattr(active_sk, "prompt_entries") else active_sk.snapshot()
+        )
+    snapshot = {
+        "project_str": str(getattr(window, "project", "") or "."),
+        "inst_text": inst_text,
+        "cap_mode": cap_mode,
+        "mem_text": mem_text,
+        "records": records,
+        "active_entries": active_entries,
+        "team_snapshots": team_snapshots,
+        "worktree_enabled": worktree_mgr is not None,
+        "model_name": model_name,
+        "model_caps": model_caps,
+        "history_tools": history_tools,
+        "tool_source": tool_source,
+    }
+    return cache_key, snapshot
+
+
+def _compute_overhead_from_snapshot(snapshot: dict) -> dict[str, int]:
     from codepulse import __version__
     from codepulse.capability import CAPABILITY_DIRECTIVES
     from codepulse.prompt import (
@@ -628,69 +675,92 @@ def _estimate_overhead_parts(
     from codepulse.prompt.budget import CATALOG_BYTES, INSTRUCTION_BYTES, MEMORY_BYTES, bounded_text
     from codepulse.prompt.projection import project_system_prompt, render_tool_guidance
 
-    all_defs, sys_tools = _resolve_tool_definitions(window)
-    sent_defs, tool_directory = _select_effective_tools(all_defs, sys_tools, history_tools)
+    tool_source = snapshot["tool_source"]
+    if tool_source[0] == "live":
+        all_defs, sys_tools = tool_source[1], tool_source[2]
+    else:
+        _, enabled_sig, extra_defs, extra_sys = tool_source
+        all_defs, sys_tools = _merge_default_tool_definitions(enabled_sig, extra_defs, extra_sys)
+    sent_defs, tool_directory = _select_effective_tools(all_defs, sys_tools, snapshot["history_tools"])
     exposed_names = {str(d.get("name", "")) for d in sent_defs if d.get("name")}
 
-    # 1. 系统提示词（固定系统核心 + 工具边界 + 能力说明 + 运行环境 + 团队 Lead 指引）
     core_stable = project_system_prompt(build_system_prompt())
     guidance = render_tool_guidance(exposed_names)
-    caps_block = render_capabilities(exposed_names, model_capabilities=model_caps)
-    project_str = str(getattr(window, "project", "") or ".")
+    caps_block = render_capabilities(exposed_names, model_capabilities=snapshot["model_caps"])
     env_block = gather_environment(
         __version__,
-        model_name,
-        project_str,
+        snapshot["model_name"],
+        snapshot["project_str"],
         include_git=False,
     ).render()
     team_block = ""
-    if team_mgr is not None:
+    team_snapshots = snapshot["team_snapshots"]
+    if team_snapshots is not None:
         from codepulse.team.coordinator import lead_prompt
 
-        worktree_mgr = getattr(window, "worktree_manager", None)
-        if worktree_mgr is None:
-            worktree_mgr = getattr(getattr(window, "agent_tool", None), "worktree_mgr", None)
-        team_block = lead_prompt(worktree_enabled=worktree_mgr is not None)
-        teams = team_mgr.list()
-        if teams:
-            team_block += "\nCurrent teams: " + json.dumps(
-                [item.snapshot() for item in teams], ensure_ascii=False
-            )
+        team_block = lead_prompt(worktree_enabled=snapshot["worktree_enabled"])
+        if team_snapshots:
+            team_block += "\nCurrent teams: " + json.dumps(team_snapshots, ensure_ascii=False)
     system_text = "\n\n".join(part for part in (core_stable, guidance, caps_block, env_block, team_block) if part)
 
-    # 2. 项目指令与记忆（CODEPULSE.md + 档位指令 + 长期记忆索引）
+    cap_mode = snapshot["cap_mode"]
+    inst_text = snapshot["inst_text"]
     directive = CAPABILITY_DIRECTIVES.get(cap_mode, "")
     full_instructions = f"{inst_text}\n\n{directive}".strip() if directive else inst_text
     opt_mods = optional_modules(
         bounded_text(full_instructions, INSTRUCTION_BYTES, "项目指令"),
-        bounded_text(mem_text, MEMORY_BYTES, "记忆索引"),
+        bounded_text(snapshot["mem_text"], MEMORY_BYTES, "记忆索引"),
         "",
     )
     inst_mem_text = "\n\n".join(m.content for m in opt_mods if m.name != "skills_catalog" and m.content.strip())
 
-    # 3. 技能目录与激活
+    records = snapshot["records"]
     catalog_text = bounded_text(render_skills_catalog(records), CATALOG_BYTES, "Skill 清单") if records else ""
-    active_entries = ()
-    if active_sk is not None:
-        active_entries = (
-            active_sk.prompt_entries() if hasattr(active_sk, "prompt_entries") else active_sk.snapshot()
-        )
+    active_entries = snapshot["active_entries"]
     active_text = render_active_skills_block(active_entries) if active_entries else ""
     skills_text = "\n\n".join(part for part in (catalog_text, active_text) if part)
 
-    # 4 & 5. 内置工具定义 vs MCP 工具定义
     builtin_defs = [d for d in sent_defs if not str(d.get("name", "")).startswith("mcp__")]
     mcp_defs = [d for d in sent_defs if str(d.get("name", "")).startswith("mcp__")]
 
-    result = {
+    return {
         "system": _utf8_tokens(system_text),
         "instructions_memory": _utf8_tokens(inst_mem_text),
         "skills": _utf8_tokens(skills_text),
         "builtin_tools": _json_tools_tokens(builtin_defs) + _utf8_tokens(tool_directory),
         "mcp_tools": _json_tools_tokens(mcp_defs),
     }
+
+
+def _estimate_overhead_parts(
+    window,
+    conversation=None,
+    *,
+    include_history_tools: bool = True,
+) -> dict[str, int]:
+    """估算当前窗口的系统提示词、指令/记忆、技能与工具定义 token 开销。
+
+    结果按状态签名缓存在窗口对象上，确保上下文环刷新维持在亚毫秒级且绝不在 GUI
+    线程扫描工作区 git 状态或对话全历史。
+    """
+    zero = {"system": 0, "instructions_memory": 0, "skills": 0, "builtin_tools": 0, "mcp_tools": 0}
+    cache_key, snapshot = _overhead_snapshot(
+        window,
+        conversation,
+        include_history_tools=include_history_tools,
+    )
+    if cache_key is None or snapshot is None:
+        return zero
+    cached = _lru_window_cache_get(window, "_context_overhead_cache", cache_key)
+    if cached is not _LRU_MISS:
+        return dict(cached)
+    result = _compute_overhead_from_snapshot(snapshot)
     _lru_window_cache_put(window, "_context_overhead_cache", cache_key, result)
     return dict(result)
+
+
+_REAL_DEFAULT_TOOL_DEF_MAP = _default_tool_definition_map
+_REAL_ESTIMATE_OVERHEAD_PARTS = _estimate_overhead_parts
 
 
 def _allocate_largest_remainder(total: int, weights: list[int]) -> list[int]:
@@ -710,12 +780,10 @@ def _allocate_largest_remainder(total: int, weights: list[int]) -> list[int]:
     return floored
 
 
-def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tuple[str, int, str, bool]], list[tuple[str, int, str]]]:
-    """上下文窗口完整构成拆分：系统开销（提示词/指令记忆/技能/工具定义）与四类历史用量。
-
-    当存在真实 usage 锚点时，结合 `request_overhead` 锚点与转存后投影历史按最大余数法
-    分摊到实测 `used` 上下文中；重开无锚点会话时，系统开销与历史用量恰好对账相加。
-    """
+def _context_breakdown_grouped(
+    window, used: int, window_tokens: int
+) -> tuple[list[tuple[str, int, str, bool, list[tuple[str, int, str]]]], list[tuple[str, int, str]]]:
+    """上下文窗口分层构成拆分：顶层精简分组 + 可展开子明细，以及缓存复用块。"""
     conversation = getattr(window, "conversation", None)
     projected = _effective_history(window, conversation)
     text_u = thinking_u = tool_u = attach_u = 0
@@ -764,17 +832,31 @@ def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tupl
         ) = _allocate_largest_remainder(used, weights)
 
     remaining = max(0, window_tokens - used)
-    rows: list[tuple[str, int, str, bool]] = [
-        ("系统提示词", sys_t, "#7C8594", False),
-        ("项目指令与记忆", inst_t, "#D4789C", False),
-        ("技能目录与激活", skills_t, "#8AB157", False),
-        ("内置工具定义", builtin_t, "#46ACC2", False),
-        ("MCP 工具定义", mcp_t, "#D4A742", False),
-        ("对话消息", text_t, "#5B8DEF", False),
-        ("思考过程", thinking_t, "#9B7EDE", False),
-        ("工具调用与结果", tool_t, "#E69B5C", False),
-        ("附件与图片", attach_t, "#56B89A", False),
-        ("剩余空间", remaining, "", True),
+    msg_children = [
+        item
+        for item in (
+            ("对话消息", text_t, "#5B8DEF"),
+            ("思考过程", thinking_t, "#9B7EDE"),
+            ("工具调用与结果", tool_t, "#E69B5C"),
+            ("附件与图片", attach_t, "#56B89A"),
+        )
+        if item[1] > 0
+    ]
+    prompt_children = [
+        item
+        for item in (
+            ("系统提示词", sys_t, "#7C8594"),
+            ("项目指令与记忆", inst_t, "#D4789C"),
+        )
+        if item[1] > 0
+    ]
+    groups: list[tuple[str, int, str, bool, list[tuple[str, int, str]]]] = [
+        ("消息", text_t + thinking_t + tool_t + attach_t, "#3B82F6", False, msg_children),
+        ("系统提示", sys_t + inst_t, "#E8592A", False, prompt_children),
+        ("系统工具", builtin_t, "#10A37F", False, []),
+        ("技能", skills_t, "#8AB157", False, []),
+        ("MCP 工具", mcp_t, "#9B7EDE", False, []),
+        ("剩余空间", remaining, "", True, []),
     ]
 
     cache_read, incoming = _step_cache_numbers(window, used, window_tokens)
@@ -784,6 +866,13 @@ def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tupl
             ("缓存复用上下文", cache_read, "#5B8DEF"),
             ("本步新增输入", incoming, "#E69B5C"),
         ]
+    return groups, cache_rows
+
+
+def _context_breakdown(window, used: int, window_tokens: int) -> tuple[list[tuple[str, int, str, bool]], list[tuple[str, int, str]]]:
+    """上下文窗口精简分组拆分（返回顶层分类行与缓存复用行）。"""
+    groups, cache_rows = _context_breakdown_grouped(window, used, window_tokens)
+    rows = [(name, tokens, colour, is_rem) for name, tokens, colour, is_rem, _children in groups]
     return rows, cache_rows
 
 
@@ -877,7 +966,10 @@ class ContextPopup(QWidget):
         root.addLayout(self._cache_rows_box)
 
         self._row_widgets: list[QWidget] = []
+        self._sub_containers: list[QWidget] = []
         self._cache_widgets: list[QWidget] = []
+        self._expanded_groups: set[str] = set()
+        self._last_anchor: QPoint | None = None
         self._sync_ink()
         for label in (self._title, self.usage, self._fraction):
             self._selectable(label)
@@ -896,39 +988,199 @@ class ContextPopup(QWidget):
             w.setParent(None)
             w.deleteLater()
 
-    def _make_metric_row(self, name: str, tokens: int, pct: float, colour: str,
-                         *, is_remaining: bool = False, dot_round: bool = False,
-                         show_tokens: bool = True) -> QWidget:
-        row = QWidget(self)
+    def _pct_column_width(self) -> int:
+        pct_font = text_font(12, scaled=False)
+        typography.apply_font_weight(pct_font, 500)
+        pct_fm = QFontMetricsF(pct_font)
+        # 为 "100.0%" 在 Google Sans Code 等偏宽等宽/混合字体下按真实字体度量留出余量，
+        # 避免右对齐百分比末尾 `%` 被固定列宽裁掉右侧几像素。
+        return max(
+            52,
+            math.ceil(max(pct_fm.horizontalAdvance("100.0%"), pct_fm.boundingRect("100.0%").width())) + 6,
+        )
+
+    def _make_chevron(self, expanded: bool, parent: QWidget) -> QWidget:
+        from codepulse.desktop.theme.desktop_ui import draw_chevron
+
+        class _GroupChevron(QWidget):
+            def __init__(self, is_open: bool, owner: QWidget):
+                super().__init__(owner)
+                self._open = is_open
+                self.setFixedSize(12, 16)
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def set_open(self, is_open: bool) -> None:
+                self._open = is_open
+                self.update()
+
+            def paintEvent(self, _event):
+                with QPainter(self) as painter:
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    draw_chevron(
+                        painter,
+                        QPointF(self.width() / 2.0, self.height() / 2.0),
+                        size=2.6,
+                        color=theme.token_color("muted"),
+                        direction="down" if self._open else "right",
+                    )
+
+        return _GroupChevron(expanded, parent)
+
+    def _make_metric_row(
+        self,
+        name: str,
+        tokens: int,
+        pct: float,
+        colour: str,
+        *,
+        is_remaining: bool = False,
+        dot_round: bool = False,
+        show_tokens: bool = True,
+        expandable: bool = False,
+        expanded: bool = False,
+        on_toggle=None,
+        indent: int = 0,
+        compact: bool = False,
+    ) -> QWidget:
+        if expandable:
+            class _ExpandableRow(QWidget):
+                def __init__(self, parent_popup):
+                    super().__init__(parent_popup)
+                    self._press_pos = None
+                    self._on_toggle = None
+
+                def mousePressEvent(self, event):
+                    if event.button() == Qt.MouseButton.LeftButton:
+                        self._press_pos = event.globalPosition().toPoint()
+                        event.accept()
+                        return
+                    super().mousePressEvent(event)
+
+                def mouseReleaseEvent(self, event):
+                    if event.button() == Qt.MouseButton.LeftButton:
+                        start = self._press_pos
+                        self._press_pos = None
+                        if (
+                            start is not None
+                            and callable(self._on_toggle)
+                            and (event.globalPosition().toPoint() - start).manhattanLength() < 4
+                            and not any(child.hasSelectedText() for child in self.findChildren(QLabel))
+                        ):
+                            self._on_toggle()
+                        event.accept()
+                        return
+                    super().mouseReleaseEvent(event)
+
+            row = _ExpandableRow(self)
+        else:
+            row = QWidget(self)
         layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(indent, 0, 0, 0)
         layout.setSpacing(8)
 
-        swatch = _Swatch("#34343A" if (is_remaining and theme.is_dark()) else
-                         ("#E4E4E7" if is_remaining else colour),
-                         dot=dot_round, parent=row)
+        swatch_size = 8 if compact else _Swatch.SIZE
+        swatch = _Swatch(
+            "#34343A" if (is_remaining and theme.is_dark()) else ("#E4E4E7" if is_remaining else colour),
+            size=swatch_size,
+            dot=dot_round,
+            parent=row,
+        )
         layout.addWidget(swatch, 0, Qt.AlignmentFlag.AlignVCenter)
 
         ink = theme.token("ink")
+        ink_soft = theme.token("ink_soft")
         muted = theme.token("muted")
         font_css = typography.font_css()
 
+        name_colour = ink_soft if compact else ink
+        name_size = 11.5 if compact else 12.5
         lbl = QLabel(name, row)
-        lbl.setStyleSheet(f"background:transparent; border:none; color:{ink}; font-size:12.5px; font-weight:400; font-family:{font_css};")
-        layout.addWidget(self._selectable(lbl), 1)
+        lbl.setStyleSheet(
+            f"background:transparent; border:none; color:{name_colour}; font-size:{name_size}px;"
+            f" font-weight:400; font-family:{font_css};"
+        )
+        self._selectable(lbl)
+
+        chevron = None
+        if expandable:
+            name_wrap = QWidget(row)
+            name_layout = QHBoxLayout(name_wrap)
+            name_layout.setContentsMargins(0, 0, 0, 0)
+            name_layout.setSpacing(4)
+            name_layout.addWidget(lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            chevron = self._make_chevron(expanded, name_wrap)
+            name_layout.addWidget(chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+            name_layout.addStretch(1)
+            layout.addWidget(name_wrap, 1)
+            row.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            layout.addWidget(lbl, 1)
 
         if show_tokens:
+            tok_size = 11.5 if compact else 12
             tok = QLabel(_format_compact_tokens(tokens), row)
             tok.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            tok.setStyleSheet(f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:400; font-family:{font_css};")
+            tok.setStyleSheet(
+                f"background:transparent; border:none; color:{muted}; font-size:{tok_size}px;"
+                f" font-weight:400; font-family:{font_css};"
+            )
             layout.addWidget(self._selectable(tok))
 
+        pct_font = text_font(12, scaled=False)
+        typography.apply_font_weight(pct_font, 500)
         pct_lbl = QLabel(f"{pct:.1f}%", row)
-        pct_lbl.setFixedWidth(44)
+        pct_lbl.setFont(pct_font)
+        pct_lbl.setFixedWidth(self._pct_column_width())
         pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        pct_lbl.setStyleSheet(f"background:transparent; border:none; color:{ink}; font-size:12px; font-weight:500; font-family:{font_css};")
+        pct_colour = ink_soft if compact else ink
+        pct_size = 11.5 if compact else 12
+        pct_lbl.setStyleSheet(
+            f"background:transparent; border:none; color:{pct_colour}; font-size:{pct_size}px;"
+            f" font-weight:500; font-family:{font_css};"
+        )
         layout.addWidget(self._selectable(pct_lbl))
+
+        if expandable:
+            row._chevron = chevron
+            row._on_toggle = on_toggle
+
+            class _ChildClickFilter(QObject):
+                def eventFilter(self, _watched, event):
+                    etype = event.type()
+                    if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                        row._press_pos = event.globalPosition().toPoint()
+                    elif etype == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                        start = row._press_pos
+                        row._press_pos = None
+                        if (
+                            start is not None
+                            and callable(row._on_toggle)
+                            and (event.globalPosition().toPoint() - start).manhattanLength() < 4
+                            and not any(child.hasSelectedText() for child in row.findChildren(QLabel))
+                        ):
+                            row._on_toggle()
+                    return False
+
+            filt = _ChildClickFilter(row)
+            row._click_filter = filt
+            for target in row.findChildren(QWidget):
+                target.installEventFilter(filt)
         return row
+
+    def _toggle_group(self, name: str, sub_box: QWidget, chevron: QWidget | None) -> None:
+        if name in self._expanded_groups:
+            self._expanded_groups.remove(name)
+            sub_box.hide()
+            if chevron is not None and hasattr(chevron, "set_open"):
+                chevron.set_open(False)
+        else:
+            self._expanded_groups.add(name)
+            sub_box.show()
+            if chevron is not None and hasattr(chevron, "set_open"):
+                chevron.set_open(True)
+        self._relayout_after_rebuild()
+        if self._last_anchor is not None and self.isVisible():
+            self.show_at(self._last_anchor)
 
     def set_values(self, used: int, window_tokens: int, threshold: int, hit: int,
                    show_usage: bool = True, *, breakdown=None, cache_stats=None,
@@ -952,15 +1204,22 @@ class ContextPopup(QWidget):
 
         if breakdown is None:
             breakdown = [
-                ("上下文消息", used, "#2563eb", False),
-                ("剩余空间", max(0, window_tokens - used), "", True),
-            ] if used > 0 else [("剩余空间", window_tokens, "", True)]
+                ("上下文消息", used, "#2563eb", False, []),
+                ("剩余空间", max(0, window_tokens - used), "", True, []),
+            ] if used > 0 else [("剩余空间", window_tokens, "", True, [])]
 
         self._clear_box(self._rows_box, self._row_widgets)
-        visible_rows = [(name, tokens, colour, is_rem)
-                        for name, tokens, colour, is_rem in breakdown
-                        if is_rem or tokens > 0]
-        used_items = [i for i, (_, _, _, is_rem) in enumerate(visible_rows) if not is_rem]
+        self._clear_box(self._rows_box, self._sub_containers)
+        normalised = [
+            (entry[0], entry[1], entry[2], entry[3], list(entry[4]) if len(entry) > 4 else [])
+            for entry in breakdown
+        ]
+        visible_rows = [
+            (name, tokens, colour, is_rem, children)
+            for name, tokens, colour, is_rem, children in normalised
+            if is_rem or tokens > 0
+        ]
+        used_items = [i for i, (_, _, _, is_rem, _) in enumerate(visible_rows) if not is_rem]
         used_sum = sum(visible_rows[i][1] for i in used_items)
         if used <= 0:
             row_tenths = [1000 if visible_rows[i][3] else 0 for i in range(len(visible_rows))]
@@ -978,13 +1237,57 @@ class ContextPopup(QWidget):
                     row_tenths.append(next(alloc_iter))
 
         segments: list[tuple[float, QColor]] = []
-        for idx, (name, tokens, colour, is_rem) in enumerate(visible_rows):
+        for idx, (name, tokens, colour, is_rem, children) in enumerate(visible_rows):
             pct = row_tenths[idx] / 10.0
             if not is_rem and tokens > 0:
                 segments.append((tokens / window_tokens, QColor(colour)))
-            w = self._make_metric_row(name, tokens, pct, colour, is_remaining=is_rem, show_tokens=show_usage)
+            has_children = bool(children) and not is_rem
+            expanded = has_children and (name in self._expanded_groups)
+
+            sub_box = None
+            if has_children:
+                sub_box = QWidget(self)
+                sub_layout = QVBoxLayout(sub_box)
+                sub_layout.setContentsMargins(0, 0, 0, 2)
+                sub_layout.setSpacing(5)
+                child_tenths = _allocate_largest_remainder(
+                    row_tenths[idx], [c_tok for _, c_tok, _ in children]
+                )
+                for c_idx, (c_name, c_tokens, c_colour) in enumerate(children):
+                    c_row = self._make_metric_row(
+                        c_name,
+                        c_tokens,
+                        child_tenths[c_idx] / 10.0,
+                        c_colour,
+                        dot_round=True,
+                        show_tokens=show_usage,
+                        indent=14,
+                        compact=True,
+                    )
+                    sub_layout.addWidget(c_row)
+                sub_box.setVisible(expanded)
+
+            w = self._make_metric_row(
+                name,
+                tokens,
+                pct,
+                colour,
+                is_remaining=is_rem,
+                show_tokens=show_usage,
+                expandable=has_children,
+                expanded=expanded,
+            )
+            if has_children and sub_box is not None:
+                chevron = getattr(w, "_chevron", None)
+                w._on_toggle = lambda group_name=name, box=sub_box, chev=chevron: self._toggle_group(
+                    group_name, box, chev
+                )
+
             self._rows_box.addWidget(w)
             self._row_widgets.append(w)
+            if sub_box is not None:
+                self._rows_box.addWidget(sub_box)
+                self._sub_containers.append(sub_box)
         self._main_bar.set_segments(segments)
 
         self._clear_box(self._cache_rows_box, self._cache_widgets)
@@ -1007,24 +1310,19 @@ class ContextPopup(QWidget):
         self._relayout_after_rebuild()
 
     def _relayout_after_rebuild(self) -> None:
-        """重建行之后先让新行真正「可见」，再量卡片尺寸。
-
-        卡片可以在**已经可见**的状态下被刷新（钉住后再次悬停、换模型、
-        会话切回来）：这时新建的行还是"刚挂上布局、尚未 show"的控件，
-        布局量尺寸会把它们当隐藏控件跳过，`adjustSize()` 于是把卡片压回
-        只剩表头的高度——接着行才被显示出来，但卡片没再长回去，明细就整片
-        被裁掉。表现是"只有『上下文窗口』和条形图，下面几行不见了"，而且
-        上一帧更高的卡片残影还留在屏幕上。所以顺序固定成：
-        show 新行 → 激活布局 → 再 adjustSize。
-        """
+        """重建行之后先让新行真正「可见」，再量卡片尺寸。"""
         for widget in (*self._row_widgets, *self._cache_widgets):
             widget.show()
+        for sub_box in self._sub_containers:
+            for child in sub_box.findChildren(QWidget):
+                child.show()
         layout = self.layout()
         if layout is not None:
             layout.activate()
         self.adjustSize()
 
     def show_at(self, anchor: QPoint) -> None:
+        self._last_anchor = QPoint(anchor)
         self.adjustSize()
         self._sync_ink()
         window = self.parentWidget()
@@ -1032,7 +1330,7 @@ class ContextPopup(QWidget):
         y = anchor.y() - self.height() - 10
         if window is not None:
             x = max(8, min(x, window.width() - self.width() - 8))
-            y = max(8, y)
+            y = max(8, min(y, window.height() - self.height() - 8))
         self.move(x, y)
         self._tip_x = max(11, min(self.width() - 11, anchor.x() - x))
         self.update()
@@ -1095,8 +1393,9 @@ class ContextRing(QWidget):
     """Small context ring next to the model selector; hover only highlights the
     capsule, clicking opens the interactive breakdown card."""
 
-    DIAMETER = 22
-    STROKE = 2.8
+    DIAMETER = 20
+    STROKE = 2.5
+    _overhead_ready = Signal(object, object, object)
 
     def __init__(self, window, parent=None):
         super().__init__(parent)
@@ -1106,6 +1405,8 @@ class ContextRing(QWidget):
         self.threshold = compaction_threshold(DEFAULT_CONTEXT_WINDOW)
         self.hit = 0
         self._text_ref = None
+        self._overhead_job_key = None
+        self._overhead_ready.connect(self._on_overhead_ready, Qt.ConnectionType.QueuedConnection)
         #: 上一次称读数时用的那个会话对象（弱引用，不比 id，避免 id 复用误判）。
         self._conversation_ref = None
         #: 点过之后卡片被「钉住」：鼠标松开、指针移开都不收，再点一次才收。
@@ -1197,8 +1498,55 @@ class ContextRing(QWidget):
 
     def _refresh_deferred_overhead(self):
         ref = getattr(self, "_conversation_ref", None)
-        if ref is not None and ref() is self.app_window.conversation:
+        if ref is None or ref() is not self.app_window.conversation:
+            return
+        if (
+            _estimate_overhead_parts is not _REAL_ESTIMATE_OVERHEAD_PARTS
+            or _default_tool_definition_map is not _REAL_DEFAULT_TOOL_DEF_MAP
+        ):
             self.refresh()
+            return
+        conversation = self.app_window.conversation
+        cache_key, snapshot = _overhead_snapshot(
+            self.app_window,
+            conversation,
+            include_history_tools=True,
+        )
+        if (
+            cache_key is None
+            or snapshot is None
+            or _lru_window_cache_get(self.app_window, "_context_overhead_cache", cache_key) is not _LRU_MISS
+        ):
+            self.refresh()
+            return
+        if self._overhead_job_key == cache_key:
+            return
+        self._overhead_job_key = cache_key
+        conv_ref = weakref.ref(conversation)
+
+        def worker():
+            result = None
+            try:
+                result = _compute_overhead_from_snapshot(snapshot)
+            except Exception:
+                pass
+            try:
+                self._overhead_ready.emit(conv_ref, cache_key, result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=worker, name="codepulse-overhead", daemon=True).start()
+
+    def _on_overhead_ready(self, conv_ref, cache_key, result) -> None:
+        if self._overhead_job_key == cache_key:
+            self._overhead_job_key = None
+        if result is None:
+            return
+        conv = conv_ref() if conv_ref is not None else None
+        if conv is None or conv is not self.app_window.conversation:
+            return
+        _lru_window_cache_put(self.app_window, "_context_overhead_cache", cache_key, result)
+        self.refresh()
 
     def refresh(self, *, used=None, repaint=True, defer_overhead: bool = False):
         self.used, self.window_tokens, self.threshold, self.hit, deferred_pending = self._numbers(
@@ -1223,7 +1571,7 @@ class ContextRing(QWidget):
         if repaint:
             self.update()
         if deferred_pending:
-            QTimer.singleShot(0, self, self._refresh_deferred_overhead)
+            QTimer.singleShot(100, self, self._refresh_deferred_overhead)
 
     def _percent_text(self) -> str:
         if self.used <= 0 or not self.window_tokens:
@@ -1233,7 +1581,7 @@ class ContextRing(QWidget):
     def _ring_font(self):
         from codepulse.desktop.theme.desktop_typography import control_font
 
-        font = control_font(12.5)
+        font = control_font(11.5)
         font.setWeight(font.Weight.Medium)
         return font
 
@@ -1245,8 +1593,8 @@ class ContextRing(QWidget):
             return
         font = self._ring_font()
         metrics = QFontMetricsF(font, self)
-        h = 26
-        w = int(round(10 + 13 + 7 + metrics.horizontalAdvance(text) + 10))
+        h = typography.ui_px(28)
+        w = int(round(8 + 12 + 6 + metrics.horizontalAdvance(text) + 8))
         if self.width() != w or self.height() != h:
             self.setFixedSize(w, h)
 
@@ -1287,15 +1635,87 @@ class ContextRing(QWidget):
     def _is_tinted_level(self) -> bool:
         return self.ratio() >= 0.50
 
-    def _ring_geometry(self) -> tuple[QRectF, float]:
-        """圆环的绘制矩形与线宽；有百分比文字时靠左居中绘制。"""
+    def _device_y_phase(self, device_dy: float | None = None) -> float:
+        if device_dy is None:
+            win = self.window()
+            if win is not None and win is not self:
+                dpr = float(self.devicePixelRatioF() or 1.0)
+                device_dy = float(self.mapTo(win, QPoint(0, 0)).y()) * dpr
+            else:
+                device_dy = 0.0
+        phase = round((float(device_dy) % 1.0) * 16.0) / 16.0
+        return 0.0 if phase >= 1.0 or phase < 0.0 else phase
+
+    def _percent_alignment(self, text: str, dpr: float, dy_phase: float) -> tuple[float, float]:
+        """Compute exact baseline Y and ring center Y so the arc and percentage text share the same visual center."""
+        height = float(self.height())
+        font = self._ring_font()
+        cache = getattr(self, "_percent_align_cache", None)
+        if cache is None:
+            cache = {}
+            self._percent_align_cache = cache
+        key = (font.key(), round(dpr, 3), round(dy_phase, 4), text, round(height, 2))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        path = QPainterPath()
+        path.addText(0.0, 0.0, font, text)
+        pb = path.boundingRect()
+        line_centre = height / 2.0
+        if pb.isEmpty():
+            result = (line_centre, line_centre)
+            cache[key] = result
+            return result
+
+        raw_baseline = line_centre - (pb.top() + pb.bottom()) / 2.0
+        baseline_y = round(raw_baseline * dpr) / dpr if dpr > 0 else raw_baseline
+        ring_center_y = line_centre
+
+        w_px = max(16, int(math.ceil(pb.width() * dpr)) + 12)
+        h_px = max(16, int(math.ceil((height + 2.0) * dpr)))
+        probe = QImage(w_px, h_px, QImage.Format.Format_ARGB32_Premultiplied)
+        probe.setDevicePixelRatio(dpr)
+        probe.fill(0)
+        with QPainter(probe) as p:
+            p.translate(0.0, dy_phase / dpr)
+            p.setFont(font)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QPointF(2.0, baseline_y), text)
+        raw = bytes(probe.constBits())
+        stride = probe.bytesPerLine()
+        span = probe.width() * 4
+        alpha_offset = 3 if sys.byteorder == "little" else 0
+        row_alphas = [
+            max(raw[y * stride + alpha_offset : y * stride + span : 4], default=0)
+            for y in range(probe.height())
+        ]
+        peak = max(row_alphas) if row_alphas else 0
+        if peak > 0:
+            threshold = peak * 0.4
+            active = [y for y, alpha in enumerate(row_alphas) if alpha >= threshold]
+            if active:
+                text_mid_px = (active[0] + active[-1]) / 2.0 - dy_phase
+                ring_center_y = (text_mid_px + 0.5) / dpr
+
+        if len(cache) >= 64:
+            cache.clear()
+        result = (baseline_y, ring_center_y)
+        cache[key] = result
+        return result
+
+    def _ring_geometry(self, *, dy_phase: float | None = None) -> tuple[QRectF, float]:
+        """圆环的绘制矩形与线宽；有百分比文字时与文字同心居中绘制。"""
         compact = bool(self.property("composerCompact"))
         text = self._percent_text()
         if text:
-            stroke = 2.2
-            d = 13.0
-            y = (self.height() - d) / 2.0
-            return QRectF(10.0, y, d, d), stroke
+            stroke = 2.0
+            d = 12.0
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            phase = self._device_y_phase() if dy_phase is None else dy_phase
+            _, ring_center_y = self._percent_alignment(text, dpr, phase)
+            y = ring_center_y - d / 2.0
+            return QRectF(8.0, y, d, d), stroke
         stroke = 1.5 if compact else self.STROKE
         inset = 4.5 if compact else stroke / 2 + .5
         rect = QRectF(inset, inset, self.width() - 2 * inset, self.height() - 2 * inset)
@@ -1317,11 +1737,13 @@ class ContextRing(QWidget):
             hovered = self.underMouse()
             if text and hovered:
                 painter.setPen(Qt.PenStyle.NoPen)
-                # 和模型 / 权限胶囊同一档底色（`composer_hover`）：输入栏里所有
-                # 小胶囊悬停时必须是一模一样的灰，否则并排看会像两套控件。
+                # 和模型 / 权限胶囊同一档底色与同高绘制：统一用 28px 高 + inside_stroke_rect。
                 painter.setBrush(theme.token_color("composer_hover"))
-                painter.drawRoundedRect(QRectF(self.rect()), self.height() / 2.0, self.height() / 2.0)
-            rect, stroke = self._ring_geometry()
+                area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
+                painter.drawRoundedRect(area, area.height() / 2.0, area.height() / 2.0)
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            dy_phase = self._device_y_phase(painter.deviceTransform().dy()) if text else 0.0
+            rect, stroke = self._ring_geometry(dy_phase=dy_phase)
             ratio = self.ratio()
             tinted = self._is_tinted_level()
             semantic = self._colour() if tinted else theme.token_color("ink" if hovered else "muted")
@@ -1343,13 +1765,8 @@ class ContextRing(QWidget):
                 font = self._ring_font()
                 painter.setFont(font)
                 painter.setPen(semantic)
-                text_rect = QRectF(rect.right() + 7.0, 0.0, self.width() - rect.right() - 10.0, float(self.height()))
-                typography.draw_text_centred(
-                    painter,
-                    text_rect,
-                    text,
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                )
+                baseline_y, _ = self._percent_alignment(text, dpr, dy_phase)
+                painter.drawText(QPointF(rect.right() + 6.0, baseline_y), text)
 
     # ── 点击弹窗 ────────────────────────────────────────────────
     def show_popup(self):
@@ -1360,7 +1777,7 @@ class ContextRing(QWidget):
         if self.used <= 0:
             self.hide_popup()
             return
-        breakdown, cache_stats = _context_breakdown(self.app_window, self.used, self.window_tokens)
+        breakdown, cache_stats = _context_breakdown_grouped(self.app_window, self.used, self.window_tokens)
         self.popup.set_values(
             self.used, self.window_tokens, self.threshold, self.hit,
             getattr(self.app_window, "show_usage", True),
@@ -1703,7 +2120,7 @@ def _check_style() -> str:
     # 方框，只剩一个光秃秃的"✓"（未勾选时干脆什么都没有），在白面板上根本
     # 认不出是复选框。
     return (
-        "QCheckBox { color: #202124; font-size:14px; background: transparent; spacing: 7px; }"
+        f"QCheckBox {{ color: {typography.LIGHT_INK}; font-size:14px; background: transparent; spacing: 7px; }}"
         "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid #c3cbd6;"
         " border-radius: 3px; background: #ffffff; }"
         "QCheckBox::indicator:hover { border-color: @border_strong; }"
@@ -1722,7 +2139,7 @@ def _check_style() -> str:
 # 玻璃档（默认）留给主窗口里那些压在壁纸上的控件。
 LIGHT_FIELD_FILL = "#ffffff"
 LIGHT_FIELD_HOVER_BG = "#f7f7f7"
-LIGHT_FIELD_INK = "#202124"
+LIGHT_FIELD_INK = typography.LIGHT_INK
 LIGHT_FIELD_BORDER = "#dcdcdc"
 LIGHT_FIELD_BORDER_HOVER = "@border_strong"
 LIGHT_FIELD_BORDER_FOCUS = "@border"
@@ -1775,7 +2192,7 @@ def _combo_style(light: bool = False) -> str:
         )
     return (
         "QComboBox { background: rgba(255,255,255,130); border: 1px solid rgba(255,255,255,185);"
-        " border-radius: 9px; padding: 4px 10px; color: #202124; font-size:14px; min-height: 22px; }"
+        f" border-radius: 9px; padding: 4px 10px; color: {typography.LIGHT_INK}; font-size:14px; min-height: 22px; }}"
         "QComboBox:hover { background: rgba(255,255,255,175); }"
         "QComboBox::drop-down { border: none; background: transparent; width: 22px; }"
     ) + _COMBO_POPUP.format(
@@ -1798,7 +2215,7 @@ def _spin_style(light: bool = False) -> str:
         )
     return (
         "QSpinBox { background: rgba(255,255,255,130); border: 1px solid rgba(255,255,255,185);"
-        " border-radius: 9px; padding: 4px 8px; color: #202124; font-size:14px; min-height: 22px; }"
+        f" border-radius: 9px; padding: 4px 8px; color: {typography.LIGHT_INK}; font-size:14px; min-height: 22px; }}"
         "QSpinBox::up-button, QSpinBox::down-button { width: 18px; border: none; background: transparent; }"
     )
 
@@ -1969,7 +2386,12 @@ def _store_preferences(settings, preferences: Preferences, *, fields=PREFERENCE_
     if "chat_font_family" in fields:
         previous[font_version_key] = (settings.contains(font_version_key), settings.value(font_version_key, None))
     for name in fields:
-        settings.setValue(_preference_key(name), getattr(preferences, name))
+        raw_value = getattr(preferences, name)
+        if isinstance(raw_value, dict):
+            import json
+
+            raw_value = json.dumps(raw_value, ensure_ascii=False, sort_keys=True)
+        settings.setValue(_preference_key(name), raw_value)
     if "theme" in fields:
         settings.setValue(THEME_COMMIT_KEY, preferences.theme)
     if "chat_font_family" in fields:
@@ -2019,6 +2441,19 @@ def _normalise_stored(raw, current):
             return int(raw)
         except (TypeError, ValueError, OverflowError):
             return current
+    if isinstance(current, dict):
+        if isinstance(raw, dict):
+            return dict(raw)
+        if isinstance(raw, str):
+            import json
+
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                return dict(current)
+            if isinstance(parsed, dict):
+                return parsed
+        return dict(current)
     if isinstance(current, tuple):
         if isinstance(raw, str):
             return [raw]
@@ -2042,6 +2477,8 @@ def _stored_value_matches(raw, value) -> bool:
             return int(raw) == value
         except (TypeError, ValueError, OverflowError):
             return False
+    if isinstance(value, dict):
+        return _normalise_stored(raw, value) == value
     if isinstance(value, tuple):
         if isinstance(raw, str):
             raw = [raw]

@@ -445,6 +445,7 @@ def _install_ssrf_interceptor(profile):
 
 
 def _clear_shared_web_profiles():
+    discard_prewarmed_view()
     _SHARED_WEB_PROFILES.clear()
 
 
@@ -522,28 +523,50 @@ _BACKDROP_EVENTS = frozenset((
 ))
 
 
+def _qt_valid(obj) -> bool:
+    """Return True if *obj* is a non-None Qt wrapper whose C++ object still exists."""
+    if obj is None:
+        return False
+    try:
+        from shiboken6 import isValid
+    except ImportError:
+        return True
+    try:
+        return bool(isValid(obj))
+    except TypeError:
+        return True
+
+
 def _quick_widget(widget):
     """Return the first QQuickWidget descendant (QtWebEngine's render delegate), if any."""
-    if widget is None:
+    if not _qt_valid(widget):
         return None
     try:
         from PySide6.QtQuickWidgets import QQuickWidget
     except ImportError:
         return None
-    if isinstance(widget, QQuickWidget):
-        return widget
-    children = widget.findChildren(QQuickWidget)
-    return children[0] if children else None
+    try:
+        if isinstance(widget, QQuickWidget):
+            return widget
+        children = widget.findChildren(QQuickWidget)
+    except RuntimeError:
+        return None
+    for child in children:
+        if _qt_valid(child):
+            return child
+    return None
 
 
 def _apply_quick_backdrop(qqw, color):
     """Keep QtWebEngine's QQuickWidget non-opaque for Qt culling and solid at the RHI clear."""
-    if qqw.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
-        qqw.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+    if not _qt_valid(qqw):
+        return
     try:
+        if qqw.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+            qqw.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         qqw.setClearColor(color)
         quick_win = qqw.quickWindow()
-        if quick_win is not None:
+        if _qt_valid(quick_win):
             quick_win.setColor(color)
     except RuntimeError:
         pass
@@ -577,44 +600,84 @@ class _BackdropGuard(QObject):
     def _effective_color(self):
         return self._color if self._color is not None else theme.token_color('canvas')
 
+    def _on_qqw_destroyed(self, target=None):
+        if target is None or target is self._watched_qqw:
+            self._watched_qqw = None
+            self._qqw_installed = False
+
     def _attach_all(self):
+        if not _qt_valid(self._view):
+            self._watched_qqw = None
+            self._qqw_installed = False
+            return
+        if not _qt_valid(self._watched_qqw):
+            self._watched_qqw = None
+            self._qqw_installed = False
         qqw = _quick_widget(self._view)
-        if qqw is not None and qqw is not self._watched_qqw:
+        if _qt_valid(qqw) and qqw is not self._watched_qqw:
             self._watched_qqw = qqw
             self._qqw_installed = False
             self._seen_paint = False
+            try:
+                qqw.destroyed.connect(lambda _obj=None, target=qqw: self._on_qqw_destroyed(target))
+            except RuntimeError:
+                self._watched_qqw = None
         self._sync_children()
         self._sync_qqw_filter()
 
     def _sync_qqw_filter(self):
         qqw = self._watched_qqw
-        if qqw is None:
+        if not _qt_valid(qqw):
+            self._watched_qqw = None
+            self._qqw_installed = False
             return
-        need = (self._watching_paint or not self._seen_paint
-                or qqw.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent))
-        if need and not self._qqw_installed:
-            qqw.installEventFilter(self)
-            self._qqw_installed = True
-        elif not need and self._qqw_installed:
-            qqw.removeEventFilter(self)
+        try:
+            need = (self._watching_paint or not self._seen_paint
+                    or qqw.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent))
+            if need and not self._qqw_installed:
+                qqw.installEventFilter(self)
+                self._qqw_installed = True
+            elif not need and self._qqw_installed:
+                qqw.removeEventFilter(self)
+                self._qqw_installed = False
+        except RuntimeError:
+            self._watched_qqw = None
             self._qqw_installed = False
 
     def _sync_children(self):
+        if not _qt_valid(self._view):
+            return
         color = self._effective_color()
-        for child in self._view.findChildren(QWidget):
-            if child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
-                child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        try:
+            children = self._view.findChildren(QWidget)
+        except RuntimeError:
+            return
+        for child in children:
+            if not _qt_valid(child):
+                continue
+            try:
+                if child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+                    child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+            except RuntimeError:
+                continue
         qqw = _quick_widget(self._view)
-        if qqw is not None:
+        if _qt_valid(qqw):
             _apply_quick_backdrop(qqw, color)
 
     def eventFilter(self, watched, event):
+        if not _qt_valid(self._view) or not _qt_valid(watched):
+            return False
         kind = event.type()
-        if kind == QEvent.Type.Paint and watched is self._watched_qqw:
+        if kind == QEvent.Type.Paint and _qt_valid(self._watched_qqw) and watched is self._watched_qqw:
             self._seen_paint = True
             self.paint_seq += 1
-            if watched.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
-                watched.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+            try:
+                if watched.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+                    watched.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+            except RuntimeError:
+                self._watched_qqw = None
+                self._qqw_installed = False
+                return False
             if self._watching_paint:
                 cb = self._on_paint
                 if cb is not None:
@@ -682,19 +745,77 @@ def _notify_live_media_changed(widget):
         hook()
 
 
+def _set_view_scroll_raf_paused(view, paused: bool) -> bool:
+    """Pause or resume Chromium requestAnimationFrame loops during active chat scrolling."""
+    if not _qt_valid(view):
+        return False
+    prev = bool(getattr(view, "_scroll_raf_paused", False))
+    target_paused = bool(paused)
+    if prev == target_paused:
+        return prev
+    page_fn = getattr(view, "page", None)
+    page = page_fn() if callable(page_fn) else None
+    if not _qt_valid(page):
+        view._scroll_raf_paused = False
+        return False
+    view._scroll_raf_paused = target_paused
+    try:
+        url = page.url()
+        if url.isValid() and url.scheme() not in ("", "about", "file"):
+            if not target_paused and not view.isVisible():
+                return target_paused
+            page.runJavaScript(
+                f"window.__codepulseSetHostPaused && window.__codepulseSetHostPaused({str(target_paused).lower()});"
+            )
+    except Exception:
+        _LOG.debug("切换滚动期预览动画暂停状态失败", exc_info=True)
+    return target_paused
+
+
+def set_live_preview_scroll_paused(workspace, paused: bool) -> None:
+    """Temporarily pause live WebGL/HTML rAF animations in visible workspace previews while scrolling chat."""
+    if workspace is None or not _qt_valid(workspace):
+        return
+    candidates = []
+    html_page = getattr(workspace, "_html_preview_page", None)
+    if html_page is not None:
+        candidates.append(html_page)
+    for browser_page in getattr(workspace, "_browser_pages", ()) or ():
+        if browser_page is not None:
+            candidates.append(browser_page)
+    ws_visible = bool(workspace.isVisible()) if paused else True
+    for page_widget in candidates:
+        if not _qt_valid(page_widget):
+            continue
+        view = getattr(page_widget, "view", None)
+        if not _qt_valid(view):
+            continue
+        if paused:
+            if (ws_visible and page_widget.isVisible() and view.isVisible()
+                    and not getattr(page_widget, "_unloaded", False)):
+                _set_view_scroll_raf_paused(view, True)
+        elif getattr(view, "_scroll_raf_paused", False):
+            _set_view_scroll_raf_paused(view, False)
+
+
 def _set_page_lifecycle(view, *, active: bool):
     """Pause/resume QtWebEngine renderer animation ticks when a web preview is hidden."""
-    if view is None:
+    if not _qt_valid(view):
         return
     page_fn = getattr(view, 'page', None)
     page = page_fn() if callable(page_fn) else None
-    if page is None:
+    if not _qt_valid(page):
         return
+    seq = getattr(view, '_lifecycle_seq', 0) + 1
+    view._lifecycle_seq = seq
+    if not active:
+        view._scroll_raf_paused = False
+    effective_paused = (not active) or bool(getattr(view, '_scroll_raf_paused', False))
     try:
         url = page.url()
         if url.isValid() and url.scheme() not in ('', 'about', 'file'):
             page.runJavaScript(
-                f"window.__codepulseSetHostPaused && window.__codepulseSetHostPaused({str(not active).lower()});"
+                f"window.__codepulseSetHostPaused && window.__codepulseSetHostPaused({str(effective_paused).lower()});"
             )
     except Exception:
         _LOG.debug("通知预览页暂停状态失败", exc_info=True)
@@ -704,6 +825,29 @@ def _set_page_lifecycle(view, *, active: bool):
         if state_enum is None or not hasattr(page, 'setLifecycleState'):
             return
         target = state_enum.Active if active else state_enum.Frozen
+        if not active:
+            page_vis_fn = getattr(page, 'isVisible', None)
+            still_visible = view.isVisible() or (callable(page_vis_fn) and bool(page_vis_fn()))
+            if still_visible:
+                def _deferred_freeze(expected_seq=seq, target_view=view, frozen_state=target):
+                    if not _qt_valid(target_view) or getattr(target_view, '_lifecycle_seq', 0) != expected_seq:
+                        return
+                    p_fn = getattr(target_view, 'page', None)
+                    p = p_fn() if callable(p_fn) else None
+                    if not _qt_valid(p):
+                        return
+                    pv_fn = getattr(p, 'isVisible', None)
+                    if target_view.isVisible() or (callable(pv_fn) and bool(pv_fn())):
+                        return
+                    try:
+                        if p.lifecycleState() != frozen_state:
+                            p.setLifecycleState(frozen_state)
+                    except Exception:
+                        _LOG.debug("延迟冻结预览页生命周期失败", exc_info=True)
+
+                QTimer.singleShot(0, view, _deferred_freeze)
+                _notify_live_media_changed(view)
+                return
         if page.lifecycleState() != target:
             page.setLifecycleState(target)
     except Exception:
@@ -1134,15 +1278,20 @@ class _DeferredWebResize(QObject):
         self._ready_timer.start()
 
     def _qqw_frame_ready(self, qqw, target_w, target_h):
-        if qqw.width() < max(1, target_w - 2) or qqw.height() < max(1, target_h - 2):
-            return False
+        if not _qt_valid(qqw):
+            return True
         try:
+            if qqw.width() < max(1, target_w - 2) or qqw.height() < max(1, target_h - 2):
+                return False
             fb = qqw.grabFramebuffer()
         except RuntimeError:
             return True
         if fb.isNull() or fb.width() <= 0 or fb.height() <= 0:
             return False
-        dpr = qqw.devicePixelRatioF() or 1.0
+        try:
+            dpr = qqw.devicePixelRatioF() or 1.0
+        except RuntimeError:
+            return True
         min_phys_w = round(max(1, target_w - 2) * dpr)
         if fb.width() < min_phys_w - 4:
             return False
@@ -1160,7 +1309,7 @@ class _DeferredWebResize(QObject):
         qqw = _quick_widget(view)
         now = time.monotonic()
         timed_out = now >= self._ready_deadline
-        if view is None or not view.isVisible() or qqw is None:
+        if not _qt_valid(view) or not view.isVisible() or not _qt_valid(qqw):
             self._abort_hold()
             return
         target_w, target_h = self._target_size
@@ -1394,6 +1543,44 @@ class BrowserPages(QFrame):
         super().paintEvent(event)
 
 
+# 只防溢出、不碰任何盒子尺寸的保守子集：给"用绝对/固定定位排版"的页面用。
+# 这类页面里，容器高度就是字幕、标注、HUD 挂件的坐标基准；一旦把高度链改掉，
+# 元素会被整体搬家（见 `_inject_responsive_fit` 的注释）。
+_RESPONSIVE_HTML_SAFE_CSS = """
+html, body {
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    overflow-x: clip !important;
+}
+img, video, canvas {
+    max-width: 100% !important;
+    height: auto !important;
+}
+pre, pre code {
+    max-width: 100% !important;
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    overflow-x: hidden !important;
+}
+code, p, li, dd, dt, blockquote, figcaption {
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+}
+table {
+    width: 100% !important;
+    max-width: 100% !important;
+    table-layout: auto !important;
+}
+th, td, th *, td * {
+    min-width: 0 !important;
+    max-width: 100% !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    white-space: normal !important;
+}
+"""
+
 _RESPONSIVE_HTML_FIT_CSS = """
 html, body {
     max-width: 100% !important;
@@ -1491,15 +1678,43 @@ def _inject_responsive_fit(page):
             || bodyStyle.overflowY === 'hidden';
         if (hasViewportCanvas || (canvases.length > 0 && lockedViewport)) return;
 
+        const svgs = Array.from(document.querySelectorAll('svg[viewBox]'));
+        // 页面自己锁死视口、媒体又已经占满屏幕时，布局归页面作者管。此时再注入
+        // `height:100% !important` 会顶掉页面写的固定高度（例如 svg{{height:70vh}}），
+        // 父容器跟着长高，绝对定位的字幕/标注就被推到另一处——同一页面换个面板
+        // 宽度，字幕就落在完全不同的地方（2026-12-06 反馈：760/1280/420 三个宽度
+        // 下位移 +324 / +1259 / -33 px）。这类页面一律不注入，与 canvas 画面页同待遇。
+        const viewportArea = w * h;
+        const ownsLayout = lockedViewport && svgs.some((el) => {{
+            const r = el.getBoundingClientRect();
+            return r.width * r.height >= viewportArea * 0.55;
+        }});
+        if (ownsLayout) return;
+
+        // 第二道闸：锁了视口、又用绝对/固定定位排版的页面（字幕、标注、HUD 挂件
+        // 都挂在画面容器上），坐标基准就是容器盒子。这类页面只注入防溢出 CSS，
+        // 不碰高度链、不给 SVG 顶 100%——否则元素会被整体搬家。
+        const hasPositionedLayout = () => {{
+            const nodes = body.querySelectorAll('*');
+            const limit = Math.min(nodes.length, 1500);
+            for (let i = 0; i < limit; i += 1) {{
+                const el = nodes[i];
+                if (el.closest('svg')) continue;
+                const pos = getComputedStyle(el).position;
+                if (pos === 'absolute' || pos === 'fixed') return true;
+            }}
+            return false;
+        }};
+        const positionedLayout = lockedViewport && hasPositionedLayout();
+
         // 画面页 vs 文章页：正文少于一句半话的页面，那张 SVG 就是整页内容，
         // 该铺满视口；有实质正文的页面里，插图继续按宽高比缩放。
         const textLength = (body.innerText || '').replace(/\\s+/g, '').length;
-        const svgs = Array.from(document.querySelectorAll('svg[viewBox]'));
         for (const el of document.querySelectorAll('.' + MEDIA)) el.classList.remove(MEDIA);
         for (const el of document.querySelectorAll('.' + CHAIN)) el.classList.remove(CHAIN);
         html.classList.remove(PAGE);
         let target = null;
-        if (textLength < 240 && svgs.length) {{
+        if (!positionedLayout && textLength < 240 && svgs.length) {{
             let best = 0;
             for (const el of svgs) {{
                 const r = el.getBoundingClientRect();
@@ -1526,7 +1741,9 @@ def _inject_responsive_fit(page):
             style.id = 'codepulse-responsive-fit';
             (document.head || html).appendChild(style);
         }}
-        style.textContent = {json.dumps(_RESPONSIVE_HTML_FIT_CSS)};
+        style.textContent = positionedLayout
+            ? {json.dumps(_RESPONSIVE_HTML_SAFE_CSS)}
+            : {json.dumps(_RESPONSIVE_HTML_FIT_CSS)};
     }})();
     """
     try:
@@ -1645,6 +1862,8 @@ class HtmlPreview(QWidget):
         self.path = None
         self._requested = QUrl()
         self._unloaded = False
+        self._load_failed = False
+        self._render_crash = None
         self._zoom = None
         self._wheel_guest = None
         self._loading_cover = LiveResizeFrame(self)
@@ -1713,6 +1932,7 @@ class HtmlPreview(QWidget):
         view.setZoomFactor(1.0)
         # 必须先撤掉委托的不透明声明并锁定清屏底色，否则父控件铺底或 RHI 重建会漏出桌面。
         release_opaque_backdrop(view, theme.token_color('canvas'))
+        page.renderProcessTerminated.connect(self._on_render_process_terminated)
         view.loadFinished.connect(self._load_finished)
         view.installEventFilter(self)
         self._zoom = _PinnedWebZoom(view, self)
@@ -1752,17 +1972,38 @@ class HtmlPreview(QWidget):
             return self._zoom.reset()
         return _set_web_zoom(self.view, 1.0)
 
-    def load(self, path):
+    def _on_render_process_terminated(self, status, exit_code):
+        _LOG.warning(
+            "HtmlPreview 渲染进程退出: status=%s exit_code=%s path=%s url=%s",
+            status, exit_code, self.path, self._requested.toString(),
+        )
+        self._load_failed = True
+        self._render_crash = (status, exit_code)
+        if not self._unloaded and self.path is not None and self.isVisible():
+            self._message(self._format_render_error())
+
+    def _format_render_error(self) -> str:
+        crash = getattr(self, '_render_crash', None)
+        if crash is not None:
+            _status, code = crash
+            return (
+                f'无法渲染此页面（渲染进程异常退出，退出码 {code}）：{self.path}\n'
+                '可点右上角「⋯ → 代码」查看源码。'
+            )
+        return f'无法渲染此页面：{self.path}\n可点右上角「⋯ → 代码」查看源码。'
+
+    def load(self, path, *, force_reload=False):
         """把文件交给 Chromium；同一视图复用，切文件只是换地址。"""
         target_path = Path(path)
         prev_path = self.path
         was_unloaded = self._unloaded
+        was_failed = getattr(self, '_load_failed', False)
         self.path = target_path
         self._unloaded = False
         view = self._ensure_view()
         if view is None:
             return False
-        if (not was_unloaded and prev_path == target_path
+        if (not force_reload and not was_unloaded and not was_failed and prev_path == target_path
                 and self._requested.isValid() and view.url() == self._requested):
             self.hint.hide()
             self._sync_view_geometry()
@@ -1771,6 +2012,8 @@ class HtmlPreview(QWidget):
             self._sync_backdrop()
             _notify_live_media_changed(self)
             return True
+        self._load_failed = False
+        self._render_crash = None
         if was_unloaded or prev_path != target_path:
             # Shared QWebEngineProfile caches per-origin zoom across local previews;
             # reset to 100% when opening or switching files so prior Ctrl+wheel zooms do not stick.
@@ -1778,22 +2021,27 @@ class HtmlPreview(QWidget):
                 self._zoom.reset()
             else:
                 view.setZoomFactor(1.0)
-        if (not was_unloaded and prev_path is not None and prev_path != target_path
-                and view.isVisible()):
-            # 切换不同 HTML 文件时先用画布底色盖住上一页，防止新页提交首帧前闪出旧页面。
-            self._show_loading_cover()
-        else:
-            self._hide_loading_cover()
         self._requested = self.page_url(self.path, root=getattr(self, 'root', None))
+        needs_cover = view.url() != self._requested
         # 静态服务起不来时才走 file://：这类页面不给脚本执行权，避免它读本机
         # 其它文件再拼进 `<img src=https://…>` 外发。纯 HTML/CSS 照旧可见。
         apply_page_security(view.page(), javascript=javascript_allowed_for(self._requested))
         self.hint.hide()
         self._sync_view_geometry()
         view.show()
+        if needs_cover:
+            self._show_loading_cover()
+        else:
+            self._hide_loading_cover()
         _set_page_lifecycle(view, active=True)
         self._sync_backdrop()
-        view.setUrl(self._requested)
+        self._navigating = True
+        try:
+            view.setUrl(self._requested)
+        finally:
+            self._navigating = False
+        if needs_cover and not self.isHidden():
+            self._show_loading_cover()
         _notify_live_media_changed(self)
         return True
 
@@ -1802,6 +2050,8 @@ class HtmlPreview(QWidget):
         if self.path is None:
             return False
         self._unloaded = False
+        self._load_failed = False
+        self._render_crash = None
         view = self._ensure_view()
         if view is None:
             return False
@@ -1810,16 +2060,23 @@ class HtmlPreview(QWidget):
         self.hint.hide()
         self._sync_view_geometry()
         view.show()
+        self._show_loading_cover()
         _set_page_lifecycle(view, active=True)
         self._sync_backdrop()
-        if view.url() == self._requested:
-            try:
-                from PySide6.QtWebEngineCore import QWebEnginePage
-                view.page().triggerAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
-            except Exception:
-                view.reload()
-        else:
-            view.setUrl(self._requested)
+        self._navigating = True
+        try:
+            if view.url() == self._requested:
+                try:
+                    from PySide6.QtWebEngineCore import QWebEnginePage
+                    view.page().triggerAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
+                except Exception:
+                    view.reload()
+            else:
+                view.setUrl(self._requested)
+        finally:
+            self._navigating = False
+        if not self.isHidden():
+            self._show_loading_cover()
         _notify_live_media_changed(self)
         return True
 
@@ -1861,6 +2118,7 @@ class HtmlPreview(QWidget):
         if self.view is not None:
             self.view.stop()
             if freeze or not self.isVisible():
+                self.view.hide()
                 _set_page_lifecycle(self.view, active=False)
 
     def unload(self):
@@ -1879,6 +2137,7 @@ class HtmlPreview(QWidget):
                 _LOG.debug("清理预览浏览器历史链接失败", exc_info=True)
             if self.view.url() != QUrl('about:blank'):
                 self.view.setUrl(QUrl('about:blank'))
+            self.view.hide()
             _set_page_lifecycle(self.view, active=False)
         self._sync_backdrop()
         _notify_live_media_changed(self)
@@ -1917,11 +2176,14 @@ class HtmlPreview(QWidget):
         self._sync_backdrop()
 
     def hideEvent(self, event):
+        if getattr(self, '_navigating', False):
+            super().hideEvent(event)
+            return
         self._web_resize.cancel()
         self._hide_loading_cover()
+        super().hideEvent(event)
         if self.view is not None:
             _set_page_lifecycle(self.view, active=False)
-        super().hideEvent(event)
 
     def begin_live_resize(self):
         """分隔条拖动开始：把 Chromium 冻成一张位图并暂停每帧 RHI 纹理重建。"""
@@ -1984,6 +2246,8 @@ class HtmlPreview(QWidget):
 
     def _load_finished(self, ok):
         if ok:
+            self._load_failed = False
+            self._render_crash = None
             if (self.view is not None and not getattr(self, '_unloaded', False)
                     and self.view.url().toString() != 'about:blank'):
                 # 渲染委托是在加载过程中才建出来的，滚轮事件直接落在它上面。
@@ -1996,7 +2260,7 @@ class HtmlPreview(QWidget):
                 if self._zoom is not None:
                     self._zoom.sync()
                 if self._loading_cover.isVisible():
-                    QTimer.singleShot(16, self, self._hide_loading_cover)
+                    QTimer.singleShot(32, self, self._hide_loading_cover)
             return
         if self.view is None or not self.isVisible():
             self._hide_loading_cover()
@@ -2005,7 +2269,8 @@ class HtmlPreview(QWidget):
         # 或者新页面正在加载，都不是"渲染失败"，别弹假的错误。
         if self.view.url() != self._requested or self.view.page().isLoading():
             return
-        self._message(f'无法渲染此页面：{self.path}\n可切到「代码」查看源码。')
+        self._load_failed = True
+        self._message(self._format_render_error())
 
 
 class _BrowserUrlCapsule(QFrame):
@@ -2198,9 +2463,9 @@ class WorkspaceBrowser(QWidget):
         self._web_resize.cancel()
         if self._preview_request is not None:
             self._cancel_preview('preview_not_visible', '右侧浏览器已被收起或切换，请回到浏览器标签查看。')
+        super().hideEvent(event)
         if self.view is not None:
             _set_page_lifecycle(self.view, active=False)
-        super().hideEvent(event)
 
     def eventFilter(self, watched, event):
         if watched is self.pages and event.type() == QEvent.Type.Resize:
@@ -2283,6 +2548,7 @@ class WorkspaceBrowser(QWidget):
         self.view.loadStarted.connect(self._load_started)
         self.view.loadProgress.connect(self.progress.setValue)
         self.view.loadFinished.connect(self._load_finished)
+        self.view.page().renderProcessTerminated.connect(self._on_render_process_terminated)
         self.view.page().loadingChanged.connect(self._preview_loading_changed)
         self._zoom = _PinnedWebZoom(self.view, self)
         self.pages.addWidget(self.view)
@@ -2488,6 +2754,22 @@ class WorkspaceBrowser(QWidget):
         self.progress.show()
         self.progress.raise_()
 
+    def _on_render_process_terminated(self, status, exit_code):
+        _LOG.warning(
+            "WorkspaceBrowser 渲染进程退出: status=%s exit_code=%s url=%s",
+            status, exit_code, self.url.text(),
+        )
+        self._loading = False
+        self._load_failed = True
+        self.progress.hide()
+        if self._preview_request is not None:
+            self._cancel_preview('preview_load_failed', f'浏览器渲染进程异常退出（退出码 {exit_code}）。')
+        if self.view is not None and not self.isHidden():
+            self.hint.setText(f'浏览器渲染进程异常退出（退出码 {exit_code}）\n请点击重试或检查网络/地址')
+            self.hint.show()
+            self.retry.show()
+            self.pages.setCurrentWidget(self.empty)
+
     def _load_finished(self, ok):
         self._loading = False
         self.progress.hide()
@@ -2594,5 +2876,6 @@ class WorkspaceBrowser(QWidget):
         if self.view is not None:
             self.view.stop()
             self.view.setUrl(QUrl('about:blank'))
+            self.view.hide()
             _set_page_lifecycle(self.view, active=False)
         discard_prewarmed_view()

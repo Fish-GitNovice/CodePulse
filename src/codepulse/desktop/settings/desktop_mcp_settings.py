@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from pathlib import Path
 import threading
 
@@ -333,13 +334,13 @@ class McpAddForm(QFrame):
                                                self.endpoint.text(), self.kv.toPlainText())
             upsert_mcp_server(self.section.app_window.project, name, definition,
                               user_config=self.section.user_config, layer="user")
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             return self._fail(str(exc))
         self.clear()
-        self.section._probe_results.pop(name, None)
+        self.section._clear_probe_state(name)
         clear_mcp_summary(self.section.app_window, name)
         self.section.refresh()
-        self.section.notify("已添加到全局配置 · 所有项目下一条消息生效")
+        self.section.notify("保存成功 · 已添加到全局配置，所有项目下一条消息生效")
 
     def clear(self):
         self.name.clear()
@@ -357,6 +358,7 @@ class _ProbeBridge(QObject):
     """Marshal background MCP probe results back onto the GUI thread."""
 
     finished = Signal(str, bool, str, str)
+    finished_gen = Signal(str, int, bool, str, str)
 
 
 class McpToolsSection:
@@ -380,10 +382,17 @@ class McpToolsSection:
         self._insert_at: int | None = None
         self._expanded_names: set[str] = set()
         self._probing: set[str] = set()
+        self._probe_generations: dict[str, int] = {}
         self._probe_results: dict[str, tuple[bool, str, str]] = {}
         self._probe_bridge = _ProbeBridge(page_layout)
         self._probe_bridge.finished.connect(self._on_probe_finished)
+        self._probe_bridge.finished_gen.connect(self._on_probe_finished_gen)
         self.add_form: McpAddForm | None = None
+
+    def _clear_probe_state(self, name: str) -> None:
+        self._probing.discard(name)
+        self._probe_results.pop(name, None)
+        self._probe_generations[name] = self._probe_generations.get(name, 0) + 1
 
     @property
     def user_config(self):
@@ -517,7 +526,7 @@ class McpToolsSection:
         if not removed:
             self.notify(f"保存失败 · 无法移除 {row['name']}（配置文件可能已被外部改动）")
             return
-        self._probe_results.pop(row["name"], None)
+        self._clear_probe_state(row["name"])
         clear_mcp_summary(self.app_window, row["name"])
         self.refresh()
         self.notify(f"保存成功 · 已移除 {row['name']}，下一条消息生效")
@@ -530,7 +539,7 @@ class McpToolsSection:
             self.notify(f"保存失败 · 无法{'启用' if enabled else '停用'} {row['name']}"
                         "（配置文件可能已被外部改动）")
             return
-        self._probe_results.pop(row["name"], None)
+        self._clear_probe_state(row["name"])
         clear_mcp_summary(self.app_window, row["name"])
         self.refresh()
         self.notify(f"保存成功 · 已{'启用' if enabled else '停用'} {row['name']}，下一条消息生效")
@@ -550,29 +559,50 @@ class McpToolsSection:
         if name in self._probing:
             return
         self._probing.add(name)
+        gen = self._probe_generations.get(name, 0) + 1
+        self._probe_generations[name] = gen
         item = self._find_server_row(name)
         if item is not None:
             item.set_expanded(True)
             item.set_probe_pending(True)
         config = row["config"]
         project = self.app_window.project
+        trust_path = getattr(self.app_window, "mcp_trust_path", None)
         bridge = self._probe_bridge
 
         def worker():
             from shiboken6 import isValid
 
             try:
-                ok, badge_summary, detail = asyncio.run(probe_mcp_server(config, project))
+                try:
+                    params = inspect.signature(probe_mcp_server).parameters.values()
+                    supports_trust_path = any(
+                        p.name == "trust_path" or p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in params
+                    )
+                except (TypeError, ValueError):
+                    supports_trust_path = False
+                coro = (
+                    probe_mcp_server(config, project, trust_path=trust_path)
+                    if supports_trust_path
+                    else probe_mcp_server(config, project)
+                )
+                ok, badge_summary, detail = asyncio.run(coro)
             except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}"
                 ok, badge_summary, detail = False, f"连接失败 · {reason}", f"{name} 验证失败：{reason}"
             try:
                 if isValid(bridge):
-                    bridge.finished.emit(name, ok, badge_summary, detail)
+                    bridge.finished_gen.emit(name, gen, ok, badge_summary, detail)
             except RuntimeError:
                 pass  # 设置窗口在后台探测期间被关闭销毁
 
         threading.Thread(target=worker, name=f"mcp-test-{name}", daemon=True).start()
+
+    def _on_probe_finished_gen(self, name: str, gen: int, ok: bool, badge_summary: str, detail: str) -> None:
+        if gen != self._probe_generations.get(name):
+            return
+        self._on_probe_finished(name, ok, badge_summary, detail)
 
     def _on_probe_finished(self, name: str, ok: bool, badge_summary: str, detail: str) -> None:
         self._probing.discard(name)
@@ -584,4 +614,4 @@ class McpToolsSection:
         summary_map[name] = badge_summary
         self.app_window.mcp_summary = list(summary_map.items())
         item.set_probe_result(ok, badge_summary, detail)
-        self.notify(detail)
+        self.notify(f"保存成功 · {detail}" if ok else f"连接校验 · {detail}")

@@ -16,7 +16,7 @@ from codepulse.stream_markdown import fence_tail, stable_cut, UTF8Stream
 from codepulse.stream.adapt import adapt
 from codepulse.render.batcher import FrameBatcher
 from codepulse.render.typewriter import advance
-from codepulse.desktop.theme.desktop_typography import BODY_SIZE, chat_line_height
+from codepulse.desktop.theme.desktop_typography import BODY_SIZE, chat_line_height, list_indent_width
 from codepulse.desktop.desktop_tools import tool_display, tool_summary
 
 
@@ -289,12 +289,14 @@ class ReasoningMarkdown:
     def __init__(self, browser, font, ink):
         self.body, self.font, self.ink = browser, font, ink
         self.source = ''
+        self._streaming = False
         self.renderer = MarkdownStream(self)
         self._md_start = self._md_end = 0
         self._md_pending = False
         self.font_size = font.pixelSize()
         browser.setFont(font)
         browser.document().setDefaultFont(font)
+        browser.document().setIndentWidth(list_indent_width(self.font_size))
 
     def set_font(self, font):
         if self.font == font:
@@ -302,11 +304,12 @@ class ReasoningMarkdown:
         self.font, self.font_size = font, font.pixelSize()
         self.body.setFont(font)
         self.body.document().setDefaultFont(font)
+        self.body.document().setIndentWidth(list_indent_width(self.font_size))
         # Appearance changes are rare; rebuild once so already frozen Markdown
         # and future stream fragments use the same font and line metrics.
         self.body.clear()
         self.renderer = MarkdownStream(self)
-        self.renderer.render(self.source, done=True)
+        self.renderer.render(self.source, done=not self._streaming, live=self._streaming)
 
     def set_ink(self, ink):
         self.ink = ink
@@ -329,7 +332,25 @@ class ReasoningMarkdown:
 
     @staticmethod
     def _with_hard_breaks(text):
-        return text.replace('\n', '  \n')
+        from codepulse.stream_markdown import _STYLE_FENCE, _fence_closer
+
+        out = []
+        fence_marker = None
+        for line in text.split('\n'):
+            if fence_marker is not None:
+                out.append(line)
+                if _fence_closer(fence_marker[0], len(fence_marker)).fullmatch(line):
+                    fence_marker = None
+                continue
+            opener = _STYLE_FENCE.match(line)
+            if opener is not None:
+                marker = opener.group(1)
+                if marker[0] == '~' or '`' not in line[opener.end():]:
+                    fence_marker = marker
+                    out.append(line)
+                    continue
+            out.append(line.rstrip() + '  ' if line.strip() else line)
+        return '\n'.join(out)
 
     def _plain_stream_format(self, *, code=False):
         style = QTextCharFormat()
@@ -343,12 +364,15 @@ class ReasoningMarkdown:
         # 对两种宿主都传这个关键字，漏收就是整帧渲染抛 TypeError、正文再也画不出来。
         document = QTextDocument()
         document.setDefaultFont(self.font)
+        document.setIndentWidth(list_indent_width(self.font_size))
         document.setMarkdown(source, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
                              | QTextDocument.MarkdownFeature.MarkdownNoHTML)
         cursor = QTextCursor(document)
         cursor.select(QTextCursor.SelectionType.Document)
         style = QTextCharFormat()
         style.setFontFamilies(self.font.families())
+        style.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+        style.clearProperty(QTextFormat.Property.FontPointSize)
         style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
         style.setFontStyleName(self.font.styleName())
         style.setFontLetterSpacingType(self.font.letterSpacingType())
@@ -358,10 +382,14 @@ class ReasoningMarkdown:
         style.setFontWeight(400)
         style.setForeground(self.ink)
         cursor.mergeCharFormat(style)
+        from codepulse.public_http import is_safe_markdown_href
+
         block = document.firstBlock()
+        unsafe_images = []
         while block.isValid():
             layout = block.blockFormat()
             layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+            layout.setNonBreakableLines(False)
             layout.setTopMargin(0)
             layout.setBottomMargin(4)
             layout.setLineHeight(chat_line_height(self.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
@@ -374,8 +402,8 @@ class ReasoningMarkdown:
                 frag = it.fragment()
                 if frag.isValid():
                     fmt = frag.charFormat()
-                    href = (fmt.anchorHref() or "").strip().lower()
-                    if href.startswith(("javascript:", "vbscript:", "data:")):
+                    href = fmt.anchorHref()
+                    if href and not is_safe_markdown_href(href):
                         clean_fmt = QTextCharFormat(fmt)
                         clean_fmt.setAnchor(False)
                         clean_fmt.setAnchorHref("")
@@ -383,8 +411,14 @@ class ReasoningMarkdown:
                         link_cursor.setPosition(frag.position())
                         link_cursor.setPosition(frag.position() + frag.length(), QTextCursor.MoveMode.KeepAnchor)
                         link_cursor.setCharFormat(clean_fmt)
+                    if fmt.isImageFormat():
+                        unsafe_images.append((frag.position(), frag.length()))
                 it += 1
             block = block.next()
+        for position, length in reversed(unsafe_images):
+            cursor.setPosition(position)
+            cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
         cursor.select(QTextCursor.SelectionType.Document)
         fragment = cursor.selection()
         first = document.firstBlock()
@@ -394,6 +428,7 @@ class ReasoningMarkdown:
         pass  # Reasoning stays muted; executable examples belong in the answer.
 
     def append(self, text='', *, done=False, live=True):
+        self._streaming = bool(live and not done)
         self.source += text
         cursor = QTextCursor(self.body.document())
         cursor.beginEditBlock()

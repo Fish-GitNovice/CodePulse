@@ -14,7 +14,7 @@ import asyncio
 from contextvars import ContextVar
 from pathlib import Path
 
-from codepulse.command import AgentSummary, Command, Kind, Registry, TaskSummary, parse, register_builtins
+from codepulse.command import AgentSummary, Command, Kind, Registry, TaskSummary, dispatch, register_builtins
 from codepulse.config import load_mcp_servers
 from codepulse.provider_catalog import model_display_name
 
@@ -317,26 +317,6 @@ def configured_mcp_servers(project: Path) -> list[tuple[str, str, str]]:
             target = config.url
         rows.append((config.name, config.type, target))
     return rows
-
-
-async def dispatch(text: str, registry: Registry, ui: DesktopCommandUI) -> bool:
-    """Run one slash command; returns False when the text is not a command."""
-    name, arguments, slash = parse(text)
-    if not slash:
-        return False
-    command = registry.lookup(name or ("help" if not arguments else ""))
-    if command is None:
-        ui.error(f"未知命令：/{name}。输入 /help 查看可用命令。")
-    elif arguments and not command.accepts_arguments:
-        ui.error(f"/{command.name} 不接受参数；输入 /help 查看可用命令。")
-    elif command.execution_kind(arguments) != Kind.LOCAL and not ui.idle():
-        ui.error("请等待当前任务完成。")
-    else:
-        try:
-            await command.handler(ui, arguments)
-        except Exception as exc:  # 命令失败只提示，不影响对话
-            ui.error(f"命令 /{command.name} 执行失败：{exc}")
-    return True
 
 
 def run_command(text: str, registry: Registry, ui: DesktopCommandUI) -> None:

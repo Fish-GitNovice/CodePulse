@@ -46,6 +46,9 @@ class ModelRuntimeController:
         if index is None:
             index = next((i for i, item in enumerate(host.providers) if item.model == model), None)
         if index is None or index == host.provider_index:
+            if not host.busy:
+                host._provider_sync_pending = False
+                self.sync_provider_runtime(close_popup=False, refresh_ring=refresh_ring)
             return False
         host.provider_index = index
         with QSignalBlocker(host.provider_menu):
@@ -65,10 +68,28 @@ class ModelRuntimeController:
                 and host._settings.value("preferences/provider_key", "") != model_key(host.providers[index])):
             host._provider_changed(index)
 
+    def requested_level_for(self, config) -> str:
+        """Return the saved reasoning level for *config*, falling back to legacy single-level prefs."""
+        host = self.host
+        prefs = getattr(host, "preferences", None)
+        if prefs is None or config is None:
+            return ""
+        levels = getattr(prefs, "reasoning_levels", None) or {}
+        key = model_key(config)
+        if key in levels:
+            return str(levels[key] or "")
+        if not levels:
+            providers = getattr(host, "providers", ()) or ()
+            if providers:
+                active = providers[min(max(host.provider_index, 0), len(providers) - 1)]
+                if active is config or model_key(active) == key:
+                    return str(getattr(prefs, "reasoning_level", "") or "")
+        return ""
+
     def effective_provider_config(self, config):
         from codepulse.reasoning import with_reasoning_level
 
-        return with_reasoning_level(config, getattr(self.host.preferences, "reasoning_level", ""))
+        return with_reasoning_level(config, self.requested_level_for(config))
 
     def sync_reasoning_picker(self, close_popup: bool = True) -> None:
         from codepulse.reasoning import effective_reasoning_level, reasoning_options, reasoning_title
@@ -81,9 +102,12 @@ class ModelRuntimeController:
             host.provider_menu.popup.close()
         config = host.providers[min(max(host.provider_index, 0), len(host.providers) - 1)]
         options = reasoning_options(config)
-        requested = getattr(host.preferences, "reasoning_level", "")
-        level = effective_reasoning_level(config, requested)
+        requested = self.requested_level_for(config)
         disabled = getattr(config, "thinking", None) is False
+        prefs = getattr(host, "preferences", None)
+        if prefs is not None and not disabled:
+            prefs.reasoning_level = requested
+        level = effective_reasoning_level(config, requested)
         downgraded = bool(requested) and bool(options) and requested not in dict(options)
         with QSignalBlocker(selector):
             selector.clear()
@@ -93,14 +117,14 @@ class ModelRuntimeController:
                 selector.setCurrentIndex(next(i for i, item in enumerate(options) if item[0] == level))
             else:
                 selector._current = -1
-                selector.setText("Off" if disabled else "Default" if options else "Not supported")
+                selector.setText("Off" if disabled else "")
             selector.setEnabled(bool(options) and not disabled)
             if disabled:
                 tooltip = "思考已关闭"
             elif downgraded:
                 tooltip = (
                     f"当前模型不支持 {reasoning_title(config, requested) or requested}，"
-                    f"已回退：{reasoning_title(config, level) or 'Default'}"
+                    f"已回退：{reasoning_title(config, level) or '默认'}"
                 )
             elif not options:
                 tooltip = "不支持推理调节"
@@ -119,7 +143,10 @@ class ModelRuntimeController:
         from codepulse.reasoning import reasoning_title
 
         level = host.reasoning_menu.itemData(index)
-        self.persist_preferences(reasoning_level=level)
+        active = host.providers[host.provider_index]
+        levels = dict(getattr(host.preferences, "reasoning_levels", None) or {})
+        levels[model_key(active)] = level
+        self.persist_preferences(reasoning_level=level, reasoning_levels=levels)
         if host.busy:
             host._provider_sync_pending = True
             title = reasoning_title(host.providers[host.provider_index], level)
@@ -372,6 +399,9 @@ class ModelRuntimeController:
         )
         host.preferences.provider_index = model_index(host.providers, host.preferences)
         host.provider_index = host.preferences.provider_index
+        if host.providers and host.preferences.reasoning_level and not host.preferences.reasoning_levels:
+            active = host.providers[host.provider_index]
+            host.preferences.reasoning_levels = {model_key(active): host.preferences.reasoning_level}
         host.context_window = host._provider_window()
         host.enabled_tools = set(host.preferences.enabled_tools)
         host.max_iterations = MAX_ITERATIONS
@@ -380,7 +410,6 @@ class ModelRuntimeController:
         host.show_thinking = host.preferences.show_thinking
         host.stream_animation = host.preferences.stream_animation
         host.capability_mode = host.preferences.capability_mode
-        host._apply_pulse_speed()
         if host._model_config_watch is not None:
             host._model_config_watch.reset()
 

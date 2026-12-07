@@ -757,7 +757,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
     def _update_fonts(self):
         if self._fonts_ready:
             return
-        families = tuple(dict.fromkeys(('Google Sans Code', 'Segoe UI', 'Microsoft YaHei UI', *UI_FONT_STACK)))
+        families = tuple(dict.fromkeys((UI_FONT_STACK[0], 'Segoe UI', 'Microsoft YaHei UI', *UI_FONT_STACK)))
         # Keep the change list locked to the diff pane's fixed IDE density
         # (WorkspaceCode sets ABSOLUTE_TEXT in diff mode), so larger chat font
         # settings do not make filenames tower over the 12px diff code beside them.

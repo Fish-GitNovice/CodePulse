@@ -797,9 +797,10 @@ class HelpDialog(GlassDialog):
             bar.shortcuts()
 
     def copy_diagnostics(self):
+        from codepulse.glass.editors import set_clipboard_text
         settings = getattr(self.window_ref, "_settings", None)
         target = settings.fileName() if settings is not None else str(self.store_root())
-        QApplication.clipboard().setText(f"CodePulse {__version__}\n平台：{sys_platform()}\n数据目录：{target}")
+        set_clipboard_text(f"CodePulse {__version__}\n平台：{sys_platform()}\n数据目录：{target}")
         status = getattr(self.window_ref, "_set_status", None)
         if callable(status):
             status("诊断信息已复制到剪贴板", timeout_ms=2400)

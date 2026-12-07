@@ -169,7 +169,7 @@ class EditCode(NumberedCode):
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.document().setDocumentMargin(0)
-        install_reveal_scrollbars(self, width=12, handle_width=7)
+        install_reveal_scrollbars(self, width=12, handle_width=7, always_visible_vertical=True)
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
 
     def paintEvent(self, event):
@@ -284,7 +284,7 @@ class EditCode(NumberedCode):
                 walker = walker.previous()
             target = min(280, math.ceil(tail) + 1) if tail > margin * 2 else 280
         else:
-            target = min(280, max(1, math.ceil(height)))
+            target = min(280, max(1, math.floor(height) + 1))
         self.setFixedHeight(target)
         self.place_gutter()
 

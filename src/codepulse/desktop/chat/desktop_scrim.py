@@ -186,7 +186,7 @@ def reading_lane_stops(transcript) -> list[tuple[float, QColor]] | None:
         return None
     veil = main_panel_veil_alpha(host)
     dark = theme.is_dark()
-    key = (getattr(host, "_background_cache_key", None), theme.current(), veil,
+    key = (getattr(host, "_background_cache_key", None), pixmap.cacheKey(), theme.current(), veil,
            region.x(), region.y(), region.width(), region.height(),
            round(host.devicePixelRatioF() * 100), LANE_ROWS, LANE_COLUMNS)
     cached = getattr(host, _CACHE_ATTR, None)

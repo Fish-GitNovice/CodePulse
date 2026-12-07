@@ -657,9 +657,12 @@ class _WorkspaceTabsMixin:
 
     def _load_preview(self, path, *, force_reload=False):
         self._showing_changes = False
+        stamp = file_stamp(path)
+        stamp_changed = self.active_path == path and stamp != self._preview_stamp
+        effective_reload = bool(force_reload or stamp_changed)
         preferred_mode = (self.view_modes.currentIndex()
                           if force_reload and self.active_path == path else None)
-        self._force_reload_preview = bool(force_reload)
+        self._force_reload_preview = effective_reload
         self._reload_view_mode = preferred_mode
         self._pending_preview_path = None
         self._preview_loading_timer.stop()
@@ -671,7 +674,6 @@ class _WorkspaceTabsMixin:
         self.active_path = path
         self._project_previews[self._root] = path
         self._reveal_file(path)
-        stamp = file_stamp(path)
         self._preview_stamp = stamp
         self._preview_kind = None
         self._update_file_title()
@@ -725,22 +727,23 @@ class _WorkspaceTabsMixin:
         self._pending_preview_path = path
         if (is_html_file(path) and self._html_preview_page is not None
                 and self._html_preview_page.view is not None
-                and (force_reload or self._html_preview_page.path is None or self._html_preview_page._unloaded)):
+                and (effective_reload or self._html_preview_page.path is None or self._html_preview_page._unloaded)):
             if not force_reload and read_fn is _DEFAULT_READ_PREVIEW and preferred_mode != 1:
                 self._html_preview_page.root = self._root
-                self._html_preview_page.load(path)
+                self._html_preview_page.load(path, force_reload=effective_reload)
             self.pages.setCurrentWidget(self._html_preview_page)
         elif (is_html_file(path) and not force_reload and read_fn is _DEFAULT_READ_PREVIEW
                 and preferred_mode != 1):
             html_page = self._html_page()
             html_page.root = self._root
-            html_page.load(path)
+            html_page.load(path, force_reload=effective_reload)
             self.pages.setCurrentWidget(html_page)
         else:
-            # 异步读盘未超时前先保持当前干净底色，超过 140ms 才温和显示「正在读取…」，
-            # 避免本地小文件/切页时固定白闪一帧提示文字。
-            self.empty.setText("")
-            self.pages.setCurrentWidget(self.empty)
+            # 异步读盘未超时前先保持已有的文件内容，只有原本在首页/变更/空白页或面板未显露时
+            # 才先切到干净的空占位页；超过 140ms 后再温和显示「正在读取…」，避免切文件时闪出一帧空白。
+            if self.isHidden() or self.pages.currentWidget() in (self.home, self.empty, self.changes_page):
+                self.empty.setText("")
+                self.pages.setCurrentWidget(self.empty)
             self._preview_loading_timer.start()
         self._submit("preview", lambda cancel: read_fn(path, cancel))
 

@@ -397,21 +397,42 @@ class RuntimeSetupController:
 
     async def _shutdown_worker_loop(self):
         """Cancel the notification consumers, then stop the loop itself."""
-        for attribute in ("_consumer_task", "_team_consumer_task"):
-            task = getattr(self._app, attribute, None)
-            if task is None:
-                continue
-            task.cancel()
+        log = logging.getLogger(__name__)
+        try:
+            for attribute in ("_consumer_task", "_team_consumer_task"):
+                task = getattr(self._app, attribute, None)
+                if task is None:
+                    continue
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                setattr(self._app, attribute, None)
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            setattr(self._app, attribute, None)
-        await self._end_session_hooks()
-        await asyncio.gather(*(service.close() for service in getattr(self._app, '_automatic_memory_services', [])),
-                             return_exceptions=True)
-        await asyncio.gather(*(backend.close() for backend in self._app._project_backends.values()), return_exceptions=True)
-        asyncio.get_running_loop().stop()
+                await asyncio.wait_for(self._end_session_hooks(), timeout=2.0)
+            except (asyncio.TimeoutError, Exception):
+                log.debug("session end hooks timed out during shutdown", exc_info=True)
+            services = list(getattr(self._app, "_automatic_memory_services", ()) or ())
+            if services:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*(service.close() for service in services), return_exceptions=True),
+                        timeout=1.5,
+                    )
+                except asyncio.TimeoutError:
+                    log.debug("automatic memory shutdown timed out during exit", exc_info=True)
+            backends = list(self._app._project_backends.values())
+            if backends:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*(backend.close() for backend in backends), return_exceptions=True),
+                        timeout=2.5,
+                    )
+                except asyncio.TimeoutError:
+                    log.debug("project backend shutdown timed out during exit", exc_info=True)
+        finally:
+            asyncio.get_running_loop().stop()
 
     # ── Hook 收口 ─────────────────────────────────────────────
     def _hook_payload(self, event: HookEvent, **extra) -> dict:

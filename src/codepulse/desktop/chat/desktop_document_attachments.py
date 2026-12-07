@@ -75,4 +75,5 @@ class DocumentAttachments(QObject):
         self.owner._refresh_attachments()
         pending = len(self.pending_paths())
         message = f'正在读取 {pending} 个文档…' if pending else '文档已读取，可发送给 Agent'
-        self.owner._set_status('；'.join(([message] if not error or pending else []) + self.messages))
+        status_text = '；'.join(([message] if not error or pending else []) + self.messages)
+        self.owner._set_status(status_text, timeout_ms=0 if pending else 4200)

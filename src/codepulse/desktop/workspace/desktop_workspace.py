@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from contextlib import nullcontext
+import inspect
 import shutil
 import time
 
@@ -39,8 +40,6 @@ from codepulse.desktop.workspace.desktop_workspace_panes import (
     CanvasSplitter as CanvasSplitter,
     DiffHighlighter as DiffHighlighter,
     DocumentPreview as DocumentPreview,
-    EDGE_FADE_PX as EDGE_FADE_PX,
-    EDGE_HOVER_KEEP as EDGE_HOVER_KEEP,
     GIT_MUTATING_TOOLS as GIT_MUTATING_TOOLS,
     HTML_SUFFIXES as HTML_SUFFIXES,
     ICONS as ICONS,
@@ -546,6 +545,14 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         if button.isHidden() == bool(visible):
             return
         button.setVisible(not visible)
+        topbar = getattr(self.host, "topbar", None)
+        top_layout = topbar.layout() if topbar is not None else None
+        if top_layout is not None:
+            # 面板收起时留 3px 边距以对齐窗口控制按钮；展开后改回 8px，避免按钮贴近分栏线。
+            right_margin = 8 if visible else 3
+            margins = top_layout.contentsMargins()
+            if margins.right() != right_margin:
+                top_layout.setContentsMargins(margins.left(), margins.top(), right_margin, margins.bottom())
 
     def sync_visibility(self, *_):
         if self._closed:
@@ -564,6 +571,8 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                     if getattr(self, "_palette_pending", False):
                         theme.refresh_widgets(self)
                         self.apply_palette()
+                    from codepulse.desktop.theme.desktop_scaling import sync_deferred_typography_on_show
+                    sync_deferred_typography_on_show(self)
                     if not self._terminal_warmed:
                         self.warm_terminal()
                 if changed:
@@ -668,6 +677,10 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
     def sync_context(self, from_poll: bool = False, *, force: bool = False):
         if self._closed or (self.isHidden() and not force) or getattr(self, '_live_resizing', False):
             return
+        if from_poll and not force:
+            transcript = getattr(self.host, "transcript", None)
+            if transcript is not None and transcript.is_scrolling():
+                return
         raw_project = str(self.host.project)
         if raw_project == getattr(self, "_last_raw_project", None) and self._root is not None:
             root = self._root
@@ -693,6 +706,13 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 self.tabs.removeTab(0)
             self.tabs.blockSignals(False)
             self._tab_kinds.clear()
+            for page_map in (getattr(self, "_background_pages", None), getattr(self, "_subagent_pages", None)):
+                if not page_map:
+                    continue
+                for page in list(page_map.values()):
+                    self.pages.removeWidget(page)
+                    page.deleteLater()
+                page_map.clear()
             self.search.clear()
             self.project_label.setText(root.name)
             self.project_label.setToolTip(str(root))
@@ -712,6 +732,9 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 control.hide()
             # 三个工具页跟着换项目：概览/入口重算，终端回到新项目根目录。
             self.workspace_page.sync_project(root)
+            if self._html_preview_page is not None:
+                self._html_preview_page.root = root
+                self._html_preview_page.unload()
             for browser in self._browser_pages:
                 browser.sync_project(root)
             for terminal in self._terminal_pages:
@@ -722,6 +745,17 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         git_root = find_git_root(root) if (context != self._context or project_changed) else None
         if context != self._context:
             self._context = context
+            # 同项目切会话时，关闭并清理上一会话打开的历史子智能体/后台详情页。
+            for index in range(self.tabs.count() - 1, -1, -1):
+                tab_kind, tab_payload = self._tab_kinds[index] if index < len(self._tab_kinds) else (None, None)
+                if tab_kind in (self.TAB_SUBAGENT, self.TAB_BACKGROUND) and isinstance(tab_payload, str) and tab_payload.startswith("hist_"):
+                    self.tabs.removeTab(index)
+                    self._tab_kinds.pop(index)
+                    page_map = self._subagent_pages if tab_kind == self.TAB_SUBAGENT else self._background_pages
+                    page = page_map.pop(tab_payload, None)
+                    if page is not None:
+                        self.pages.removeWidget(page)
+                        page.deleteLater()
             self._artifact_override = None
             self._artifact_signature = None
             self.home.set_artifacts([])
@@ -782,6 +816,23 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         self._preview_cache_pop(self.active_path)
         self._load_preview(self.active_path, force_reload=True)
         self._spin_refresh()
+
+    def clear_turn_changes(self):
+        """Clear stale per-turn diff state after rewind or recall."""
+        self._turn_changes = None
+        self._turn_title = ''
+        self._scope_cache.pop('turn', None)
+        self._scope_selection.pop('turn', None)
+        if self._change_scope == 'turn':
+            self._change_scope = 'session'
+        self.change_scope_bar.set_turn_state(False)
+        self.change_scope_bar.set_scope(self._change_scope)
+        self.change_source.blockSignals(True)
+        if self.change_source.currentIndex() == TURN_SOURCE:
+            self.change_source.setCurrentIndex(SESSION_SOURCE)
+        self.change_source.setTabEnabled(TURN_SOURCE, False)
+        self.change_source.setTabVisible(TURN_SOURCE, False)
+        self.change_source.blockSignals(False)
 
     def refresh(self):
         if self.search.text().strip():
@@ -899,7 +950,9 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         if (self._closed or not self._pending("preview")
                 or self._tab_kind(self.tabs.currentIndex()) != self.TAB_FILE):
             return
-        if self.pages.currentWidget() is self.empty and not self.empty.text():
+        if self.pages.currentWidget() is not self.empty:
+            self.pages.setCurrentWidget(self.empty)
+        if not self.empty.text():
             self.empty.setText("正在读取…")
 
     def _apply_preview_error(self, error: str):
@@ -1118,7 +1171,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             self.host._set_status(str(result or '已撤销文件更改'), timeout_ms=2600)
             if self._tab_kind(self.tabs.currentIndex()) == self.TAB_FILE and self.active_path is not None:
                 self._preview_cache_pop(self.active_path)
-                self._load_preview(self.active_path)
+                self._load_preview(self.active_path, force_reload=True)
             self.on_git_mutated(refresh_changes=True)
         elif kind == "changes":
             ticket_scope = self._change_ticket_scopes.pop(ticket, self._change_scope)
@@ -1153,10 +1206,18 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 # canvas / 模块脚本页面在那里只剩一张空页（见 `HtmlPreview`）。
                 if index == 0:
                     page = self._html_page()
-                    if force_reload and page.path == Path(self.active_path):
+                    page.root = self._root
+                    reload_requested = bool(force_reload or self._force_reload_preview)
+                    if reload_requested and page.path == Path(self.active_path):
                         page.reload()
                     else:
-                        page.load(self.active_path)
+                        load_fn = page.load
+                        if reload_requested and self._accepts_kwarg(load_fn, "force_reload"):
+                            load_fn(self.active_path, force_reload=True)
+                        else:
+                            load_fn(self.active_path)
+                            if reload_requested and hasattr(page, "reload"):
+                                page.reload()
                     self.pages.setCurrentWidget(page)
                 else:
                     self.pages.setCurrentWidget(self.text)
@@ -1168,6 +1229,18 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         elif self._preview_kind == 'pdf' and hasattr(self, 'paginated_preview'):
             self.pages.setCurrentWidget(self.paginated_preview if index == 0 else self.document_text)
             self.find_button.setVisible(index == 1)
+
+    @staticmethod
+    def _accepts_kwarg(func, name: str) -> bool:
+        """检查目标可调用对象是否支持指定关键字参数，兼容未升级的页面或测试替身。"""
+        try:
+            params = inspect.signature(func).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in params
+        )
 
     def _pagination_failed(self, error):
         if self._preview_kind != 'pdf':
@@ -1481,6 +1554,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
 
     def _move_card_anchored(self, menu, anchor_btn: QWidget, *, align: str = 'end') -> None:
         """按卡面边界对齐触发器并夹紧在主窗口内（与概览「自定义显示项」一致）。"""
+        menu.adjustSize()
         anchor = QRect(anchor_btn.mapToGlobal(QPoint(0, 0)), anchor_btn.size())
         aligned = anchor.adjusted(-POPUP_MARGIN, 0, POPUP_MARGIN, 0)
         screen = QApplication.screenAt(anchor.center()) or QApplication.primaryScreen()
@@ -1669,6 +1743,13 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             terminal.shutdown(wait=True)
         for browser in self._browser_pages:
             browser.shutdown()
+        for page_map in (getattr(self, "_background_pages", None), getattr(self, "_subagent_pages", None)):
+            if not page_map:
+                continue
+            for page in list(page_map.values()):
+                self.pages.removeWidget(page)
+                page.deleteLater()
+            page_map.clear()
         self._preview_loading_timer.stop()
         self._clear_preview_cache()
         self.poll_timer.stop()

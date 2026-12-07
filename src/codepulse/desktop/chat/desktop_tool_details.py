@@ -2,7 +2,7 @@
 import json
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QLinearGradient, QPainter
+from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QPlainTextEdit, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -147,19 +147,25 @@ class ShellOutput(ChatPlainTextEdit):
         # and text selection continue to work without another graphics layer.
         height = self.viewport().height()
         band = min(32, height // 3)
-        color = theme.token_color('shell_bg')
-        clear = theme.token_color('shell_bg')
-        clear.setAlpha(0)
         with QPainter(self.viewport()) as painter:
+            if theme.animation_enabled():
+                # 动画半透卡片下的滚动文本用 DestinationOut 擦除边缘像素 alpha，让卡片下层 @glass_bg 透出而非叠出不透明色块。
+                solid = QColor(0, 0, 0, 255)
+                clear = QColor(0, 0, 0, 0)
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            else:
+                solid = theme.token_color('shell_bg')
+                clear = QColor(solid)
+                clear.setAlpha(0)
             if top:
                 gradient = QLinearGradient(0, 0, 0, band)
-                gradient.setColorAt(0, color)
+                gradient.setColorAt(0, solid)
                 gradient.setColorAt(1, clear)
                 painter.fillRect(0, 0, self.viewport().width(), band, gradient)
             if bottom:
                 gradient = QLinearGradient(0, height - band, 0, height)
                 gradient.setColorAt(0, clear)
-                gradient.setColorAt(1, color)
+                gradient.setColorAt(1, solid)
                 painter.fillRect(0, height - band, self.viewport().width(), band, gradient)
 
 

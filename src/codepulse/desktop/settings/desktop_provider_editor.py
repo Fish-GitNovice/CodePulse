@@ -5,6 +5,7 @@ from dataclasses import replace
 import os
 import re
 from urllib.parse import urlsplit
+import weakref
 
 from PySide6.QtCore import (QPropertyAnimation, QEasingCurve, QPoint, QSize,
                             QThread, Qt, QTimer, Signal)
@@ -301,6 +302,16 @@ class TokenPresets(QWidget):
             chip.clicked.connect(lambda _checked=False, target=value: on_pick(target))
             row.addWidget(chip)
         row.addStretch()
+
+
+def finish_qthread_before_quit(thread: QThread, *, timeout_ms: int = 1500) -> None:
+    """Wait briefly for a background QThread on quit, then detach if still blocked."""
+    if not isValid(thread) or not thread.isRunning():
+        return
+    thread.requestInterruption()
+    if not thread.wait(max(0, int(timeout_ms))):
+        thread.blockSignals(True)
+        thread.setParent(None)
 
 
 class CatalogThread(QThread):
@@ -1824,7 +1835,22 @@ class ProviderEditor:
     def _own_job(self, job, done, signal):
         signal.connect(done)
         app = QApplication.instance()
-        app.aboutToQuit.connect(job.wait)
+        if app is not None:
+            job_ref = weakref.ref(job)
+
+            def _on_quit() -> None:
+                live = job_ref()
+                if live is not None:
+                    finish_qthread_before_quit(live)
+
+            def _disconnect_quit() -> None:
+                try:
+                    app.aboutToQuit.disconnect(_on_quit)
+                except (RuntimeError, TypeError):
+                    pass
+
+            app.aboutToQuit.connect(_on_quit)
+            job.destroyed.connect(_disconnect_quit)
         attribute = '_fetch_job' if isinstance(job, CatalogThread) else '_probe'
         def cleanup():
             if getattr(self, attribute) is job:

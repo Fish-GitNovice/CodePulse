@@ -39,9 +39,10 @@ from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
+import warnings
 
 from codepulse import __version__
-from codepulse.agent import Agent
+from codepulse.agent import Agent, AgentOptions, AgentRuntime
 from codepulse.agent.contracts import CANCELLED_NOTICE, CoreSessionService, ERROR_NOTICE, Event, MAX_ITERATIONS
 # 能力模式（性能挡位）的档位定义、提示词约束与 token 预算收敛在 codepulse.capability，
 # 终端版与桌面端共用同一份，避免两端漂移。这里保留同名导出，历史导入路径继续可用。
@@ -62,6 +63,7 @@ from codepulse.sessions import save_session
 from codepulse.tool import new_default_registry, with_cwd
 
 _LOG = logging.getLogger(__name__)
+_REAL_AGENT = Agent
 _DEFAULT_SUMMARY_PROVIDER_FOR = summary_provider_for
 _FULL_TOOL_SCHEMA_LIMIT_BYTES = 48_000
 _FULL_TOOL_MIN_WINDOW = 64_000
@@ -398,7 +400,43 @@ class TurnRunner:
             return loop
         loop = asyncio.new_event_loop()
         self._worker_loop = loop
-        thread = threading.Thread(target=loop.run_forever, name="codepulse-worker", daemon=True)
+
+        def _run_loop() -> None:
+            try:
+                loop.run_forever()
+            finally:
+                try:
+                    pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(
+                            asyncio.wait_for(
+                                asyncio.gather(*pending, return_exceptions=True),
+                                timeout=1.0,
+                            )
+                        )
+                except Exception:
+                    pass
+                try:
+                    loop.run_until_complete(asyncio.wait_for(loop.shutdown_asyncgens(), timeout=0.5))
+                except Exception:
+                    pass
+                try:
+                    executor = getattr(loop, "_default_executor", None)
+                    if executor is not None:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        loop.run_until_complete(loop.shutdown_default_executor(timeout=2.0))
+                except Exception:
+                    pass
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_run_loop, name="codepulse-worker", daemon=True)
         thread.start()
         self._worker_thread = thread
         return loop
@@ -503,6 +541,8 @@ class TurnRunner:
                     # The settings dialog owns this list; MCP and Skill tools are
                     # outside it and always keep their own permission path.
                     for name in BUILTIN_TOOLS:
+                        if not registry.has_registered(name):
+                            continue
                         if name in enabled:
                             registry.enable(name)
                         else:
@@ -674,20 +714,51 @@ class TurnRunner:
                 # 用同一个值，否则会出现"环境说是 A、文件写进 B"的分叉。
                 active_cwd = opts.active_cwd
                 factory = controller.create_agent if controller is not None else Agent
-                options: dict[str, Any] = {"agent_factory": Agent} if controller is not None else {
-                    "context_runtime": opts.context_runtime,
-                    "file_history": opts.file_history}
-                if _accepts_kwarg(Agent, "tool_loading"):
-                    options["tool_loading"] = _desktop_tool_loading(registry, provider)
-                self.agent = factory(provider, registry, system_prompt,
-                                   cwd=active_cwd or str(self.project),
-                                   version=__version__, permission_engine=permission,
-                                   permission_prompt=permission_prompt if hasattr(self, "_permission_through") else self._ask_permission,
-                                   max_iterations=opts.max_iterations,
-                                   active_skills=opts.active_skills,
-                                   hook_engine=opts.hook_engine,
-                                   tool_filter=opts.team_tool_filter,
-                                   summary_provider=summary_provider, reply_review_provider=reply_review_provider, **options)
+                prompt_cb = permission_prompt if hasattr(self, "_permission_through") else self._ask_permission
+                tool_loading = _desktop_tool_loading(registry, provider) if _accepts_kwarg(Agent, "tool_loading") else None
+                if Agent is _REAL_AGENT:
+                    agent_options = AgentOptions(
+                        cwd=active_cwd or str(self.project),
+                        version=__version__,
+                        max_iterations=opts.max_iterations,
+                        tool_loading=tool_loading,
+                    )
+                    agent_runtime = AgentRuntime(
+                        permission_engine=permission,
+                        permission_prompt=prompt_cb,
+                        context_runtime=None if controller is not None else opts.context_runtime,
+                        file_history=None if controller is not None else opts.file_history,
+                        active_skills=opts.active_skills,
+                        hook_engine=opts.hook_engine,
+                        tool_filter=opts.team_tool_filter,
+                        summary_provider=summary_provider,
+                        reply_review_provider=reply_review_provider,
+                    )
+                    extra = {"agent_factory": Agent} if controller is not None else {}
+                    self.agent = factory(
+                        provider,
+                        registry,
+                        system_prompt,
+                        options=agent_options,
+                        runtime=agent_runtime,
+                        **extra,
+                    )
+                else:
+                    # 测试替身常直接声明 `permission_engine` 或检查 `max_iterations` 关键字参数。
+                    options: dict[str, Any] = {"agent_factory": Agent} if controller is not None else {
+                        "context_runtime": opts.context_runtime,
+                        "file_history": opts.file_history}
+                    if tool_loading is not None:
+                        options["tool_loading"] = tool_loading
+                    self.agent = factory(provider, registry, system_prompt,
+                                       cwd=active_cwd or str(self.project),
+                                       version=__version__, permission_engine=permission,
+                                       permission_prompt=prompt_cb,
+                                       max_iterations=opts.max_iterations,
+                                       active_skills=opts.active_skills,
+                                       hook_engine=opts.hook_engine,
+                                       tool_filter=opts.team_tool_filter,
+                                       summary_provider=summary_provider, reply_review_provider=reply_review_provider, **options)
                 from codepulse.model_scope import execution_source
                 self.agent.model_source = execution_source(self)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
@@ -717,7 +788,11 @@ class TurnRunner:
                 with with_cwd(active_cwd), background_scope(self.project, _bg_session_id):
                     service = CoreSessionService(self.agent, self.conversation)
                     self.core_service = service
-                    stream = controller.run(self.agent) if controller is not None else service.run_turn(mode=None)
+                    stream = (
+                        controller.run(self.agent, service=service)
+                        if controller is not None
+                        else service.run_turn(mode=None)
+                    )
                     async for event in stream:
                         messages.put(events.ModelEvent(event))
             except asyncio.CancelledError:

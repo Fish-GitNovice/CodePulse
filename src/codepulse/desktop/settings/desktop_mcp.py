@@ -320,7 +320,7 @@ async def probe_mcp_server(config, cwd, *, trust_path=None, allow_untrusted: boo
             "未信任 · 已跳过连接",
             f"{config.name} 来自项目配置且尚未信任，请先确认「信任此服务」后再测试连接。",
         )
-    manager = MCPManager([config], cwd=cwd, catalog_path=resolve_catalog_path(mcp_trust.DEFAULT_TRUST_PATH))
+    manager = MCPManager([config], cwd=cwd, catalog_path=resolve_catalog_path(trust_path or mcp_trust.DEFAULT_TRUST_PATH))
     try:
         tools = await manager.connect_one(config, force=True)
         if tools:

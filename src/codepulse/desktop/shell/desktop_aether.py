@@ -527,9 +527,19 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         # 叉号占用最左侧的文件夹图标位；命中区略比图标宽，方便点中。
         return QRectF(4, 0, 25, self.height())
 
+    def _display_text_metrics(self, width=None) -> tuple[str, float]:
+        """返回裁剪后的展示文本与实际绘制字宽，避免中文省略留白导致箭头悬空。"""
+        font = ui_font(14, 500)
+        room = self._text_room(width)
+        shown = elide(self._title, font, room)
+        return shown, QFontMetricsF(font).horizontalAdvance(shown)
+
     def _chevron_centre_x(self, width=None):
-        """箭头中心：始终离右边缘 ``RIGHT_PAD + CHEVRON_HALF``。"""
-        return (self.width() if width is None else width) - self.RIGHT_PAD - self.CHEVRON_HALF
+        """箭头紧跟裁剪后的标题墨迹，同时不超过右内边距安全界限。"""
+        right_limit = (self.width() if width is None else width) - self.RIGHT_PAD - self.CHEVRON_HALF
+        _, shown_width = self._display_text_metrics(width)
+        target = self.TEXT_LEFT + shown_width + self.TEXT_TO_CHEVRON + self.CHEVRON_HALF
+        return min(right_limit, target)
 
     @classmethod
     def _chevron_reserve(cls):
@@ -613,8 +623,8 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             painter.setFont(font)
             painter.setPen(theme.token_color("ink_soft"))
             room = self._text_room()
-            draw_text_centred(painter, QRectF(self.TEXT_LEFT, 0, room, self.height()),
-                              elide(self._title, font, room))
+            shown, _ = self._display_text_metrics()
+            draw_text_centred(painter, QRectF(self.TEXT_LEFT, 0, room, self.height()), shown)
             draw_chevron(painter, QPointF(self._chevron_centre_x(), self.height()/2),
                          size=self.CHEVRON_HALF,
                          color=theme.token_color("faint"), direction="down",

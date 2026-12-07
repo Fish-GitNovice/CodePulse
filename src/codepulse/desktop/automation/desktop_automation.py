@@ -68,6 +68,7 @@ class AutomationPage(QWidget):
         self.deleting_id = None
         self.followup_pending = None
         self.pending_selection = None
+        self._queued_submission = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -198,7 +199,7 @@ class AutomationPage(QWidget):
         self.form.name.setFocus()
 
     def choose_template(self, index):
-        if self.jobs:
+        if self._is_mutating():
             return
         self.new_task(index)
 
@@ -207,7 +208,7 @@ class AutomationPage(QWidget):
             task_id = None
         target_id = task_id or self.selected_id()
         task = self.details.get(target_id) or self._find_task(target_id)
-        if not task or self.jobs:
+        if not task or self._is_mutating():
             return
         self.creating = True
         self.editing_id = task['id']
@@ -220,7 +221,7 @@ class AutomationPage(QWidget):
     def save_followup(self):
         task = self.details.get(self.selected_id())
         addition = self.detail.input.toPlainText().strip()
-        if not task or not addition or self.jobs:
+        if not task or not addition or self._is_mutating():
             return
         spec = task['spec']
         prompt = spec['prompt'] + '\n\n补充要求：\n' + addition
@@ -248,7 +249,7 @@ class AutomationPage(QWidget):
         self.render_list()
 
     def create_task(self):
-        if self.jobs:
+        if self._is_mutating():
             self.form.error.setText('后台正在处理请求，请稍后再试。')
             return
         try:
@@ -281,6 +282,8 @@ class AutomationPage(QWidget):
         self.submit('edit' if self.editing_id else 'create', lambda: call('schedule', self.project, arguments))
 
     def _is_mutating(self):
+        if self._queued_submission is not None:
+            return True
         return any(kind in {'create', 'edit', 'mutate', 'followup', 'permission'}
                    for kind in self.job_kinds.values())
 
@@ -305,7 +308,8 @@ class AutomationPage(QWidget):
 
     def change_permission(self, mode):
         task = self.details.get(self.selected_id())
-        if not task or self.jobs or task['spec'].get('kind') != 'agent':
+        if not task or self._is_mutating() or task['spec'].get('kind') != 'agent':
+            self.show_result()
             return
         policy = dict(task['spec'].get('execution', {}))
         if policy.get('permission_mode', 'default') == mode:
@@ -316,6 +320,9 @@ class AutomationPage(QWidget):
 
     def submit(self, kind, function):
         if self.jobs:
+            if kind in {'create', 'edit', 'mutate', 'followup', 'permission'} and not self._is_mutating():
+                self._queued_submission = (kind, function)
+                self.sync_controls()
             return
         self.ticket += 1
         job = WorkspaceJob(kind, self.ticket, lambda _: function())
@@ -349,6 +356,8 @@ class AutomationPage(QWidget):
             self.show_error('请先选择任务')
             return
         if action == 'delete':
+            if self._is_mutating():
+                return
             task = self._find_task(target_id)
             name = (task['spec'].get('name') if task else '') or target_id
             if not self.host._confirm("删除定时任务", f"删除任务「{name}」？此操作不可撤销。", "删除"):
@@ -357,6 +366,10 @@ class AutomationPage(QWidget):
             if self.current_task_id == target_id:
                 self.current_task_id = None
         else:
+            if self._is_mutating():
+                if action in {'pause', 'resume'}:
+                    self.render_list()
+                return
             self.deleting_id = None
         self.submit('mutate', lambda: call('schedule', self.project, {'action': action, 'task_id': target_id}))
 
@@ -372,12 +385,30 @@ class AutomationPage(QWidget):
                 self.form.error.setText(error)
             if kind == 'mutate':
                 self.deleting_id = None
+                self.render_list()
             if kind == 'followup':
                 self.followup_pending = None
+            if kind == 'permission':
+                self.show_result()
+            if not self.jobs and self._queued_submission is not None:
+                queued_kind, queued_fn = self._queued_submission
+                self._queued_submission = None
+                self.submit(queued_kind, queued_fn)
             return
         self.status.clear()
         self.status.hide()
-        if kind in {'mutate', 'create', 'edit', 'followup'}:
+        if kind in {'mutate', 'create', 'edit', 'followup', 'permission'}:
+            if kind == 'permission' and isinstance(data, dict) and data.get('task'):
+                task = deepcopy(data['task'])
+                self.details[task['id']] = task
+                self.detail_runs.setdefault(task['id'], [])
+                tasks = list(self.data.get('tasks', []))
+                for idx, item in enumerate(tasks):
+                    if item.get('id') == task['id']:
+                        tasks[idx] = task
+                        break
+                self.data['tasks'] = tasks
+                self.render_list()
             if kind == 'mutate' and self.deleting_id:
                 deleted_id = self.deleting_id
                 self.deleting_id = None
@@ -418,12 +449,15 @@ class AutomationPage(QWidget):
                 self.detail_runs[task['id']] = data['runs']
             self.show_result()
         else:
-            if data == self.data and self.hub._loaded:
-                return
-            self.data = data
-            self.details.clear()
-            self.detail_runs.clear()
-            self.render_list()
+            if not (data == self.data and self.hub._loaded):
+                self.data = data
+                self.details.clear()
+                self.detail_runs.clear()
+                self.render_list()
+        if not self.jobs and self._queued_submission is not None:
+            queued_kind, queued_fn = self._queued_submission
+            self._queued_submission = None
+            self.submit(queued_kind, queued_fn)
 
     def show_result(self):
         self.sync_controls()
@@ -434,7 +468,7 @@ class AutomationPage(QWidget):
         runs = [run for run in self.data.get('runs', []) if task_id is None or run['task_id'] == task_id]
         if task_id and task:
             if task_id in self.details:
-                task, runs = self.details[task_id], self.detail_runs[task_id]
+                task, runs = self.details[task_id], self.detail_runs.get(task_id, runs)
             elif not self.jobs:
                 self.submit('detail', lambda: call('schedule_list', self.project, {'task_id': task_id}))
         if task:
@@ -478,9 +512,21 @@ def close_automation(window):
         window.main_stack.setCurrentWidget(window.chat_panel)
 
 
+def _has_active_automation_tasks() -> bool:
+    """Return True if local storage currently has at least one active scheduled task."""
+    db_path = automation_home() / 'tasks.sqlite3'
+    if not db_path.exists():
+        return False
+    try:
+        with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.05) as db:
+            return db.execute("SELECT 1 FROM tasks WHERE state='active' LIMIT 1").fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return False
+
+
 def resume_service_if_configured(window):
-    if not (automation_home() / 'tasks.sqlite3').exists():
+    if not _has_active_automation_tasks():
         return
-    job = WorkspaceJob('automation-start', 0, lambda _: ensure_service())
+    job = WorkspaceJob('automation-start', 0, lambda cancelled: ensure_service(cancel_event=cancelled))
     window._automation_start_job = job
     QThreadPool.globalInstance().start(job)

@@ -47,6 +47,7 @@ from codepulse.glass.editors import (
     TextContextPopup as TextContextPopup,
     editors_with_selection as editors_with_selection,
     open_text_context_popup as open_text_context_popup,
+    set_clipboard_text,
     show_text_context_popup as show_text_context_popup,
 )
 from codepulse.desktop.chat.desktop_chat_code import (
@@ -470,6 +471,17 @@ class ChatMessage(CodeCardMixin, QWidget):
             return False
         if self._body.textCursor().hasSelection():
             return False
+        if self.activity is not None:
+            for run in self.activity._runs:
+                if run["browser"].textCursor().hasSelection():
+                    return False
+            for thought in self.activity._thought_rows.values():
+                if thought.browser is not None and thought.browser.textCursor().hasSelection():
+                    return False
+            for record in self.activity._records.values():
+                content = getattr(record, "_content", None)
+                if content is not None and content.textCursor().hasSelection():
+                    return False
         if (self.literal or self.role == "user") and not self._md_text and not self._has_styled_plain:
             return True
         return bool(self._md_text or self._body.document().isEmpty())
@@ -526,6 +538,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._live_fence_scan = None
         self._card_cache = None
         self._inline_codes_cache = None
+        self._pad_code_key = None
+        self._framed_blocks_cache = None
         self._link_cache.clear()
         self._plain_labels = None
         self._markdown_stream = None
@@ -556,7 +570,12 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self.user_bubble is not None:
             self.user_bubble.layout().addWidget(browser)
         else:
-            self.column_layout.insertWidget(min(self._tail_slot(), self.column_layout.count()), browser)
+            slot = self._tail_slot()
+            if self.summary_card is not None:
+                summary_idx = self.column_layout.indexOf(self.summary_card)
+                if summary_idx >= 0:
+                    slot = min(slot, summary_idx)
+            self.column_layout.insertWidget(min(slot, self.column_layout.count()), browser)
         raw_md = self._dehydrated_md_text
         raw_plain = self._dehydrated_plain
         was_visible = self._dehydrated_body_visible
@@ -666,6 +685,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         layout.insertWidget(max(0, layout.indexOf(self.time_label)), button)
         self.withdraw_button = button
         self._refresh_footer()
+        if self._available_width and not self.defer_width:
+            self.set_width(self._available_width)
+        self.changed.emit()
 
     def clear_withdraw(self):
         button = self.withdraw_button
@@ -877,6 +899,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         现在分档：只有字体类字段才碰文本，其余直接返回。
         """
         if self.is_dehydrated:
+            if (self.font_size != preferences.chat_font_size
+                    or self.font_family != preferences.chat_font_family):
+                self._stale_activity_typography = True
             self.font_size = preferences.chat_font_size
             self.font_family = preferences.chat_font_family
             self._appearance_signature = None
@@ -925,8 +950,12 @@ class ChatMessage(CodeCardMixin, QWidget):
             self.activity.set_show_elapsed(self._show_elapsed)
         if not fonts:
             return
-        if self.font_size == preferences.chat_font_size and self.font_family == preferences.chat_font_family:
+        stale_activity = bool(getattr(self, "_stale_activity_typography", False))
+        if (self.font_size == preferences.chat_font_size
+                and self.font_family == preferences.chat_font_family
+                and not stale_activity):
             return
+        self._stale_activity_typography = False
         self.font_size = preferences.chat_font_size
         self.font_family = preferences.chat_font_family
         with self._render_batch():
@@ -949,7 +978,7 @@ class ChatMessage(CodeCardMixin, QWidget):
                 line.setLineHeight(typography.chat_line_height(self.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
                 cursor.mergeBlockFormat(line)
             if self.activity is not None:
-                for record in self.activity.records.values():
+                for record in self.activity._records.values():
                     record.toggle.refresh_typography()
                 for thought in self.activity._thought_rows.values():
                     thought.apply_layout()
@@ -987,9 +1016,11 @@ class ChatMessage(CodeCardMixin, QWidget):
 
     def _own_copy_text(self):
         if self._full_body_text is not None:
-            return (plain_response_labels(self._full_body_text)
-                    if self.role == 'assistant' else self._full_body_text)
-        parts = [self.activity.sealed_text() if self.activity else "", self.plain_text()]
+            body_text = (plain_response_labels(self._full_body_text)
+                         if self.role == 'assistant' else self._full_body_text)
+        else:
+            body_text = self.plain_text()
+        parts = [self.activity.sealed_text() if self.activity else "", body_text]
         return "\n\n".join(part for part in parts if part)
 
     def copy_text(self):
@@ -1033,7 +1064,7 @@ class ChatMessage(CodeCardMixin, QWidget):
     def _copy(self):
         text = self.copy_text()
         if text:
-            QApplication.clipboard().setText(text)
+            set_clipboard_text(text)
             self.copy_button.confirm_copy()
 
     def _refresh_footer(self, *_):
@@ -1075,9 +1106,10 @@ class ChatMessage(CodeCardMixin, QWidget):
             if has_withdraw:
                 self.withdraw_button.setVisible(True)
             return
+        body_empty = (not self._dehydrated_plain.strip()) if self.is_dehydrated else (not self.body.toPlainText().strip())
         if (self.role == "assistant" and self.activity is not None
                 and (self.activity._paused_for_input or self.activity._outcome == "已停止")
-                and not self.body.toPlainText().strip() and self._full_body_text is None):
+                and body_empty and self._full_body_text is None):
             self.footer.setVisible(False)
             self.footer_slot.setVisible(False)
             self.activity.phase_label.setVisible(False)
@@ -1269,7 +1301,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._sync_failure_progress()
         transcript = getattr(self, 'artifact_transcript', None)
         if transcript is not None:
-            self.failure_card.retry_button.setEnabled(not transcript.busy and transcript.messages[-1] is self)
+            last_fn = getattr(transcript, '_last_history_message', None)
+            is_last = (last_fn() is self) if callable(last_fn) else (bool(transcript.messages) and transcript.messages[-1] is self)
+            self.failure_card.retry_button.setEnabled(not transcript.busy and is_last)
 
     def set_width(self, available):
         if self.is_dehydrated:
@@ -1406,15 +1440,23 @@ class ChatMessage(CodeCardMixin, QWidget):
 
 
     def _reflow_images(self, width):
-        columns = max(1, min(len(self.image_thumbnails), (width + 8) // (ImageThumbnail.SIZE + 8)))
-        if columns == self._image_columns:
+        total = len(self.image_thumbnails)
+        columns = max(1, min(total, (width + 8) // (ImageThumbnail.SIZE + 8)))
+        if columns == self._image_columns and getattr(self, "_image_count_laid_out", None) == total:
             return
         layout = self.image_strip.layout()
         for thumbnail in self.image_thumbnails:
             layout.removeWidget(thumbnail)
+        last_row = (total - 1) // columns if total else 0
+        last_count = total - last_row * columns
         for index, thumbnail in enumerate(self.image_thumbnails):
-            layout.addWidget(thumbnail, index//columns, index%columns)
+            row = index // columns
+            col = index % columns
+            if self.role == "user" and row == last_row and 0 < last_count < columns:
+                col += columns - last_count
+            layout.addWidget(thumbnail, row, col)
         self._image_columns = columns
+        self._image_count_laid_out = total
         layout.invalidate()
 
     def _plan_file_rows(self, width):
@@ -1485,7 +1527,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             for browser in [run["browser"] for run in activity._runs]:
                 if browser is not None and not browser.isHidden():
                     width = max(width, natural_text_width(browser)+4)
-            for record in activity.records.values():
+            for record in activity._records.values():
                 width = max(width, record.toggle.sizeHint().width()+record.stats.sizeHint().width()+6)
                 if not record.details.isHidden():
                     if record._content is not None:
@@ -1765,22 +1807,39 @@ class ChatMessage(CodeCardMixin, QWidget):
 
     def add_activity(self, started=None):
         if self.activity is None:
-            self.activity = ActivityPanel(started, self.column)
-            self.activity._stream_owner = self
-            self.activity.set_show_elapsed(self._show_elapsed)
-            self.activity.changed.connect(self._refresh_content_width)
-            self.activity.changed.connect(self._refresh_footer)
-            self.activity.elapsedChanged.connect(self._refresh_footer)
-            self.activity.elapsedChanged.connect(self._refresh_content_width)
-            # Live elapsed time and completion controls sit above the reply;
-            # the phase spinner stays in its stable footer slot.
-            self.activity.layout().removeWidget(self.activity.header)
-            self.column_layout.insertWidget(0, self.activity.header)
-            self.activity.layout().removeWidget(self.activity.phase_label)
-            self.footer_slot.layout().addWidget(self.activity.phase_label)
-            self.activity._refresh_summary(not self.activity.process_content.isHidden())
-            self.column_layout.insertWidget(1, self.activity)
-            self.activity.hide()
+            from codepulse.desktop.theme.desktop_scaling import controller as scaling_controller
+
+            scaling = scaling_controller()
+            hold_scaling = bool(scaling is not None and not getattr(scaling, "_holds", 0))
+            if hold_scaling:
+                scaling.hold()
+            try:
+                self.activity = ActivityPanel(started, self.column)
+                self.activity._stream_owner = self
+                self.activity.set_show_elapsed(self._show_elapsed)
+                self.activity.changed.connect(self._refresh_content_width)
+                self.activity.changed.connect(self._refresh_footer)
+                self.activity.elapsedChanged.connect(self._refresh_footer)
+                self.activity.elapsedChanged.connect(self._refresh_content_width)
+                # Live elapsed time and completion controls sit above the reply;
+                # the phase spinner stays in its stable footer slot.
+                self.activity.layout().removeWidget(self.activity.header)
+                self.column_layout.insertWidget(0, self.activity.header)
+                self.activity.layout().removeWidget(self.activity.phase_label)
+                self.footer_slot.layout().addWidget(self.activity.phase_label)
+                self.activity._refresh_summary(not self.activity.process_content.isHidden())
+                self.column_layout.insertWidget(1, self.activity)
+                self.activity.hide()
+            finally:
+                if hold_scaling:
+                    scaling.release(None)
+                    for widget in (
+                        getattr(self.activity, "header", None),
+                        self.activity,
+                        getattr(self.activity, "phase_label", None),
+                    ):
+                        if widget is not None:
+                            scaling.refresh_subtree(widget, fonts=True)
             self._refresh_footer()
             if self._available_width and not self.defer_width:
                 self.set_width(self._available_width)
@@ -1892,11 +1951,63 @@ class ChatMessage(CodeCardMixin, QWidget):
         for path, note in entries:
             self.artifacts.add_path(path, note)
 
+    def _capture_turn_summary_snapshot(self, card, files):
+        host = self.window()
+        history = getattr(host, "file_history", None)
+        snapshots = list(getattr(history, "snapshots", ())) if history is not None else []
+        if snapshots:
+            card.checkpoint_index = len(snapshots) - 1
+            card.turn_backups = dict(getattr(snapshots[-1], "backups", None) or {})
+        project = getattr(host, "project", None)
+        if not project:
+            return
+        root = Path(project).resolve()
+        after = {}
+        for name, _added, _removed in files or ():
+            raw = str(name or "")
+            if not raw:
+                continue
+            candidate = Path(raw)
+            rel_key = raw
+            try:
+                resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+                if resolved.is_relative_to(root):
+                    rel_key = str(resolved.relative_to(root))
+                    target = resolved
+                else:
+                    target = root / raw
+            except (OSError, ValueError):
+                target = root / raw
+            if rel_key in after:
+                continue
+            if target.is_file():
+                try:
+                    after[rel_key] = target.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    after[rel_key] = ""
+            else:
+                after[rel_key] = ""
+        card.turn_after = after
+
+    def _emit_undo_card(self, card):
+        transcript = getattr(self, "artifact_transcript", None)
+        if transcript is not None:
+            transcript._requested_undo_card = card
+        self.undoRequested.emit()
+
+    def _emit_diff_card(self, card, files):
+        transcript = getattr(self, "artifact_transcript", None)
+        if transcript is not None:
+            transcript._requested_diff_card = card
+        self.diffRequested.emit(files)
+
     def add_change_summary(self, files):
         """Append the post-turn 已编辑 N 个文件 card below the answer."""
         card = TurnSummaryCard(files, self.column)
-        card.undoRequested.connect(self.undoRequested)
-        card.diffRequested.connect(self.diffRequested)
+        self._capture_turn_summary_snapshot(card, files)
+        card.changed.connect(self.changed)
+        card.undoRequested.connect(lambda c=card: self._emit_undo_card(c))
+        card.diffRequested.connect(lambda f, c=card: self._emit_diff_card(c, f))
         self.column_layout.insertWidget(self._tail_slot(), card)
         self.summary_card = card
         card.show()
@@ -1910,6 +2021,7 @@ class ChatMessage(CodeCardMixin, QWidget):
 
 _TRANSCRIPT_EXPORTS = frozenset({
     "ChatTranscript",
+    "TranscriptBuilder",
     "TranscriptEdgeFade",
     "TranscriptStage",
     "TranscriptViewport",

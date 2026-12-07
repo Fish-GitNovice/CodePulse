@@ -22,7 +22,7 @@ from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN, MAIN
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
-from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, set_ui_height, ui_px
+from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, set_ui_height, set_ui_size, ui_px
 from codepulse.desktop.workspace.desktop_workspace import FileWorkspace, WorkspaceSplitter
 from codepulse.glass import (
     EditNoticeBar,
@@ -30,6 +30,7 @@ from codepulse.glass import (
     LiquidPanel,
     OutlineLabel,
     PromptEdit,
+    SEND_ROUND_BUTTON,
     SessionList,
     TopBar,
     button,
@@ -42,47 +43,33 @@ CHAT_FONT = FONT_FAMILY
 # 能力模式三档：控制各类任务的处理深度与篇幅。
 # data 值作为持久化键；description 是下拉展开时每档的说明；prompt 是注入系统提示词、
 # 作用于问答、创作、研究、文件处理与开发任务的行为约束。
-CAPABILITY_MODES = (
-    ("快速", "fast", "简短直接", "力求精炼：直接交付任务所需的答案或成果，减少无关展开；保留必要的事实核验、权限检查与结果验证。"),
-    ("均匀", "balanced", "默认档位", "默认档位：完成用户目标，给出必要依据、成果与验证说明，篇幅适中。"),
-    ("极致", "thorough", "深入细致", "深入处理：充分检查材料、证据、替代方案和关键边界，完整交付并验证成果；根据任务选择解释深度，不添加无关内容。"),
+from codepulse.capability import (
+    CAPABILITY_DEFAULT as CAPABILITY_DEFAULT,
+    CAPABILITY_DIRECTIVES as CAPABILITY_PROMPTS,
+    CAPABILITY_MODES as _CORE_CAPABILITY_MODES,
+    CAPABILITY_TITLES as CAPABILITY_TITLES,
 )
-# data → 提示词，供 TurnRunner 注入生成流程时快速查找。
-CAPABILITY_PROMPTS = {mode: prompt for _title, mode, _desc, prompt in CAPABILITY_MODES}
-CAPABILITY_TITLES = {mode: title for title, mode, _desc, _prompt in CAPABILITY_MODES}
-CAPABILITY_DEFAULT = "balanced"
 
-# 能力模式 → 顶栏状态线的脉动周期（毫秒）。一档一个节奏，让"快/均匀/极致"
-# 在视觉上也能被感觉到：快速档心跳更急促（周期短），极致档更沉稳（周期长）。
-# 键与 CAPABILITY_PROMPTS 一致；查不到时用 CAPABILITY_DEFAULT 的档位。
-CAPABILITY_PULSE_MS = {
-    "fast": 1500,
-    "balanced": 2600,
-    "thorough": 4000,
-}
-CAPABILITY_PULSE_FALLBACK = CAPABILITY_PULSE_MS[CAPABILITY_DEFAULT]
+# data → 提示词，统一从 core capability.py 派生；保留 4 元组结构供界面菜单构建兼容消费。
+CAPABILITY_MODES = tuple(
+    (title, mode, desc, CAPABILITY_PROMPTS[mode]) for title, mode, desc in _CORE_CAPABILITY_MODES
+)
 
 # Share a centered reading lane, with breathing room in windowed layouts.
-# 普通对话在宽屏封顶 900；缩窗时按聊天区比例收窄，保持参考截图中的留白。
-COMPOSER_WIDTH = 900
-# 普通对话按参考截图占聊天区约 78%，缩窗时仍保留两侧留白。
-COMPOSER_CHAT_WIDTH_RATIO = .78
-# 空会话（欢迎页）的输入卡封顶保持旧观感：用户 2026-11-01 反馈 900 在没有
-# 对话时"也很大"，要求空会话保持原来的样子。分状态封顶：对话中 900，
-# 空会话 780（今天上午之前的长期值）。所有档位都**始终居中**。
-COMPOSER_EMPTY_WIDTH = 780
-# 右侧面板**展开**时的封顶。同一支参考录屏（2026-11-01，屏幕 DPR=1.5）里，
-# 面板收起时聊天列 2198 物理、卡片 1356 物理（两侧留白 422/420）；面板展开后
-# 同一条列收到 1662 / 1366 物理，卡片始终 1174 物理（≈783 逻辑），留白仍是
-# 245/97 这种**左右相等**的形状。也就是"面板一开，卡片比正文窄一档、但依旧
-# 在可见车道里居中"。只居中不降档的话，宽窗口下面板展开后卡片宽度纹丝不动，
-# 与录屏里"看得见地收窄一截"不符。
-COMPOSER_PANEL_WIDTH = 780
+# 普通对话在宽屏封顶 810（900 缩小 10%）；缩窗时按聊天区比例收窄，保持两侧留白。
+COMPOSER_WIDTH = 810
+# 普通对话占聊天区约 70.2%（原 78% 缩小 10%），缩窗时仍保留两侧留白。
+COMPOSER_CHAT_WIDTH_RATIO = .702
+# 空会话（欢迎页）的输入卡封顶同步缩小 10%（780 -> 702），保持居中。
+COMPOSER_EMPTY_WIDTH = 702
+# 右侧面板展开时的封顶同步缩小 10%（780 -> 702），并在可见车道里居中。
+COMPOSER_PANEL_WIDTH = 702
 # 右侧工作区展开时，输入卡与车道边缘的固定间距。挤压时的行为是"先吃留白、后收宽度"：车道变窄
 # 时卡片宽度不变，两侧留白同步收缩，收到这个值以后才开始收卡片宽度。
 # 录屏里挤压到极限时左留白 38 物理像素（÷1.5 ≈ 25 逻辑像素），与左面板保持
 # 的就是这段距离；卡片随后一直贴着这条线上继续变窄。
 COMPOSER_COMPACT_SIDE_MARGIN = 25
+COMPOSER_BOTTOM_MARGIN = 14
 
 
 def composer_gutter(scrollbar_width, *, scroll_gap=0):
@@ -133,10 +120,11 @@ class _GlassBuildMixin:
         self.topbar = TopBar(self)
         set_ui_height(self.topbar, WORKSPACE_HEADER_HEIGHT)
         right.addWidget(self.topbar)
-        self._apply_pulse_speed()
         top = QHBoxLayout(self.topbar)
-        top.setContentsMargins(16, 0, 8, 0)
-        top.setSpacing(10)
+        # 右边距 3px + 主面板外边距 8px + 按钮半宽 14px = 25px，与窗口控制按钮（8px 右留白 + 34px/2）对齐；
+        # 按钮间距 6px + 按钮宽 28px = 34px，使三枚顶栏图标与 − / □ / × 紧凑逐列对齐。
+        top.setContentsMargins(16, 0, 3, 0)
+        top.setSpacing(6)
         self.side_toggle = QPushButton()
         self.side_toggle.setObjectName('shellDestination')
         self.side_toggle.setCheckable(True)
@@ -154,7 +142,7 @@ class _GlassBuildMixin:
         self.max_button = flat_button("□", self.toggle_maximized, "windowButton")
         self.close_button = flat_button("×", self.close, "closeButton")
         for item, description in ((self.min_button, "最小化"), (self.max_button, "最大化 / 还原"), (self.close_button, "关闭")):
-            item.setFixedSize(46, WINDOW_BAR_HEIGHT)
+            item.setFixedSize(34, WINDOW_BAR_HEIGHT)
             item.setToolTip(description)
             item.setAccessibleName(description)
             controls.addWidget(item)
@@ -299,7 +287,7 @@ class _GlassBuildMixin:
         self.file_chip_buttons = []
         self._popped_image_keys = set()   # 已播过生长动画的图片附件：重建芯片时不重播
         self.attachment_layout.addStretch()
-        self.composer = LiquidPanel(radius=24, strength=.8)
+        self.composer = LiquidPanel(radius=22, strength=.8)
         self.composer.setObjectName("composer")
         self.stage.composer = self.composer
         self.compose_layout.addWidget(self.composer)
@@ -330,8 +318,8 @@ class _GlassBuildMixin:
         self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer), self.edit_notice)
         self.edit_notice.hide()
         compose = QVBoxLayout(self.composer)
-        compose.setContentsMargins(18, 14, 16, 11)
-        compose.setSpacing(8)
+        compose.setContentsMargins(16, 12, 14, 9)
+        compose.setSpacing(7)
         compose.addWidget(self.attachment_strip)
         self.attachment_strip.hide()
         self.input = PromptEdit()
@@ -379,22 +367,22 @@ class _GlassBuildMixin:
     def _build_composer_toolbar(self, compose: QVBoxLayout) -> None:
         """构建输入卡底部操作行：附件按钮、权限/模型/推理选择器与发送/停止按钮。"""
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(5)
+        toolbar.setSpacing(4)
         self.toolbar = toolbar
-        self.add_button = button("+", self._show_add_menu, "addAttachment", 34)
+        self.add_button = button("+", self._show_add_menu, "addAttachment", 28)
         from codepulse.desktop.chat.desktop_composer_menus import ComposerMenuController
         self.composer_menus = ComposerMenuController(self)
         self.add_button.popup_toggle = PopupToggle.attach(
             self.add_button, lambda: popup_open(self._add_menu), self._dismiss_add_menu)
-        self.add_button.setFixedHeight(34)
+        set_ui_size(self.add_button, 28)
         self.add_button.setToolTip("添加")
         self.add_button.setAccessibleName("添加")
         toolbar.addWidget(self.add_button)
         self.permission_menu = PermissionSelector()
         self.permission_menu.setProperty("composerFlat", True)
-        self.permission_menu.setFont(typography.control_font(15))
+        self.permission_menu.setFont(typography.control_font(12.5))
         self.permission_menu.currentIndexChanged.connect(self._permission_changed)
-        toolbar.addWidget(self.permission_menu)
+        toolbar.addWidget(self.permission_menu, alignment=Qt.AlignmentFlag.AlignVCenter)
         self.plan_badge = label("计划模式", "badge")
         toolbar.addWidget(self.plan_badge)
         self.plan_badge.hide()
@@ -408,13 +396,13 @@ class _GlassBuildMixin:
         from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
         self.provider_menu = ModelReasoningSelector()
         self.provider_menu.setProperty("composerFlat", True)
-        self.provider_menu.setFont(typography.control_font(15))
+        self.provider_menu.setFont(typography.control_font(12.5))
         for provider in self.providers:
             # 只显示模型名：provider 名（如 liwang）属于配置层标识，不该出现在选择模型里。
             self.provider_menu.add_provider(provider)
         self.provider_menu.currentIndexChanged.connect(self._provider_changed)
         self.provider_menu.activated.connect(self._provider_activated)
-        toolbar.addWidget(self.provider_menu)
+        toolbar.addWidget(self.provider_menu, alignment=Qt.AlignmentFlag.AlignVCenter)
         # 圆心要跟模型名「中心对中心」，而不是跟行盒居中。
         self.context_ring.align_with(self.provider_menu)
         self.capability_menu = GlassSelector("能力模式")
@@ -428,21 +416,28 @@ class _GlassBuildMixin:
         self.reasoning_menu.setParent(self.composer)
         self.reasoning_menu.hide()
         self.reasoning_menu.currentIndexChanged.connect(self._reasoning_changed)
-        self.provider_menu.bind_reasoning(self.reasoning_menu)
+        self.provider_menu.bind_reasoning(
+            self.reasoning_menu,
+            provider_lookup=lambda index: self.providers[index] if 0 <= index < len(self.providers) else None,
+            level_getter=self._model_runtime.requested_level_for,
+        )
         self._sync_reasoning_picker()
-        toolbar.addSpacing(6)
-        self.stop_button = button("停止", self.stop, "stop", 34)
-        self.stop_button.setFixedHeight(34)
+        toolbar.addSpacing(5)
+        # 发送/停止圆钮与模型胶囊同高：盒子按「胶囊设计高 + 3」登记进排版缩放，
+        # 圆面（绘制时四周内缩 1.5×档位）直径才正好等于胶囊高度；set_ui_size 让
+        # 字号换档时两者同步重算，不会再出现胶囊越长越大、圆钮原地不动。
+        self.stop_button = button("停止", self.stop, "stop", SEND_ROUND_BUTTON)
+        set_ui_size(self.stop_button, SEND_ROUND_BUTTON)
         self.stop_button.setAccessibleName("停止回复")
         self.stop_button.setToolTip("停止回复")
         self.stop_button.hide()
-        self.send_button = button("↑", self.send, "send", 34)
-        self.send_button.setFixedHeight(34)
+        self.send_button = button("↑", self.send, "send", SEND_ROUND_BUTTON)
+        set_ui_size(self.send_button, SEND_ROUND_BUTTON)
         self.send_button.setToolTip("发送 · Enter")
         self.send_button.setEnabled(False)
         self.send_controls = QStackedWidget()
         self.send_controls.setFrameShape(QFrame.Shape.NoFrame)
-        self.send_controls.setFixedSize(34, 34)
+        set_ui_size(self.send_controls, SEND_ROUND_BUTTON)
         self.send_controls.addWidget(self.send_button)
         self.send_controls.addWidget(self.stop_button)
         toolbar.addWidget(self.send_controls)
@@ -557,7 +552,7 @@ class _GlassBuildMixin:
         """同步定位输入卡、欢迎页、对话转录区及所有浮层附件组件。"""
         # 横向落位恒居中，见 _composer_cap 说明。
         x = max(0, round((lane - width) / 2))
-        bottom_margin = 24
+        bottom_margin = COMPOSER_BOTTOM_MARGIN
         empty = not self.showing_chat
         self.welcome.setVisible(empty)
         if empty:
@@ -651,7 +646,7 @@ class _GlassBuildMixin:
             self._floating_transcript_bar = bar
 
     def _sync_transcript_right_chrome(self) -> None:
-        """对齐最右缘的滚动条与消息纲要条（概览停靠时在概览右侧，未停靠时贴舞台右缘）。"""
+        """对齐最右缘的滚动条（概览停靠时在概览右侧，未停靠时贴舞台右缘）与左侧消息纲要条。"""
         self._sync_transcript_scrollbar_mount()
         transcript = self.transcript
         if transcript is None:
@@ -664,15 +659,13 @@ class _GlassBuildMixin:
             bar.raise_()
         navigator = getattr(self, "message_navigator", None)
         if navigator is not None:
-            navigator.bind(transcript)
-            nav_parent = navigator.parentWidget() or self.chat_panel
-            # The rail follows the visible scrollbar handle (5px wide with a
-            # 2px right gap), not the full grab width: at large scrollbar
-            # settings the slot is mostly transparent, and anchoring to it
-            # left the rail floating far from the window edge.
-            rail_right = (nav_parent.width() - ChatTranscript.HANDLE_RIGHT_GAP
-                          - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
-            navigator.place(transcript.height(), rail_right)
+            if navigator._transcript is not transcript:
+                navigator.bind(transcript)
+            elif not navigator._entries and (transcript.messages or getattr(transcript, "_earlier_count", 0)):
+                navigator.refresh()
+            # 纲要条锚定在舞台左缘，避开左侧栏拖拽热区（NavigationResizeHandle），
+            # 不再与右侧滚动条、停靠概览或工作区竞争右缘空间。
+            navigator.place(transcript.height(), NAV_RAIL_EDGE_GAP)
             nav_visible = bool(self.showing_chat and transcript.isVisible() and navigator.has_entries)
             navigator.setVisible(nav_visible)
             if nav_visible:

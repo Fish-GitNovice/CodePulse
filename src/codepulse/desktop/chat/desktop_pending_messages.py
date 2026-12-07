@@ -13,14 +13,10 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
 from PySide6.QtGui import QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
 
+from codepulse.desktop.chat.desktop_chat_widgets import _EDIT_PENCIL_SVG
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
 from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
-
-_EDIT_PENCIL_SVG = (
-    '<path d="M4.2 19.8 5.2 15.1 16.3 4.0 20.0 7.7 8.9 18.8 Z"/>'
-    '<path d="M13.8 6.5 16.3 4.0 20.0 7.7 17.5 10.2 Z" fill="currentColor" stroke="none"/>'
-)
 
 
 @dataclass(eq=False)
@@ -113,8 +109,8 @@ class _PendingActionButton(QPushButton):
             elif self._kind == 'edit':
                 ratio = painter.device().devicePixelRatioF() or 1.0
                 pixmap = render_svg(
-                    wrap_body(_EDIT_PENCIL_SVG, theme.token('ink' if hovered else 'muted'), stroke=1.6),
-                    dpr=ratio, width=15, height=15,
+                    wrap_body(_EDIT_PENCIL_SVG, theme.token('ink' if hovered else 'muted'), stroke=1.45),
+                    dpr=ratio, width=16, height=16,
                 )
                 width, height = pixmap.width() / ratio, pixmap.height() / ratio
                 origin = QPointF(
@@ -160,6 +156,7 @@ class PendingMessageRow(QFrame):
         self.preview.setMinimumWidth(0)
         self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         theme.style_widget(self.preview, 'background:transparent; border:none; color:@ink;')
+        self.preview.installEventFilter(self)
         layout.addWidget(self.preview, 1)
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
@@ -210,6 +207,11 @@ class PendingMessageRow(QFrame):
         elif attachment_summary and (truncated or elided != attachment_summary):
             parts.append(f'附件：{attachment_summary}')
         self.preview.setToolTip('\n'.join(parts))
+
+    def eventFilter(self, watched, event):
+        if watched is self.preview and event.type() == QEvent.Type.Resize:
+            self._elide()
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

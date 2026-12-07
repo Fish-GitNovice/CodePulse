@@ -1,6 +1,7 @@
 """Validated, bounded vision attachments; no temporary clipboard files required."""
 from __future__ import annotations
 
+import atexit
 import base64
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -30,6 +31,7 @@ _THUMB_CACHE_LIMIT = 64
 
 _IMAGE_EXECUTOR: ThreadPoolExecutor | None = None
 _EXECUTOR_LOCK = threading.Lock()
+_EXECUTOR_ATEXIT_REGISTERED = False
 _THUMB_LOCK = threading.Lock()
 _THUMB_CACHE: OrderedDict[tuple[int, int], QPixmap] = OrderedDict()
 _THUMB_FINALIZERS: dict[int, weakref.finalize] = {}
@@ -42,11 +44,23 @@ class ImageEncodeRelay(QObject):
 
 
 def _image_executor() -> ThreadPoolExecutor:
-    global _IMAGE_EXECUTOR
+    global _IMAGE_EXECUTOR, _EXECUTOR_ATEXIT_REGISTERED
     with _EXECUTOR_LOCK:
         if _IMAGE_EXECUTOR is None:
             _IMAGE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="codepulse-img")
+        if not _EXECUTOR_ATEXIT_REGISTERED:
+            atexit.register(shutdown_image_executor, wait=False)
+            _EXECUTOR_ATEXIT_REGISTERED = True
         return _IMAGE_EXECUTOR
+
+
+def shutdown_image_executor(*, wait: bool = False) -> None:
+    """Shut down the background image encoding executor during application exit."""
+    global _IMAGE_EXECUTOR
+    with _EXECUTOR_LOCK:
+        executor, _IMAGE_EXECUTOR = _IMAGE_EXECUTOR, None
+    if executor is not None:
+        executor.shutdown(wait=wait, cancel_futures=True)
 
 
 def _bound_qimage(image: QImage) -> QImage:
@@ -556,8 +570,77 @@ def _human_file_size(path: Path) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
+def extract_attached_files(attachment_context: str | None) -> dict[str, str]:
+    """从消息的 attachment_context 中提取 `{path: content}` 文档字典。"""
+    raw = str(attachment_context or "").strip()
+    if not raw:
+        return {}
+    candidates: list[str] = []
+    marker = "用户添加的文件：\n"
+    if marker in raw:
+        after = raw.split(marker, 1)[1].strip()
+        candidates.append(after.split("\n\n", 1)[0].strip())
+    if raw.startswith("["):
+        candidates.append(raw)
+
+    files: dict[str, str] = {}
+    decoder = json.JSONDecoder()
+    for text in candidates:
+        if not text.startswith("["):
+            continue
+        try:
+            items, _ = decoder.raw_decode(text)
+        except ValueError:
+            continue
+        if not isinstance(items, list):
+            continue
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            path = str(entry.get("path") or "").strip()
+            content = entry.get("content")
+            if path and isinstance(content, str) and path not in files:
+                files[path] = content
+        if files:
+            break
+    return files
+
+
+def strip_attached_files_context(attachment_context: str | None) -> str:
+    """移除 `用户添加的文件` 段，保留其他附加段落（如长期目标、额外提示）。"""
+    raw = str(attachment_context or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        try:
+            items, end = json.JSONDecoder().raw_decode(raw)
+            if isinstance(items, list):
+                return raw[end:].strip()
+        except ValueError:
+            return raw
+    marker = "用户添加的文件：\n"
+    if marker not in raw:
+        return raw
+    head, tail = raw.split(marker, 1)
+    parts = [head.strip()] if head.strip() else []
+    tail_stripped = tail.lstrip()
+    if tail_stripped.startswith("["):
+        try:
+            _, end = json.JSONDecoder().raw_decode(tail_stripped)
+            rest = tail_stripped[end:].strip()
+            if rest:
+                parts.append(rest)
+        except ValueError:
+            pass
+    return "\n\n".join(parts)
+
+
 def extract_attached_file_paths(attachment_context: str | None) -> list[str]:
     """从消息的 attachment_context 中提取用户附带的文档路径列表（兼容纯 JSON 与带标题分段）。"""
+    return list(extract_attached_files(attachment_context).keys()) or _extract_paths_fallback(attachment_context)
+
+
+def _extract_paths_fallback(attachment_context: str | None) -> list[str]:
     raw = str(attachment_context or "").strip()
     if not raw:
         return []

@@ -64,10 +64,12 @@ class _GlassAppearanceMixin:
             # Upgrade old index-only profiles once, after controls exist so a
             # write failure can be reported without breaking window startup.
             self._persist_preferences(provider_index=self.provider_index)
+        previous_mode = getattr(self, "permission_mode", None)
         self.permission_mode = preferences.permission_mode
+        if self.busy and previous_mode != self.permission_mode and hasattr(self, "_sync_running_permission_mode"):
+            self._sync_running_permission_mode(self.permission_mode)
         self.capability_mode = preferences.capability_mode
         self._sync_provider_runtime(refresh_ring=refresh_ring)
-        self._apply_pulse_speed()
         self.enabled_tools = set(preferences.enabled_tools)
         self.max_iterations = MAX_ITERATIONS
         self.show_usage = preferences.show_usage

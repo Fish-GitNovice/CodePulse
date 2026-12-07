@@ -112,6 +112,21 @@ def table_clipboard(table):
     return mime
 
 
+def strip_leading_empty_header_blocks(document):
+    """Drop the spare empty block Qt's Markdown importer can inject into header cells after a fence."""
+    for table in reversed(list(tables(document))):
+        if table.rows() <= 0 or table.columns() <= 0:
+            continue
+        for column in reversed(range(table.columns())):
+            cell = table.cellAt(0, column)
+            cell_cursor = cell.firstCursorPosition()
+            first_block = cell_cursor.block()
+            if (not first_block.text()
+                    and first_block.next().isValid()
+                    and first_block.next().position() <= cell.lastCursorPosition().position()):
+                cell_cursor.deleteChar()
+
+
 def tables(document):
     pending = list(document.rootFrame().childFrames())
     while pending:
@@ -349,15 +364,23 @@ class _TablePaintGeometry(QObject):
                     rows = table.rows()
                     cols = table.columns()
                     if rows > 0 and cols > 0:
-                        first_b = table.cellAt(0, 0).firstCursorPosition().block()
-                        last_b = table.cellAt(rows - 1, cols - 1).lastCursorPosition().block()
-                        r0 = self.layout.blockBoundingRect(first_b)
-                        r1 = self.layout.blockBoundingRect(last_b)
+                        top_y = min(
+                            self.layout.blockBoundingRect(
+                                table.cellAt(0, col).firstCursorPosition().block()
+                            ).top()
+                            for col in range(cols)
+                        )
+                        bottom_y = max(
+                            self.layout.blockBoundingRect(
+                                table.cellAt(rows - 1, col).lastCursorPosition().block()
+                            ).bottom()
+                            for col in range(cols)
+                        )
                         bounds = QRectF(
                             0.0,
-                            r0.top() - pad - fmt.topMargin(),
+                            top_y - pad - fmt.topMargin(),
                             max(1.0, document.textWidth() if document.textWidth() > 0 else 10000.0),
-                            max(1.0, r1.bottom() - r0.top() + pad * 2 + fmt.topMargin() + fmt.bottomMargin()),
+                            max(1.0, bottom_y - top_y + pad * 2 + fmt.topMargin() + fmt.bottomMargin()),
                         )
                     else:
                         bounds = self.layout.frameBoundingRect(table).adjusted(-pad, -pad, pad, pad)
@@ -402,27 +425,29 @@ def paint_tables(browser, painter, clip=None):
         rect, columns, rows = cache.geometry(document, table)
         rect.translate(offset)
         # A hidden scrollbar may still move by Qt's column-rounding overflow.
-        # Inset both visible edges before stroking, including that tiny offset.
-        rect.setLeft(max(rect.left(), 0.))
-        rect.setRight(min(rect.right(), float(browser.viewport().width())))
-        rect.adjust(.5, .5, -.5, -.5)
+        # Clamp only when no horizontal scroll is active; otherwise preserve the
+        # scrolled geometry so Qt's clip hides off-screen borders cleanly.
+        if (browser.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+                or browser.horizontalScrollBar().maximum() == 0):
+            rect.setLeft(max(rect.left(), 0.))
+            rect.setRight(min(rect.right(), float(browser.viewport().width())))
         if not rect.intersects(clip):
             continue
+        card_rect, ratio = theme._snapped_surface_rect(painter, rect)
         path = QPainterPath()
-        radius = 10
-        path.addRoundedRect(rect, radius, radius)
+        radius = min(10.0, card_rect.width() / 2.0, card_rect.height() / 2.0)
+        path.addRoundedRect(card_rect, radius, radius)
         painter.save()
         painter.setClipPath(path)
         body_token = 'table_bg' if theme.animation_enabled() else 'canvas'
         painter.fillPath(path, theme.token_color(body_token))
-        header_bottom = rows[0] + offset.y() if rows else rect.bottom()
+        header_bottom = rows[0] + offset.y() if rows else card_rect.bottom()
         if theme.animation_enabled():
             header_fill = theme.token_color('table_header')
         else:
             header_fill = QColor(theme.token_color('sheet_alt'))
             header_fill.setAlpha(140 if theme.is_dark() else 190)
-        painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), header_bottom - rect.top()), header_fill)
-        ratio = painter.device().devicePixelRatioF() or 1.0
+        painter.fillRect(QRectF(card_rect.left(), card_rect.top(), card_rect.width(), header_bottom - card_rect.top()), header_fill)
         hairline = 1.0 / ratio
         header_rule = QColor(theme.token_color('border'))
         header_rule.setAlpha(230 if theme.animation_enabled() else 235)
@@ -432,7 +457,7 @@ def paint_tables(browser, painter, clip=None):
         painter.setPen(Qt.PenStyle.NoPen)
         for index, y in enumerate(rows):
             rule_y = round((y + offset.y()) * ratio) / ratio
-            painter.fillRect(QRectF(rect.left(), rule_y, rect.width(), hairline),
+            painter.fillRect(QRectF(card_rect.left(), rule_y, card_rect.width(), hairline),
                              header_rule if index == 0 else row_rule)
         painter.restore()
-        theme.paint_outline(painter, rect, radius, "border")
+        theme.paint_outline(painter, rect, 10, "border")

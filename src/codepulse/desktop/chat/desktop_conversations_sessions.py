@@ -95,6 +95,12 @@ class _ConversationSessionsMixin:
         w._overview_plan = None
         w._overview_last_elapsed_sec = 0.0
         w._turn_started = None
+        w._turn_finished = None
+        w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
+        w.tool_count = 0
+        w.mcp_summary = []
+        if hasattr(w, "_provider_window"):
+            w.context_window = w._provider_window()
         w._refresh_attachments()
         overview = getattr(w, "overview_store", None)
         if overview is not None:
@@ -103,6 +109,9 @@ class _ConversationSessionsMixin:
         if background is not None:
             background.refresh()
         w.sessions_box.clearSelection()
+        navigation = getattr(w, "sidebar_navigation", None)
+        if navigation is not None:
+            navigation.clear_session_selections()
         w._set_status("")
         if not silent:
             # 这三件事都会让整块对话区换一张脸：清空消息、显示欢迎页、把标题改成
@@ -132,16 +141,23 @@ class _ConversationSessionsMixin:
                 run_controller = run.controller
                 if getattr(run_controller, "session_id", None) and run_controller.conversation.history:
                     live_projects.add(run_controller.project)
+        reuse_idle = bool(getattr(self, "_reuse_idle_projects_once", False))
+        cache = getattr(self, "_project_metas_cache", None)
         for project in w.project_registry.session_paths:
             deferred = []
-            live = self._live_conversations(project) if project in live_projects else None
-            # 前台会话与所有后台仍在跑的会话都用内存历史覆盖，避免流式写入时反复重扫档案。
-            project_metas = _dc_list_sessions(
-                str(project),
-                live=live,
-                fast_uncached_bytes=64 * 1024,
-                deferred=deferred,
-            )
+            if reuse_idle and project not in live_projects and cache is not None and project in cache:
+                project_metas = list(cache[project])
+            else:
+                live = self._live_conversations(project) if project in live_projects else None
+                # 前台会话与所有后台仍在跑的会话都用内存历史覆盖，避免流式写入时反复重扫档案。
+                project_metas = _dc_list_sessions(
+                    str(project),
+                    live=live,
+                    fast_uncached_bytes=64 * 1024,
+                    deferred=deferred,
+                )
+                if cache is not None and not deferred:
+                    cache[project] = list(project_metas)
             by_id = {session.session_id: session for session in project_metas}
             for session in project_metas:
                 entries.append((session, project))
@@ -499,9 +515,20 @@ class _ConversationSessionsMixin:
                     sibling = listing.item(index)
                     if sibling.data(Qt.ItemDataRole.UserRole) == session_id and w._session_project(sibling) == project:
                         sibling.setText(title)
+        registry = getattr(w, "project_registry", None)
+        if registry is not None:
+            view = registry.views.get(project)
+            if view is not None and view.session_id == session_id:
+                view.title = title
+        runs = getattr(w, "session_runs", None)
+        if runs is not None:
+            run = runs.find(project, session_id)
+            if run is not None:
+                run.title = title
         if session_id == w.session_id and project == w.project:
             w._set_chat_title(title)
-        w._set_status("会话已重命名")
+        w._refresh_sessions()
+        w._set_status("会话已重命名", timeout_ms=3000)
 
     def _export_session(self, item):
         w = self.window
@@ -521,7 +548,7 @@ class _ConversationSessionsMixin:
         except (OSError, ValueError) as exc:
             w._set_status(f"导出失败：{exc}")
             return
-        w._set_status(f"已导出到 {path}")
+        w._set_status(f"已导出到 {path}", timeout_ms=4000)
 
     def _delete_session(self, item):
         """侧栏菜单入口：删的是「选中的那条」，按列表项定位。"""

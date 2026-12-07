@@ -105,6 +105,7 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
         builder._background_focus_y = focus_y
         if commit() is False:
             builder._background_fit = window.background_fit
+            builder._background_position = window.background_position
             builder._background_zoom = window.background_zoom
             builder._background_focus_x = window.background_focus_x
             builder._background_focus_y = window.background_focus_y

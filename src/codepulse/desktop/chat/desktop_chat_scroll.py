@@ -25,6 +25,9 @@ class TranscriptWheelScroll(SmoothWheelScroll):
         ws = getattr(win, "file_workspace", None) if win is not None else None
         preview = getattr(ws, "_html_preview_page", None) if ws is not None else None
         if preview is not None and preview.isVisible() and not getattr(preview, "_unloaded", True):
+            view = getattr(preview, "view", None)
+            if view is not None and getattr(view, "_scroll_raf_paused", False):
+                return base
             ema = getattr(self, "_cycle_ema_ms", 0.0)
             if ema > 20.0:
                 return min(28, max(16, base, round(ema)))
@@ -37,8 +40,8 @@ class TranscriptWheelScroll(SmoothWheelScroll):
         if prev > 0.0 and self.timer.isActive():
             dt_ms = (now - prev) * 1000.0
             if 4.0 < dt_ms < 120.0:
-                ema = getattr(self, "_cycle_ema_ms", dt_ms)
-                self._cycle_ema_ms = ema * 0.7 + dt_ms * 0.3
+                prev_ema = getattr(self, "_cycle_ema_ms", 0.0)
+                self._cycle_ema_ms = dt_ms if prev_ema <= 0.0 else (prev_ema * 0.7 + dt_ms * 0.3)
         self._last_tick_at = now
         super().advance()
         if self.timer.isActive():
@@ -58,6 +61,9 @@ class TranscriptWheelScroll(SmoothWheelScroll):
         if self.target < self.start:
             self.view.follow_bottom = False
             self.view._scroll_timer.stop()
+        pause_hook = getattr(self.view, "_begin_scroll_preview_hold", None)
+        if callable(pause_hook):
+            pause_hook()
 
 
 def __getattr__(name: str):

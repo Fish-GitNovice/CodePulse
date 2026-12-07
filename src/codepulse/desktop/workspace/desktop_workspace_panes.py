@@ -126,14 +126,11 @@ WORKSPACE_SNAP_DISTANCE = 24
 # "界面稍微动一下就被关掉"）。收起必须是明确的多余拖动，而不是位置巧合。
 WORKSPACE_COLLAPSE_PULL = 120
 WORKSPACE_RESIZE_GRIP = 8
-# 分隔竖线**悬停 / 拖动时**两端的渐隐长度，按**物理像素**算。早先按高度比例（16%）渐隐，
-# 1200 高的面板两端各有近 200 像素是空的：那不是"线在淡出"，是"线两头断了"。固定一小段之后，
-# 线在 100%～200% 缩放下都是同一条过渡带，宽度和手感都不随窗口高度漂。
-# 鼠标不在上面时不走这条：静息态是一根到底的实线。
-EDGE_FADE_PX = 60.0
-# 悬停渐隐的保底亮度：两端只是变浅，线本身还在，不淡到透明。0.5 时端点仍比
-# 静息线（`border_strong`）深一截；0.4 以下端点会退回静息亮度，读起来又是"没了"。
-EDGE_HOVER_KEEP = 0.5
+# 分隔竖线在**任何**状态下都是一根同亮度的实线：只有亮度档位（静息 < 悬停 < 拖动），
+# 从上到下没有渐变。曾经悬停/拖动时两端各留 60 物理像素渐隐，本意是让线头跟窗口
+# 上下缘接得柔和；但 1 物理像素宽的线一淡，读起来就是"两端变细了"（用户截图反馈），
+# 亮着的分隔线反而成了两头断开的残线。
+
 # 右侧栏（FileWorkspace）左上角的圆角。面板上、右、下三边都贴着窗口，只有左上角
 # 是"游离"的：它正对着会话列，圆一下才和会话栏右上角那条 16px 曲线对上——两块纸
 # 各朝内容区收一个圆角，中间的壁纸从缺口透出来。
@@ -293,26 +290,19 @@ def _render_pixmap(source, color, dpr, size):
     return svg_pixmap(source, color, dpr, size, size)
 
 
-def _hairline_fade(rect: QRectF, color: QColor, fade: float = 0.16,
-                   keep: float = 0.0) -> QLinearGradient:
+def _hairline_fade(rect: QRectF, color: QColor, fade: float = 0.16) -> QLinearGradient:
     """沿线的走向做「中间亮、向两端慢慢变浅」：中段保住全亮，首尾各让 `fade` 渐隐。
 
-    竖线沿上下两端渐隐，横线沿左右两端。分隔线再高也不该是一条顶天立地的
-    实色光柱——两端淡出后跟窗口上下缘的收边才接得上。
-
-    `fade` 是按比例给的，所以面板越高、渐隐段越长：1200 高的右栏按 0.16 算，
-    两端各有近 200 像素看不到线，读起来不是"线在淡出"而是"线两头断了"。
-    拖拽竖线那种整屏高的线因此传一个折成比例的固定像素数进来。
-
-    `keep` 是两端的保底亮度（占 `color` 自身透明度的比例）：默认 0 淡到透明；
-    拖拽竖线传正值，两端只是变浅、线还在。
+    竖线沿上下两端渐隐，横线沿左右两端——这是给**接缝**用的：接缝本身就淡，
+    两端再收一点才跟窗口上下缘的收边接得上。分隔竖线不走这里（见 `WorkspaceEdge`）：
+    亮着的线一渐隐，1 物理像素的线头就读成"两端变细"。
     """
     if rect.height() >= rect.width():
         gradient = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
     else:
         gradient = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.top())
     faded = QColor(color)
-    faded.setAlpha(round(color.alpha() * min(1.0, max(0.0, float(keep)))))
+    faded.setAlpha(0)
     edge = min(0.45, max(0.0, float(fade)))
     gradient.setColorAt(0.0, faded)
     gradient.setColorAt(edge, color)
@@ -506,18 +496,16 @@ class WorkspaceEdge(QWidget):
             core_rect = QRectF(0.0, top, line_w, span)
             dragging = self._drag_x is not None
             if not (self._hovered or dragging):
-                # 鼠标不在上面：一根到底的实线，两端不淡出。
+                # 鼠标不在上面：静息亮度，同样是一根到底的实线。
                 painter.fillRect(core_rect, self._idle_color())
                 return
-            # 悬停 / 拖动：中段提亮，两端在固定像素内慢慢变浅——只是变浅，
-            # 保底 `EDGE_HOVER_KEEP`，线本身一直在。
-            fade_px = min(EDGE_FADE_PX, span * ratio * 0.28)
-            fade = fade_px / max(1.0, span * ratio)
+            # 悬停 / 拖动：只提亮度，整条线同色同宽。两端不渐隐——1 物理像素的线
+            # 一淡就变成"线头收细"，亮起来的分隔线不能是两头断开的残线。
             if theme.is_dark():
                 core = QColor(255, 255, 255, 210 if dragging else 155)
             else:
                 core = QColor(0, 0, 0, 140 if dragging else 96)
-            painter.fillRect(core_rect, _hairline_fade(core_rect, core, fade, EDGE_HOVER_KEEP))
+            painter.fillRect(core_rect, core)
 
     @staticmethod
     def _idle_color() -> QColor:
@@ -1246,7 +1234,8 @@ class _HairlineSplitterHandle(QSplitterHandle):
     """1-physical-pixel splitter handle fallback when handleWidth > 0."""
 
     def paintEvent(self, event):
-        if self.width() <= 0 or self.height() <= 0:
+        splitter = self.splitter()
+        if splitter is None or splitter.handleWidth() <= 0 or self.width() <= 0 or self.height() <= 0:
             return
         if self.orientation() != Qt.Orientation.Horizontal:
             with QPainter(self) as painter:
@@ -1282,6 +1271,10 @@ class _HairlineSplitter(QSplitter):
         super().setOrientation(orientation)
         self._sync_grip()
 
+    def setSizes(self, sizes):
+        super().setSizes(sizes)
+        self._sync_grip()
+
     def _attach_pane_watchers(self):
         panes = tuple(self.widget(i) for i in range(min(2, self.count())))
         if panes == self._watched_panes:
@@ -1299,9 +1292,14 @@ class _HairlineSplitter(QSplitter):
             QFrame.childEvent(self, event)
             return
         super().childEvent(event)
-        if event.type() in (QEvent.Type.ChildAdded, QEvent.Type.ChildRemoved):
-            self._attach_pane_watchers()
+        if event.type() in (QEvent.Type.ChildAdded, QEvent.Type.ChildPolished, QEvent.Type.ChildRemoved):
             self._sync_grip()
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:
+            self._sync_grip()
+        return result
 
     def eventFilter(self, watched, event):
         if event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
@@ -1318,6 +1316,7 @@ class _HairlineSplitter(QSplitter):
         self._sync_grip()
 
     def _sync_grip(self, *_):
+        self._attach_pane_watchers()
         if self.count() < 2 or self.width() <= 0 or self.height() <= 0:
             self._grip.hide()
             return

@@ -22,7 +22,12 @@ from codepulse.media.comfyui_image import (WorkflowUnavailable, auth_fields, dis
                                      probe, read_workflow, settings_from_workflow,
                                      split_credentials, validate_settings, validate_workflow)
 from codepulse.config import ConfigError
-from codepulse.desktop.settings.desktop_provider_editor import FeedbackLabel, action, field_label
+from codepulse.desktop.settings.desktop_provider_editor import (
+    FeedbackLabel,
+    action,
+    field_label,
+    finish_qthread_before_quit,
+)
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, ui_font
 from codepulse.media.image_generation import ImageGenerationError
 
@@ -56,7 +61,7 @@ class WorkflowDiscovery(QThread):
 
     @Slot()
     def finish_before_quit(self):
-        self.wait()
+        finish_qthread_before_quit(self)
 
     def run(self):
         try:
@@ -91,7 +96,7 @@ class LatencyProbe(QThread):
 
     @Slot()
     def finish_before_quit(self):
-        self.wait()
+        finish_qthread_before_quit(self)
 
     def run(self):
         started = time.monotonic()
@@ -455,6 +460,7 @@ class ComfyUISettings(QFrame):
         self._discovery = None
         self._probe = None
         self._revision = 0
+        self._probe_revision = 0
         self._inherited = False
         self._splitting = False
         self._model_combo = model_combo
@@ -1035,6 +1041,7 @@ class ComfyUISettings(QFrame):
             return
         self.ping_button.setEnabled(False)
         self._set_tone("warn", "测试中")
+        self._probe_revision = self._revision
         self._probe = thread = LatencyProbe(address, self._form_auth() or embedded)
         thread.result.connect(self._probe_result)
         thread.finished.connect(thread.deleteLater)
@@ -1045,7 +1052,10 @@ class ComfyUISettings(QFrame):
         thread = self._probe
         self._probe = None
         self.ping_button.setEnabled(True)
-        if thread is None or thread.address != self.server.text().strip():
+        if (thread is None or self._probe_revision != self._revision
+                or thread.address != self.server.text().strip()
+                or self.backend.currentData() != "comfyui"):
+            self._refresh_summary()
             return
         if ok:
             self.latency.setText(f"({milliseconds}ms)")

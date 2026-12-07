@@ -5,7 +5,7 @@ import json
 import math
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QFontMetrics, QFontMetricsF,
     QPainter, QTextCursor,
@@ -64,6 +64,56 @@ from codepulse.desktop.chat.desktop_activity_items import (
     ToolGlyph,
 )
 
+def _is_absolute_path(path: str) -> bool:
+    return bool(
+        path.startswith(("/", "\\\\"))
+        or (len(path) >= 3 and path[1] == ":" and path[2] in ("\\", "/"))
+    )
+
+
+def _short_read_path(raw_path: str) -> str:
+    if _is_absolute_path(raw_path):
+        return raw_path.replace("\\", "/").rsplit("/", 1)[-1] or raw_path
+    return raw_path
+
+
+def read_scope_label(arguments: dict) -> str:
+    """Format a compact line-range or mode label for a ``read`` call."""
+    if not arguments:
+        return ""
+    if arguments.get("outline"):
+        return "结构大纲"
+    if arguments.get("count_rows"):
+        return "行数统计"
+    stat = arguments.get("stat")
+    column = arguments.get("column")
+    if stat and column:
+        return f"{column} ({stat})"
+    offset = arguments.get("offset")
+    if offset is None:
+        offset = arguments.get("start_line")
+    limit = arguments.get("limit")
+    has_offset = isinstance(offset, int) and not isinstance(offset, bool) and offset > 0
+    has_limit = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+    if not has_offset and not has_limit:
+        return ""
+    start = offset if has_offset else 1
+    if has_limit:
+        end = start + limit - 1
+        return f"L{start}" if limit == 1 else f"L{start}–{end}"
+    return f"L{start}+"
+
+
+def format_read_summary(arguments: dict) -> tuple[str, str, str]:
+    """Return ``(summary_text, display_path, raw_path)`` for a ``read`` row."""
+    raw_path = str(arguments.get("path") or arguments.get("file_path") or "")
+    display_path = _short_read_path(raw_path) if raw_path else ""
+    scope = read_scope_label(arguments)
+    if display_path and scope:
+        return f"{display_path} · {scope}", display_path, raw_path
+    return display_path or scope, display_path, raw_path
+
+
 class ToolRecord(QFrame):
     changed = Signal()
 
@@ -88,6 +138,8 @@ class ToolRecord(QFrame):
         # 只读尝试的失败默认不占行，折进过程区末尾的一行计数；用户点开才露出来。
         self._quiet_activity = False
         self._aggregated = False
+        self._grouped = False
+        self._group_revealed = False
         self.revealed = False
         self.user_toggled = False
         self.added = 0
@@ -281,9 +333,14 @@ class ToolRecord(QFrame):
         summary = self.summary()
         raw_path = str(self.arguments.get('path') or self.arguments.get('file_path') or '')
         file_path = str(self.arguments.get('path') or '') if self.name in EDIT_TOOLS else ''
+        display_path = raw_path
+        if self.name == 'read':
+            read_summary, display_path, raw_path = format_read_summary(self.arguments)
+            if read_summary:
+                summary = read_summary
         hover_path = (
             raw_path
-            if (file_path or (self.name in {'read', 'validate_file', 'read_media'} and raw_path and raw_path != summary))
+            if (file_path or (self.name in {'read', 'validate_file', 'read_media'} and raw_path and raw_path != display_path))
             else ''
         )
         if file_path:
@@ -320,11 +377,28 @@ class ToolRecord(QFrame):
         self._sync_visibility()
 
     def _sync_visibility(self):
-        visible = not self._quiet_activity and (not self._aggregated or self.revealed)
+        visible = (
+            not self._quiet_activity
+            and (not self._aggregated or self.revealed)
+            and (not self._grouped or self._group_revealed)
+        )
         if visible != (not self.isHidden()) or (
             not visible and not self.testAttribute(Qt.WidgetAttribute.WA_WState_ExplicitShowHide)
         ):
             self.setVisible(visible)
+
+    def set_grouped(self, grouped: bool, *, revealed: bool = False) -> None:
+        """由连续同文件读取分组折叠/展开，并缩进子行以体现层级。"""
+        grouped = bool(grouped)
+        revealed = bool(revealed) if grouped else False
+        left = 20 if grouped else 0
+        if self.layout().contentsMargins().left() != left:
+            self.layout().setContentsMargins(left, 0, 0, 0)
+        if grouped == self._grouped and revealed == self._group_revealed:
+            return
+        self._grouped = grouped
+        self._group_revealed = revealed
+        self._sync_visibility()
 
     def set_revealed(self, revealed):
         """用户点了「另有 N 项未成功」：把折起来的这几条露出来（或再收起）。"""
@@ -632,6 +706,13 @@ class ActivityDisclosure(ContentHitButton):
         self.setFont(self.label_font)
         theme.style_widget(self, "QPushButton { background:transparent; border:0; color:@muted; text-align:left; }")
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            if hasattr(self, "label_font") and self.font() != self.label_font:
+                self.label_font = self.font()
+                self.update()
+
     def _text_left(self):
         # A trailing chevron leaves no leading slot. Only actual icons need one.
         return 26 if self.leading_symbol else 0
@@ -707,7 +788,6 @@ class ActivityThought(QFrame):
         self.streaming = False
         self.browser = None
         self.markdown = None
-        self._more_button = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 4)
         layout.setSpacing(4)
@@ -752,24 +832,21 @@ class ActivityThought(QFrame):
         self._fit()
 
     def append(self, text, *, live=False, allow=None):
-        """就地追加一段；``allow`` 是本块还能上屏多少字符（历史首屏预算）。"""
+        """就地追加一段思考内容（保留完整原文，展开时在有界视口内滚动阅读）。"""
         if not text:
             return
         self.text += text
-        piece = text if allow is None else text[:max(0, allow)]
-        self.shown += piece
+        self.shown += text
         self._sync_label()
         if live and not self.completed and self.browser is None:
             self.toggle.setChecked(True)
             return
-        if self.browser is not None and piece:
+        if self.browser is not None:
             follow = self._follows_bottom()
-            self.markdown.append(piece, live=live)
+            self.markdown.append(text, live=live)
             self._fit()
             if follow:
                 self._scroll_to_bottom()
-        if len(self.shown) < len(self.text):
-            self._show_more()
         self.changed.emit()
 
     def _follows_bottom(self):
@@ -779,29 +856,6 @@ class ActivityThought(QFrame):
     def _scroll_to_bottom(self):
         bar = self.browser.verticalScrollBar()
         bar.setValue(bar.maximum())
-
-    def _show_more(self):
-        if self._more_button is None:
-            button = QPushButton("查看完整思考", self)
-            button.setObjectName("expandHistoricalReasoning")
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(self._expand)
-            self.layout().addWidget(button)
-            self._more_button = button
-        self._more_button.setVisible(self.toggle.isChecked() and len(self.shown) < len(self.text))
-
-    def _expand(self):
-        self.shown = self.text
-        if self.browser is None:
-            self.toggle.setChecked(True)
-        else:
-            self.browser.clear()
-            self.markdown = ReasoningMarkdown(self.browser, self._font(), theme.color(typography.MUTED))
-            self.markdown.append(self.text, done=not self.streaming, live=self.streaming)
-            self._fit()
-        if self._more_button is not None:
-            self._more_button.hide()
-        self.changed.emit()
 
     def _toggle(self, checked):
         if checked and self.browser is None:
@@ -817,12 +871,7 @@ class ActivityThought(QFrame):
             browser.viewport().setAutoFillBackground(False)
             browser.document().setDocumentMargin(0)
             browser.document().documentLayout().documentSizeChanged.connect(self._fit)
-            # 「查看完整思考」可能先于浏览器建出来，插在它前面别让按钮跑到内容上方。
-            index = self.layout().indexOf(self._more_button) if self._more_button is not None else -1
-            if index >= 0:
-                self.layout().insertWidget(index, browser)
-            else:
-                self.layout().addWidget(browser)
+            self.layout().addWidget(browser)
             self.markdown = ReasoningMarkdown(browser, self._font(), theme.color(typography.MUTED))
             self.markdown.append(self.shown, done=not self.streaming, live=self.streaming)
             self.apply_layout()
@@ -834,8 +883,6 @@ class ActivityThought(QFrame):
         if self.browser is not None:
             self.browser.setVisible(checked)
             self._fit()
-        if self._more_button is not None:
-            self._more_button.setVisible(checked and len(self.shown) < len(self.text))
         self.changed.emit()
 
     def apply_layout(self):

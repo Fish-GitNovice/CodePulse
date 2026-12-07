@@ -8,10 +8,13 @@ import time
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QVBoxLayout
 
-from codepulse import history as prompt_history
+from codepulse import history as prompt_history, sessions
 from codepulse.conversation import Conversation
 from codepulse.desktop import desktop_events as events
-from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
+from codepulse.desktop.chat.desktop_attachments import (
+    extract_attached_file_paths,
+    strip_attached_files_context,
+)
 from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font
@@ -28,10 +31,10 @@ class _GlassTurnsMixin:
     def send(self):
         prompt = self.input.toPlainText().strip()
         if self._document_imports.pending_paths():
-            self._set_status("正在读取附件，请等待文档读取完成后发送…")
+            self._set_status("正在读取附件，请等待文档读取完成后发送…", timeout_ms=3200)
             return
         if self._input_locked:
-            self._set_status("正在执行 Skill，请稍候…")
+            self._set_status("正在执行 Skill，请稍候…", timeout_ms=3200)
             return
         if prompt.startswith("/"):
             self.input.clear()
@@ -49,11 +52,15 @@ class _GlassTurnsMixin:
             prompt = "请查看我添加的图片或文件。"
         self.input.clear()
         self._input_changed()
-        self._submit(prompt, draft=draft)
+        if self._submit(prompt, draft=draft) is False:
+            self.input.setPlainText(draft)
+            self._input_changed()
 
     def _retry_failed_reply(self, message):
+        last_fn = getattr(self.transcript, "_last_history_message", None)
+        is_last = (last_fn() is message) if callable(last_fn) else (bool(self.transcript.messages) and self.transcript.messages[-1] is message)
         if (self.busy or self._input_locked or self._editing_message is not None
-                or not self.transcript.messages or self.transcript.messages[-1] is not message
+                or not is_last
                 or not hasattr(message, 'failure_card')
                 or message.failure_card.retry_button.isHidden()):
             return
@@ -81,8 +88,8 @@ class _GlassTurnsMixin:
             self._hold_prompt_for_gate(
                 prompt, events, draft, include_attachments=include_attachments, extra_context=extra_context,
             )
-            return
-        self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
+            return True
+        return self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
 
     def _prompt_gate_events(self) -> tuple[HookEvent, ...]:
         events: list[HookEvent] = []
@@ -94,9 +101,16 @@ class _GlassTurnsMixin:
 
     def _hold_prompt_for_gate(self, prompt: str, events: tuple[HookEvent, ...], draft: str, *,
                               include_attachments=True, extra_context: str = "") -> None:
-        self._pending_prompt = (prompt, draft, include_attachments, extra_context)
+        held_files = dict(self._attached_files) if include_attachments else {}
+        held_images = dict(self._attached_images) if include_attachments else {}
+        if include_attachments and (self._attached_files or self._attached_images):
+            self._attached_files.clear()
+            self._attached_images.clear()
+            self._refresh_attachments()
+        self._pending_prompt = (prompt, draft, include_attachments, extra_context, held_files, held_images)
         self.busy = True
         self._turn_started = time.monotonic()
+        self._turn_finished = None
         self.send_button.setEnabled(False)
         overview = getattr(self, "overview_store", None)
         if overview is not None:
@@ -122,6 +136,8 @@ class _GlassTurnsMixin:
         self.session_runs.finished()
         self._pending_prompt = None
         self.busy = False
+        if hasattr(self, "transcript"):
+            self.transcript.set_busy(False)
         self._input_changed()
         if pending is None or blocked is not None:
             overview = getattr(self, "overview_store", None)
@@ -131,6 +147,8 @@ class _GlassTurnsMixin:
             return
         prompt, draft, include_attachments, *rest = pending
         extra_context = rest[0] if rest else ""
+        held_files = rest[1] if len(rest) > 1 else {}
+        held_images = rest[2] if len(rest) > 2 else {}
         if staged is not None:
             if blocked is not None:
                 staged.kind = 'held'
@@ -151,11 +169,41 @@ class _GlassTurnsMixin:
             if draft:
                 self.input.setPlainText(draft)
                 self._input_changed()
+            if held_files or held_images:
+                self._attached_files.update(held_files)
+                self._attached_images.update(held_images)
+                self._refresh_attachments()
             self._notice(blocked.blocked_result(), error=True)
             return
-        self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
+        if include_attachments and (held_files or held_images):
+            files, images = self._attached_files, self._attached_images
+            self._attached_files, self._attached_images = dict(held_files), dict(held_images)
+            try:
+                started = self._begin_turn(prompt, include_attachments=True, extra_context=extra_context)
+            finally:
+                if self._attached_files or self._attached_images:
+                    files.update(self._attached_files)
+                    images.update(self._attached_images)
+                self._attached_files, self._attached_images = files, images
+                self._refresh_attachments()
+            if started is False:
+                if draft:
+                    self.input.setPlainText(draft)
+                    self._input_changed()
+            return
+        started = self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
+        if started is False and draft:
+            self.input.setPlainText(draft)
+            self._input_changed()
 
     def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = ""):
+        if include_attachments and self._attached_images:
+            resolved_images = self._resolve_images_dict(self._attached_images)
+            if resolved_images is None:
+                return False
+            submitted_images = list(resolved_images.values())
+        else:
+            submitted_images = []
         self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, prompt)
         self.input.history = self.prompt_history
         if changed:
@@ -175,7 +223,7 @@ class _GlassTurnsMixin:
         editing_fork = self._editing_message is not None
         if editing_fork:
             index = self._editing_message.history_index
-            original_context = self.conversation.history[index].attachment_context
+            original_context = strip_attached_files_context(self.conversation.history[index].attachment_context)
             if original_context:
                 extra = self._turn_attachment_context
                 self._turn_attachment_context = original_context + (
@@ -184,12 +232,24 @@ class _GlassTurnsMixin:
             self.conversation = Conversation.from_messages(self.conversation.history[:index])
             self._reset_session_resources()
             self.session_id = None
+            self._drop_pending_guidance()
+            self._pending_team_messages.clear()
+            self._overview_tool_calls = []
+            self._overview_plan = None
+            self._overview_last_elapsed_sec = 0.0
+            overview = getattr(self, "overview_store", None)
+            if overview is not None:
+                overview.on_session_changed(refresh_diff=False)
             self._cancel_message_edit(restore=False)
             self._render_conversation()
         if self.session_id is None:
             self.session_id = self.context_runtime.session_id
-        if not any(message.role == "user" for message in self.conversation.history):
+        has_override = bool(self.session_id and sessions.has_title_override(self.project, self.session_id))
+        if not any(message.role == "user" for message in self.conversation.history) and not has_override:
             self._set_chat_title(prompt)
+        if not self.showing_chat and not self.conversation.history and self.transcript.messages:
+            # 欢迎页状态下隐藏 transcript 里遗留的命令输出（如 /clear）不应在首条对话时冒出。
+            self.transcript.clear()
         answering_input = (
             not editing_fork
             and (
@@ -200,38 +260,41 @@ class _GlassTurnsMixin:
             )
         )
         previous_assistant = (
-            next((m for m in reversed(self.transcript.messages) if m.role == 'assistant'), None)
+            next((m for m in reversed(self.transcript.messages)
+                  if m.role == 'assistant' and not getattr(m, 'literal', False)), None)
             if answering_input else None
         )
         resuming_head = ((previous_assistant.turn_head or previous_assistant)
                          if previous_assistant is not None else None)
-        if include_attachments and self._attached_images:
-            resolved_images = self._resolve_images_dict(self._attached_images)
-            if resolved_images is None:
-                return
-            submitted_images = list(resolved_images.values())
-        else:
-            submitted_images = []
         self.session_controller.submit_user(prompt, images=submitted_images,
                                             attachment_context=self._turn_attachment_context, defer_checkpoint=True)
         self._set_chat_mode(True)
         sent = self.conversation.history[-1]
-        row = self._start_message("user", prompt, created_at=sent.created_at,
-                                  history_index=len(self.conversation.history) - 1,
-                                  suppress_footer=answering_input,
-                                  clarification_reply=answering_input)
-        row.set_images(sent.images)
-        row.set_files(extract_attached_file_paths(sent.attachment_context))
-        if include_attachments:
-            self._attached_files.clear()
-            self._attached_images.clear()
-            self._refresh_attachments()
-        if resuming_head is not None:
-            self._start_message("assistant", supersede=False, continuation=True, turn_head=resuming_head)
-            self._launch_turn(resuming_head=resuming_head)
-        else:
-            self._start_message("assistant")
-            self._launch_turn()
+        transcript = self.transcript
+        updates = transcript.updatesEnabled()
+        if updates:
+            transcript.setUpdatesEnabled(False)
+        try:
+            row = self._start_message("user", prompt, created_at=sent.created_at,
+                                      history_index=len(self.conversation.history) - 1,
+                                      suppress_footer=answering_input,
+                                      clarification_reply=answering_input)
+            row.set_images(sent.images)
+            row.set_files(extract_attached_file_paths(sent.attachment_context))
+            if include_attachments:
+                self._attached_files.clear()
+                self._attached_images.clear()
+                self._refresh_attachments()
+            if resuming_head is not None:
+                self._start_message("assistant", supersede=False, continuation=True, turn_head=resuming_head)
+                self._launch_turn(resuming_head=resuming_head)
+            else:
+                self._start_message("assistant")
+                self._launch_turn()
+        finally:
+            if updates:
+                transcript.setUpdatesEnabled(True)
+        return True
 
     def _launch_turn(self, *, resuming_head=None):
         self.session_controller.prepare_turn()
@@ -243,6 +306,7 @@ class _GlassTurnsMixin:
         prior_elapsed = (resuming_head.activity.elapsed
                          if resuming_head is not None and resuming_head.activity is not None else 0)
         self._turn_started = time.monotonic() - prior_elapsed
+        self._turn_finished = None
         self._steering_segments.clear()
         self._steering_rows.clear()
         self._steering_cut.clear()
@@ -267,7 +331,8 @@ class _GlassTurnsMixin:
         self._flush_team_messages()
 
     def _flush_team_messages(self):
-        if self.busy or self._turn_outcome == 'needs_input' or not self._pending_team_messages:
+        if (self.busy or self._stopped or getattr(self, "_deferred_message_action", None) is not None
+                or self._turn_outcome == 'needs_input' or not self._pending_team_messages):
             return
         text = "\n".join(self._pending_team_messages)
         self._pending_team_messages.clear()

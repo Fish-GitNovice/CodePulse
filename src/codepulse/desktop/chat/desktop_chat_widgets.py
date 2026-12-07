@@ -6,18 +6,23 @@ from datetime import datetime
 import math
 from pathlib import Path
 import re
+import time
 import weakref
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
     QColor,
+    QCursor,
     QFont,
     QFontMetricsF,
+    QImage,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
+    QTextCharFormat,
     QTextCursor,
     QTextDocument,
     QTextFormat,
@@ -27,10 +32,13 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QTextBrowser,
+    QTextEdit,
     QWidget,
 )
 from shiboken6 import isValid
@@ -40,6 +48,7 @@ from codepulse.desktop.chat.desktop_chat_navigator import _timestamp_moment
 from codepulse.desktop.chat.desktop_stream_widgets import span_text
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme.desktop_scrollbars import ContainWheelMixin
 from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
 from codepulse.desktop.workspace.desktop_diff import DiffStatsLabel
 from codepulse.desktop.workspace.desktop_tables import paint_tables, reflow_tables, table_clipboard
@@ -196,10 +205,10 @@ def _paint_inline_pill_slice(painter: QPainter, rect: QRectF, radius: float, *,
 
 
 _CACHED_BROWSER_REFS: list[weakref.ref] = []
-_MAX_CACHED_BROWSERS = 24
+_MAX_CACHED_BROWSERS = 36
 
 
-class ChatTextBrowser(_SelectableEditor, QTextBrowser):
+class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
     """聊天正文编辑器；代码块的圆角卡片画在文字**下面**。"""
 
     resized = Signal()
@@ -223,17 +232,29 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         # Conversation output is read-only. Neither Qt's focus caret nor a
         # second, manually painted caret belongs in the streamed answer.
         self.setCursorWidth(0)
-        # 这一下按下之后出来的选区是人有意拖/双击选的吗（点链接默认不是）。
+        # 这一下按下之后出来的选区是人有意拖/双击/三击/Shift扩选的吗（点链接默认不是）。
         self._selection_is_intentional = False
+        self._shift_selecting = False
+        self._shift_handled_anchor = False
+        self._last_double_click_at = 0.0
         self._last_reflow_width = None
         self.anchorClicked.connect(lambda url: open_workspace_link(self, url))
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._shift_selecting:
+            self._shift_selecting = False
+            if self._shift_handled_anchor:
+                self._shift_handled_anchor = False
+                self._shift_drag_anchor = None
+                event.accept()
+                return
+            QTextEdit.mouseReleaseEvent(self, event)
+            return
         super().mouseReleaseEvent(event)
         # 点链接时 Qt 会把「当前锚点」整段选中，再给这一圈画点线框（给键盘链接
         # 导航用的焦点提示）。正文是只读流：那层选区本来就看不见，框却一直留在
-        # 那里，看着像按钮按下去没弹起来。单击就把光标收到链接右侧；拖选和双击
-        # 取词出来的选区是人要的，原样留着。
+        # 那里，看着像按钮按下去没弹起来。单击就把光标收到链接右侧；拖选、双击、
+        # 三击与 Shift 扩选出来的选区是人要的，原样留着。
         if event.button() == Qt.MouseButton.LeftButton and not self._selection_is_intentional:
             self.drop_anchor_focus_ring()
 
@@ -242,13 +263,55 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         return None
 
     def mousePressEvent(self, event):
-        # 每一轮按下的默认预期是"这一下只是点链接"，拖动/双击再改成保留选区。
-        self._selection_is_intentional = False
+        # 每一轮按下的默认预期是"这一下只是点链接"，拖动/双击/三击/Shift扩选保留选区。
+        interval = max(0.25, QApplication.doubleClickInterval() / 1000.0)
+        is_triple_click = (
+            event.button() == Qt.MouseButton.LeftButton
+            and (time.monotonic() - self._last_double_click_at) <= interval
+        )
+        is_shift_extend = (
+            event.button() == Qt.MouseButton.LeftButton
+            and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        )
+        self._shift_selecting = is_shift_extend
+        self._shift_handled_anchor = False
+        self._shift_drag_anchor = None
+        self._selection_is_intentional = is_triple_click or is_shift_extend
+        if is_shift_extend:
+            point = event.position().toPoint()
+            if self.anchorAt(point):
+                self._shift_handled_anchor = True
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                cursor = self.textCursor()
+                self._shift_drag_anchor = cursor.anchor()
+                cursor.setPosition(
+                    self.cursorForPosition(point).position(),
+                    QTextCursor.MoveMode.KeepAnchor,
+                )
+                self.setTextCursor(cursor)
+                event.accept()
+                return
+            QTextEdit.mousePressEvent(self, event)
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         if event.buttons() & Qt.MouseButton.LeftButton:
             self._selection_is_intentional = True
+            if getattr(self, "_shift_handled_anchor", False) and self._shift_drag_anchor is not None:
+                cursor = self.textCursor()
+                cursor.setPosition(self._shift_drag_anchor)
+                cursor.setPosition(
+                    self.cursorForPosition(event.position().toPoint()).position(),
+                    QTextCursor.MoveMode.KeepAnchor,
+                )
+                self.setTextCursor(cursor)
+                self._set_hover_link(None)
+                event.accept()
+                return
+            super().mouseMoveEvent(event)
+            self._set_hover_link(None)
+            return
         super().mouseMoveEvent(event)
         self._sync_hover_link(event.position().toPoint())
 
@@ -357,38 +420,56 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                 span = self._link_span_at(position - 1)
         self._set_hover_link(span)
 
-    def _paint_link_underline(self):
+    def _paint_link_underline(self, *, painter=None):
         """指针底下那条链接的一道线：常显的下划线会被满屏路径连成横线。"""
         if self._hover_link is None:
             return
         revision = self.document().revision()
-        if revision != self._hover_link_revision:
-            # 流式追加、改字号、重排都会让字符位置与行几何一起失效：按旧起点
-            # 重新认一次这段文字还是不是链接，再重算几何。
+        wrap_sig = (self.document().textWidth(), self.font().key())
+        if (revision != self._hover_link_revision
+                or getattr(self, "_hover_link_wrap_sig", None) != wrap_sig):
+            # 流式追加、改字号、改折行宽度、重排都会让字符位置与行几何一起失效：
+            # 按旧起点重新认一次这段文字还是不是链接，再重算几何。
             span = self._link_span_at(self._hover_link[0])
             self._hover_link = span
             self._hover_link_rects = self._link_line_rects(span) if span else ()
             self._hover_link_revision = revision
+            self._hover_link_wrap_sig = wrap_sig
         if not self._hover_link_rects:
             return
         metrics = QFontMetricsF(self._hover_link[3])
         ratio = self.viewport().devicePixelRatioF() or 1.0
-        pen = QPen(self._hover_link[2])
+        link_color = self._hover_link[2]
+        cursor = self.textCursor()
+        if cursor.hasSelection() and cursor.selectionStart() < self._hover_link[1] and cursor.selectionEnd() > self._hover_link[0]:
+            link_color = theme.token_color('text_selection_ink')
+        pen = QPen(link_color)
         pen.setCosmetic(True)
         pen.setWidthF(max(1.0, metrics.lineWidth()))
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-        painter = QPainter(self.viewport())
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        painter.setPen(pen)
-        offset = metrics.underlinePos()
-        for left, right, baseline in self._hover_link_rects:
-            # 落在整设备像素的中间才是一条实线，否则抗锯齿会糊成两行浅灰。
-            y = (round((baseline + offset) * ratio) + 0.5) / ratio
-            painter.drawLine(QPointF(left, y), QPointF(right, y))
-        painter.end()
+        owns_painter = painter is None
+        if owns_painter:
+            painter = QPainter(self.viewport())
+        else:
+            painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setPen(pen)
+            offset = metrics.underlinePos()
+            for left, right, baseline in self._hover_link_rects:
+                # 落在整设备像素的中间才是一条实线，否则抗锯齿会糊成两行浅灰。
+                y = (round((baseline + offset) * ratio) + 0.5) / ratio
+                painter.drawLine(QPointF(left, y), QPointF(right, y))
+        finally:
+            if owns_painter:
+                painter.end()
+            else:
+                painter.restore()
 
     def mouseDoubleClickEvent(self, event):
-        self._selection_is_intentional = True
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._selection_is_intentional = True
+            self._last_double_click_at = time.monotonic()
         super().mouseDoubleClickEvent(event)
 
     def anchor_stop(self, position):
@@ -434,13 +515,22 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             reflow_tables(self.document(), width, self.font())
         if self._hover_link is not None:
             self._hover_link_rects = self._link_line_rects(self._hover_link)
+            self._hover_link_revision = self.document().revision()
+            self._hover_link_wrap_sig = (self.document().textWidth(), self.font().key())
         self.resized.emit()
 
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
-        # 行几何是视口坐标：滚过之后旧的那条会钉在原地。
+        # 隐藏横向滚动条时若 Qt 因舍入溢出在点击瞬间微滚数像素，整块重绘避免视口位块撕裂。
+        if dx and self.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+            self.viewport().update()
+        # 行几何是视口坐标，且滚动后指针底下可能已经换了别的链接或离开链接。
+        if self.viewport().underMouse():
+            self._sync_hover_link(self.viewport().mapFromGlobal(QCursor.pos()))
         if self._hover_link is not None:
             self._hover_link_rects = self._link_line_rects(self._hover_link)
+            self._hover_link_revision = self.document().revision()
+            self._hover_link_wrap_sig = (self.document().textWidth(), self.font().key())
 
     def createMimeDataFromSelection(self):
         mime = super().createMimeDataFromSelection()
@@ -451,7 +541,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         # Selecting a list row from its left margin can include the preceding
         # paragraph terminator, although that terminator has no selected ink.
         # Drop only this boundary, never strip user whitespace or code lines.
-        if (start < end and previous.text() and following.isValid()
+        if (start < end and following.isValid()
                 and following.textList() is not None
                 and start == following.position() - 1 and end > following.position()):
             cursor.setPosition(end)
@@ -459,7 +549,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         first = self.document().findBlock(cursor.selectionStart())
         if cursor.hasSelection() and first.textList() is not None:
             if (mime.text().startswith('\n')
-                    and not cursor.selectedText().startswith(('\n', '\u2029', '\u2028'))):
+                    and not cursor.selectedText().startswith(('\n', '\u2029'))):
                 # Qt's fragment export can itself prepend an empty paragraph
                 # to a list item, even when the cursor starts at its first glyph.
                 rich = QTextDocument()
@@ -477,7 +567,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     def _can_use_paint_cache(self, doc) -> bool:
         if getattr(self, "_disable_paint_cache", False):
             return False
-        if self.textCursor().hasSelection() or getattr(self, "_hover_link", None) is not None:
+        if self.textCursor().hasSelection() or self.extraSelections() or getattr(self, "_hover_link", None) is not None:
             return False
         if self.verticalScrollBar().maximum() > 0 or self.horizontalScrollBar().maximum() > 0:
             return False
@@ -485,7 +575,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             return False
         vp = self.viewport()
         w, h = vp.width(), vp.height()
-        if w <= 0 or h <= 0 or w > 1600 or h > 2400:
+        if w <= 0 or h <= 0 or w > 1600 or h > 4800 or (w * h) > 2_400_000:
             return False
         owner = self.parentWidget()
         from codepulse.desktop.chat.desktop_chat import ChatMessage
@@ -495,7 +585,16 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             return False
         return True
 
-    def _paint_layers_onto(self, painter: QPainter, rect: QRect, *, draw_document: bool = False) -> None:
+    def _paint_layers_onto(
+        self,
+        painter: QPainter,
+        rect: QRect,
+        *,
+        draw_document: bool = False,
+        clip_rect: QRectF | None = None,
+        include_selections: bool = False,
+        transparent_layer: bool = True,
+    ) -> None:
         doc = self.document()
         table_cache = getattr(doc, '_codepulse_table_paint_geometry', None)
         may_have_tables = (table_cache is None or table_cache.frames is None
@@ -508,7 +607,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             if self._inline_codes:
                 self._paint_inline_code_pills(painter, rect)
             if self._code_cards:
-                clip = QRectF(rect)
+                clip = clip_rect if clip_rect is not None else QRectF(rect)
                 first = bisect_left(self._code_cards, clip.top(), key=lambda r: r.bottom())
                 fill = theme.token_color("code_bg")
                 for index in range(first, len(self._code_cards)):
@@ -519,14 +618,71 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                         theme.paint_surface(painter, card_rect, 8, fill=fill, border="code_border")
             painter.restore()
         if draw_document:
+            doc_clip = clip_rect if clip_rect is not None else QRectF(rect)
+            offset_x = self.horizontalScrollBar().value()
+            offset_y = self.verticalScrollBar().value()
             ctx = QAbstractTextDocumentLayout.PaintContext()
             ctx.palette = self.palette()
-            ctx.clip = QRectF(rect)
+            ctx.clip = doc_clip.translated(offset_x, offset_y) if (offset_x or offset_y) else doc_clip
+            if include_selections:
+                selections = []
+                for extra in self.extraSelections():
+                    sel = QAbstractTextDocumentLayout.Selection()
+                    sel.cursor = extra.cursor
+                    sel.format = extra.format
+                    selections.append(sel)
+                cursor = self.textCursor()
+                if cursor.hasSelection():
+                    sel = QAbstractTextDocumentLayout.Selection()
+                    sel.cursor = cursor
+                    sel_fmt = QTextCharFormat()
+                    sel_fmt.setBackground(ctx.palette.brush(QPalette.ColorRole.Highlight))
+                    sel_fmt.setForeground(ctx.palette.brush(QPalette.ColorRole.HighlightedText))
+                    sel.format = sel_fmt
+                    selections.append(sel)
+                if selections:
+                    ctx.selections = selections
             painter.save()
-            painter.setClipRect(rect)
+            painter.setClipRect(doc_clip)
+            if offset_x or offset_y:
+                painter.translate(-offset_x, -offset_y)
             doc.documentLayout().draw(painter, ctx)
             painter.restore()
+            if include_selections:
+                # 列表项被选中时 Qt 连项目符号一起刷成选区底 + 白点，这里在同一透明层补回原样，
+                # 保持与未选中缓存层完全一致的灰度抗锯齿与零像素位置偏差。
+                self._paint_selected_list_markers(
+                    rect,
+                    painter=painter,
+                    transparent_layer=transparent_layer,
+                )
+            self._paint_crisp_circle_markers(
+                rect,
+                painter=painter,
+                include_selections=include_selections,
+                transparent_layer=transparent_layer,
+            )
             self._paint_block_accents(rect, painter=painter)
+
+    def _paint_cache_key(self, doc, w: int, h: int, ratio: float) -> tuple:
+        table_cache = getattr(doc, '_codepulse_table_paint_geometry', None)
+        table_sig = (
+            (len(table_cache.frames), id(table_cache))
+            if table_cache is not None and table_cache.frames is not None
+            else 0
+        )
+        font = self.font()
+        font_sig = (font.family(), font.pixelSize(), font.pointSizeF(), font.weight())
+        return (
+            w, h, ratio, doc.revision(), doc.textWidth(),
+            self.lineWrapMode().value, self.lineWrapColumnOrWidth(),
+            theme.current(), theme.animation_enabled(), font_sig,
+            self.palette().color(self.palette().ColorRole.Text).rgba(),
+            tuple((round(r.x(), 2), round(r.y(), 2), round(r.width(), 2), round(r.height(), 2))
+                  for r in self._code_cards),
+            tuple(self._inline_codes),
+            table_sig,
+        )
 
     def _cached_browser_pixmap(self) -> QPixmap | None:
         doc = self.document()
@@ -536,15 +692,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         vp = self.viewport()
         w, h = vp.width(), vp.height()
         ratio = vp.devicePixelRatioF() or 1.0
-        table_cache = getattr(doc, '_codepulse_table_paint_geometry', None)
-        table_sig = (len(table_cache.frames), id(table_cache)) if table_cache is not None and table_cache.frames is not None else 0
-        font = self.font()
-        font_sig = (font.family(), font.pixelSize(), font.pointSizeF(), font.weight())
-        key = (
-            w, h, ratio, doc.revision(), theme.current(), font_sig,
-            self.palette().color(self.palette().ColorRole.Text).rgba(),
-            len(self._code_cards), len(self._inline_codes), table_sig,
-        )
+        key = self._paint_cache_key(doc, w, h, ratio)
         cached = getattr(self, "_paint_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -556,7 +704,9 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         full_rect = QRect(0, 0, w, h)
         with QPainter(image) as painter:
             self._paint_layers_onto(painter, full_rect, draw_document=True)
-        self._paint_cache = (key, image)
+        # paint_tables 会在首绘时惰性挂上 _codepulse_table_paint_geometry，
+        # 按绘制完成后的签名入缓存可避免第二帧再次无效重绘。
+        self._paint_cache = (self._paint_cache_key(doc, w, h, ratio), image)
         if not getattr(self, "_in_paint_cache_lru", False):
             self._in_paint_cache_lru = True
             _CACHED_BROWSER_REFS.append(weakref.ref(self))
@@ -564,7 +714,11 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                 live = []
                 for ref in _CACHED_BROWSER_REFS:
                     obj = ref()
-                    if obj is not None and isValid(obj) and getattr(obj, "_paint_cache", None) is not None:
+                    if obj is None or not isValid(obj):
+                        continue
+                    if getattr(obj, "_paint_cache", None) is None:
+                        obj._in_paint_cache_lru = False
+                    else:
                         live.append(ref)
                 while len(live) > _MAX_CACHED_BROWSERS:
                     oldest = live.pop(0)()
@@ -575,58 +729,131 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         return image
 
     def paintEvent(self, event):
-        doc = self.document()
         cached = self._cached_browser_pixmap()
         if cached is not None:
             dirty = event.rect()
             if not dirty.isEmpty():
-                ratio = cached.devicePixelRatioF() or 1.0
-                src = QRectF(dirty.x() * ratio, dirty.y() * ratio,
-                             dirty.width() * ratio, dirty.height() * ratio)
                 with QPainter(self.viewport()) as painter:
-                    painter.drawPixmap(QRectF(dirty), cached, src)
+                    painter.drawPixmap(0, 0, cached)
             return
-        table_cache = getattr(doc, '_codepulse_table_paint_geometry', None)
-        may_have_tables = (table_cache is None or table_cache.frames is None
-                           or bool(table_cache.frames))
-        if may_have_tables or self._code_cards or self._inline_codes:
-            painter = QPainter(self.viewport())
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if may_have_tables:
-                paint_tables(self, painter, event.rect())
-            if self._inline_codes:
-                self._paint_inline_code_pills(painter, event.rect())
-            # Each code range has its own full-column surface under the text.
-            if self._code_cards:
-                clip = QRectF(event.rect())
-                first = bisect_left(self._code_cards, clip.top(), key=lambda rect: rect.bottom())
-                for index in range(first, len(self._code_cards)):
-                    rect = self._code_cards[index]
-                    if rect.top() > clip.bottom():
-                        break
-                    if rect.intersects(clip):
-                        theme.paint_surface(painter, rect, 8, fill=theme.token_color("code_bg"),
-                                            border="code_border")
-            painter.end()
-        super().paintEvent(event)
-        # 列表项被选中时 Qt 连项目符号一起刷成选区底 + 白点，这里补回原样。
-        self._paint_selected_list_markers(event.rect())
-        self._paint_block_accents(event.rect())
-        # 下划线画在文字之上、只在指针压着的那条链接下面。
-        self._paint_link_underline()
+        vp = self.viewport()
+        dirty = event.rect().intersected(vp.rect())
+        if dirty.isEmpty():
+            return
+        # 无论是否选中都统一先画到按设备像素对齐的透明离屏 QPixmap 再合成到视口：
+        # 避免 Windows DirectWrite 在不透明视口上切换 ClearType RGB 亚像素渲染，
+        # 让未选中行在产生/撤销选区时零字形抖动、零彩边变化。
+        ratio = vp.devicePixelRatioF() or 1.0
+        phys_x0 = math.floor(dirty.left() * ratio)
+        phys_y0 = math.floor(dirty.top() * ratio)
+        phys_x1 = math.ceil((dirty.right() + 1) * ratio)
+        phys_y1 = math.ceil((dirty.bottom() + 1) * ratio)
+        layer = QPixmap(max(1, phys_x1 - phys_x0), max(1, phys_y1 - phys_y0))
+        layer.setDevicePixelRatio(ratio)
+        layer.fill(Qt.GlobalColor.transparent)
+        origin = QPointF(phys_x0 / ratio, phys_y0 / ratio)
+        clip_rect = QRectF(origin.x(), origin.y(), layer.width() / ratio, layer.height() / ratio)
+        clip_aligned = QRect(
+            math.floor(clip_rect.left()),
+            math.floor(clip_rect.top()),
+            math.ceil(clip_rect.right()) - math.floor(clip_rect.left()),
+            math.ceil(clip_rect.bottom()) - math.floor(clip_rect.top()),
+        )
+        with QPainter(layer) as painter:
+            painter.translate(-origin)
+            self._paint_layers_onto(
+                painter,
+                clip_aligned,
+                draw_document=True,
+                clip_rect=clip_rect,
+                include_selections=True,
+                transparent_layer=True,
+            )
+            # 下划线画在文字之上、只在指针压着的那条链接下面。
+            self._paint_link_underline(painter=painter)
+        with QPainter(vp) as vp_painter:
+            vp_painter.setClipRect(dirty)
+            vp_painter.drawPixmap(origin, layer)
 
-    def _paint_selected_list_markers(self, dirty_rect):
+    def _first_block_near(self, clip_top: float, doc_layout, offset_y: int):
+        """从裁切带上沿定位起始块，并在表格或带底边距的块之前多回退一步。"""
+        block = self.cursorForPosition(QPoint(0, max(0, int(clip_top)))).block()
+        while block.isValid():
+            prev = block.previous()
+            if not prev.isValid():
+                break
+            in_table = (
+                QTextCursor(block).currentTable() is not None
+                or QTextCursor(prev).currentTable() is not None
+            )
+            if in_table:
+                block = prev
+                continue
+            prev_bounds = doc_layout.blockBoundingRect(prev).translated(0, -offset_y)
+            prev_bottom = prev_bounds.bottom() + prev.blockFormat().bottomMargin() + 4.0
+            if prev_bottom >= clip_top:
+                block = prev
+                continue
+            break
+        return block
+
+    def _erase_marker_backdrop(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        backdrop: QColor,
+        *,
+        transparent_layer: bool = False,
+        table_fill: QColor | None = None,
+    ) -> None:
+        """擦除列表符号处的选区蓝底；在透明离屏层上直接清透（表格单元格内则填回表格底色）。"""
+        if transparent_layer:
+            if table_fill is not None:
+                painter.fillRect(rect, table_fill)
+                return
+            painter.save()
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+            painter.fillRect(rect, Qt.GlobalColor.transparent)
+            painter.restore()
+            return
+        if self.marker_backdrop == "canvas":
+            transcript = self.parentWidget()
+            while transcript is not None and not hasattr(transcript, "_local_backdrop"):
+                transcript = transcript.parentWidget()
+            if transcript is not None and getattr(transcript, "_local_backdrop", False):
+                host = transcript.window()
+                from codepulse.desktop.theme import desktop_backdrop
+                if (host is not None
+                        and not desktop_backdrop.is_solid_backdrop(host)
+                        and not desktop_backdrop.is_lightweight_mode(host)):
+                    vp = transcript.viewport()
+                    ground = vp.ground()
+                    ratio = ground.devicePixelRatioF() or 1.0
+                    offset = self.viewport().mapTo(vp, QPoint(0, 0))
+                    src = QRectF(
+                        (rect.left() + offset.x()) * ratio,
+                        (rect.top() + offset.y()) * ratio,
+                        rect.width() * ratio,
+                        rect.height() * ratio,
+                    )
+                    painter.drawPixmap(rect, ground, src)
+                    return
+        painter.fillRect(rect, backdrop)
+
+    def _paint_selected_list_markers(
+        self,
+        dirty_rect,
+        *,
+        painter: QPainter | None = None,
+        transparent_layer: bool = False,
+    ):
         """选中的列表项：把项目符号补回墨色，盖掉 Qt 刷的那枚蓝底白点。
 
-        `QTextDocumentLayoutPrivate::drawListItem` 在块命中选区时用选区的
-        前景/底画 marker（`setPen(selectionFormat->foreground())` +
-        `fillRect(r, selectionFormat->background())`），所以整段拖选之后，
-        黑点会变成"小蓝块上的一枚白点"——正文必须白字（蓝底才读得出来），
-        只有 marker 要维持原样，只能按 Qt 自己的几何重画一遍。
-
-        几何照抄 Qt：`pos = layout.position() + firstLine.naturalTextRect()`
-        （左对齐）→ `xoff = -(空格宽) - marker 宽`；
-        圆/圆环/方块 marker 宽高 = `lineSpacing()/3`，编号类取 `itemText` 的宽度。
+        `QTextDocumentLayoutPrivate::drawListItem` 仅在选区跨过块首边界
+        （`sel_start < block.position() <= sel_end`）时用选区前景/底画 marker
+        （`setPen(selectionFormat->foreground())` + `fillRect(r, selectionFormat->background())`），
+        所以跨段拖选后黑点/序号会变成"蓝底白点/白字"；仅在单行中间拖选时 Qt 不会
+        改色，无需重绘。
         """
         selection = self.textCursor()
         if not selection.hasSelection():
@@ -637,42 +864,67 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         offset_x = self.horizontalScrollBar().value()
         offset_y = self.verticalScrollBar().value()
         clip = QRectF(dirty_rect)
-        ink = QColor(theme.color(typography.INK))
+        default_ink = QColor(theme.color(typography.INK))
         backdrop = QColor(theme.token_color(self.marker_backdrop))
-        painter = None
-        block = self.cursorForPosition(QPoint(0, max(0, dirty_rect.top()))).block()
+        owns_painter = painter is None
+        active_painter = painter
+        block = self._first_block_near(clip.top(), doc_layout, offset_y)
         try:
             while block.isValid():
                 bounds = doc_layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
-                if bounds.top() > clip.bottom():
+                in_table = QTextCursor(block).currentTable() is not None
+                if bounds.top() > clip.bottom() and not in_table:
                     break
                 listing = block.textList()
-                selected = listing is not None and block.position() < sel_end and (
-                    block.position() + max(1, block.length()) > sel_start)
+                # Qt 仅在选区跨过该块起始位置（即包含前一个段落分隔符）时重染 marker。
+                selected = listing is not None and sel_start < block.position() <= sel_end
                 if selected and bounds.intersects(clip):
-                    if painter is None:
-                        painter = QPainter(self.viewport())
-                        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                    self._paint_list_marker(painter, block, listing, ink, backdrop,
-                                            QPointF(-offset_x, -offset_y))
+                    if active_painter is None:
+                        active_painter = QPainter(self.viewport())
+                    block_fmt = block.charFormat()
+                    ink = (
+                        QColor(block_fmt.foreground().color())
+                        if block_fmt.hasProperty(QTextFormat.Property.ForegroundBrush)
+                        else default_ink
+                    )
+                    self._paint_list_marker(
+                        active_painter,
+                        block,
+                        listing,
+                        ink,
+                        backdrop,
+                        QPointF(-offset_x, -offset_y),
+                        transparent_layer=transparent_layer,
+                    )
                 block = block.next()
         finally:
-            if painter is not None:
-                painter.end()
+            if owns_painter and active_painter is not None:
+                active_painter.end()
 
-    def _paint_list_marker(self, painter, block, listing, ink, backdrop, offset):
-        """按 Qt 的落点重画一枚项目符号（`_paint_selected_list_markers` 的实现）。"""
+    def _paint_list_marker(
+        self,
+        painter,
+        block,
+        listing,
+        ink,
+        backdrop,
+        offset,
+        *,
+        transparent_layer: bool = False,
+    ):
+        """按 Qt 的基线与几何落点重画一枚项目符号（`_paint_selected_list_markers` 的实现）。"""
         layout = block.layout()
         if layout is None or layout.lineCount() == 0:
             return
         line = layout.lineAt(0)
-        font = QFont(block.charFormat().font())
+        font = QFont(block.charFormat().font()).resolve(self.document().defaultFont())
         metrics = QFontMetricsF(font)
         style = listing.format().style()
         if block.blockFormat().hasProperty(QTextFormat.Property.ListStyle):
             style = QTextListFormat.Style(
                 block.blockFormat().intProperty(QTextFormat.Property.ListStyle))
         position = layout.position() + line.naturalTextRect().topLeft() + offset
+        space_w = metrics.horizontalAdvance(' ')
         text = ''
         if style in (QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle,
                      QTextListFormat.Style.ListSquare):
@@ -684,15 +936,18 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             text = listing.itemText(block)
             width = metrics.horizontalAdvance(text)
             height = metrics.height()
-        left = position.x() - metrics.horizontalAdvance(' ') - width
-        # Qt 的 marker 中心比 em 盒中心低一个 descent（Qt 6.12 实测：12px 字
-        # 低 3.3px、15px 低 3.2px），不补这一档圆点会比未选中时高两三像素。
-        top = position.y() + metrics.height() / 2 - height / 2 + metrics.descent()
-        rect = QRectF(left, top, width, height)
-        # Qt 在 marker 矩形里铺了选区底：先用正文自己的底色盖回去（留 3 像素
-        # 余量，覆盖抗锯齿描边），再画墨色符号。
-        painter.fillRect(rect.adjusted(-3.0, -3.0, 3.0, 3.0), backdrop)
-        painter.save()
+        table_fill = None
+        current_table = QTextCursor(block).currentTable()
+        if current_table is not None:
+            if current_table.cellAt(QTextCursor(block)).row() == 0:
+                if theme.animation_enabled():
+                    table_fill = QColor(theme.token_color('table_header'))
+                else:
+                    table_fill = QColor(theme.token_color('sheet_alt'))
+                    table_fill.setAlpha(140 if theme.is_dark() else 190)
+            else:
+                table_fill = QColor(theme.token_color('table_bg' if theme.animation_enabled() else 'canvas'))
+        left = position.x() - space_w - width
         if text:
             marker = QTextLayout(text, font)
             option = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignAbsolute)
@@ -703,19 +958,145 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             if marker_line.isValid():
                 marker_line.setLeadingIncluded(True)
             marker.endLayout()
-            painter.setPen(QPen(ink, 0))
-            marker.draw(painter, QPointF(rect.left(), position.y()))
-        elif style == QTextListFormat.Style.ListSquare:
+            # Qt 原生 drawListItem 以 QFontMetricsF(font).ascent() 为偏移落笔；
+            # QTextLayout 因混排/回退字族自带更大 ascent，直接用 marker_line.ascent()
+            # 会抵消成 0 并导致选中后上跳 2~4px。
+            marker_height = marker_line.height() if marker_line.isValid() else height
+            marker_top = position.y() + line.ascent() - metrics.ascent()
+            erase_left = max(0.0, left - 2.0)
+            erase_right = max(erase_left, min(position.x() - 0.5, left + width + space_w))
+            erase_top = min(position.y(), marker_top) - 1.5
+            erase_bottom = max(position.y() + line.height(), marker_top + marker_height) + 1.5
+            self._erase_marker_backdrop(
+                painter,
+                QRectF(erase_left, erase_top, erase_right - erase_left, erase_bottom - erase_top),
+                backdrop,
+                transparent_layer=transparent_layer,
+                table_fill=table_fill,
+            )
+            if transparent_layer:
+                # 直接在同一透明离屏层按精确亚像素坐标绘制，与未选中缓存层
+                # 的 QTextDocumentLayout::drawListItem 保持 0px 横纵偏差。
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+                painter.setPen(QPen(ink, 0))
+                marker.draw(painter, QPointF(left, marker_top))
+                painter.restore()
+                return
+            # 若外部未经过离屏透明层直接绘到不透明表面，落回独立透明小图以保持灰度 AA。
+            dpr = painter.device().devicePixelRatioF() or 1.0
+            pad_x = 2.0
+            img_w = max(2, math.ceil((width + pad_x * 2) * dpr))
+            img_h = max(2, math.ceil((marker_height + 2.0) * dpr))
+            layer = QImage(img_w, img_h, QImage.Format.Format_ARGB32_Premultiplied)
+            layer.setDevicePixelRatio(dpr)
+            layer.fill(Qt.GlobalColor.transparent)
+            with QPainter(layer) as text_painter:
+                text_painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+                text_painter.setPen(QPen(ink, 0))
+                marker.draw(text_painter, QPointF(pad_x, 1.0))
+            painter.drawImage(QPointF(left - pad_x, marker_top - 1.0), layer)
+            return
+        top = position.y() + line.ascent() - metrics.ascent() + metrics.height() / 2.0 - height / 2.0
+        if style == QTextListFormat.Style.ListDisc:
+            top -= 0.5
+        rect = QRectF(left, top, width, height)
+        erase_left = max(0.0, rect.left() - 3.0)
+        erase_right = max(erase_left, min(position.x() - 0.5, rect.right() + 3.0))
+        self._erase_marker_backdrop(
+            painter,
+            QRectF(erase_left, rect.top() - 3.0, erase_right - erase_left, rect.height() + 6.0),
+            backdrop,
+            transparent_layer=transparent_layer,
+            table_fill=table_fill,
+        )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if style == QTextListFormat.Style.ListSquare:
             painter.fillRect(rect, ink)
         elif style == QTextListFormat.Style.ListCircle:
+            stroke = max(1.15, min(1.55, metrics.height() * 0.075))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(ink, 0))
-            painter.drawEllipse(rect.translated(0.5, 0.5))
+            painter.setPen(QPen(ink, stroke))
+            inset = stroke * 0.2
+            painter.drawEllipse(rect.adjusted(inset, inset, -inset, -inset))
         else:  # ListDisc
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(ink)
             painter.drawEllipse(rect)
         painter.restore()
+
+    def _paint_crisp_circle_markers(
+        self,
+        dirty_rect,
+        *,
+        painter: QPainter,
+        include_selections: bool = False,
+        transparent_layer: bool = True,
+    ):
+        """重绘嵌套无序列表的空心圆点，替代 Qt 0 宽细线在 HiDPI 下的暗淡锯齿环。"""
+        doc = self.document()
+        rev = doc.revision()
+        if getattr(self, '_circle_marker_rev', None) != rev:
+            has_circles = False
+            probe = doc.begin()
+            while probe.isValid():
+                listing = probe.textList()
+                if listing is not None:
+                    style = listing.format().style()
+                    if probe.blockFormat().hasProperty(QTextFormat.Property.ListStyle):
+                        style = QTextListFormat.Style(
+                            probe.blockFormat().intProperty(QTextFormat.Property.ListStyle)
+                        )
+                    if style == QTextListFormat.Style.ListCircle:
+                        has_circles = True
+                        break
+                probe = probe.next()
+            self._circle_marker_rev = rev
+            self._has_circle_markers = has_circles
+        if not self._has_circle_markers:
+            return
+        selection = self.textCursor() if include_selections else None
+        has_sel = selection is not None and selection.hasSelection()
+        sel_start = selection.selectionStart() if has_sel else -1
+        sel_end = selection.selectionEnd() if has_sel else -1
+        doc_layout = doc.documentLayout()
+        offset_x = self.horizontalScrollBar().value()
+        offset_y = self.verticalScrollBar().value()
+        clip = QRectF(dirty_rect)
+        default_ink = QColor(theme.color(typography.INK))
+        backdrop = QColor(theme.token_color(self.marker_backdrop))
+        block = self._first_block_near(clip.top(), doc_layout, offset_y)
+        while block.isValid():
+            bounds = doc_layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
+            in_table = QTextCursor(block).currentTable() is not None
+            if bounds.top() > clip.bottom() and not in_table:
+                break
+            listing = block.textList()
+            if listing is not None and bounds.intersects(clip):
+                style = listing.format().style()
+                if block.blockFormat().hasProperty(QTextFormat.Property.ListStyle):
+                    style = QTextListFormat.Style(
+                        block.blockFormat().intProperty(QTextFormat.Property.ListStyle)
+                    )
+                already_selected = has_sel and sel_start < block.position() <= sel_end
+                if style == QTextListFormat.Style.ListCircle and not already_selected:
+                    block_fmt = block.charFormat()
+                    ink = (
+                        QColor(block_fmt.foreground().color())
+                        if block_fmt.hasProperty(QTextFormat.Property.ForegroundBrush)
+                        else default_ink
+                    )
+                    self._paint_list_marker(
+                        painter,
+                        block,
+                        listing,
+                        ink,
+                        backdrop,
+                        QPointF(-offset_x, -offset_y),
+                        transparent_layer=transparent_layer,
+                    )
+            block = block.next()
 
     def _paint_block_accents(self, dirty_rect, *, painter=None):
         """Draw restrained vertical tier bars, quote rules and chapter hairlines."""
@@ -743,19 +1124,23 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         viewport_w = self.viewport().width()
         clip_top = dirty_rect.top()
         clip_bottom = dirty_rect.bottom()
-        block = self.cursorForPosition(QPoint(0, max(0, clip_top))).block()
+        block = self._first_block_near(clip_top, doc_layout, offset_y)
         owns_painter = painter is None
+        painted_quote_until = -1
+        quote_color = None
         try:
             while block.isValid():
                 bounds = doc_layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
                 fmt = block.blockFormat()
                 top_edge = bounds.top() - fmt.topMargin()
-                if top_edge > clip_bottom:
+                in_table = QTextCursor(block).currentTable() is not None
+                if top_edge > clip_bottom and not in_table:
                     break
-                if bounds.bottom() >= clip_top:
+                quote = fmt.intProperty(QTextFormat.Property.BlockQuoteLevel)
+                extend_bottom = bounds.bottom() + (fmt.bottomMargin() + 2.0 if quote else 0.0)
+                if extend_bottom >= clip_top:
                     tier = fmt.property(PRIORITY_TIER_PROP)
                     divider = fmt.boolProperty(MAJOR_DIVIDER_PROP)
-                    quote = fmt.intProperty(QTextFormat.Property.BlockQuoteLevel)
                     if tier in tier_tokens or divider or quote:
                         if painter is None:
                             painter = QPainter(self.viewport())
@@ -782,23 +1167,52 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                                 painter.setBrush(theme.token_color(tier_tokens[tier]))
                                 painter.drawRoundedRect(
                                     QRectF(bounds.left(), center_y - bar_h / 2, 3.0, bar_h), 1.5, 1.5)
-                            if quote:
-                                last_line = text_layout.lineAt(text_layout.lineCount() - 1)
-                                prev_q = (block.previous().isValid()
-                                          and block.previous().blockFormat().intProperty(
-                                              QTextFormat.Property.BlockQuoteLevel))
-                                next_q = (block.next().isValid()
-                                          and block.next().blockFormat().intProperty(
-                                              QTextFormat.Property.BlockQuoteLevel))
-                                bar_top = (bounds.top() - 2.0 if prev_q
-                                           else bounds.top() + first_line.y() + first_line.ascent() - cap - 1.0)
-                                bar_bottom = (bounds.bottom() + fmt.bottomMargin() + 2.0 if next_q
-                                              else bounds.top() + last_line.y() + last_line.ascent()
-                                              + max(2.0, metrics.descent() * .5))
-                                painter.setBrush(theme.token_color('line_strong'))
+                            if quote and block.position() > painted_quote_until:
+                                first_q = block
+                                while first_q.previous().isValid():
+                                    prev_b = first_q.previous()
+                                    if (QTextCursor(prev_b).currentTable() is not None
+                                            or not prev_b.blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel)
+                                            or prev_b.layout().lineCount() == 0):
+                                        break
+                                    first_q = prev_b
+                                last_q = block
+                                while last_q.next().isValid():
+                                    next_b = last_q.next()
+                                    if (QTextCursor(next_b).currentTable() is not None
+                                            or not next_b.blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel)
+                                            or next_b.layout().lineCount() == 0):
+                                        break
+                                    last_q = next_b
+                                first_bounds = doc_layout.blockBoundingRect(first_q).translated(-offset_x, -offset_y)
+                                first_q_line = first_q.layout().lineAt(0)
+                                first_q_font = (first_q.begin().fragment().charFormat().font().resolve(doc.defaultFont())
+                                                if not first_q.begin().atEnd() else self.font())
+                                first_q_metrics = QFontMetricsF(first_q_font)
+                                first_q_cap = first_q_metrics.capHeight() or first_q_metrics.ascent() * .72
+                                last_bounds = doc_layout.blockBoundingRect(last_q).translated(-offset_x, -offset_y)
+                                last_q_layout = last_q.layout()
+                                last_q_line = last_q_layout.lineAt(last_q_layout.lineCount() - 1)
+                                last_q_font = (last_q.begin().fragment().charFormat().font().resolve(doc.defaultFont())
+                                               if not last_q.begin().atEnd() else self.font())
+                                last_q_metrics = QFontMetricsF(last_q_font)
+                                bar_top = first_bounds.top() + first_q_line.y() + first_q_line.ascent() - first_q_cap - 1.0
+                                bar_bottom = (last_bounds.top() + last_q_line.y() + last_q_line.ascent()
+                                              + max(2.0, last_q_metrics.descent() * .5))
+                                if quote_color is None:
+                                    canvas_c = QColor(theme.token_color('canvas'))
+                                    faint_c = QColor(theme.token_color('faint'))
+                                    blend = 0.48 if theme.is_dark() else 0.42
+                                    quote_color = QColor(
+                                        round(canvas_c.red() + (faint_c.red() - canvas_c.red()) * blend),
+                                        round(canvas_c.green() + (faint_c.green() - canvas_c.green()) * blend),
+                                        round(canvas_c.blue() + (faint_c.blue() - canvas_c.blue()) * blend),
+                                    )
+                                painter.setBrush(quote_color)
                                 painter.drawRoundedRect(
-                                    QRectF(bounds.left() + 2, bar_top, 3.0, max(10.0, bar_bottom - bar_top)),
+                                    QRectF(first_bounds.left() + 2, bar_top, 3.0, max(10.0, bar_bottom - bar_top)),
                                     1.5, 1.5)
+                                painted_quote_until = last_q.position()
                 block = block.next()
         finally:
             if owns_painter and painter is not None:
@@ -846,11 +1260,16 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                 if first > line_start and first - 1 < len(block_text):
                     prev_ch = block_text[first - 1]
                     if not (prev_ch.isspace() or prev_ch in "。，、；：？！）》」』】—…"):
-                        left = max(left, anchor_x - 0.6)
+                        body_metrics = QFontMetricsF(document.defaultFont())
+                        prev_rsb = body_metrics.horizontalAdvance(prev_ch) - body_metrics.tightBoundingRect(prev_ch).right()
+                        left_margin = min(pad_x, max(1.0, prev_rsb - 0.5))
+                        left = max(left, anchor_x - left_margin)
                 if last < line_end and last < len(block_text):
                     next_ch = block_text[last]
                     if not (next_ch.isspace() or next_ch in "（《「『【"):
-                        right = min(right, origin.x() + max(x0, x1) + 0.6)
+                        next_left = QFontMetricsF(document.defaultFont()).tightBoundingRect(next_ch).left()
+                        right_margin = min(pad_x, max(1.0, next_left - 0.5))
+                        right = min(right, origin.x() + max(x0, x1) + right_margin)
                 width = max(1., right - left)
             # Keep pill borders inside the paintable viewport so a span starting
             # at column 0 or ending at the right wrap edge never loses its rounded cap.
@@ -885,26 +1304,28 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         dark = theme.is_dark()
         animated = theme.animation_enabled()
         accent_fill = QColor(theme.token_color('accent_soft'))
-        accent_fill.setAlpha(190 if not dark else 155)
+        accent_fill.setAlpha(185 if not dark else 145)
         accent_stroke = QColor(theme.token_color('accent'))
-        accent_stroke.setAlpha(48)
+        accent_stroke.setAlpha(52 if not dark else 74)
         if animated:
             neutral_fill = QColor(theme.token_color('table_header'))
             neutral_stroke = QColor(theme.token_color('border'))
             neutral_stroke.setAlpha(120)
         else:
             neutral_fill = QColor(theme.token_color('artifact_pill_bg'))
-            neutral_fill.setAlpha(205)
-            neutral_stroke = QColor(theme.token_color('artifact_border'))
-            neutral_stroke.setAlpha(210)
+            neutral_fill.setAlpha(185 if not dark else 170)
+            neutral_stroke = QColor(theme.token_color('border_strong' if dark else 'artifact_border'))
+            neutral_stroke.setAlpha(190 if not dark else 210)
         cache_key = (
             document.revision(),
+            document.textWidth(),
+            self.lineWrapMode().value,
+            self.lineWrapColumnOrWidth(),
             self.viewport().width(),
             self.horizontalScrollBar().maximum() == 0,
             document.defaultFont().key(),
             accent_color.rgba(),
-            id(self._inline_codes),
-            len(self._inline_codes),
+            tuple(self._inline_codes),
         )
         cached = getattr(self, '_inline_pill_geom_cache', None)
         if cached is not None and cached[0] == cache_key:
@@ -963,7 +1384,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                 if not pill.intersects(clip):
                     continue
                 _paint_inline_pill_slice(
-                    painter, pill, 5.0, fill=fill, border=stroke,
+                    painter, pill, 4.5, fill=fill, border=stroke,
                     open_left=idx > 0, open_right=idx < last_idx,
                 )
 
@@ -992,7 +1413,8 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         # Capture data now: a streaming tail may be replaced while the
         # context menu is open, invalidating its original QTextTable.
         data = table_clipboard(table)
-        return [("复制表格", "", lambda data=data: QApplication.clipboard().setMimeData(data), True)]
+        from codepulse.glass.editors import set_clipboard_mime
+        return [("复制表格", "", lambda data=data: set_clipboard_mime(data), True)]
 
     def clear_selection(self):
         cursor = self.textCursor()
@@ -1002,10 +1424,25 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
 
 
 
-_EDIT_PENCIL_SVG = (
-    '<path d="M4.2 19.8 5.2 15.1 16.3 4.0 20.0 7.7 8.9 18.8 Z"/>'
-    '<path d="M13.8 6.5 16.3 4.0 20.0 7.7 17.5 10.2 Z" fill="currentColor" stroke="none"/>'
+_COPY_SVG = (
+    '<rect x="9.0" y="3.5" width="10.5" height="13.0" rx="1.6"/>'
+    '<path d="M5.0 7.5v11.5a1.5 1.5 0 0 0 1.5 1.5h8.0"/>'
 )
+_RECALL_SVG = (
+    '<path d="M8.5 6.0 4.5 10.0 8.5 14.0"/>'
+    '<path d="M4.8 10.0h10.7a4.0 4.0 0 1 1 0 8.0H7.5"/>'
+)
+_EDIT_PENCIL_SVG = (
+    '<path d="M19.5 6.8a1.75 1.75 0 0 0-2.5-2.5L5.2 16.1a1.5 1.5 0 0 0-.4.65'
+    'l-.7 3.05a.45.45 0 0 0 .55.55l3.05-.7a1.5 1.5 0 0 0 .65-.4Z"/>'
+    '<path d="M14.7 6.6 17.0 4.3a1.75 1.75 0 0 1 2.5 2.5L17.2 9.1Z"'
+    ' fill="currentColor" stroke="none"/>'
+)
+_ACTION_SVGS = {
+    "copy": _COPY_SVG,
+    "recall": _RECALL_SVG,
+    "edit": _EDIT_PENCIL_SVG,
+}
 
 
 _ACTION_ICON_CACHE: dict[tuple, QPixmap] = {}
@@ -1025,10 +1462,11 @@ def _render_action_icon_pixmap(action: str, ink: str, copied: bool, checked: boo
     pixmap.fill(Qt.GlobalColor.transparent)
     with QPainter(pixmap) as painter:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if not copied and action == "edit":
+        svg_body = None if copied else _ACTION_SVGS.get(action)
+        if svg_body is not None:
             svg_pix = render_svg(
-                wrap_body(_EDIT_PENCIL_SVG, ink_hex, stroke=1.6),
-                dpr=ratio, width=15, height=15,
+                wrap_body(svg_body, ink_hex, stroke=1.45),
+                dpr=ratio, width=16, height=16,
             )
             sw, sh = svg_pix.width() / ratio, svg_pix.height() / ratio
             origin = QPointF(
@@ -1050,14 +1488,6 @@ def _render_action_icon_pixmap(action: str, ink: str, copied: bool, checked: boo
             if copied:
                 painter.drawLine(QPointF(7, 14), QPointF(12, 19))
                 painter.drawLine(QPointF(12, 19), QPointF(22, 9))
-            elif action == "copy":
-                painter.drawRoundedRect(QRectF(10.0, 6.0, 11.5, 11.5), 2.2, 2.2)
-                back = QPainterPath()
-                back.moveTo(6.5, 10.0)
-                back.lineTo(6.5, 18.5)
-                back.quadTo(6.5, 21.0, 9.0, 21.0)
-                back.lineTo(17.5, 21.0)
-                painter.drawPath(back)
             elif action == "pin":
                 if checked:
                     painter.setBrush(theme.color(typography.INK))
@@ -1067,26 +1497,6 @@ def _render_action_icon_pixmap(action: str, ink: str, copied: bool, checked: boo
                 path.lineTo(12, 13); path.lineTo(12, 8); path.closeSubpath()
                 painter.drawPath(path)
                 painter.drawLine(QPointF(14, 16), QPointF(14, 23))
-            elif action == "edit":
-                pencil = QPainterPath()
-                pencil.moveTo(9.0, 17.0)
-                pencil.lineTo(18.0, 8.0)
-                pencil.lineTo(20.0, 10.0)
-                pencil.lineTo(11.0, 19.0)
-                pencil.closeSubpath()
-                painter.drawPath(pencil)
-                painter.drawLine(QPointF(9.0, 17.0), QPointF(8.0, 20.0))
-                painter.drawLine(QPointF(11.0, 19.0), QPointF(8.0, 20.0))
-            else:
-                arrow = QPainterPath()
-                arrow.moveTo(10.5, 7.0)
-                arrow.lineTo(7.0, 10.5)
-                arrow.lineTo(10.5, 14.0)
-                arrow.moveTo(7.0, 10.5)
-                arrow.lineTo(16.5, 10.5)
-                arrow.arcTo(QRectF(11.75, 10.5, 9.5, 9.5), 90.0, -180.0)
-                arrow.lineTo(10.0, 20.0)
-                painter.drawPath(arrow)
     if len(_ACTION_ICON_CACHE) >= 128:
         _ACTION_ICON_CACHE.clear()
     _ACTION_ICON_CACHE[key] = pixmap
@@ -1095,7 +1505,7 @@ def _render_action_icon_pixmap(action: str, ink: str, copied: bool, checked: boo
 
 class MessageAction(QPushButton):
     """Quiet vector actions, with clipboard confirmation while hovered."""
-    def __init__(self, action, parent=None, *, ink="ink"):
+    def __init__(self, action, parent=None, *, ink="muted"):
         super().__init__(parent)
         self.action = action
         self.ink = ink
@@ -1134,14 +1544,16 @@ class MessageAction(QPushButton):
         if not self.revealed:
             return
         with QPainter(self) as painter:
-            if self.underMouse() and self.isEnabled():
+            hovered = self.underMouse() and self.isEnabled()
+            if hovered:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
             ratio = painter.device().devicePixelRatioF() or 1.0
+            effective_ink = "ink" if (hovered or self.copied) else self.ink
             pixmap = _render_action_icon_pixmap(
-                self.action, self.ink, self.copied,
+                self.action, effective_ink, self.copied,
                 self.isChecked() if self.action == "pin" else False,
                 self.isEnabled(), ratio, self.width(), self.height(),
             )
@@ -1248,6 +1660,7 @@ class MessageSurface(QWidget):
 class TurnSummaryCard(MessageSurface):
     """Post-turn change summary: 已编辑 N 个文件 +A -D, with 撤销 / 查看变更."""
 
+    changed = Signal()
     undoRequested = Signal()
     diffRequested = Signal(object)
     stays_light = False
@@ -1257,15 +1670,23 @@ class TurnSummaryCard(MessageSurface):
         self.files = list(files)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._compact_rows = False
+        self.checkpoint_index: int | None = None
+        self.turn_backups: dict[str, str | None] | None = None
+        self.turn_after: dict[str, str] | None = None
         added = sum(item[1] for item in self.files)
         removed = sum(item[2] for item in self.files)
-        layout = QHBoxLayout(self)
+        layout = QGridLayout(self)
         layout.setContentsMargins(14, 7, 12, 7)
-        layout.setSpacing(10)
+        layout.setHorizontalSpacing(10)
+        layout.setVerticalSpacing(0)
+        layout.setColumnStretch(3, 1)
         self.heading = QLabel(f"已编辑 {len(self.files)} 个文件")
         self.heading.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(self.heading, "background:transparent; border:none; color:@ink; font-size:14px;")
-        layout.addWidget(self.heading)
+        layout.addWidget(self.heading, 0, 0)
         self.stats = DiffStatsLabel()
         self.stats.setTextFormat(Qt.TextFormat.PlainText)
         parts = []
@@ -1276,16 +1697,72 @@ class TurnSummaryCard(MessageSurface):
         self.stats.setText(" ".join(parts))
         theme.style_widget(self.stats, "background:transparent; border:none; color:@muted; font-size:14px;")
         self.stats.setToolTip(self._tooltip())
-        layout.addWidget(self.stats)
+        layout.addWidget(self.stats, 0, 1)
         self.chevron = QLabel("›")
         self.chevron.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(self.chevron, "background:transparent; border:none; color:@faint; font-size:15px;")
-        layout.addWidget(self.chevron)
-        layout.addStretch()
+        layout.addWidget(self.chevron, 0, 2)
+        self._actions_bar = QWidget(self)
+        theme.style_widget(self._actions_bar, "background:transparent; border:none;")
+        actions = QHBoxLayout(self._actions_bar)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(10)
         self.undo_button = summary_button("撤销", self.undoRequested.emit)
         self.diff_button = summary_button("查看变更", lambda: self.diffRequested.emit(self.files))
-        layout.addWidget(self.undo_button)
-        layout.addWidget(self.diff_button)
+        actions.addWidget(self.undo_button)
+        actions.addWidget(self.diff_button)
+        layout.addWidget(self._actions_bar, 0, 4, Qt.AlignmentFlag.AlignRight)
+
+    def _single_row_width(self) -> int:
+        layout = self.layout()
+        margins = layout.contentsMargins()
+        spacing = max(0, layout.horizontalSpacing())
+        items = [self.heading, self.stats, self.chevron, self._actions_bar]
+        return (
+            margins.left() + margins.right()
+            + sum(item.sizeHint().width() for item in items)
+            + len(items) * spacing
+        )
+
+    def _target_height(self, compact: bool | None = None) -> int:
+        layout = self.layout()
+        margins = layout.contentsMargins()
+        info_h = max(self.heading.sizeHint().height(), self.stats.sizeHint().height(), self.chevron.sizeHint().height())
+        if self._compact_rows if compact is None else compact:
+            return margins.top() + margins.bottom() + info_h + 6 + self._actions_bar.sizeHint().height()
+        row0_h = max(info_h, self._actions_bar.sizeHint().height())
+        return margins.top() + margins.bottom() + row0_h
+
+    def minimumSizeHint(self) -> QSize:
+        layout = self.layout()
+        margins = layout.contentsMargins()
+        row0_min = max(self.heading.minimumSizeHint().width() + 40, self._actions_bar.minimumSizeHint().width())
+        min_w = min(self._single_row_width(), margins.left() + margins.right() + row0_min)
+        return QSize(max(120, min_w), self._target_height())
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._single_row_width(), self._target_height())
+
+    def _sync_responsive_layout(self, width: int) -> None:
+        compact = bool(width > 0 and width < self._single_row_width())
+        if compact == self._compact_rows:
+            return
+        self._compact_rows = compact
+        layout = self.layout()
+        layout.removeWidget(self._actions_bar)
+        if compact:
+            layout.setVerticalSpacing(6)
+            layout.addWidget(self._actions_bar, 1, 0, 1, 5, Qt.AlignmentFlag.AlignRight)
+        else:
+            layout.setVerticalSpacing(0)
+            layout.addWidget(self._actions_bar, 0, 4, 1, 1, Qt.AlignmentFlag.AlignRight)
+        layout.activate()
+        self.updateGeometry()
+        self.changed.emit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_responsive_layout(event.size().width())
 
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)

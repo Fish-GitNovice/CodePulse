@@ -13,6 +13,7 @@ import threading as threading
 import time
 from collections import deque
 from pathlib import Path
+import weakref
 
 _DEFAULT_THREAD_CLASS = threading.Thread
 
@@ -129,10 +130,9 @@ from codepulse.desktop.desktop_glass_build import (
     CAPABILITY_DEFAULT as CAPABILITY_DEFAULT,
     CAPABILITY_MODES as CAPABILITY_MODES,
     CAPABILITY_PROMPTS as CAPABILITY_PROMPTS,
-    CAPABILITY_PULSE_FALLBACK as CAPABILITY_PULSE_FALLBACK,
-    CAPABILITY_PULSE_MS as CAPABILITY_PULSE_MS,
     CAPABILITY_TITLES as CAPABILITY_TITLES,
     CHAT_FONT as CHAT_FONT,
+    COMPOSER_BOTTOM_MARGIN as COMPOSER_BOTTOM_MARGIN,
     COMPOSER_CHAT_WIDTH_RATIO as COMPOSER_CHAT_WIDTH_RATIO,
     COMPOSER_COMPACT_SIDE_MARGIN as COMPOSER_COMPACT_SIDE_MARGIN,
     COMPOSER_EMPTY_WIDTH as COMPOSER_EMPTY_WIDTH,
@@ -180,6 +180,9 @@ class SilverDesktopApp(
     # 依赖 `getattr(self, ...)` 隐式兜底，并兼容测试用 `__new__` 跳过 `__init__`。
     # 注：`input` 与 `overview_store` 仍保留在构造期赋值，以兼容外部 `hasattr` 探测。
     _closing = False
+    _active_work_stopped = False
+    _runtime_shut_down = False
+    _shutdown_event = None
     _automation_active = False
     _plugins_active = False
     _app_filter_holds = 0
@@ -463,6 +466,7 @@ class SilverDesktopApp(
         # 把状态同步到底部状态线）。
         self._busy = False
         self._cancel_requested = threading.Event()
+        self._shutdown_event = threading.Event()
         self.loop = self.task = self.agent = None
         from codepulse.desktop.chat.desktop_runs import DesktopRuns
         self.session_runs = DesktopRuns(self)
@@ -605,7 +609,24 @@ class SilverDesktopApp(
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
         self._app_filter_holds = 0
         self._app_filter_installed = True
-        QApplication.instance().installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self_ref = weakref.ref(self)
+
+            def _on_app_quit() -> None:
+                live = self_ref()
+                if live is not None:
+                    live._shutdown_runtime_resources()
+
+            def _disconnect_app_quit() -> None:
+                try:
+                    app.aboutToQuit.disconnect(_on_app_quit)
+                except (RuntimeError, TypeError):
+                    pass
+
+            app.aboutToQuit.connect(_on_app_quit)
+            self.destroyed.connect(_disconnect_app_quit)
 
     def _init_launch_view(self, *, start_on_home: bool) -> None:
         """决定启动首屏（首页或恢复上次项目视图）并挂接配置监听与边框。"""
@@ -677,9 +698,6 @@ class SilverDesktopApp(
             reveal = self._theme_reveal
             if reveal is not None:
                 reveal.use_live_target()
-        topbar = self.topbar
-        if topbar is not None:
-            topbar.set_busy(value)
         if hasattr(self, "send_controls"):
             # 忙起来/停下来都要重算：中途插入的那句话还留在输入框里时，
             # 结束一轮不能把按钮停成「停止」。
@@ -867,7 +885,7 @@ class SilverDesktopApp(
         else:
             self._settings.remove(key)
         self._settings.sync()
-        self._set_status("目标已保存，将用于后续对话" if goal else "目标已清除")
+        self._set_status("目标已保存，将用于后续对话" if goal else "目标已清除", timeout_ms=3200)
 
     def _toggle_plan_mode(self):
         if self.busy:
@@ -876,23 +894,22 @@ class SilverDesktopApp(
         if self.plan_badge.isHidden() == bool(self.plan_mode):
             self.plan_badge.setVisible(self.plan_mode)
         self.permission_menu.setEnabled(not self.plan_mode)
-        self._set_status("计划模式：只读调查并制定方案，再次点击“计划”可退出" if self.plan_mode else "已退出计划模式")
+        self._set_status("计划模式：只读调查并制定方案，再次点击“计划”可退出" if self.plan_mode else "已退出计划模式", timeout_ms=3600)
         self._layout_stage()
 
     def _send_feedback(self):
         if self.busy:
             return
         if not self.conversation.history:
-            self._set_status("请先开始一个会话，再发送反馈")
+            self._set_status("请先开始一个会话，再发送反馈", timeout_ms=3200)
             return
         feedback = self._ask_text("反馈当前会话", "", "输入反馈内容", "发送",
                                   multiline=True)
         if not feedback:
             return
-        draft = self.input.toPlainText()
-        self.input.setPlainText("关于当前会话的反馈：\n" + feedback)
-        self.send()
-        self.input.setPlainText(draft)
+        if self._editing_message is not None:
+            self._cancel_message_edit()
+        self._submit("关于当前会话的反馈：\n" + feedback, include_attachments=False)
 
     def _choose_files(self):
         if self._input_locked:
@@ -1044,9 +1061,9 @@ class SilverDesktopApp(
                     on_done=self._make_image_done_callback(key),
                 )
             self._refresh_attachments()
-            self._set_status("截图已添加，点击缩略图可预览")
+            self._set_status("截图已添加，点击缩略图可预览", timeout_ms=2800)
         except (ValueError, TypeError) as exc:
-            self._set_status(str(exc))
+            self._set_status(str(exc), timeout_ms=3600)
 
     def _provider_window(self, index=None) -> int:
         providers = getattr(self, "providers", [])
@@ -1096,6 +1113,13 @@ class SilverDesktopApp(
             return
         record_session_model(self.project, self.session_id,
                              model=provider.model, provider=provider.name)
+        view = getattr(self, "conversation_view", None)
+        if view is not None and view._view_conversation is self.conversation:
+            from codepulse.desktop.chat.desktop_session_cache import archive_version
+            try:
+                view._view_archive_version = archive_version(self.project, self.session_id)
+            except (OSError, ValueError):
+                pass
 
     @property
     def _model_runtime(self):
@@ -1149,14 +1173,6 @@ class SilverDesktopApp(
             if mode in CAPABILITY_PROMPTS:
                 self.capability_mode = mode
                 self._persist_preferences(capability_mode=mode)
-                self._apply_pulse_speed(mode)
-
-    def _apply_pulse_speed(self, mode=None):
-        topbar = self.topbar
-        if topbar is None:
-            return
-        mode = self.capability_mode if mode is None else mode
-        topbar.set_pulse_speed(CAPABILITY_PULSE_MS.get(mode, CAPABILITY_PULSE_FALLBACK))
 
     def _persist_preferences(self, **changes):
         self._model_runtime.persist_preferences(**changes)
@@ -1395,17 +1411,22 @@ class SilverDesktopApp(
         trigger = "手动" if getattr(compact, "reason", "") == "manual" else "自动"
         if phase == "before":
             self._stage_status("正在压缩上下文")
-            self._set_status("正在压缩上下文，可随时停止…")
+            self._set_status("正在压缩上下文，可随时停止…", timeout_ms=3600)
             self._notice(f"{trigger}压缩上下文：当前约 {compact.before:,} tokens，正在生成摘要…")
         elif phase == "after":
             self._stage_status("等待模型响应")
             self._refresh_usage()
+            history = getattr(self, "file_history", None)
+            if history is not None and hasattr(history, "mark_compacted"):
+                history.mark_compacted()
             # 卡片正开着就当场重画：压缩刚发生，标题右侧的次数和上面的用量都变了，
             # 等用户重新悬停才更新会让人以为没压成功。
             ring = self.context_ring
             if ring is not None and ring.popup.isVisible():
                 ring.show_popup()
-            self._notice(f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens")
+            summary = f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens"
+            self._notice(summary)
+            self._set_status(summary, timeout_ms=4200)
         elif phase == "failed":
             self._stage_status("正在检查上下文预算")
             self._notice(f"{trigger}压缩失败：{getattr(compact, 'error', '')}", True)
@@ -1428,11 +1449,13 @@ class SilverDesktopApp(
     def _finish_confirmed_recall(self, index, target_content, snap_idx, restore): return self._edit_rewind._finish_confirmed_recall(index, target_content, snap_idx, restore)
     @Slot(object)
     def _edit_probe_finished(self, payload): return self._edit_rewind._edit_probe_finished(payload)
-    def _rewind_to_checkpoint(self, snap_idx, target_content, target_images): return self._edit_rewind._rewind_to_checkpoint(snap_idx, target_content, target_images)
+    def _rewind_to_checkpoint(self, snap_idx, target_content, target_images, target_files=None):
+        return self._edit_rewind._rewind_to_checkpoint(snap_idx, target_content, target_images, target_files)
     def _recall_rewind(self, snap_idx, restore_files): return self._edit_rewind._recall_rewind(snap_idx, restore_files)
     def _recall_truncate(self, index): return self._edit_rewind._recall_truncate(index)
     def _finish_rewind(self, messages, changes): return self._edit_rewind._finish_rewind(messages, changes)
-    def _enter_message_edit(self, message, target_content, target_images): return self._edit_rewind._enter_message_edit(message, target_content, target_images)
+    def _enter_message_edit(self, message, target_content, target_images, target_files=None):
+        return self._edit_rewind._enter_message_edit(message, target_content, target_images, target_files)
     def _cancel_message_edit(self, restore=True): return self._edit_rewind._cancel_message_edit(restore)
     # ── 忙时引导与排队（委托 DesktopPendingQueue）────────────
 

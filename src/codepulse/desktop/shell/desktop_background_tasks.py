@@ -1030,12 +1030,12 @@ class BackgroundTaskDetail(QWidget):
         hbar.setValue(0)
 
     def copy_output(self) -> None:
-        from PySide6.QtWidgets import QApplication
+        from codepulse.glass.editors import set_clipboard_text
         content = self.output.toPlainText()
         if not content:
             self.workspace.host._set_status("这个后台任务还没有输出", timeout_ms=2600)
             return
-        QApplication.clipboard().setText(content)
+        set_clipboard_text(content)
         self.workspace.host._set_status("已复制后台任务输出", timeout_ms=2200)
 
     def _confirm_cancel(self) -> None:

@@ -4,14 +4,13 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from codepulse.desktop.shell.desktop_overview_panel import (
     CARD_RADIUS,
     DOCK_FRAME_MARGINS,
-    DOCK_NAV_RAIL_RESERVE,
     DOCK_SCROLL_RESERVE,
     PANEL_WIDTH,
     STAGE_MIN_WIDTH,
@@ -35,6 +34,8 @@ from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shad
 from codepulse.desktop.theme.desktop_scaling import hold_typography
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, ui_px
+
+CAPSULE_DONE_LINGER_MS = 8000
 
 
 def _paint_crisp_card(widget: QWidget, painter: QPainter, surface: QRectF, radius: float) -> None:
@@ -281,7 +282,7 @@ class _OverviewPill(QPushButton):
             "running": "running",
             "waiting": "warning",
             "failed": "danger_ink",
-            "done": "positive",
+            "done": "muted",
             "plan": "accent_strong" if dark else "accent",
             "idle": "muted",
         }
@@ -296,7 +297,7 @@ class _OverviewPill(QPushButton):
             p.drawEllipse(QPointF(cx, cy), icon_d * 0.28, icon_d * 0.28)
         else:
             if not self._hovered:
-                dot_col.setAlpha(215 if self._state != "idle" else 160)
+                dot_col.setAlpha(190 if self._state in {"waiting", "failed", "plan"} else 150)
             p.setBrush(dot_col)
             p.drawEllipse(QPointF(cx, cy), icon_d * 0.26, icon_d * 0.26)
 
@@ -316,6 +317,14 @@ class OverviewCapsule(QWidget):
         self.controller = controller
         self.compact = False
         self._full_text = ""
+        self._last_session_id = ""
+        self._had_active_work = False
+        self._dismissed_sig = None
+        self._linger_sig = None
+        self._linger_timer = QTimer(self)
+        self._linger_timer.setSingleShot(True)
+        self._linger_timer.setInterval(CAPSULE_DONE_LINGER_MS)
+        self._linger_timer.timeout.connect(self._on_linger_timeout)
         self.setObjectName("overviewCapsule")
 
         outer = QHBoxLayout(self)
@@ -329,7 +338,7 @@ class OverviewCapsule(QWidget):
         set_ui_height(self.pill, 24)
         self.pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.pill.setFont(self._pill_font())
-        self.pill.clicked.connect(self.controller.toggle_floating)
+        self.pill.clicked.connect(self._on_pill_clicked)
         outer.addWidget(self.pill)
         self.hide()
         self.sync_theme()
@@ -348,17 +357,19 @@ class OverviewCapsule(QWidget):
             return "running"
         if snap.status_kind == "failed":
             return "failed"
-        if len(snap.background_tasks) > 0:
-            statuses = {str(getattr(t, "status", "")) for t in snap.background_tasks}
+        live_bgs = snap.live_background_tasks
+        if live_bgs:
+            statuses = {str(getattr(t, "status", "")) for t in live_bgs}
             if "failed" in statuses:
                 return "failed"
-            if statuses & {"completed", "historical"}:
+            if "completed" in statuses:
                 return "done"
             return "idle"
         if snap.plan.has_steps:
             return "done" if snap.plan.done_count >= snap.plan.total_count else "plan"
-        if len(snap.subagents) > 0:
-            statuses = {str(getattr(s, "status", "")) for s in snap.subagents}
+        live_subs = snap.live_subagents
+        if live_subs:
+            statuses = {str(getattr(s, "status", "")) for s in live_subs}
             if "failed" in statuses:
                 return "failed"
             if "completed" in statuses:
@@ -372,6 +383,33 @@ class OverviewCapsule(QWidget):
         self.pill.set_compact(self.compact)
         self.pill.update()
 
+    def _on_pill_clicked(self) -> None:
+        if self._linger_sig is not None:
+            self._dismissed_sig = self._linger_sig
+            self._linger_timer.stop()
+        self.controller.toggle_floating()
+
+    def _on_linger_timeout(self) -> None:
+        if self._linger_sig is not None:
+            self._dismissed_sig = self._linger_sig
+        self.sync()
+
+    @staticmethod
+    def _settled_signature(snap: OverviewSnapshot, *, include_completed_plan: bool) -> tuple | None:
+        live_bgs = snap.live_background_tasks
+        live_subs = snap.live_subagents
+        incomplete_plan = snap.plan.has_steps and snap.plan.done_count < snap.plan.total_count
+        completed_plan = include_completed_plan and snap.plan.has_steps and not incomplete_plan
+        if not (live_bgs or live_subs or completed_plan):
+            return None
+        return (
+            snap.session_id,
+            tuple((str(getattr(t, "terminal_id", "")), str(getattr(t, "status", ""))) for t in live_bgs),
+            tuple((s.id, s.status) for s in live_subs),
+            snap.plan.done_count,
+            snap.plan.total_count,
+        )
+
     def _compose_text(self, snap: OverviewSnapshot) -> tuple[str, str]:
         if snap.running_subagents > 0 and snap.running_background > 0:
             full = f"{snap.running_subagents} 子智能体 · {snap.running_background} 后台"
@@ -383,23 +421,57 @@ class OverviewCapsule(QWidget):
             return f"{snap.running_background} 个后台任务运行中", f"后台 {snap.running_background}"
         if snap.is_busy:
             return f"运行中 {snap.turn_elapsed_text}", snap.turn_elapsed_text
-        if snap.plan.has_steps:
+        if snap.plan.has_steps and (snap.plan.done_count < snap.plan.total_count or self._had_active_work):
             return f"进度 {snap.plan.done_count}/{snap.plan.total_count}", f"{snap.plan.done_count}/{snap.plan.total_count}"
-        if len(snap.background_tasks) > 0:
-            return f"{len(snap.background_tasks)} 个后台任务已完成", f"后台 {len(snap.background_tasks)}"
-        if len(snap.subagents) > 0:
-            return f"{len(snap.subagents)} 个子智能体", f"子智能体 {len(snap.subagents)}"
+        live_bgs = snap.live_background_tasks
+        if live_bgs:
+            return f"{len(live_bgs)} 个后台任务已完成", f"后台 {len(live_bgs)}"
+        live_subs = snap.live_subagents
+        if live_subs:
+            return f"{len(live_subs)} 个子智能体已完成", f"子智能体 {len(live_subs)}"
         return "", ""
 
     def sync(self) -> None:
         snap = self.store.snapshot
+        if snap.session_id != self._last_session_id:
+            self._last_session_id = snap.session_id
+            self._had_active_work = False
+            self._dismissed_sig = None
+            self._linger_sig = None
+            self._linger_timer.stop()
+
         showing_chat = bool(getattr(self.store.window, "showing_chat", False))
-        # 欢迎页（未进入会话）不展示概览胶囊，除非显式存在当前作用域的后台 Shell 任务或活跃轮次
-        has_work = (
-            snap.has_any_capsule_activity
-            if showing_chat
-            else bool(snap.is_busy or snap.running_subagents > 0 or len(snap.background_tasks) > 0)
-        )
+        incomplete_plan = bool(showing_chat and snap.plan.has_steps and snap.plan.done_count < snap.plan.total_count)
+        if snap.has_active_work or incomplete_plan:
+            self._had_active_work = True
+            self._dismissed_sig = None
+            self._linger_sig = None
+            self._linger_timer.stop()
+            settled_sig = None
+            has_work = True
+        else:
+            live_bgs = snap.live_background_tasks
+            live_subs = snap.live_subagents if showing_chat else ()
+            completed_plan = bool(showing_chat and snap.plan.has_steps and self._had_active_work)
+            settled_sig = self._settled_signature(snap, include_completed_plan=completed_plan)
+            if not (live_bgs or live_subs or completed_plan):
+                self._linger_sig = None
+                self._linger_timer.stop()
+                has_work = False
+            elif settled_sig is not None and settled_sig == self._dismissed_sig:
+                self._linger_timer.stop()
+                has_work = False
+            else:
+                state = self._resolve_state(snap)
+                if state != "failed":
+                    if settled_sig != self._linger_sig:
+                        self._linger_sig = settled_sig
+                        self._linger_timer.start()
+                else:
+                    self._linger_sig = settled_sig
+                    self._linger_timer.stop()
+                has_work = True
+
         # 概览面板已展开（无论是浮层还是停靠）时自动隐藏胶囊，彻底避免“双窗叠盖露边”
         should_show = has_work and not self.controller.is_open()
         if not should_show:
@@ -445,7 +517,7 @@ class OverviewCapsule(QWidget):
 
         if self.compact:
             snap = self.store.snapshot
-            badge_n = snap.running_subagents + snap.running_background or len(snap.subagents) + len(snap.background_tasks)
+            badge_n = snap.running_subagents + snap.running_background or len(snap.live_subagents) + len(snap.live_background_tasks)
             text = str(badge_n) if badge_n > 0 else "概"
             width = ui_px(max(24, 12 + 7 * len(text)))
         elif expanded_w <= available:
@@ -682,9 +754,6 @@ class OverviewController(QObject):
             self._in_dock_sync = False
 
     def _desired_right_reserve(self) -> int:
-        nav = getattr(self.window, "message_navigator", None)
-        if nav is not None and getattr(nav, "has_entries", False):
-            return DOCK_NAV_RAIL_RESERVE
         return DOCK_SCROLL_RESERVE
 
     def sync_right_reserve(self) -> bool:
@@ -847,7 +916,6 @@ class OverviewController(QObject):
         total_h = card_h + POPUP_MARGIN * 2
 
         card_top = ui_px(8)
-        card_bottom = card_top + card_h
         right_edge = parent.width() - ui_px(10)
         transcript = getattr(self.window, "transcript", None)
         if transcript is not None and transcript.isVisible():
@@ -871,17 +939,6 @@ class OverviewController(QObject):
             compose_right = compose.mapTo(parent, QPoint(compose.width(), 0)).x()
             if card_w < compose_right and 0 < (parent.width() - compose_right) <= ui_px(56):
                 right_edge = min(right_edge, compose_right)
-
-        # 仅当消息纲要条在纵向上与浮层卡片重叠时才为其让出可见短横线宽度
-        nav = getattr(self.window, "message_navigator", None)
-        if nav is not None and nav.isVisible():
-            nav_top = nav.mapTo(parent, QPoint(0, 0)).y()
-            nav_bottom = nav_top + nav.height()
-            if nav_top < card_bottom + ui_px(4) and nav_bottom > card_top:
-                nav_right = nav.mapTo(parent, QPoint(nav.width(), 0)).x()
-                nav_visual_left = nav_right - ui_px(18)
-                if nav_visual_left > card_w:
-                    right_edge = min(right_edge, nav_visual_left - ui_px(4))
 
         x = max(-POPUP_MARGIN + ui_px(6), right_edge - card_w - POPUP_MARGIN)
         y = max(-POPUP_MARGIN + ui_px(6), card_top - POPUP_MARGIN)
@@ -914,7 +971,8 @@ class OverviewController(QObject):
         floating = self._floating_open and self.floating_card.isVisible()
         tick_only = bool(getattr(self.store, "_last_change_tick_only", False))
         session_switch = bool(getattr(self.store, "_last_change_session_switch", False))
-        if docked or floating or (not tick_only and not session_switch):
+        turn_started = bool(getattr(self.store, "_last_change_turn_started", False))
+        if docked or floating or (not tick_only and not session_switch and not turn_started):
             self.content.render(snap)
             self._content_dirty = False
         else:

@@ -570,6 +570,7 @@ class ClarificationCard(QWidget):
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll.installEventFilter(self)
         self.content = QWidget()
         self.scroll.setWidget(self.content)
         body_layout.addWidget(self.scroll)
@@ -750,8 +751,7 @@ class ClarificationCard(QWidget):
             return
         self._sync_current_answer()
         self._populate_question(index)
-        if self._progress >= 1.0:
-            self.relayout()
+        self.relayout()
 
     def go_previous(self):
         self.go_to(self.current_index - 1)
@@ -853,18 +853,30 @@ class ClarificationCard(QWidget):
     def _sync_other_inline(self):
         active = self.other.isChecked() or bool(self.other_input.text().strip())
         if active != self.other_input.isVisible():
+            if not active and self.other_input.hasFocus():
+                target = self.options.checkedButton() or self
+                target.setFocus(Qt.FocusReason.OtherFocusReason)
             self.other_input.setVisible(active)
         if active:
             self.other._layout_inline_editor()
         self.other.update()
 
     def eventFilter(self, watched, event):
+        if watched is self.scroll and event.type() == QEvent.Type.KeyPress and len(self._items) > 1:
+            if event.key() == Qt.Key.Key_Left:
+                self.go_previous()
+                return True
+            if event.key() == Qt.Key.Key_Right:
+                self.go_next()
+                return True
         if watched is self.other_input and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
             if event.type() == QEvent.Type.FocusIn:
                 if self.options.checkedId() < 0:
                     self.other.setChecked(True)
                 if self.options.checkedId() == -2:
                     self.hint.setText(QUESTION_FREE_TEXT_HINT)
+                    self.hint.show()
+                    self.relayout()
             self.other.update()
         return super().eventFilter(watched, event)
 
@@ -895,6 +907,8 @@ class ClarificationCard(QWidget):
     def details_focus(self):
         """点「其他 / 自由说明」后直接在该行内聚焦输入。"""
         self.hint.setText(QUESTION_FREE_TEXT_HINT)
+        self.hint.show()
+        self.relayout()
         self._sync_other_inline()
         field = self.answer_field
         field.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -975,6 +989,7 @@ class ClarificationCard(QWidget):
                 or not w.conversation.history or w.conversation.history[-1] is not self.message):
             self.hint.setText('当前会话状态已改变，请回到对应会话后再回答。')
             self.hint.show()
+            self.relayout()
             return False
         return True
 

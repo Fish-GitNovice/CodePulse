@@ -359,11 +359,13 @@ class _GlassAccountMixin:
             daemon=True,
         ).start()
 
-    def _command_output(self, text, is_error=False):
+    def _command_output(self, text, is_error=False, *, suppress_footer=False):
         if not text:
             return
+        if not getattr(self, "showing_chat", True):
+            self._set_chat_mode(True)
         active = self.transcript.current if self.busy else None
-        self.transcript.start_message("assistant", literal=True)
+        self.transcript.start_message("assistant", literal=True, suppress_footer=suppress_footer)
         self.transcript.current.append(text.rstrip() + "\n", "error" if is_error else "command")
         if active is not None and not active.literal:
             self.transcript.current = active
@@ -411,7 +413,7 @@ class _GlassAccountMixin:
                 self.permission_menu.setCurrentIndex(index)
                 break
         self.permission_mode = mode
-        self._set_status(f"权限模式：{titles[mode]}")
+        self._set_status(f"权限模式：{titles[mode]}", timeout_ms=2800)
         return True
 
     def _resume_from_command(self, arguments):

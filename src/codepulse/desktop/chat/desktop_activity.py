@@ -83,8 +83,90 @@ from codepulse.desktop.chat.desktop_activity_records import (
     ProcessHeader as ProcessHeader,
     ProcessSummary as ProcessSummary,
     ToolRecord as ToolRecord,
+    format_read_summary as format_read_summary,
+    read_scope_label as read_scope_label,
 )
 tool_display = tool_display
+
+
+class ReadGroupRow(QFrame):
+    """将同一文件的连续多次分段读取折叠为一行，点击可展开各段详情。"""
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._records = []
+        self._frozen = False
+        self.setObjectName('streamToolRow')
+        theme.style_widget(self, 'QFrame#streamToolRow { border:0; background:transparent; }')
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.dot = ToolGlyph(self)
+        layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.toggle = RowTitle(self)
+        self.toggle.setCheckable(True)
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle.toggled.connect(self._on_toggled)
+        layout.addWidget(self.toggle, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._sync_glyph_alignment()
+
+    def _sync_glyph_alignment(self):
+        toggle = getattr(self, 'toggle', None)
+        if toggle is None:
+            return
+        height = toggle.height()
+        self.dot.set_row_alignment(height, _row_optical_center_y(toggle.verb_font, height))
+
+    def is_expanded(self) -> bool:
+        return self.toggle.isChecked()
+
+    def set_records(self, records):
+        self._records = list(records)
+        self._render_title()
+
+    def freeze(self):
+        if self._frozen:
+            return
+        self._frozen = True
+        self._render_title()
+
+    def apply_layout(self):
+        self.toggle.refresh_typography()
+        self._render_title()
+
+    def _on_toggled(self, checked):
+        self._render_title()
+        for record in self._records:
+            record.set_grouped(True, revealed=checked)
+        self.changed.emit()
+
+    def _render_title(self):
+        records = self._records
+        if not records:
+            return
+        any_running = any(record.state in {'requested', 'start'} for record in records)
+        all_requested = all(record.state == 'requested' for record in records)
+        verb = '准备读取' if all_requested else ('正在读取' if any_running else '已读取')
+        self.dot.set_symbol('file', 'activity_ink')
+        self.dot.set_pulsing(any_running and not self._frozen)
+        _, display_path, raw_path = format_read_summary(records[0].arguments)
+        scopes = [scope for scope in (read_scope_label(record.arguments) for record in records) if scope]
+        if scopes:
+            preview = scopes[0] if len(scopes) == 1 else f'{scopes[0]} 等'
+            summary = f'{display_path} · {len(records)} 个片段（{preview}）'
+        else:
+            summary = f'{display_path} · {len(records)} 次'
+        tip_parts = []
+        if raw_path and raw_path != display_path:
+            tip_parts.append(raw_path)
+        if len(scopes) > 1:
+            tip_parts.append('、'.join(scopes))
+        hover_path = '\n'.join(tip_parts)
+        self.toggle.set_row_state(verb, summary, self.toggle.isChecked(), hover_path=hover_path)
+        self.toggle.setAccessibleName(f'{verb} · {summary}')
+        self.toggle.setAccessibleDescription('收起分段读取' if self.toggle.isChecked() else '展开分段读取')
 
 
 
@@ -125,6 +207,7 @@ class ActivityPanel(QWidget):
         self._image_strip_tools = set()
         # 「另有 N 项未成功 ›」：只读失败折成的一行，点开才是那几条原始记录。
         self._aggregate_row = None
+        self._read_groups = {}
         self._deferred_stream = None
         self._thought_rows = {}
         self._active_thought = None
@@ -244,6 +327,8 @@ class ActivityPanel(QWidget):
                     changed = True
             if changed and seg is not self:
                 seg._refresh_summary(not seg.process_content.isHidden())
+            if changed:
+                seg._sync_read_groups()
 
     def _history_tool_names(self):
         """摘要只报**有效**操作。
@@ -441,6 +526,8 @@ class ActivityPanel(QWidget):
             record._render_title()
             if record._card is not None and hasattr(record._card, 'apply_theme'):
                 record._card.apply_theme()
+        for group in self._read_groups.values():
+            group.apply_layout()
         for thought in self._thought_rows.values():
             thought.apply_layout()
         if hasattr(self, 'activities_toggle'):
@@ -627,9 +714,7 @@ class ActivityPanel(QWidget):
         browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         browser.viewport().setAutoFillBackground(False)
-        browser.document().setDocumentMargin(0)
         run = {"browser": browser, "button": None, "text": text}
-        browser.document().documentLayout().documentSizeChanged.connect(lambda *_, run=run: self._fit_run(run))
         visible = text if preview_limit is None else text[:max(0, preview_limit-self._runs_visible_length)]
         self._runs_visible_length += len(visible)
         if len(visible) < len(text):
@@ -644,26 +729,33 @@ class ActivityPanel(QWidget):
             self.tools.addWidget(run["button"])
         self._runs.append(run)
         if visible:
-            cursor = browser.textCursor()
-            style = QTextCharFormat()
-            style.setFont(font)
-            style.setForeground(theme.color(typography.INK))
-            block = QTextBlockFormat()
-            block.setLineHeight(typography.chat_line_height(font.pixelSize()), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
-            cursor.setBlockFormat(block)
-            if document is not None:
+            if document is not None and len(visible) == len(text):
                 document.setParent(browser)
                 browser.setDocument(document)
             else:
+                cursor = browser.textCursor()
+                style = QTextCharFormat()
+                style.setFont(font)
+                style.setForeground(theme.color(typography.INK))
+                block = QTextBlockFormat()
+                block.setLineHeight(typography.chat_line_height(font.pixelSize()), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+                cursor.setBlockFormat(block)
                 cursor.insertText(visible, style)
+            browser.document().setDocumentMargin(0)
+            browser.document().documentLayout().documentSizeChanged.connect(lambda *_, run=run: self._fit_run(run))
             regular_process_text(browser.document())
             browser.show()
             self._wrap_run(browser)
             self._fit_run(run)
+            if run["button"] is not None:
+                run["button"].show()
         else:
+            browser.document().setDocumentMargin(0)
+            browser.document().documentLayout().documentSizeChanged.connect(lambda *_, run=run: self._fit_run(run))
             browser.hide()
             if run["button"] is not None:
                 run["button"].show()
+        self._sync_read_groups()
         self.changed.emit()
 
     def has_sealed_text(self):
@@ -683,17 +775,38 @@ class ActivityPanel(QWidget):
 
     def sealed_text(self):
         """过程流里所有封存段落的原始文本，按发生顺序拼接。"""
-        self.ensure_history_details()
+        deferred = self._deferred_stream
+        if deferred is not None:
+            if deferred._pending_events and not deferred.replaying_history:
+                deferred._drain_pending(track_deliveries=False)
+            last_tool = max(
+                (i for i, block in enumerate(deferred.state.blocks)
+                 if block.kind in {'tool', 'tool_use'}),
+                default=-1,
+            )
+            return "\n\n".join(
+                block.buf for i, block in enumerate(deferred.state.blocks)
+                if i < last_tool and block.kind == 'text' and block.buf
+                and deferred.adapter.notices.get(block.id, block.name) not in {'meta', 'error', 'command'}
+            )
         return "\n\n".join(run["text"] for run in self._runs)
 
     def _expand_run(self, run):
         browser = run["browser"]
         browser.clear()
         cursor = browser.textCursor()
+        font = self._reasoning_font()
         style = QTextCharFormat()
-        style.setFont(self._reasoning_font())
+        style.setFont(font)
         style.setForeground(theme.color(typography.INK))
+        block = QTextBlockFormat()
+        block.setLineHeight(
+            typography.chat_line_height(font.pixelSize()),
+            QTextBlockFormat.LineHeightTypes.MinimumHeight.value,
+        )
+        cursor.setBlockFormat(block)
         cursor.insertText(run["text"], style)
+        regular_process_text(browser.document())
         if run["button"] is not None:
             run["button"].hide()
         browser.show()
@@ -757,6 +870,7 @@ class ActivityPanel(QWidget):
         if self.running:
             self.process_content.show()
             self.show()
+        self._sync_read_groups()
         self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
 
@@ -913,11 +1027,92 @@ class ActivityPanel(QWidget):
         if event.phase == ToolPhase.END and event.result is not None:
             self._sync_turn_resolutions()
         self._observe_image_views(event, record)
+        self._sync_read_groups()
         if self.running:
             self.process_content.show()
             self.show()
         self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
+
+    @staticmethod
+    def _read_group_path_key(record) -> str:
+        if getattr(record, 'name', None) != 'read':
+            return ''
+        if record.failed or record.state not in {'requested', 'start', 'end'}:
+            return ''
+        if record._quiet_activity or record._aggregated or record._recovered_failure:
+            return ''
+        raw_path = str(record.arguments.get('path') or record.arguments.get('file_path') or '').strip()
+        if not raw_path:
+            return ''
+        return raw_path.replace('\\', '/')
+
+    def _sync_read_groups(self):
+        """将同一文件的连续 2 次及以上成功/进行中读取收成一行可展开摘要。"""
+        runs = []
+        current = []
+        current_key = ''
+        for idx in range(self.tools.count()):
+            widget = self.tools.itemAt(idx).widget()
+            if widget is None or isinstance(widget, ReadGroupRow):
+                continue
+            if isinstance(widget, ToolRecord):
+                if widget._quiet_activity or widget._recovered_failure or (widget._aggregated and not widget.revealed):
+                    continue
+                key = self._read_group_path_key(widget)
+                if key and key == current_key:
+                    current.append(widget)
+                    continue
+                if len(current) >= 2:
+                    runs.append(current)
+                current = [widget] if key else []
+                current_key = key
+            else:
+                if len(current) >= 2:
+                    runs.append(current)
+                current = []
+                current_key = ''
+        if len(current) >= 2:
+            runs.append(current)
+
+        active_groups = {}
+        grouped_ids = set()
+        for run in runs:
+            head = run[0]
+            group_id = head.tool_id
+            group = self._read_groups.pop(group_id, None)
+            if group is None:
+                group = ReadGroupRow(self.process_content)
+                group.changed.connect(self.changed)
+            head_index = self.tools.indexOf(head)
+            current_index = self.tools.indexOf(group)
+            if current_index != head_index - 1:
+                if current_index >= 0:
+                    self.tools.removeWidget(group)
+                    head_index = self.tools.indexOf(head)
+                self.tools.insertWidget(max(0, head_index), group)
+            group.set_records(run)
+            if any(rec.user_toggled and rec.toggle.isChecked() for rec in run) and not group.is_expanded():
+                with QSignalBlocker(group.toggle):
+                    group.toggle.setChecked(True)
+                group.toggle.opened = True
+                group._render_title()
+            group.show()
+            active_groups[group_id] = group
+            expanded = group.is_expanded()
+            for rec in run:
+                grouped_ids.add(rec.tool_id)
+                rec.set_grouped(True, revealed=expanded)
+
+        for obsolete in self._read_groups.values():
+            self.tools.removeWidget(obsolete)
+            obsolete.hide()
+            obsolete.deleteLater()
+        self._read_groups = active_groups
+
+        for record in self._records.values():
+            if record.tool_id not in grouped_ids:
+                record.set_grouped(False)
 
     def _observe_image_views(self, event, record):
         """图片查看类工具完成 → 并入「已查看 N 张图像」折叠条。
@@ -953,13 +1148,16 @@ class ActivityPanel(QWidget):
             # 两个状态都要落到 waiting，否则整行停在「准备…」而阶段行已经在等授权。
             if record.name == name and record.state in {"requested", "start"}:
                 record.state = "waiting"
+                self._waiting_tools.add(record.tool_id)
                 record._render_title()
                 break
+        self._response_kind = "tool"
         # 授权等待有两个入口：工具事件带 approval_status 时走 _render_tool_event，
         # PermissionNeeded 走这里。两处必须是同一句话，否则用户在同一秒里看到
         # 「等待你的授权」和「等待工具授权」两种说法。也不走 set_phase：它在
         # 「上一条是文本回复」时会提前返回，把授权等待整段吞掉。
         self.phase_label.start("等待你的授权")
+        self.changed.emit()
 
     def _completed_edited_files(self):
         """已成功落盘的编辑文件摘要 [(path, added, removed)]，按文件去重汇总。"""
@@ -1021,9 +1219,15 @@ class ActivityPanel(QWidget):
         for record in self._records.values():
             if record.state in {"requested", "start", "waiting"}:
                 record.state = "stopped" if stopped else "failed"
+                record.failed = not stopped
+                if record.failed:
+                    self._has_error_records = True
+                terminal_msg = "已停止，未收到执行结果" if stopped else "本轮结束，未收到执行结果"
                 record._card_dirty = True
-                record._replace_content_text("等待执行结果…", "已停止，未收到执行结果" if stopped else "本轮结束，未收到执行结果")
+                record._card_output = terminal_msg
+                record._replace_content_text("等待执行结果…", terminal_msg)
                 record._render_title()
+                record._sync_card()
         if not was_finished:
             keep_open = self._should_keep_open_on_finish(error=error, stopped=stopped)
             self._history_expanded = keep_open
@@ -1040,6 +1244,7 @@ class ActivityPanel(QWidget):
         for record in self._records.values():
             if not record.user_toggled:
                 record.toggle.setChecked(False)
+        self._sync_read_groups()
         if self._image_strip is not None:
             # 对应 WorkBuddy 的 isFinished 翻转：回合结束自动收起缩略图，
             # 只留「已查看 N 张图像」标题行；用户手动展开过则尊重用户。
@@ -1087,6 +1292,8 @@ class ActivityPanel(QWidget):
         self.phase_label.show_status(note)   # 空串即隐藏，shimmer 定时器同时停
         for record in self._records.values():
             record.freeze()
+        for group in self._read_groups.values():
+            group.freeze()
         for thought in self._thought_rows.values():
             thought.set_completed()
             thought.show()
@@ -1115,6 +1322,7 @@ class ActivityPanel(QWidget):
             self.tools.removeWidget(record)
             record.hide()
         if live:
+            self._sync_read_groups()
             self._refresh_summary()
             self.changed.emit()
         return live
@@ -1130,6 +1338,7 @@ class ActivityPanel(QWidget):
             self._records[record.tool_id] = record
             self.tools.addWidget(record)
             record.show()
+        self._sync_read_groups()
         self.running = True
         self._finished = False
         self._waiting_for_response = False

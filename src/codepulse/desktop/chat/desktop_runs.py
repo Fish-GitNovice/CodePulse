@@ -15,7 +15,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from types import MethodType
 
-from PySide6.QtCore import QSignalBlocker
+from PySide6.QtCore import QSignalBlocker, QTimer
 
 from codepulse.agent.contracts import ToolPhase
 from codepulse.desktop import desktop_events as events
@@ -62,7 +62,7 @@ SESSION_FIELDS = (
     "active_skills", "skills_catalog", "skills_registry", "skill_tools", "skill_executor",
     "_turn_stage", "_turn_outcome", "_last_error", "_stopped", "_input_locked",
     "_session_hooks_started", "_session_ended", "_turn_attachment_context",
-    "_turn_started", "_turn_provider_config", "_provider_sync_pending",
+    "_turn_started", "_turn_finished", "_turn_provider_config", "_provider_sync_pending",
     "_pending_team_messages", "_pending_prompt",
     # 忙时排队与其乐观引导行：跨 park/restore 保留，切会话不打断用户排好的队。
     "_pending_prompt_queue",
@@ -98,7 +98,16 @@ class SessionTurn(SessionHost, TurnRunner):
         from codepulse.reasoning import with_reasoning_level
         self._runtime_setup = RuntimeSetupController(self)
         # Freeze future subagent configurations as well as the main provider.
-        self._reasoning_level = getattr(window.preferences, "reasoning_level", "")
+        active_provider = (
+            window.providers[min(max(window.provider_index, 0), len(window.providers) - 1)]
+            if getattr(window, "providers", None)
+            else None
+        )
+        self._reasoning_level = (
+            window._model_runtime.requested_level_for(active_provider)
+            if active_provider is not None and hasattr(window, "_model_runtime")
+            else getattr(window.preferences, "reasoning_level", "")
+        )
         self._apply_reasoning_level = with_reasoning_level
         for name in ("register_extra_tools", "_subagent_host", "effective_cwd",
                      "_skill_system_prompt", "team_tool_filter"):
@@ -134,6 +143,9 @@ class SessionRun:
     pending: deque = field(default_factory=deque)
     waiting: bool = False
     gate: dict | None = None
+    finished_at: float | None = None
+    had_error: bool = False
+    was_cancelled: bool = False
 
     @property
     def controller(self):
@@ -145,6 +157,7 @@ class DesktopRuns:
         self.window = window
         self.runs = {}
         self.replay = deque()
+        self._pending_session_refresh = False
 
     def current(self):
         controller = self.window.session_controller
@@ -206,8 +219,36 @@ class DesktopRuns:
         callback = w.__dict__.get(target) or getattr(runner, target)
         run.thread = w._turn_thread = threading.Thread(target=callback, args=args, daemon=True)
         run.thread.start()
-        # 侧栏这一行立即点亮「运行中」，不等第一次事件落账。
-        w._refresh_sessions()
+        # 侧栏这一行立即点亮「运行中」：已有行直接原地刷 RUNNING_ROLE，避免每次发送
+        # 都同步重扫所有项目目录；仅当新会话尚未进侧栏或刚定名首条消息时才把全量刷新
+        # 延后到下一帧空闲执行，避免阻塞点击发送那一帧。
+        view = getattr(w, "conversation_view", None)
+        sync_rows = getattr(view, "_sync_running_rows", None)
+        needs_refresh_fn = getattr(view, "_needs_session_list_refresh", None)
+        if callable(sync_rows) and callable(needs_refresh_fn):
+            sync_rows()
+            user_turns = sum(1 for m in getattr(w.conversation, "history", ()) if getattr(m, "role", "") == "user")
+            needs_full = user_turns <= 1 or bool(
+                w.session_id and needs_refresh_fn(w.project, w.session_id, discarded=False, switched=False)
+            )
+            if needs_full and not self._pending_session_refresh:
+                self._pending_session_refresh = True
+
+                def _flush_sidebar_refresh():
+                    self._pending_session_refresh = False
+                    if not getattr(w, "_closing", False):
+                        conv_view = getattr(w, "conversation_view", None)
+                        if conv_view is not None:
+                            conv_view._reuse_idle_projects_once = True
+                        try:
+                            w._refresh_sessions()
+                        finally:
+                            if conv_view is not None:
+                                conv_view._reuse_idle_projects_once = False
+
+                QTimer.singleShot(0, _flush_sidebar_refresh)
+        else:
+            w._refresh_sessions()
         return run
 
     def start_gate(self, prompt, hook_events, draft):
@@ -296,6 +337,7 @@ class DesktopRuns:
             controller.close()
             runner.session_controller = controller = fork
             self.runs[session_key(controller.project, controller.session_id)] = run
+            run.state = None
             if page is not None:
                 page.key = session_key(controller.project, controller.session_id)
                 page.conversation = controller.conversation
@@ -353,12 +395,14 @@ class DesktopRuns:
         runner = run.runner
         runner._turn_attachment_context = context
         run.fields.update(_pending_prompt=None, _turn_attachment_context=context,
-                          _turn_started=started, _turn_stage="正在连接模型", _turn_outcome="",
+                          _turn_started=started, _turn_finished=None,
+                          _turn_stage="正在连接模型", _turn_outcome="",
                           _last_error="", _stopped=False, _overview_tool_calls=[],
                           _overview_last_elapsed_sec=0.0)
         if gate.get("include_attachments", True) and not gate.get('staged_message'):
-            run.state.files.clear()
-            run.state.images.clear()
+            if run.state is not None and gate.get("edit") is None:
+                run.state.files.clear()
+                run.state.images.clear()
         run.gate = None
         run.thread = threading.Thread(target=runner._run_turn, daemon=True)
         run.thread.start()
@@ -425,6 +469,10 @@ class DesktopRuns:
         w._pending_prompt_queue = deque()
         w._pending_guidance_rows = []
         w._sync_pending_messages()
+        w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
+        w.tool_count = 0
+        w.mcp_summary = []
+        w.context_window = w._provider_window()
         w.send_controls.setCurrentWidget(w.send_button)
         w.permission_menu.setEnabled(not w.plan_mode)
         w._input_changed()
@@ -476,13 +524,29 @@ class DesktopRuns:
                 self._accept_background_prompt(run)
                 return True
             run.running = False
+            run.was_cancelled = True
+            view = getattr(self.window, "conversation_view", None)
+            if view is not None:
+                view._sync_running_rows()
             self.window._set_status(f"会话的提示词被策略拦截：{run.title}", timeout_ms=5000)
+        if isinstance(item, events.Failure):
+            run.had_error = True
+        elif isinstance(item, events.Cancelled):
+            run.was_cancelled = True
+        elif isinstance(item, events.ModelEvent):
+            ev = item.event
+            if getattr(ev, "err", None):
+                run.had_error = True
+            if getattr(ev, "stop_reason", None) == "cancelled":
+                run.was_cancelled = True
         self._append_pending(run, item)
         if isinstance(item, events.PermissionNeeded) and not run.waiting:
             run.waiting = True
             self.window._set_status(f"会话需要授权：{run.title}", timeout_ms=5000)
         if isinstance(item, events.Finished):
             run.running = False
+            if getattr(run, "finished_at", None) is None:
+                run.finished_at = time.monotonic()
             # 「最近」按轮次结束时间排：后台会话跑完这一刻盖时间戳，随后的刷新
             # 把它的行搬到最前——谁先跑完谁置顶，与前台会话同一套规则。
             if run.controller.session_id is not None:
@@ -494,8 +558,72 @@ class DesktopRuns:
                 view._refresh_pending = True
             else:
                 self.window._refresh_sessions()
-            self.window._set_status(f"会话已完成：{run.title}", timeout_ms=3500)
+            if run.had_error:
+                self.window._set_status(f"会话请求失败：{run.title}", timeout_ms=4200)
+            elif run.was_cancelled:
+                self.window._set_status(f"会话已停止：{run.title}", timeout_ms=3500)
+            else:
+                self.window._set_status(f"会话已完成：{run.title}", timeout_ms=3500)
         return True
+
+    def _filter_pending_after_history_render(self, run):
+        """When restoring without a retained widget page, skip already-committed visual events."""
+        history = run.controller.conversation.history
+        last_hist = history[-1] if history else None
+        from codepulse.agent.contracts import CANCELLED_NOTICE, ERROR_NOTICE
+        history_has_terminal = bool(
+            last_hist is not None
+            and (
+                getattr(last_hist, "turn_status", "") in ("failed", "cancelled")
+                or getattr(last_hist, "content", "") in {ERROR_NOTICE, CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}
+            )
+        )
+        total_iters = sum(
+            1 for item in run.pending
+            if isinstance(item, events.ModelEvent) and getattr(item.event, "iteration", 0)
+        )
+        has_live_tail = bool(run.running and last_hist is not None and getattr(last_hist, "role", "") == "user")
+        committed_iters = (
+            None if not run.running
+            else max(0, total_iters - (1 if has_live_tail else 0))
+        )
+        filtered = []
+        seen_iterations = 0
+        for item in run.pending:
+            if isinstance(item, events.ModelEvent):
+                ev = item.event
+                if getattr(ev, "iteration", 0):
+                    seen_iterations += 1
+                already_committed = (
+                    True if committed_iters is None
+                    else (seen_iterations <= committed_iters if total_iters > 0 else not has_live_tail)
+                )
+                if already_committed:
+                    # Keep accounting/outcome/error/done state without duplicating text/tool widgets.
+                    if (getattr(ev, "input_tokens", 0) or getattr(ev, "output_tokens", 0)
+                            or getattr(ev, "cache_read", 0) or getattr(ev, "cache_write", 0)
+                            or getattr(ev, "outcome", "") or getattr(ev, "stop_reason", None)
+                            or getattr(ev, "err", None) or getattr(ev, "done", False)
+                            or getattr(ev, "compact", None) is not None):
+                        from dataclasses import replace as dc_replace
+                        stripped = dc_replace(
+                            ev,
+                            text="",
+                            thinking="",
+                            tool=None,
+                            plan=None,
+                            reset_text=False,
+                            user_message="",
+                            notice="",
+                            iteration=0,
+                            text_done=False,
+                        )
+                        filtered.append(events.ModelEvent(stripped, scope=item.scope))
+                    continue
+            elif isinstance(item, (events.Failure, events.Cancelled)) and history_has_terminal:
+                continue
+            filtered.append(item)
+        return filtered
 
     def restore(self, run, title=None):
         w = self.window
@@ -505,6 +633,7 @@ class DesktopRuns:
             w._set_project(project, opened=True, silent=True, reveal_in_sidebar=False)
             if w.project != project:
                 return False
+        w._cancel_message_edit()
         page = run.page
         view._activate_page(run.controller.conversation,
                             session_key(project, run.controller.session_id), page)
@@ -568,7 +697,9 @@ class DesktopRuns:
             overview.on_session_changed()
         if page is not None:
             view._restore_cached_scroll(page)
-        self.replay.extend(run.pending)
+        w._turn_finished = getattr(run, "finished_at", None)
+        pending_items = self._filter_pending_after_history_render(run) if page is None else run.pending
+        self.replay.extend(pending_items)
         run.pending.clear()
         run.page = None
         run.waiting = False
@@ -597,6 +728,43 @@ class DesktopRuns:
 
     def close(self):
         for run in self.runs.values():
+            if not run.running and run.controller.session_id is not None:
+                fields = getattr(run, "fields", None) or {}
+                total_in = int(fields.get("total_input_tokens", 0) or 0)
+                total_out = int(fields.get("total_output_tokens", 0) or 0)
+                cache_read = int(fields.get("cache_read_tokens", 0) or 0)
+                cache_write = int(fields.get("cache_write_tokens", 0) or 0)
+                last_input = fields.get("last_input_tokens")
+                for item in getattr(run, "pending", ()) or ():
+                    if isinstance(item, events.Usage):
+                        total_in += int(getattr(item, "input_tokens", 0) or 0)
+                        total_out += int(getattr(item, "output_tokens", 0) or 0)
+                    elif isinstance(item, events.ModelEvent):
+                        ev = item.event
+                        has_input = bool(
+                            getattr(ev, "input_tokens", 0)
+                            or getattr(ev, "cache_read", 0)
+                            or getattr(ev, "cache_write", 0)
+                        )
+                        total_in += int(getattr(ev, "input_tokens", 0) or 0)
+                        total_out += int(getattr(ev, "output_tokens", 0) or 0)
+                        if has_input:
+                            step_cr = max(0, int(getattr(ev, "cache_read", 0) or 0))
+                            step_cw = max(0, int(getattr(ev, "cache_write", 0) or 0))
+                            step_in = max(0, int(getattr(ev, "input_tokens", 0) or 0))
+                            last_input = (
+                                max(0, step_in - step_cr)
+                                if getattr(ev, "input_includes_cache", False)
+                                else max(0, step_in + step_cw)
+                            )
+                            cache_read = step_cr
+                            cache_write = step_cw
+                usage = (total_in, total_out, cache_read, cache_write)
+                if any(usage):
+                    run.controller.save_stats(
+                        usage=usage,
+                        last_input=last_input,
+                    )
             run.controller.close()
             if run.page is not None:
                 run.page.transcript.deleteLater()

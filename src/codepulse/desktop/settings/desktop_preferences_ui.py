@@ -81,10 +81,18 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         footer.setVisible(False)
         feedback_timer.stop()
 
-    def show_feedback(message):
-        text = message if message.startswith("保存") else "保存失败 · " + message
+    def show_feedback(message, ok=None):
+        if ok is None:
+            is_ok = message.startswith("保存成功") or (
+                not message.startswith("保存失败")
+                and any(word in message for word in ("连接成功", "已添加", "已保存", "成功"))
+            )
+            text = message if (message.startswith(("保存", "连接")) or is_ok) else "保存失败 · " + message
+        else:
+            is_ok = bool(ok)
+            text = message
         feedback.setText(text)
-        feedback.setProperty("feedbackState", "ok" if text.startswith("保存成功") else "fail")
+        feedback.setProperty("feedbackState", "ok" if is_ok else "fail")
         feedback.style().unpolish(feedback)
         feedback.style().polish(feedback)
         footer.setVisible(True)

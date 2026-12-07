@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainT
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme.desktop_scrollbars import ContainWheelMixin
 from codepulse.desktop.theme.desktop_typography import text_font
 
 
@@ -200,7 +201,7 @@ class LineNumbers(QWidget):
                     painter.fillRect(QRectF(stripe_x, run_top, 2.0, run_bottom - run_top), run_bar)
 
 
-class NumberedCode(QPlainTextEdit):
+class NumberedCode(ContainWheelMixin, QPlainTextEdit):
     def __init__(self, parent, *, max_height=420):
         super().__init__(parent)
         self.max_height = max_height

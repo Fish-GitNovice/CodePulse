@@ -8,6 +8,7 @@ from bisect import bisect_left
 from shiboken6 import isValid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -63,7 +64,50 @@ class TranscriptStage(QWidget):
         self.transcript = None
         self.composer = None
 
+    def _wants_opaque_backdrop(self) -> bool:
+        transcript = self.transcript
+        if transcript is None:
+            return False
+        host = transcript.window()
+        frame = getattr(host, 'main_panel_frame', None)
+        return bool(
+            frame is not None
+            and frame.isVisible()
+            and desktop_backdrop.is_solid_backdrop(host)
+            and not getattr(host, '_background_fade_start', 0)
+        )
+
+    def sync_opaque_backdrop(self):
+        opaque = self._wants_opaque_backdrop()
+        if opaque != self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
+            self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_opaque_backdrop()
+
     def paintEvent(self, event):
+        opaque = self._wants_opaque_backdrop()
+        was_opaque = self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        if opaque != was_opaque:
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
+            self.update()
+        if opaque:
+            dirty = event.rect()
+            if dirty.isEmpty():
+                return
+            with QPainter(self) as painter:
+                painter.fillRect(dirty, theme.token_color('canvas'))
+                self.paint_ground(painter)
+            return
+        if was_opaque and self.transcript is not None:
+            dirty = event.rect()
+            if not dirty.isEmpty():
+                with QPainter(self) as painter:
+                    painter.setClipRect(dirty)
+                    paint_transcript_ground(self.transcript, self, painter)
+                return
         super().paintEvent(event)
         with QPainter(self) as painter:
             self.paint_ground(painter)
@@ -106,6 +150,13 @@ class TranscriptViewport(QWidget):
         self._ground_key = None
         self._ground_rev += 1
         self.update()
+        transcript = self.parentWidget()
+        for attr in ("_top_fade", "_bottom_fade"):
+            fade = getattr(transcript, attr, None)
+            if fade is not None:
+                fade._band_key = None
+                if fade.isVisible():
+                    fade.update()
 
     def _signature(self):
         transcript = self.parentWidget()
@@ -208,7 +259,14 @@ class TranscriptEdgeFade(QWidget):
             if getattr(transcript, '_local_backdrop', False):
                 host = transcript.window()
                 solid = desktop_backdrop.is_solid_backdrop(host)
-                if desktop_backdrop.is_lightweight_mode(host) or (getattr(transcript, '_live_resize', False) and solid):
+                stage = transcript.parentWidget()
+                composer = getattr(stage, 'composer', None) if stage is not None else None
+                glow_overlaps = False
+                if solid and composer is not None and composer.isVisible() and vp is not None:
+                    composer_top_in_vp = composer.mapTo(vp, QPoint()).y()
+                    glow_overlaps = composer_top_in_vp - 18 < y_in_vp + self.height()
+                if (desktop_backdrop.is_lightweight_mode(host)
+                        or (solid and (getattr(transcript, '_live_resize', False) or not glow_overlaps))):
                     painter.fillRect(event.rect(), gradient)
                     return
                 # Only these two 28px strips need alpha compositing. The message
@@ -255,7 +313,7 @@ class ChatTranscript(QScrollArea):
     diffRequested = Signal(object)
     retryRequested = Signal(object)
     loadEarlierRequested = Signal()
-    # The right-edge message navigator follows user prompts only. This fires
+    # The left-edge message navigator follows user prompts only. This fires
     # when that set changes, not for every streamed assistant token.
     navigationChanged = Signal()
     # Emitted when a turn's assistant preview or timestamp may have updated;
@@ -299,6 +357,9 @@ class ChatTranscript(QScrollArea):
         self._restore_depth = 0
         self._restore_preserve_scroll = False
         self._laid_out_width = None
+        self._last_scroll_value = 0
+        self._user_scroll_up = False
+        self._freeze_scroll_hydrated = False
         # 分隔条拖动期间的过渡态：只排可见行，松手再全量收口（见 begin_live_resize）。
         self._live_resize = False
         self._live_stale = False
@@ -357,13 +418,21 @@ class ChatTranscript(QScrollArea):
         self.rows.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self._earlier_count = 0
         self._earlier_turn_count = 0
+        self._earlier_history = None
         self._earlier_scheduled = False
         self.setWidget(self.content)
         self.content.setAutoFillBackground(False)
         self.verticalScrollBar().valueChanged.connect(self._scroll_changed)
         self.verticalScrollBar().rangeChanged.connect(self._schedule_scroll)
+        self.verticalScrollBar().sliderPressed.connect(self._begin_scroll_preview_hold)
+        self.verticalScrollBar().sliderMoved.connect(self._begin_scroll_preview_hold)
         from codepulse.desktop.chat.desktop_chat_scroll import TranscriptWheelScroll
         self._wheel_scroll = TranscriptWheelScroll(self)
+        self._scroll_preview_paused = False
+        self._scroll_preview_hold_timer = QTimer(self)
+        self._scroll_preview_hold_timer.setSingleShot(True)
+        self._scroll_preview_hold_timer.setInterval(160)
+        self._scroll_preview_hold_timer.timeout.connect(self._release_scroll_preview_hold)
         self._apply_layout()
 
     def _apply_layout(self):
@@ -372,19 +441,33 @@ class ChatTranscript(QScrollArea):
 
     def _scroll_changed(self, value):
         if self._restore_depth:
+            self._last_scroll_value = value
             return
         self._reading_position = None
+        self._pending_scroll_message = None
         wheel = getattr(self, '_wheel_scroll', None)
-        leaving_bottom = (wheel is not None and wheel.applying
-                          and wheel.target < wheel.start)
+        leaving_bottom = (
+            (wheel is not None and wheel.applying and wheel.target < wheel.start)
+            or getattr(self, '_user_scroll_up', False)
+            or (self.verticalScrollBar().isSliderDown() and value < getattr(self, '_last_scroll_value', value))
+        )
+        self._last_scroll_value = value
+        downward_wheel = (wheel is not None and wheel.applying
+                          and wheel.target >= wheel.start)
         # Early easing frames can still be inside the 24px bottom tolerance.
-        # A streamed token must not pull an upward gesture back to the bottom.
-        self.follow_bottom = value >= self.verticalScrollBar().maximum()-24 and not leaving_bottom
+        # A streamed token must not pull an upward gesture back to the bottom,
+        # nor may a downward wheel frame cancel an active bottom-follow stream.
+        self.follow_bottom = (
+            (value >= self.verticalScrollBar().maximum() - 24 or (downward_wheel and self.follow_bottom))
+            and not leaving_bottom
+        )
         if (self._live_resize or self._relayout_slice_queue) and any(
             getattr(m, '_live_frozen', False) for m in self._visible_messages()
         ):
             self._relayout_rows(changed=(), transient=True)
         self._sync_viewport_freeze()
+        if self.is_scrolling():
+            self._begin_scroll_preview_hold()
         self._sync_visible_appearance()
         self._update_edge_fade()
         self._check_earlier_history()
@@ -420,13 +503,58 @@ class ChatTranscript(QScrollArea):
                 # event remapping. Use the same native wheel path there, while
                 # leaving child editors and nested result scrollers alone.
                 self.wheelEvent(event)
-                return True
+                return event.isAccepted()
         return super().event(event)
 
+    def _set_scroll_preview_paused(self, paused: bool) -> None:
+        paused = bool(paused)
+        if paused == getattr(self, '_scroll_preview_paused', False):
+            return
+        self._scroll_preview_paused = paused
+        host = self.window()
+        workspace = getattr(host, 'file_workspace', None) or getattr(host, 'workspace', None)
+        if workspace is None:
+            return
+        try:
+            from codepulse.desktop.workspace.desktop_workspace_browser import set_live_preview_scroll_paused
+        except ImportError:
+            return
+        set_live_preview_scroll_paused(workspace, paused)
+
+    def _begin_scroll_preview_hold(self, *_args) -> None:
+        self._set_scroll_preview_paused(True)
+        timer = getattr(self, '_scroll_preview_hold_timer', None)
+        if timer is not None:
+            timer.start(160)
+
+    def _release_scroll_preview_hold(self) -> None:
+        if self.is_scrolling():
+            timer = getattr(self, '_scroll_preview_hold_timer', None)
+            if timer is not None:
+                timer.start(120)
+            return
+        self._set_scroll_preview_paused(False)
+
     def wheelEvent(self, event):
-        if not self._wheel_scroll.wheel(event):
-            super().wheelEvent(event)
-        if event.angleDelta().y() > 0:
+        self._pending_scroll_message = None
+        is_scroll_wheel = (
+            not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            and (event.angleDelta().y() != 0 or event.pixelDelta().y() != 0)
+        )
+        if is_scroll_wheel:
+            self._begin_scroll_preview_hold()
+        self._user_scroll_up = (
+            (event.angleDelta().y() > 0 or event.pixelDelta().y() > 0)
+            and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        )
+        try:
+            if not self._wheel_scroll.wheel(event):
+                super().wheelEvent(event)
+            else:
+                event.accept()
+        finally:
+            self._user_scroll_up = False
+        if event.angleDelta().y() > 0 or event.pixelDelta().y() > 0:
             self._check_earlier_history()
 
     def _sync_visible_appearance(self, *, smooth=False, slicer=None):
@@ -481,10 +609,43 @@ class ChatTranscript(QScrollArea):
         self._sync_visible_appearance()
         self._check_earlier_history()
 
+    def keyPressEvent(self, event):
+        if event.key() in (
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_PageUp,
+            Qt.Key.Key_PageDown,
+            Qt.Key.Key_Home,
+            Qt.Key.Key_End,
+            Qt.Key.Key_Space,
+        ):
+            self._begin_scroll_preview_hold()
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event):
+        timer = getattr(self, '_scroll_preview_hold_timer', None)
+        if timer is not None:
+            timer.stop()
+        self._set_scroll_preview_paused(False)
+        super().hideEvent(event)
+
     def paintEvent(self, event):
         if getattr(self, '_local_backdrop', False):
             dirty = event.rect()
             if dirty.isEmpty():
+                return
+            host = self.window()
+            solid = desktop_backdrop.is_solid_backdrop(host)
+            if (desktop_backdrop.is_lightweight_mode(host)
+                    or (getattr(self, '_live_resize', False) and solid)):
+                with QPainter(self.viewport()) as painter:
+                    painter.fillRect(dirty, theme.token_color('canvas'))
+                    stage = self.parentWidget()
+                    composer = getattr(stage, 'composer', None)
+                    if composer is not None and composer.isVisible():
+                        origin = composer.mapTo(self.viewport(), QPoint())
+                        if origin.y() - 8 < self.viewport().height():
+                            composer.paint_composer_glow(painter, QRect(origin, composer.size()))
                 return
             ground = self.viewport().ground()
             ratio = ground.devicePixelRatioF() or 1.0
@@ -529,6 +690,9 @@ class ChatTranscript(QScrollArea):
 
     def _update_edge_fade(self):
         """Fade only edges with hidden content, leaving the wallpaper visible."""
+        stage = self.parentWidget()
+        if isinstance(stage, TranscriptStage):
+            stage.sync_opaque_backdrop()
         bar = self.verticalScrollBar()
         height = max(1, self.viewport().height())
         top = bar.value() > bar.minimum()
@@ -555,7 +719,11 @@ class ChatTranscript(QScrollArea):
             self._detach_edge_fade()
         else:
             self._apply_edge_fade_mask(height, top, bottom)
-        solid_key = (overlays, local, top, bottom, self.viewport().geometry(), theme.current())
+        solid_key = (
+            overlays, local, top, bottom, self.viewport().geometry(),
+            self._live_resize,
+            desktop_backdrop.backdrop_signature(host) if getattr(host, 'main_panel', None) is not None else theme.current(),
+        )
         if solid_key != self._solid_fade_key:
             vp = self.viewport()
             origin = vp.pos()
@@ -869,18 +1037,20 @@ class ChatTranscript(QScrollArea):
         cur_id = id(cur) if cur is not None else 0
         key = (keep_lo, keep_hi, available, count, cur_id)
         prev = self._freeze_keep_window
-        if prev == key:
+        if prev == key and not getattr(self, "_freeze_scroll_hydrated", False):
             return
         # While active wheel easing or scrollbar dragging is in progress, hydrate
         # visible entering rows immediately so scrolled messages never appear blank,
         # while deferring offscreen buffer hydration and dehydration until idle.
         if _allow_defer and self.is_scrolling():
             self._prewarm_slice_timer.stop()
-            needs_immediate = False
             needs_relayout = False
+            following = self.follow_bottom
+            anchor = None if following else self._reading_anchor()
             scaling = scaling_controller()
             if scaling is not None:
                 scaling.hold()
+            self._restore_depth += 1
             try:
                 for idx in range(first, last):
                     message = self.messages[idx]
@@ -890,19 +1060,27 @@ class ChatTranscript(QScrollArea):
                         self._unfreeze_live_row(message)
                         if message._available_width != available:
                             message.set_width(available)
-                            self._commit_row_geometry(message)
-                        else:
-                            self._commit_row_geometry(message)
+                        self._commit_row_geometry(message)
                         needs_relayout = True
-                        needs_immediate = True
+                        self._freeze_scroll_hydrated = True
+                if needs_relayout:
+                    self.rows.activate()
+                    if following:
+                        self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                    else:
+                        self._restore_reading_anchor(anchor)
+                        # Hydration/unfreeze changes row widths from pre-hydration defaults;
+                        # clear cached anchor so the next resize reads settled geometry.
+                        self._reading_position = None
+                    self.follow_bottom = following
             finally:
+                self._restore_depth -= 1
                 if scaling is not None:
                     scaling.release()
-            if needs_relayout:
-                self.rows.activate()
-            if not needs_immediate or (keep_lo, keep_hi) != (first, last):
+            if not needs_relayout or (keep_lo, keep_hi) != (first, last):
                 self._freeze_sync_timer.start()
             return
+        self._freeze_scroll_hydrated = False
         self._prewarm_slice_queue.clear()
         self._prewarm_slice_timer.stop()
         # 只有视口内的行必须当场重建，否则读者会看到半屏空白。视口外那圈
@@ -913,18 +1091,27 @@ class ChatTranscript(QScrollArea):
         immediate_hi = min(keep_hi, last)
         prewarm = []
         needs_relayout = False
+        following = self.follow_bottom
+        anchor = None if following else self._reading_anchor()
         scaling = scaling_controller()
         if scaling is not None:
             scaling.hold()
+        self._restore_depth += 1
         try:
             if prev is not None and prev[2] == available and prev[3] == count and prev[4] == cur_id:
                 prev_lo, prev_hi = prev[0], prev[1]
-                for idx in (*range(prev_lo, min(prev_hi, keep_lo)), *range(max(prev_lo, keep_hi), prev_hi)):
+                for idx in range(count):
+                    if keep_lo <= idx < keep_hi:
+                        continue
                     message = self.messages[idx]
-                    if message is not cur and not message._generating and message._available_width > 0 and message.height() > 0:
+                    if (not getattr(message, 'is_dehydrated', False)
+                            and message is not cur and not message._generating
+                            and message._available_width > 0 and message.height() > 0
+                            and message.can_dehydrate()):
                         self._freeze_live_row(message)
-                        message.dehydrate(self._release_browser)
-                for idx in (*range(keep_lo, min(keep_hi, prev_lo)), *range(max(keep_lo, prev_hi), keep_hi)):
+                        if not message.dehydrate(self._release_browser):
+                            self._unfreeze_live_row(message)
+                for idx in range(keep_lo, keep_hi):
                     message = self.messages[idx]
                     if not (getattr(message, '_live_frozen', False) or getattr(message, 'is_dehydrated', False)):
                         continue
@@ -932,9 +1119,9 @@ class ChatTranscript(QScrollArea):
                         self._unfreeze_live_row(message)
                         if message._available_width != available:
                             message.set_width(available)
-                            self._commit_row_geometry(message)
-                            needs_relayout = True
-                    else:
+                        self._commit_row_geometry(message)
+                        needs_relayout = True
+                    elif idx < prev_lo or idx >= prev_hi or getattr(message, 'is_dehydrated', False):
                         prewarm.append(message)
             else:
                 for idx, message in enumerate(self.messages):
@@ -945,19 +1132,28 @@ class ChatTranscript(QScrollArea):
                             self._unfreeze_live_row(message)
                             if message._available_width != available:
                                 message.set_width(available)
-                                self._commit_row_geometry(message)
-                                needs_relayout = True
+                            self._commit_row_geometry(message)
+                            needs_relayout = True
                         else:
                             prewarm.append(message)
-                    elif message._available_width > 0 and message.height() > 0:
+                    elif (message._available_width > 0 and message.height() > 0
+                          and message.can_dehydrate()):
                         self._freeze_live_row(message)
-                        message.dehydrate(self._release_browser)
+                        if not message.dehydrate(self._release_browser):
+                            self._unfreeze_live_row(message)
+            if needs_relayout:
+                self.rows.activate()
+                if following:
+                    self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                else:
+                    self._restore_reading_anchor(anchor)
+                    self._reading_position = None
+                self.follow_bottom = following
         finally:
+            self._restore_depth -= 1
             if scaling is not None:
                 scaling.release()
         self._freeze_keep_window = key
-        if needs_relayout:
-            self.rows.activate()
         if prewarm:
             self._prewarm_slice_queue = prewarm
             self._prewarm_slice_timer.start()
@@ -1038,7 +1234,9 @@ class ChatTranscript(QScrollArea):
                             key=lambda message: message.y() + message.height())
         for message in self.messages[first:]:
             top = message.mapTo(self.viewport(), QPoint()).y()
-            if message.activity is None or message.activity.process_content.isHidden():
+            if getattr(message, "is_dehydrated", False) or message._body is None:
+                browsers = []
+            elif message.activity is None or message.activity.process_content.isHidden():
                 browsers = [message.body] if message.body.isVisible() else []
             else:
                 browsers = message.findChildren(QTextBrowser) + message.findChildren(QPlainTextEdit)
@@ -1117,7 +1315,13 @@ class ChatTranscript(QScrollArea):
 
     def _cancel_deferred_relayout(self):
         self._relayout_slice_timer.stop()
-        self._relayout_slice_queue.clear()
+        if self._relayout_slice_queue:
+            queued = list(self._relayout_slice_queue)
+            self._relayout_slice_queue.clear()
+            for message in queued:
+                self._unfreeze_live_row(message)
+        else:
+            self._relayout_slice_queue.clear()
         self._relayout_slice_width = None
 
     def _schedule_deferred_relayout(self, available):
@@ -1427,64 +1631,77 @@ class ChatTranscript(QScrollArea):
             and stage is None
         )
         defer_body = bool(metadata.pop("defer_body", default_defer))
-        message = ChatMessage(role, heading, self.content,
-                              appearance=self.appearance,
-                              browser_factory=self._acquire_browser,
-                              defer_body=defer_body, **metadata)
-        if stage is not None:
-            message.hide()
-        if continuation and role == 'assistant':
-            head = turn_head if turn_head is not None else (
-                (previous.turn_head or previous) if previous is not None and previous.role == 'assistant' else None)
-            if head is not None and head is not message:
-                message.turn_head = head
-                head.turn_segments.append(message)
-                if previous is not None and previous.role == 'assistant':
-                    previous.suppress_footer = True
-                    previous._refresh_footer()
-        message.artifact_transcript = self
-        root = getattr(self, 'artifact_root', None) if (self._restore_depth > 0 or stage is not None) else None
-        owner = self
-        while root is None and owner is not None:
-            root = getattr(owner, 'project', None)
-            owner = owner.parentWidget()
-        raw_root = str(root or Path.cwd())
-        cached_root = getattr(self, '_resolved_artifact_root_cache', None)
-        if cached_root is not None and cached_root[0] == raw_root:
-            message.artifact_root = cached_root[1]
-        else:
-            resolved_root = Path(raw_root).resolve()
-            self._resolved_artifact_root_cache = (raw_root, resolved_root)
-            message.artifact_root = resolved_root
-        if self.busy and role == "assistant" and not message._historical and not message.literal:
-            message.set_generating(True)
-        # 恢复批次/预构建页里的行不必逐条重算宽度：提交时会对页算一次。
-        message.defer_width = self._restore_depth > 0 or stage is not None
-        message.editRequested.connect(self.editRequested)
-        message.recallRequested.connect(self.recallRequested)
-        message.undoRequested.connect(self.undoRequested)
-        message.diffRequested.connect(self.diffRequested)
-        message.retryRequested.connect(self.retryRequested)
-        target_messages = stage.messages if stage is not None else self.messages
-        if target_messages and hasattr(target_messages[-1], 'failure_card'):
-            target_messages[-1].failure_card.retry_button.setEnabled(False)
-        message.refresh_edit_action(self.busy)
-        if stage is not None:
-            stage.messages.append(message)
-            stage.current = message
+        scaling = scaling_controller() if (stage is None and self._restore_depth == 0) else None
+        hold_scaling = bool(scaling is not None and not getattr(scaling, "_holds", 0))
+        message = None
+        if hold_scaling:
+            scaling.hold()
+        try:
+            message = ChatMessage(role, heading, self.content,
+                                  appearance=self.appearance,
+                                  browser_factory=self._acquire_browser,
+                                  defer_body=defer_body, **metadata)
+            if stage is not None:
+                message.hide()
+            if continuation and role == 'assistant':
+                head = turn_head if turn_head is not None else (
+                    (previous.turn_head or previous) if previous is not None and previous.role == 'assistant' else None)
+                if head is not None and head is not message:
+                    message.turn_head = head
+                    head.turn_segments.append(message)
+                    if previous is not None and previous.role == 'assistant':
+                        previous.suppress_footer = True
+                        previous._refresh_footer()
+            message.artifact_transcript = self
+            root = getattr(self, 'artifact_root', None) if (self._restore_depth > 0 or stage is not None) else None
+            owner = self
+            while root is None and owner is not None:
+                root = getattr(owner, 'project', None)
+                owner = owner.parentWidget()
+            raw_root = str(root or Path.cwd())
+            cached_root = getattr(self, '_resolved_artifact_root_cache', None)
+            if cached_root is not None and cached_root[0] == raw_root:
+                message.artifact_root = cached_root[1]
+            else:
+                resolved_root = Path(raw_root).resolve()
+                self._resolved_artifact_root_cache = (raw_root, resolved_root)
+                message.artifact_root = resolved_root
+            if self.busy and role == "assistant" and not message._historical and not message.literal:
+                message.set_generating(True)
+            # 恢复批次/预构建页里的行不必逐条重算宽度：提交时会对页算一次。
+            message.defer_width = self._restore_depth > 0 or stage is not None
+            message.editRequested.connect(self.editRequested)
+            message.recallRequested.connect(self.recallRequested)
+            message.undoRequested.connect(self.undoRequested)
+            message.diffRequested.connect(self.diffRequested)
+            message.retryRequested.connect(self.retryRequested)
+            target_messages = stage.messages if stage is not None else self.messages
+            if not message.literal and message.pending_message is None and target_messages:
+                for prev in reversed(target_messages):
+                    if not prev.literal and prev.pending_message is None:
+                        if hasattr(prev, 'failure_card'):
+                            prev.failure_card.retry_button.setEnabled(False)
+                        break
+            message.refresh_edit_action(self.busy)
+            if stage is not None:
+                stage.messages.append(message)
+                stage.current = message
+                if self.appearance is not None:
+                    message.apply_appearance(self.appearance)
+                message.append(text)
+                return message
+            self.messages.append(message)
+            self.current = message
+            self.rows.addWidget(message)
+            message.changed.connect(self._schedule_scroll)
+            # 外观先落、正文后写：`apply_appearance` 的完整档会遍历整份文档重新上色
+            # （`_recolor_text`），放在 `append` 之后等于把刚排好的富文本再扫一遍。
+            # 先落外观还有一个好处——正文从一开始就按用户字号排版，不用事后重排。
             if self.appearance is not None:
                 message.apply_appearance(self.appearance)
-            message.append(text)
-            return message
-        self.messages.append(message)
-        self.current = message
-        self.rows.addWidget(message)
-        message.changed.connect(self._schedule_scroll)
-        # 外观先落、正文后写：`apply_appearance` 的完整档会遍历整份文档重新上色
-        # （`_recolor_text`），放在 `append` 之后等于把刚排好的富文本再扫一遍。
-        # 先落外观还有一个好处——正文从一开始就按用户字号排版，不用事后重排。
-        if self.appearance is not None:
-            message.apply_appearance(self.appearance)
+        finally:
+            if hold_scaling:
+                scaling.release(message, fonts=True)
         if self.appearance is None or self._restore_depth > 0:
             self._appearance_clean_key = None
         self._freeze_keep_window = None
@@ -1536,6 +1753,12 @@ class ChatTranscript(QScrollArea):
             self.turnPreviewChanged.emit()
         return row
 
+    def _last_history_message(self):
+        for m in reversed(self.messages):
+            if not getattr(m, 'literal', False) and getattr(m, 'pending_message', None) is None:
+                return m
+        return None
+
     def remove_message(self, message):
         """摘掉一条没有进入历史的行（撤回或被策略拦截的补充）。"""
         if message not in self.messages:
@@ -1548,6 +1771,9 @@ class ChatTranscript(QScrollArea):
         message.deleteLater()
         if self.current is message:
             self.current = self.messages[-1] if self.messages else None
+        last_hist = self._last_history_message()
+        if last_hist is not None and hasattr(last_hist, 'failure_card'):
+            last_hist.failure_card.retry_button.setEnabled(not self.busy)
         self._freeze_keep_window = None
         self._schedule_scroll()
         if message.role == 'user':
@@ -1613,14 +1839,31 @@ class ChatTranscript(QScrollArea):
         return True
 
     def _apply_messages_held(self, messages, preferences, fields):
+        following = self.follow_bottom
+        anchor = None if following else self._reading_anchor()
         scale = typography.ui_scale()
         scaling = scaling_controller()
         signature = message_appearance_signature(preferences)
         full = fields is None
-        for message in messages:
-            self._apply_message_appearance(
-                message, preferences, fields, scale=scale, scaling=scaling,
-                signature=signature, full=full)
+        changed = False
+        self._restore_depth += 1
+        try:
+            for message in messages:
+                if self._apply_message_appearance(
+                        message, preferences, fields, scale=scale, scaling=scaling,
+                        signature=signature, full=full):
+                    self._commit_row_geometry(message)
+                    changed = True
+            if changed:
+                self.rows.invalidate()
+                self.rows.activate()
+                if following:
+                    self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                else:
+                    self._restore_reading_anchor(anchor)
+                self.follow_bottom = following
+        finally:
+            self._restore_depth -= 1
 
     def _run_appearance_slice(self):
         queued = self._appearance_slice_queue
@@ -1631,22 +1874,33 @@ class ChatTranscript(QScrollArea):
         scale = typography.ui_scale()
         scaling = scaling_controller()
         full = fields is None
+        following = self.follow_bottom
+        anchor = None if following else self._reading_anchor()
         start = time.perf_counter()
         processed = 0
-        while index < len(pending):
-            message = pending[index]
-            index += 1
-            if not self._apply_message_appearance(
-                    message, preferences, fields, scale=scale, scaling=scaling,
-                    signature=signature, full=full):
-                continue
-            self._commit_row_geometry(message)
-            processed += 1
-            if processed and (time.perf_counter() - start) * 1000 >= 8.0:
-                break
-        if processed:
-            self.rows.invalidate()
-            self.rows.activate()
+        self._restore_depth += 1
+        try:
+            while index < len(pending):
+                message = pending[index]
+                index += 1
+                if not self._apply_message_appearance(
+                        message, preferences, fields, scale=scale, scaling=scaling,
+                        signature=signature, full=full):
+                    continue
+                self._commit_row_geometry(message)
+                processed += 1
+                if processed and (time.perf_counter() - start) * 1000 >= 8.0:
+                    break
+            if processed:
+                self.rows.invalidate()
+                self.rows.activate()
+                if following:
+                    self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                else:
+                    self._restore_reading_anchor(anchor)
+                self.follow_bottom = following
+        finally:
+            self._restore_depth -= 1
         if index < len(pending):
             self._appearance_slice_queue = (preferences, fields, pending, index)
             self._appearance_slice_timer.start(0)
@@ -1749,7 +2003,9 @@ class ChatTranscript(QScrollArea):
             if message.edit_button is not None:
                 message.refresh_edit_action(busy)
             if hasattr(message, 'failure_card'):
-                message.failure_card.retry_button.setEnabled(not busy and message is self.messages[-1])
+                message.failure_card.retry_button.setEnabled(
+                    not busy and message is self._last_history_message()
+                )
         if not busy:
             # 成品的另一处落点：右栏的自动展开也等这一轮结束。挂在 `set_busy`
             # 上是把所有收尾路径（原生回合、Codex 传输、失败）一次盖住。
@@ -1785,21 +2041,7 @@ class ChatTranscript(QScrollArea):
         return self.current.activity if self.current is not None else None
 
     def tool_event(self, event):
-        if self.current is None or self.current.role != "assistant" or self.current.literal:
-            self.start_message("assistant")
-        target = self.current
-        head = target.turn_head or target
-        for segment in (head, *head.turn_segments):
-            if (segment.activity is not None and event.tool_id in segment.activity._records) or (
-                    hasattr(segment, 'stream') and event.tool_id in segment.stream.native_tools):
-                target = segment
-                break
-        target.stream.tool(event, immediate=not self._stream_batch and not target._generating)
-        if target is not self.current and self.current.activity is not None and target.activity is not None:
-            if not any(r.state in {'requested', 'start', 'waiting'}
-                       for seg in (head, *head.turn_segments)
-                       if seg.activity is not None for r in seg.activity._records.values()):
-                self.current.activity.begin_waiting()
+        _dispatch_tool_event(self, event, immediate=not self._stream_batch)
         self._schedule_scroll()
         self._emit_turn_preview()
 
@@ -1821,8 +2063,11 @@ class ChatTranscript(QScrollArea):
         self._appearance_clean_key = None
         self._freeze_keep_window = None
         self._wheel_scroll.stop()
+        self._scroll_preview_hold_timer.stop()
+        self._set_scroll_preview_paused(False)
         self._scroll_timer.stop()
         self._reading_position = None
+        self._pending_scroll_message = None
         for message in self.messages:
             if not getattr(message, "is_dehydrated", False):
                 message.dehydrate(self._release_browser)
@@ -1831,14 +2076,19 @@ class ChatTranscript(QScrollArea):
             message.deleteLater()
         self.messages.clear()
         self._earlier_turn_count = 0
+        self._earlier_history = None
         self.set_earlier_count(0)
         self.current = None
         self.follow_bottom = True
         self._update_edge_fade()
         self.navigationChanged.emit()
 
-    def set_earlier_count(self, count, *, earlier_turns=None):
+    def set_earlier_count(self, count, *, earlier_turns=None, history=None):
         self._earlier_count = max(0, count)
+        if self._earlier_count <= 0:
+            self._earlier_history = None
+        elif history is not None:
+            self._earlier_history = history
         turns_changed = False
         if earlier_turns is not None:
             turns = max(0, int(earlier_turns))
@@ -1954,7 +2204,7 @@ class ChatTranscript(QScrollArea):
     def scroll_to_message(self, message) -> None:
         """Jump to one row without falling back to the live bottom.
 
-        The right-edge navigator is a reading aid: picking an old prompt must
+        The left-edge navigator is a reading aid: picking an old prompt must
         leave ``follow_bottom`` off, otherwise the next streamed token would
         yank the reader away from the turn they just chose.
         """
@@ -1972,9 +2222,9 @@ class ChatTranscript(QScrollArea):
 
     def _apply_pending_message_scroll(self) -> None:
         message = self._pending_scroll_message
+        self._pending_scroll_message = None
         if message is None or message not in self.messages or self.follow_bottom:
             return
-        self._pending_scroll_message = None
         self._scroll_to_message_now(message)
 
     def _scroll_to_message_now(self, message) -> None:
@@ -2059,6 +2309,7 @@ class ChatTranscript(QScrollArea):
         self._unfreeze_all_live_rows()
         if self._local_backdrop:
             self.viewport().invalidate_ground()
+        self._update_edge_fade()
         if not self._live_stale:
             return
         self._live_stale = False
@@ -2083,6 +2334,55 @@ class ChatTranscript(QScrollArea):
         self._update_edge_fade()
 
 
+@runtime_checkable
+class TranscriptBuilder(Protocol):
+    """Shared structural contract for ``ChatTranscript`` and offscreen staged pages."""
+
+    messages: list[Any]
+    current: Any
+    busy: bool
+    appearance: Any
+
+    def clear(self) -> None: ...
+
+    def set_earlier_count(self, count: int, *, earlier_turns: int | None = None, history: Any = None) -> None: ...
+
+    def activity(self) -> Any: ...
+
+    def tool_event(self, event: Any) -> None: ...
+
+    def start_message(
+        self,
+        role: str,
+        text: str = "",
+        heading: Any = None,
+        supersede: bool = True,
+        continuation: bool = False,
+        turn_head: Any = None,
+        **metadata: Any,
+    ) -> Any: ...
+
+    def deleteLater(self) -> None: ...
+
+
+def _dispatch_tool_event(page: TranscriptBuilder, event: Any, *, immediate: bool) -> None:
+    if page.current is None or page.current.role != "assistant" or page.current.literal:
+        page.start_message("assistant")
+    target = page.current
+    head = target.turn_head or target
+    for segment in (head, *head.turn_segments):
+        if (segment.activity is not None and event.tool_id in segment.activity._records) or (
+                hasattr(segment, 'stream') and event.tool_id in segment.stream.native_tools):
+            target = segment
+            break
+    target.stream.tool(event, immediate=immediate and not target._generating)
+    if target is not page.current and page.current.activity is not None and target.activity is not None:
+        if not any(r.state in {'requested', 'start', 'waiting'}
+                   for seg in (head, *head.turn_segments)
+                   if seg.activity is not None for r in seg.activity._records.values()):
+            page.current.activity.begin_waiting()
+
+
 class _StagedTranscriptPage:
     """Offscreen page builder sharing the target transcript's content parent (no setParent repolish)."""
 
@@ -2100,28 +2400,14 @@ class _StagedTranscriptPage:
         self.messages.clear()
         self.current = None
 
-    def set_earlier_count(self, count, *, earlier_turns=None):
-        pass
+    def set_earlier_count(self, count, *, earlier_turns=None, history=None):
+        """No-op during offscreen staging; the caller updates the host banner on prepend."""
 
     def activity(self):
         return self.current.activity if self.current is not None else None
 
     def tool_event(self, event):
-        if self.current is None or self.current.role != "assistant" or self.current.literal:
-            self.start_message("assistant")
-        target = self.current
-        head = target.turn_head or target
-        for segment in (head, *head.turn_segments):
-            if (segment.activity is not None and event.tool_id in segment.activity._records) or (
-                    hasattr(segment, 'stream') and event.tool_id in segment.stream.native_tools):
-                target = segment
-                break
-        target.stream.tool(event, immediate=not target._generating)
-        if target is not self.current and self.current.activity is not None and target.activity is not None:
-            if not any(r.state in {'requested', 'start', 'waiting'}
-                       for seg in (head, *head.turn_segments)
-                       if seg.activity is not None for r in seg.activity._records.values()):
-                self.current.activity.begin_waiting()
+        _dispatch_tool_event(self, event, immediate=True)
 
     def start_message(self, role, text="", heading=None, supersede=True, continuation=False, turn_head=None, **metadata):
         return self._target._create_message_row(

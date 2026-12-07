@@ -103,6 +103,9 @@ def schedule_post_startup_warmup(
         QTimer.singleShot(250, window, deferred_prewarm)
     else:
         def _post_startup_warm() -> None:
+            warm_chat = getattr(window, "warm_chat_surface", None)
+            if callable(warm_chat):
+                warm_chat()
             _prewarm_llm_async()
             freeze_startup_gc()
 

@@ -200,7 +200,6 @@ class ConversationDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         pinned = bool(index.data(PINNED_ROLE))
-        running = bool(index.data(RUNNING_ROLE))
         show_running = self._shows_running(index)
         if selected or hovered:
             theme.paint_sidebar_row_background(painter, area, selected=selected)
@@ -245,7 +244,7 @@ class ConversationDelegate(QStyledItemDelegate):
         top = area.top() + (0 if compact else typography.ui_px(4))
         title_rect = QRectF(left, top, max(0, area.width() - (left - area.left()) - reserve),
                             area.height() if compact else typography.ui_px(23))
-        # 置顶标记留在标题前；运行标记在行尾绘制（含「最近」与「空间」子列表）。默认缩进（36）里
+        # 置顶标记留在标题前；运行标记仅在「最近」列表的行尾绘制，空间子列表不画加载环。默认缩进（36）里
         # 那块留白够画点；和分区标题齐平的列表标题贴着左缘，点跟着退到 6，免得压字。
         dot_center = QPointF(area.left() + (6 if heading_aligned else (16 if compact else 5.5)),
                              title_rect.center().y())
@@ -259,7 +258,7 @@ class ConversationDelegate(QStyledItemDelegate):
                           theme.token_color("ink"),
                           (time.monotonic() - self._spin_started)/SPIN_PERIOD % 1.,
                           thickness=1.3)
-        if pinned and not running:
+        if pinned and not show_running:
             painter.setBrush(theme.token_color("accent"))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(dot_center, 2.0, 2.0)
@@ -722,7 +721,10 @@ class SidebarNavigation:
             if updates_enabled:
                 tree.setUpdatesEnabled(False)
             try:
-                self._rebuild_projects(grouped)
+                conv_view = getattr(w, "conversation_view", None)
+                allow_in_place = bool(conv_view is not None and getattr(conv_view, "_reuse_idle_projects_once", False))
+                if not (allow_in_place and self._update_projects_in_place(grouped, snapshot)):
+                    self._rebuild_projects(grouped)
                 self._project_snapshot = snapshot
                 self.fit_projects()
                 bar.setValue(min(position, bar.maximum()))
@@ -775,6 +777,72 @@ class SidebarNavigation:
                 tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
                       for s in visible)))
         return theme.current(), tuple(snapshot)
+
+    def _can_update_projects_in_place(self, prev_snapshot, new_snapshot) -> bool:
+        if prev_snapshot is None or prev_snapshot[0] != new_snapshot[0]:
+            return False
+        prev_states, new_states = prev_snapshot[1], new_snapshot[1]
+        if len(prev_states) != len(new_states):
+            return False
+        w = self.w
+        for old_st, new_st in zip(prev_states, new_states):
+            if (
+                old_st.path != new_st.path
+                or old_st.title != new_st.title
+                or old_st.expanded != new_st.expanded
+                or old_st.show_all != new_st.show_all
+                or (old_st.count > 0) != (new_st.count > 0)
+                or (old_st.count > 5) != (new_st.count > 5)
+            ):
+                return False
+            if new_st.path not in w.project_buttons:
+                if old_st != new_st:
+                    return False
+                continue
+            if new_st.count > 0 and (
+                new_st.path not in self.project_groups or new_st.path not in self.project_lists
+            ):
+                return False
+        return True
+
+    def _update_projects_in_place(self, grouped, snapshot) -> bool:
+        if not self._can_update_projects_in_place(self._project_snapshot, snapshot):
+            return False
+        w = self.w
+        general = w.project_registry.general_project
+        self._visible_sessions = sum(len(sessions) for sessions in grouped.values())
+        for old_st, new_st in zip(self._project_snapshot[1], snapshot[1]):
+            project = new_st.path
+            if old_st == new_st:
+                if new_st.count > 0 and project in self.project_lists:
+                    listing = self.project_lists[project]
+                    sessions_by_key = {(project, s.session_id): s for s in grouped.get(project, ())}
+                    self.sync_listing_tips(listing, sessions_by_key)
+                continue
+            row = w.project_buttons[project]
+            row.count = new_st.count
+            new_session = project != general
+            row.setAccessibleName(
+                f"{new_st.title}，{new_st.count} 条会话" if not new_session
+                else f"{new_st.title}，{new_st.count} 条会话，行尾可新建会话或打开空间菜单"
+            )
+            if new_st.count > 0:
+                sessions = grouped[project]
+                visible = sessions if project in self.show_all else sessions[:5]
+                listing = self.project_lists[project]
+                group = self.project_groups[project]
+                with QSignalBlocker(listing):
+                    listing.clear()
+                    for session in visible:
+                        listing.addItem(self.item(session, project))
+                listing.setFixedHeight(
+                    len(visible) * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+                )
+                group.session_signature = self._session_signature(project, sessions)
+                group.session_body.reveal.set_expanded(True, listing.height())
+                group.reveal.set_expanded(project in self.expanded, group.layout().sizeHint().height())
+        self._sync_project_tree_height(immediate=True)
+        return True
 
     def _rebuild_projects(self, grouped):
         """重建侧栏空间树。
@@ -885,7 +953,6 @@ class SidebarNavigation:
         children = SessionList()
         children.setObjectName("sessionList")
         children.setProperty("compactConversation", True)
-        children.setProperty("runningIndicator", True)
         children.setItemDelegate(ConversationDelegate(children))
         children.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         children.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1148,7 +1215,9 @@ class SidebarNavigation:
         if w.session_id and not w.conversation.history:
             # Keep the binding, unsent text and attachments when New Task is
             # pressed again. Also supersede any queued sidebar navigation.
+            w._cancel_message_edit()
             view.cancel_pending_navigation()
+            self.mark_active_session()
             w.input.setFocus()
             return
         unsaved_draft = not w.session_id and (w.input.toPlainText() or w._attached_files or w._attached_images)

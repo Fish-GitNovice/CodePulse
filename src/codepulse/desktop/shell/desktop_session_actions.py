@@ -46,7 +46,7 @@ def current_session_title(window) -> str:
 
 def export_current_session(window, fmt: str) -> None:
     if not window.session_id or not window.conversation.history:
-        window._set_status("当前还没有可导出的会话")
+        window._set_status("当前还没有可导出的会话", timeout_ms=3000)
         return
     suffix = "json" if fmt == "json" else "md"
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", current_session_title(window)).strip(" .")[:48] or "会话"
@@ -79,7 +79,7 @@ def copy_conversation(window) -> None:
             continue
         blocks.append(f"{'你' if message.role == 'user' else 'CodePulse'}：\n{message.content}")
     if not blocks:
-        window._set_status("当前会话还没有内容")
+        window._set_status("当前会话还没有内容", timeout_ms=3000)
         return
     QApplication.clipboard().setText("\n\n".join(blocks))
     window._set_status("已复制会话全文", timeout_ms=3000)
@@ -97,7 +97,7 @@ def reveal_folder(window, path) -> None:
 
 def rename_current_session(window) -> None:
     if not window.session_id:
-        window._set_status("当前还没有会话")
+        window._set_status("当前还没有会话", timeout_ms=3000)
         return
     proposed = window._ask_session_title(current_session_title(window))
     if proposed is None:
@@ -107,6 +107,16 @@ def rename_current_session(window) -> None:
     except (OSError, ValueError) as exc:
         window._set_status(f"重命名失败：{exc}")
         return
+    registry = getattr(window, "project_registry", None)
+    if registry is not None:
+        view = registry.views.get(window.project)
+        if view is not None and view.session_id == window.session_id:
+            view.title = title
+    runs = getattr(window, "session_runs", None)
+    if runs is not None:
+        run = runs.find(window.project, window.session_id)
+        if run is not None:
+            run.title = title
     window._set_chat_title(title)
     window._refresh_sessions()
     window._set_status("会话已重命名", timeout_ms=3000)
@@ -114,7 +124,7 @@ def rename_current_session(window) -> None:
 
 def delete_current_session(window) -> None:
     if not window.session_id:
-        window._set_status("当前还没有会话")
+        window._set_status("当前还没有会话", timeout_ms=3000)
         return
     if not window._confirm("删除会话", f"删除会话「{current_session_title(window)}」？此操作不可撤销。", "删除"):
         return

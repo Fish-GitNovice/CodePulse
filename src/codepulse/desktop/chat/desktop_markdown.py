@@ -3,7 +3,7 @@ import re
 from PySide6.QtCore import Qt
 from PySide6.QtGui import (
     QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat, QTextFrameFormat,
-    QTextLength, QTextListFormat, QTextTable,
+    QTextLength, QTextTable,
 )
 from PySide6.QtWidgets import QTextEdit
 
@@ -11,6 +11,7 @@ from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP, _standa
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font, workspace_mono_font
+from codepulse.desktop.workspace.desktop_tables import strip_leading_empty_header_blocks
 
 
 READING_WIDTH = 960
@@ -132,15 +133,10 @@ def style_markdown(document):
     cursor = QTextCursor(document)
     cursor.beginEditBlock()
     try:
-        document.setIndentWidth(typography.list_indent_width(16))
+        document.setIndentWidth(typography.list_indent_width(text_font(16).pixelSize()))
         # The native importer can leave a spare paragraph in the first header cell
         # after a fenced block. It shifts that heading below the rest of the row.
-        for frame in document.rootFrame().childFrames():
-            if isinstance(frame, QTextTable):
-                cell = frame.cellAt(0, 0)
-                cell_cursor = cell.firstCursorPosition()
-                if not cell_cursor.block().text() and cell_cursor.block().next().position() <= cell.lastCursorPosition().position():
-                    cell_cursor.deleteChar()
+        strip_leading_empty_header_blocks(document)
         frame_code_blocks(document)
         refresh_markdown_typography(document)
     finally:
@@ -199,16 +195,12 @@ def refresh_markdown_typography(document):
         for h in range(1, 7)
     }
     heading_lifts = {h: round(unit * typography.chat_heading_lift_ratio(h)) for h in range(1, 7)}
-    unordered_styles = {
-        QTextListFormat.Style.ListDisc,
-        QTextListFormat.Style.ListCircle,
-        QTextListFormat.Style.ListSquare,
-    }
 
     cursor = QTextCursor(document)
     cursor.beginEditBlock()
     try:
         document.setDefaultFont(body)
+        document.setIndentWidth(typography.list_indent_width(unit))
         code_ranges, tables_list = [], []
         _collect_frame_info(document.rootFrame(), code_ranges, tables_list)
         code_ranges.sort()
@@ -216,6 +208,7 @@ def refresh_markdown_typography(document):
         range_idx = 0
         prev_code = False
         seen_lists = set()
+        number_gutters = {}
         block = document.firstBlock()
         while block.isValid():
             pos = block.position()
@@ -254,7 +247,7 @@ def refresh_markdown_typography(document):
                 bottom_margin = para_bottom
             style.setTopMargin(top_margin)
             style.setBottomMargin(bottom_margin)
-            style.setLineHeight(round(size * 1.6), min_height_mode)
+            style.setLineHeight(typography.chat_line_height(size), min_height_mode)
             if heading:
                 tier = priority_tier(text)
                 if tier:
@@ -272,20 +265,36 @@ def refresh_markdown_typography(document):
                 # instead of clipping them at the right edge (matches desktop_chat_code.py).
                 style.setNonBreakableLines(False)
             elif listing is not None:
+                if not quote_level and not heading:
+                    style.setTopMargin(1)
                 style.setBottomMargin(typography.list_item_bottom_margin(unit, block))
                 identity = listing.objectIndex()
+                unordered = listing.format().style() in typography.UNORDERED_LIST_STYLES
+                if heading:
+                    marker_font = (
+                        text_font(size, scaled=False)
+                        if unordered
+                        else typography.ordered_marker_font(size, bold=True)
+                    )
+                    if unordered:
+                        typography.apply_font_weight(marker_font, 700)
+                elif unordered:
+                    marker_font = typography.unordered_marker_font(unit)
+                else:
+                    marker_font = typography.ordered_marker_font(unit)
                 if identity not in seen_lists:
                     seen_lists.add(identity)
-                    list_fmt = listing.format()
-                    if list_fmt.style() in unordered_styles:
-                        list_fmt.setStyle(
-                            QTextListFormat.Style.ListDisc
-                            if list_fmt.indent() == 1
-                            else QTextListFormat.Style.ListCircle
-                        )
-                    else:
-                        list_fmt.setNumberSuffix(list_fmt.numberSuffix().rstrip() + "\u2002")
-                    listing.setFormat(list_fmt)
+                    number_gutters[identity] = typography.format_list_container(
+                        listing, marker_font, document.indentWidth(), unordered=unordered
+                    )
+                marker_fmt = block.charFormat()
+                marker_fmt.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+                marker_fmt.clearProperty(QTextFormat.Property.FontPointSize)
+                marker_fmt.setFont(marker_font)
+                marker_fmt.setForeground(theme.token_color('muted' if quote_level else typography.INK))
+                cursor.setBlockCharFormat(marker_fmt)
+                if not unordered:
+                    style.setLeftMargin(number_gutters[identity])
             elif table is not None:
                 style.setTopMargin(0)
                 style.setBottomMargin(0)
@@ -300,9 +309,21 @@ def refresh_markdown_typography(document):
                     style.setTopMargin(12)
                     style.setBottomMargin(16)
             if quote_level:
-                style.setLeftMargin(typography.quote_indent_width(unit) + (quote_level - 1) * 10)
+                quote_left = typography.quote_indent_width(unit) + (quote_level - 1) * 10
+                style.setLeftMargin(quote_left + style.leftMargin())
                 style.setRightMargin(0)
+                if not heading and listing is None and not code:
+                    next_quote = (block.next().isValid()
+                                  and block.next().blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel))
+                    if next_quote:
+                        style.setBottomMargin(round(unit * typography.CHAT_QUOTE_GAP_RATIO))
             cursor.setBlockFormat(style)
+            if not code and not text and listing is None and table is None:
+                empty_fmt = cursor.blockCharFormat()
+                if empty_fmt.property(QTextFormat.Property.FontPixelSize) != 1:
+                    empty_fmt.clearProperty(QTextFormat.Property.FontPointSize)
+                    empty_fmt.setProperty(QTextFormat.Property.FontPixelSize, 1)
+                    cursor.setBlockCharFormat(empty_fmt)
             if code and not text:
                 empty = cursor.blockCharFormat()
                 empty.setFont(mono)
@@ -322,7 +343,7 @@ def refresh_markdown_typography(document):
                     char,
                     mono_attrs if fixed else body_attrs,
                     fixed,
-                    mono_px if fixed else size,
+                    size if heading else (mono_px if fixed else size),
                     bold=bold_block,
                 )
                 cursor.setPosition(frag_pos)
@@ -435,27 +456,34 @@ def markdown_selections(document):
     while block.isValid():
         pos = block.position()
         style = block.blockFormat()
-        if style.intProperty(QTextFormat.Property.BlockQuoteLevel):
-            selection = QTextEdit.ExtraSelection()
-            selection.cursor = QTextCursor(block)
-            selection.cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
-            selection.format = quote_fmt
-            result.append(selection)
+        in_quote = bool(style.intProperty(QTextFormat.Property.BlockQuoteLevel))
         in_frame, range_idx = _pos_in_ranges(pos, code_ranges, range_idx)
-        if not in_frame and not _block_is_code_fast(block, style):
+        in_code = in_frame or _block_is_code_fast(block, style)
+        if in_quote or not in_code:
             iterator = block.begin()
             while not iterator.atEnd():
                 fragment = iterator.fragment()
-                if fragment.isValid() and fragment.charFormat().fontFixedPitch():
-                    selection = QTextEdit.ExtraSelection()
-                    cursor = QTextCursor(base_cursor)
-                    frag_pos = fragment.position()
-                    cursor.setPosition(frag_pos)
-                    cursor.setPosition(frag_pos + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
-                    selection.cursor = cursor
-                    # Refresh the text and its highlight as a theme-matched pair.
-                    selection.format = inline_fmt
-                    result.append(selection)
+                if fragment.isValid():
+                    frag_fmt = fragment.charFormat()
+                    if not in_code and frag_fmt.fontFixedPitch() and not frag_fmt.isAnchor():
+                        selection = QTextEdit.ExtraSelection()
+                        cursor = QTextCursor(base_cursor)
+                        frag_pos = fragment.position()
+                        cursor.setPosition(frag_pos)
+                        cursor.setPosition(frag_pos + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                        selection.cursor = cursor
+                        # Refresh the text and its highlight as a theme-matched pair.
+                        selection.format = inline_fmt
+                        result.append(selection)
+                    elif in_quote and not in_code and not frag_fmt.isAnchor() and not frag_fmt.fontFixedPitch():
+                        selection = QTextEdit.ExtraSelection()
+                        cursor = QTextCursor(base_cursor)
+                        frag_pos = fragment.position()
+                        cursor.setPosition(frag_pos)
+                        cursor.setPosition(frag_pos + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                        selection.cursor = cursor
+                        selection.format = quote_fmt
+                        result.append(selection)
                 iterator += 1
         block = block.next()
     return result

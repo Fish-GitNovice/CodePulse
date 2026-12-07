@@ -124,7 +124,7 @@ class DesktopCommandHandlers:
             w._command_output("已重新读取权限规则（每轮请求都会重新加载规则文件）。")
         else:
             w._command_output(
-                "用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]",
+                "用法：/permission [mode default|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]",
                 True,
             )
 
@@ -156,33 +156,72 @@ class DesktopCommandHandlers:
 
     def undo_turn_changes(self) -> None:
         w = self.window
+        transcript = getattr(w, "transcript", None)
+        card = getattr(transcript, "_requested_undo_card", None) if transcript is not None else None
+        if transcript is not None and hasattr(transcript, "_requested_undo_card"):
+            transcript._requested_undo_card = None
+        if getattr(w, "busy", False):
+            w._set_status("请等待当前任务完成后再撤销", timeout_ms=3600)
+            return
         snapshots = list(getattr(getattr(w, "file_history", None), "snapshots", []))
         if not snapshots:
-            w._set_status("没有可回滚的检查点")
+            w._set_status("没有可回滚的检查点", timeout_ms=3200)
             return
-        w._rewind_command(str(len(snapshots) - 1))
+        target_index = getattr(card, "checkpoint_index", None)
+        if not isinstance(target_index, int) or not 0 <= target_index < len(snapshots):
+            target_index = len(snapshots) - 1
+        w._rewind_command(str(target_index))
 
     def show_turn_diff(self, files, *, backups=None, title="本轮代码变更") -> None:
         w = self.window
+        transcript = getattr(w, "transcript", None)
+        card = getattr(transcript, "_requested_diff_card", None) if transcript is not None else None
+        if transcript is not None and hasattr(transcript, "_requested_diff_card"):
+            transcript._requested_diff_card = None
         history = getattr(w, "file_history", None)
         snapshots = list(getattr(history, "snapshots", [])) if history is not None else []
         if backups is None:
-            backups = (snapshots[-1].backups or {}) if snapshots else {}
+            card_backups = getattr(card, "turn_backups", None)
+            backups = card_backups if card_backups is not None else ((snapshots[-1].backups or {}) if snapshots else {})
+        card_after = getattr(card, "turn_after", None)
+        root = Path(w.project).resolve()
         rows = []
         seen = set()
         for name, _added, _removed in files or []:
-            if name in seen:
+            raw = str(name or "")
+            if not raw:
                 continue
-            seen.add(name)
-            before = w._backup_text(history, backups.get(name))
-            target = w.project / name
-            after = ""
-            if target.is_file():
+            candidate = Path(raw)
+            rel_name = raw
+            try:
+                resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+                if resolved.is_relative_to(root):
+                    rel_name = str(resolved.relative_to(root))
+                    target = resolved
+                else:
+                    target = w.project / raw
+            except (OSError, ValueError):
+                target = w.project / raw
+            if rel_name in seen:
+                continue
+            seen.add(rel_name)
+            backup_name = backups.get(rel_name)
+            if backup_name is None and raw != rel_name:
+                backup_name = backups.get(raw)
+            if backup_name is None:
+                posix_rel = rel_name.replace("\\", "/")
+                backup_name = backups.get(posix_rel)
+            before = w._backup_text(history, backup_name)
+            if isinstance(card_after, dict) and rel_name in card_after:
+                after = card_after[rel_name]
+            elif target.is_file():
                 try:
                     after = target.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     after = ""
-            rows.append((name, before, after))
+            else:
+                after = ""
+            rows.append((rel_name, before, after))
         from codepulse.desktop.workspace.desktop_diff import show_turn_diff
         show_turn_diff(w, title, rows)
 
@@ -244,7 +283,10 @@ class DesktopCommandHandlers:
         summary = f"已回滚到检查点 {index}；恢复的文件：{', '.join(changes) if changes else '无'}"
         if has_external:
             summary += "（命令行 / 外部工具副作用需手动确认）"
-        w._command_output(summary)
+        if getattr(w, "showing_chat", bool(w.conversation.history)):
+            w._command_output(summary, suppress_footer=True)
+        else:
+            w._set_status(summary, timeout_ms=6500)
 
     def start_compact(self) -> None:
         w = self.window
@@ -262,10 +304,13 @@ class DesktopCommandHandlers:
         provider_cfg = w._effective_provider_config(w.providers[w.provider_index])
         w.busy = True
         w._turn_started = time.monotonic()
+        w._turn_finished = None
         w._keep_animating()
         w._last_error = ""
         w._stopped = False
-        w._set_status("正在压缩上下文…")
+        w._turn_outcome = ""
+        w._compacting = True
+        w._set_status("正在压缩上下文…", timeout_ms=3600)
         overview = getattr(w, "overview_store", None)
         if overview is not None:
             overview.on_turn_state_sync()

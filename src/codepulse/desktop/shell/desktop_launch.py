@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 from pathlib import Path
@@ -209,6 +210,10 @@ def apply_windows_window_icon(window) -> None:
 
 def load_app_icon() -> QIcon:
     """加载多尺寸应用图标（16–256px），供任务栏、Alt+Tab 与窗口标题栏使用。"""
+    from PySide6.QtGui import QGuiApplication
+
+    if QGuiApplication.instance() is None:
+        return QIcon()
     ico = _app_icon_path()
     if ico is not None:
         icon = QIcon(str(ico))
@@ -222,7 +227,7 @@ def apply_app_icon(app: QApplication | None, window=None) -> QIcon:
     icon = load_app_icon()
     if icon.isNull():
         return icon
-    if app is not None:
+    if app is not None and hasattr(app, "setWindowIcon"):
         app.setWindowIcon(icon)
     if window is not None:
         window.setWindowIcon(icon)
@@ -261,6 +266,108 @@ def _release_background_tasks() -> None:
         background_hub().kill_all()
     except Exception:  # noqa: BLE001 - 退出路径不许再抛
         pass
+
+
+def _has_sandbox_read_acl(path: Path) -> bool:
+    """Return True if *path* grants RX access to Users, Everyone, or ALL APPLICATION PACKAGES."""
+    if os.name != "nt" or not path.exists():
+        return True
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = (wt.HLOCAL,)
+        kernel32.LocalFree.restype = wt.HLOCAL
+        advapi32.GetNamedSecurityInfoW.argtypes = (
+            wt.LPCWSTR,
+            wt.DWORD,
+            wt.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        advapi32.GetNamedSecurityInfoW.restype = wt.DWORD
+        p_dacl = ctypes.c_void_p()
+        p_sd = ctypes.c_void_p()
+        # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=4
+        rc = advapi32.GetNamedSecurityInfoW(
+            str(path), 1, 4, None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd),
+        )
+        if rc != 0 or not p_dacl.value:
+            return True
+        try:
+            class _AclSizeInfo(ctypes.Structure):
+                _fields_ = [("AceCount", wt.DWORD), ("AclBytesInUse", wt.DWORD), ("AclBytesFree", wt.DWORD)]
+
+            class _AceHeader(ctypes.Structure):
+                _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wt.WORD)]
+
+            class _AllowedAce(ctypes.Structure):
+                _fields_ = [("Header", _AceHeader), ("Mask", wt.DWORD), ("SidStart", wt.DWORD)]
+
+            advapi32.GetAclInformation.argtypes = (ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, wt.DWORD)
+            advapi32.GetAclInformation.restype = wt.BOOL
+            advapi32.GetAce.argtypes = (ctypes.c_void_p, wt.DWORD, ctypes.POINTER(ctypes.c_void_p))
+            advapi32.GetAce.restype = wt.BOOL
+            advapi32.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+            advapi32.ConvertSidToStringSidW.restype = wt.BOOL
+
+            info = _AclSizeInfo()
+            if not advapi32.GetAclInformation(p_dacl, ctypes.byref(info), ctypes.sizeof(info), 2):
+                return True
+            sandbox_sids = {"S-1-5-32-545", "S-1-1-0", "S-1-15-2-1"}
+            rx_mask = 0x1 | 0x20  # FILE_READ_DATA | FILE_EXECUTE
+            generic_rx = 0x80000000 | 0x20000000  # GENERIC_READ | GENERIC_EXECUTE
+            generic_all = 0x10000000
+            for idx in range(info.AceCount):
+                p_ace = ctypes.c_void_p()
+                if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)):
+                    continue
+                hdr = _AceHeader.from_address(p_ace.value)
+                if hdr.AceType != 0:  # ACCESS_ALLOWED_ACE_TYPE
+                    continue
+                ace = _AllowedAce.from_address(p_ace.value)
+                sid_ptr = ctypes.c_void_p(p_ace.value + _AllowedAce.SidStart.offset)
+                str_sid_ptr = ctypes.c_void_p()
+                if advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_sid_ptr)) and str_sid_ptr.value:
+                    sid_text = ctypes.wstring_at(str_sid_ptr.value)
+                    kernel32.LocalFree(str_sid_ptr.value)
+                    if sid_text in sandbox_sids:
+                        mask = ace.Mask
+                        if ((mask & rx_mask) == rx_mask
+                                or (mask & generic_rx) == generic_rx
+                                or bool(mask & generic_all)):
+                            return True
+            return False
+        finally:
+            if p_sd.value:
+                kernel32.LocalFree(p_sd.value)
+    except Exception:  # noqa: BLE001 - diagnostic check must never block startup
+        return True
+
+
+def configure_windows_webengine_sandbox() -> str | None:
+    """Disable Chromium's renderer sandbox when PySide6 DLLs lack sandbox RX ACLs on Windows."""
+    if os.name != "nt":
+        return None
+    if "QTWEBENGINE_DISABLE_SANDBOX" in os.environ:
+        return None
+    if "--no-sandbox" in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", ""):
+        return None
+    spec = importlib.util.find_spec("PySide6")
+    if spec is None or not spec.origin:
+        return None
+    pyside_dir = Path(spec.origin).parent
+    for name in ("QtWebEngineProcess.exe", "Qt6WebEngineCore.dll"):
+        target = pyside_dir / name
+        if target.is_file() and not _has_sandbox_read_acl(target):
+            os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
+            return str(target)
+    return None
 
 
 def _report_job_status() -> None:
@@ -328,11 +435,11 @@ def main() -> None:
     from codepulse.desktop.shell.desktop_process_job import bind_process_job
 
     bind_process_job()
+    webengine_sandbox_fallback = configure_windows_webengine_sandbox()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")
     app.setStyle("Fusion")
-    apply_app_icon(app)
 
     from codepulse.desktop.shell.desktop_instance import SingleInstance, activate_existing_window, notify_already_running
 
@@ -355,10 +462,10 @@ def main() -> None:
         if not acquired:
             notify_already_running()
             return
-    # 先收后台任务、再放单实例锁。反过来（先放锁）的话，新实例可能在旧实例
-    # 还在杀进程时就拿到锁开始跑，两次清理互相看不见对方的状态。
+    apply_app_icon(app)
+    # 后台任务先于单实例锁释放：锁本身在最外层 try/finally（app.exec() 与
+    # aboutToQuit 全部跑完之后）才释放，避免旧进程尚未收尾就允许新实例启动。
     app.aboutToQuit.connect(_release_background_tasks)
-    app.aboutToQuit.connect(instance.release)
 
     # 对账不能放在这里：`run/` 跟着 CODEPULSE_HOME 走，此刻账号目录还没定档，
     # 只会在游客目录里空跑一遍——登录状态下崩溃留下的孤儿永远轮不到。挪到
@@ -390,7 +497,7 @@ def main() -> None:
 
     # Start the independent renderer before importing the full UI. Importing
     # desktop_glass and warming Chromium can block this event loop for seconds.
-    from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
+    from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash, create_boot_splash
     from codepulse.desktop.shell.desktop_splash import SplashScreen
     from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
 
@@ -404,6 +511,10 @@ def main() -> None:
         startup_splash = candidate
         startup_splash.show()
         app.processEvents()
+    elif isinstance(candidate, VideoBootSplash):
+        candidate.show()
+        app.processEvents()
+        startup_splash = candidate
     elif isinstance(candidate, SplashScreen):
         candidate.enable_isolated_renderer()
         candidate.show()
@@ -422,6 +533,12 @@ def main() -> None:
     # 仍留在本 job 里），自动化后台服务因此可能随窗口关闭而停止——定时任务在
     # 应用关着的时候不会跑。这条 warning 让降级可见，而不是悄悄发生。
     _report_job_status()
+    if webengine_sandbox_fallback is not None:
+        logging.getLogger(__name__).warning(
+            "PySide6 二进制缺少 Users/ALL APPLICATION PACKAGES 读取执行权限（%s），"
+            "已自动设置 QTWEBENGINE_DISABLE_SANDBOX=1 以防止右侧预览渲染进程 0xC0000135 崩溃。",
+            webengine_sandbox_fallback,
+        )
 
     # 账号目录已定档、启动卡已上屏：现在才对账（上一实例崩溃留下的孤儿）。
     # 放这里既能看到正确的 `run/` 目录，也不会把 taskkill 挡在启动卡前面。

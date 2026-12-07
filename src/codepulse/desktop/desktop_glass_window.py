@@ -7,20 +7,23 @@ import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QColor, QImageReader, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QSizePolicy, QWidget
+from shiboken6 import isValid
 
 from codepulse.desktop.chat.desktop_attachments import (
     FileAttachmentCard,
     ImageAttachmentThumb,
     image_thumb_pixmap,
     preview_image,
+    shutdown_image_executor,
 )
 from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, editors_with_selection
 from codepulse.desktop.desktop_glass_build import (
     CAPABILITY_PROMPTS,
     CAPABILITY_TITLES,
+    COMPOSER_BOTTOM_MARGIN,
     COMPOSER_EMPTY_WIDTH,
     COMPOSER_PANEL_WIDTH,
     COMPOSER_WIDTH,
@@ -317,7 +320,8 @@ class _GlassWindowMixin:
             return
         ring.setVisible(active)
         if active:
-            ring.refresh()
+            # 切入对话态（含首条发送）不阻塞当前帧重算系统提示与工具定义开销。
+            ring.refresh(defer_overhead=True)
 
     def _set_chat_mode(self, active):
         if (self._settings_dialog is None and not self._automation_active and not self._plugins_active
@@ -383,7 +387,7 @@ class _GlassWindowMixin:
     def _defer_message_action(self, message, mode):
         self._deferred_message_action = (message, mode)
         self.stop()
-        self._set_status(f"正在停止，停止后继续{'撤回' if mode == 'recall' else '编辑'}…")
+        self._set_status(f"正在停止，停止后继续{'撤回' if mode == 'recall' else '编辑'}…", timeout_ms=4000)
 
     def _run_deferred_message_action(self):
         pending, self._deferred_message_action = self._deferred_message_action, None
@@ -409,7 +413,7 @@ class _GlassWindowMixin:
         self.status.hide()
         toast = getattr(self, "status_toast", None)
         notable = timeout_ms > 0 or any(
-            word in text for word in ("失败", "无法", "错误", "不存在", "不可用", "只读", "拒绝"))
+            word in text for word in ("失败", "未能", "无法", "错误", "不存在", "不可用", "只读", "拒绝"))
         if toast is not None and text and notable:
             toast.show_message(text, timeout=timeout_ms or 5200)
         if text and timeout_ms > 0:
@@ -661,7 +665,7 @@ class _GlassWindowMixin:
         self._compose_relayout.stop()
         rect = self.compose_group.geometry()
         x, width = rect.x(), rect.width()
-        bottom_margin = 24
+        bottom_margin = COMPOSER_BOTTOM_MARGIN
         y = max(0, self.stage.height() - height - bottom_margin)
         if rect.getRect() != (x, y, width, height):
             self.compose_group.setGeometry(x, y, width, height)
@@ -682,17 +686,24 @@ class _GlassWindowMixin:
         if question is not None:
             question.relayout()
 
-    def closeEvent(self, event):
+    def _stop_active_work(self) -> None:
+        """Stop active turns, background commands, pending pool jobs, and image workers (idempotent)."""
+        if getattr(self, "_active_work_stopped", False):
+            return
+        self._active_work_stopped = True
+        shutdown_event = getattr(self, "_shutdown_event", None)
+        if shutdown_event is not None:
+            shutdown_event.set()
         session_events = getattr(self, "_account_session_events", None)
         if session_events is not None:
             session_events.close()
-        timer = self._login_switch_timer
+        timer = getattr(self, "_login_switch_timer", None)
         if timer is not None:
             timer.stop()
-        login = self._browser_login
+        login = getattr(self, "_browser_login", None)
         if login is not None:
             login.cancel()
-        overview_ctrl = self.overview_controller
+        overview_ctrl = getattr(self, "overview_controller", None)
         if overview_ctrl is not None:
             overview_ctrl.shutdown()
         overview_store = getattr(self, "overview_store", None)
@@ -704,26 +715,100 @@ class _GlassWindowMixin:
         from codepulse.background import background_hub
 
         background_hub().kill_all()
-        self.session_runs.cancel_all()
-        approvals = self._approvals
+        session_runs = getattr(self, "session_runs", None)
+        if session_runs is not None:
+            session_runs.cancel_all()
+        approvals = getattr(self, "_approvals", None)
         if approvals is not None:
             approvals.cancel_all()
-        monitor = self._model_config_watch
+        monitor = getattr(self, "_model_config_watch", None)
         if monitor is not None:
             monitor.close()
         from codepulse.desktop.chat.desktop_clarification import close_question
         close_question(self)
-        self._document_imports.cancel_all()
-        if self.busy:
+        doc_imports = getattr(self, "_document_imports", None)
+        if doc_imports is not None:
+            doc_imports.cancel_all()
+        automation_job = getattr(self, "_automation_start_job", None)
+        if automation_job is not None and hasattr(automation_job, "cancelled"):
+            automation_job.cancelled.set()
+        QThreadPool.globalInstance().clear()
+        shutdown_image_executor(wait=False)
+        if getattr(self, "busy", False):
             self.stop()
-        thread = getattr(self, "_turn_thread", None)
-        is_alive = getattr(thread, "is_alive", None)
-        join = getattr(thread, "join", None)
-        if callable(is_alive) and is_alive() and callable(join):
-            join(timeout=3.0)
-        for run in self.session_runs.runs.values():
-            if run.thread is not None and run.thread is not thread and run.thread.is_alive():
-                run.thread.join(timeout=3.0)
+        deadline = time.monotonic() + 3.0
+        seen_threads: set[int] = set()
+        run_threads = tuple(run.thread for run in session_runs.runs.values()) if session_runs is not None else ()
+        for thread in (getattr(self, "_turn_thread", None), *run_threads):
+            if thread is None or id(thread) in seen_threads:
+                continue
+            seen_threads.add(id(thread))
+            is_alive = getattr(thread, "is_alive", None)
+            join = getattr(thread, "join", None)
+            if callable(is_alive) and is_alive() and callable(join):
+                join(timeout=max(0.0, deadline - time.monotonic()))
+
+    def _shutdown_runtime_resources(self) -> None:
+        """Tear down views, timers, workspace, dialogs, thread pools, and worker loop (idempotent)."""
+        if getattr(self, "_runtime_shut_down", False):
+            return
+        self._runtime_shut_down = True
+        self._stop_active_work()
+        self._closing = True
+        self._flush_persistence(shutdown=True)
+        controller = getattr(self, "session_controller", None)
+        if controller is not None:
+            controller.close(close_journals=True)
+        conversation_view = getattr(self, "conversation_view", None)
+        if conversation_view is not None:
+            conversation_view.close()
+        relayout = getattr(self, "_compose_relayout", None)
+        if relayout is not None:
+            relayout.stop()
+        messages = getattr(self, "messages", None)
+        if messages is not None:
+            messages.on_put = None
+        for timer_attr in ("_drain_timer", "_light_timer", "_status_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
+        file_workspace = getattr(self, "file_workspace", None)
+        if file_workspace is not None:
+            file_workspace.shutdown()
+        ring = getattr(self, "context_ring", None)
+        if ring is not None:
+            ring.hide_popup()
+        self._plugin_return = False
+        plugins = getattr(self, "_plugins_page", None)
+        if plugins is not None:
+            plugins.timer.stop()
+        for dialog_attr in ("_settings_dialog", "_automation_page", "teams_dialog", "_create_project_dialog"):
+            dialog = getattr(self, dialog_attr, None)
+            if dialog is not None and isValid(dialog):
+                dialog.close()
+        for viewer in list(getattr(self, "_viewers", ())):
+            viewer.close()
+        QThreadPool.globalInstance().waitForDone(1000)
+        loop = getattr(self, "_worker_loop", None)
+        if loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._shutdown_worker_loop(), loop)
+            thread = getattr(self, "_worker_thread", None)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=10.0)
+                if thread.is_alive() and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except RuntimeError:
+                        pass
+                    thread.join(timeout=1.0)
+        if controller is not None:
+            controller.close()
+        session_runs = getattr(self, "session_runs", None)
+        if session_runs is not None:
+            session_runs.close()
+
+    def closeEvent(self, event):
+        self._stop_active_work()
         self._discard_blank_session()
         self._persist_usage()
         self._flush_persistence(shutdown=True)
@@ -738,7 +823,6 @@ class _GlassWindowMixin:
         for selector in (self.provider_menu, self.permission_menu):
             if selector.popup is not None:
                 selector.popup.close()
-        self._closing = True
         app = QApplication.instance()
         if app is not None and getattr(self, "_app_filter_installed", False):
             app.removeEventFilter(self)
@@ -746,37 +830,7 @@ class _GlassWindowMixin:
         nav_resize = self.navigation_resize
         if nav_resize is not None:
             nav_resize.detach()
-        relayout = self._compose_relayout
-        if relayout is not None:
-            relayout.stop()
-        self.messages.on_put = None
-        self._drain_timer.stop()
-        self._light_timer.stop()
-        self._status_timer.stop()
-        self.file_workspace.shutdown()
-        ring = self.context_ring
-        if ring is not None:
-            ring.hide_popup()
-        self._plugin_return = False
-        plugins = self._plugins_page
-        if plugins is not None:
-            plugins.timer.stop()
-        settings = self._settings_dialog
-        if settings is not None:
-            settings.close()
-        automation = self._automation_page
-        if automation is not None:
-            automation.close()
-        loop = getattr(self, "_worker_loop", None)
-        if loop is not None and not loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self._shutdown_worker_loop(), loop)
-            thread = getattr(self, "_worker_thread", None)
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=3.5)
-        for viewer in list(self._viewers):
-            viewer.close()
-        self.session_controller.close()
-        self.session_runs.close()
+        self._shutdown_runtime_resources()
         controller = getattr(self, "_appearance_controller", None)
         if controller is not None:
             controller.detach(self)

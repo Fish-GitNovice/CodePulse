@@ -20,15 +20,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QRunnable, QThreadPool, Qt, QUrl
 from PySide6.QtGui import (
-    QBrush, QCursor, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
-    QTextListFormat,
+    QBrush, QCursor, QFont, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
 )
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.chat.desktop_stream import MarkdownStream
-from codepulse.desktop.workspace.desktop_tables import reflow_tables, style_tables
+from codepulse.desktop.workspace.desktop_tables import reflow_tables, strip_leading_empty_header_blocks, style_tables
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, text_font
 from codepulse.stream_markdown import PlainLabelStream, fence_blocks
 
@@ -346,7 +345,7 @@ def _normalized_char_format(size: int, code: bool, preserve_bold: bool, inline_c
     style.setFontLetterSpacingType(font.letterSpacingType())
     style.setFontLetterSpacing(font.letterSpacing())
     if inline_code:
-        # 行内代码与正文拉丁字形共用 Google Sans Code，沿用正文字重，
+        # 行内代码使用 Google Sans Code，字重沿用正文字重，
         # 避免带底框的行内英文比同句普通英文更细。
         style.setFontWeight(typography.font_weight(family, mono=False))
     elif code or not preserve_bold:
@@ -378,16 +377,21 @@ _INFLIGHT_RELATIVE_PROBES: set[tuple[str, str]] = set()
 
 
 class _RelativeProbeTask(QRunnable):
-    def __init__(self, root, token: str):
+    def __init__(self, root, token: str, cancel_event: threading.Event | None = None):
         super().__init__()
         self.setAutoDelete(True)
         self._root = root
         self._token = token
+        self._cancel_event = cancel_event
 
     def run(self):
         key = (str(self._root), self._token)
         try:
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                return
             href = relative_file_href(self._root, self._token)
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                return
             now = time.monotonic()
             with _PROBE_LOCK:
                 if len(_ASYNC_RELATIVE_CACHE) > 2048:
@@ -436,6 +440,9 @@ class CodeCardMixin:
                     self._code_ranges_cache.clear()
                     self._inline_code_prefix_scan = None
                     self._framed_prefix_cache = None
+                    self._inline_scan = None
+                    self._inline_codes_cache = None
+                    self._card_cache = None
             else:
                 source = self._md_text
             plain_tail = self._markdown_stream.render(source, done=done, live=live)
@@ -461,17 +468,27 @@ class CodeCardMixin:
         Two trailing spaces are CommonMark's hard-break syntax, which renders as
         a real line break instead of a space. Fenced code keeps its literal text.
         """
+        from codepulse.stream_markdown import _STYLE_FENCE, _fence_closer
+
         lines = text.split("\n")
         out = []
-        in_fence = False
+        fence_marker = None
         for index, line in enumerate(lines):
-            stripped = line.lstrip()
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                in_fence = not in_fence
+            if fence_marker is not None:
                 out.append(line)
+                if _fence_closer(fence_marker[0], len(fence_marker)).fullmatch(line):
+                    fence_marker = None
                 continue
+            opener = _STYLE_FENCE.match(line)
+            if opener is not None:
+                marker = opener.group(1)
+                rest = line[opener.end():]
+                if marker[0] == "~" or "`" not in rest:
+                    fence_marker = marker
+                    out.append(line)
+                    continue
             following = lines[index + 1] if index + 1 < len(lines) else ""
-            if not in_fence and line.strip() and following.strip():
+            if line.strip() and following.strip():
                 cur_list = cls._LIST_START_RE.match(line)
                 next_list = cls._LIST_START_RE.match(following)
                 if cur_list and next_list and len(next_list.group(1)) > len(cur_list.group(1)):
@@ -495,6 +512,7 @@ class CodeCardMixin:
         scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
         scratch.setMarkdown(text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
                             | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+        strip_leading_empty_header_blocks(scratch)
         # Raw HTML is disabled; additionally strip all link schemes outside http(s)
         # (and strip Markdown image elements to prevent automatic SMB/local fetches).
         from codepulse.public_http import is_safe_markdown_href
@@ -562,6 +580,10 @@ class CodeCardMixin:
         """Use the selected text face without losing Markdown emphasis or code."""
         if end <= start:
             return
+        doc = self.body.document()
+        expected_indent = typography.list_indent_width(self.font_size)
+        if doc.indentWidth() != expected_indent:
+            doc.setIndentWidth(expected_indent)
         # Text colour, families and syntax colours already arrived with the
         # fragment, including semantic paragraph/list/heading spacing. Applying
         # one fixed line height here used to squash the larger headings.
@@ -621,6 +643,11 @@ class CodeCardMixin:
                 layout.setBottomMargin(0)
                 layout.setLineHeight(1, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
                 cursor.setBlockFormat(layout)
+                empty_fmt = cursor.blockCharFormat()
+                if empty_fmt.property(QTextFormat.Property.FontPixelSize) != 1:
+                    empty_fmt.clearProperty(QTextFormat.Property.FontPointSize)
+                    empty_fmt.setProperty(QTextFormat.Property.FontPixelSize, 1)
+                    cursor.setBlockCharFormat(empty_fmt)
                 block = block.next()
                 continue
             level = layout.headingLevel()
@@ -672,8 +699,11 @@ class CodeCardMixin:
                     cursor.setPosition(position)
                     cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(emphasis)
-            elif quote_level and not in_code:
-                layout.setLeftMargin(typography.quote_indent_width(self.font_size) + (quote_level - 1) * 10)
+            quote_left = 0
+            if quote_level and not in_code:
+                quote_left = typography.quote_indent_width(self.font_size) + (quote_level - 1) * 10
+                tier_left = layout.leftMargin() if layout.property(PRIORITY_TIER_PROP) else 0
+                layout.setLeftMargin(quote_left + tier_left)
                 layout.setRightMargin(8)
                 prev_block = block.previous()
                 if not prev_block.isValid() and document is not self.body.document():
@@ -684,11 +714,12 @@ class CodeCardMixin:
                               and prev_block.blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel))
                 next_quote = (block.next().isValid()
                               and block.next().blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel))
-                layout.setTopMargin(0 if prev_quote or (at_start and block.position() == start)
-                                    else round(self.font_size * .25))
-                layout.setBottomMargin(round(self.font_size * typography.CHAT_QUOTE_GAP_RATIO)
-                                        if next_quote
-                                        else round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
+                if not level:
+                    layout.setTopMargin(0 if prev_quote or (at_start and block.position() == start)
+                                        else round(self.font_size * .25))
+                    layout.setBottomMargin(round(self.font_size * typography.CHAT_QUOTE_GAP_RATIO)
+                                            if next_quote
+                                            else round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
                 quote_ink = theme.token_color('ink_soft')
                 ink_color = theme.color(typography.INK)
                 runs = []
@@ -706,44 +737,42 @@ class CodeCardMixin:
                     cursor.setPosition(position)
                     cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(fmt)
-            elif listing is not None:
+            if listing is not None and not in_code:
                 # 列表是长回复里主要的分条手段：遵循格式塔分组（父贴近子、同级拉开、末项退回段间距）。
-                layout.setTopMargin(1)
-                layout.setBottomMargin(typography.list_item_bottom_margin(self.font_size, block))
-                # Qt measures a single space glyph for its marker gap, ignoring
-                # word/letter spacing. Stretch the marker-only space advance;
-                # disc/circle geometry uses line height and stays circular.
+                if not quote_level and not level:
+                    layout.setTopMargin(1)
+                    layout.setBottomMargin(typography.list_item_bottom_margin(self.font_size, block))
                 marker = block.charFormat()
                 identity = listing.objectIndex()
-                list_style = listing.format().style()
-                unordered = list_style in {QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle, QTextListFormat.Style.ListSquare}
-                if unordered:
-                    marker_font = text_font(max(11, round(self.font_size * .85)),
-                                            family=self.font_family, scaled=False)
-                    space = QFontMetricsF(marker_font).horizontalAdvance(" ")
-                    marker_font.setStretch(round(100 * max(10, self.font_size * .7) / max(1, space)))
+                unordered = listing.format().style() in typography.UNORDERED_LIST_STYLES
+                if level:
+                    marker_font = (
+                        text_font(size, family=self.font_family, scaled=False)
+                        if unordered
+                        else typography.ordered_marker_font(size, family=self.font_family, bold=True)
+                    )
+                    if unordered:
+                        typography.apply_font_weight(marker_font, 700)
+                elif unordered:
+                    marker_font = typography.unordered_marker_font(
+                        self.font_size, family=self.font_family
+                    )
                 else:
-                    marker_font = self._body_font()
-                    typography.apply_font_weight(marker_font, 400)
+                    marker_font = typography.ordered_marker_font(
+                        self.font_size, family=self.font_family
+                    )
+                marker.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+                marker.clearProperty(QTextFormat.Property.FontPointSize)
                 marker.setFont(marker_font)
-                marker.setForeground(theme.color(typography.INK))
+                marker.setForeground(theme.token_color('ink_soft') if quote_level else theme.color(typography.INK))
                 cursor.setBlockCharFormat(marker)
                 if identity not in seen_lists:
                     seen_lists.add(identity)
-                    style = listing.format()
-                    if unordered:
-                        style.setStyle(QTextListFormat.Style.ListDisc if style.indent() == 1 else QTextListFormat.Style.ListCircle)
-                    else:
-                        style.setNumberSuffix(style.numberSuffix().rstrip() + "\u2002")
-                    listing.setFormat(style)
-                    if not unordered:
-                        metrics = QFontMetricsF(marker_font)
-                        widest = max(metrics.horizontalAdvance(listing.itemText(listing.item(index)))
-                                     for index in range(listing.count()))
-                        # Suffix already includes `\u2002`; avoid double-counting a trailing space.
-                        number_gutters[identity] = max(0, widest + 4 - document.indentWidth() * style.indent())
+                    number_gutters[identity] = typography.format_list_container(
+                        listing, marker_font, document.indentWidth(), unordered=unordered
+                    )
                 if not unordered:
-                    layout.setLeftMargin(number_gutters[identity])
+                    layout.setLeftMargin(quote_left + number_gutters[identity])
             if (not layout.leftMargin() and listing is None and not quote_level
                     and cursor.currentTable() is None):
                 first_frag = None
@@ -902,7 +931,9 @@ class CodeCardMixin:
                 if should_start:
                     _INFLIGHT_RELATIVE_PROBES.add(probe_key)
             if should_start:
-                QThreadPool.globalInstance().start(_RelativeProbeTask(root, token))
+                host_window = self.window() if hasattr(self, 'window') else None
+                cancel_event = getattr(host_window, '_shutdown_event', None) if host_window is not None else None
+                QThreadPool.globalInstance().start(_RelativeProbeTask(root, token, cancel_event))
             return None
         href = relative_file_href(root, token)
         if len(cache) > 512:
@@ -1123,9 +1154,35 @@ class CodeCardMixin:
             text = block.text()
             end = block.position() + block.length()
             if not text.strip():
-                # 空行在代码块内部很常见：跟着当前 run 走，别把它当分隔符。
+                # 空行在代码块内部很常见：仅当带有代码块属性或衔接下一条代码行时续接，
+                # 避免把 `---`/表格边界空行粘进上一代码块导致围栏匹配失败。
                 if current:
-                    current = (current[0], end)
+                    blk_fmt = block.blockFormat()
+                    in_fence_blank = (
+                        blk_fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)
+                        or blk_fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
+                    )
+                    if not in_fence_blank and not blk_fmt.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
+                        probe = block.next()
+                        while probe.isValid() and not probe.text().strip():
+                            probe_fmt = probe.blockFormat()
+                            if probe_fmt.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
+                                probe = probe.next()
+                                break
+                            probe = probe.next()
+                        if probe.isValid() and probe.text().strip() and not probe.blockFormat().headingLevel():
+                            in_fence_blank = QTextCursor(probe).currentTable() is None
+                            it_p = probe.begin()
+                            while in_fence_blank and not it_p.atEnd():
+                                frag_p = it_p.fragment()
+                                if frag_p.isValid() and frag_p.text().strip() and not frag_p.charFormat().fontFixedPitch():
+                                    in_fence_blank = False
+                                it_p += 1
+                    if in_fence_blank:
+                        current = (current[0], end)
+                    else:
+                        runs.append(current)
+                        current = None
                 block = block.next()
                 continue
             # 标题永远不是围栏里的代码行，哪怕它整行只有一个 code span：
@@ -1561,7 +1618,14 @@ class CodeCardMixin:
         # 抖一下。生成中一旦留出内边距就保持住，收尾时再按最终内容精确决定，
         # 整条回答最多两次。
         if self._generating:
-            bottom = CODE_VERTICAL_PADDING if self._code_bottom_inset else 0
+            last = document.lastBlock().blockFormat()
+            bottom = (
+                CODE_VERTICAL_PADDING
+                if (self._code_bottom_inset
+                    or last.hasProperty(QTextFormat.Property.BlockCodeLanguage)
+                    or last.hasProperty(QTextFormat.Property.BlockCodeFence))
+                else 0
+            )
         else:
             last = document.lastBlock().blockFormat()
             bottom = (CODE_VERTICAL_PADDING if (last.hasProperty(QTextFormat.Property.BlockCodeLanguage)
@@ -1605,7 +1669,7 @@ class CodeCardMixin:
         document = self.body.document()
         # 卡片几何只跟排版有关：视口宽度、字号、顶部内边距任一变化，行位置就
         # 不再可信，整份缓存作废。流式只在末尾追加，冻结区的行 y 不会动。
-        layout_key = (viewport.width(), self.font_size,
+        layout_key = (viewport.width(), self.font_size, self.font_family,
                       round(document.rootFrame().frameFormat().topMargin()))
         cached = self._card_cache
         if cached is None or cached[0] is not document or cached[1] != layout_key:
@@ -1755,5 +1819,6 @@ class CodeCardMixin:
         text = getattr(button, "_code_text", "")
         if not text:
             return
-        QApplication.clipboard().setText(text)
+        from codepulse.glass.editors import set_clipboard_text
+        set_clipboard_text(text)
         button.confirm_copy()

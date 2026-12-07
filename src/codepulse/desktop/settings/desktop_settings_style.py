@@ -9,7 +9,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_tooltip import (
     TOOLTIP_FONT_SIZE, TOOLTIP_PADDING_BOTTOM, TOOLTIP_PADDING_TOP, TOOLTIP_PADDING_X, TOOLTIP_RADIUS,
 )
-from codepulse.desktop.theme.desktop_typography import LIGHT_MUTED
+from codepulse.desktop.theme.desktop_typography import LIGHT_INK, LIGHT_MUTED
 
 ROOT_PROPERTY = "_codepulseSettingsRoot"
 # Settings and model forms share the workbench semantic palettes (defined in desktop_theme).
@@ -504,7 +504,7 @@ _TOKEN_ROLES = {
 
 def adapt_sheet(template, p, *, heading=False):
     """Translate existing local field/label styles without altering chat colors."""
-    text_colors = {"#202124", "#263b33", "#414a56", "#17364f", "#28425f", "#1d4a22", "#344152"}
+    text_colors = {LIGHT_INK, "#202124", "#263b33", "#414a56", "#17364f", "#28425f", "#1d4a22", "#344152"}
     muted_colors = {LIGHT_MUTED, "#626970", "#9aa3ae", "#67717e", "#515b68", "#6b7871"}
     borders = {"#d3dae2", "#c3cbd6", "#e1e5ea", "#e4e7ea", "#dadfd8", "#cdd5ca", "#dce4ed", "#e0e4ea", "#d7dde5"}
     accents = {"#356c60", "#334d6e", "#253b55", "#2f74e0", "#3b82f6", "#79afe5", "#85add4",

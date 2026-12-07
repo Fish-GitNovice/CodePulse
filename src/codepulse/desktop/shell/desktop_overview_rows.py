@@ -354,8 +354,10 @@ class _PillBadge(QWidget):
                     float(p.combinedTransform().m11() or 1.0),
                 )
                 ink_cx, ink_cy, _ = self._ink_metrics(dpr)
-                draw_x = round((self.width() / 2.0 - ink_cx) * dpr) / dpr
-                draw_y = round((self.height() / 2.0 - ink_cy) * dpr) / dpr
+                center_x_px = round(self.width() * dpr) / 2.0
+                center_y_px = round(self.height() * dpr) / 2.0
+                draw_x = round(center_x_px - ink_cx * dpr) / dpr
+                draw_y = round(center_y_px - ink_cy * dpr) / dpr
                 p.drawText(QPointF(draw_x, draw_y), self._text)
 
 
