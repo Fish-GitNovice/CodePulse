@@ -87,9 +87,9 @@ def create_sample(output):
 
 
 def check_delivery(output):
-    from codepulse.document_images import document_image
-    from codepulse.document_text import read_document
-    from codepulse.document_validation import validate_file
+    from codepulse.documents.document_images import document_image
+    from codepulse.documents.document_text import read_document
+    from codepulse.documents.document_validation import validate_file
     output = Path(output)
     word, excel = create_sample(output)
     snapshots = {path.name: sha256(path.read_bytes()).hexdigest() for path in (word, excel)}
