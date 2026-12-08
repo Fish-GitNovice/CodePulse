@@ -87,7 +87,8 @@ class _WorkspaceSetupMixin:
         self.header.setObjectName("workspaceHeader")
         set_ui_height(self.header, WORKSPACE_HEADER_HEIGHT)
         row = QHBoxLayout(self.header)
-        row.setContentsMargins(6, 0, 8, 0)
+        # 右边距 3px + 主面板外边距 8px + 按钮半宽 14px = 25px，与窗口关闭按钮（8px 右留白 + 34px/2）对齐。
+        row.setContentsMargins(6, 0, 3, 0)
         row.setSpacing(8)
         self.workbench_title = QLabel('项目工作台')
         self.workbench_title.setObjectName('workspaceTitle')
@@ -145,13 +146,16 @@ class _WorkspaceSetupMixin:
         self.tab_strip.set_overflow_callback(self._sync_tabs_overflow_button)
         row.addLayout(tabs_group)
         row.addStretch(1)
-        self.expand_button = self._tool('expand', '展开工作台', self.toggle_expanded, row, size=28, radius=14)
-        self.close_panel = self._tool("workspace", "收起右侧栏", lambda: self.set_open(False), row, size=28, radius=14)
+        actions_row = QHBoxLayout()
+        actions_row.setContentsMargins(0, 0, 0, 0)
+        # 按钮间距 6px + 按钮宽 28px = 34px，使右侧两枚图标与 □ / × 紧凑逐列居中对齐。
+        actions_row.setSpacing(6)
+        self.expand_button = self._tool('expand', '展开工作台', self.toggle_expanded, actions_row, size=28, radius=14)
+        self.close_panel = self._tool("workspace", "收起右侧栏", lambda: self.set_open(False), actions_row, size=28, radius=14)
         self.close_panel.setObjectName("artifactClose")
         tabs_group.setAlignment(self.tabs_overflow_button, Qt.AlignmentFlag.AlignVCenter)
         tabs_group.setAlignment(self.open_button, Qt.AlignmentFlag.AlignVCenter)
-        for control in (self.expand_button, self.close_panel):
-            row.setAlignment(control, Qt.AlignmentFlag.AlignVCenter)
+        row.addLayout(actions_row)
         outer.addWidget(self.header)
 
     def _build_explorer_pane(self) -> None:

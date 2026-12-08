@@ -599,8 +599,8 @@ class WorkspaceTerminal(QWidget):
         self.screen = TerminalScreen(80, 24, self.write)
         self.stream = pyte.Stream(self.screen)
         layout = QVBoxLayout(self)
-        # 左右分别对齐工作台顶栏首个页签底色左缘（6px）与最右收起按钮圆形底色右缘（8px）。
-        layout.setContentsMargins(6, 6, 8, 8)
+        # 左右分别对齐工作台顶栏首个页签底色左缘（6px）与最右收起按钮圆形底色右缘（3px）。
+        layout.setContentsMargins(6, 6, 3, 8)
         layout.setSpacing(0)
         self._surface = _TerminalSurfaceFrame(self)
         surface_layout = QVBoxLayout(self._surface)
