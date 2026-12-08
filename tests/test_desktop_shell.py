@@ -553,10 +553,24 @@ def test_topbar_controls_align_horizontally_with_window_buttons(window):
     assert top_centers == bot_centers
     assert top_centers[1] - top_centers[0] == top_centers[2] - top_centers[1] == 34
 
-    # 展开右侧工作台时，顶栏右边距恢复到 8px 避免贴近分栏线。
+    # 展开右侧工作台时，顶栏右边距恢复到 8px 避免贴近分栏线；工作台顶栏右侧两枚按钮改为与 □ / × 逐列对齐。
     window.file_workspace.set_open(True)
     settle(window)
     assert window.topbar.layout().contentsMargins().right() == 8
+    assert [center_x(b) for b in (
+        window.file_workspace.expand_button,
+        window.file_workspace.close_panel,
+    )] == top_centers[1:]
+
+    # 工作台全宽展开态下，右侧两枚按钮仍与 □ / × 逐列对齐。
+    window.file_workspace.toggle_expanded()
+    settle(window)
+    assert [center_x(b) for b in (
+        window.file_workspace.expand_button,
+        window.file_workspace.close_panel,
+    )] == top_centers[1:]
+    window.file_workspace.toggle_expanded()
+    settle(window)
 
     # 收起右侧工作台后恢复紧致对齐边距。
     window.file_workspace.set_open(False)

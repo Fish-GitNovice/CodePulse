@@ -540,3 +540,112 @@ def test_multi_question_card_switches_back_and_forth_and_submits_all_answers(win
     assert '问题 2：数据持久化用什么？' in submitted.attachment_context
     assert '内存存储即可' in submitted.attachment_context
     finish(window)
+
+
+@pytest.mark.parametrize('mode', ['dark', 'light'])
+def test_clarification_card_surface_matches_composer_colors(qapp, mode):
+    """弹窗底色与外框描边必须与输入框（composer）保持完全一致。"""
+    from codepulse.desktop.chat.desktop_clarification import _ClarificationSurface
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.glass.controls import LiquidPanel
+
+    theme.set_theme(mode, app=qapp)
+    surface = _ClarificationSurface()
+    surface.resize(300, 120)
+    composer = LiquidPanel(radius=22, strength=.8)
+    composer.setObjectName('composer')
+    composer.resize(300, 120)
+
+    s_img = surface.grab().toImage()
+    c_img = composer.grab().toImage()
+    assert s_img.pixelColor(s_img.width() // 2, s_img.height() // 2) == c_img.pixelColor(c_img.width() // 2, c_img.height() // 2)
+    assert s_img.pixelColor(s_img.width() // 2, 0) == c_img.pixelColor(c_img.width() // 2, 0)
+
+
+@pytest.mark.parametrize('dpr', [1.0, 1.5])
+def test_recommended_pill_is_symmetric_and_aligned_with_option_text(qapp, dpr):
+    """「推荐」徽标上下左右留白对称，且与选项文本垂直对齐。"""
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from codepulse.desktop.chat.desktop_clarification import ClarificationOptionButton
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    theme.set_theme(theme.DARK, app=qapp)
+    btn = ClarificationOptionButton('1', '粘在下面，你写成明文，立即生效（推荐）')
+    btn.setChecked(True)
+    w, h = 500, btn.heightForWidth(500)
+    btn.resize(w, h)
+
+    image = QImage(round(w * dpr), round(h * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(QColor('#1b1b1c'))
+    with QPainter(image) as painter:
+        btn.render(painter, QPoint(0, 0))
+
+    # 选中行底色为 #2d2d2e，推荐胶囊底色为 canvas (#0e0e10)，边界内即胶囊范围。
+    pill_xs = [x for x in range(round(200 * dpr), round(340 * dpr))
+               if any(image.pixelColor(x, y).red() < 25 for y in range(2, image.height() - 2))]
+    pill_ys = [y for y in range(2, image.height() - 2)
+               if any(image.pixelColor(x, y).red() < 25 for x in range(min(pill_xs), max(pill_xs) + 1))]
+    ink_xs = [x for x in range(min(pill_xs), max(pill_xs) + 1)
+              if any(image.pixelColor(x, y).red() > 70 for y in range(min(pill_ys), max(pill_ys) + 1))]
+    ink_ys = [y for y in range(min(pill_ys), max(pill_ys) + 1)
+              if any(image.pixelColor(x, y).red() > 70 for x in range(min(pill_xs), max(pill_xs) + 1))]
+
+    left_pad = min(ink_xs) - min(pill_xs)
+    right_pad = max(pill_xs) - max(ink_xs)
+    top_pad = min(ink_ys) - min(pill_ys)
+    bottom_pad = max(pill_ys) - max(ink_ys)
+    assert abs(left_pad - right_pad) <= 1
+    assert abs(top_pad - bottom_pad) <= 1
+
+    opt_ys = [y for y in range(2, image.height() - 2)
+              if any(image.pixelColor(x, y).red() > 100 for x in range(round(38 * dpr), min(pill_xs) - 2))]
+    opt_mid = (opt_ys[0] + opt_ys[-1]) / 2.0
+    pill_mid = (min(pill_ys) + max(pill_ys)) / 2.0
+    assert abs(opt_mid - pill_mid) <= 1.0 * dpr
+
+
+def test_inline_other_input_caret_matches_prompt_edit_style_and_position(window, monkeypatch):
+    """自由说明行内输入框复用了 PromptEdit 的 CaretLayer 光标样式与占位间距。"""
+    from PySide6.QtGui import QColor, QImage, QPainter
+
+    window.apply_theme('dark')
+    card = suspend(window, monkeypatch)
+    settle(card)
+    card.other.click()
+    QApplication.processEvents()
+    editor = card.other_input
+    editor.setFocus()
+    editor._sync_content_inset()
+    editor._measure_placeholder_ink()
+    editor._restart_caret()
+    QApplication.processEvents()
+
+    assert editor.CARET_WIDTH == window.input.CARET_WIDTH
+    assert editor.document().documentMargin() == window.input.document().documentMargin()
+    dpr = max(1.0, editor.devicePixelRatioF() or 1.0)
+    image = QImage(round(editor.width() * dpr), round(editor.height() * dpr),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(QColor('#1b1b1c'))
+    with QPainter(image) as painter:
+        editor.render(painter, QPoint(0, 0))
+
+    caret_xs = sorted({x for y in range(image.height()) for x in range(round(12 * dpr))
+                       if image.pixelColor(x, y).red() > 200})
+    caret_ys = [y for y in range(image.height())
+                if any(image.pixelColor(x, y).red() > 200 for x in caret_xs)]
+    text_xs = [x for y in range(image.height()) for x in range(max(caret_xs) + 1, round(24 * dpr))
+               if image.pixelColor(x, y).red() > 70]
+    stroke_xs = [x for y in range(image.height()) for x in range(max(caret_xs) + 1, round(24 * dpr))
+                 if image.pixelColor(x, y).red() > 90]
+    text_ys = [y for y in range(image.height())
+               if any(image.pixelColor(x, y).red() > 70 for x in range(max(caret_xs) + 1, round(40 * dpr)))]
+
+    # 光标条右侧不贴字，且与主笔画之间保留清晰间距，同时围绕文字垂直中线对称伸展。
+    assert min(text_xs) > max(caret_xs)
+    assert min(stroke_xs) - max(caret_xs) >= 2
+    caret_mid = (caret_ys[0] + caret_ys[-1] + 1) / 2.0
+    text_mid = (text_ys[0] + text_ys[-1] + 1) / 2.0
+    assert abs(caret_mid - text_mid) <= 1.5 * dpr
+    assert caret_ys[0] < text_ys[0] and caret_ys[-1] > text_ys[-1]

@@ -468,6 +468,7 @@ def test_all_settings_categories_keep_a_centered_readable_column(window, mode, s
     page = window._settings_dialog
     categories = page.findChild(QListWidget, "settingsCategories")
     stack = page.findChild(QStackedWidget, "settingsContents")
+    column_spans = []
     for index in range(categories.count()):
         categories.setCurrentRow(index)
         settle(window)
@@ -478,11 +479,13 @@ def test_all_settings_categories_keep_a_centered_readable_column(window, mode, s
         right = scroll.viewport().width() - left - column.width()
         assert abs(left - right) <= 1
         assert 0 < column.width() <= 640
+        column_spans.append((column.mapTo(page, QPoint()).x(), column.width()))
         assert scroll.horizontalScrollBar().maximum() == 0
         for row in column.findChildren(SettingRow):
             if row.isVisible():
                 assert row.control.geometry().right() < row.width()
         assert page.findChild(QPushButton, "preferencesBack") is None
+    assert len(set(column_spans)) == 1
 
 
 def test_legacy_system_theme_follows_system_without_a_settings_selector(window, monkeypatch):

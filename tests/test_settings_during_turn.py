@@ -37,11 +37,7 @@ def drain(window):
 def test_every_settings_entry_works_without_stopping_the_turn(window, monkeypatch, entry):
     reply = start_turn(window, monkeypatch)
     if entry == "sidebar":
-        # 侧栏底部是账号胶囊，「设置」是账号面板里的一项（原来那行「设置」已并入面板）。
-        chip = window.sidebar_navigation.account_chip
-        chip.click()
-        QApplication.processEvents()
-        chip.popup.rows["设置"].click()
+        window.sidebar_navigation.settings_destination.click()
     elif entry == "shortcut":
         shortcut = next(item for item in window.findChildren(QShortcut) if item.key().toString() == "Ctrl+,")
         shortcut.activated.emit()

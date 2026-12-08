@@ -361,3 +361,106 @@ def test_wallpaper_canvas_preview_cache_is_invalidated_by_the_island(window):
     finally:
         canvas.deleteLater()
         QApplication.processEvents()
+
+
+def test_settings_controls_paint_uniform_1px_borders_at_150_percent_dpi(window):
+    """150% 缩放下设置页按钮/卡片/输入框四边均应为均匀 1 物理像素描边，不再出现上下发虚或偏细。"""
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QComboBox, QFrame, QLineEdit
+
+    page = open_settings(window)
+    nav = page.findChild(QListWidget, 'settingsCategories')
+    nav.setCurrentRow(category_row('models'))
+    QApplication.processEvents()
+    try:
+        edit_btn = next(b for b in page.findChildren(QPushButton) if b.objectName() == 'providerEdit')
+        card = next(f for f in page.findChildren(QFrame) if f.objectName() == 'providerCard')
+        search = page.findChild(QLineEdit, 'settingsSearch')
+        nav.setCurrentRow(category_row('general'))
+        QApplication.processEvents()
+        combo = page.findChild(QComboBox, 'settingsPermission')
+
+        for widget, border_token, fill_token in (
+            (edit_btn, 'border_strong', 'sheet'),
+            (card, 'line_strong', 'sheet'),
+            (search, 'border', 'sheet'),
+            (combo, 'line', 'sheet'),
+        ):
+            image = QImage(int(widget.width() * 1.5), int(widget.height() * 1.5),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(1.5)
+            image.fill(theme.token_color('sheet'))
+            widget.render(image)
+            expected_border = theme.token_color(border_token)
+            expected_fill = theme.token_color(fill_token)
+            cx, cy = image.width() // 2, image.height() // 2
+            assert image.pixelColor(cx, 0) == expected_border
+            assert image.pixelColor(cx, 1) == expected_fill
+            assert image.pixelColor(cx, image.height() - 1) == expected_border
+            assert image.pixelColor(cx, image.height() - 2) == expected_fill
+            assert image.pixelColor(0, cy) == expected_border
+            assert image.pixelColor(1, cy) == expected_fill
+            assert image.pixelColor(image.width() - 1, cy) == expected_border
+            assert image.pixelColor(image.width() - 2, cy) == expected_fill
+    finally:
+        page.reject()
+        QApplication.processEvents()
+
+
+def test_provider_mode_tabs_paint_active_pill_after_switching(window):
+    """切换「第三方模型提供商 / 自定义模型 API」后，两个分段按钮都应绘制相同的选中底框与描边。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    from codepulse.desktop.settings.desktop_settings_style import palette as settings_palette
+
+    page = open_settings(window)
+    nav = page.findChild(QListWidget, 'settingsCategories')
+    nav.setCurrentRow(category_row('models'))
+    window._settings_builder._models_page._add()
+    panel = window._settings_builder._models_page._editor_dialog
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and panel.graphicsEffect() is not None:
+        QApplication.processEvents()
+        time.sleep(0.02)
+    QApplication.processEvents()
+    try:
+        buttons = panel.findChildren(QPushButton, 'providerMode')
+        assert len(buttons) == 2
+        preset_btn, custom_btn = buttons
+        assert preset_btn.isChecked() and not custom_btn.isChecked()
+        for btn in buttons:
+            assert btn.property('_crispSurfaceBound') is True
+            assert btn.testAttribute(Qt.WidgetAttribute.WA_Hover)
+
+        def render_button(btn):
+            dpr = btn.devicePixelRatioF() or 1.0
+            img = QImage(round(btn.width() * dpr), round(btn.height() * dpr),
+                         QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(theme.token_color('selected'))
+            btn.render(img)
+            return img
+
+        p = settings_palette()
+        expected_border = QColor(p['border_strong'])
+        expected_fill = QColor(p['panel'])
+        expected_idle = QColor(p['selected'])
+
+        preset_img = render_button(preset_btn)
+        assert preset_img.pixelColor(preset_img.width() // 2, 0) == expected_border
+        assert preset_img.pixelColor(preset_img.width() // 2, 2) == expected_fill
+
+        custom_btn.click()
+        QApplication.processEvents()
+        assert custom_btn.isChecked() and not preset_btn.isChecked()
+
+        custom_img = render_button(custom_btn)
+        assert custom_img.pixelColor(custom_img.width() // 2, 0) == expected_border
+        assert custom_img.pixelColor(custom_img.width() // 2, 2) == expected_fill
+
+        preset_idle_img = render_button(preset_btn)
+        assert preset_idle_img.pixelColor(preset_idle_img.width() // 2, 0) == expected_idle
+        assert preset_idle_img.pixelColor(preset_idle_img.width() // 2, 2) == expected_idle
+    finally:
+        page.reject()
+        QApplication.processEvents()

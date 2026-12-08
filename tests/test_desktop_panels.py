@@ -354,28 +354,32 @@ def test_context_popup_marks_the_adaptive_boundary(window, capacity, threshold):
 
 # ── 设置面板 ──────────────────────────────────────────────────
 
-def test_settings_button_toggles_the_window(window):
-    """Pressing 设置 again must close it - no need to reach 保存 / 取消.
+def _sidebar_settings_button(window):
+    """侧栏底部最右侧的设置按钮。"""
+    return window.sidebar_navigation.settings_destination
 
-    侧栏底部现在是账号胶囊，「设置」在账号面板里；再点一次仍要能关掉设置页。
-    """
-    chip = _sidebar_account_chip(window)
-    _open_settings_from_account_menu(window)
+
+def _open_settings_from_sidebar(window):
+    button = _sidebar_settings_button(window)
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+
+
+def test_settings_button_toggles_the_window(window):
+    """Pressing 设置 again must close it - no need to reach 保存 / 取消."""
+    button = _sidebar_settings_button(window)
+    _open_settings_from_sidebar(window)
     first = window._settings_dialog
     assert first is not None and first.isVisible()
 
-    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    popup = chip.popup
-    assert popup is not None
-    popup.rows["设置"].click()
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     assert window._settings_dialog is None
     from shiboken6 import isValid
     assert not isValid(first) or not first.isVisible()
 
     # and it can be opened again straight away
-    _open_settings_from_account_menu(window)
+    _open_settings_from_sidebar(window)
     assert window._settings_dialog is not None
     window._settings_dialog.close()
 
@@ -653,10 +657,10 @@ def test_settings_dialog_closes_with_escape(window):
 
 
 def test_settings_button_click_opens_the_dialog(window, monkeypatch):
-    """账号面板里的「设置」必须真的调到打开设置页的那条路径。"""
+    """侧栏底部的设置按钮必须真的调到打开设置页的那条路径。"""
     calls = []
     monkeypatch.setattr(window, "_open_settings_now", lambda: calls.append("opened"))
-    _open_settings_from_account_menu(window)
+    _open_settings_from_sidebar(window)
     assert calls == ["opened"]
 
 
@@ -675,18 +679,8 @@ def test_settings_page_has_no_back_to_chat_button(window):
 
 
 def _sidebar_account_chip(window):
-    """侧栏底部的账号胶囊；账号面板里的「设置」才是设置页的入口。"""
+    """侧栏底部的账号胶囊（点击直接打开设置中的个人资料）。"""
     return window.sidebar_navigation.account_chip
-
-
-def _open_settings_from_account_menu(window):
-    chip = _sidebar_account_chip(window)
-    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    popup = chip.popup
-    assert popup is not None, "点账号胶囊应当弹出账号面板"
-    popup.rows["设置"].click()
-    QApplication.processEvents()
 
 
 def test_account_chip_sits_at_the_bottom_left(window):
@@ -708,11 +702,15 @@ def test_account_chip_sits_at_the_bottom_left(window):
     assert button.parentWidget().parentWidget() is footer
     chip_row = button.parentWidget()
     chip_margins = chip_row.layout().contentsMargins()
+    chip_spacing = chip_row.layout().spacing()
+    settings_button = window.sidebar_navigation.settings_destination
     assert chip_margins.top() == chip_margins.bottom()
-    # 扩大后的底色左右各留 8，内部头像与文字自行留白。
+    # 扩大后的底色左右各留 8，内部头像与文字自行留白；设置按钮固定在最右侧。
     assert chip_margins.left() == 8 and chip_margins.right() == 8
     assert button.mapTo(sidebar, QPoint()).x() == 8
-    assert button.width() == chip_row.width() - 8 - 8
+    assert settings_button.parentWidget() is chip_row
+    assert settings_button.x() + settings_button.width() == chip_row.width() - 8
+    assert button.width() + chip_spacing + settings_button.width() == chip_row.width() - 8 - 8
     # 栏的下缘钉在侧栏底缘；整栏一块平色，胶囊直接落在表面里。
     assert footer.mapTo(sidebar, footer.rect().bottomLeft()).y() == sidebar.height() - 1
     footer_margins = footer.layout().contentsMargins()

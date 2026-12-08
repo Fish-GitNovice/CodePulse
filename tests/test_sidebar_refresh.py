@@ -1442,9 +1442,13 @@ def test_expanding_recent_keeps_project_tree_and_heading_in_place(client, qapp, 
         recent = client.recent_box
         assert recent.isVisible() and recent.count() == len(client._iter_recent_sessions())
         assert settings.geometry() == settings_geometry
-        margins = settings.parentWidget().layout().contentsMargins()
-        # The chip fills its row container inside the floating account footer.
-        assert settings.width() == settings.parentWidget().width() - margins.left() - margins.right()
+        chip_row = settings.parentWidget()
+        margins = chip_row.layout().contentsMargins()
+        spacing = chip_row.layout().spacing()
+        chip = client.sidebar_navigation.account_chip
+        # The account chip and right-aligned settings button fill their row container.
+        assert chip.width() + spacing + settings.width() == chip_row.width() - margins.left() - margins.right()
+        assert settings.x() + settings.width() == chip_row.width() - margins.right()
         assert recent.height() == recent.maximumHeight()
         assert recent.verticalScrollBar().maximum() == 0
         client.navigation_scroll.ensureWidgetVisible(recent)

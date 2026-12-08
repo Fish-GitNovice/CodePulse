@@ -18,7 +18,7 @@ from codepulse.account import (
 )
 from codepulse.desktop.shell.desktop_account import (
     AVATAR_SIZE, CHIP_AVATAR, CHIP_HEIGHT, MENU_REVEAL_MS, AccountChip,
-    AccountPopup, SwitchDialog, _Avatar,
+    AccountPopup, SettingsButton, SwitchDialog, _Avatar,
 )
 from codepulse.desktop.settings.desktop_profile_page import ProfileCard
 from codepulse.desktop.theme.desktop_typography import ui_px
@@ -60,21 +60,68 @@ def signed_in(window, tmp_path):
 
 
 def open_menu(window):
+    from codepulse.desktop.shell.desktop_account import open_account_menu
+
     chip = window.sidebar_navigation.account_chip
-    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    open_account_menu(chip, window.account_store(), window)
     QApplication.processEvents()
     QTest.qWait(MENU_REVEAL_MS + 30)
     return chip, chip.popup
 
 
-# ── 胶囊 ──────────────────────────────────────────────────────────────
-def test_chip_replaces_the_settings_row_and_shows_the_guest_state(window):
+# ── 胶囊与设置按钮 ──────────────────────────────────────────────────────
+def test_chip_and_settings_button_share_footer_row_and_guest_state(window):
     chip = window.sidebar_navigation.account_chip
+    settings_button = window.sidebar_navigation.settings_destination
     assert isinstance(chip, AccountChip)
-    # 侧栏底部只有一个入口：胶囊就是原来「设置」占的那一行。
-    assert window.sidebar_navigation.settings_destination is chip
+    assert isinstance(settings_button, SettingsButton)
+    assert chip.parentWidget() is settings_button.parentWidget()
+    assert settings_button.x() > chip.x() + chip.width()
+    assert settings_button.y() == chip.y()
     assert chip.label == "未登录"
     assert chip.height() == ui_px(CHIP_HEIGHT)
+    assert settings_button.height() == ui_px(CHIP_HEIGHT)
+
+
+def test_footer_settings_button_toggles_the_settings_page(window):
+    settings_button = window.sidebar_navigation.settings_destination
+    assert isinstance(settings_button, SettingsButton)
+    assert not settings_button.isChecked()
+    QTest.mouseClick(settings_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert window._settings_dialog is not None
+    assert settings_button.isChecked()
+    QTest.mouseClick(settings_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert window._settings_dialog is None
+    assert not settings_button.isChecked()
+
+
+def test_footer_settings_button_uses_compact_hover_box_and_simple_tooltip(window):
+    from PySide6.QtGui import QImage
+
+    settings_button = window.sidebar_navigation.settings_destination
+    assert settings_button.toolTip() == "设置"
+
+    settings_button.setChecked(True)
+    QApplication.processEvents()
+    try:
+        dpr = settings_button.devicePixelRatioF() or 1.0
+        img = QImage(round(settings_button.width() * dpr), round(settings_button.height() * dpr),
+                     QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        sidebar_bg = theme.token_color("sidebar")
+        img.fill(sidebar_bg)
+        settings_button.render(img)
+
+        cx = img.width() // 2
+        assert img.pixelColor(cx, 0) == sidebar_bg
+        assert img.pixelColor(0, img.height() // 2) == sidebar_bg
+        inset = round(((settings_button.height() - ui_px(28)) / 2 + 2) * dpr)
+        assert img.pixelColor(cx, inset) == theme.token_color("session_selected")
+    finally:
+        settings_button.setChecked(False)
+        QApplication.processEvents()
 
 
 def test_chip_shows_the_nickname_and_keeps_details_out_of_tooltips(signed_in, window):
@@ -94,8 +141,37 @@ def test_chip_label_falls_back_to_the_number_without_a_nickname(signed_in, windo
     store.close()
 
 
+def test_clicking_the_chip_opens_profile_settings_without_popup(window):
+    """未登录状态下点击账号胶囊，不弹账号菜单，直接跳转到设置中的个人资料页。"""
+    chip = window.sidebar_navigation.account_chip
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    QTest.qWait(30)
+    QApplication.processEvents()
+    assert chip.popup is None
+    page = window._settings_dialog
+    assert page is not None and page.isVisible()
+    nav = page.findChild(QListWidget, "settingsCategories")
+    assert nav.item(nav.currentRow()).text() == "个人资料"
+    page.reject()
+    QApplication.processEvents()
+
+
 # ── 面板 ──────────────────────────────────────────────────────────────
-def test_clicking_the_chip_opens_the_account_menu(signed_in, window):
+def test_clicking_the_chip_while_signed_in_opens_profile_without_popup(signed_in, window):
+    chip = window.sidebar_navigation.account_chip
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    QTest.qWait(30)
+    QApplication.processEvents()
+    assert chip.popup is None
+    page = window._settings_dialog
+    assert page is not None and page.isVisible()
+    nav = page.findChild(QListWidget, "settingsCategories")
+    assert nav.item(nav.currentRow()).text() == "个人资料"
+    page.reject()
+    QApplication.processEvents()
+
+
+def test_account_popup_renders_expected_rows_and_alignment(signed_in, window):
     _, account = signed_in
     chip, popup = open_menu(window)
     assert isinstance(popup, AccountPopup) and popup.isVisible()
@@ -216,12 +292,12 @@ def test_menu_flips_below_when_the_window_has_no_room_above(signed_in, window):
     QApplication.processEvents()
 
 
-def test_clicking_the_chip_again_closes_the_menu(signed_in, window):
+def test_closing_the_account_popup_clears_chip_reference(signed_in, window):
     from shiboken6 import isValid
 
     chip, popup = open_menu(window)
     QTest.qWait(20)
-    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    popup.close()
     QApplication.processEvents()
     # 弹层是 `WA_DeleteOnClose` 的：收起即析构，所以"关掉了"表现为对象已失效
     # 或已不可见，看哪一种都算通过。
@@ -335,17 +411,58 @@ def test_profile_page_explains_the_signed_out_state(window):
     QTest.qWait(10)
 
 
+def test_profile_page_sign_in_shows_error_when_account_store_is_missing(window):
+    page, _nav = open_profile_page(window)
+    button = page.findChild(QPushButton, "profileSignInButton")
+    error = page.findChild(QLabel, "profileLoginError")
+    assert button is not None and error is not None and error.isHidden()
+    button.click()
+    QApplication.processEvents()
+    assert error.isVisible()
+    assert "无法登录" in error.text()
+    page.reject()
+    QTest.qWait(10)
+
+
+def test_profile_page_sign_in_shows_progress_and_service_error(window, tmp_path):
+    from codepulse.account import AuthConfig, ExternalLinkAuthProvider
+    from test_desktop_login import pump
+
+    store = AccountStore(
+        tmp_path / "unreachable-login",
+        provider=ExternalLinkAuthProvider(
+            AuthConfig(endpoint="http://127.0.0.1:1", interval=0.02, timeout=1)
+        ),
+    )
+    window._account_store = store
+    page, _nav = open_profile_page(window)
+    button = page.findChild(QPushButton, "profileSignInButton")
+    error = page.findChild(QLabel, "profileLoginError")
+    try:
+        button.click()
+        assert pump(lambda: error.isVisible())
+        assert "无法连接本地登录服务" in error.text()
+        assert button.isEnabled() and button.text() == "登录"
+    finally:
+        if window._browser_login is not None:
+            window._browser_login.cancel()
+        page.reject()
+        QTest.qWait(10)
+        store.close()
+
+
 def test_profile_category_stays_put_when_settings_is_already_open(signed_in, window):
-    """设置页已经开着时点「个人资料」，是切分类，不是先关再开。"""
+    """设置页已经开着时点账号胶囊，是切分类到「个人资料」，不是先关再开。"""
     store, account = signed_in
     window.open_settings()
     QTest.qWait(20)
     page = window._settings_dialog
     nav = page.findChild(QListWidget, "settingsCategories")
     nav.setCurrentRow(category_row("general"))
-    _, popup = open_menu(window)
-    popup.rows["个人资料"].click()
+    chip = window.sidebar_navigation.account_chip
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
     QTest.qWait(20)
+    assert chip.popup is None
     assert window._settings_dialog is page, "已在设置页时不该重建整页"
     assert nav.item(nav.currentRow()).text() == "个人资料"
     page.reject()
@@ -479,10 +596,19 @@ def test_expired_session_offers_login_without_a_modal_or_interruption(window, tm
     window.sidebar_navigation.account_chip.set_state(account)
     window._on_account_session_expired()
     assert window.current_account() is None
-    assert window.sidebar_navigation.account_chip.label == "未登录"
-    _, popup = open_menu(window)
-    assert "登录" in popup.rows and "个人资料" not in popup.rows
-    popup.close()
+    chip = window.sidebar_navigation.account_chip
+    assert chip.label == "未登录"
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    QTest.qWait(30)
+    QApplication.processEvents()
+    assert chip.popup is None
+    page = window._settings_dialog
+    assert page is not None and page.isVisible()
+    nav = page.findChild(QListWidget, "settingsCategories")
+    assert nav.item(nav.currentRow()).text() == "个人资料"
+    assert any(button.text() == "登录" for button in page.findChildren(QPushButton))
+    page.reject()
+    QApplication.processEvents()
     window._on_account_session_changed(store.session())
     assert window.current_account().uid == account.uid
     store.close()
