@@ -74,6 +74,7 @@ class BrowserLogin(QObject):
         self.running = False
         self.auth_url = ""
         self.state = "idle"
+        self.last_error = ""
         self._link_deadline = 0.0
         self._opening_browser = False
         self._last_open = 0.0
@@ -116,6 +117,7 @@ class BrowserLogin(QObject):
         self._cancel = threading.Event()
         self.running = True
         self.auth_url = ""
+        self.last_error = ""
         self._opening_browser = True
         self._last_open = time.monotonic()
         self._set_state("connecting")
@@ -130,6 +132,7 @@ class BrowserLogin(QObject):
         self._cancel.set()
         self.manager.cancel_login()
         self.auth_url = ""
+        self.last_error = ""
         self._set_state("canceled")
 
     def _emit_safe(self, signal, *args):
@@ -208,5 +211,6 @@ class BrowserLogin(QObject):
             return
         self.running = False
         self.auth_url = ""
+        self.last_error = message
         self._set_state("failed")
         self.failed.emit(message)

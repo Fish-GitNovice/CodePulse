@@ -1352,20 +1352,22 @@ def build_navigation(n):
     w.recent_more.clicked.connect(n.toggle_recent_show_all)
     sections.addWidget(w.recent_more)
     sections.addStretch()
-    # ── 账号入口 ──────────────────────────────────────────────
-    # 侧栏底部原来是整行的「设置」。参考图把它换成一枚账号胶囊（圆形头像 + 号码），
-    # 点它弹出账号面板，「设置」作为面板里的一项——Ctrl+, 与文件菜单入口照旧。
-    from codepulse.desktop.shell.desktop_account import AccountChip, AccountFooter, open_account_menu
+    # ── 账号入口与设置按钮 ────────────────────────────────────
+    # 侧栏底部同一行左侧是账号胶囊（圆形头像 + 昵称/未登录），点击直接跳转到
+    # 设置中的「个人资料」页；最右侧放置齿轮设置按钮；Ctrl+, 与文件菜单入口照旧。
+    from codepulse.desktop.settings import desktop_profile_page as profile_page
+    from codepulse.desktop.shell.desktop_account import (
+        AccountChip, AccountFooter, SettingsButton,
+    )
     account_chip = AccountChip(w.current_account())
     account_chip.setObjectName('accountChip')
-    # checkable 只作为"设置页正开着"的状态位：胶囊自己不画选中态。
-    # 既有代码（设置页高亮同步、参考界面同步、若干回归测试）都走
-    # `settings_destination` 这个名字找设置入口，所以把同一个名字指到胶囊上。
-    account_chip.setCheckable(True)
     account_chip.clicked.connect(
-        lambda _checked=False: open_account_menu(account_chip, w.account_store(), w))
+        lambda _checked=False: w.open_settings(profile_page.NAME))
     n.account_chip = account_chip
-    n.settings_destination = account_chip
+
+    settings_button = SettingsButton()
+    settings_button.clicked.connect(lambda _checked=False: w.open_settings())
+    n.settings_destination = settings_button
     # ── 悬浮账号栏 ────────────────────────────────────────────
     # 参考界面（用户截图）把底部账号区做成浮在列表上的一层：列表行从栏的背后
     # 穿过。2026-11-03 用户先定稿「把分层统一颜色」（渐变投影带在 150% 缩放下
@@ -1379,12 +1381,14 @@ def build_navigation(n):
     footer_layout.setContentsMargins(0, 0, 0, 0)
     footer_layout.setSpacing(0)
     chip_row = QWidget()
-    chip_layout = QVBoxLayout(chip_row)
+    chip_layout = QHBoxLayout(chip_row)
     # 胶囊上下留白用同一个 FOOTER_PAD：一边 6 一边 8 的话，150% 缩放下
     # 能看出胶囊往上贴、往下坠。底色向左右扩展，头像和文字的留白由
     # 胶囊内部控制。
     chip_layout.setContentsMargins(8, FOOTER_PAD, 8, FOOTER_PAD)
-    chip_layout.addWidget(account_chip)
+    chip_layout.setSpacing(4)
+    chip_layout.addWidget(account_chip, 1)
+    chip_layout.addWidget(settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
     footer_layout.addWidget(chip_row)
     footer.setParent(w.navigation_sidebar)
     footer.raise_()

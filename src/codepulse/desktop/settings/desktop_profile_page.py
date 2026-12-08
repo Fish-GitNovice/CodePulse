@@ -140,10 +140,11 @@ class ProfileCard(QFrame):
         self.account, self.store, self.window_ref = account, store, window
         self.editor = None
         self.setObjectName("profileAccountCard")
+        self.setProperty("profileSignedIn", True)
         self.setMinimumHeight(ui_px(78))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        theme.style_widget(self, "QFrame#profileAccountCard { background:@wash;"
-                           " border:1px solid @border_strong; border-radius:16px; }")
+        theme.style_widget(self, "QFrame#profileAccountCard { background:transparent;"
+                           " border:1px solid transparent; border-radius:16px; }")
         row = QHBoxLayout(self)
         row.setContentsMargins(ui_px(18), ui_px(16), ui_px(18), ui_px(16))
         row.setSpacing(ui_px(12))
@@ -164,12 +165,9 @@ class ProfileCard(QFrame):
         self.more.setAccessibleName("编辑个人资料")
         self.more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more.setAutoDefault(False)
-        theme.style_widget(self.more, "QPushButton { color:@ink; background:@sheet;"
-                           " border:1px solid @border_strong; border-radius:8px;"
-                           " font-size:13px; padding:7px 14px; }"
-                           "QPushButton:hover { background:@hover; border-color:@line_strong; }"
-                           "QPushButton:focus { border-color:@focus; }"
-                           "QPushButton:pressed { background:@selected; }")
+        theme.style_widget(self.more, "QPushButton { color:@ink; background:transparent;"
+                           " border:1px solid transparent; border-radius:8px;"
+                           " font-size:13px; padding:7px 14px; }")
         self.more.clicked.connect(self.open_editor)
         row.addWidget(self.more)
         self.set_account(account)
@@ -356,8 +354,8 @@ def build_profile_page(page, window, *, section, option, note, actions=None):
         card.setObjectName("profileAccountCard")
         card.setMinimumHeight(ui_px(78))
         card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        theme.style_widget(card, "QFrame#profileAccountCard { background:@sheet;"
-                           " border:1px solid @border_strong; border-radius:16px; }")
+        theme.style_widget(card, "QFrame#profileAccountCard { background:transparent;"
+                           " border:1px solid transparent; border-radius:16px; }")
         row = QHBoxLayout(card)
         row.setContentsMargins(ui_px(18), ui_px(16), ui_px(18), ui_px(16))
         row.setSpacing(ui_px(12))
@@ -376,16 +374,79 @@ def build_profile_page(page, window, *, section, option, note, actions=None):
         button.setAccessibleName("登录账号")
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setAutoDefault(False)
-        theme.style_widget(button, "QPushButton { color:@ink; background:@sheet;"
-                           " border:1px solid @border_strong; border-radius:8px;"
+        theme.style_widget(button, "QPushButton { color:@ink; background:transparent;"
+                           " border:1px solid transparent; border-radius:8px;"
                            " font-size:13px; padding:7px 14px; }"
-                           "QPushButton:hover { background:@hover; border-color:@line_strong; }"
-                           "QPushButton:focus { border-color:@focus; }"
-                           "QPushButton:pressed { background:@selected; }")
-        button.clicked.connect(lambda: window.sign_in())
+                           "QPushButton:disabled { color:@muted; }")
         row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         page.addWidget(card)
+        notice = _label("", "color:@danger_ink; font-size:12px;")
+        notice.setObjectName("profileLoginError")
+        notice.setWordWrap(True)
+        notice.hide()
+        page.addSpacing(ui_px(8))
+        page.addWidget(notice)
         page.addStretch()
+
+        bound_login = None
+
+        def _show_error(message):
+            if message:
+                notice.setText(message)
+                notice.show()
+            else:
+                notice.clear()
+                notice.hide()
+
+        def _sync_login():
+            login = getattr(window, "_browser_login", None)
+            active = login is not None and login.running
+            if active:
+                _show_error("")
+                subtitle.setText(login.status_text)
+                busy = login.state in {"connecting", "syncing"}
+                button.setEnabled(not busy)
+                button.setText("登录中…" if busy else "登录")
+            else:
+                subtitle.setText("登录后可管理头像与用户名。")
+                button.setEnabled(True)
+                button.setText("登录")
+                if login is not None and login.state == "failed" and getattr(login, "last_error", ""):
+                    _show_error(login.last_error)
+
+        def _bind_login():
+            nonlocal bound_login
+            login = getattr(window, "_browser_login", None)
+            if login is None or login is bound_login:
+                return
+            if bound_login is not None:
+                _disconnect(bound_login.changed, _sync_login)
+                _disconnect(bound_login.failed, _show_error)
+            bound_login = login
+            login.changed.connect(_sync_login)
+            login.failed.connect(_show_error)
+            card.destroyed.connect(lambda: (
+                _disconnect(login.changed, _sync_login),
+                _disconnect(login.failed, _show_error),
+            ))
+
+        def _start_sign_in():
+            _show_error("")
+            sign_in = getattr(window, "sign_in", None)
+            if callable(sign_in):
+                sign_in()
+            _bind_login()
+            if getattr(window, "_browser_login", None) is None:
+                getter_store = getattr(window, "account_store", None)
+                current_store = getter_store() if callable(getter_store) else None
+                if current_store is None:
+                    _show_error("当前没有账号层，无法登录")
+                return
+            _sync_login()
+
+        button.clicked.connect(_start_sign_in)
+        _bind_login()
+        _sync_login()
         return card
     card = ProfileCard(account, store, window)
     page.addWidget(card)

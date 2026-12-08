@@ -34,8 +34,8 @@ from codepulse.desktop.settings import desktop_profile_page as profile_page
 from codepulse.account import AccountStore, AuthAccount
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup, popup_open
 from codepulse.desktop.theme.desktop_tooltip import window_bounds
-from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, ui_px
-from codepulse.desktop.theme.desktop_ui import elide, ui_font
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, set_ui_size, ui_px
+from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, elide, ui_font
 from codepulse.desktop.settings.desktop_avatar import paint_avatar
 from codepulse.desktop.workspace.desktop_workspace import ICONS, paint_icon
 from codepulse.glass.dialog import GlassDialog
@@ -170,7 +170,7 @@ class AccountChip(QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setProperty("accountChip", True)
-        self.setAccessibleName("账号菜单")
+        self.setAccessibleName("个人资料")
         self.set_state(account)
 
     # ── 状态 ────────────────────────────────────────────────────────────
@@ -238,6 +238,50 @@ class AccountChip(QPushButton):
             width = self.width() - text_left - ui_px(10)
             draw_text_centred(painter, QRectF(text_left, 0, width, self.height()),
                               elide(self.label, font, width))
+
+
+class SettingsButton(KeyboardFocusMixin, QPushButton):
+    """侧栏底部的设置入口：位于账号胶囊最右侧的齿轮图标按钮。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hovered = False
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        set_ui_size(self, CHIP_HEIGHT)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setObjectName("settingsButton")
+        self.setToolTip("设置")
+        self.setAccessibleName("设置")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            checked = self.isChecked()
+            hovered = self._hovered or self.underMouse() or self.paints_keyboard_focus()
+            if checked or hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                token = "session_selected" if checked else "account_card"
+                painter.setBrush(theme.token_color(token))
+                box = ui_px(28)
+                box_rect = QRectF((self.width() - box) / 2, (self.height() - box) / 2, box, box)
+                radius = ui_px(7)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, box_rect, 0.0),
+                                        radius, radius)
+            icon = ui_px(18)
+            ink = "ink" if (checked or hovered or self.isDown()) else "ink_soft"
+            paint_icon(painter, "account_gear", theme.token(ink),
+                       QRectF((self.width() - icon) / 2, (self.height() - icon) / 2, icon, icon))
 
 
 class _Avatar(QWidget):
