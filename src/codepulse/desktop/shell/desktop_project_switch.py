@@ -64,7 +64,7 @@ class ProjectSwitchController:
         if resize is not None:
             resize.cancel_drag()
             self._app.navigation_sidebar.setFixedWidth(resize.expanded_width)
-        crowded_width = resize.crowded_width if resize is not None else 1128
+        crowded_width = resize.crowded_width if resize is not None else 1150
         if opening and self._app.width() < crowded_width and self._app.file_workspace.requested_open:
             self._app.file_workspace.set_open(False)
         self._app.navigation_sidebar.setVisible(opening)

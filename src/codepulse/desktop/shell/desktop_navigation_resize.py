@@ -20,7 +20,7 @@ class _EdgeDrag:
 
 
 class NavigationResizeHandle(QWidget):
-    DEFAULT_WIDTH = 236
+    DEFAULT_WIDTH = 258
     MAX_WIDTH = 400
     HIT_WIDTH = 8
     CLOSED_INSET = 4
@@ -55,7 +55,7 @@ class NavigationResizeHandle(QWidget):
 
     @property
     def crowded_width(self):
-        return 1128 + max(0, self.expanded_width - self.DEFAULT_WIDTH)
+        return 1150 + max(0, self.expanded_width - self.DEFAULT_WIDTH)
 
     def sync_geometry(self):
         host = getattr(self, "host_window", None)

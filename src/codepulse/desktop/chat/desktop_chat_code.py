@@ -1169,7 +1169,9 @@ class CodeCardMixin:
                                 probe = probe.next()
                                 break
                             probe = probe.next()
-                        if probe.isValid() and probe.text().strip() and not probe.blockFormat().headingLevel():
+                        if (probe.isValid() and probe.text().strip()
+                                and not probe.blockFormat().headingLevel()
+                                and probe.textList() is None):
                             in_fence_blank = QTextCursor(probe).currentTable() is None
                             it_p = probe.begin()
                             while in_fence_blank and not it_p.atEnd():
@@ -1184,10 +1186,10 @@ class CodeCardMixin:
                         current = None
                 block = block.next()
                 continue
-            # 标题永远不是围栏里的代码行，哪怕它整行只有一个 code span：
-            # `#### \`disconnect(name)\`` 曾因此被粘进上一个代码块，围栏内容
-            # 对不上源文本，卡片整块丢失。
-            code_line = not block.blockFormat().headingLevel()
+            # 标题和列表项都不是围栏里的代码行，哪怕整行只有一个 code span：
+            # `#### \`disconnect(name)\`` 与 `- \`backend/run.py\`` 曾因此被算进
+            # 代码块，前者丢卡片，后者跳过列表圆点间距字体。
+            code_line = not block.blockFormat().headingLevel() and block.textList() is None
             iterator = block.begin()
             while code_line and not iterator.atEnd():
                 fragment = iterator.fragment()

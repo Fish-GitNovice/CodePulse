@@ -305,10 +305,10 @@ class _GlassWindowMixin:
             self.welcome.layout().invalidate()
 
     def _composer_cap(self):
-        if not self.showing_chat:
-            return COMPOSER_EMPTY_WIDTH
         if self.file_workspace.isVisible():
             return COMPOSER_PANEL_WIDTH
+        if not self.showing_chat:
+            return COMPOSER_EMPTY_WIDTH
         return COMPOSER_WIDTH
 
     def _sync_context_ring(self) -> None:

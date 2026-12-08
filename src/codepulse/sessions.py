@@ -1228,6 +1228,8 @@ def _live_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMet
                 title=title_from_messages(messages) if messages else "未命名会话",
                 updated_at=0.0,
                 message_count=len(messages),
+                model="",
+                provider="",
                 explicitly_created=bool(messages),
             )
     updated = max((float(m.created_at) for m in messages if m.created_at), default=0.0)

@@ -60,8 +60,8 @@ CAPABILITY_MODES = tuple(
 COMPOSER_WIDTH = 810
 # 普通对话占聊天区约 70.2%（原 78% 缩小 10%），缩窗时仍保留两侧留白。
 COMPOSER_CHAT_WIDTH_RATIO = .702
-# 空会话（欢迎页）的输入卡封顶同步缩小 10%（780 -> 702），保持居中。
-COMPOSER_EMPTY_WIDTH = 702
+# 空会话（欢迎页）的输入卡封顶与对话态保持一致（810），保持居中。
+COMPOSER_EMPTY_WIDTH = COMPOSER_WIDTH
 # 右侧面板展开时的封顶同步缩小 10%（780 -> 702），并在可见车道里居中。
 COMPOSER_PANEL_WIDTH = 702
 # 右侧工作区展开时，输入卡与车道边缘的固定间距。挤压时的行为是"先吃留白、后收宽度"：车道变窄
@@ -474,7 +474,7 @@ class _GlassBuildMixin:
         cap = self._composer_cap()
         width = min(cap, max(1, lane - round(2 * gutter)))
         right_panel_open = self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible())
-        if self.showing_chat and not right_panel_open:
+        if not right_panel_open:
             width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
         if self.plan_badge.isHidden() == bool(self.plan_mode):
             self.plan_badge.setVisible(self.plan_mode)
@@ -518,8 +518,9 @@ class _GlassBuildMixin:
         )
         available = max(0, width - reserved)
         permission_hint = self.permission_menu.expanded_size_hint().width()
-        model_hint = self.provider_menu.expanded_size_hint().width()
-        compact = available < permission_hint + min(typography.ui_px(160), model_hint)
+        # 最小模型位预算固定为 ui_px(160)，不随所选模型名称变短而下调：否则在
+        # 最窄聊天列切到短名字模型（如 GPT-5.1）时，工具栏会意外跳出紧凑图标态。
+        compact = available < permission_hint + typography.ui_px(160) + typography.ui_px(16)
         if compact != self.provider_menu.compact:
             self.context_ring.update()
         self.permission_menu.set_compact(compact)
