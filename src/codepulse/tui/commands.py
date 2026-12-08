@@ -28,6 +28,11 @@ def new_command_registry() -> Registry:
         async def handler(ui, args="", command_name=name):
             ui.extension(command_name, args)
         registry.register(Command(name, description, Kind.UI, handler, aliases, accepts_arguments=arguments))
+
+    async def doctor_handler(ui, args=""):
+        ui.extension("doctor", args)
+
+    registry.register(Command("doctor", "运行环境、配置与 MCP 自检", Kind.LOCAL, doctor_handler, accepts_arguments=True))
     return registry
 
 
@@ -145,6 +150,8 @@ class CommandUI:
             self.app._capability_command(arguments)
         elif name == "paste":
             self.app.paste_clipboard_image()
+        elif name == "doctor":
+            self.app._doctor_command(arguments)
 
     # ── Skill 系统 ─────────────────────────────────────
 

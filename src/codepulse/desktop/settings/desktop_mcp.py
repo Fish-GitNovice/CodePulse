@@ -23,21 +23,23 @@ from codepulse.mcp.trust import (
 from codepulse.permission.models import PermissionRequest
 from codepulse.request_trace import digest
 
-# 工具服务的三种来源（设置页分组用）：
-# bundled = 随应用分发的固定入口；project = 当前项目 .codepulse.yaml；
-# user = 用户级 config.yaml（跨项目共享，连接时无需确认）。
-MCP_ORIGIN_LABELS = {"bundled": "自带服务", "project": "项目级服务", "user": "用户级服务"}
+from codepulse.doctor import (
+    MCP_ORIGIN_LABELS as MCP_ORIGIN_LABELS,
+    mcp_server_origins as _core_mcp_server_origins,
+    mcp_transport_summary as mcp_transport_summary,
+    probe_mcp_server as probe_mcp_server,
+)
 
 
-def mcp_transport_summary(config) -> str:
-    """一行说清"这个连接器怎么连"：stdio 给启动命令，http 给地址。
-
-    设置页的行内说明、连接器面板的 tooltip 与配置窗标题下都用它，
-    免得同一句话在三处各自拼一遍、三种省略口径。
-    """
-    if config.type == "stdio":
-        return "stdio · " + " ".join([config.command, *config.args])
-    return f"http · {config.url}"
+def mcp_server_origins(project, *, user_config=None, configs=None) -> dict[str, str]:
+    """Label each configured MCP server with its origin: bundled, project, or user."""
+    return _core_mcp_server_origins(
+        project,
+        user_config=user_config,
+        configs=configs,
+        is_bundled=is_bundled_server,
+        loader=load_mcp_servers,
+    )
 
 
 def parse_kv_lines(text: str) -> dict[str, str]:
@@ -99,28 +101,6 @@ def mcp_definition_from_config(config) -> dict:
                       "env": dict(config.env)}
     definition["enabled"] = config.enabled
     return definition
-
-
-def mcp_server_origins(project, *, user_config=None, configs=None) -> dict[str, str]:
-    """给合并后的每个 MCP 服务器标出来源，供设置页分组。
-
-    load_mcp_servers 合并两层后不保留"来自哪层"，这里补上：
-    bundled 按指纹精确匹配；项目层定义过的算 project；剩下的来自用户层。
-    停用的条目也要标（管理界面得能把它们列出来再启用）。
-    """
-    project_root = Path(project).resolve()
-    project_names = project_mcp_server_names(project_root)
-    origins: dict[str, str] = {}
-    if configs is None:
-        configs = load_mcp_servers(project_root, user_config=user_config, include_disabled=True)
-    for config in configs:
-        if is_bundled_server(project_root, config):
-            origins[config.name] = "bundled"
-        elif config.name in project_names:
-            origins[config.name] = "project"
-        else:
-            origins[config.name] = "user"
-    return origins
 
 
 def mcp_config_layer(origin: str) -> str:
@@ -310,32 +290,3 @@ def clear_mcp_summary(host, name: str) -> None:
 def trusted_mcp_config(config, cwd, *, trust_path=None) -> bool:
     """Return True when ``config`` is user-defined, bundled, or trusted for ``cwd``."""
     return mcp_trust.trusted_mcp_config(config, cwd, trust_path=trust_path)
-
-
-async def probe_mcp_server(config, cwd, *, trust_path=None, allow_untrusted: bool = False) -> tuple[bool, str, str]:
-    """Connect one MCP server temporarily and return ``(ok, badge_summary, detail)``."""
-    if not allow_untrusted and not trusted_mcp_config(config, cwd, trust_path=trust_path):
-        return (
-            False,
-            "未信任 · 已跳过连接",
-            f"{config.name} 来自项目配置且尚未信任，请先确认「信任此服务」后再测试连接。",
-        )
-    manager = MCPManager([config], cwd=cwd, catalog_path=resolve_catalog_path(trust_path or mcp_trust.DEFAULT_TRUST_PATH))
-    try:
-        tools = await manager.connect_one(config, force=True)
-        if tools:
-            names = "、".join(tool.name for tool in tools)
-            return (
-                True,
-                f"已连接 · {len(tools)} 个工具",
-                f"{config.name} 连接成功，提供 {len(tools)} 个工具：{names}",
-            )
-        reason = manager.errors.get(config.name) or "没有返回可用工具"
-        _LOG.warning("MCP probe failed for %s: %s", config.name, reason)
-        return False, f"连接失败 · {reason}", f"{config.name} 连接失败：{reason}"
-    except Exception as exc:
-        reason = f"{type(exc).__name__}: {exc}"
-        _LOG.warning("MCP probe errored for %s: %s", config.name, reason)
-        return False, f"连接失败 · {reason}", f"{config.name} 验证失败：{reason}"
-    finally:
-        await manager.close()

@@ -64,20 +64,59 @@ def _claim_client_scope(argv: list[str]) -> list[str]:
 def _usage() -> str:
     return (
         f"CodePulse v{__version__}\n"
-        "用法：codepulse [--client terminal|desktop] [run ... | automation ... | --teammate ...]\n"
+        "用法：codepulse [--client terminal|desktop] [desktop | doctor | run ... | automation ... | --teammate ...]\n"
         "选项：\n"
         "  -h, --help      显示此帮助信息并退出\n"
         "  -V, --version   显示版本号并退出\n"
+        "  --desktop       直接启动桌面端工作台（等价于子命令 desktop）\n"
         "  --client <域>   指定会话作用域（terminal / desktop）\n"
         "子命令：\n"
-        "  run             非交互（headless）模式执行一次任务"
+        "  desktop         启动 PySide6 桌面端工作台\n"
+        "  doctor          运行环境、配置、日志与 MCP 自检（支持 --quick / --project）\n"
+        "  run             非交互（headless）模式执行一次任务\n"
+        "  automation      后台定时任务与浏览器自动化服务"
     )
+
+
+def _run_doctor_cli(argv: list[str]) -> int:
+    import argparse
+    import asyncio
+    from .doctor import run_doctor_check
+
+    parser = argparse.ArgumentParser(prog="codepulse doctor", description="运行环境、配置、日志与 MCP 自检")
+    parser.add_argument("--project", "--cwd", dest="project", default=".", help="项目工作目录（默认当前目录）")
+    parser.add_argument("--quick", action="store_true", help="仅检查本地环境与配置，不探测 MCP 服务")
+    args = parser.parse_args(argv)
+    report, _summary = asyncio.run(run_doctor_check(args.project, probe_mcp=not args.quick))
+    print(report)
+    return 0
+
+
+def _launch_desktop(argv: list[str]) -> int:
+    import importlib
+
+    if argv:
+        raise SystemExit(f"[codepulse] desktop 子命令不支持额外参数：{' '.join(argv)}")
+    try:
+        # 延迟动态加载桌面启动入口，维持非桌面层对 PySide6/desktop 包的解耦边界。
+        desktop_launch = importlib.import_module("codepulse.desktop.shell.desktop_launch")
+    except ImportError as exc:
+        print(f"[codepulse] 无法启动桌面端（缺少 GUI 依赖或桌面模块）：{exc}", file=sys.stderr)
+        return 1
+    desktop_launch.main()
+    return 0
 
 
 def main() -> None:
     # 会话存储按客户端分域：终端与桌面端各自独立的记录。必须在读任何会话路径之前
     # 定下来（TUI 构造 `SessionController` 时就会用到，teammate 进程也会写会话）。
     argv = _claim_client_scope(sys.argv[1:])
+    if argv and argv[0] in ("desktop", "--desktop"):
+        from . import sessions as session_store
+        session_store.set_client(session_store.CLIENT_DESKTOP)
+        raise SystemExit(_launch_desktop(argv[1:]))
+    if argv and argv[0] == "doctor":
+        raise SystemExit(_run_doctor_cli(argv[1:]))
     if argv and argv[0] == 'automation':
         from .automation.__main__ import main as automation_main
         automation_main(argv[1:])

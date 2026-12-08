@@ -228,6 +228,40 @@ class _TuiCommandsMixin:
 
         report([usage])
 
+    def _doctor_command(self, arguments: str = "") -> None:
+        """``/doctor [quick]``：检查运行环境、配置、日志与 MCP 连通性。"""
+        from rich.padding import Padding
+        from rich.text import Text
+        from ..doctor import DOCTOR_USAGE, parse_doctor_mode, run_doctor_check
+
+        log = self.query_one("#log", Transcript)
+        probe_mcp = parse_doctor_mode(arguments)
+        if probe_mcp is None:
+            log.write(error_block(DOCTOR_USAGE))
+            return
+        log.write(assistant_block("正在运行自检 …" if probe_mcp else "正在检查本地环境与配置 …"))
+        model_name = self.provider.model if getattr(self, "provider", None) else ""
+        perm_mode = self.permission_engine.mode if getattr(self, "permission_engine", None) else ""
+        active_cwd = getattr(self, "active_cwd", "") or self.cwd
+
+        async def _run_doctor() -> None:
+            try:
+                report, _summary = await run_doctor_check(
+                    self.cwd,
+                    active_cwd=active_cwd,
+                    model_name=model_name,
+                    permission_mode=perm_mode,
+                    probe_mcp=probe_mcp,
+                )
+                log.write(Padding(Text(report + "\n"), (0, 0, 0, 2)))
+                log.call_after_refresh(log.scroll_end, animate=False, immediate=True, x_axis=False)
+            except Exception as exc:
+                log.write(error_block(f"自检失败：{type(exc).__name__}: {exc}"))
+
+        task = asyncio.create_task(_run_doctor())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     # ── 性能挡位选择（Ctrl+G / /capability）─────────────────────
 
     def action_open_capability(self) -> None:
