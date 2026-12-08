@@ -34,6 +34,7 @@ NON_DESKTOP_ROOT_MODULES = (
     "cli.py",
     "config.py",
     "conversation.py",
+    "doctor.py",
     "headless.py",
     "preferences.py",
     "runtime_services.py",

@@ -315,3 +315,36 @@ def test_tui_confirms_a_project_skill_by_name(monkeypatch, tmp_path):
     assert app.allow_skill("deploy") is not None
     assert app.pending_skills == []
     assert "deploy" in [item.name for item in app.skill_summaries()]
+
+
+def test_skill_upgrade_restores_existing_target_if_replace_fails(tmp_path, monkeypatch):
+    import zipfile
+    from io import BytesIO
+    from pathlib import Path
+    from codepulse.skills.install import _extract
+
+    skills_root = tmp_path / "skills"
+    existing = skills_root / "demo-skill"
+    existing.mkdir(parents=True)
+    (existing / "SKILL.md").write_text("---\nname: demo-skill\ndescription: old\n---\nold body\n", encoding="utf-8")
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("demo-skill\\SKILL.md", "---\nname: demo-skill\ndescription: new\n---\nnew body\n")
+    buf.seek(0)
+
+    real_replace = Path.replace
+
+    def flaky_replace(self, target):
+        if Path(self).name == "demo-skill" and Path(self).parent != skills_root and Path(target) == existing:
+            raise OSError("locked by scanner")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    with zipfile.ZipFile(buf) as archive:
+        try:
+            _extract(archive, existing)
+        except OSError:
+            pass
+    assert (existing / "SKILL.md").is_file()
+    assert "old body" in (existing / "SKILL.md").read_text(encoding="utf-8")

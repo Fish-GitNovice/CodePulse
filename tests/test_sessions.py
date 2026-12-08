@@ -704,3 +704,18 @@ def test_compact_still_preserves_original_title(tmp_path):
 
     assert list_sessions(str(tmp_path))[0].title == "原始首句标题"
     assert load_session(str(tmp_path), "compact-keep")[0].title == "原始首句标题"
+
+
+def test_live_meta_without_archive_builds_complete_meta(tmp_path):
+    """未落盘的实时会话在首次列表汇总时不应因缺少 model/provider 而崩溃。"""
+    meta = sessions_module._live_meta(
+        str(tmp_path),
+        "unsaved-live",
+        [Message(role="user", content="尚未落盘消息")],
+    )
+    assert meta.session_id == "unsaved-live"
+    assert meta.title == "尚未落盘消息"
+    assert meta.message_count == 1
+    assert meta.model == ""
+    assert meta.provider == ""
+    assert meta.explicitly_created is True

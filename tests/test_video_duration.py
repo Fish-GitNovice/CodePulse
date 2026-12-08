@@ -7,7 +7,7 @@ import struct
 import httpx
 import pytest
 
-from codepulse import comfyui_video as video
+from codepulse.media import comfyui_video as video
 from codepulse.config import ConfigError, project_config_path
 from codepulse.permission import PermissionEngine
 from codepulse.tool.generate_video import GenerateVideo

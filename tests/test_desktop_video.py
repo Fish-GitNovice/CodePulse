@@ -13,10 +13,10 @@ import yaml
 import pytest
 
 from codepulse.desktop.settings import desktop_comfyui
-from codepulse.comfyui_video import load_video_config
+from codepulse.media.comfyui_video import load_video_config
 from codepulse.desktop.workspace.desktop_artifacts import artifact_path, history_artifacts
 from codepulse.desktop.workspace.desktop_workspace_data import read_preview
-from codepulse.image_generation import read_mapping
+from codepulse.media.image_generation import read_mapping
 from codepulse.llm import Message, ToolUseBlock, ToolResultBlock
 from codepulse.tool.base import Result
 from test_comfyui_video import video_settings, mp4  # noqa: F401

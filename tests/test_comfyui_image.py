@@ -9,8 +9,8 @@ import httpx
 from PIL import Image
 import pytest
 
-from codepulse import comfyui_image as comfy
-from codepulse import image_generation as images
+from codepulse.media import comfyui_image as comfy
+from codepulse.media import image_generation as images
 from codepulse.config import ConfigError, ProviderConfig, load, save_providers
 from codepulse.tool.generate_image import GenerateImage
 

@@ -255,3 +255,24 @@ def test_correction_updates_same_note_and_records_new_source(tmp_path):
     assert updated['provenance']['method'] == 'direct_write'
     assert 'quote' not in updated['provenance']
     assert updated['provenance_history'][-1] == source
+
+
+def test_turn_error_redacts_secrets_in_history(tmp_path):
+    class FailingProvider(Provider):
+        async def stream(self, request):
+            raise RuntimeError('upstream error with sk-secret1234567890abcdef and https://user:pass@h.local/')
+            yield
+
+    conv = Conversation()
+    conv.add_user('执行检查')
+    agent = agent_for(tmp_path, FailingProvider([]))
+
+    async def run():
+        return [ev async for ev in agent.run(conv)]
+
+    events = asyncio.run(run())
+    assert any(ev.err for ev in events)
+    saved_error = conv.history[-1].turn_error
+    assert 'sk-secret1234567890abcdef' not in saved_error
+    assert 'pass@h.local' not in saved_error
+    assert '[redacted]' in saved_error

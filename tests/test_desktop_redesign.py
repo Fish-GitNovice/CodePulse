@@ -386,7 +386,7 @@ def test_workspace_narrow_window_keeps_library_independent(window, tmp_path):
     # 窄窗口打开文件工作区不再自动折叠，聊天列被压窄是可以接受的代价。
     sidebar = window.navigation_sidebar
     assert sidebar.isVisible()
-    assert sidebar.width() == 236
+    assert sidebar.width() == 258
     assert window.file_workspace.isVisible()
     assert window.stage.width() > 0
     window.file_workspace.open_file(path)
@@ -395,7 +395,7 @@ def test_workspace_narrow_window_keeps_library_independent(window, tmp_path):
     narrow_stage = window.stage.width()
     window.file_workspace.set_open(False)
     settle(window)
-    assert sidebar.isVisible() and sidebar.width() == 236
+    assert sidebar.isVisible() and sidebar.width() == 258
     assert window.stage.width() > narrow_stage
 
 

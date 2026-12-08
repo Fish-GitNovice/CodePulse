@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.agent.agent_worktree import run_in_worktree
 from codepulse.agent.repair_guard import RepairGuard
-from codepulse.comfyui_presets import prepare_memory, profile_settings
+from codepulse.media.comfyui_presets import prepare_memory, profile_settings
 from codepulse.compact.manager import ContextManager
 from codepulse.compact.recovery import build_recovery_attachment
 from codepulse.compact.state import RecoveryState
@@ -420,7 +420,7 @@ def test_comfyui_prepare_memory_checks_both_video_labels(monkeypatch, media):
     async def no_sleep(_):
         pass
 
-    monkeypatch.setattr("codepulse.comfyui_presets.asyncio.sleep", no_sleep)
+    monkeypatch.setattr("codepulse.media.comfyui_presets.asyncio.sleep", no_sleep)
 
     async def run():
         async with httpx.AsyncClient(base_url="http://comfy", transport=httpx.MockTransport(handler)) as client:
@@ -459,7 +459,7 @@ def test_agent_worktree_does_not_wrap_cancelled_error(tmp_path):
 
 def test_tightened_appearance_and_image_bounds():
     from codepulse.font_catalog import CHAT_FONT_BOUNDS
-    from codepulse.image_generation import MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MIN_IMAGE_SIDE, validate_size
+    from codepulse.media.image_generation import MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MIN_IMAGE_SIDE, validate_size
     from codepulse.preferences import APPEARANCE_BOUNDS, preferences_from_mapping
 
     assert CHAT_FONT_BOUNDS == (13, 18)
@@ -478,8 +478,8 @@ def test_tightened_appearance_and_image_bounds():
 
 
 def test_tightened_comfyui_defaults_and_limits():
-    from codepulse.comfyui_presets import DEFAULT_SERVER, MAX_STEPS, generation_parameters
-    from codepulse.comfyui_video import MAX_TIMEOUT, validate_settings
+    from codepulse.media.comfyui_presets import DEFAULT_SERVER, MAX_STEPS, generation_parameters
+    from codepulse.media.comfyui_video import MAX_TIMEOUT, validate_settings
 
     assert DEFAULT_SERVER == "http://127.0.0.1:8188"
     assert MAX_STEPS == 200

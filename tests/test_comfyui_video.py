@@ -7,10 +7,10 @@ import httpx
 import pytest
 import yaml
 
-from codepulse import comfyui_image as comfy
-from codepulse import comfyui_video as video
+from codepulse.media import comfyui_image as comfy
+from codepulse.media import comfyui_video as video
 from codepulse.config import ConfigChangedError, ConfigError, project_config_path
-from codepulse.image_generation import ImageGenerationError, read_mapping
+from codepulse.media.image_generation import ImageGenerationError, read_mapping
 from codepulse.permission import PermissionEngine
 from codepulse.tool import new_default_registry
 from codepulse.tool.generate_video import GenerateVideo

@@ -10,7 +10,7 @@ from PIL import Image
 import pytest
 import yaml
 
-from codepulse import image_generation as images
+from codepulse.media import image_generation as images
 from codepulse.config import ConfigError, ProviderConfig, load, project_config_path, save_providers
 from codepulse.tool.generate_image import GenerateImage
 

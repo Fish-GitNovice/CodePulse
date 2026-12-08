@@ -6,7 +6,8 @@ import importlib.util
 
 import pytest
 
-from codepulse import document_images, formula_worker, ui_test
+from codepulse.documents import document_images
+from codepulse import formula_worker, ui_test
 from codepulse.automation import __main__ as automation_cli
 from codepulse.automation.browser import BrowserWorker
 from codepulse.automation.errors import AutomationPreconditionError

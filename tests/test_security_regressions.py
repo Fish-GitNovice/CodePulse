@@ -351,8 +351,8 @@ def test_user_level_config_stays_trusted(tmp_path):
 
 
 def test_image_and_video_endpoints_use_the_same_trust(tmp_path):
-    from codepulse.comfyui_video import load_video_config
-    from codepulse.image_generation import load_image_config
+    from codepulse.media.comfyui_video import load_video_config
+    from codepulse.media.image_generation import load_image_config
 
     project = tmp_path / "repo"
     path = _write_project_config(project)
@@ -410,8 +410,8 @@ def test_explicit_model_save_records_trust(tmp_path):
 
 @pytest.mark.parametrize('saved_section', ['video_generation', 'image_generation', 'providers'])
 def test_partial_config_save_trusts_only_the_edited_section(tmp_path, saved_section):
-    from codepulse.comfyui_video import save_video_config
-    from codepulse.image_generation import ImageGenerationConfig, read_mapping, save_image_config
+    from codepulse.media.comfyui_video import save_video_config
+    from codepulse.media.image_generation import ImageGenerationConfig, read_mapping, save_image_config
 
     project = tmp_path / 'repo'
     path = _write_project_config(project)
@@ -444,7 +444,7 @@ def test_partial_config_save_trusts_only_the_edited_section(tmp_path, saved_sect
 
 @pytest.mark.parametrize('stale', [False, True])
 def test_partial_save_migrates_only_matching_legacy_trust(tmp_path, stale):
-    from codepulse.image_generation import ImageGenerationConfig, read_mapping, save_image_config
+    from codepulse.media.image_generation import ImageGenerationConfig, read_mapping, save_image_config
 
     project = tmp_path / 'repo'
     path = _write_project_config(project)
@@ -463,7 +463,7 @@ def test_partial_save_migrates_only_matching_legacy_trust(tmp_path, stale):
 
 
 def test_model_save_does_not_authorize_preserved_comfyui_settings(tmp_path):
-    from codepulse.image_generation import read_mapping
+    from codepulse.media.image_generation import read_mapping
 
     project = tmp_path / 'repo'
     path = _write_project_config(project)
@@ -493,7 +493,7 @@ def test_scoped_trust_preserves_other_grants_and_invalidates_header_changes(tmp_
 
 
 def test_failed_trust_write_leaves_media_configuration_unchanged(tmp_path, monkeypatch):
-    from codepulse.image_generation import ImageGenerationConfig, save_image_config
+    from codepulse.media.image_generation import ImageGenerationConfig, save_image_config
 
     project = tmp_path / 'repo'
     path = _write_project_config(project)

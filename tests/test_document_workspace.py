@@ -75,7 +75,7 @@ def test_worker_cancellation_is_not_misreported_as_text_fallback(tmp_path, conve
 
 
 def test_missing_renderer_has_explicit_text_fallback(tmp_path, monkeypatch):
-    from codepulse import document_layout
+    from codepulse.documents import document_layout
     path = homework(tmp_path / 'report.docx')
 
     def unavailable():

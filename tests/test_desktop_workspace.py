@@ -22,12 +22,12 @@ from codepulse.desktop.workspace.desktop_workspace_data import read_preview, sea
 def test_office_text_fallback_and_save_original_bytes(window, monkeypatch, suffix):
     path = window.project / ('report' + suffix)
     if suffix == '.docx':
-        from codepulse.document_layout import RendererUnavailable
+        from codepulse.documents.document_layout import RendererUnavailable
 
         def unavailable():
             raise RendererUnavailable('Test text fallback without renderer')
 
-        monkeypatch.setattr('codepulse.document_layout.renderer_executable', unavailable)
+        monkeypatch.setattr('codepulse.documents.document_layout.renderer_executable', unavailable)
         from docx import Document
         document = Document()
         document.add_paragraph('销售汇总')
@@ -1084,6 +1084,7 @@ def test_markdown_preview_preserves_structure_code_spacing_and_original_source(w
 def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, qapp):
     from dataclasses import replace
     from PySide6.QtGui import QTextTable
+    from codepulse.desktop.workspace.desktop_tables import table_geometry
 
     source = ('| 事件 | 数据 |\n| --- | --- |\n'
               '| `status` | 正在思考 |\n| `done` | 完成 |\n\n' + '后续正文。\n\n' * 60)
@@ -1112,7 +1113,6 @@ def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, 
         border = theme.token_color('border_strong')
         layout = document.documentLayout()
         cell = layout.blockBoundingRect(table.cellAt(0, 0).firstCursorPosition().block())
-        frame = layout.frameBoundingRect(table)
         padding = table.format().cellPadding()
         origin = preview.viewport().mapTo(window, QPoint(0, 0))
         pixels = window.grab().toImage()
@@ -1122,10 +1122,11 @@ def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, 
             return pixels.pixelColor(round((origin.x() + x - preview.horizontalScrollBar().value()) * scale),
                                      round((origin.y() + y - preview.verticalScrollBar().value()) * scale))
 
+        table_rect, _, _ = table_geometry(document, table)
         horizontal = [pixel(x / scale, cell.top() - 4)
-                      for x in range(round((cell.left() - padding - 4) * scale), round(frame.right() * scale) + 2)]
+                      for x in range(round((cell.left() - padding - 4) * scale), round(table_rect.right() * scale) + 2)]
         vertical = [pixel(cell.left() - 4, y / scale)
-                    for y in range(round((cell.top() - padding - 4) * scale), round(frame.bottom() * scale) + 2)]
+                    for y in range(round((cell.top() - padding - 4) * scale), round(table_rect.bottom() * scale) + 2)]
         assert visible_lines(horizontal) == table.columns() + 1
         assert visible_lines(vertical) == table.rows() + 1
         assert preview.document() is document

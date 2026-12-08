@@ -410,3 +410,29 @@ def test_headless_daemon_flag_delegates_to_headless_runtime(tmp_path, monkeypatc
     ])
     assert rc2 == 0
     assert called == [["--cwd", str(tmp_path), "--permission-mode", "default", "--max-turns", "7", "--allowed-tools", "read,glob"]]
+
+
+def test_package_main_import_does_not_launch_cli(monkeypatch):
+    import importlib
+    import subprocess
+
+    called = False
+
+    def fail_if_called():
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(cli, "main", fail_if_called)
+    sys.modules.pop("codepulse.__main__", None)
+    importlib.import_module("codepulse.__main__")
+    assert called is False
+
+    res = subprocess.run(
+        [sys.executable, "-m", "codepulse", "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert res.returncode == 0
+    assert "CodePulse" in res.stdout

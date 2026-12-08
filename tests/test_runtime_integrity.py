@@ -208,7 +208,7 @@ def test_missing_tool_ids_are_response_scoped_and_all_events_agree(upstream_id):
 
 
 def test_validation_cache_checks_content_even_if_size_and_mtime_are_unchanged(tmp_path, monkeypatch):
-    from codepulse import document_validation as validation
+    from codepulse.documents import document_validation as validation
     path = tmp_path / 'answer.txt'
     path.write_text('first', encoding='utf-8')
     original = validation._validate_file
@@ -323,7 +323,7 @@ def test_desktop_event_drain_yields_without_loss_or_reordering(monkeypatch, time
 def test_validation_waiting_for_shared_work_can_be_cancelled(tmp_path, monkeypatch):
     import threading
     from concurrent.futures import CancelledError, ThreadPoolExecutor
-    from codepulse import document_images, document_validation
+    from codepulse.documents import document_images, document_validation
     path = tmp_path / 'answer.txt'
     path.write_text('answer', encoding='utf-8')
     lock = threading.Lock()

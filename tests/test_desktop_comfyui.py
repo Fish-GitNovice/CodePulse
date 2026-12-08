@@ -8,7 +8,7 @@ import yaml
 
 from codepulse.config import load, project_config_path
 from codepulse.desktop.settings.desktop_preferences_ui import category_row
-from codepulse.image_generation import load_image_config, read_mapping
+from codepulse.media.image_generation import load_image_config, read_mapping
 from test_comfyui_image import workflow  # noqa: F401
 from test_desktop_model_settings import qapp, window, open_models_page  # noqa: F401
 

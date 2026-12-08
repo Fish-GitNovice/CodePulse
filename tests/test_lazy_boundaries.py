@@ -34,11 +34,16 @@ assert not heavy, f"Heavy modules loaded eagerly: {heavy}"
     assert result.returncode == 0, result.stderr or result.stdout
 
 
-def test_edge_subpackages_preserve_root_module_identity():
-    import codepulse.comfyui_image as legacy_comfy
-    import codepulse.document_text as legacy_doc
+def test_edge_subpackages_load_without_legacy_root_shims():
+    import importlib
+    import pytest
+
     import codepulse.media.comfyui_image as pkg_comfy
     import codepulse.documents.document_text as pkg_doc
 
-    assert legacy_comfy is pkg_comfy
-    assert legacy_doc is pkg_doc
+    assert hasattr(pkg_comfy, "generate")
+    assert hasattr(pkg_doc, "read_document")
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("codepulse.comfyui_image")
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("codepulse.document_text")

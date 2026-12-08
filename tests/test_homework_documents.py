@@ -10,9 +10,9 @@ from zipfile import ZipFile
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from codepulse import document_images, document_text
-from codepulse.document_text import read_document
-from codepulse.document_validation import validate_file
+from codepulse.documents import document_images, document_text
+from codepulse.documents.document_text import read_document
+from codepulse.documents.document_validation import validate_file
 from codepulse.permission.engine import PermissionEngine
 from codepulse.tool import new_default_registry
 
@@ -244,7 +244,7 @@ def test_ocr_cache_avoids_repeated_inference_and_changes_with_image(monkeypatch)
 
 def test_formula_worker_timeout_does_not_pass_or_modify_source(monkeypatch):
     import subprocess
-    from codepulse import document_validation
+    from codepulse.documents import document_validation
     def timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired(args[0], 20)
     monkeypatch.setattr(document_validation.subprocess, 'run', timeout)

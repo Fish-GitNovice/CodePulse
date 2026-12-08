@@ -10,7 +10,7 @@ from PIL import Image
 import pytest
 import yaml
 
-from codepulse import image_generation as images
+from codepulse.media import image_generation as images
 from codepulse.agent import Agent
 from codepulse.config import ConfigChangedError, ConfigError, project_config_path
 from codepulse.conversation import Conversation

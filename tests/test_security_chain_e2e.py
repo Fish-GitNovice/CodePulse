@@ -264,7 +264,7 @@ def _broken_pdf(tmp_path: Path) -> Path:
 
 
 def test_broken_pdf_fails_readably_in_document_text(tmp_path):
-    from codepulse.document_text import read_document
+    from codepulse.documents.document_text import read_document
 
     with pytest.raises(ValueError) as excinfo:
         read_document(_broken_pdf(tmp_path))
@@ -275,7 +275,7 @@ def test_broken_pdf_fails_readably_in_document_text(tmp_path):
 
 
 def test_broken_pdf_fails_readably_in_validation(tmp_path):
-    from codepulse.document_validation import validate_file
+    from codepulse.documents.document_validation import validate_file
 
     outcome = validate_file(_broken_pdf(tmp_path))
     text = json.dumps(outcome, ensure_ascii=False, default=str)
@@ -283,7 +283,7 @@ def test_broken_pdf_fails_readably_in_validation(tmp_path):
 
 
 def test_pdf_probe_timeout_message_tells_the_user_what_to_do(tmp_path):
-    from codepulse.pdf_probe import probe_pdf
+    from codepulse.documents.pdf_probe import probe_pdf
 
     path = tmp_path / "slow.pdf"
     path.write_bytes(b"%PDF-1.4\n%%EOF\n")

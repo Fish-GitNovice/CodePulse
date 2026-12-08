@@ -128,7 +128,7 @@ def test_delivery_internal_validation_obeys_current_read_access(tmp_path, monkey
                             PermissionDecision('deny', 'private', 'rule') if name == 'validate_file' else check(name, args))
     def must_not_read(_):
         pytest.fail('deliver bypassed validation permissions')
-    monkeypatch.setattr('codepulse.document_validation.validate_file', must_not_read)
+    monkeypatch.setattr('codepulse.documents.document_validation.validate_file', must_not_read)
     async def declare():
         with active_agent(agent, Conversation()):
             return await agent.registry.execute('deliver', {'path': 'secret.txt'})
@@ -202,7 +202,7 @@ def test_delivery_cancellation_signals_the_validation_worker(tmp_path, monkeypat
         if cancelled.wait(5):
             stopped.set()
         return {'path': str(path), 'status': 'structure_valid'}
-    monkeypatch.setattr('codepulse.document_validation.validate_file', validate)
+    monkeypatch.setattr('codepulse.documents.document_validation.validate_file', validate)
     async def cancel():
         task = asyncio.create_task(new_default_registry(tmp_path).execute('deliver', {'path': 'report.md'}))
         assert await asyncio.to_thread(started.wait, 3)
@@ -220,7 +220,7 @@ def test_verification_internal_read_obeys_registry_switch(tmp_path, monkeypatch,
     agent.registry.disable(tool)
     def must_not_read(_):
         pytest.fail('verify_task bypassed disabled validation tool')
-    monkeypatch.setattr('codepulse.document_validation.validate_file', must_not_read)
+    monkeypatch.setattr('codepulse.documents.document_validation.validate_file', must_not_read)
     async def verify():
         with active_agent(agent, Conversation()):
             return await agent.registry.execute('verify_task', {'checks': [

@@ -120,7 +120,7 @@ def test_paginated_preview_rasterizes_pages_off_gui_thread(app, monkeypatch):
         worker_threads.append(threading.get_ident())
         return Image.new("RGB", (200, 280), "white")
 
-    import codepulse.document_images as doc_images
+    import codepulse.documents.document_images as doc_images
     monkeypatch.setattr(doc_images, "render_pdf_width", fake_render)
 
     viewer = doc_preview.PaginatedPreview()

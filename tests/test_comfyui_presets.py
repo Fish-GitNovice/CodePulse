@@ -8,11 +8,11 @@ import httpx
 from PIL import Image
 import pytest
 
-from codepulse import comfyui_presets as kit
-from codepulse import comfyui_image as comfy
-from codepulse import comfyui_video as video
+from codepulse.media import comfyui_presets as kit
+from codepulse.media import comfyui_image as comfy
+from codepulse.media import comfyui_video as video
 from codepulse.config import ConfigError, project_config_path
-from codepulse.image_generation import ImageGenerationConfig, load_image_config, save_image_config
+from codepulse.media.image_generation import ImageGenerationConfig, load_image_config, save_image_config
 from codepulse.permission.engine import PermissionEngine
 from codepulse.tool.generate_image import GenerateImage
 from codepulse.tool.generate_video import GenerateVideo

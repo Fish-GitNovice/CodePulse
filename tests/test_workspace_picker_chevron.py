@@ -78,7 +78,7 @@ def test_workspace_picker_chevron_hugs_a_short_title(app):
         segments = _ink_segments(picker)
         assert len(segments) == 3, segments
         icon, label, chevron = segments
-        assert icon[0] < picker.TEXT_LEFT < label[0], segments
+        assert icon[1] < picker.TEXT_LEFT <= label[0], segments
         # 箭头起点落在文字末尾之后一个小间距内——旧实现这里差着 30 多像素。
         assert 0 < chevron[0] - label[1] <= picker.TEXT_TO_CHEVRON + 3, segments
         # 胶囊本身也收身了：不再是 96 的固定最小宽度。

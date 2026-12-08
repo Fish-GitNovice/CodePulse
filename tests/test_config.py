@@ -536,3 +536,43 @@ def test_save_providers_preserves_distinct_env_placeholders_for_duplicate_names(
 
 
 
+
+
+def test_literal_provider_headers_and_mcp_credentials_are_registered_for_redaction(tmp_path, monkeypatch):
+    from codepulse import secret_guard
+    from codepulse.config import load_mcp_servers
+
+    secret_guard.reset_registered()
+    try:
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(
+            "providers:\n"
+            "  - use: dashscope\n"
+            "    api_key: k\n"
+            "    model: deepseek-v4-pro-0813\n"
+            "    headers:\n"
+            "      X-Gateway-Token: Bearer custom-gateway-token-987654\n"
+            "mcp_servers:\n"
+            "  demo:\n"
+            "    type: http\n"
+            "    url: https://mcp.example.com/sse\n"
+            "    headers:\n"
+            "      Authorization: Bearer custom-mcp-token-abcdef12\n"
+            "  local:\n"
+            "    type: stdio\n"
+            "    command: python\n"
+            "    env:\n"
+            "      CUSTOM_API_KEY: custom-mcp-env-secret-1234\n",
+            encoding="utf-8",
+        )
+        load(cfg_path)
+        load_mcp_servers(tmp_path, user_config=cfg_path)
+        masked, hits = secret_guard.redact(
+            "leaked: custom-gateway-token-987654 / custom-mcp-token-abcdef12 / custom-mcp-env-secret-1234"
+        )
+        assert hits >= 3
+        assert "custom-gateway-token-987654" not in masked
+        assert "custom-mcp-token-abcdef12" not in masked
+        assert "custom-mcp-env-secret-1234" not in masked
+    finally:
+        secret_guard.reset_registered()

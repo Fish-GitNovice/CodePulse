@@ -7,7 +7,7 @@ import pytest
 import yaml
 from PySide6.QtWidgets import QListWidget, QWidget
 
-from codepulse import image_generation as images
+from codepulse.media import image_generation as images
 from codepulse.config import ConfigError, project_config_path
 from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch

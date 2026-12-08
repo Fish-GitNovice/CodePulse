@@ -376,7 +376,7 @@ def _blank_pdf(path: Path, pages: int = 2) -> Path:
 
 
 def test_pdf_probe_reports_page_count(tmp_path):
-    from codepulse.pdf_probe import probe_pdf
+    from codepulse.documents.pdf_probe import probe_pdf
 
     info = probe_pdf(_blank_pdf(tmp_path / "ok.pdf", 3))
     assert info["status"] == "ok"
@@ -384,7 +384,7 @@ def test_pdf_probe_reports_page_count(tmp_path):
 
 
 def test_pdf_probe_rejects_a_broken_file(tmp_path):
-    from codepulse.pdf_probe import probe_pdf
+    from codepulse.documents.pdf_probe import probe_pdf
 
     broken = tmp_path / "broken.pdf"
     broken.write_bytes(b"%PDF-1.4\nnot a real pdf\n%%EOF\n")
@@ -394,7 +394,7 @@ def test_pdf_probe_rejects_a_broken_file(tmp_path):
 
 def test_pdf_probe_kills_a_runaway_parse(tmp_path):
     """超时不是"再等等"：子进程会被终止，调用方拿到一个可展示的错误。"""
-    from codepulse.pdf_probe import probe_pdf
+    from codepulse.documents.pdf_probe import probe_pdf
 
     path = _blank_pdf(tmp_path / "slow.pdf", 1)
     with pytest.raises(ValueError, match="超过"):
@@ -403,7 +403,7 @@ def test_pdf_probe_kills_a_runaway_parse(tmp_path):
 
 def test_document_text_uses_the_probe_before_touching_pypdf(monkeypatch, tmp_path):
     """附件读取必须先过探测进程：畸形 PDF 在解析任何页之前就被挡下。"""
-    from codepulse import document_text
+    from codepulse.documents import document_text
 
     called = {}
 
@@ -411,7 +411,7 @@ def test_document_text_uses_the_probe_before_touching_pypdf(monkeypatch, tmp_pat
         called["path"] = path
         raise ValueError("PDF 结构无法解析")
 
-    monkeypatch.setattr("codepulse.pdf_probe.probe_pdf", fake_probe)
+    monkeypatch.setattr("codepulse.documents.pdf_probe.probe_pdf", fake_probe)
     with pytest.raises(ValueError, match="结构无法解析"):
         document_text.read_document(_blank_pdf(tmp_path / "x.pdf"), None)
     assert called["path"] == tmp_path / "x.pdf"

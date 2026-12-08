@@ -9,7 +9,7 @@ import sys
 
 from PIL import Image, ImageDraw
 
-from codepulse.game_assets import cutout_sprite, pack_assets, slice_sheet
+from codepulse.media.game_assets import cutout_sprite, pack_assets, slice_sheet
 
 
 def _make_sprite_with_white_eyes(path, *, bg=(255, 255, 255)):
@@ -81,7 +81,7 @@ def test_game_assets_cli_cutout_and_pack(tmp_path):
     _make_sprite_with_white_eyes(raw, bg=(250, 250, 250))
 
     r1 = subprocess.run(
-        [sys.executable, '-m', 'codepulse.game_assets', 'cutout', str(raw), str(out_sprite), '--max-size', '128'],
+        [sys.executable, '-m', 'codepulse.media.game_assets', 'cutout', str(raw), str(out_sprite), '--max-size', '128'],
         capture_output=True, text=True, check=False,
     )
     assert r1.returncode == 0, r1.stderr
@@ -89,7 +89,7 @@ def test_game_assets_cli_cutout_and_pack(tmp_path):
 
     out_json = tmp_path / 'bundle.json'
     r2 = subprocess.run(
-        [sys.executable, '-m', 'codepulse.game_assets', 'pack', str(sprites), '--out', str(out_json)],
+        [sys.executable, '-m', 'codepulse.media.game_assets', 'pack', str(sprites), '--out', str(out_json)],
         capture_output=True, text=True, check=False,
     )
     assert r2.returncode == 0, r2.stderr
@@ -150,7 +150,7 @@ def test_slice_sheet_splits_grid_cuts_out_and_skips_blank_cells(tmp_path):
     # CLI check
     cli_out = tmp_path / 'cli_sprites'
     run = subprocess.run(
-        [sys.executable, '-m', 'codepulse.game_assets', 'slice', str(sheet_path), str(cli_out),
+        [sys.executable, '-m', 'codepulse.media.game_assets', 'slice', str(sheet_path), str(cli_out),
          '--cols', '2', '--rows', '2', '--names', 'sun,pea,nut'],
         capture_output=True, text=True, check=False,
     )

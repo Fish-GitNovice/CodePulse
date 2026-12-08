@@ -3,7 +3,7 @@ import asyncio
 from copy import deepcopy
 
 from codepulse.agent import Agent, PlanMode
-from codepulse.agent.spec_check import audit, checklist_reminder, extract_constraints, snapshot_workspace_files
+from codepulse.agent.spec_check import audit, checklist_reminder, extract_constraints, extract_turn_constraints, snapshot_workspace_files
 from codepulse.conversation import Conversation
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.permission import PermissionEngine
@@ -195,3 +195,34 @@ def test_agent_repairs_leftover_script_and_missing_json_key_before_delivery(tmp_
     assert 'helper.py' in provider.requests[2].reminder and '缺少键 b' in provider.requests[2].reminder
     assert any(event.notice_kind == 'verification' for event in events)
 
+
+def test_file_constraint_extracts_write_into_and_english_phrases_without_negation_false_positives():
+    spec = (
+        "把答案写进 `answer.md`，并将汇总保存到当前目录的 `summary.md`。"
+        "Also write to `result.json` and save as `notes.txt`。"
+        "不要写进 `skip.md`，也无需保存到 `ignore.json`。"
+    )
+    paths = [item.path for item in extract_constraints(spec) if item.kind == 'file']
+    assert paths == ['answer.md', 'summary.md', 'result.json', 'notes.txt']
+
+
+
+
+def test_extract_turn_constraints_replaces_old_file_on_redirect_and_keeps_additive():
+    redirected = extract_turn_constraints(
+        '把数字 42 保存到 old.txt 并核对',
+        ['把输出文件改成 new.txt，继续完成原任务'],
+    )
+    assert [c.path for c in redirected if c.kind == 'file'] == ['new.txt']
+
+    additive = extract_turn_constraints(
+        '把数字 42 保存到 report.md',
+        ['另外把摘要写入 summary.md'],
+    )
+    assert [c.path for c in additive if c.kind == 'file'] == ['report.md', 'summary.md']
+
+    cancelled = extract_turn_constraints(
+        '把数字 42 保存到 draft.txt',
+        ['不要 draft.txt 了，写到 final.txt'],
+    )
+    assert [c.path for c in cancelled if c.kind == 'file'] == ['final.txt']

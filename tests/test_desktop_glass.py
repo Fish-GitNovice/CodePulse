@@ -1484,7 +1484,7 @@ def test_composer_stays_centered_after_sidebar_toggle(window, width, chat):
 
 @pytest.mark.parametrize("size", [(1045, 625), (1280, 820), (1660, 960)])
 def test_starting_a_chat_only_moves_the_composer_down(window, size):
-    """开始对话后输入框移到底部，按参考比例收宽并保持居中。"""
+    """开始对话后输入框仅移到底部，宽度与居中规则与欢迎页保持一致。"""
     window.resize(*size)
     QApplication.processEvents()
     window._layout_stage()
@@ -1492,9 +1492,10 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
     before = window.composer.mapTo(window.stage, QPoint(0, 0))
     width_before = window.composer.width()
     lane = window.stage.width()
+    expected_before = min(desktop_glass.COMPOSER_EMPTY_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
+                          lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
     assert abs(before.x() - (lane - width_before) / 2) <= 1, "空会话输入框必须居中"
-    assert width_before == min(desktop_glass.COMPOSER_EMPTY_WIDTH,
-                               lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+    assert width_before == expected_before
 
     window._set_chat_mode(True)
     QApplication.processEvents()
@@ -1505,6 +1506,7 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
     expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
                    lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
     assert window.composer.width() == expected, "对话态按聊天区比例收窄，宽屏封顶"
+    assert window.composer.width() == width_before, "开始对话前后输入框宽度应保持一致"
     assert abs(after.x() - (lane - expected) / 2) <= 1, "对话态输入框必须居中"
     assert after.y() > before.y()
 
@@ -1536,13 +1538,9 @@ def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appe
 
 
 def test_empty_session_keeps_the_old_composer_width_and_centering(window):
-    """空会话（欢迎页）输入卡保持旧观感（用户 2026-11-01）。
-
-    没有对话时用户要求"保持原来的样子"——封顶 780、面板开着也严格居中；
-    对话中则是面板收起 900 / 展开 780，两种状态都居中。
-    """
+    """空会话（欢迎页）输入卡宽度与对话态对齐并保持居中。"""
     from dataclasses import replace
-    assert desktop_glass.COMPOSER_EMPTY_WIDTH == 702
+    assert desktop_glass.COMPOSER_EMPTY_WIDTH == desktop_glass.COMPOSER_WIDTH == 810
     assert window._apply_settings(replace(window.preferences, theme="light"), changed_fields={"theme"})
     assert window.showing_chat is False
     window.resize(1636, 960)
@@ -1559,7 +1557,11 @@ def test_empty_session_keeps_the_old_composer_width_and_centering(window):
         width = window.compose_group.width()
         right = lane - left - width
         assert abs(left - right) <= 1, f"面板={opened}: 空会话必须居中（左 {left} / 右 {right}）"
-        expected = min(desktop_glass.COMPOSER_EMPTY_WIDTH, lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+        if opened:
+            expected = min(desktop_glass.COMPOSER_PANEL_WIDTH, lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+        else:
+            expected = min(desktop_glass.COMPOSER_EMPTY_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
+                           lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
         assert abs(width - expected) <= 1, f"面板={opened}: 宽度 {width} ≠ {expected}"
     window.file_workspace.set_open(False)
     # 发出第一条消息进入对话态后，封顶切到 900。
@@ -1985,11 +1987,11 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
 
 def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
     """窗口变窄或变宽均不自动改变侧栏的尺寸和显隐。"""
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
     window.resize(1420, 900)
     QApplication.processEvents()
     assert window.navigation_sidebar.isVisible()
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
     window._toggle_sidebar()
     QApplication.processEvents()
     assert window.navigation_sidebar.isHidden()
@@ -2002,7 +2004,7 @@ def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
     window._layout_stage()
     QApplication.processEvents()
     assert window.navigation_sidebar.isVisible()
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
     window._toggle_sidebar()
     assert window.navigation_sidebar.isHidden()
     window.resize(1420, 900)
@@ -2010,7 +2012,7 @@ def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
     window._layout_stage()
     QApplication.processEvents()
     assert window.navigation_sidebar.isHidden()
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
 
 
 def test_reference_message_footer_stays_visible_without_pin(window):

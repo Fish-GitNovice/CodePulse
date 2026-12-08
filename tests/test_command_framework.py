@@ -253,8 +253,8 @@ def test_completion_scrolling_filtering_and_boundaries():
     reg = new_command_registry()
     menu = CompletionMenu()
     menu.update("/", reg)
-    # 终端版命令 = 20 个内置（含 continue）+ 六个终端入口。
-    assert menu.active and len(menu.items) == 26
+    # 终端版命令 = 20 个内置（含 continue）+ 七个终端入口（含 /doctor）。
+    assert menu.active and len(menu.items) == 27
     for _ in range(12): menu.move(1)
     assert menu.offset > 0
     assert len(menu.render(60).plain.splitlines()) <= MAX_ROWS

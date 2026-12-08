@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from codepulse.document_text import read_document
+from codepulse.documents.document_text import read_document
 from codepulse.desktop.chat.desktop_chat_code import relative_file_href
 from codepulse.tool.search import _clean_relative, iter_files, ScanBudget
 
@@ -22,7 +22,7 @@ def test_read_document_is_parsed_once_per_file_fingerprint(tmp_path, monkeypatch
     from docx import Document as DocxDocument
     DocxDocument().save(document)
     calls = Mock(wraps=lambda path, text, cancelled: text.add("hello"))
-    monkeypatch.setattr("codepulse.document_text._word", calls)
+    monkeypatch.setattr("codepulse.documents.document_text._word", calls)
     first = read_document(document)
     second = read_document(document)
     assert calls.call_count == 1
@@ -45,7 +45,7 @@ def test_broken_document_is_not_cached(tmp_path):
 
 
 def test_probe_pdf_runs_the_worker_once_per_fingerprint(tmp_path, monkeypatch):
-    from codepulse import pdf_probe
+    from codepulse.documents import pdf_probe
     pdf = tmp_path / "sample.pdf"
     pdf.write_bytes(b"%PDF-1.4 minimal")
     runs = Mock(return_value=Mock(returncode=0, stdout=json.dumps({"status": "ok", "pages": 3})))

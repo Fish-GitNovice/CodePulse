@@ -70,13 +70,13 @@ def set_width(window, width):
 def test_default_width_live_resize_maximum_and_layout_alignment(window, qapp):
     side = window.navigation_sidebar
     handle = window.navigation_resize
-    assert side.width() == handle.DEFAULT_WIDTH == 236
+    assert side.width() == handle.DEFAULT_WIDTH == 258
     size = window.size()
     start = press(window)
     pointer(window, start, 70)
     QTest.qWait(25)
     qapp.processEvents()
-    assert side.width() == 306
+    assert side.width() == 328
     assert window.right_column.x() == side.x() + side.width()
     pointer(window, start, 800)
     QTest.qWait(25)
@@ -110,15 +110,15 @@ def test_wide_panel_shrinks_to_default_before_starting_the_close_pull(window, wi
 
 def test_widening_can_reverse_to_default_during_the_same_drag(window):
     origin = press(window)
-    for delta, width in ((70, 306), (164, 400), (70, 306), (0, 236)):
+    for delta, width in ((70, 328), (142, 400), (70, 328), (0, 258)):
         pointer(window, origin, delta)
         assert window.navigation_sidebar.isVisible()
         assert window.navigation_sidebar.width() == width
     pointer(window, origin, 0, release=True)
-    assert window.navigation_resize.expanded_width == 236
+    assert window.navigation_resize.expanded_width == 258
 
 
-@pytest.mark.parametrize('width', [236, 400])
+@pytest.mark.parametrize('width', [258, 400])
 @pytest.mark.parametrize('past_half', [-.25, 0, .25])
 def test_closing_requires_shrinking_to_default_then_strictly_more_than_half(window, width, past_half):
     set_width(window, width)
@@ -131,7 +131,7 @@ def test_closing_requires_shrinking_to_default_then_strictly_more_than_half(wind
     assert window.navigation_resize.expanded_width == minimum
 
 
-@pytest.mark.parametrize('width', [236, 400])
+@pytest.mark.parametrize('width', [258, 400])
 @pytest.mark.parametrize('past_half', [-.25, 0, .25])
 def test_reopening_requires_more_than_half_and_restores_previous_width(window, width, past_half):
     set_width(window, width)
@@ -155,7 +155,7 @@ def test_reversing_before_release_preserves_visibility(window, closed):
     window._layout_stage()
     pointer(window, origin, 20 if closed else -20, release=True)
     assert window.navigation_sidebar.isHidden() == closed
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
 
 
 @pytest.mark.parametrize('closed', [False, True])
@@ -189,7 +189,7 @@ def test_explicit_pull_open_makes_room_and_manual_collapse_stays_closed(window, 
     assert not window.navigation_sidebar.isHidden()
     assert window.file_workspace.isHidden()
     assert window.navigation_sidebar.width() == 400
-    drag(window, -283)
+    drag(window, -272)
     window.resize(1600, 900)
     qapp.processEvents()
     window._layout_stage()
@@ -200,13 +200,13 @@ def test_resizing_navigation_does_not_grow_a_small_window(window, qapp):
     window.resize(940, 740)
     qapp.processEvents()
     size = window.size()
-    drag(window, 164)
+    drag(window, 142)
     assert window.navigation_sidebar.width() == 400
     assert window.size() == size
     assert window.compose_group.geometry().right() <= window.stage.width()
 
 
-@pytest.mark.parametrize('width', [236, 400])
+@pytest.mark.parametrize('width', [258, 400])
 @pytest.mark.parametrize('closed', [False, True])
 def test_window_changes_do_not_toggle_or_resize_navigation(window, qapp, width, closed):
     set_width(window, width)
@@ -227,33 +227,33 @@ def test_window_changes_do_not_toggle_or_resize_navigation(window, qapp, width, 
 
 def test_failed_close_does_not_change_the_next_close_or_reopen_threshold(window):
     set_width(window, 400)
-    drag(window, -164)
-    for delta, closed in ((-117, False), (-118, False), (-119, True),
-                          (117, True), (118, True), (119, False)):
+    drag(window, -142)
+    for delta, closed in ((-128, False), (-129, False), (-130, True),
+                          (128, True), (129, True), (130, False)):
         drag(window, delta)
         assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == 236
-        assert window.navigation_resize.expanded_width == 236
+        assert window.navigation_sidebar.width() == 258
+        assert window.navigation_resize.expanded_width == 258
 
 
 @pytest.mark.parametrize('width', [350, 399])
 def test_close_pull_begins_at_default_width_for_any_starting_width(window, width):
     set_width(window, width)
     origin = press(window)
-    limit = width - 236
-    for delta, closed in ((-limit - 118, False), (-limit - 118.25, True)):
+    limit = width - 258
+    for delta, closed in ((-limit - 129, False), (-limit - 129.25, True)):
         pointer(window, origin, delta)
         assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == 236
-    pointer(window, origin, -limit - 118.25, release=True)
-    for amount, closed in ((118, True), (118.25, False)):
+        assert window.navigation_sidebar.width() == 258
+    pointer(window, origin, -limit - 129.25, release=True)
+    for amount, closed in ((129, True), (129.25, False)):
         drag(window, amount)
         assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == 236
-        assert window.navigation_resize.expanded_width == 236
+        assert window.navigation_sidebar.width() == 258
+        assert window.navigation_resize.expanded_width == 258
 
 
-@pytest.mark.parametrize('width', [236, 400])
+@pytest.mark.parametrize('width', [258, 400])
 @pytest.mark.parametrize('closed', [False, True])
 @pytest.mark.parametrize('past_half', [-.25, 0, .25])
 def test_held_pointer_keeps_panel_still_until_half_then_snaps(window, width, closed, past_half):
@@ -281,12 +281,12 @@ def test_held_pointer_keeps_panel_still_until_half_then_snaps(window, width, clo
 
 @pytest.mark.parametrize('closed', [False, True])
 def test_held_drag_uses_a_fresh_half_width_threshold_when_reversing(window, closed):
-    set_width(window, 236)
+    set_width(window, 258)
     if closed:
         window._toggle_sidebar()
     origin = press(window)
     direction = 1 if closed else -1
-    pointer(window, origin, direction * 119)
+    pointer(window, origin, direction * 130)
     assert window.navigation_sidebar.isHidden() == (not closed)
     # Continue well beyond the boundary, like the right workspace's snap.
     farthest = 200 if closed else 500
@@ -294,32 +294,32 @@ def test_held_drag_uses_a_fresh_half_width_threshold_when_reversing(window, clos
     assert window.navigation_sidebar.isHidden() == (not closed)
     # Reverse relative to the farthest held pointer, rather than retracing
     # the whole trip or flipping back at the original snap point.
-    pointer(window, origin, direction * (farthest - 117.75))
+    pointer(window, origin, direction * (farthest - 128.75))
     assert window.navigation_sidebar.isHidden() == (not closed)
-    pointer(window, origin, direction * (farthest - 118))
+    pointer(window, origin, direction * (farthest - 129))
     assert window.navigation_sidebar.isHidden() == (not closed)
-    pointer(window, origin, direction * (farthest - 118.25))
+    pointer(window, origin, direction * (farthest - 129.25))
     assert window.navigation_sidebar.isHidden() == closed
-    pointer(window, origin, direction * (farthest - 118.25), release=True)
+    pointer(window, origin, direction * (farthest - 129.25), release=True)
     assert window.navigation_sidebar.isHidden() == closed
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
 
 
 def test_reopened_panel_waits_for_pointer_to_rejoin_its_edge_before_resizing(window):
-    set_width(window, 236)
+    set_width(window, 258)
     window._toggle_sidebar()
     origin = press(window)
-    pointer(window, origin, 119)
+    pointer(window, origin, 130)
     assert not window.navigation_sidebar.isHidden()
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
     pointer(window, origin, 180)
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
     pointer(window, origin, 220)
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258
     # Once the pointer has caught up to the expanded edge, widening resumes.
-    pointer(window, origin, 270)
-    assert window.navigation_sidebar.width() > 236
-    pointer(window, origin, 270, release=True)
+    pointer(window, origin, 290)
+    assert window.navigation_sidebar.width() > 258
+    pointer(window, origin, 290, release=True)
 
 
 def test_reopened_wide_panel_resizes_normally_after_pointer_rejoins(window):
@@ -334,14 +334,14 @@ def test_reopened_wide_panel_resizes_normally_after_pointer_rejoins(window):
     assert window.navigation_sidebar.width() == 400
     edge = window.navigation_sidebar.mapToGlobal(QPoint(400, 0)).x()
     rejoin = edge + NavigationResizeHandle.HIT_WIDTH / 2 - 1 - origin.x()
-    for delta, width in ((rejoin, 400), (rejoin - 40, 360), (rejoin - 164, 236),
-                         (rejoin - 282, 236)):
+    for delta, width in ((rejoin, 400), (rejoin - 40, 360), (rejoin - 142, 258),
+                         (rejoin - 271, 258)):
         pointer(window, origin, delta)
         assert window.navigation_sidebar.isVisible()
         assert window.navigation_sidebar.width() == width
-    pointer(window, origin, rejoin - 282.25, release=True)
+    pointer(window, origin, rejoin - 271.25, release=True)
     assert window.navigation_sidebar.isHidden()
-    assert window.navigation_resize.expanded_width == 236
+    assert window.navigation_resize.expanded_width == 258
 
 
 @pytest.mark.parametrize('closed', [False, True])
@@ -353,4 +353,4 @@ def test_toolbar_toggle_during_preview_uses_the_original_state(window, closed):
     window._toggle_sidebar()
     assert not window.navigation_resize.dragging
     assert window.navigation_sidebar.isHidden() == (not closed)
-    assert window.navigation_sidebar.width() == 236
+    assert window.navigation_sidebar.width() == 258

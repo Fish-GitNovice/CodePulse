@@ -48,7 +48,7 @@ def test_delivery_does_not_overstate_incomplete_layout_or_formula_checks(tmp_pat
     (tmp_path / 'report.docx').write_bytes(b'placeholder')
     def validate(path, cancelled=None):
         return {'path': str(path), 'status': 'structure_valid', 'checks': ['package opened'], **details}
-    monkeypatch.setattr('codepulse.document_validation.validate_file', validate)
+    monkeypatch.setattr('codepulse.documents.document_validation.validate_file', validate)
     result = asyncio.run(new_default_registry(tmp_path).execute('deliver', {'path': 'report.docx'}))
     assert result.verification['status'] == 'partial'
     assert verification_note(result.content) == '部分检查完成'
@@ -56,7 +56,7 @@ def test_delivery_does_not_overstate_incomplete_layout_or_formula_checks(tmp_pat
 
 def test_formula_errors_are_reported_as_validation_failure(tmp_path, monkeypatch):
     (tmp_path / 'report.xlsx').write_bytes(b'placeholder')
-    monkeypatch.setattr('codepulse.document_validation.validate_file', lambda path, cancelled=None:
+    monkeypatch.setattr('codepulse.documents.document_validation.validate_file', lambda path, cancelled=None:
                         {'path': str(path), 'status': 'issues_found', 'cell_errors': ['Sheet1!A1: #DIV/0!']})
     result = asyncio.run(new_default_registry(tmp_path).execute('validate_file', {'path': 'report.xlsx'}))
     assert result.is_error
@@ -184,7 +184,7 @@ def test_acceptance_cancellation_stops_the_validation_worker(tmp_path, monkeypat
         if cancelled.wait(5):
             stopped.set()
         return {'path': str(path), 'status': 'structure_valid'}
-    monkeypatch.setattr('codepulse.document_validation.validate_file', validate)
+    monkeypatch.setattr('codepulse.documents.document_validation.validate_file', validate)
     async def cancel():
         task = asyncio.create_task(new_default_registry(tmp_path).execute('verify_task', {'checks': [
             {'kind': 'file', 'path': 'report.md'}]}))

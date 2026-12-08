@@ -11,9 +11,9 @@ from docx import Document
 from docx.enum.table import WD_ROW_HEIGHT_RULE
 from docx.shared import Pt
 
-from codepulse import document_layout as layout
-from codepulse.document_images import document_image
-from codepulse.document_validation import validate_file
+from codepulse.documents import document_layout as layout
+from codepulse.documents.document_images import document_image
+from codepulse.documents.document_validation import validate_file
 from codepulse.permission.engine import PermissionEngine
 from codepulse.tool import new_default_registry
 

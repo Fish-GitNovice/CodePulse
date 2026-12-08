@@ -11,7 +11,7 @@ from PySide6.QtTest import QTest
 
 from codepulse.desktop.chat import desktop_document_attachments as imports
 from codepulse.conversation import Conversation
-from codepulse.document_text import DOCUMENT_SIZE_LIMIT, DocumentText, TEXT_LIMIT, read_document
+from codepulse.documents.document_text import DOCUMENT_SIZE_LIMIT, DocumentText, TEXT_LIMIT, read_document
 from codepulse.sessions import save_session, load_session
 from test_desktop_glass import qapp, window  # noqa: F401
 

@@ -4,7 +4,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from codepulse.presentation_validation import NS, check_presentation
+from codepulse.documents.presentation_validation import NS, check_presentation
 from codepulse.tool import new_default_registry
 from codepulse.verification import CompletionTracker
 from codepulse.llm import ToolCallComplete
@@ -68,7 +68,7 @@ def test_missing_slide_and_empty_rules_fail(tmp_path):
 
 
 def test_format_validation_supports_pptx(tmp_path):
-    from codepulse.document_validation import validate_file
+    from codepulse.documents.document_validation import validate_file
     path = tmp_path / 'deck.pptx'; make_deck(path)
     report = validate_file(path)
     assert report['status'] == 'structure_valid'

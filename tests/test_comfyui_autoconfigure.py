@@ -11,9 +11,9 @@ from PIL import Image
 from PySide6.QtTest import QTest
 import pytest
 
-from codepulse import comfyui_image as comfy
+from codepulse.media import comfyui_image as comfy
 from codepulse.desktop.settings import desktop_comfyui
-from codepulse.image_generation import ImageGenerationError, load_image_config, read_mapping, save_image_config, ImageGenerationConfig
+from codepulse.media.image_generation import ImageGenerationError, load_image_config, read_mapping, save_image_config, ImageGenerationConfig
 from codepulse.tool.generate_image import GenerateImage
 from test_comfyui_image import config, workflow, mock_server, completed  # noqa: F401
 from test_desktop_model_settings import qapp, window, open_models_page  # noqa: F401
@@ -159,8 +159,8 @@ def test_failed_reconnect_preserves_working_config_and_draft(qapp, window, workf
 
 @pytest.mark.parametrize("media", ["image", "video"])
 def test_reconnect_preserves_profile_defaults_without_reading_history(qapp, window, monkeypatch, media):
-    from codepulse.comfyui_presets import profile_settings
-    from codepulse.comfyui_video import load_video_config
+    from codepulse.media.comfyui_presets import profile_settings
+    from codepulse.media.comfyui_video import load_video_config
     from PySide6.QtCore import Qt
     _, page = open_models_page(window)
     card = page.video_settings if media == "video" else page.comfyui_settings

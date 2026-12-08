@@ -205,9 +205,9 @@ def test_first_click_lazyload_and_overview_dock_premount(window):
         assert sc._filter_installed is True
 
     # image_generation & comfyui_image keep httpx lazy on config/module access
-    assert "codepulse.image_generation" not in sys.modules or hasattr(sys.modules["codepulse.image_generation"], "image_config_path")
-    from codepulse import image_generation as ig
-    from codepulse import comfyui_image as ci
+    assert "codepulse.media.image_generation" not in sys.modules or hasattr(sys.modules["codepulse.media.image_generation"], "image_config_path")
+    from codepulse.media import image_generation as ig
+    from codepulse.media import comfyui_image as ci
     assert callable(ig.image_config_path)
     assert callable(ci.probe)
     assert ig.httpx is ci.httpx

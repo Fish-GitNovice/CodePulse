@@ -61,8 +61,8 @@ async def test_read_image_extreme_inputs(tmp_path: Path) -> None:
 
 def test_document_pdf_malformed_xobject_and_corrupt_files(tmp_path: Path, monkeypatch) -> None:
     from pypdf.generic import DecodedStreamObject
-    from codepulse import document_text
-    from codepulse.document_validation import validate_file
+    from codepulse.documents import document_text
+    from codepulse.documents.document_validation import validate_file
 
     # 1c. PDF with valid readable text AND malformed /XObject ([NullObject] or {/Im0: NullObject})
     # must still extract the readable text instead of crashing on /XObject traversal.
@@ -88,9 +88,9 @@ def test_document_pdf_malformed_xobject_and_corrupt_files(tmp_path: Path, monkey
     with malformed_pdf.open("wb") as handle:
         writer.write(handle)
 
-    monkeypatch.setattr("codepulse.pdf_probe.probe_pdf", lambda p: {"status": "ok", "pages": 1, "encrypted": False})
-    monkeypatch.setattr("codepulse.document_images.render_pdf_page", lambda p, i, c=None: Image.new("RGB", (10, 10), "white"))
-    monkeypatch.setattr("codepulse.document_images.recognize_image", lambda img, c=None: "")
+    monkeypatch.setattr("codepulse.documents.pdf_probe.probe_pdf", lambda p: {"status": "ok", "pages": 1, "encrypted": False})
+    monkeypatch.setattr("codepulse.documents.document_images.render_pdf_page", lambda p, i, c=None: Image.new("RGB", (10, 10), "white"))
+    monkeypatch.setattr("codepulse.documents.document_images.recognize_image", lambda img, c=None: "")
 
     doc1 = document_text.read_document(malformed_pdf)
     assert "Hello CodePulse PDF" in doc1.text
@@ -151,8 +151,8 @@ async def test_read_document_image_rgba_embedded_and_errors(tmp_path: Path) -> N
 
 def test_spreadsheet_extreme_dimensions_and_formulas(tmp_path: Path) -> None:
     from openpyxl import Workbook
-    from codepulse.document_validation import validate_file
-    from codepulse.document_text import read_document
+    from codepulse.documents.document_validation import validate_file
+    from codepulse.documents.document_text import read_document
 
     wb = Workbook()
     ws = wb.active

@@ -8,7 +8,7 @@ import pytest
 
 from codepulse.agent import Agent, PlanMode
 from codepulse.conversation import Conversation
-from codepulse.document_text import DocumentText
+from codepulse.documents.document_text import DocumentText
 from codepulse.llm import ImageBlock, StreamEnd, TextDelta, ToolCallComplete
 from codepulse.llm.serialization import build_chat_completion_messages
 from codepulse.permission import PermissionEngine

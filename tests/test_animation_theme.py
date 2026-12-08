@@ -234,7 +234,7 @@ def test_navigation_corner_cutout_matches_the_adjacent_header(window, monkeypatc
     monkeypatch.setattr(window, '_paint_background_image',
                         lambda painter, **_kwargs: painter.fillRect(window.rect(), QColor('#345078')))
     sidebar = window.navigation_sidebar
-    for width in (236, 344):
+    for width in (258, 344):
         sidebar.setFixedWidth(width)
         settle(window)
         image = window.grab().toImage()
