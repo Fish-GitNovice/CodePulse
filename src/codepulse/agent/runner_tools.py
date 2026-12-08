@@ -1,11 +1,14 @@
 """Tool discovery, permission resolution, and execution mixin for :class:`codepulse.agent.runner.Agent`."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import inspect
+import json
 import logging
 import math
 import time
+import tomllib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -46,6 +49,52 @@ if TYPE_CHECKING:  # pragma: no cover
     from .steering import SteeringInbox
     from .tool_loading import ToolLoading
     from .types import ApprovalUpgrader
+
+
+MAX_SYNTAX_CHECK_BYTES = 2 * 1024 * 1024
+
+
+def _syntax_check_note(path: Path, raw: bytes) -> str:
+    """Run a fast in-memory syntax check for common structured/source formats."""
+    if len(raw) > MAX_SYNTAX_CHECK_BYTES:
+        return ''
+    suffix = path.suffix.lower()
+    if suffix not in {'.py', '.pyi', '.json', '.toml', '.yaml', '.yml'}:
+        return ''
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return ''
+    if suffix in {'.py', '.pyi'}:
+        try:
+            ast.parse(text, filename=str(path))
+        except SyntaxError as exc:
+            loc = f'第 {exc.lineno} 行' if exc.lineno else '语法异常'
+            return f'语法检查提示（{loc}）：{exc.msg}'
+    elif suffix == '.json':
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as exc:
+            return f'语法检查提示（第 {exc.lineno} 行第 {exc.colno} 列）：{exc.msg}'
+    elif suffix == '.toml':
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            return f'语法检查提示：{exc}'
+    elif suffix in {'.yaml', '.yml'}:
+        try:
+            import yaml
+        except ImportError:
+            return ''
+        try:
+            yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, 'problem_mark', None)
+            if mark is not None:
+                detail = getattr(exc, 'problem', None) or str(exc)
+                return f'语法检查提示（第 {mark.line + 1} 行第 {mark.column + 1} 列）：{detail}'
+            return f'语法检查提示：{exc}'
+    return ''
 
 
 class _AgentToolsMixin:
@@ -106,18 +155,21 @@ class _AgentToolsMixin:
         return collect_outside_grants(self.permission_engine, tool_name, arguments)
 
     def _active_skill_block(self, *, frontend: bool = False, exposed: Collection[str] = (),
-                            graphics: bool = False, game: bool = False) -> str:
+                            graphics: bool = False, game: bool = False,
+                            documents: bool = False, spreadsheets: bool = False) -> str:
         entries: Sequence[Any] = []
         if self.active_skills is not None:
             entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
                        else self.active_skills.snapshot())
         # Include the design guide from the very first website request. Keep
         # it turn-local so a later unrelated question does not inherit it.
-        # 2D/网页游戏自动挂 game-2d；3D 场景额外挂 graphics。
+        # 2D/网页游戏自动挂 game-2d；3D 场景额外挂 graphics；文档/表格任务按文件形态自动挂。
         wanted = (
             ([('frontend', 'frontend')] if frontend else [])
             + ([('game-2d', 'game-2d')] if game else [])
             + ([('graphics', 'graphics')] if graphics else [])
+            + ([('documents', 'documents')] if documents else [])
+            + ([('spreadsheets', 'spreadsheets')] if spreadsheets else [])
         )
         if wanted and 'load_skill' in exposed:
             loader = self.registry.get('load_skill')
@@ -481,11 +533,13 @@ class _AgentToolsMixin:
                     else:
                         passed = _present(call.arguments['new_string'])
                         detail = '落盘内容包含目标替换文本'
+                syntax_note = _syntax_check_note(path, content) if passed else ''
                 return {'status': 'passed' if passed else 'failed', 'path': str(path),
                         'sha256': hashlib.sha256(content).hexdigest(), 'scope': 'written_content',
-                        'detail': detail}
+                        'detail': detail, 'syntax_note': syntax_note}
             try:
                 verification = await asyncio.to_thread(check_write)
+                syntax_note = verification.pop('syntax_note', '')
                 result.verification = verification
                 if verification['status'] == 'failed':
                     result.is_error, result.code = True, 'verification_failed'
@@ -495,6 +549,8 @@ class _AgentToolsMixin:
                         else '落盘内容包含目标替换文本'
                     )
                     result.content += f'\n程序已读回核验：{detail}。这不代表内容正确性、排版或功能测试已通过。'
+                    if syntax_note:
+                        result.content += f'\n⚠ {syntax_note}；请顺手修复后再继续。'
                     # A verified local file edit alters the workspace state, so
                     # re-running a previously failing test/command is a fresh check.
                     self._uncertain_calls.difference_update(self._nonzero_exit_runs)

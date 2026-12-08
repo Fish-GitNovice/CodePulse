@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncGenerator, Callable, Collection, Sequence
 from contextlib import aclosing
@@ -27,6 +28,7 @@ from ..llm.output import OutputContract, infer_output_contract
 from ..llm.serialization import sanitize_request_messages
 from ..prompt import gather_environment, render_capabilities, system_reminder
 from ..prompt.projection import is_builtin_system_prompt, project_system_prompt, render_tool_guidance
+from ..secret_guard import redact
 from ..tool import Result
 from ..toolnames import BUILTIN_TOOL_NAMES
 from .events import ToolEvent, ToolPhase
@@ -57,6 +59,37 @@ if TYPE_CHECKING:  # pragma: no cover
     from .spec_check import Constraint
     from .steering import SteeringInbox
     from .tool_loading import ToolLoading
+
+
+_DOC_SKILL_SIGNAL_RE = re.compile(
+    r'(?:[\w./\\\-\u4e00-\u9fff]|^)\.(?:docx|pdf|pptx|ppt)\b'
+    r'|word\s*文档|演示文稿|幻灯片',
+    re.I,
+)
+_SHEET_SKILL_SIGNAL_RE = re.compile(
+    r'(?:[\w./\\\-\u4e00-\u9fff]|^)\.(?:xlsx|xlsm|xls|csv|tsv)\b'
+    r'|电子表格|工作表|\bexcel\b',
+    re.I,
+)
+
+
+def _turn_document_skill_flags(conv: Conversation) -> tuple[bool, bool]:
+    """Detect whether the active turn operates on Office/PDF documents or spreadsheets."""
+    texts: list[str] = []
+    for message in reversed(conv.history):
+        if message.role == 'assistant':
+            for call in message.tool_uses:
+                if call.name in {'read', 'write', 'edit', 'validate_file', 'read_document_image'}:
+                    path_val = (call.input or {}).get('path')
+                    if isinstance(path_val, str) and path_val:
+                        texts.append(path_val)
+            continue
+        if message.role == 'user' and not message.tool_results:
+            if message.content:
+                texts.append(message.content)
+            break
+    joined = '\n'.join(texts)
+    return bool(_DOC_SKILL_SIGNAL_RE.search(joined)), bool(_SHEET_SKILL_SIGNAL_RE.search(joined))
 
 
 class _AgentPhasesMixin:
@@ -120,6 +153,8 @@ class _AgentPhasesMixin:
             exposed: Collection[str] = (),
             graphics: bool = False,
             game: bool = False,
+            documents: bool = False,
+            spreadsheets: bool = False,
         ) -> str: ...
         def _project_steering_input(self, messages: list[Message]) -> list[Message]: ...
         async def _consume_steering(self, conv: Conversation, *, injected: bool = False) -> list[Event]: ...
@@ -577,6 +612,7 @@ class _AgentPhasesMixin:
     ) -> list[Event]:
         assert self._trace is not None
         self._trace.write('error', error_type=type(exc).__name__)
+        safe_error = redact(str(exc))[0]
         emitted: list[Event] = []
         failed_response = active_response
         if failed_response is not None and not response_saved and turn_contract is None:
@@ -590,23 +626,23 @@ class _AgentPhasesMixin:
             call_ids = [call.tool_id for call in failed_response.calls]
             if failed_response.calls and (any(not call_id for call_id in call_ids) or len(call_ids) != len(set(call_ids))):
                 failed_response = replace(failed_response, calls=[])
-            self._save(conv, failed_response, turn_status='failed', turn_error=str(exc))
+            self._save(conv, failed_response, turn_status='failed', turn_error=safe_error)
             if failed_response.calls:
                 conv.add_tool_results([
-                    ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
+                    ToolResultBlock(call.tool_id, Result(safe_error, True, "agent_error").to_content(), True)
                     for call in failed_response.calls
                 ])
         elif pending_calls and (not conv.history or conv.history[-1].role == "assistant"):
             done_ids = {result.tool_use_id for result in completed_results}
             available = {result.tool_use_id: result for result in completed_results + [
-                ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
+                ToolResultBlock(call.tool_id, Result(safe_error, True, "agent_error").to_content(), True)
                 for call in pending_calls if call.tool_id not in done_ids
             ]}
             conv.add_tool_results([available[call.tool_id] for call in pending_calls])
         if not conv.history or conv.history[-1].role == "user":
-            conv.add_assistant(ERROR_NOTICE, turn_status='failed', turn_error=str(exc))
-        elif conv.history[-1].turn_status != 'failed' or conv.history[-1].turn_error != str(exc):
-            await asyncio.to_thread(conv.patch_message, -1, turn_status='failed', turn_error=str(exc))
+            conv.add_assistant(ERROR_NOTICE, turn_status='failed', turn_error=safe_error)
+        elif conv.history[-1].turn_status != 'failed' or conv.history[-1].turn_error != safe_error:
+            await asyncio.to_thread(conv.patch_message, -1, turn_status='failed', turn_error=safe_error)
         return emitted
 
     async def _finalize_turn_epilogue(
@@ -852,10 +888,13 @@ class _AgentPhasesMixin:
                 self, '_turn_ui_guides',
                 (completion.ui.active, completion.ui.graphics, completion.ui.game),
             )
+            need_documents, need_spreadsheets = _turn_document_skill_flags(conv)
             active_block = self._active_skill_block(
                 frontend=base_frontend or (completion.ui.changed and completion.ui.active),
                 graphics=base_graphics or (completion.ui.changed and completion.ui.graphics),
                 game=base_game or (completion.ui.changed and completion.ui.game),
+                documents=need_documents,
+                spreadsheets=need_spreadsheets,
                 exposed=exposed,
             )
             visual = completion.ui.visual_status()

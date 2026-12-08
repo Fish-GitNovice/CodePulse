@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -57,8 +58,20 @@ _REQUIRE_CN = re.compile(
     r'(?:必须|务必|一定要|需要|确保|须)(?:包含|含有|包括|写明|列出|注明|标注|保留|带上|出现)')
 _REQUIRE_EN = re.compile(r'\bmust\s+(?:include|contain|mention|keep|have)\b', re.I)
 
+_FILE_REDIRECT = re.compile(
+    r'(?:(?:输出|目标|结果|交付|成品)文件|文件名)\s*(?:改|换)(?:成|为|到)'
+    r'|(?:改|重)(?:保存|存储|输出|写|命名)(?:为|到|成|进)'
+    r'|\b(?:change|switch|rename)\s+(?:the\s+)?(?:output\s+file|filename|target\s+file|file\s+name)\s+to\b',
+    re.I,
+)
 _FILE_WORDS = re.compile(
-    r'(?:保存为|另存为|存为|输出为|输出到|输出|写到|写入|文件名(?:为|是|叫)|命名(?:为|成)|生成)\s*'
+    r'(?:保存(?:为|到)?|另存为|存(?:为|入|到)|输出(?:为|到|至)?|写(?:到|入|进)(?:到)?|落盘(?:到|为|至)?'
+    r'|(?:(?:输出|目标|结果|交付|成品)文件|文件名)\s*(?:改|换)(?:成|为|到)'
+    r'|(?:改|重)(?:保存|存储|输出|写|命名)(?:为|到|成|进)'
+    r'|文件名(?:为|是|叫)|命名(?:为|成)|生成'
+    r'|\b(?:write|save|output|store)\s+(?:to|into|as|in)'
+    r'|\b(?:change|switch|rename)\s+(?:the\s+)?(?:output\s+file|filename|target\s+file|file\s+name)\s+to)\s*'
+    r'(?:(?:当前|工作区|项目|根|目标|输出)?目录(?:下|里)?(?:的)?\s*)?'
     r'[`「“"]?([\w\-.\\/\u4e00-\u9fff]{1,80}?\.(?:md|txt|docx|xlsx|pptx|csv|json|ya?ml|toml|html?|py|sql))',
     re.I)
 _NEGATION_BEFORE = re.compile(
@@ -505,4 +518,39 @@ def checklist_reminder(constraints: list[Constraint]) -> str:
               '不要把核对结论写成表格或清单，正文照常交付。')
 
 
-__all__ = ['Constraint', 'audit', 'checklist_reminder', 'extract_constraints', 'snapshot_workspace_files']
+def extract_turn_constraints(goal: str, updates: Sequence[str] = (), *, limit: int = MAX_CONSTRAINTS) -> list[Constraint]:
+    """合并首轮目标与插话更新的限制，插话改换目标文件时淘汰被取代的旧文件要求。"""
+    items = list(extract_constraints(goal, limit=limit))
+    for update in updates:
+        if not update:
+            continue
+        incoming = extract_constraints(update, limit=limit)
+        kept: list[Constraint] = []
+        replace_files = any(item.kind == 'file' for item in incoming) and bool(_FILE_REDIRECT.search(update))
+        for existing in items:
+            if existing.kind == 'file':
+                if replace_files:
+                    continue
+                if existing.path and re.search(
+                    rf'(?:不要|不用|别|取消|放弃|不保存|不写|instead\s+of|drop|skip|without)\s*[^\n。；;]*?{re.escape(existing.path)}',
+                    update, re.I,
+                ):
+                    continue
+            kept.append(existing)
+        seen = set(kept)
+        for item in incoming:
+            if item not in seen and len(kept) < limit:
+                seen.add(item)
+                kept.append(item)
+        items = kept[:limit]
+    return items
+
+
+__all__ = [
+    'Constraint',
+    'audit',
+    'checklist_reminder',
+    'extract_constraints',
+    'extract_turn_constraints',
+    'snapshot_workspace_files',
+]

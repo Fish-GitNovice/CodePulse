@@ -71,7 +71,7 @@ from .budget import TurnBudget, TurnLimits
 from .tool_loading import DISCOVERY_NAME, ToolLoading
 from .repair_guard import RepairGuard
 from .plan import PlanDoc, PlanStore
-from .spec_check import audit as audit_spec, checklist_reminder, extract_constraints, snapshot_workspace_files
+from .spec_check import audit as audit_spec, checklist_reminder, extract_turn_constraints, snapshot_workspace_files
 from ..skills import ActiveSkills
 from .steering import SteeringInbox, SteerResult, wrap_steering_content
 from ..request_trace import TurnTrace
@@ -521,8 +521,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         只在交付点调用（不逐轮调用）：抽取本身很便宜，但约束一旦进了每轮请求
         就会变成又一段固定开销，与上下文预算的目标冲突。
         """
-        texts = [self._task_goal, *self._task_updates]
-        return extract_constraints('\n'.join(text for text in texts if text))
+        return extract_turn_constraints(self._task_goal, self._task_updates)
 
     def _spec_audit(self, answer: str, artifacts: list[str]) -> list[str]:
         constraints = self._spec_constraints()
