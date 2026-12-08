@@ -68,7 +68,7 @@ def composer_outline() -> QColor:
     return COMPOSER_OUTLINE_DARK if theme.is_dark() else COMPOSER_OUTLINE_LIGHT
 
 
-def _composer_outline_brush(rect: QRectF) -> QColor | QLinearGradient:
+def composer_outline_brush(rect: QRectF) -> QColor | QLinearGradient:
     """composer 1px 轮廓画刷：深色档保持四边均匀的纯中性灰，浅色档保留柔和微光。"""
     if theme.is_dark():
         return COMPOSER_OUTLINE_DARK
@@ -179,7 +179,7 @@ class LiquidPanel(QFrame):
         ring.addRoundedRect(outer, r, r)
         if inner.width() > 0 and inner.height() > 0:
             ring.addRoundedRect(inner, r_inner, r_inner)
-        brush = theme.token_color("focus") if drop_active else _composer_outline_brush(outer)
+        brush = theme.token_color("focus") if drop_active else composer_outline_brush(outer)
         painter.fillPath(ring, brush)
 
     def paint_composer_glow(self, painter, bounds):

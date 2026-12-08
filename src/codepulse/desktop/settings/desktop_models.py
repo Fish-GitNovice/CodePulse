@@ -656,6 +656,8 @@ class ModelsPage:
             self._add_row.hide()
         self._editor = panel.editor
         self._editor_dialog = panel
+        from codepulse.desktop.settings.desktop_settings_style import finish_surface
+        finish_surface(panel)
         panel.open()
         self._reveal(panel)
 

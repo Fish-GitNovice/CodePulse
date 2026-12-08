@@ -118,6 +118,9 @@ class CenteredSettingsPage(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 始终保留一致的纵向滚动条槽位，避免在无滚动条页（如「个人资料」「模型」）
+        # 与有滚动条页（如「通用设置」「工具」）之间切换时视口宽度变化导致内容区左右跳动。
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         canvas = QWidget()
         canvas.setObjectName("settingsScrollCanvas")
         self.canvas_layout = QVBoxLayout(canvas)
@@ -142,6 +145,8 @@ class CenteredSettingsPage(QScrollArea):
         # 会跟着内容跑。viewport 的子控件不随滚动位移。
         self._edge_fade = ScrollEdgeFade(self.viewport())
         bar = self.verticalScrollBar()
+        bar.setEnabled(False)
+        bar.rangeChanged.connect(lambda low, high, b=bar: b.setEnabled(high > low))
         bar.valueChanged.connect(self._sync_edge_fade)
         bar.rangeChanged.connect(self._sync_edge_fade)
         from codepulse.desktop.chat.desktop_chat_scroll import SmoothWheelScroll

@@ -210,8 +210,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'sheet_alt': '#19191b',
           'field': '#1a1a1c',
           'artifact_bg': '#19191b',
-          'artifact_border': '#29292d',
-          'artifact_border_hover': '#34343a',
+          'artifact_border': '#303035',
+          'artifact_border_hover': '#3d3d42',
           'artifact_pill_bg': '#27272b',
           'artifact_pill_hover': '#343439',
           'shell_bg': '#202022',
@@ -239,22 +239,21 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'switch_on': '#34c759',
           'switch_off': '#303032',
           'switch_knob': '#ffffff',
-          'border': '#2a2a2c',
-          # 卡片外轮廓：比卡面亮 16 个灰阶（原来压 #2c2c2e 时是 #3a3a3c，
-          # 卡面压深后跟着平移，轮廓的视觉分量不变）。
-          'border_strong': '#303032',
+          'border': '#323235',
+          # 卡片与按钮外轮廓：与浅色档保持同一视觉权重，统一强于 `border` 且弱于 `window_frame`。
+          'border_strong': '#3c3c3f',
           # 窗口最外那一圈 1px 描边（`WindowBorder`）。和 `border_strong` 同值
           # 的旧值（#3a3a3c / 58）压在 #1f1f1f 侧栏上只差 27 个灰阶，在 1px 细
           # 线上偏暗读不出来；2026-11-21 对齐参考窗口（Windows 11 原生 1px 边缘线）
           # 取中性灰 #464648（70，比 #141414 亮 50、比 #1f1f1f 亮 39），既能在四边
           # 均匀读出细线，又不越过 70 的亮条上限。
           'window_frame': '#464648',
-          # 分组线要**比卡面亮**才看得见：卡面 #202022 上取 #333337，差 19 个灰阶，
+          # 分组线要**比卡面亮**才看得见：卡面 #1b1b1c 上取 #36363a，
           # 一条 1px 细线刚好读成"这儿断开了"，再亮就会变成一道实线边框。
-          'divider': '#333337',
+          'divider': '#36363a',
           'hairline': '#19191b',
-          'line': '#2a2a2c',
-          'line_strong': '#38383a',
+          'line': '#323235',
+          'line_strong': '#3c3c3f',
           'live': '#3ddc84',
           'running': '#2fd4ae',
           'danger_ink': '#f87171',

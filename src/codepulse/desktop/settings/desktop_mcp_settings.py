@@ -64,9 +64,7 @@ def _action_button(text, callback, object_name, *, danger=False):
         # 「移除」是这个详情区里唯一的破坏性动作：红字 + 悬停淡红底，
         # 和旁边的「信任此服务」一眼分得开。
         button.setProperty("dangerAction", True)
-        theme.style_widget(button,
-            'QPushButton[dangerAction="true"] { color:@danger_ink; }'
-            'QPushButton[dangerAction="true"]:hover { background:@danger_soft; border-color:@danger; }')
+        theme.style_widget(button, 'QPushButton[dangerAction="true"] { color:@danger_ink; }')
     return button
 
 

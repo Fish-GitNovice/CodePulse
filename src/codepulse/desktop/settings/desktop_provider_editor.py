@@ -1389,6 +1389,8 @@ class ProviderEditor:
         outer.addWidget(detail)
         more.toggled.connect(lambda checked, box=detail, button=more, name=model:
                              self._toggle_model_detail(checked, box, button, name))
+        from codepulse.desktop.settings.desktop_settings_style import bind_crisp_surfaces
+        bind_crisp_surfaces(row)
         return row
 
     # ── 每个模型的容量 ────────────────────────────────────
