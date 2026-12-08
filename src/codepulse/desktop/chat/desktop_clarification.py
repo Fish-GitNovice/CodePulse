@@ -14,18 +14,25 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation
-from PySide6.QtGui import QColor, QFontMetrics, QKeyEvent, QKeySequence, QPainter, QPalette, QPen, QShortcut
+import math
+
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import (
+    QColor, QFontMetrics, QFontMetricsF, QGuiApplication, QImage, QKeyEvent, QKeySequence,
+    QPainter, QPalette, QPen, QShortcut, QTextCursor,
+)
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from codepulse.agent.contracts import Clarification, pending_choice
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, ui_px, visual_centre_shift
 from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.font_catalog import UI_FONT_STACK_CSS
+from codepulse.glass.chrome import PromptEdit
+from codepulse.glass.controls import composer_outline_brush
 
 
 # 卡片下沿与输入卡上沿的间距（设计像素）。参考工具授权卡：留一点缝，
@@ -134,7 +141,7 @@ QLabel { background:transparent; border:none; color:@ink; font-size:13px; }
 QLabel#clarificationPager { color:@muted; font-size:11px; font-weight:500; }
 QLabel#clarificationHint { color:@faint; font-size:11px; }
 QLabel#clarificationQuestion { color:@ink; font-size:14px; font-weight:500; }
-QLineEdit#clarificationOtherInput { color:@ink; background:transparent;
+QPlainTextEdit#clarificationOtherInput { color:@ink; background:transparent;
     border:none; padding:0; font-size:13px; }
 QPushButton#clarificationSkip { color:@muted; background:transparent;
     border:1px solid @line; border-radius:7px; padding:0 11px 2px 11px; min-height:26px; font-size:12px; font-weight:500; }
@@ -251,13 +258,19 @@ def show_question(window):
 
 
 class _ClarificationSurface(QFrame):
-    """Floating composer-anchored card frame painted with crisp 1px neutral outer borders."""
+    """Floating composer-anchored card frame matching the composer surface and outline."""
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             radius = ui_px(12)
-            if not theme.paint_animation_surface(self, painter, self.rect(), radius):
-                theme.paint_surface(painter, self.rect(), radius, fill='wash', border='line_strong')
+            if not theme.paint_animation_surface(self, painter, self.rect(), radius, backdrop=True):
+                theme.paint_surface(
+                    painter,
+                    self.rect(),
+                    radius,
+                    fill='sheet',
+                    border=composer_outline_brush(QRectF(self.rect())),
+                )
 
 
 class _HoverButton(QPushButton):
@@ -371,6 +384,161 @@ def _split_recommended_tag(label: str) -> tuple[str, str]:
     return text, ''
 
 
+_TAG_PILL_CACHE: dict[tuple, tuple[int, int, float, float]] = {}
+
+
+def _ink_bounds_2d(image: QImage, threshold: int = 48) -> tuple[int, int, int, int] | None:
+    width = image.width()
+    height = image.height()
+    if width <= 0 or height <= 0:
+        return None
+    min_x, min_y = width, height
+    max_x, max_y = -1, -1
+    for y in range(height):
+        for x in range(width):
+            if image.pixelColor(x, y).alpha() > threshold:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < min_x:
+        return None
+    return min_x, min_y, max_x, max_y
+
+
+def _measure_tag_pill(font, text: str, dpr: float, pad_x: int, pad_y: int) -> tuple[int, int, float, float]:
+    """Measure physical pill dimensions and draw offset so visible ink has symmetric padding."""
+    scale = dpr if dpr > 0 else 1.0
+    key = (font.key(), text, round(scale, 2), pad_x, pad_y)
+    cached = _TAG_PILL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    pad_x_phys = max(2, round(pad_x * scale))
+    pad_y_phys = max(2, round(pad_y * scale))
+    if QGuiApplication.instance() is not None:
+        ox_phys = round(20 * scale)
+        oy_phys = round(25 * scale)
+        probe_w = max(48, round(120 * scale))
+        probe_h = max(24, round(50 * scale))
+        image = QImage(probe_w, probe_h, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        with QPainter(image) as probe:
+            probe.scale(scale, scale)
+            probe.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            probe.setFont(font)
+            probe.setPen(QColor(255, 255, 255))
+            probe.drawText(QPointF(ox_phys / scale, oy_phys / scale), text)
+        bounds = _ink_bounds_2d(image, 48)
+        if bounds is not None:
+            ink_w = bounds[2] - bounds[0] + 1
+            ink_h = bounds[3] - bounds[1] + 1
+            pill_w_phys = ink_w + 2 * pad_x_phys
+            pill_h_phys = ink_h + 2 * pad_y_phys
+            draw_x_rel = (pad_x_phys - (bounds[0] - ox_phys)) / scale
+            draw_y_rel = (pad_y_phys - (bounds[1] - oy_phys)) / scale
+            result = (pill_w_phys, pill_h_phys, draw_x_rel, draw_y_rel)
+            if len(_TAG_PILL_CACHE) > 64:
+                _TAG_PILL_CACHE.clear()
+            _TAG_PILL_CACHE[key] = result
+            return result
+
+    fm = QFontMetricsF(font)
+    tight = fm.tightBoundingRect(text)
+    pill_w_phys = max(1, round((tight.width() + 2 * pad_x) * scale))
+    pill_h_phys = max(1, round((tight.height() + 2 * pad_y) * scale))
+    draw_x_rel = (pill_w_phys / scale) / 2.0 - tight.center().x()
+    draw_y_rel = (pill_h_phys / scale) / 2.0 - tight.center().y()
+    result = (pill_w_phys, pill_h_phys, draw_x_rel, draw_y_rel)
+    _TAG_PILL_CACHE[key] = result
+    return result
+
+
+class _InlinePromptEdit(PromptEdit):
+    """Single-line inline editor reusing PromptEdit's CaretLayer style and text spacing."""
+
+    returnPressed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(16777215)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setAcceptDrops(False)
+        self.viewport().setAcceptDrops(False)
+        self.setTabChangesFocus(True)
+
+    def _set_app_filter(self, active: bool):
+        return
+
+    def target_height(self):
+        return self.height()
+
+    def _update_height(self):
+        self._sync_content_inset()
+
+    def _sync_content_inset(self) -> None:
+        available = self.viewport().height() + self._content_inset
+        if available <= 0:
+            return
+        content = self._content_height(available + 1)
+        inset = max(0, (available - content) // 2 - ui_px(1))
+        if inset == self._content_inset:
+            return
+        self._content_inset = inset
+        self.setViewportMargins(0, inset, 0, 0)
+        if self.hasFocus():
+            self.ensureCursorVisible()
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, value: str) -> None:
+        clean = ' '.join(str(value or '').splitlines())
+        if clean != self.toPlainText():
+            self.setPlainText(clean)
+            cursor = self.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self.setTextCursor(cursor)
+
+    def cursorPosition(self) -> int:
+        return self.textCursor().position()
+
+    def setCursorPosition(self, pos: int) -> None:
+        cursor = self.textCursor()
+        cursor.setPosition(max(0, min(int(pos), len(self.toPlainText()))))
+        self.setTextCursor(cursor)
+
+    def hasSelectedText(self) -> bool:
+        return self.textCursor().hasSelection()
+
+    def insertFromMimeData(self, source):
+        if source.hasText():
+            clean = ' '.join(source.text().splitlines())
+            if clean:
+                self.insertPlainText(clean)
+            return
+        super().insertFromMimeData(source)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            self.returnPressed.emit()
+            self._restart_caret()
+            return
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            QPlainTextEdit.keyPressEvent(self, event)
+            self._restart_caret()
+            return
+        super().keyPressEvent(event)
+
+
 class ClarificationOptionButton(_HoverButton):
     """Compact monochrome option row with pill numeral, optional 推荐 badge, and inline editor."""
 
@@ -380,7 +548,7 @@ class ClarificationOptionButton(_HoverButton):
         self._label = str(label)
         self._display_label, self._tag = _split_recommended_tag(self._label)
         self._subdued = subdued
-        self._inline_editor: QLineEdit | None = None
+        self._inline_editor: _InlinePromptEdit | None = None
         self.setProperty('questionOption', True)
         self.setCheckable(True)
         self.setFont(ui_font(13, 400))
@@ -388,7 +556,7 @@ class ClarificationOptionButton(_HoverButton):
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
 
-    def attach_inline_editor(self, editor: QLineEdit):
+    def attach_inline_editor(self, editor: _InlinePromptEdit):
         """Host ``editor`` directly inside this option row's text region."""
         self._inline_editor = editor
         editor.setParent(self)
@@ -398,13 +566,15 @@ class ClarificationOptionButton(_HoverButton):
     def _layout_inline_editor(self):
         if self._inline_editor is None:
             return
-        left = ui_px(12) + ui_px(14) + ui_px(10)
+        # Offset left by documentMargin (4px) so placeholder/text aligns with option labels
+        # while giving the 1px CaretLayer clean breathing space before the first glyph.
+        left = ui_px(12) + ui_px(14) + ui_px(10) - ui_px(4)
         right = ui_px(12)
         self._inline_editor.setGeometry(
             int(left),
-            ui_px(1),
+            0,
             max(40, int(self.width() - left - right)),
-            max(18, self.height() - ui_px(2)),
+            max(18, self.height()),
         )
 
     def resizeEvent(self, event):
@@ -412,7 +582,11 @@ class ClarificationOptionButton(_HoverButton):
         self._layout_inline_editor()
 
     def _tag_reserve(self) -> int:
-        return ui_px(42) if self._tag else 0
+        if not self._tag:
+            return 0
+        dpr = self.devicePixelRatioF() or 1.0
+        pw_phys, _, _, _ = _measure_tag_pill(ui_font(10, 500), self._tag, dpr, ui_px(6), ui_px(4))
+        return max(ui_px(42), math.ceil(pw_phys / dpr) + ui_px(8))
 
     def _text_width(self, total_width: int) -> int:
         # Left pad (12) + radio (14) + gap (10) + right pad (12) + optional tag pill reserve.
@@ -422,7 +596,7 @@ class ClarificationOptionButton(_HoverButton):
         return True
 
     def heightForWidth(self, width: int) -> int:
-        metrics = QFontMetrics(self.font())
+        metrics = QFontMetrics(ui_font(13, 500))
         rect = metrics.boundingRect(
             0, 0, self._text_width(width), 1000,
             Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
@@ -491,49 +665,61 @@ class ClarificationOptionButton(_HoverButton):
                 text_left = rx + ring + ui_px(10)
                 text_right = self.width() - ui_px(12) - self._tag_reserve()
                 avail_w = max(20, int(text_right - text_left))
-                text_rect = QRect(
-                    int(text_left),
-                    ui_px(3),
-                    avail_w,
-                    max(18, self.height() - ui_px(6)),
-                )
                 label_font = ui_font(13, 500 if checked else 400)
                 painter.setFont(label_font)
                 text_token = 'ink' if (checked or hovered or not self._subdued) else 'ink_soft'
                 painter.setPen(theme.token_color(text_token))
-                painter.drawText(
-                    text_rect,
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
-                    self._display_label,
-                )
+                fm = QFontMetricsF(label_font)
+                single_line = ('\n' not in self._display_label) and (fm.horizontalAdvance(self._display_label) <= avail_w + 1.0)
+                if single_line:
+                    draw_text_centred(
+                        painter,
+                        QRectF(text_left, 0.0, float(avail_w), float(self.height())),
+                        self._display_label,
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    )
+                else:
+                    text_rect = QRectF(
+                        text_left,
+                        float(ui_px(3)),
+                        float(avail_w),
+                        float(max(18, self.height() - ui_px(6))),
+                    )
+                    painter.save()
+                    painter.translate(0.0, -visual_centre_shift(label_font))
+                    painter.drawText(
+                        text_rect,
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+                        self._display_label,
+                    )
+                    painter.restore()
 
                 if self._tag:
-                    fm = QFontMetrics(label_font)
+                    dpr = painter.device().devicePixelRatioF() or 1.0
                     tag_font = ui_font(10, 500)
-                    tag_fm = QFontMetrics(tag_font)
-                    tight = tag_fm.tightBoundingRect(self._tag)
-                    tag_w = round(tight.width()) + ui_px(12)
-                    tag_h = ui_px(18)
+                    pw_phys, ph_phys, draw_x_rel, draw_y_rel = _measure_tag_pill(
+                        tag_font, self._tag, dpr, ui_px(6), ui_px(4),
+                    )
+                    tag_w = pw_phys / dpr
                     text_w = fm.horizontalAdvance(self._display_label)
-                    if text_w + ui_px(8) + tag_w <= self.width() - text_left - ui_px(12):
-                        tag_x = round(text_left + text_w + ui_px(8))
+                    if single_line and text_w + ui_px(8) + tag_w <= self.width() - text_left - ui_px(12):
+                        raw_x = text_left + text_w + ui_px(8)
                     else:
-                        tag_x = self.width() - ui_px(12) - tag_w
-                    tag_y = round((self.height() - tag_h) / 2.0)
-                    tag_rect = QRect(int(tag_x), int(tag_y), int(tag_w), int(tag_h))
+                        raw_x = self.width() - ui_px(12) - tag_w
+                    tx_phys = round(raw_x * dpr)
+                    ty_phys = math.floor((round(self.height() * dpr) - ph_phys) / 2.0 + 0.5)
+                    tag_rect = QRectF(tx_phys / dpr, ty_phys / dpr, pw_phys / dpr, ph_phys / dpr)
                     theme.paint_surface(
                         painter, tag_rect, ui_px(5),
-                        fill='canvas' if checked else 'hover',
+                        fill='canvas' if (checked or hovered) else 'hover',
                         border=None,
                     )
                     painter.setFont(tag_font)
                     painter.setPen(theme.token_color('muted'))
-                    rect_center = QRectF(tag_rect).center()
-                    baseline = QPointF(
-                        rect_center.x() - tight.center().x(),
-                        rect_center.y() - tight.center().y(),
+                    painter.drawText(
+                        QPointF(tag_rect.left() + draw_x_rel, tag_rect.top() + draw_y_rel),
+                        self._tag,
                     )
-                    painter.drawText(baseline, self._tag)
 
 
 class ClarificationCard(QWidget):
@@ -612,7 +798,7 @@ class ClarificationCard(QWidget):
         self._options_layout.setContentsMargins(0, 0, 0, 0)
         self._options_layout.setSpacing(ui_px(2))
         layout.addLayout(self._options_layout)
-        self.other_input = QLineEdit(self.content)
+        self.other_input = _InlinePromptEdit(self.content)
         self.other_input.setObjectName('clarificationOtherInput')
         self.other_input.setFont(ui_font(13, 400))
         self.other_input.setPlaceholderText('输入其他或补充说明…')
@@ -880,9 +1066,11 @@ class ClarificationCard(QWidget):
             self.other.update()
         return super().eventFilter(watched, event)
 
-    def _on_other_text_changed(self, text):
+    def _on_other_text_changed(self, text=None):
         if self._restoring:
             return
+        if text is None:
+            text = self.other_input.text()
         if text.strip() and self.options.checkedId() < 0:
             self.other.setChecked(True)
         self.update_submit()
