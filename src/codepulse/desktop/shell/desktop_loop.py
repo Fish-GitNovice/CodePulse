@@ -59,6 +59,7 @@ from codepulse.desktop.shell.desktop_runtime import DesktopProvider, desktop_tra
 from codepulse.tool_catalog import BUILTIN_TOOLS
 from codepulse.llm import new_provider, summary_provider_for
 from codepulse.permission import PermissionEngine
+from codepulse.secret_guard import redact
 from codepulse.sessions import save_session
 from codepulse.tool import new_default_registry, with_cwd
 
@@ -800,10 +801,11 @@ class TurnRunner:
                     self.conversation.add_assistant(CANCELLED_NOTICE)
                 messages.put(events.Cancelled())
             except Exception as exc:
+                safe_error = redact(f"{type(exc).__name__}: {exc}")[0]
                 if self.conversation.history and self.conversation.history[-1].role == "user":
                     self.conversation.add_assistant(ERROR_NOTICE, turn_status='failed',
-                                                    turn_error=f'{type(exc).__name__}: {exc}')
-                messages.put(events.Failure(f"{type(exc).__name__}: {exc}"))
+                                                    turn_error=safe_error)
+                messages.put(events.Failure(safe_error))
             finally:
                 # 每一步独立兜底：任何一步抛异常都不能跳过后面的资源释放。
                 if pool is not None:
@@ -873,7 +875,7 @@ class TurnRunner:
             except asyncio.CancelledError:
                 messages.put(events.Cancelled())
             except Exception as exc:
-                detail = str(exc) or type(exc).__name__
+                detail = redact(str(exc) or type(exc).__name__)[0]
                 messages.put(events.ModelEvent(Event(compact=CompactEvent(
                     "manual", "failed", self.conversation.estimate_tokens(), error=detail))))
             finally:

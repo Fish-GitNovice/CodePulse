@@ -311,6 +311,18 @@ def _optional_int(item: dict[str, Any], key: str, index: int, *, minimum: int) -
     return value
 
 
+_AUTH_SCHEME_PREFIX = re.compile(r"^(?:bearer|basic|token)\s+", re.I)
+
+
+def _register_credential_value(key: str, value: str) -> None:
+    """Register literal or expanded credential values (stripping auth scheme prefixes)."""
+    if not (is_credential(key) or _SECRET_HEADER.search(key)):
+        return
+    stripped = _AUTH_SCHEME_PREFIX.sub("", value.strip(), count=1).strip()
+    register_secret(stripped)
+    register_secret(value)
+
+
 def _string_map(item: dict[str, Any], key: str, index: int) -> dict[str, str]:
     """解析字符串键值对字段（headers），值支持 ${ENV} 引用。"""
     raw = item.get(key)
@@ -320,7 +332,12 @@ def _string_map(item: dict[str, Any], key: str, index: int) -> dict[str, str]:
         isinstance(k, str) and isinstance(v, str) for k, v in raw.items()
     ):
         raise ConfigError(f"providers[{index}].{key} 必须是字符串键值对")
-    return {k: _expand_env_refs(v, f"providers[{index}].{key}.{k}") for k, v in raw.items()}
+    expanded: dict[str, str] = {}
+    for k, v in raw.items():
+        resolved = _expand_env_refs(v, f"providers[{index}].{key}.{k}")
+        _register_credential_value(k, resolved)
+        expanded[k] = resolved
+    return expanded
 
 
 def _reasoning_efforts(raw: object, index: int) -> tuple[str, ...]:
@@ -1301,7 +1318,10 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
             if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
                 print(f"[mcp] warning: skip server {name}: env must be a string map", file=sys.stderr)
                 continue
-            servers.append(MCPServerConfig(name, "stdio", command=command, args=tuple(args), env={k: _expand_mcp_value(v, name, "env") for k, v in env.items()}, enabled=enabled))
+            expanded_env = {k: _expand_mcp_value(v, name, "env") for k, v in env.items()}
+            for k, v in expanded_env.items():
+                _register_credential_value(k, v)
+            servers.append(MCPServerConfig(name, "stdio", command=command, args=tuple(args), env=expanded_env, enabled=enabled))
         else:
             url = raw.get("url")
             headers = raw.get("headers", {})
@@ -1311,5 +1331,8 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
             if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
                 print(f"[mcp] warning: skip server {name}: headers must be a string map", file=sys.stderr)
                 continue
-            servers.append(MCPServerConfig(name, "http", url=url, headers={k: _expand_mcp_value(v, name, "headers") for k, v in headers.items()}, enabled=enabled))
+            expanded_headers = {k: _expand_mcp_value(v, name, "headers") for k, v in headers.items()}
+            for k, v in expanded_headers.items():
+                _register_credential_value(k, v)
+            servers.append(MCPServerConfig(name, "http", url=url, headers=expanded_headers, enabled=enabled))
     return servers

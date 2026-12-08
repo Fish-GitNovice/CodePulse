@@ -1012,7 +1012,10 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 state.pending_calls, state.completed_results, state.turn_contract,
             ):
                 yield ev
-            await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=f"{type(exc).__name__}: {exc}")
+            from ..secret_guard import redact
+
+            safe_detail = redact(f"{type(exc).__name__}: {exc}")[0]
+            await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=safe_detail)
             yield Event(err=exc, outcome='failed')
         finally:
             await self._finalize_turn_epilogue(
