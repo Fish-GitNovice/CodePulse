@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import codecs
 import fnmatch
+import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator, Iterable
 from typing import Any
 from dataclasses import dataclass, field
@@ -31,6 +33,8 @@ MAX_SCAN_FILES = 10000
 MAX_PATH_LIST_BYTES = 4 * 1024 * 1024
 SCAN_SECONDS = 8.0
 MAX_SCAN_DIRECTORIES = 2048
+_RG_FILE_THRESHOLD = 500
+_MATCH_PATH_RE = re.compile(r'^((?:[A-Za-z]:)?[^:\n]+):\d+:')
 
 
 @dataclass
@@ -411,6 +415,190 @@ class Glob(BaseTool):
         return budget.annotate(res)
 
 
+def _rg_executable() -> str | None:
+    """Return the native ripgrep executable path when available."""
+    return shutil.which("rg")
+
+
+def _top_dir_bucket(path_str: str, anchor: Path | None) -> str:
+    """Collapse a file path into its top-level directory bucket relative to *anchor*."""
+    cleaned = path_str.strip()
+    if anchor is not None:
+        try:
+            cand = Path(cleaned)
+            if cand.is_absolute():
+                cleaned = cand.relative_to(anchor).as_posix()
+        except (OSError, ValueError):
+            pass
+    norm = cleaned.replace("\\", "/").lstrip("./")
+    if "/" not in norm:
+        return "."
+    return f"{norm.split('/', 1)[0]}/"
+
+
+def _dir_distribution_hint(
+    paths: Iterable[str],
+    *,
+    anchor: Path | None,
+    label: str,
+    advice: str,
+) -> str:
+    """Format a compact top-5 directory count hint for truncated searches."""
+    counts = Counter(_top_dir_bucket(item, anchor) for item in paths if item)
+    if not counts:
+        return ""
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    summary = "、".join(f"{name} ({count})" for name, count in top)
+    if len(counts) > len(top):
+        summary += f" 等 {len(counts)} 个目录"
+    return f"\n[truncated: 分布提示：{label} {summary}；{advice}]"
+
+
+def _can_use_rg(args: dict[str, Any], root_is_dir: bool, file_count: int, budget: ScanBudget) -> bool:
+    """Use native rg for large directory regex searches when available."""
+    if not root_is_dir or args.get("symbols") or args.get("references"):
+        return False
+    if file_count < _RG_FILE_THRESHOLD and not budget.reasons:
+        return False
+    return _rg_executable() is not None
+
+
+def _grep_with_rg(
+    args: dict[str, Any],
+    root: Path,
+    base: Path | None,
+    budget: ScanBudget,
+) -> Result | None:
+    """Fast-path regex search using native ripgrep, returning None to fall back on unsupported syntax."""
+    rg_exe = _rg_executable()
+    if rg_exe is None:
+        return None
+    raw_pattern = str(args["pattern"])
+    if len(raw_pattern) > 1000:
+        return Result("正则表达式超过 1000 字符上限", True, "size_limit")
+    try:
+        re.compile(raw_pattern)
+    except re.error as exc:
+        return Result(f"正则表达式错误：{exc}", True, "invalid_regex")
+
+    cmd: list[str] = [
+        rg_exe,
+        "--json",
+        "--hidden",
+        "--no-ignore-messages",
+        f"--max-filesize={MAX_CONTENT}",
+    ]
+    for ignored_dir in sorted(IGNORED_DIRS):
+        cmd.append(f"--glob=!{ignored_dir}/**")
+    glob_pattern = args.get("glob")
+    if glob_pattern not in (None, "", "**/*"):
+        cleaned_glob = str(glob_pattern).replace("\\", "/").removeprefix("./")
+        if cleaned_glob:
+            cmd.extend(["--glob", cleaned_glob])
+    cmd.extend(["--", raw_pattern, "."])
+
+    timeout_s = max(0.5, budget.deadline - monotonic())
+    options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            timeout=timeout_s,
+            env=inspection_environment(),
+            **options,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode not in (0, 1):
+        # Exit code 2+ indicates unsupported regex syntax (e.g. lookaround) or invalid glob;
+        # fall back seamlessly to the Python regex worker.
+        return None
+
+    sandbox = PathSandbox(root)
+    root_str, root_prefix = _root_prefix_pair(root)
+    results: list[str] = []
+    matched_paths: list[str] = []
+    bad_encoding_files: list[str] = []
+    seen_bad_files: set[str] = set()
+    decode_errors = 0
+    clipped = False
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    for raw_line in stdout_text.splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            event = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "match":
+            continue
+        data = event.get("data") or {}
+        path_obj = data.get("path") or {}
+        rel_raw = path_obj.get("text")
+        if not isinstance(rel_raw, str) or not rel_raw:
+            continue
+        rel_clean = rel_raw.replace("\\", "/").removeprefix("./")
+        if not rel_clean:
+            continue
+        rel_os = rel_clean.replace("/", os.sep)
+        candidate_str = os.path.join(root_str, rel_os)
+        clean_rel = _clean_relative_str(root_str, root_prefix, candidate_str, require_file=True)
+        if clean_rel is not None:
+            if secret_file_name(os.path.join(str(sandbox.root), clean_rel)) is not None:
+                continue
+            candidate_path = root / clean_rel
+        else:
+            candidate_path = Path(candidate_str)
+            if not (sandbox.contains(candidate_path) and candidate_path.is_file()):
+                continue
+            try:
+                resolved = candidate_path.resolve(strict=False)
+            except (OSError, RuntimeError):
+                continue
+            if secret_file_name(str(resolved)) is not None:
+                continue
+
+        shown_path = display_path(candidate_path, base)
+        lines_obj = data.get("lines") or {}
+        line_text = lines_obj.get("text")
+        if not isinstance(line_text, str) or "\ufffd" in line_text:
+            if shown_path not in seen_bad_files:
+                seen_bad_files.add(shown_path)
+                decode_errors += 1
+                if len(bad_encoding_files) < 5:
+                    bad_encoding_files.append(shown_path)
+            continue
+        stripped_line = line_text.rstrip("\r\n")
+        if len(stripped_line) > 2000:
+            clipped = True
+        if len(results) == MAX_RESULTS:
+            clipped = True
+            break
+        line_number = int(data.get("line_number") or 0)
+        results.append(f"{shown_path}:{line_number}:{stripped_line[:2000]}")
+        matched_paths.append(shown_path)
+
+    content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
+    if clipped and matched_paths:
+        content += _dir_distribution_hint(
+            matched_paths,
+            anchor=base or root,
+            label="命中目录分布",
+            advice="可用 path 或 glob 缩小范围",
+        )
+    if decode_errors:
+        names = "、".join(bad_encoding_files) + (" 等" if decode_errors > len(bad_encoding_files) else "")
+        content += f"\n[decode_error: 已跳过 {decode_errors} 个非合法 UTF-8 文件（{names}）；未对其进行文本匹配，请确认源文件编码。]"
+    redacted = redact_with_notice(content)
+    return Result(
+        redacted,
+        truncated=bool(clipped or decode_errors),
+        raw_size=len(content),
+        returned_size=len(redacted),
+    )
+
+
 class Grep(BaseTool):
     name = "search"
     read_only = True
@@ -455,9 +643,25 @@ class Grep(BaseTool):
                 files = await asyncio.to_thread(collect)
             except Exception as exc:
                 return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
+            if _can_use_rg(args, root_is_dir, len(files), budget):
+                rg_result = await asyncio.to_thread(_grep_with_rg, args, root, self.cwd, budget)
+                if rg_result is not None:
+                    # Native rg scanned the directory directly without stopping at MAX_SCAN_FILES.
+                    budget.reasons.discard('文件数量上限')
+                    budget.reasons.discard('目录数量上限')
+                    rg_result = budget.annotate(rg_result)
+                    rg_result.content = redact_with_notice(rg_result.content)
+                    return rg_result
             await warm_task
             payload = {**args, "path": str(self.path(str(root))), "base": str(self.cwd)}
             result = budget.annotate(await pool.execute(payload, files))
+            if budget.reasons and "分布提示：" not in result.content and files:
+                result.content += _dir_distribution_hint(
+                    files,
+                    anchor=self.cwd or root,
+                    label="已扫描目录分布",
+                    advice="请用 path 指定更具体的子目录继续",
+                )
         finally:
             if not warm_task.done():
                 warm_task.cancel()
@@ -611,6 +815,26 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                 clipped = True
             results = combined[:MAX_RESULTS]
         content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
+        if clipped:
+            matched_paths: list[str] = []
+            for line in results:
+                match = _MATCH_PATH_RE.match(line)
+                if match:
+                    matched_paths.append(match.group(1))
+            if matched_paths:
+                content += _dir_distribution_hint(
+                    matched_paths,
+                    anchor=base or root,
+                    label="命中目录分布",
+                    advice="可用 path 或 glob 缩小范围",
+                )
+            elif files is not None and not results:
+                content += _dir_distribution_hint(
+                    files,
+                    anchor=base or root,
+                    label="已扫描目录分布",
+                    advice="请用 path 指定更具体的子目录继续",
+                )
         if skipped:
             content += f'\n[truncated: 已跳过 {skipped} 个无法读取的文件；以上仅为可读部分，请换其他相关文件继续查找。]'
         if decode_errors:
