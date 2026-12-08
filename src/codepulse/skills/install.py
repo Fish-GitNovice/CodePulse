@@ -130,7 +130,7 @@ def _zip_links(data: bytes, source: str) -> list[str]:
 def _validate_entries(names: list[str]) -> str:
     if not names:
         raise ValueError("zip 内没有文件")
-    tops = {name.split("/", 1)[0] for name in names if name.strip("/")}
+    tops = {name.replace("\\", "/").split("/", 1)[0] for name in names if name.strip("/\\")}
     if len(tops) != 1:
         raise ValueError("zip 内必须只包含一个顶层 Skill 目录")
     top = next(iter(tops))
@@ -162,7 +162,8 @@ def _extract(archive: zipfile.ZipFile, target: Path) -> None:
     try:
         extracted_bytes = 0
         for info in entries:
-            output = temp.joinpath(*PurePosixPath(info.filename).parts)
+            parts = PurePosixPath(info.filename.replace("\\", "/")).parts
+            output = temp.joinpath(*parts)
             if info.is_dir():
                 output.mkdir(parents=True, exist_ok=True)
                 continue
@@ -178,8 +179,16 @@ def _extract(archive: zipfile.ZipFile, target: Path) -> None:
         extracted = temp / target.name
         if not (extracted / "SKILL.md").is_file():
             raise ValueError("zip 顶层目录缺少 SKILL.md")
+        backup = temp / f".backup-{target.name}"
+        moved_old = False
         if target.exists():
-            shutil.rmtree(target)
-        extracted.replace(target)
+            target.replace(backup)
+            moved_old = True
+        try:
+            extracted.replace(target)
+        except Exception:
+            if moved_old and backup.exists() and not target.exists():
+                backup.replace(target)
+            raise
     finally:
         shutil.rmtree(temp, ignore_errors=True)
