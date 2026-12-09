@@ -2269,6 +2269,18 @@ def save_window_preferences(project: Path, preferences: Preferences, *, settings
         fields = tuple(name for name in PREFERENCE_FIELDS if name in selected)
     if not appearance:
         fields = tuple(name for name in fields if name not in APPEARANCE_FIELDS)
+    if settings is not None and "enabled_tools" in fields:
+        _tool_markers = (
+            "network_tools_version", "automation_tools_version", "document_tools_version",
+            "reliability_tools_version", "ui_tools_version", "terminal_tools_version",
+            "git_tools_version",
+        )
+        missing_markers = tuple(
+            m for m in _tool_markers
+            if m not in fields and not settings.contains(_preference_key(m))
+        )
+        if missing_markers:
+            fields = (*fields, *missing_markers)
 
     target = preferences_path(project)
     if changed_fields is not None or (settings is not None and not appearance):

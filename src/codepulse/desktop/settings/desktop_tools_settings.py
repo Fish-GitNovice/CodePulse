@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt
 from PySide6.QtGui import QPainter
-from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
@@ -108,13 +108,23 @@ class BuiltinToolsSection:
             toggle.clicked.connect(
                 lambda _checked, names=names, toggle=toggle: self.apply(
                     {name: toggle.checkState() == Qt.CheckState.Checked for name in names}))
-        group.addWidget(self.note('基础文件工具由 Agent 按需调用并遵循当前权限。'))
+        footer_note = self.note('基础文件工具由 Agent 按需调用并遵循当前权限。')
+        footer_note.setContentsMargins(4, 0, 4, 2)
+        self.page_layout.addWidget(footer_note)
 
     def build_advanced(self):
         group = self.section(self.page_layout, '高级设置')
+        self.reset_btn = self._button('恢复默认', 'settingsToolsResetDefaults')
+        self.reset_btn.clicked.connect(self.reset_defaults)
         self.toggle = self._button('展开', 'settingsToolsAdvancedToggle')
         self.toggle.setCheckable(True)
-        self.option(group, '内置工具', self.toggle, '逐项管理内置工具开关')
+        controls = QWidget()
+        box = QHBoxLayout(controls)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        box.addWidget(self.reset_btn)
+        box.addWidget(self.toggle)
+        self.option(group, '内置工具', controls, '逐项管理内置工具开关或恢复默认配置')
         self.body = QWidget()
         self.body.setObjectName('settingsToolsAdvancedBody')
         self.body.setProperty('settingsCategory', group.parentWidget().property('settingsCategory'))
@@ -159,6 +169,11 @@ class BuiltinToolsSection:
                            ' QPushButton:focus { border-color:@focus; }'
                            ' QPushButton:disabled { color:@faint; }')
         return button
+
+    def reset_defaults(self):
+        from codepulse.preferences import Preferences
+        defaults = set(Preferences.enabled_tools)
+        self.apply({name: (name in defaults) for name in BUILTIN_TOOLS})
 
     def apply(self, changes):
         previous = dict(self.states)

@@ -13,7 +13,7 @@ from copy import deepcopy
 from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QThread,
                             QVariantAnimation, Signal, Slot)
 from PySide6.QtGui import QFontMetrics, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
@@ -28,6 +28,7 @@ from codepulse.desktop.settings.desktop_provider_editor import (
     field_label,
     finish_qthread_before_quit,
 )
+from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, ui_font
 from codepulse.media.image_generation import ImageGenerationError
 
@@ -422,17 +423,22 @@ class MediaEngineSection(QWidget):
         box.setSpacing(12)
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
-        head.setSpacing(10)
+        head.setSpacing(8)
         title = QLabel("多模态生成引擎")
         title.setObjectName("mediaEngineSectionTitle")
         head.addWidget(title)
-        self.sync = QCheckBox("视频复用图片 ComfyUI 地址")
+        sync_label = QLabel("视频复用图片 ComfyUI 地址")
+        sync_label.setFont(ui_font(12, 400))
+        sync_label.setProperty("preserveTypography", True)
+        theme.style_widget(sync_label, "font-size:12px; font-weight:400; color:@muted;")
+        self.sync = SettingsSwitch()
         self.sync.setObjectName("mediaEngineSync")
-        self.sync.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sync.setAccessibleName("视频复用图片 ComfyUI 地址")
         self.sync.setToolTip("共用地址")
         self.sync.toggled.connect(self.sync_toggled)
         head.addStretch()
-        head.addWidget(self.sync)
+        head.addWidget(sync_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.sync, 0, Qt.AlignmentFlag.AlignVCenter)
         box.addLayout(head)
         self.body = QVBoxLayout()
         self.body.setContentsMargins(0, 0, 0, 0)
@@ -743,7 +749,9 @@ class ComfyUISettings(QFrame):
         self.auth_password.setText(password or "")
 
     def _set_tone(self, tone, text):
-        self.dot.set_state(tone)
+        self.dot.setVisible(tone != "idle")
+        if tone != "idle":
+            self.dot.set_state(tone)
         if self.state.text() != text:
             self.state.setText(text)
         if self.state.property("mediaTone") != tone:

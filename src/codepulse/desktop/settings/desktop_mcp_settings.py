@@ -11,9 +11,10 @@ import inspect
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import QObject, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QObject, QPointF, QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import (mcp_server_names, remove_mcp_server,
@@ -24,14 +25,72 @@ from codepulse.desktop.settings.desktop_mcp import (
     mcp_server_rows, mcp_transport_summary as _transport_summary,
     parse_kv_lines as _parse_kv,  # noqa: F401 - 测试通过该历史别名复用解析逻辑
     probe_mcp_server)
-from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, StatusBadge
-from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
+from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, SettingsSwitch, StatusBadge
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, ui_font
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.mcp.trust import remember_trust
 
 # 分组展示顺序：自带 → 项目级 → 用户级；每组只在实际有成员时渲染。
 _ORIGIN_ORDER = ("bundled", "project", "user")
-
+_COLLAPSE_THRESHOLD = 4
 REMOVE_CONFIRM_MS = 5000
+
+
+def _compact_transport_summary(config) -> tuple[str, str]:
+    """生成用于列表行单行展示的 (协议徽标, 精简命令/地址)，完整命令留在详情卡与悬浮提示。"""
+    if config.type == "http":
+        url = (config.url or "").strip()
+        display = url.split("://", 1)[1] if "://" in url else url
+        return "HTTP", display or "未配置远程地址"
+    cmd = (config.command or "").strip()
+    args = [str(item) for item in (config.args or ())]
+    exe = Path(cmd).name if cmd else ""
+    if exe.lower() in {"cmd", "cmd.exe"} and args:
+        idx = 0
+        while idx < len(args) and args[idx].lower() in {"/d", "/c", "/k", "/q", "/s"}:
+            idx += 1
+        if idx < len(args):
+            exe = Path(args[idx]).name or args[idx]
+            args = args[idx + 1:]
+    parts = [part for part in (exe, *args) if part]
+    return "STDIO", " ".join(parts) or "未配置启动命令"
+
+
+def _short_status(status: str) -> str:
+    """精简状态徽标文案，避免每行重复冗余后缀。"""
+    mapping = {
+        "已停用 · 不参与连接": "已停用",
+        "全局可用 · 无需确认": "全局可用",
+        "随应用自带 · 无需确认": "应用自带",
+        "待信任 · 连接时会请求确认": "待信任",
+    }
+    return mapping.get(status, status)
+
+
+class _SingleLineSummary(QLabel):
+    """单行自动省略摘要：避免长文件路径折成多行破坏列表节奏。"""
+
+    def __init__(self, text: str, tooltip: str = "", parent=None):
+        super().__init__(parent)
+        self._full = text
+        self._tip = tooltip or text
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setFont(ui_font(12, 400))
+        self.setProperty("preserveTypography", True)
+        theme.style_widget(self, "font-size:12px; font-weight:400; color:@muted;")
+        self.setToolTip(self._tip)
+        self._apply()
+
+    def _apply(self):
+        elided = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, max(24, self.width()))
+        super().setText(elided)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply()
 
 
 def _text_label(text, *, size=12, muted=True, wrap=True, selectable=False):
@@ -68,8 +127,41 @@ def _action_button(text, callback, object_name, *, danger=False):
     return button
 
 
+class _McpChevron(QWidget):
+    """矢量展开指示箭头（替代微小文本符号，遵循当前主题墨色）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._expanded = False
+        sz = ui_px(16)
+        self.setFixedSize(sz, sz)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_expanded(self, expanded: bool) -> None:
+        if self._expanded != bool(expanded):
+            self._expanded = bool(expanded)
+            self.update()
+
+    def paintEvent(self, _event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            color = QColor(theme.token("muted"))
+            cx, cy = self.width() / 2.0, self.height() / 2.0
+            if self._expanded:
+                draw_chevron(painter, QPointF(cx, cy), size=4.0, color=color)
+            else:
+                from PySide6.QtGui import QPen
+                pen = QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                painter.drawPolyline([
+                    QPointF(cx - 1.8, cy - 3.6),
+                    QPointF(cx + 2.2, cy),
+                    QPointF(cx - 1.8, cy + 3.6),
+                ])
+
+
 class McpServerRow(SettingRow):
-    """一个工具服务的可点击行：右侧状态徽标 + 展开指示，点击在下方全宽展开配置详情。
+    """一个工具服务的可点击行：单行协议+精简摘要、状态徽标与快速开关，点击在下方展开详情。
 
     继承 SettingRow 是刻意的：设置页搜索按 findChildren(SettingRow)
     找行、按 search_text 过滤，子类自动接入这套机制。
@@ -82,19 +174,38 @@ class McpServerRow(SettingRow):
         header_box = QHBoxLayout(header_control)
         header_box.setContentsMargins(0, 0, 0, 0)
         header_box.setSpacing(10)
-        badge = StatusBadge(row["status"], row["tone"])
+        badge = StatusBadge(_short_status(row["status"]), row["tone"])
         badge.setObjectName(f"mcpBadge_{row['name']}")
         self.badge = badge
         header_box.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._chevron = QLabel("▸")
+        switch = SettingsSwitch()
+        switch.setObjectName(f"mcpSwitch_{row['name']}")
+        switch.setAccessibleName(f"启用或停用 {row['name']}")
+        with QSignalBlocker(switch):
+            switch.setChecked(bool(row["enabled"]))
+        switch.toggled.connect(lambda checked: self.section.set_enabled(self.data, checked))
+        self.switch = switch
+        header_box.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._chevron = _McpChevron()
         self._chevron.setObjectName(f"mcpChevron_{row['name']}")
-        self._chevron.setFont(ui_font(12, 400))
-        self._chevron.setProperty("preserveTypography", True)
-        theme.style_widget(self._chevron, "color:@faint; font-size:12px; font-weight:400;")
         header_box.addWidget(self._chevron, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        super().__init__(row["name"], header_control, description=_transport_summary(row["config"]))
-        self.search_text += f" {row['origin_label']} mcp 工具服务 {row['status']}"
+        full_summary = _transport_summary(row["config"])
+        proto_text, compact_line = _compact_transport_summary(row["config"])
+        super().__init__(row["name"], header_control, description="")
+        self._root.setContentsMargins(0, 10, 0, 10)
+        summary_row = QHBoxLayout()
+        summary_row.setContentsMargins(0, 0, 0, 0)
+        summary_row.setSpacing(6)
+        proto = QLabel(proto_text)
+        proto.setObjectName("mcpProtoBadge")
+        proto.setFont(ui_font(11, 400))
+        proto.setProperty("preserveTypography", True)
+        summary_row.addWidget(proto, 0, Qt.AlignmentFlag.AlignVCenter)
+        summary_label = _SingleLineSummary(compact_line, tooltip=full_summary)
+        summary_row.addWidget(summary_label, 1)
+        self.copy.layout().addLayout(summary_row)
+        self.search_text += f" {full_summary.lower()} {row['origin_label']} mcp 工具服务 {row['status']}"
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._detail = QFrame()
@@ -194,7 +305,7 @@ class McpServerRow(SettingRow):
 
     def set_expanded(self, expanded: bool):
         self._detail.setVisible(expanded)
-        self._chevron.setText("▾" if expanded else "▸")
+        self._chevron.set_expanded(expanded)
         if hasattr(self.section, "_expanded_names"):
             if expanded:
                 self.section._expanded_names.add(self.data["name"])
@@ -379,6 +490,9 @@ class McpToolsSection:
         self._registered_rows: list[SettingRow] = []
         self._insert_at: int | None = None
         self._expanded_names: set[str] = set()
+        self._expanded_groups: set[str] = set()
+        self._filter_mode: str | None = None
+        self._search_active: bool = False
         self._probing: set[str] = set()
         self._probe_generations: dict[str, int] = {}
         self._probe_results: dict[str, tuple[bool, str, str]] = {}
@@ -386,6 +500,63 @@ class McpToolsSection:
         self._probe_bridge.finished.connect(self._on_probe_finished)
         self._probe_bridge.finished_gen.connect(self._on_probe_finished_gen)
         self.add_form: McpAddForm | None = None
+
+    def set_search_active(self, active: bool) -> None:
+        active = bool(active)
+        if active == self._search_active:
+            return
+        self._search_active = active
+        self._sync_group_visibility()
+
+    def _set_filter(self, mode: str) -> None:
+        if self._filter_mode == mode:
+            return
+        self._filter_mode = mode
+        self._sync_group_visibility()
+
+    def _toggle_group_expand(self, origin: str) -> None:
+        if origin in self._expanded_groups:
+            self._expanded_groups.discard(origin)
+        else:
+            self._expanded_groups.add(origin)
+        self._sync_group_visibility()
+
+    def _sync_group_visibility(self) -> None:
+        """按筛选标签与组内折叠状态刷新可见行，搜索激活时暂时展示全部匹配行。"""
+        groups = getattr(self, "_group_widgets", {})
+        for origin, info in groups.items():
+            frame = info["frame"]
+            all_items = info["items"]
+            more_btn = info["more_btn"]
+            matched = []
+            for item in all_items:
+                enabled = bool(item.data.get("enabled"))
+                visible = (
+                    self._search_active
+                    or self._filter_mode == "all"
+                    or (self._filter_mode == "enabled" and enabled)
+                    or (self._filter_mode == "disabled" and not enabled)
+                )
+                if visible:
+                    matched.append(item)
+                else:
+                    item.setVisible(False)
+            if not self._search_active:
+                expanded = origin in self._expanded_groups
+                limit = len(matched) if expanded else _COLLAPSE_THRESHOLD
+                for idx, item in enumerate(matched):
+                    item.setVisible(idx < limit)
+                overflow = max(0, len(matched) - _COLLAPSE_THRESHOLD)
+                if more_btn is not None:
+                    more_btn.setVisible(overflow > 0)
+                    more_btn.setText("收起部分服务" if expanded else f"展开其余 {overflow} 项服务")
+                frame.setVisible(bool(matched))
+            else:
+                if more_btn is not None:
+                    more_btn.setVisible(False)
+                # 搜索关键字的显隐交给外部 search_settings 统一裁决。
+                for item in matched:
+                    item.setVisible(True)
 
     def _clear_probe_state(self, name: str) -> None:
         self._probing.discard(name)
@@ -441,6 +612,27 @@ class McpToolsSection:
         live = dict(getattr(self.app_window, "mcp_summary", []) or [])
         rows = mcp_server_rows(self.app_window.project, user_config=self.user_config,
                                trust_path=getattr(self.app_window, "mcp_trust_path", None), live=live)
+        self._group_widgets = {}
+        if not rows:
+            self._filter_mode = "all"
+            self._render_add_section(empty=True)
+            return
+
+        enabled_count = sum(1 for r in rows if r.get("enabled"))
+        disabled_count = len(rows) - enabled_count
+        if self._filter_mode is None:
+            # 条目较多且混有已停用服务时，默认聚焦「已启用」避免满屏堆砌；条目少时默认「全部」。
+            self._filter_mode = (
+                "enabled" if (len(rows) > _COLLAPSE_THRESHOLD and enabled_count > 0 and disabled_count > 0)
+                else "all"
+            )
+        elif self._filter_mode == "enabled" and enabled_count == 0:
+            self._filter_mode = "all"
+        elif self._filter_mode == "disabled" and disabled_count == 0:
+            self._filter_mode = "all"
+
+        self._render_overview_and_add_card(len(rows), enabled_count, disabled_count)
+
         groups: dict[str, list[dict]] = {origin: [] for origin in _ORIGIN_ORDER}
         for row in rows:
             groups[row["origin"]].append(row)
@@ -450,6 +642,7 @@ class McpToolsSection:
                 continue
             title = f"MCP 服务 · {MCP_ORIGIN_LABELS[origin]}（{len(members)}）"
             layout = self.make_section(self.page_layout, title)
+            items = []
             for row in members:
                 item = McpServerRow(row, self)
                 if row["name"] in self._expanded_names:
@@ -461,8 +654,69 @@ class McpToolsSection:
                 self.register_row(item)
                 self._registered_rows.append(item)
                 layout.addWidget(item)
-            self._mount(layout.parentWidget())
-        self._render_add_section(empty=not rows)
+                items.append(item)
+            more_btn = None
+            if len(members) > _COLLAPSE_THRESHOLD:
+                more_btn = QPushButton()
+                more_btn.setObjectName("mcpExpandMore")
+                more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                more_btn.setAutoDefault(False)
+                more_btn.clicked.connect(lambda _checked=False, orig=origin: self._toggle_group_expand(orig))
+                layout.addWidget(more_btn)
+            container = self._section_container(layout)
+            self._group_widgets[origin] = {"frame": container, "items": items, "more_btn": more_btn}
+            self._mount(container)
+        self._sync_group_visibility()
+
+    def _render_overview_and_add_card(self, total: int, enabled_count: int, disabled_count: int):
+        layout = self.make_section(self.page_layout, "服务管理")
+        toolbar = QWidget()
+        bar = QHBoxLayout(toolbar)
+        bar.setContentsMargins(0, 4, 0, 8)
+        bar.setSpacing(8)
+
+        tabs_host = QFrame()
+        tabs_host.setObjectName("mcpFilterTabs")
+        tabs_layout = QHBoxLayout(tabs_host)
+        tabs_layout.setContentsMargins(3, 3, 3, 3)
+        tabs_layout.setSpacing(2)
+        group = QButtonGroup(tabs_host)
+        group.setExclusive(True)
+        for mode, label in (
+            ("all", f"全部 {total}"),
+            ("enabled", f"已启用 {enabled_count}"),
+            ("disabled", f"已停用 {disabled_count}"),
+        ):
+            tab = QPushButton(label)
+            tab.setObjectName("mcpFilterTab")
+            tab.setCheckable(True)
+            tab.setCursor(Qt.CursorShape.PointingHandCursor)
+            tab.setAutoDefault(False)
+            tab.setFont(ui_font(12, 400))
+            tab.setProperty("preserveTypography", True)
+            with QSignalBlocker(tab):
+                tab.setChecked(self._filter_mode == mode)
+            tab.clicked.connect(lambda _checked=False, m=mode: self._set_filter(m))
+            group.addButton(tab)
+            tabs_layout.addWidget(tab)
+        bar.addWidget(tabs_host, 0, Qt.AlignmentFlag.AlignVCenter)
+        bar.addStretch(1)
+
+        test_all_btn = _action_button("全部测试", self.test_all, "mcpTestAll")
+        test_all_btn.setEnabled(enabled_count > 0)
+        bar.addWidget(test_all_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        toggle = _action_button("添加服务", self._toggle_form, "mcpAddToggle")
+        toggle.setCheckable(True)
+        toggle.setAccessibleName("添加 MCP 服务")
+        self.add_toggle = toggle
+        bar.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(toolbar)
+
+        self.add_form = McpAddForm(self)
+        self.add_form.setVisible(False)
+        layout.addWidget(self.add_form)
+        self._mount(self._section_container(layout))
 
     def _render_add_section(self, *, empty=False):
         layout = self.make_section(self.page_layout, "MCP 服务" if empty else "自定义服务")
@@ -480,7 +734,19 @@ class McpToolsSection:
         self.add_form = McpAddForm(self)
         self.add_form.setVisible(False)
         layout.addWidget(self.add_form)
-        self._mount(layout.parentWidget())
+        self._mount(self._section_container(layout))
+
+    def _section_container(self, layout):
+        """返回直属于 page_layout 的分区容器（兼顾外置标题包装层与无标题裸框）。"""
+        widget = layout.parentWidget()
+        while widget is not None and widget.parentWidget() is not None:
+            if self.page_layout.indexOf(widget) >= 0:
+                return widget
+            parent = widget.parentWidget()
+            if parent is self.page_layout.parentWidget():
+                return widget
+            widget = parent
+        return layout.parentWidget()
 
     def _toggle_form(self):
         if self.add_form is not None:
@@ -549,6 +815,19 @@ class McpToolsSection:
             if isinstance(widget, McpServerRow) and isValid(widget) and widget.data["name"] == name:
                 return widget
         return None
+
+    def test_all(self) -> int:
+        """并行触发所有已启用且已受信任服务的连接测试，返回发起数量。"""
+        count = 0
+        for row in list(self._registered_rows):
+            if isinstance(row, McpServerRow):
+                data = row.data
+                if data.get("enabled") and not (data.get("origin") == "project" and not data.get("trusted")):
+                    self.test_connection(data)
+                    count += 1
+        if count == 0:
+            self.notify("暂无可测试的已启用 MCP 服务")
+        return count
 
     def test_connection(self, row: dict) -> None:
         if row.get("origin") == "project" and not row.get("trusted"):

@@ -118,7 +118,7 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
     clear = button("移除", clear, "settingsWallpaperClear", width=ui_px(64))
     for control in (adjust, clear):
         strip_row.addWidget(control)
-    option(parent, "当前壁纸", strip, "压在窗口底层，界面按玻璃档透出；换图时交叉叠化，不会闪一下")
+    option(parent, "当前壁纸", strip, "作为窗口底层壁纸，随面板透明度柔和透出")
 
     restore = None
     if disable_wallpaper is not None:

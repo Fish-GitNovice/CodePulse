@@ -32,9 +32,9 @@ from .surface import label
 # 表单窗的默认宽度：参考稿在 150% 缩放下约 640 物理像素，折算回来 ~420。
 FORM_WIDTH = 424
 FORM_PADDING = 22
-FORM_GAP = 12
-TITLE_SIZE = 21
-ROW_HEIGHT = 40
+FORM_GAP = 14
+TITLE_SIZE = 16
+ROW_HEIGHT = 42
 CARD_RADIUS = 12
 FIELD_RADIUS = 10
 BUTTON_HEIGHT = 32
@@ -98,7 +98,7 @@ class FormDialog(GlassDialog):
         self.setWindowTitle(title)
         self.setModal(True)
         root = QVBoxLayout(self)
-        root.setContentsMargins(ui_px(FORM_PADDING), ui_px(18), ui_px(FORM_PADDING), ui_px(18))
+        root.setContentsMargins(ui_px(FORM_PADDING), ui_px(20), ui_px(FORM_PADDING), ui_px(18))
         root.setSpacing(ui_px(FORM_GAP))
 
         header = QHBoxLayout()
@@ -106,7 +106,7 @@ class FormDialog(GlassDialog):
         header.setSpacing(ui_px(6))
         self.title_label = label(title, "formDialogTitle")
         theme.style_widget(self.title_label,
-            f"color:@ink; font-size:{TITLE_SIZE}px; font-weight:700; background:transparent;")
+            f"color:@ink; font-size:{TITLE_SIZE}px; font-weight:600; background:transparent;")
         header.addWidget(self.title_label)
         header.addStretch(1)
         self.close_button = QPushButton("×", self)
@@ -134,7 +134,7 @@ class FormDialog(GlassDialog):
             self.hint_label = label(hint, "formDialogHint")
             self.hint_label.setWordWrap(True)
             theme.style_widget(self.hint_label,
-                "color:@muted; font-size:13px; background:transparent;")
+                "color:@muted; font-size:12px; background:transparent;")
             heading.addWidget(self.hint_label)
         root.addLayout(heading)
 
@@ -217,6 +217,16 @@ class FormDialog(GlassDialog):
             self.primary_action = item
         return item
 
+    def add_footer_divider(self):
+        """在底部动作条上方加一条 1px 细分隔线，使弹窗操作区更有层次。"""
+        line = QFrame(self)
+        line.setFixedHeight(1)
+        theme.style_widget(line, "background:@line_strong; border:0;")
+        layout = self.layout()
+        layout.insertWidget(max(0, layout.count() - 1), line)
+        self.footer.setContentsMargins(0, ui_px(2), 0, 0)
+        return line
+
     def add_footer(self, text, callback, kind="ghost"):
         item = self.add_action(text, callback, kind)
         self.footer.addWidget(item)
@@ -239,7 +249,7 @@ class FormField(QFrame):
         self._focused = False
         self.setFixedHeight(ui_px(height))
         row = QHBoxLayout(self)
-        row.setContentsMargins(ui_px(12), 0, ui_px(4), 0)
+        row.setContentsMargins(ui_px(14), 0, ui_px(8), 0)
         row.setSpacing(ui_px(8))
         self.icon_label = None
         if icon:
@@ -251,8 +261,8 @@ class FormField(QFrame):
         self.editor.setPlaceholderText(placeholder)
         self.editor.setAttribute(Qt.WidgetAttribute.WA_MacShowFocusRect, False)
         theme.style_widget(self.editor,
-            "QLineEdit { background:transparent; border:0; padding:0 2px;"
-            " color:@ink; font-size:15px; }")
+            "QLineEdit { background:transparent; border:0; padding:0 4px;"
+            " color:@ink; font-size:14px; }")
         self.editor.installEventFilter(self)
         row.addWidget(self.editor, 1)
 

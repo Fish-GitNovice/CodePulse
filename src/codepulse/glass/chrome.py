@@ -136,6 +136,7 @@ class PromptEdit(ChatPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._idle_placeholder = ""
+        self.send_shortcut = "enter"
         self._is_composing = False
         self._attachment_drop_surface = None
         self.attachments_enabled = None
@@ -847,9 +848,15 @@ class PromptEdit(ChatPlainTextEdit):
     def keyPressEvent(self, event):
         if event.text() and event.text().isprintable():
             super().setPlaceholderText("")
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            self.submitted.emit()
-            event.accept()
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            ctrl_mode = getattr(self, "send_shortcut", "enter") == "ctrl_enter"
+            mods = event.modifiers()
+            if (bool(mods & Qt.KeyboardModifier.ControlModifier) if ctrl_mode
+                    else not (mods & Qt.KeyboardModifier.ShiftModifier)):
+                self.submitted.emit()
+                event.accept()
+            else:
+                super().keyPressEvent(event)
         elif (event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down)
               and self._at_history_edge(event.key())
               and self._navigate_history(event.key())):

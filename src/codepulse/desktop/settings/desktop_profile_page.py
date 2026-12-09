@@ -404,7 +404,7 @@ def build_profile_page(page, window, *, section, option, note, actions=None):
             if active:
                 _show_error("")
                 subtitle.setText(login.status_text)
-                busy = login.state in {"connecting", "syncing"}
+                busy = login.state in {"starting_service", "connecting", "syncing"}
                 button.setEnabled(not busy)
                 button.setText("登录中…" if busy else "登录")
             else:

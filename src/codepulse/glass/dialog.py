@@ -4,8 +4,8 @@ from __future__ import annotations
 import difflib
 from contextlib import nullcontext
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -328,8 +328,15 @@ class GlassDialog(QDialog):
         super().done(result)
 
     def closeEvent(self, event):
+        self._settings_bg_cache = None
+        self._settings_bg_key = None
         self._detach_host_filter()
         super().closeEvent(event)
+
+    def hideEvent(self, event):
+        self._settings_bg_cache = None
+        self._settings_bg_key = None
+        super().hideEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -347,11 +354,37 @@ class GlassDialog(QDialog):
 
     def paintEvent(self, event):
         if self.property("_codepulseSettingsRoot"):
-            colors = theme.settings_palette()
+            from codepulse.desktop.settings.desktop_settings_style import _fast_palette
+            colors = _fast_palette()
+            dirty = event.rect() if event is not None and not event.rect().isEmpty() else self.rect()
+            margin = self.corner_radius + 2
+            inner = self.rect().adjusted(margin, margin, -margin, -margin)
+            if inner.contains(dirty):
+                with QPainter(self) as painter:
+                    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                    painter.fillRect(dirty, QColor(colors["shell"]))
+                return
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            cache_key = (self.width(), self.height(), dpr, colors["shell"], colors["border"], self.corner_radius)
+            cache = getattr(self, "_settings_bg_cache", None)
+            if cache is None or getattr(self, "_settings_bg_key", None) != cache_key:
+                pw = max(1, round(self.width() * dpr))
+                ph = max(1, round(self.height() * dpr))
+                cache = QPixmap(pw, ph)
+                cache.setDevicePixelRatio(dpr)
+                cache.fill(Qt.GlobalColor.transparent)
+                with QPainter(cache) as cp:
+                    cp.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    theme.paint_surface(
+                        cp, self.rect(), self.corner_radius,
+                        fill=QColor(colors["shell"]), border=QColor(colors["border"]),
+                    )
+                self._settings_bg_cache = cache
+                self._settings_bg_key = cache_key
+            source = QRectF(dirty.x() * dpr, dirty.y() * dpr, dirty.width() * dpr, dirty.height() * dpr)
             with QPainter(self) as painter:
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                theme.paint_surface(painter, self.rect(), self.corner_radius,
-                                    fill=QColor(colors["shell"]), border=QColor(colors["border"]))
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                painter.drawPixmap(QRectF(dirty), cache, source)
             return
         # Other explicitly light dialog surfaces retain their own contract.
         lens = theme.light_surface() if self.property("lightIsland") else nullcontext()
@@ -365,7 +398,7 @@ class GlassDialog(QDialog):
 
 # 模态表单背后的压暗层：浅色档压得比深色档轻。白纸本来亮，40 已经能读成
 # 「底下这层停住了」；深色档底色本来就暗，同样的 alpha 几乎看不出变化。
-SCRIM_ALPHA = {"light": 40, "dark": 78}
+SCRIM_ALPHA = {"light": 64, "dark": 148}
 SCRIM_FADE_MS = 130
 
 

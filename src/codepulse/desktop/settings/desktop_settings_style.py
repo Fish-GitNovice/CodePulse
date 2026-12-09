@@ -19,7 +19,24 @@ ROOT_PROPERTY = "_codepulseSettingsRoot"
 _settings_palette = theme._settings_palette
 LIGHT_PALETTE = theme.LIGHT_PALETTE
 DARK_PALETTE = theme.DARK_PALETTE
-palette = theme.settings_palette
+_DEFAULT_PALETTE = theme.settings_palette
+palette = _DEFAULT_PALETTE
+
+_PALETTE_EPOCH = 0
+_FAST_PALETTE_KEY = None
+_FAST_PALETTE_VALUE = None
+
+
+def _fast_palette() -> dict[str, str]:
+    """Return a cached settings palette dict for hot paint paths."""
+    if palette is not _DEFAULT_PALETTE:
+        return palette()
+    global _FAST_PALETTE_KEY, _FAST_PALETTE_VALUE
+    key = (theme.is_dark(), theme.animation_enabled(), theme.current(), _PALETTE_EPOCH)
+    if key != _FAST_PALETTE_KEY or _FAST_PALETTE_VALUE is None:
+        _FAST_PALETTE_KEY = key
+        _FAST_PALETTE_VALUE = palette()
+    return _FAST_PALETTE_VALUE
 
 
 # Compatibility names for shared controls/tests; these are the light palette.
@@ -56,7 +73,7 @@ def stylesheet(p):
     /* 行分隔线不由样式表画：分节里最后一行后面紧跟着下一节的顶线，两条线会
        并成一组「双线」。线现在由 SettingRow.paintEvent 画，末尾行自动省略。 */
     QFrame#settingRow { border: none; border-radius: 0; }
-    QLabel#settingDescription { color: @muted; font-size:14px; }
+    QLabel#settingDescription { color: @muted; font-size:12px; font-weight:400; }
     QFrame#settingsModelItem { background: transparent; border:none; border-bottom:1px solid @border; border-radius:0; }
     /* 提供商是一条独立卡片：圆角边框 + 卡片底色，列表之间靠间距分开。
        边框用中性灰 @line_strong（≈#d6d6da）：@line 压在白底上几乎看不见，
@@ -241,14 +258,14 @@ def stylesheet(p):
     QListWidget#settingsCategories QScrollBar::add-page:horizontal,
     QListWidget#settingsCategories QScrollBar::sub-page:horizontal { background: transparent; }
     QListWidget#settingsCategories::item {
-        padding: 7px 12px; margin: 2px 0; border: 1px solid transparent;
-        border-radius: 5px; color: @muted;
+        padding: 4px 10px; margin: 1px 0; border: 1px solid transparent;
+        border-radius: 6px; color: @muted;
     }
     QListWidget#settingsCategories::item:selected {
-        background: @selected; color: @text; border: 1px solid transparent;
+        background: __NAV_SEL_BG__; color: @text; border: 1px solid __NAV_SEL_BORDER__;
     }
-    QListWidget#settingsCategories::item:hover:!selected { background: @hover; color: @text; }
-    QListWidget#settingsCategories::item:focus:!selected { background: @hover; }
+    QListWidget#settingsCategories::item:hover:!selected { background: __NAV_HOVER_BG__; color: @sub; }
+    QListWidget#settingsCategories::item:focus:!selected { background: __NAV_HOVER_BG__; }
     QTabBar#appearanceTabs::tab {
         background: transparent; color: @muted; padding: 7px 12px;
         border: 1px solid @border;
@@ -314,8 +331,8 @@ def stylesheet(p):
         background:transparent; border:1px solid transparent; border-radius:8px;
         color:@text; padding:6px 14px; font-size:13px;
     }
-    QListWidget#settingsCategories::item { border:1px solid transparent; border-radius:10px; margin:2px 0; padding:6px 10px; }
-    QListWidget#settingsCategories::item:selected { background:@selected; border:1px solid transparent; color:@text; }
+    QListWidget#settingsCategories::item { border:1px solid transparent; border-radius:9px; margin:1px 0; padding:5px 10px; }
+    QListWidget#settingsCategories::item:selected { background:@selected; border:1px solid @line; color:@text; }
     QPushButton#settingsPrimary { background:@accent; color:@primary_ink; border:1px solid @accent; padding:5px 18px 7px 18px; }
     QPushButton#settingsPrimary:hover { background:@accent_end; }
     QFrame#preferenceSection { border:0; border-top:1px solid @soft; }
@@ -338,6 +355,41 @@ def stylesheet(p):
     QFrame#mediaEngineDrawer {
         background:@wash; border:none; border-top:1px solid @line;
         border-bottom-left-radius:13px; border-bottom-right-radius:13px;
+    }
+    QFrame#settingsDoctorReport {
+        background:transparent; border:1px solid transparent; border-radius:10px;
+    }
+    QLabel#settingsDoctorText { color:@muted; font-size:12px; }
+    QPlainTextEdit#settingsCustomInstructions, QPlainTextEdit#settingsProjectRulesEdit {
+        background:@panel; color:@text; border:1px solid @line; border-radius:10px;
+        padding:8px 10px; font-size:13px;
+    }
+    QPlainTextEdit#settingsCustomInstructions:focus, QPlainTextEdit#settingsProjectRulesEdit:focus {
+        border-color:@border_strong; background:@field;
+    }
+    QFrame#permRuleItem, QFrame#memoryItemRow, QFrame#trustedDirItem {
+        background:@wash; border:none; border-radius:9px;
+    }
+    QFrame#permRuleItem:hover, QFrame#memoryItemRow:hover, QFrame#trustedDirItem:hover {
+        background:@hover;
+    }
+    QLabel#settingsKeycap {
+        background:@wash; color:@ink_soft; border:1px solid @line;
+        border-radius:6px; padding:2px 8px; font-size:12px;
+    }
+    QPushButton[quietDangerAction="true"] {
+        background:transparent; border:none; border-radius:8px;
+        color:@muted; padding:4px 10px; font-size:12px;
+    }
+    QPushButton[quietDangerAction="true"]:hover { color:@danger_ink; }
+    QLabel#permEffectAllow {
+        color:@positive; background:@success_bg; border-radius:6px; padding:2px 8px; font-size:11px;
+    }
+    QLabel#permEffectDeny {
+        color:@danger_ink; background:@danger_bg; border-radius:6px; padding:2px 8px; font-size:11px;
+    }
+    QLabel#memoryScopePill {
+        color:@muted; background:@panel; border-radius:6px; padding:2px 8px; font-size:11px;
     }
     QLabel#mediaEngineSectionTitle { color:@muted; font-size:13px; font-weight:500; }
     QLabel#mediaEngineTitle { color:@text; font-size:15px; font-weight:500; }
@@ -394,7 +446,23 @@ def stylesheet(p):
     /* 抽屉里的下拉与输入组同一高度，并排时底边才对得上。 */
     QWidget#mediaEngineDrawer QComboBox { min-height:34px; padding:0 12px; }
     QCheckBox#mediaEngineSync { color:@sub; font-size:13px; spacing:7px; }
-    /* ── MCP 服务详情与添加表单：与主题内衬、圆角输入框保持一致 ── */
+    /* ── MCP 服务详情、筛选胶囊、协议徽标与添加表单 ── */
+    QWidget#mcpFilterTabs { background:transparent; border:1px solid transparent; border-radius:10px; }
+    QPushButton#mcpFilterTab {
+        background:transparent; border:1px solid transparent; border-radius:8px;
+        color:@muted; padding:4px 12px; font-size:12px;
+    }
+    QPushButton#mcpFilterTab:checked { color:@text; }
+    QPushButton#mcpFilterTab:hover:!checked { color:@text; }
+    QLabel#mcpProtoBadge {
+        background:transparent; color:@muted; border:1px solid transparent; border-radius:6px;
+        padding:0px 6px 1px 6px; font-size:11px;
+    }
+    QPushButton#mcpExpandMore {
+        background:transparent; border:none; color:@muted; padding:8px 0 4px 0;
+        font-size:12px; text-align:center;
+    }
+    QPushButton#mcpExpandMore:hover { color:@text; }
     QFrame[mcpDetailCard="true"], QFrame#mcpAddForm {
         background:transparent; border:1px solid transparent; border-radius:10px;
     }
@@ -427,6 +495,10 @@ def stylesheet(p):
     sheet = sheet.replace("__TIP_PAD_BOTTOM__", str(TOOLTIP_PADDING_BOTTOM))
     sheet = sheet.replace("__TIP_PAD_X__", str(TOOLTIP_PADDING_X))
     sheet = sheet.replace("__TIP_SIZE__", str(TOOLTIP_FONT_SIZE))
+    is_dark_sheet = QColor(p["page"]).lightness() < 128
+    sheet = sheet.replace("__NAV_SEL_BG__", "#303030" if is_dark_sheet else "#e8e8e8")
+    sheet = sheet.replace("__NAV_SEL_BORDER__", "#3e3e3e" if is_dark_sheet else "#d6d6d6")
+    sheet = sheet.replace("__NAV_HOVER_BG__", "#1e1e1e" if is_dark_sheet else "#f4f4f4")
     for key in sorted(p, key=len, reverse=True):
         sheet = sheet.replace("@" + key, p[key])
     return sheet
@@ -518,6 +590,10 @@ def style_combo_popups(root):
 
 def refresh_surface(root):
     """Called after app theme refresh, including system appearance changes."""
+    global _PALETTE_EPOCH, _FAST_PALETTE_KEY, _FAST_PALETTE_VALUE
+    _PALETTE_EPOCH += 1
+    _FAST_PALETTE_KEY = None
+    _FAST_PALETTE_VALUE = None
     p = palette()
     if root.property(ROOT_PROPERTY):
         root.setStyleSheet(stylesheet(p))
@@ -552,7 +628,40 @@ def refresh_surface(root):
     root.update()
 
 
+_TRACKED_ANCESTORS = (
+    "providerInlineHost",
+    "providerModelDetail",
+    "mediaEngineEndpoint",
+    "providerModelRow",
+    "providerEditor",
+    "mcpAddForm",
+    "settingsContentColumn",
+)
+
+
+def _cached_ancestors(widget: QWidget) -> frozenset[str]:
+    parent = widget.parentWidget()
+    parent_id = id(parent) if parent is not None else 0
+    cached = widget.property("_crispAncestors")
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == parent_id:
+        return cached[1]
+    found: set[str] = set()
+    targets = set(_TRACKED_ANCESTORS)
+    cur = parent
+    while cur is not None and targets:
+        cur_name = cur.objectName()
+        if cur_name in targets:
+            found.add(cur_name)
+            targets.discard(cur_name)
+        cur = cur.parentWidget()
+    frozen = frozenset(found)
+    widget.setProperty("_crispAncestors", (parent_id, frozen))
+    return frozen
+
+
 def _has_ancestor(widget: QWidget, object_name: str) -> bool:
+    if object_name in _TRACKED_ANCESTORS:
+        return object_name in _cached_ancestors(widget)
     parent = widget.parentWidget()
     while parent is not None:
         if parent.objectName() == object_name:
@@ -568,17 +677,11 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
     下/右发虚且圆角毛糙；改用设备像素对齐的 `OddEvenFill` 1px 环后四边均匀锐利。
     """
     name = widget.objectName()
-    hovered = widget.underMouse()
-    pressed = isinstance(widget, QAbstractButton) and widget.isDown()
-    checked = isinstance(widget, QAbstractButton) and widget.isChecked()
-    disabled = not widget.isEnabled()
-    focused = widget.hasFocus()
-
     if isinstance(widget, QFrame):
         if name == "preferenceSection" and widget.property("settingsSectionCard"):
-            return 14, p["card"], p["line_strong"]
+            return 14, p["card"], p["line"]
         if name == "providerCard":
-            return 14, p["card"], p["faint"] if hovered else p["line_strong"]
+            return 14, p["card"], p["faint"] if widget.underMouse() else p["line_strong"]
         if name in {"comfyuiImageSettings", "comfyuiVideoSettings"}:
             return 14, p["card"], p["line_strong"]
         if name == "profileAccountCard":
@@ -596,22 +699,32 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             fill = p["wash"] if widget.property("inherited") else p["panel"]
             border = p["focus"] if widget.property("focused") else p["line"]
             return 10, fill, border
-        if widget.property("mcpDetailCard") or name == "mcpAddForm":
+        if widget.property("mcpDetailCard") or name == "mcpAddForm" or name == "settingsDoctorReport":
             return 10, p["preview"], p["line"]
         return None
 
     if isinstance(widget, QLabel):
         if name == "mediaEngineBadge":
             return 7, p["wash"], p["line"]
+        if name == "mcpProtoBadge":
+            return 6, p["wash"], p["line"]
         if name == "providerCatalogEmpty":
             return 10, None, p["preview_border"]
         return None
 
+    hovered = widget.underMouse()
+    pressed = isinstance(widget, QAbstractButton) and widget.isDown()
+    checked = isinstance(widget, QAbstractButton) and widget.isChecked()
+    disabled = not widget.isEnabled()
+    focused = widget.hasFocus()
+
     if isinstance(widget, QPushButton):
         if name in {"settingsClose", "mediaEngineConnect"}:
             return None
+        if widget.property("quietDangerAction"):
+            return (8, p["danger_bg"], None) if hovered else None
         if widget.property("dangerAction"):
-            return 8, p["danger_bg"] if hovered else p["field"], p["danger"] if hovered else p["line_strong"]
+            return 9, p["danger_bg"] if hovered else p["wash"], p["danger"] if hovered else p["line"]
         if name == "providerEdit":
             return 9, p["hover"] if hovered else p["panel"], p["faint"] if hovered else p["border_strong"]
         if name == "providerDelete":
@@ -629,9 +742,33 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             fill = p["selected"] if pressed else (p["hover"] if hovered else p["sheet"])
             border = p["focus"] if focused else (p["line_strong"] if hovered else p["border_strong"])
             return 8, fill, border
-        if name in {"providerAction", "providerRevealKey"}:
-            border = p["border"] if disabled else p["border_strong"]
-            return 10, p["hover"] if (not disabled and hovered) else p["panel"], border
+        if widget.property("settingsActionButton"):
+            if disabled:
+                return 9, p["wash"], p["line"]
+            return 9, p["hover"] if hovered else p["wash"], p["line_strong"] if hovered else p["line"]
+        if name in {
+                "providerAction", "providerRevealKey", "settingsOpenThemeConfig",
+                "settingsProjectPermissionPolicy", "settingsProjectConfigTrust",
+                "settingsProjectMcpTrust", "mcpTestAll",
+                "settingsOpenShortcuts", "settingsToolsResetDefaults",
+                "settingsProjectRulesSave", "settingsPermRuleAdd", "settingsTrustedDirAdd"}:
+            if disabled:
+                return 10, p["wash"], p["line"]
+            return 10, p["hover"] if hovered else p["panel"], p["border_strong"]
+        if name == "mcpFilterTab":
+            if checked:
+                return 8, p["panel"], p["border_strong"]
+            if hovered:
+                return 8, p["hover"], None
+            return None
+        if name == "settingsSegmentOption":
+            if checked:
+                active_fill = p["selected"] if theme.is_dark() else p["panel"]
+                active_border = p["border_strong"] if theme.is_dark() else p["line_strong"]
+                return 7, active_fill, active_border
+            if hovered:
+                return 7, p["hover"], None
+            return None
         if name == "providerPrimary":
             color = p["disabled"] if disabled else (p["muted"] if pressed else (p["sub"] if hovered else p["text"]))
             return 10, color, color
@@ -661,7 +798,7 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             return 8, p["hover"] if hovered else p["panel"], p["faint"] if hovered else p["border_strong"]
         return None
 
-    if name == "providerModeTabs":
+    if name in {"providerModeTabs", "mcpFilterTabs"}:
         return 10, p["selected"], p["line"]
 
     if isinstance(widget, QLineEdit):
@@ -678,7 +815,7 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
         return None
 
     if isinstance(widget, QComboBox):
-        if type(widget).__name__ == "FontSizeChoice":
+        if type(widget).__name__ in {"UnitChoice", "FontSizeChoice", "GlassOpacityChoice", "ScrollbarWidthChoice"}:
             return None
         if _has_ancestor(widget, "providerEditor"):
             return 10, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
@@ -698,8 +835,10 @@ class _CrispSurfaceFilter(QObject):
     """在 QSS 透明边框下绘制设备像素对齐的圆角底色与 1px 同心环描边。"""
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.Paint and isinstance(watched, QWidget):
-            spec = _crisp_surface_spec(watched, palette())
+        if event.type() != QEvent.Type.Paint:
+            return False
+        if isinstance(watched, QWidget):
+            spec = _crisp_surface_spec(watched, _fast_palette())
             if spec is not None:
                 radius, fill, border = spec
                 with QPainter(watched) as painter:
@@ -719,12 +858,13 @@ def _crisp_filter() -> _CrispSurfaceFilter:
 
 def bind_crisp_surfaces(root: QWidget) -> None:
     """为指定子树中匹配规则的圆角控件挂载 1px 设备像素对齐描边。"""
-    p = palette()
+    p = _fast_palette()
     surface_filter = _crisp_filter()
     for widget in (root, *root.findChildren(QWidget)):
         if _is_chat_preview(widget) or widget.property("_crispSurfaceBound"):
             continue
-        if _crisp_surface_spec(widget, p) is not None or widget.objectName() in {"providerEditor", "providerMode"}:
+        if _crisp_surface_spec(widget, p) is not None or widget.objectName() in {"providerEditor", "providerMode", "mcpFilterTab"}:
+            _cached_ancestors(widget)
             widget.setProperty("_crispSurfaceBound", True)
             widget.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
             widget.installEventFilter(surface_filter)

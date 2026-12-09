@@ -41,6 +41,13 @@ SETTINGS_MODELS = (ASSETS / "settings-models.svg").read_text(encoding="utf-8").s
 # 设置页「个人资料」分类的人像：与上面三枚同源——线宽 1.05 的描边，
 # 摆在一起不会有一枚比别的粗一圈。
 SETTINGS_PROFILE = (ASSETS / "settings-profile.svg").read_text(encoding="utf-8").split("\n")[1]
+SETTINGS_APPEARANCE = (ASSETS / "settings-appearance.svg").read_text(encoding="utf-8").split("\n")[1]
+SETTINGS_WORKSPACE = (ASSETS / "settings-workspace.svg").read_text(encoding="utf-8").split("\n")[1]
+SETTINGS_MEMORY = (ASSETS / "settings-memory.svg").read_text(encoding="utf-8").split("\n")[1]
+SETTINGS_PERMISSIONS = (ASSETS / "settings-permissions.svg").read_text(encoding="utf-8").split("\n")[1]
+SETTINGS_MCP = (ASSETS / "settings-mcp.svg").read_text(encoding="utf-8").split("\n")[1]
+SETTINGS_SHORTCUTS = (ASSETS / "settings-shortcuts.svg").read_text(encoding="utf-8").split("\n")[1]
+SETTINGS_DIAGNOSTICS = (ASSETS / "settings-diagnostics.svg").read_text(encoding="utf-8").split("\n")[1]
 
 _ICONS_REGISTERED = False
 
@@ -55,8 +62,15 @@ def glyph(name, color, dpr=1, size=18):
             "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
             "chat": '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
             "settings_general": SETTINGS_GEAR,
+            "settings_appearance": SETTINGS_APPEARANCE,
+            "settings_workspace": SETTINGS_WORKSPACE,
+            "settings_memory": SETTINGS_MEMORY,
+            "settings_permissions": SETTINGS_PERMISSIONS,
             "settings_models": SETTINGS_MODELS,
             "settings_tools": SETTINGS_TOOLS,
+            "settings_mcp": SETTINGS_MCP,
+            "settings_shortcuts": SETTINGS_SHORTCUTS,
+            "settings_diagnostics": SETTINGS_DIAGNOSTICS,
             "settings_profile": SETTINGS_PROFILE,
             "settings": SETTINGS_GEAR,
         })
