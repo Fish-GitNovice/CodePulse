@@ -110,3 +110,6 @@ _tmp_home/
 
 # 测试运行时写出的 QSettings 探针文件（每次跑都会重建）
 tests/_theme_probe.ini
+
+# PyInstaller 打包产物目录（dist2 是加了后缀重试的那次，一并忽略）
+dist*/
