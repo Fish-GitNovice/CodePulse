@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+import subprocess
 import threading
 import time
 import webbrowser
@@ -10,7 +14,7 @@ import uuid
 from PySide6.QtCore import QObject, Signal
 from shiboken6 import isValid
 
-from codepulse.account import AccountStore, BrowserOpenError, SignCanceled, describe_error
+from codepulse.account import AccountStore, BrowserOpenError, LocalServiceUnavailableError, SignCanceled, describe_error
 from codepulse.account.protocol import STEP_BROWSER_OPEN, STEP_STATE_RECEIVED, STEP_TOKEN_RECEIVED, STEP_POLL_RETRY
 
 
@@ -94,8 +98,9 @@ class BrowserLogin(QObject):
 
     @property
     def status_text(self):
-        return {"connecting": "正在打开浏览器…", "waiting": "等待浏览器授权",
-                "reconnecting": "连接中断，正在重试…", "syncing": "正在同步账号…"}.get(self.state, "无需登录也能使用")
+        return {"starting_service": "正在启动本地登录服务…", "connecting": "正在打开浏览器…",
+                "waiting": "等待浏览器授权", "reconnecting": "连接中断，正在重试…",
+                "syncing": "正在同步账号…"}.get(self.state, "无需登录也能使用")
 
     def _set_state(self, state):
         self.state = state
@@ -160,13 +165,73 @@ class BrowserLogin(QObject):
         else:
             self.failed.emit("没能打开浏览器，请检查默认浏览器后再次点击登录。")
 
-    def _run(self, attempt, cancel):
+    def _ensure_local_service(self, attempt: int, cancel: threading.Event) -> bool:
+        """若本机已安装对应端点的 CodePulse 本地认证服务，则自动拉起并等待就绪。"""
+        config_dir = getattr(self.store, "config_dir", None)
+        origin = getattr(getattr(self.manager, "config", None), "origin", "")
+        if not config_dir or not origin:
+            return False
+        service_dir = Path(config_dir) / "service"
+        config_file = service_dir / "service.json"
+        controller = service_dir / "app" / "local_service.py"
+        if not (config_file.is_file() and controller.is_file()):
+            return False
         try:
-            session = self.manager.login(
+            service_config = json.loads(config_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if (service_config.get("service") != "codepulse-local-auth-v1"
+                or service_config.get("origin") != origin):
+            return False
+        executable = Path(str(service_config.get("python") or ""))
+        if os.name == "nt" and executable.name.casefold() == "python.exe":
+            windowless = executable.with_name("pythonw.exe")
+            if windowless.is_file():
+                executable = windowless
+        if not executable.is_file():
+            return False
+
+        self._emit_safe(self._step, attempt, "starting_service", {})
+        flags = 0
+        if os.name == "nt":
+            flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                     | getattr(subprocess, "DETACHED_PROCESS", 0))
+        try:
+            process = subprocess.Popen(
+                [str(executable), "-X", "utf8", str(controller), "start", "--root", str(service_dir)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                close_fds=True, creationflags=flags,
+            )
+        except OSError:
+            return False
+        deadline = time.monotonic() + 65.0
+        while process.poll() is None:
+            if cancel.is_set():
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            cancel.wait(0.2)
+        return process.returncode == 0
+
+    def _run(self, attempt, cancel):
+        def call_login():
+            return self.manager.login(
                 open_browser=True, cancel=cancel, login_session_id=self._login_session_id,
                 device_nonce=self.store.device_nonce(),
                 on_step=lambda name, detail=None: (
                     self._emit_safe(self._step, attempt, name, detail or {}) if not cancel.is_set() else None))
+
+        try:
+            try:
+                session = call_login()
+            except LocalServiceUnavailableError:
+                if cancel.is_set() or not self._ensure_local_service(attempt, cancel):
+                    raise
+                if cancel.is_set():
+                    raise SignCanceled("登录已取消")
+                self._emit_safe(self._step, attempt, "connecting", {})
+                session = call_login()
         except SignCanceled:
             if not cancel.is_set():
                 self._emit_safe(self._error, attempt, "登录已取消，可以再次点击登录。")
@@ -183,7 +248,13 @@ class BrowserLogin(QObject):
     def _on_step(self, attempt, name, detail):
         if attempt != self._attempt or not self.running:
             return
-        if name == STEP_STATE_RECEIVED:
+        if name == "starting_service":
+            self._set_state("starting_service")
+            self.status.emit("正在启动本地登录服务…")
+        elif name == "connecting":
+            self._set_state("connecting")
+            self.status.emit("正在打开浏览器登录…")
+        elif name == STEP_STATE_RECEIVED:
             self.auth_url = str(detail.get("auth_url") or "")
             self._link_deadline = time.monotonic() + getattr(getattr(self.manager, "config", None), "timeout", 300)
             self._set_state("waiting")
