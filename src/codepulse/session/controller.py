@@ -45,6 +45,7 @@ class SessionController:
         self._file_history_lock = threading.Lock()
         self._journals: dict[str, ExecutionJournal] = {}
         self._file_history: FileHistory | None = None
+        self.auto_checkpoints_enabled: bool = True
         self.permission_grants: set[tuple[str, str]] = set()
         self.mcp_session_grants: set[Any] = set()
         self._pending_checkpoints: list[tuple[list[Message], str]] = []
@@ -266,6 +267,8 @@ class SessionController:
         self.conversation.add_user(text, images=images, attachment_context=attachment_context)
 
     def _make_checkpoint(self, messages: list[Message], label: str) -> None:
+        if not getattr(self, "auto_checkpoints_enabled", True):
+            return
         try:
             self.file_history.make_snapshot(messages, label)
         except (OSError, ValueError):

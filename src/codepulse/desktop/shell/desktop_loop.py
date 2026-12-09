@@ -255,6 +255,9 @@ class _TurnHostOptions:
     active_skills: Any
     hook_engine: Any
     team_tool_filter: Callable[[str], bool] | None
+    reply_review_enabled: bool = True
+    custom_instructions: str = ""
+    auto_checkpoints_enabled: bool = True
 
 
 def _read_host_options(host: Any) -> _TurnHostOptions:
@@ -286,6 +289,9 @@ def _read_host_options(host: Any) -> _TurnHostOptions:
         active_skills=getattr(host, "active_skills", None),
         hook_engine=getattr(host, "hook_engine", None),
         team_tool_filter=getattr(host, "team_tool_filter", None),
+        reply_review_enabled=bool(getattr(host, "reply_review_enabled", True)),
+        custom_instructions=str(getattr(host, "custom_instructions", "") or ""),
+        auto_checkpoints_enabled=bool(getattr(host, "auto_checkpoints_enabled", True)),
     )
 
 
@@ -352,6 +358,9 @@ class TurnRunner:
         directive = CAPABILITY_DIRECTIVES.get(capability_mode or "", "")
         if directive:
             instructions = f"{instructions}\n\n{directive}".strip()
+        custom = str(getattr(self, "custom_instructions", "") or "").strip()
+        if custom:
+            instructions = f"{instructions}\n\n【用户全局自定义指令】\n{custom}".strip()
         prompt = build_system_prompt(
             self.project,
             getattr(provider_cfg, "model", ""),
@@ -612,7 +621,10 @@ class TurnRunner:
                     from codepulse.config import ProviderConfig
                     main_sig = _transport_signature(transport_cfg)
                     main_client = getattr(raw_provider, "_client", None)
-                    review_enabled = os.getenv("CODEPULSE_REPLY_REVIEW", "1") != "0"
+                    review_enabled = (
+                        os.getenv("CODEPULSE_REPLY_REVIEW", "1") != "0"
+                        and getattr(opts, "reply_review_enabled", True)
+                    )
                     if isinstance(provider_cfg, ProviderConfig):
                         from codepulse.reasoning import background_config, reasoning_active
 
@@ -728,7 +740,8 @@ class TurnRunner:
                         permission_engine=permission,
                         permission_prompt=prompt_cb,
                         context_runtime=None if controller is not None else opts.context_runtime,
-                        file_history=None if controller is not None else opts.file_history,
+                        file_history=(None if (controller is not None or not opts.auto_checkpoints_enabled)
+                                      else opts.file_history),
                         active_skills=opts.active_skills,
                         hook_engine=opts.hook_engine,
                         tool_filter=opts.team_tool_filter,
@@ -748,7 +761,7 @@ class TurnRunner:
                     # 测试替身常直接声明 `permission_engine` 或检查 `max_iterations` 关键字参数。
                     options: dict[str, Any] = {"agent_factory": Agent} if controller is not None else {
                         "context_runtime": opts.context_runtime,
-                        "file_history": opts.file_history}
+                        "file_history": (opts.file_history if opts.auto_checkpoints_enabled else None)}
                     if tool_loading is not None:
                         options["tool_loading"] = tool_loading
                     self.agent = factory(provider, registry, system_prompt,
@@ -763,7 +776,7 @@ class TurnRunner:
                 from codepulse.model_scope import execution_source
                 self.agent.model_source = execution_source(self)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
-                if memory_manager is not None:
+                if memory_manager is not None and getattr(self.preferences, "auto_memory_enabled", True):
                     from codepulse.memory.automatic import AutomaticMemory
                     services = getattr(self, '_automatic_memory_services', None)
                     if not isinstance(services, list):

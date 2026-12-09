@@ -136,6 +136,8 @@ class _GlassTurnsMixin:
         self.session_runs.finished()
         self._pending_prompt = None
         self.busy = False
+        if hasattr(self, "_sync_sleep_guard"):
+            self._sync_sleep_guard()
         if hasattr(self, "transcript"):
             self.transcript.set_busy(False)
         self._input_changed()
@@ -300,6 +302,8 @@ class _GlassTurnsMixin:
         self.session_controller.prepare_turn()
         self._turn_provider_config = self._effective_provider_config(self.providers[self.provider_index])
         self.busy = True
+        if hasattr(self, "_sync_sleep_guard"):
+            self._sync_sleep_guard()
         self._keep_animating()
         self.transcript.set_busy(True)
         self._cancel_requested.clear()

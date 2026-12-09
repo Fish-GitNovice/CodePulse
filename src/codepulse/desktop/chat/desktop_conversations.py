@@ -1077,6 +1077,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                     w.project_registry.touch_activity(w.project, w.session_id)
             w._persist_usage(async_write=True)
             w.busy = False
+            if hasattr(w, "_sync_sleep_guard"):
+                w._sync_sleep_guard()
             w.transcript.set_busy(False)
         w.provider_menu.setEnabled(True)
         w.permission_menu.setEnabled(not w.plan_mode)
@@ -1142,6 +1144,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         # 成品的两个落点同一拍：对话里的卡片由 `set_generating(False)` 亮出，
         # 右栏的自动展开也只能到这时再顶开。
         w.file_workspace.reveal_pending_output()
+        if getattr(w, "notify_on_complete", True) and not w.isHidden() and not w.isActiveWindow():
+            from PySide6.QtWidgets import QApplication
+            QApplication.alert(w)
 
     def _sync_reply_timestamp(self):
         """The live grouped reply uses the same first record as history restore."""

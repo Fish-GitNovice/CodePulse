@@ -83,8 +83,10 @@ class ModelRuntimeController:
             if providers:
                 active = providers[min(max(host.provider_index, 0), len(providers) - 1)]
                 if active is config or model_key(active) == key:
-                    return str(getattr(prefs, "reasoning_level", "") or "")
-        return ""
+                    legacy = str(getattr(prefs, "reasoning_level", "") or "")
+                    if legacy:
+                        return legacy
+        return str(getattr(prefs, "default_reasoning_level", "") or "")
 
     def effective_provider_config(self, config):
         from codepulse.reasoning import with_reasoning_level
@@ -409,7 +411,18 @@ class ModelRuntimeController:
         host.show_elapsed = host.preferences.show_elapsed
         host.show_thinking = host.preferences.show_thinking
         host.stream_animation = host.preferences.stream_animation
+        host.expand_activity_details = host.preferences.expand_activity_details
+        host.notify_on_complete = host.preferences.notify_on_complete
+        host.confirm_full_access = host.preferences.confirm_full_access
         host.capability_mode = host.preferences.capability_mode
+        if getattr(host, "input", None) is not None:
+            host.input.send_shortcut = host.preferences.send_shortcut
+        if getattr(host, "send_button", None) is not None:
+            host.send_button.setToolTip(
+                "发送 · Ctrl+Enter" if host.preferences.send_shortcut == "ctrl_enter" else "发送 · Enter"
+            )
+        if getattr(host, "transcript", None) is not None:
+            host.transcript.auto_scroll_enabled = host.preferences.auto_scroll_chat
         if host._model_config_watch is not None:
             host._model_config_watch.reset()
 

@@ -185,6 +185,10 @@ class PermissionSelector(GlassSelector):
     def request_full_access(self):
         if not self.isEnabled() or self.currentData() == "bypassPermissions":
             return
+        if not getattr(self.window(), "confirm_full_access", True):
+            self._dismiss_popup()
+            self.setCurrentIndex(1)
+            return
         if self.confirmation_dialog is not None:
             self.confirmation_dialog.raise_()
             return

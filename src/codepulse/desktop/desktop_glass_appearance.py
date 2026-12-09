@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtGui import QPalette
@@ -76,7 +77,40 @@ class _GlassAppearanceMixin:
         self.show_elapsed = preferences.show_elapsed
         self.show_thinking = preferences.show_thinking
         self.stream_animation = preferences.stream_animation
+        self.expand_activity_details = preferences.expand_activity_details
+        self.notify_on_complete = preferences.notify_on_complete
+        self.confirm_full_access = preferences.confirm_full_access
+        self.prevent_sleep_during_turn = preferences.prevent_sleep_during_turn
+        self.reply_review_enabled = preferences.reply_review_enabled
+        self.auto_checkpoints_enabled = preferences.auto_checkpoints_enabled
+        self.custom_instructions = preferences.custom_instructions
+        self._sync_proxy_env(getattr(preferences, "proxy_url", ""))
+        from codepulse.permission.os_sandbox import set_os_sandbox_enabled
+        from codepulse.compact.manager import set_auto_compact_enabled
+        set_os_sandbox_enabled(preferences.os_sandbox_enabled)
+        set_auto_compact_enabled(preferences.auto_compact_enabled)
+        if getattr(self, "session_controller", None) is not None:
+            self.session_controller.auto_checkpoints_enabled = preferences.auto_checkpoints_enabled
+        self._sync_sleep_guard()
+        if getattr(self, "input", None) is not None:
+            self.input.send_shortcut = preferences.send_shortcut
+        if getattr(self, "send_button", None) is not None:
+            self.send_button.setToolTip(
+                "发送 · Ctrl+Enter" if preferences.send_shortcut == "ctrl_enter" else "发送 · Enter"
+            )
+        if getattr(self, "transcript", None) is not None:
+            self.transcript.auto_scroll_enabled = preferences.auto_scroll_chat
+        from codepulse.desktop.theme.desktop_smooth_scroll import set_smooth_scroll_enabled
+        set_smooth_scroll_enabled(getattr(preferences, "smooth_scroll", True))
         appearance = controller.effective if controller is not None else preferences
+        workspace = getattr(self, "file_workspace", None)
+        if workspace is not None and hasattr(workspace, "sync_code_preferences"):
+            workspace.sync_code_preferences(
+                font_size=getattr(appearance, "code_font_size", 13),
+                word_wrap=getattr(preferences, "code_word_wrap", True),
+                terminal_shell=getattr(preferences, "terminal_shell", "auto"),
+                terminal_scrollback=getattr(preferences, "terminal_scrollback", 2000),
+            )
         from codepulse.desktop.shell import desktop_visual_shell as visual_shell
         theme.set_animation_theme(
             False if visual_shell.is_lightweight_shell(host=self)
@@ -94,6 +128,40 @@ class _GlassAppearanceMixin:
                     or (transcript is not None and getattr(transcript, "appearance", None) is None)):
                 self._apply_appearance(appearance, fields=None)
         visual_shell.sync_visual_effects(self)
+
+    def _sync_proxy_env(self, proxy_url: str):
+        """将设置中的网络代理实时同步到进程环境，留空时恢复初始环境变量。"""
+        keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        clean = str(proxy_url or "").strip()
+        if not hasattr(self, "_initial_proxy_env"):
+            if not clean:
+                return
+            self._initial_proxy_env = {k: os.environ.get(k) for k in keys}
+        if not clean:
+            for k, orig in self._initial_proxy_env.items():
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+            return
+        for k in keys:
+            os.environ[k] = clean
+
+    def _sync_sleep_guard(self):
+        """在长任务运行期间按用户偏好阻止系统休眠，结束后立即恢复。"""
+        active = bool(getattr(self, "busy", False)) and bool(getattr(self, "prevent_sleep_during_turn", False))
+        previous = bool(getattr(self, "_sleep_guard_active", False))
+        if active == previous:
+            return
+        self._sleep_guard_active = active
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            flags = 0x80000000 | (0x00000001 if active else 0)
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        except (AttributeError, OSError):
+            pass
 
     def _apply_input_palette(self):
         """Keep the placeholder readable in the current theme."""
@@ -377,6 +445,8 @@ class _GlassAppearanceMixin:
         if full or 'scrollbar_width' in fields:
             self.file_workspace.sync_scrollbars(preferences.scrollbar_width)
             self._sync_transcript_right_chrome()
+        if (full or 'code_font_size' in fields) and hasattr(self.file_workspace, "sync_code_preferences"):
+            self.file_workspace.sync_code_preferences(font_size=getattr(preferences, "code_font_size", 13))
         automation = self._automation_page
         if automation is not None:
             automation.detail.apply_appearance(

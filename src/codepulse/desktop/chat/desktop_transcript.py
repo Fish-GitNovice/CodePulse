@@ -353,6 +353,7 @@ class ChatTranscript(QScrollArea):
         self.appearance = None
         self.current = None
         self.busy = False
+        self.auto_scroll_enabled = True
         self.follow_bottom = True
         self._restore_depth = 0
         self._restore_preserve_scroll = False
@@ -747,6 +748,9 @@ class ChatTranscript(QScrollArea):
             self._batch_scroll_dirty = True
             return
         self._update_edge_fade()
+        if not getattr(self, "auto_scroll_enabled", True):
+            self.follow_bottom = False
+            return
         if self.follow_bottom and not self._scroll_timer.isActive():
             self._scroll_timer.start(0)
 
@@ -769,6 +773,11 @@ class ChatTranscript(QScrollArea):
     def follow_latest(self):
         """Follow the newest message, including after an asynchronous page swap."""
         self._wheel_scroll.stop()
+        if not getattr(self, "auto_scroll_enabled", True):
+            self.follow_bottom = False
+            self._scroll_timer.stop()
+            self._update_edge_fade()
+            return
         self.follow_bottom = True
         self._scroll_timer.stop()
         self._update_edge_fade()
@@ -778,7 +787,7 @@ class ChatTranscript(QScrollArea):
         self._scroll_timer.start(0)
 
     def _scroll_bottom(self):
-        if self.follow_bottom:
+        if self.follow_bottom and getattr(self, "auto_scroll_enabled", True):
             self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
 
     def _relayout_rows(self, *, force=False, changed=None, adopt_width=False, transient=False):

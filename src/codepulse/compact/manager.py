@@ -33,6 +33,19 @@ from .budget import compaction_threshold, input_limit, safety_margin
 from .recovery import build_recovery_attachment
 from .state import SessionRuntime
 from .summary_prompt import SUMMARY_SYSTEM_PROMPT
+
+_AUTO_COMPACT_ENABLED = True
+
+
+def set_auto_compact_enabled(enabled: bool) -> None:
+    """设置是否启用接近上下文上限时的自动压缩。"""
+    global _AUTO_COMPACT_ENABLED
+    _AUTO_COMPACT_ENABLED = bool(enabled)
+
+
+def auto_compact_enabled() -> bool:
+    """返回当前是否允许自动压缩上下文。"""
+    return _AUTO_COMPACT_ENABLED
 from .token import count_tokens_with_fallback, message_chars, message_units, request_overhead
 
 
@@ -345,7 +358,7 @@ class ContextManager:
         overhead_tokens: int = 0,
         output_tokens: int = 0,
     ) -> bool:
-        if not messages or self.runtime.auto_compact.tripped():
+        if not _AUTO_COMPACT_ENABLED or not messages or self.runtime.auto_compact.tripped():
             return False
         deduped = deduplicate_results(messages, runtime=self.runtime)
         out = output_tokens if output_tokens > 0 else int(getattr(self.provider, '_max_output_tokens', 0) or 0)

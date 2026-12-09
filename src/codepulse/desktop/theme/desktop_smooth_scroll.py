@@ -10,6 +10,18 @@ from PySide6.QtWidgets import QAbstractItemView, QApplication, QPlainTextEdit
 MAX_GC_HOLD_SECONDS = 1.5
 _SCROLL_GC_HOLDERS: dict[int, float] = {}
 _SCROLL_GC_PRIOR_ENABLED: bool | None = None
+_SMOOTH_SCROLL_ENABLED: bool = True
+
+
+def set_smooth_scroll_enabled(enabled: bool) -> None:
+    """开启或关闭全应用平滑滚轮缓动。"""
+    global _SMOOTH_SCROLL_ENABLED
+    _SMOOTH_SCROLL_ENABLED = bool(enabled)
+
+
+def smooth_scroll_enabled() -> bool:
+    """返回当前是否启用平滑滚轮缓动。"""
+    return _SMOOTH_SCROLL_ENABLED
 
 
 def _prune_expired_scroll_gc_holds(now: float | None = None) -> None:
@@ -130,6 +142,9 @@ class SmoothWheelScroll(QObject):
         pass
 
     def wheel(self, event):
+        if not _SMOOTH_SCROLL_ENABLED:
+            self.stop()
+            return False
         if (not event.pixelDelta().isNull() or event.phase() == Qt.ScrollPhase.ScrollMomentum
                 or not event.angleDelta().y()
                 or event.angleDelta().x() or event.modifiers() != Qt.KeyboardModifier.NoModifier

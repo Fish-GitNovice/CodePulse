@@ -59,6 +59,25 @@ class Preferences:
     # 忙时发送方式（对齐 WorkBuddy「队列发送方式」）：immediate=立即引导当前回复
     # （steer，默认，保持既有行为）；queue=忙时入队，本轮结束后自动作为新一轮发送。
     queue_send_mode: str = "immediate"
+    send_shortcut: str = "enter"
+    expand_activity_details: bool = False
+    auto_scroll_chat: bool = True
+    notify_on_complete: bool = True
+    confirm_full_access: bool = True
+    smooth_scroll: bool = True
+    prevent_sleep_during_turn: bool = False
+    reply_review_enabled: bool = True
+    os_sandbox_enabled: bool = True
+    auto_compact_enabled: bool = True
+    auto_checkpoints_enabled: bool = True
+    custom_instructions: str = ""
+    code_font_size: int = 13
+    code_word_wrap: bool = True
+    terminal_shell: str = "auto"
+    terminal_scrollback: int = 2000
+    auto_memory_enabled: bool = True
+    default_reasoning_level: str = ""
+    proxy_url: str = ""
     # Empty preserves the model's configured/default effort until explicitly chosen.
     reasoning_level: str = ""
     reasoning_levels: dict[str, str] = field(default_factory=dict)
@@ -77,6 +96,7 @@ class Preferences:
 APPEARANCE_BOUNDS = {
     "glass_opacity": (0, 80),
     "chat_font_size": CHAT_FONT_BOUNDS,
+    "code_font_size": (11, 20),
     "scrollbar_width": (6, 16),
     # 气泡不透明度曾经游离在钳制表外：存得进、读不回（每次加载都静默回落默认值）。
     # 归位到外观口径后与其它透明度一样按 0–100 夹取并完整往返。
@@ -92,7 +112,13 @@ PREFERENCE_FIELDS = (
     "show_thinking", "stream_animation", "startup_animation", "startup_animation_style",
     "wallpaper_effects_enabled",
     "enabled_tools", "permission_mode",
-    "capability_mode", "queue_send_mode", "reasoning_level", "reasoning_levels", "glass_opacity", "bubble_opacity", "chat_font_size",
+    "capability_mode", "queue_send_mode", "send_shortcut", "expand_activity_details",
+    "auto_scroll_chat", "notify_on_complete", "confirm_full_access", "smooth_scroll",
+    "prevent_sleep_during_turn", "reply_review_enabled", "os_sandbox_enabled",
+    "auto_compact_enabled", "auto_checkpoints_enabled", "custom_instructions",
+    "code_font_size", "code_word_wrap", "terminal_shell", "terminal_scrollback",
+    "auto_memory_enabled", "default_reasoning_level", "proxy_url",
+    "reasoning_level", "reasoning_levels", "glass_opacity", "bubble_opacity", "chat_font_size",
     "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version", "ui_tools_version", "terminal_tools_version", "git_tools_version",
 )
 
@@ -101,12 +127,27 @@ _VALID_BOOT_STYLES = {"direct", "video"}
 _VALID_PERMISSIONS = {"default", "acceptEdits", "plan", "bypassPermissions"}
 _VALID_CAPABILITIES = {"fast", "balanced", "thorough"}
 _VALID_QUEUE_SEND_MODES = {"immediate", "queue"}
+_VALID_SEND_SHORTCUTS = {"enter", "ctrl_enter"}
+_VALID_TERMINAL_SHELLS = {"auto", "git_bash", "powershell", "cmd"}
+TERMINAL_SCROLLBACK_CHOICES = (1000, 2000, 5000, 10000)
 
 # 队列发送方式的选项口径（标题, 存储值, 说明）：设置页下拉与状态提示共用，
 # 放在这里避免界面模块互相导入。
 QUEUE_SEND_MODES = (
     ("立即发送", "immediate", "直接插入当前回复并引导处理"),
     ("本轮结束后发送", "queue", "等当前回复结束后自动发送"),
+)
+
+SEND_SHORTCUT_MODES = (
+    ("Enter 发送", "enter", "Enter 发送消息，Shift+Enter 换行"),
+    ("Ctrl+Enter 发送", "ctrl_enter", "Ctrl+Enter 发送消息，Enter 换行"),
+)
+
+TERMINAL_SHELL_MODES = (
+    ("自动检测", "auto", "优先使用 Git Bash，不可用时回退系统默认 Shell"),
+    ("Git Bash", "git_bash", "使用 Git 安装目录下的 bash.exe"),
+    ("PowerShell", "powershell", "使用 Windows PowerShell / pwsh"),
+    ("命令提示符 (CMD)", "cmd", "使用系统 cmd.exe"),
 )
 
 
@@ -225,6 +266,26 @@ def preferences_from_mapping(
             enabled_tools += GIT_TOOL_NAMES
         capability_mode = str(value("capability_mode"))
         queue_send_mode = str(value("queue_send_mode"))
+        send_shortcut = str(value("send_shortcut"))
+        expand_activity_details = value("expand_activity_details")
+        auto_scroll_chat = value("auto_scroll_chat")
+        notify_on_complete = value("notify_on_complete")
+        confirm_full_access = value("confirm_full_access")
+        smooth_scroll = value("smooth_scroll")
+        prevent_sleep_during_turn = value("prevent_sleep_during_turn")
+        reply_review_enabled = value("reply_review_enabled")
+        os_sandbox_enabled = value("os_sandbox_enabled")
+        auto_compact_enabled = value("auto_compact_enabled")
+        auto_checkpoints_enabled = value("auto_checkpoints_enabled")
+        raw_custom_inst = value("custom_instructions")
+        custom_instructions = str(raw_custom_inst)[:4000] if isinstance(raw_custom_inst, str) else base.custom_instructions
+        code_word_wrap = value("code_word_wrap")
+        terminal_shell = str(value("terminal_shell"))
+        terminal_scrollback = integer(value("terminal_scrollback"), base.terminal_scrollback)
+        auto_memory_enabled = value("auto_memory_enabled")
+        raw_proxy = value("proxy_url")
+        proxy_url = str(raw_proxy).strip()[:512] if isinstance(raw_proxy, str) else base.proxy_url
+        default_reasoning_level = str(value("default_reasoning_level"))
         reasoning_level = str(value("reasoning_level"))
         raw_levels = value("reasoning_levels")
         if isinstance(raw_levels, str):
@@ -284,6 +345,36 @@ def preferences_from_mapping(
         capability_mode = "balanced"
     if queue_send_mode not in _VALID_QUEUE_SEND_MODES:
         queue_send_mode = base.queue_send_mode
+    if send_shortcut not in _VALID_SEND_SHORTCUTS:
+        send_shortcut = base.send_shortcut
+    if not isinstance(expand_activity_details, bool):
+        expand_activity_details = base.expand_activity_details
+    if not isinstance(auto_scroll_chat, bool):
+        auto_scroll_chat = base.auto_scroll_chat
+    if not isinstance(notify_on_complete, bool):
+        notify_on_complete = base.notify_on_complete
+    if not isinstance(confirm_full_access, bool):
+        confirm_full_access = base.confirm_full_access
+    if not isinstance(smooth_scroll, bool):
+        smooth_scroll = base.smooth_scroll
+    if not isinstance(prevent_sleep_during_turn, bool):
+        prevent_sleep_during_turn = base.prevent_sleep_during_turn
+    if not isinstance(reply_review_enabled, bool):
+        reply_review_enabled = base.reply_review_enabled
+    if not isinstance(os_sandbox_enabled, bool):
+        os_sandbox_enabled = base.os_sandbox_enabled
+    if not isinstance(auto_compact_enabled, bool):
+        auto_compact_enabled = base.auto_compact_enabled
+    if not isinstance(auto_checkpoints_enabled, bool):
+        auto_checkpoints_enabled = base.auto_checkpoints_enabled
+    if not isinstance(code_word_wrap, bool):
+        code_word_wrap = base.code_word_wrap
+    if terminal_shell not in _VALID_TERMINAL_SHELLS:
+        terminal_shell = base.terminal_shell
+    if terminal_scrollback not in TERMINAL_SCROLLBACK_CHOICES:
+        terminal_scrollback = base.terminal_scrollback
+    if not isinstance(auto_memory_enabled, bool):
+        auto_memory_enabled = base.auto_memory_enabled
     return Preferences(
         provider_index=index,
         provider_key=value("provider_key") if isinstance(value("provider_key"), str) else "",
@@ -302,6 +393,24 @@ def preferences_from_mapping(
         permission_mode=permission_mode,
         capability_mode=capability_mode,
         queue_send_mode=queue_send_mode,
+        send_shortcut=send_shortcut,
+        expand_activity_details=expand_activity_details,
+        auto_scroll_chat=auto_scroll_chat,
+        notify_on_complete=notify_on_complete,
+        confirm_full_access=confirm_full_access,
+        smooth_scroll=smooth_scroll,
+        prevent_sleep_during_turn=prevent_sleep_during_turn,
+        reply_review_enabled=reply_review_enabled,
+        os_sandbox_enabled=os_sandbox_enabled,
+        auto_compact_enabled=auto_compact_enabled,
+        auto_checkpoints_enabled=auto_checkpoints_enabled,
+        custom_instructions=custom_instructions,
+        code_word_wrap=code_word_wrap,
+        terminal_shell=terminal_shell,
+        terminal_scrollback=terminal_scrollback,
+        auto_memory_enabled=auto_memory_enabled,
+        proxy_url=proxy_url,
+        default_reasoning_level=(default_reasoning_level if default_reasoning_level in {"low", "high", "max"} else ""),
         reasoning_level=reasoning_level if reasoning_level in {"low", "high", "max"} else "",
         reasoning_levels=reasoning_levels,
         **appearance,
@@ -336,6 +445,25 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "git_tools_version": preferences.git_tools_version,
         "capability_mode": preferences.capability_mode,
         "queue_send_mode": preferences.queue_send_mode,
+        "send_shortcut": preferences.send_shortcut,
+        "expand_activity_details": preferences.expand_activity_details,
+        "auto_scroll_chat": preferences.auto_scroll_chat,
+        "notify_on_complete": preferences.notify_on_complete,
+        "confirm_full_access": preferences.confirm_full_access,
+        "smooth_scroll": preferences.smooth_scroll,
+        "prevent_sleep_during_turn": preferences.prevent_sleep_during_turn,
+        "reply_review_enabled": preferences.reply_review_enabled,
+        "os_sandbox_enabled": preferences.os_sandbox_enabled,
+        "auto_compact_enabled": preferences.auto_compact_enabled,
+        "auto_checkpoints_enabled": preferences.auto_checkpoints_enabled,
+        "custom_instructions": preferences.custom_instructions,
+        "code_font_size": preferences.code_font_size,
+        "code_word_wrap": preferences.code_word_wrap,
+        "terminal_shell": preferences.terminal_shell,
+        "terminal_scrollback": preferences.terminal_scrollback,
+        "auto_memory_enabled": preferences.auto_memory_enabled,
+        "proxy_url": preferences.proxy_url,
+        "default_reasoning_level": preferences.default_reasoning_level,
         "reasoning_level": preferences.reasoning_level,
         "reasoning_levels": dict(preferences.reasoning_levels),
         "glass_opacity": preferences.glass_opacity,

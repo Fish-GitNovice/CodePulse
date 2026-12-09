@@ -1193,8 +1193,12 @@ class ActivityPanel(QWidget):
         return [(key, totals[key][0], totals[key][1]) for key in order]
 
     def _should_keep_open_on_finish(self, *, error="", stopped=False):
-        """失败或中途停止且没有最终正文时，保持已完成的过程轨迹可见（对齐主流 Agent）。"""
-        if not (error or stopped) or not self.has_own_details():
+        """失败或中途停止且没有最终正文时，或默认展开过程详情时保持轨迹可见。"""
+        if not self.has_own_details():
+            return False
+        if getattr(self.window(), "expand_activity_details", False):
+            return True
+        if not (error or stopped):
             return False
         owner = getattr(self, '_stream_owner', None)
         if owner is not None and owner._has_answer_body():

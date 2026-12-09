@@ -59,8 +59,22 @@ def _is_nt() -> bool:
     return os.name == "nt"
 
 
+_OS_SANDBOX_OVERRIDE: bool | None = None
+
+
+def set_os_sandbox_enabled(enabled: bool | None) -> None:
+    """更新系统级命令沙箱的用户默认偏好（未设置环境变量时生效）。"""
+    global _OS_SANDBOX_OVERRIDE
+    _OS_SANDBOX_OVERRIDE = None if enabled is None else bool(enabled)
+
+
 def sandbox_enabled() -> bool:
-    return os.environ.get(OS_SANDBOX_ENV, "auto").strip().lower() not in {"0", "false", "off", "no"}
+    raw = os.environ.get(OS_SANDBOX_ENV)
+    if raw is not None and raw.strip():
+        return raw.strip().lower() not in {"0", "false", "off", "no"}
+    if _OS_SANDBOX_OVERRIDE is not None:
+        return _OS_SANDBOX_OVERRIDE
+    return True
 
 
 class WindowsRunJob:

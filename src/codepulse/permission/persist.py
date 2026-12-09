@@ -195,3 +195,97 @@ def persist_default_mode(user_dir: str | Path | None, mode: str) -> Path:
     data["defaultMode"] = mode
     _write(target, data)
     return target
+
+
+def user_permissions_path(user_dir: str | Path | None = None) -> Path:
+    """用户级全局权限配置文件（~/.codepulse/permissions.yaml）。"""
+    return (
+        Path(user_dir).expanduser() / "permissions.yaml"
+        if user_dir is not None
+        else userdirs.path("permissions.yaml")
+    )
+
+
+def list_user_rules(user_dir: str | Path | None = None) -> list[dict[str, str]]:
+    """读取用户级 Allow / Deny 权限规则列表。"""
+    target = user_permissions_path(user_dir)
+    if not target.exists():
+        return []
+    try:
+        data = _load(target)
+    except ValueError:
+        return []
+    entries = data.get("rules")
+    if isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, list):
+        return []
+    result: list[dict[str, str]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        rule_text = str(item.get("rule") or "").strip()
+        effect = str(item.get("effect") or "").strip().lower()
+        if rule_text and effect in {"allow", "deny"}:
+            result.append({"rule": rule_text, "effect": effect})
+    return result
+
+
+def persist_user_rule(
+    user_dir: str | Path | None,
+    effect: str,
+    tool_name: str,
+    pattern: str = "*",
+) -> Path:
+    """向用户级权限文件追加一条 Allow / Deny 规则（自动校验语法并去重）。"""
+    from .rule import _parse_entry
+
+    clean_effect = str(effect or "").strip().lower()
+    if clean_effect not in {"allow", "deny"}:
+        raise ValueError("规则动作必须为 allow 或 deny")
+    normalized_tool = normalize_tool(tool_name)
+    if not normalized_tool:
+        raise ValueError("工具名称不能为空")
+    clean_pattern = str(pattern or "").strip()
+    rule_expr = normalized_tool if clean_pattern in {"", "*"} else f"{normalized_tool}({clean_pattern})"
+    target = user_permissions_path(user_dir)
+    entry = {"rule": rule_expr, "effect": clean_effect}
+    if _parse_entry(entry, target) is None:
+        raise ValueError("规则格式无效")
+    data = _load(target)
+    rules = data.setdefault("rules", [])
+    if isinstance(rules, dict):
+        rules = data["rules"] = [rules]
+    if not isinstance(rules, list):
+        raise ValueError("现有 rules 必须为列表，已保留原文件")
+    if not any(isinstance(item, dict) and str(item.get("rule") or "").strip() == rule_expr
+               and str(item.get("effect") or "").strip().lower() == clean_effect for item in rules):
+        rules.append(entry)
+    _write(target, data)
+    return target
+
+
+def remove_user_rule(user_dir: str | Path | None, rule_expr: str, effect: str) -> bool:
+    """从用户级权限文件移除指定的 Allow / Deny 规则。"""
+    target = user_permissions_path(user_dir)
+    if not target.exists():
+        return False
+    data = _load(target)
+    rules = data.get("rules")
+    if not isinstance(rules, list):
+        return False
+    clean_rule = str(rule_expr or "").strip()
+    clean_effect = str(effect or "").strip().lower()
+    kept = [
+        item for item in rules
+        if not (
+            isinstance(item, dict)
+            and str(item.get("rule") or "").strip() == clean_rule
+            and str(item.get("effect") or "").strip().lower() == clean_effect
+        )
+    ]
+    if len(kept) == len(rules):
+        return False
+    data["rules"] = kept
+    _write(target, data)
+    return True
