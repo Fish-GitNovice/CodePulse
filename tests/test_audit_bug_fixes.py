@@ -552,7 +552,7 @@ def test_settings_preserves_plan_permission_and_uses_forward_search(qapp, monkey
         assert not any(row.isVisible() for row in page.findChildren(SettingRow))
         search.setText("模型")
         qapp.processEvents()
-        assert nav.currentRow() == 2
+        assert nav.currentItem().text() == "模型"
 
         full_access = FullAccessDialog(win)
         try:

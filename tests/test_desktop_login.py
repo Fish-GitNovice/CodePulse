@@ -316,3 +316,60 @@ def test_browser_handoff_is_loaded_and_switch_signal_runs_on_gui_thread(app, tmp
         events.close()
         store.close()
         events.deleteLater()
+
+
+def test_local_service_auto_starts_when_installed_for_same_origin(app, tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from types import SimpleNamespace
+
+    store = AccountStore(tmp_path / "home")
+    service_dir = store.config_dir / "service"
+    (service_dir / "app").mkdir(parents=True)
+    controller = service_dir / "app" / "local_service.py"
+    controller.write_text("# stub", encoding="utf-8")
+    fake_python = service_dir / "python.exe"
+    fake_python.write_text("", encoding="utf-8")
+    (service_dir / "service.json").write_text(json.dumps({
+        "service": "codepulse-local-auth-v1",
+        "origin": "http://127.0.0.1:8765",
+        "python": str(fake_python),
+    }), encoding="utf-8")
+
+    class AutoStartManager(StubManager):
+        config = SimpleNamespace(origin="http://127.0.0.1:8765", timeout=300)
+
+        def login(self, **kwargs):
+            self.login_calls += 1
+            if self.login_calls == 1:
+                raise LocalServiceUnavailableError("无法连接本地登录服务（http://127.0.0.1:8765）")
+            kwargs["on_step"](STEP_STATE_RECEIVED, {"auth_url": "https://sso.test/?state=auto"})
+            kwargs["on_step"](STEP_BROWSER_OPEN, {"opened": True})
+            return make_session()
+
+    launched = []
+
+    class FakePopen:
+        def __init__(self, command, **_kwargs):
+            launched.append(command)
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    manager = AutoStartManager()
+    login = BrowserLogin(store, manager=manager)
+    accounts = []
+    login.succeeded.connect(accounts.append)
+    try:
+        login.start()
+        assert pump(lambda: bool(accounts))
+        assert accounts[0].uid == "u-1"
+        assert manager.login_calls == 2
+        assert len(launched) == 1 and launched[0][3] == str(controller) and launched[0][4] == "start"
+    finally:
+        login.cancel()
+        login.deleteLater()
+        store.close()
+        QApplication.processEvents()

@@ -440,21 +440,25 @@ def test_appearance_text_remains_readable_after_both_theme_transitions(window):
     window._open_settings_now()
     page = window._settings_dialog
     categories = page.findChild(QListWidget, "settingsCategories")
-    categories.setCurrentRow(category_row("general"))
-    for mode in (theme.DARK, theme.LIGHT):
-        choose_theme(window, mode)
-        settle(window)
-        labels = [label for label in page.findChildren(QLabel)
-                  if label.isVisible() and label.text() in {"通用设置", "界面与会话偏好", "字号大小"}]
-        assert len(labels) >= 3
-        for label in labels:
-            ink = label.palette().color(label.foregroundRole())
-            def luminance(color):
-                parts = [color.redF(), color.greenF(), color.blueF()]
-                parts = [x/12.92 if x <= .04045 else ((x+.055)/1.055)**2.4 for x in parts]
-                return sum(a*b for a,b in zip(parts, (.2126, .7152, .0722)))
-            a, b = sorted([luminance(ink), luminance(QColor(theme.token("canvas")))])
-            assert (b+.05)/(a+.05) >= 4.5, (label.text(), ink.name(), mode)
+    for cat_name, expected_texts in (
+        ("general", {"通用", "能力档位、发送方式与运行偏好", "默认能力模式"}),
+        ("appearance", {"外观", "主题模式、排版字体、玻璃质感与对话展示", "字号大小"}),
+    ):
+        categories.setCurrentRow(category_row(cat_name))
+        for mode in (theme.DARK, theme.LIGHT):
+            choose_theme(window, mode)
+            settle(window)
+            labels = [label for label in page.findChildren(QLabel)
+                      if label.isVisible() and label.text() in expected_texts]
+            assert len(labels) >= 3
+            for label in labels:
+                ink = label.palette().color(label.foregroundRole())
+                def luminance(color):
+                    parts = [color.redF(), color.greenF(), color.blueF()]
+                    parts = [x/12.92 if x <= .04045 else ((x+.055)/1.055)**2.4 for x in parts]
+                    return sum(a*b for a,b in zip(parts, (.2126, .7152, .0722)))
+                a, b = sorted([luminance(ink), luminance(QColor(theme.token("canvas")))])
+                assert (b+.05)/(a+.05) >= 4.5, (label.text(), ink.name(), mode)
 
 
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])

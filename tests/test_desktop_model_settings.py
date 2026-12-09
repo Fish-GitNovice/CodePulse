@@ -79,14 +79,14 @@ def test_window_loads_the_project_config(window):
 
 def test_settings_has_a_models_category(qapp, window):
     from PySide6.QtWidgets import QListWidget
+    from codepulse.desktop.settings.desktop_preferences_ui import CATEGORY_DEFS
 
     dialog, _page = open_models_page(window)
     nav = dialog.findChild(QListWidget, "settingsCategories")
-    # 「个人资料」是账号入口，排导航最上面；其余分类顺序不变。
-    assert [nav.item(i).text() for i in range(nav.count())] == ["个人资料", "通用设置", "模型", "工具"]
-    # 4 个分类页 + 1 个空状态页
+    assert [nav.item(i).text() for i in range(nav.count())] == [title for _, title, _ in CATEGORY_DEFS]
+    # 7 个分类页 + 1 个空状态页
     contents = dialog.findChild(QStackedWidget, "settingsContents")
-    assert contents.count() == 5
+    assert contents.count() == len(CATEGORY_DEFS) + 1
     dialog.done(QDialog.DialogCode.Rejected)
 
 

@@ -76,7 +76,7 @@ def settle():
 def open_tools(window):
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("tools"))
+    page.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("mcp"))
     settle()
     return page
 
@@ -336,15 +336,11 @@ def test_mcp_form_resizes_its_card_and_pushes_following_cards_down(window, mode,
     window.resize(width, 900)
     open_tools(window)
     mcp = window._settings_builder._mcp_tools_section
-    tools = window._settings_builder._builtin_tools_section
 
     def check_layout():
         settle()
         form = mcp.add_form
         card = form.parentWidget()
-        following = tools.toggle.parentWidget().parentWidget()
-        assert following.y() >= card.y() + card.height() + 20
-        assert card.width() == following.width()
         if form.isVisible():
             assert card.rect().contains(form.geometry())
             assert form.height() >= form.minimumSizeHint().height()
@@ -354,20 +350,20 @@ def test_mcp_form_resizes_its_card_and_pushes_following_cards_down(window, mode,
             fields.append(form.save)
             assert all(first.geometry().bottom() < second.geometry().top()
                        for first, second in zip(fields, fields[1:]))
-        return card.height(), following.y()
+        return card.height()
 
-    closed_height, closed_y = check_layout()
+    closed_height = check_layout()
     for _ in range(3):
         mcp.add_toggle.click()
-        height, next_y = check_layout()
-        assert height > closed_height and next_y > closed_y
+        height = check_layout()
+        assert height > closed_height
         mcp.add_form._fail('请先填写服务名称')
-        error_height, _ = check_layout()
+        error_height = check_layout()
         assert error_height > height
         mcp.add_toggle.click()
-        assert check_layout() == (closed_height, closed_y)
+        assert check_layout() == closed_height
         mcp.refresh()
-        assert check_layout() == (closed_height, closed_y)
+        assert check_layout() == closed_height
 
 
 def test_mcp_test_connection_button_updates_badge_and_detail(window, monkeypatch):
@@ -415,3 +411,42 @@ def test_mcp_test_connection_button_updates_badge_and_detail(window, monkeypatch
     assert "echo" not in dict(window.mcp_summary)
     section._on_probe_finished("echo", False, "连接失败 · stale", "stale failure")
     assert "echo" not in dict(window.mcp_summary)
+
+
+def test_many_mcp_servers_default_to_compact_single_line_and_clean_filter(window):
+    """多条 MCP 服务时默认聚焦已启用并折起超额项，且长路径保持单行不折行。"""
+    long_cmd = r"C:\Users\admin\Desktop\CodePulse\.venv\Scripts\uvx.exe"
+    write_project_servers(window.project, {})
+    window.user_config_path.write_text(
+        yaml.safe_dump({
+            "mcp_servers": {
+                "svc1": {"type": "stdio", "command": long_cmd, "args": ["--from", "pkg-one"]},
+                "svc2": {"type": "stdio", "command": "npx", "args": ["-y", "pkg-two"]},
+                "svc3": {"type": "stdio", "command": "npx", "args": ["-y", "pkg-three"]},
+                "svc4": {"type": "stdio", "command": "npx", "args": ["-y", "pkg-four"]},
+                "svc5": {"type": "stdio", "command": "npx", "args": ["-y", "pkg-five"]},
+                "svc_off": {"type": "http", "url": "https://example.invalid/mcp", "enabled": False},
+            }
+        }),
+        encoding="utf-8",
+    )
+    page = open_tools(window)
+    section = window._settings_builder._mcp_tools_section
+    assert section._filter_mode == "enabled"
+    # 默认仅展示前 4 项已启用服务，第 5 项与已停用项收起
+    assert mcp_row(page, "svc1").isVisible()
+    assert not mcp_row(page, "svc5").isVisible()
+    assert not mcp_row(page, "svc_off").isVisible()
+    more_btn = page.findChild(QPushButton, "mcpExpandMore")
+    assert more_btn is not None and more_btn.isVisible()
+    # 长 Windows 路径在列表摘要中被精简为单行（不含多行换行或前缀盘符）
+    labels = [lbl.text() for lbl in mcp_row(page, "svc1").findChildren(QLabel)]
+    assert "STDIO" in labels
+    assert any("uvx.exe" in text and "\n" not in text for text in labels)
+    more_btn.click()
+    settle()
+    assert mcp_row(page, "svc5").isVisible()
+    all_tab = next(b for b in page.findChildren(QPushButton, "mcpFilterTab") if b.text().startswith("全部"))
+    all_tab.click()
+    settle()
+    assert mcp_row(page, "svc_off").isVisible()

@@ -24,7 +24,7 @@ def open_tools(window):
     return page, window._settings_builder._builtin_tools_section
 
 
-def test_tools_page_starts_with_capabilities_and_mcp_above_collapsed_advanced(window):
+def test_tools_page_starts_with_capabilities_above_collapsed_advanced(window):
     page, tools = open_tools(window)
     assert set(tools.capabilities) == {key for key, *_ in CAPABILITIES}
     assert all(box.isVisible() for box in tools.capabilities.values())
@@ -32,9 +32,8 @@ def test_tools_page_starts_with_capabilities_and_mcp_above_collapsed_advanced(wi
     assert not tools.body.isVisible()
     assert not any(box.isVisible() for box in tools.boxes.values())
     assert not tools.summary.isVisible()
-    add = page.findChild(QPushButton, 'mcpAddToggle')
-    assert add.isVisible()
-    assert add.mapTo(page, QPoint()).y() < tools.toggle.mapTo(page, QPoint()).y()
+    assert tools.capabilities['git'].mapTo(page, QPoint()).y() < tools.toggle.mapTo(page, QPoint()).y()
+    assert page.findChild(QPushButton, 'mcpAddToggle') is None
     titles = [label.text() for label in page.findChildren(QLabel)]
     assert '创建与写入文件' in titles and '修改文件内容' in titles
 
@@ -140,11 +139,15 @@ def test_tools_controls_fit_narrow_settings_and_mcp_refresh_keeps_page_order(win
     for row in page.findChildren(SettingRow):
         if row.isVisible():
             assert row.control.geometry().right() <= row.width()
+    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('mcp'))
+    QTest.qWait(20)
     mcp = window._settings_builder._mcp_tools_section
     mcp.refresh()
     QTest.qWait(20)
     add = page.findChild(QPushButton, 'mcpAddToggle')
-    assert add.mapTo(page, QPoint()).y() < tools.toggle.mapTo(page, QPoint()).y()
+    assert add is not None and add.isVisible()
+    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('tools'))
+    QTest.qWait(20)
     assert tools.body.isVisible()
     search = page.findChild(QLineEdit, 'settingsSearch')
     search.setText('run')
