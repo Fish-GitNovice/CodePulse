@@ -388,6 +388,32 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             if bar.styleSheet() != style:
                 theme.style_widget(bar, style)
 
+    def sync_code_preferences(self, *, font_size=None, word_wrap=None,
+                              terminal_shell=None, terminal_scrollback=None):
+        """同步代码区、Diff 预览与内置终端的字号、换行与终端参数。"""
+        from codepulse.desktop.theme.desktop_typography import workspace_mono_font
+        from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
+        from codepulse.desktop.workspace.desktop_workspace_terminal import TerminalView, configure_terminal
+
+        if font_size is not None:
+            size = int(font_size)
+            WorkspaceCode.CODE_FONT_SIZE = size
+            WorkspaceCode.DIFF_FONT_SIZE = size
+        if word_wrap is not None:
+            WorkspaceCode.CODE_WORD_WRAP = bool(word_wrap)
+        if font_size is not None or word_wrap is not None:
+            for editor in self.findChildren(WorkspaceCode):
+                editor.apply_code_preferences()
+
+        configure_terminal(shell=terminal_shell, scrollback=terminal_scrollback, font_size=font_size)
+        if font_size is not None:
+            mono = workspace_mono_font(int(font_size))
+            for tv in self.findChildren(TerminalView):
+                tv.setFont(mono)
+                term = getattr(tv, "terminal", None)
+                if term is not None and hasattr(term, "_resize_pty"):
+                    term._resize_pty()
+
     def _action_icon(self, kind):
         """工作台动作行的字形：自绘，所以直接给 pixmap 而不是 QIcon。"""
         return icon_pixmap(kind, theme.token("muted"), self.devicePixelRatioF(), size=17)

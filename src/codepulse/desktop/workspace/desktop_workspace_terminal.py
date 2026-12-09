@@ -90,27 +90,69 @@ def ensure_hidden_console() -> bool:
     return False
 
 
-def shell_command():
+_TERMINAL_SHELL = "auto"
+_TERMINAL_SCROLLBACK = 2000
+_TERMINAL_FONT_SIZE = 13
+
+
+def configure_terminal(*, shell: str | None = None, scrollback: int | None = None,
+                       font_size: int | None = None) -> None:
+    """更新内置终端偏好（新开/重启终端生效，字号可实时重绘）。"""
+    global _TERMINAL_SHELL, _TERMINAL_SCROLLBACK, _TERMINAL_FONT_SIZE
+    if shell is not None:
+        _TERMINAL_SHELL = str(shell)
+    if scrollback is not None:
+        _TERMINAL_SCROLLBACK = max(200, int(scrollback))
+    if font_size is not None:
+        _TERMINAL_FONT_SIZE = max(10, min(24, int(font_size)))
+
+
+def _shell_label(executable: str) -> str:
+    name = Path(executable).name.lower()
+    if "pwsh" in name:
+        return "pwsh"
+    if "powershell" in name:
+        return "powershell"
+    if "bash" in name:
+        return "bash"
+    return "cmd"
+
+
+def shell_command(preferred: str | None = None):
+    choice = preferred if preferred is not None else _TERMINAL_SHELL
     if os.name == 'nt':
-        git = shutil.which('git')
-        if git:
-            for relative in ('../bin/bash.exe', '../../bin/bash.exe'):
-                bash = (Path(git).parent / relative).resolve()
-                if bash.is_file():
-                    return [str(bash), '--login', '-i']
+        if choice == 'cmd':
+            return [os.environ.get('COMSPEC', 'cmd.exe'), '/d']
+        if choice == 'powershell':
+            exe = shutil.which('pwsh') or shutil.which('powershell')
+            if exe:
+                return [exe, '-NoLogo']
+        if choice in {'auto', 'git_bash'}:
+            git = shutil.which('git')
+            if git:
+                for relative in ('../bin/bash.exe', '../../bin/bash.exe'):
+                    bash = (Path(git).parent / relative).resolve()
+                    if bash.is_file():
+                        return [str(bash), '--login', '-i']
+            if choice == 'git_bash':
+                bash = shutil.which('bash')
+                if bash:
+                    return [bash, '--login', '-i']
         return [os.environ.get('COMSPEC', 'cmd.exe'), '/d']
+    if choice in {'git_bash'} and shutil.which('bash'):
+        return [shutil.which('bash'), '-i']
     return [os.environ.get('SHELL', '/bin/bash'), '-i']
 
 
 class TerminalScreen(pyte.HistoryScreen):
     """Keep the primary screen on DEC 1049 and reflow soft-wrapped lines on resize."""
 
-    def __init__(self, columns, lines, write):
+    def __init__(self, columns, lines, write, history=None):
         self._write = write
         self._primary = None
         self._in_draw = False
         self._wrapping_row = None
-        super().__init__(columns, lines, history=2000)
+        super().__init__(columns, lines, history=_TERMINAL_SCROLLBACK if history is None else history)
 
     def write_process_input(self, data):
         self._write(data)
@@ -384,7 +426,7 @@ class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
         self.terminal = terminal
         self.setObjectName('workspaceTerminalOutput')
         self.setReadOnly(True)
-        self.setFont(workspace_mono_font(14))
+        self.setFont(workspace_mono_font(_TERMINAL_FONT_SIZE))
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
         self.document().setDocumentMargin(0)
@@ -613,7 +655,7 @@ class WorkspaceTerminal(QWidget):
         header_row.setSpacing(8)
         self._status_dot = _TerminalStatusDot(self._header)
         header_row.addWidget(self._status_dot)
-        shell_name = 'bash' if 'bash' in Path(shell_command()[0]).name.lower() else 'cmd'
+        shell_name = _shell_label(shell_command()[0])
         self._shell_badge = _ShellChip(shell_name, self._header)
         header_row.addWidget(self._shell_badge)
         self._cwd_label = QLabel(self._format_cwd(self.cwd), self._header)
@@ -693,7 +735,9 @@ class WorkspaceTerminal(QWidget):
         self.resize_timer.stop()
         self._resize_pty()
         command = shell_command()
-        self._bash = 'bash' in Path(command[0]).name
+        self._bash = 'bash' in Path(command[0]).name.lower()
+        if hasattr(self, '_shell_badge'):
+            self._shell_badge.setText(_shell_label(command[0]))
         worker = PtyWorker(command, self.cwd, (self.screen.lines, self.screen.columns), self)
         self.worker = worker
         worker.data.connect(lambda data: self._receive(data) if worker is self.worker else None)

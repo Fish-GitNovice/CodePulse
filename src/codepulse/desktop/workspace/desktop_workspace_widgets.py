@@ -44,6 +44,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
     DIFF_CODE_LEFT_PAD = 8
     CODE_FONT_SIZE = 13
     DIFF_FONT_SIZE = 13
+    CODE_WORD_WRAP = True
     DIFF_ROW_PAD_TOP = 2
     DIFF_ROW_PAD_BOTTOM = 2
     DIFF_BOTTOM_RADIUS = 12
@@ -61,10 +62,31 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self.highlighter.setDocument(self.document())
         self.highlighter.visible_blocks = (0, 0)
         self.setFont(workspace_mono_font(self.CODE_FONT_SIZE))
-        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.apply_code_preferences()
         self.blockCountChanged.connect(self._sync_lines)
+
+    def apply_code_preferences(self):
+        """应用代码与 Diff 的字号及自动换行偏好。"""
+        wrap = self.CODE_WORD_WRAP
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth if wrap else QPlainTextEdit.LineWrapMode.NoWrap)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff if wrap else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        size = self.DIFF_FONT_SIZE if self._diff_bands else self.CODE_FONT_SIZE
+        font = workspace_mono_font(size, scaled=not self._diff_bands)
+        if self._diff_bands:
+            font.setFamilies(list(DIFF_FONT_STACK))
+            font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+            self.setStyleSheet(
+                f'QPlainTextEdit {{ font-family:{DIFF_FONT_STACK_CSS}; '
+                f'font-size:{self.DIFF_FONT_SIZE}px; font-weight:400; }}'
+            )
+        else:
+            self.setStyleSheet('')
+        self.setFont(font)
+        self._sync_gutter_metrics()
+        self.viewport().update()
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
         self.updateRequest.connect(self._repaint_scrolled_diff_corner)
         self._sync_lines()
