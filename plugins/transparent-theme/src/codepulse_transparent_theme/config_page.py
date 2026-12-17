@@ -17,6 +17,7 @@ def build_transparent_page(b):
     root.setWindowFlags(Qt.WindowType.Widget)
     root.setObjectName('settingsPage')
     root._plugin_id = "transparent-theme"
+    root._plugin_title = "透明主题"
     root.setWindowTitle("CodePulse · 透明主题")
     outer = QVBoxLayout(root)
     outer.setContentsMargins(24, 20, 24, 20)

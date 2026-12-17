@@ -14,8 +14,8 @@ from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
-from codepulse.desktop.theme import desktop_wallpaper_reveal as reveal_module
-from codepulse.desktop.theme.desktop_wallpaper_reveal import FADE_DURATION_MS, REVEAL_POSTER, WallpaperReveal
+from codepulse_transparent_theme import reveal as reveal_module
+from codepulse_transparent_theme.reveal import FADE_DURATION_MS, REVEAL_POSTER, WallpaperReveal
 from codepulse.desktop.workspace.desktop_video_channel import VideoChannel
 
 

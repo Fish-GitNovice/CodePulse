@@ -12,7 +12,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_wallpaper import compose_background_image
-from codepulse.desktop.theme.desktop_wallpaper_reveal import (LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS,
+from codepulse_transparent_theme.reveal import (LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS,
                                        REVEAL_POSTER, REVEAL_START_MS, REVEAL_VIDEO,
                                        paint_wallpaper_shade)
 # 空闲时跟随源帧；交互时降低发布频率，把 GUI 绘制时间留给滚动和输入。

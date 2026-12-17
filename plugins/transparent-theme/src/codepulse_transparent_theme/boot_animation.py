@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from codepulse.desktop import ASSETS
+from codepulse_transparent_theme import ASSETS
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QImage, QPainter
@@ -104,7 +104,7 @@ def create_boot_splash(settings) -> QWidget:
     style = startup_animation_style(settings)
     if style == "video" and INTRO_VIDEO.exists():
         return VideoBootSplash(INTRO_VIDEO, settings=settings)
-    from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
+    from codepulse_transparent_theme.startup_process import IndependentWallpaperReveal
 
     return IndependentWallpaperReveal(settings)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from codepulse.desktop import ASSETS
+from codepulse_transparent_theme import ASSETS
 from bisect import bisect_right
 import json
 import os

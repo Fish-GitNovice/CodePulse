@@ -1,0 +1,36 @@
+{
+  "name": "CodePulse 官方示例市场",
+  "description": "托管在 GitHub 或任意静态站的 CodePulse 插件市场清单模板。在软件「插件 -> 市场源」中填入本文件的 Raw URL 即可订阅。",
+  "plugins": [
+    {
+      "id": "code-review-kit",
+      "name": "代码审查套件",
+      "version": "1.0.0",
+      "description": "打包结构化代码审查技能（/pr-review）与专职安全/质量审查子 Agent，装完即用。",
+      "category": "开发效率",
+      "author": "CodePulse Official",
+      "capabilities": ["1 技能", "1 子 Agent"],
+      "download_url": "https://github.com/your-org/codepulse-plugins/releases/latest/download/code-review-kit.zip"
+    },
+    {
+      "id": "doc-architect-kit",
+      "name": "架构与文档助手",
+      "version": "1.0.0",
+      "description": "提供架构设计评审技能（/arch-doc）与技术写作子 Agent，快速产出清晰设计文档。",
+      "category": "文档与协作",
+      "author": "CodePulse Official",
+      "capabilities": ["1 技能", "1 子 Agent"],
+      "download_url": "https://github.com/your-org/codepulse-plugins/releases/latest/download/doc-architect-kit.zip"
+    },
+    {
+      "id": "aurora-slate-theme",
+      "name": "极光青石主题",
+      "version": "1.0.0",
+      "description": "零代码声明式主题包：清冷青灰玻璃质感（浅色/深色自适应），无需任何外部代码。",
+      "category": "外观与体验",
+      "author": "CodePulse Official",
+      "capabilities": ["主题"],
+      "download_url": "https://github.com/your-org/codepulse-plugins/releases/latest/download/aurora-slate-theme.zip"
+    }
+  ]
+}

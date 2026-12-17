@@ -1,7 +1,7 @@
 """An optional visual layer; canonical wallpaper and theme settings stay intact."""
 from __future__ import annotations
 
-from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER, WALLPAPER_FRAMING
+from codepulse_transparent_theme.reveal import REVEAL_POSTER, WALLPAPER_FRAMING
 
 
 def effective_background(window, stored):
@@ -38,7 +38,7 @@ def sync_wallpaper_effects(window):
         window._layout_stage()
     motion = getattr(window, "_wallpaper_motion", None)
     if enabled and motion is None:
-        from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
+        from codepulse_transparent_theme.motion import WallpaperMotion
         window._wallpaper_motion = WallpaperMotion(window)
     elif motion is not None:
         motion.sync_source()

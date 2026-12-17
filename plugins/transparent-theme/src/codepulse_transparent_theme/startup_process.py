@@ -12,7 +12,7 @@ from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
-from codepulse.desktop.theme.desktop_wallpaper_reveal import (LOOP_START_MS, REVEAL_START_MS,
+from codepulse_transparent_theme.reveal import (LOOP_START_MS, REVEAL_START_MS,
                                       WallpaperContinuation)
 
 from codepulse.desktop.workspace.desktop_video_channel import VideoChannel
@@ -23,16 +23,22 @@ RENDERER_EXIT_GRACE_MS = 1500
 class IndependentWallpaperReveal(QWidget):
     """The normal splash contract; only the animation runs in the child."""
 
-    def __init__(self, settings=None, *, worker_module="codepulse.desktop.shell.desktop_startup_worker"):
+    def __init__(self, settings=None, *, worker_module="codepulse_transparent_theme.startup_worker"):
         super().__init__()
         self.resize(1280, 820)
         prepare_startup_geometry(self, settings)
         self._worker_module = worker_module
         self._process = QProcess(self)
         environment = QProcessEnvironment.systemEnvironment()
-        root = str(Path(__file__).resolve().parents[3])
+        import codepulse
+        roots = [
+            str(Path(__file__).resolve().parents[1]),
+            str(Path(codepulse.__file__).resolve().parents[1]),
+        ]
         previous = environment.value("PYTHONPATH")
-        environment.insert("PYTHONPATH", root + (os.pathsep + previous if previous else ""))
+        if previous:
+            roots.append(previous)
+        environment.insert("PYTHONPATH", os.pathsep.join(dict.fromkeys(roots)))
         self._process.setProcessEnvironment(environment)
         self._process.readyReadStandardOutput.connect(self._read)
         self._process.readyReadStandardError.connect(self._read_errors)
