@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import threading
 import time
 import uuid
 from contextvars import ContextVar
@@ -90,6 +91,7 @@ class TeamManager:
         self.work_dir = Path(work_dir).resolve()
         self.root = Path(storage_dir).resolve() if storage_dir else self.work_dir / ".codepulse" / "teams"
         self.teams: dict[str, Team] = {}
+        self._lock = threading.RLock()
         self.runtime = None
         self.active_team = ""
         if self.root.exists():
@@ -111,10 +113,11 @@ class TeamManager:
                     continue
 
     def get(self, name: str) -> Team | None:
-        team = self.teams.get(name)
-        if team:
-            self._refresh(team)
-        return team
+        with self._lock:
+            team = self.teams.get(name)
+            if team:
+                self._refresh(team)
+            return team
 
     def require(self, name: str) -> Team:
         team = self.get(name)
@@ -123,31 +126,42 @@ class TeamManager:
         return team
 
     def list(self) -> list[Team]:
-        for team in self.teams.values():
-            self._refresh(team)
-        return list(self.teams.values())
+        with self._lock:
+            teams = list(self.teams.values())
+            for team in teams:
+                self._refresh(team)
+            return teams
 
-    @staticmethod
-    def _refresh(team: Team) -> None:
+    def set_member(self, team: Team, name: str, member: Member) -> None:
+        with self._lock:
+            team.members[name] = member
+
+    def pop_member(self, team: Team, name: str) -> Member | None:
+        with self._lock:
+            return team.members.pop(name, None)
+
+    def _refresh(self, team: Team) -> None:
         # Pane managers keep their own objects, but new peers are registered by
         # the lead after the pane starts. Merge only missing roster entries so
         # refreshing never overwrites this process's current execution state.
-        stamps = getattr(team, "_file_stamps", None)
-        if stamps is None:
-            stamps = {}
-            setattr(team, "_file_stamps", stamps)
-        cfg_path = team.directory / "config.json"
-        try:
-            cfg_mtime = cfg_path.stat().st_mtime_ns
-            if stamps.get("config") != cfg_mtime:
-                data = json.loads(cfg_path.read_text(encoding="utf-8"))
-                for item in data["members"]:
-                    if item["name"] not in team.members:
-                        team.members[item["name"]] = Member(**item)
-                stamps["config"] = cfg_mtime
-        except (ValueError, KeyError, TypeError, OSError):
-            pass
-        for member in team.members.values():
+        with self._lock:
+            stamps = getattr(team, "_file_stamps", None)
+            if stamps is None:
+                stamps = {}
+                setattr(team, "_file_stamps", stamps)
+            cfg_path = team.directory / "config.json"
+            try:
+                cfg_mtime = cfg_path.stat().st_mtime_ns
+                if stamps.get("config") != cfg_mtime:
+                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    for item in data["members"]:
+                        if item["name"] not in team.members:
+                            team.members[item["name"]] = Member(**item)
+                    stamps["config"] = cfg_mtime
+            except (ValueError, KeyError, TypeError, OSError):
+                pass
+            members = list(team.members.values())
+        for member in members:
             if member.backend_type != "in-process" and member.name != "lead":
                 path = team.directory / "progress" / f"{member.agent_id}.json"
                 try:
@@ -179,13 +193,16 @@ class TeamManager:
             team = Team(slug, directory, backend)
             team.members["lead"] = Member("lead", backend_type=backend)
             team.save()
-        self.teams[team.name] = team
-        self.active_team = team.name
+        with self._lock:
+            self.teams[team.name] = team
+            self.active_team = team.name
         return team
 
     async def delete(self, name: str, *, force: bool = False) -> None:
-        team = self.require(name)
-        if any(m.active for m in team.members.values() if m.name != "lead") and not force:
+        with self._lock:
+            team = self.require(name)
+            members = list(team.members.values())
+        if any(m.active for m in members if m.name != "lead") and not force:
             raise ValueError("团队还有活跃成员，请先 shutdown 或使用 force")
         if self.runtime:
             await self.runtime.stop_team(team)
@@ -194,9 +211,10 @@ class TeamManager:
         if target.parent != self.root.resolve():
             raise ValueError("团队目录超出存储范围")
         shutil.rmtree(target)
-        del self.teams[name]
-        if self.active_team == name:
-            self.active_team = next(iter(self.teams), "")
+        with self._lock:
+            self.teams.pop(name, None)
+            if self.active_team == name:
+                self.active_team = next(iter(self.teams), "")
 
     async def send(self, team_name: str, sender: str, to: str, text: str, *, summary: str = "", type: str = "text", payload: dict | None = None) -> list[str]:
         team = self.require(team_name)
@@ -209,7 +227,8 @@ class TeamManager:
             raise ValueError("计划回复必须包含布尔字段 payload.approve")
         if type == "shutdown_request" and sender != "lead":
             raise ValueError("只有 lead 可以关闭队员")
-        recipients = [m for m in team.members.values() if m.name != sender] if to == "*" else [team.resolve(to)]
+        with self._lock:
+            recipients = [m for m in team.members.values() if m.name != sender] if to == "*" else [team.resolve(to)]
         for member in recipients:
             if type == "plan_approval_request" and (sender == "lead" or member.name != "lead"):
                 raise ValueError("计划请求只能由队员发送给 lead")

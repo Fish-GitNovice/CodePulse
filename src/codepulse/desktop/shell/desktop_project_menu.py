@@ -3,42 +3,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QApplication, QDialog
 
-from codepulse.desktop.theme.desktop_menu import MENU_RULE_MARGIN, RoundedMenu, menu_style
-from codepulse.desktop.theme.desktop_popup import attach_popup_trigger_reset, white_palette
-from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.workspace.desktop_file_icons import FILE_ICONS
-
-
-# 图标列 + 勾选列的行：图标贴在行首，文字避开两块预留位。
-# 行高按参考稿（2026-11-02）放宽到 10px 上下内边距：文字与图标之间留出呼吸，
-# 整块菜单读起来是一列清楚的清单，而不是挤在一起的灰行。`min-width` 反而收窄了——
-# 旧值 185 让菜单比最长的一项宽出一大截，深色档下像一块空面板；只剩三项之后
-# 再收到 96：卡片宽度由「打开文件夹」五个字决定，右边不再拖一块空白。
-PROJECT_MENU_ITEMS = (
-    "QMenu::item { padding:6px 14px 6px 26px; min-width:72px; border-radius:6px;"
-    " background:transparent; }"
-    "QMenu::item:selected { background:@hover; }"
-    "QMenu::item:disabled { color:@faint; }"
-    f"QMenu::separator {{ height:1px; background:@divider; margin:{MENU_RULE_MARGIN}px 6px; }}"
-    "QMenu::icon { left:10px; }"
-)
-
-# 工作区右键只剩三件事（2026-11-02 用户要求）：打开文件夹、重命名、移除项目。
-# 置顶、分区、归档聊天三项连同它们的入口一起去掉了——少一层子菜单，也少三种
-# "只有这个菜单能改、别处看不见"的状态。
-_PATHS = {
-    "edit": '<path d="m14 4 6 6M4 16l12-12 4 4L8 20H4Z"/>',
-    "folder": FILE_ICONS['folder_closed'],
-    "remove": '<path d="m6 6 12 12M18 6 6 18"/>',
-}
-
-
-def action_icon(kind, dpr, *, color=None, size=15):
-    from codepulse.desktop.workspace.desktop_workspace import svg_icon
-
-    return svg_icon(_PATHS[kind], color or theme.token("ink_soft"), dpr, size=size)
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, popup_open
+from codepulse.glass.controls import GlassSessionPopup
 
 
 class ProjectActions:
@@ -55,38 +23,53 @@ class ProjectActions:
         if project not in self.registry.paths:
             return
         previous = getattr(self.w, "_project_menu", None)
-        if previous is not None:
+        if popup_open(previous):
             previous.close()
-            previous.deleteLater()
-        # 圆角卡片由 `desktop_menu` 统一画：原生 QMenu 是直角方窗，深色档下四角
-        # 会露出实心方角（用户 2026-11-02 截图）。这里只保留行规则。
-        # 调色板必须在样式表**之后**贴：QSS 的 `background:transparent` 会把
-        # `QPalette::Window` 一并写成透明，先贴会被它盖掉（勾选框、滚动箭头这些
-        # 由 Qt 自己画的部分读的就是调色板）。
-        menu = RoundedMenu(self.w)
+        # 与侧栏会话右键菜单共用同一套 `GlassSessionPopup` 浮层卡片：圆角、
+        # 间距、自绘悬停胶囊、分隔细线及危险项红字/红图标完全一致。
+        actions = [
+            {
+                "title": "打开文件夹",
+                "icon_name": "folder",
+                "callback": lambda p=project: self.w._reveal_folder(p),
+            },
+            {
+                "title": "重命名",
+                "icon_name": "rename",
+                "callback": lambda p=project: self.edit(p),
+            },
+            (None, None),
+            {
+                "title": "移除项目",
+                "icon_name": "remove",
+                "callback": lambda p=project: self.remove(p),
+                "enabled": not (self.w.busy and project == self.w.project),
+                "danger": True,
+            },
+        ]
+        menu = GlassSessionPopup(self.w, actions, width=None, compact=True)
         menu.setObjectName("projectContextMenu")
-        theme.style_widget(menu, menu_style(PROJECT_MENU_ITEMS))
-        white_palette(menu)
-
-        def add(title, kind, callback, *, enabled=True, danger=False):
-            action = menu.addAction(
-                action_icon(kind, self.w.devicePixelRatioF(), color=theme.token("danger") if danger else None),
-                title)
-            action.setEnabled(enabled)
-            action.triggered.connect(lambda _checked=False: callback(project))
-            return action
-
-        add("打开文件夹", "folder", self.w._reveal_folder)
-        add("重命名", "edit", self.edit)
-        menu.addSeparator()
-        add("移除项目", "remove", self.remove,
-            enabled=not (self.w.busy and project == self.w.project), danger=True)
-        self.w._project_menu = menu
-        # 项目卡片也是"点击开合"的弹层触发器：收起后同样要把悬停灰底归位。
+        # 项目行也是"点击开合"的弹层触发器：登记 trigger 后，收起时由
+        # WhitePopup.hideEvent 自动把悬停灰底归位，且左键点回触发器不重放。
         trigger = getattr(self.w, "project_buttons", {}).get(project)
         if trigger is not None:
-            attach_popup_trigger_reset(menu, trigger)
-        menu.popup(position)
+            menu.trigger = trigger
+        self.w._project_menu = menu
+        screen = QApplication.screenAt(position) or QApplication.primaryScreen()
+        if screen is not None:
+            bounds = screen.availableGeometry()
+            x = min(
+                max(bounds.left() + 4 - POPUP_MARGIN, position.x() - POPUP_MARGIN),
+                max(bounds.left() + 4 - POPUP_MARGIN, bounds.right() + 1 + POPUP_MARGIN - 4 - menu.width()),
+            )
+            y = min(
+                max(bounds.top() + 4 - POPUP_MARGIN, position.y() - POPUP_MARGIN),
+                max(bounds.top() + 4 - POPUP_MARGIN, bounds.bottom() + 1 + POPUP_MARGIN - 4 - menu.height()),
+            )
+            menu.move(x, y)
+        else:
+            menu.move(position.x() - POPUP_MARGIN, position.y() - POPUP_MARGIN)
+        menu.show()
 
     def edit(self, project):
         if project not in self.registry.paths:

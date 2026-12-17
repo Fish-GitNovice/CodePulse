@@ -75,6 +75,8 @@ class ConversationDelegate(QStyledItemDelegate):
     # 60fps 的唤醒在这里纯属浪费。
     SPIN_INTERVAL = 33
     SPIN_SIZE = 12
+    # 行尾「⋯」圆形操作按钮直径，与空间行 ProjectRow.ACTION_SIZE 保持一致。
+    ACTION_SIZE = 22
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -154,6 +156,13 @@ class ConversationDelegate(QStyledItemDelegate):
                 else QRectF(rect).adjusted(1, 3, -2, -3))
         right = area.right() - (24 if self._shows_running(index) else 0)
         return QRectF(right - 34, area.top(), 34, area.height())
+
+    def menu_button_rect(self, rect, index) -> QRectF:
+        """行尾「⋯」圆形按钮的绘制、悬停与点击热区。"""
+        target = self.menu_rect(rect, index)
+        diameter = min(float(typography.ui_px(self.ACTION_SIZE)), max(16.0, target.height() - 4.0))
+        center = target.center()
+        return QRectF(center.x() - diameter / 2.0, center.y() - diameter / 2.0, diameter, diameter)
 
     def _prepare_fonts(self, compact):
         key = (compact, typography.ui_scale(), NAVIGATION_FONT_STACK)
@@ -296,9 +305,16 @@ class ConversationDelegate(QStyledItemDelegate):
         if show_menu:
             # Paint real dots at the display's DPR. The font's ellipsis glyph
             # can be almost invisible at the sidebar's compact text size.
+            widget = getattr(option, "widget", None)
+            menu_hovered = bool(widget is not None and getattr(widget, "_menu_hover_row", -1) == index.row())
+            menu_pressed = bool(menu_hovered and getattr(widget, "_menu_pressed_row", -1) == index.row())
+            button_rect = self.menu_button_rect(option.rect, index)
+            if menu_hovered or menu_pressed:
+                theme.paint_sidebar_action_hover(painter, button_rect, pressed=menu_pressed)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color("session_meta" if compact else "ink_soft"))
-            center = self.menu_rect(option.rect, index).center()
+            dot_token = "ink" if (menu_hovered or menu_pressed) else ("session_meta" if compact else "ink_soft")
+            painter.setBrush(theme.token_color(dot_token))
+            center = button_rect.center()
             for offset in (-4.5, 0, 4.5):
                 painter.drawEllipse(center + QPointF(offset, 0), 1.25, 1.25)
         painter.restore()
@@ -721,9 +737,7 @@ class SidebarNavigation:
             if updates_enabled:
                 tree.setUpdatesEnabled(False)
             try:
-                conv_view = getattr(w, "conversation_view", None)
-                allow_in_place = bool(conv_view is not None and getattr(conv_view, "_reuse_idle_projects_once", False))
-                if not (allow_in_place and self._update_projects_in_place(grouped, snapshot)):
+                if not self._update_projects_in_place(grouped, snapshot):
                     self._rebuild_projects(grouped)
                 self._project_snapshot = snapshot
                 self.fit_projects()
@@ -785,6 +799,14 @@ class SidebarNavigation:
         if len(prev_states) != len(new_states):
             return False
         w = self.w
+        ordered = w.project_registry.ordered_projects()
+        if (
+            not self.spaces_show_all
+            and len(ordered) > self.SPACES_VISIBLE
+            and w.project in ordered
+            and w.project not in w.project_buttons
+        ):
+            return False
         for old_st, new_st in zip(prev_states, new_states):
             if (
                 old_st.path != new_st.path
@@ -831,13 +853,34 @@ class SidebarNavigation:
                 visible = sessions if project in self.show_all else sessions[:5]
                 listing = self.project_lists[project]
                 group = self.project_groups[project]
-                with QSignalBlocker(listing):
-                    listing.clear()
-                    for session in visible:
-                        listing.addItem(self.item(session, project))
-                listing.setFixedHeight(
-                    len(visible) * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
-                )
+                runs = getattr(w, "session_runs", None)
+                visible_ids = [session.session_id for session in visible]
+                existing_ids = [listing.item(i).data(Qt.ItemDataRole.UserRole) for i in range(listing.count())]
+                if existing_ids == visible_ids:
+                    for row_idx, session in enumerate(visible):
+                        item = listing.item(row_idx)
+                        item.setText(self.title(session))
+                        item.setData(PINNED_ROLE, self.is_pinned(session.session_id, project))
+                        run = runs.find(project, session.session_id) if runs is not None else None
+                        item.setData(RUNNING_ROLE, bool(run is not None and run.running))
+                        item.setData(TIP_ROLE, self._tip_payload(session, project))
+                    listing.viewport().update()
+                else:
+                    selected_item = listing.currentItem() if listing.selectedItems() else None
+                    selected_id = (
+                        selected_item.data(Qt.ItemDataRole.UserRole)
+                        if selected_item is not None else None
+                    )
+                    with QSignalBlocker(listing):
+                        listing.clear()
+                        for session in visible:
+                            item = self.item(session, project)
+                            listing.addItem(item)
+                            if selected_id and session.session_id == selected_id:
+                                listing.setCurrentItem(item)
+                target_h = len(visible) * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+                if listing.height() != target_h:
+                    listing.setFixedHeight(target_h)
                 group.session_signature = self._session_signature(project, sessions)
                 group.session_body.reveal.set_expanded(True, listing.height())
                 group.reveal.set_expanded(project in self.expanded, group.layout().sizeHint().height())
@@ -1178,6 +1221,13 @@ class SidebarNavigation:
         if overflow > 0:
             more.setText("收起" if self.recent_show_all else f"查看更多 ({overflow})")
 
+    def sync_recent_empty(self):
+        """「最近」空态提示：无会话且标题处于展开态时显示。"""
+        empty = getattr(self.w, "recent_empty", None)
+        if empty is None:
+            return
+        empty.setVisible(not self.entries and self.w.recent_heading.isChecked())
+
     def new_chat_in_project(self, project):
         """空间行尾的「+」：切到这个空间，停在一条空白会话上。
 
@@ -1189,9 +1239,9 @@ class SidebarNavigation:
         self._hide_session_card()
         if project != w.project:
             if project == w._general_project:
-                w.clear_project_selection()
+                w.clear_project_selection(restore_view=False)
             else:
-                w._set_project(project, opened=True)
+                w._set_project(project, opened=True, restore_view=False)
             if w.project != project:
                 return
         # 空间刚恢复出来的会话（大档案还在后台分片加载）要先放弃，

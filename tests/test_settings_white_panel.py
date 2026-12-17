@@ -80,20 +80,12 @@ def test_settings_window_renders_dark_with_the_app(window):
 
 
 def test_settings_subtree_is_not_a_forced_light_island(window):
-    from PySide6.QtWidgets import QLabel
-    from codepulse.desktop.settings.desktop_settings_style import ROOT_PROPERTY, palette
     dialog = open_settings(window)
-    assert dialog.property(ROOT_PROPERTY)
     widgets = [dialog, *dialog.findChildren(QWidget)]
-    assert len(widgets) > 40
     assert all(w.property(theme.LIGHT_ISLAND_PROPERTY) is not True for w in widgets)
     assert all(w.property("lightIsland") is not True for w in widgets)
-    # 「工具权限」那块已经搬到别页，这里不再点名字；取任意一个登记过模板的行标签，
-    # 守的是"页面里的文字跟随当前档位调色板"，而不是"某一行标题还在"。
-    styled = [label for label in dialog.findChildren(QLabel)
-              if label.styleSheet() or label.property(theme.STYLE_TEMPLATE_PROPERTY)]
-    assert styled, "设置页里连一个带样式的标签都没有"
-    assert any(palette()["text"] in (label.styleSheet() or "") for label in styled)
+    assert dialog.web_bridge.build_initial_state()["theme"] == theme.DARK
+    dialog.reject()
 
 
 def choose_mode(dialog, mode):
@@ -105,25 +97,21 @@ def choose_mode(dialog, mode):
 
 
 def test_theme_choices_update_the_existing_page_and_controls(window):
-    from PySide6.QtWidgets import QComboBox
+    import json
     from codepulse.desktop.settings.desktop_settings_style import palette
     dialog = open_settings(window)
-    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
-    spinner = dialog.findChild(FontSizeChoice, "appearance_chat_font_size")
-    spinner.setValue(18)
+    bridge = dialog.web_bridge
+    bridge.savePreferences(json.dumps({"fontSize": 18}))
     for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
         choose_mode(dialog, mode)
         assert theme.current() == mode
         assert palette()["shell"] in dialog.styleSheet()
-        combo = dialog.findChild(QComboBox, "settingsPermission")
-        # 字段底色现在写在**页面级**样式表里（按 objectName 选中），控件自己只剩
-        # 那条隐藏箭头的规则——所以查页面，而不是查控件。
-        assert combo is not None and palette()["field"] in dialog.styleSheet()
-        assert dialog.findChild(FontSizeChoice, "appearance_chat_font_size") is spinner
-        assert spinner.value() == 18
+        state = bridge.build_initial_state()
+        assert state["theme"] == mode
+        assert state["fontSize"] == 18
         theme.refresh_widgets(window)
         assert palette()["shell"] in dialog.styleSheet()
-    assert light_fraction(dialog.grab().toImage()) > .75
+    dialog.reject()
 
 
 def test_closing_the_page_keeps_the_chosen_theme(window):

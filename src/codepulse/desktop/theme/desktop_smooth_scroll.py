@@ -58,6 +58,25 @@ def _release_scroll_gc_hold(holder_id: int) -> None:
         _SCROLL_GC_PRIOR_ENABLED = None
 
 
+def _scroll_step_quantum(view) -> int:
+    """Return the smallest logical pixel step that maps to whole physical pixels.
+
+    On fractional Windows DPI scales (e.g. 125%, 150%, 175%), scrolling by a
+    step whose ``dy * dpr`` is non-integer makes Qt's backing-store scroll-blit
+    bail out and fall back to a 100% full-viewport repaint. Aligning
+    intermediate easing steps keeps every frame on the fast blit path while
+    the final settle tick still lands on the exact target value.
+    """
+    dpr_fn = getattr(view, "devicePixelRatioF", None)
+    dpr = float(dpr_fn()) if callable(dpr_fn) else 1.0
+    if dpr <= 0.0:
+        return 1
+    for q in (1, 2, 4):
+        if abs(q * dpr - round(q * dpr)) < 1e-3:
+            return q
+    return 1
+
+
 class SmoothWheelScroll(QObject):
     """Smooth, refresh-rate-adaptive wheel easing with velocity-preserving continuation."""
 
@@ -73,6 +92,7 @@ class SmoothWheelScroll(QObject):
         self._position = float(self.bar.value())
         self._velocity = 0.0
         self._m0 = 3.0
+        self._step_quantum = 1
         self.started = 0.0
         self.applying = False
         self.timer = QTimer(self)
@@ -175,6 +195,7 @@ class SmoothWheelScroll(QObject):
         self._position = start_pos
         self.target = target
         self._m0 = m0
+        self._step_quantum = _scroll_step_quantum(self.view)
         interval = self._frame_interval()
         if self.timer.interval() != interval:
             self.timer.setInterval(interval)
@@ -202,7 +223,19 @@ class SmoothWheelScroll(QObject):
         self._position = position
         self._velocity = (delta * dh_du) / self.DURATION
         rounded = round(position)
-        if rounded != self.bar.value():
+        current = self.bar.value()
+        if u < 1.0:
+            quantum = self._step_quantum
+            if quantum > 1:
+                step_delta = rounded - current
+                if step_delta > 0:
+                    snapped = (step_delta // quantum) * quantum
+                elif step_delta < 0:
+                    snapped = -((-step_delta) // quantum) * quantum
+                else:
+                    snapped = 0
+                rounded = current + snapped
+        if rounded != current:
             self.applying = True
             try:
                 self.bar.setValue(rounded)

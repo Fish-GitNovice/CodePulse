@@ -837,3 +837,213 @@ def test_real_http_loopback_mcp_sse_image_and_404_reconnect():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_migrate_legacy_account_mcp_servers_restores_without_overwriting_existing(monkeypatch, tmp_path):
+    import os
+    from codepulse.config import (
+        load_mcp_servers,
+        migrate_legacy_account_mcp_servers,
+    )
+
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    home.mkdir()
+    monkeypatch.setenv("CODEPULSE_HOME", str(home))
+
+    root_cfg = home / "config.yaml"
+    root_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "providers": [{"name": "p1", "protocol": "openai", "api_key": "k", "model": "m"}],
+                "mcp_servers": {
+                    "keep": {"type": "http", "url": "https://root.invalid/mcp"},
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    old_acct = home / "users" / "acct_old" / "config.yaml"
+    old_acct.parent.mkdir(parents=True)
+    old_acct.write_text(
+        yaml.safe_dump(
+            {
+                "mcp_servers": {
+                    "shared": {"type": "http", "url": "https://old.invalid/mcp"},
+                    "old_only": {"type": "stdio", "command": "npx", "args": ["-y", "old-mcp"]},
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    os.utime(old_acct, (1700000000, 1700000000))
+
+    new_acct = home / "users" / "acct_new" / "config.yaml"
+    new_acct.parent.mkdir(parents=True)
+    new_acct.write_text(
+        yaml.safe_dump(
+            {
+                "mcp_servers": {
+                    "keep": {"type": "http", "url": "https://acct.invalid/mcp"},
+                    "shared": {"type": "http", "url": "https://new.invalid/mcp"},
+                    "disabled_one": {
+                        "type": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "disabled-mcp"],
+                        "enabled": False,
+                    },
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    os.utime(new_acct, (1700001000, 1700001000))
+
+    servers = load_mcp_servers(proj, include_disabled=True, include_plugins=False)
+    by_name = {item.name: item for item in servers}
+    assert set(by_name) == {"keep", "shared", "old_only", "disabled_one"}
+    assert by_name["keep"].url == "https://root.invalid/mcp"
+    assert by_name["shared"].url == "https://new.invalid/mcp"
+    assert by_name["disabled_one"].enabled is False
+
+    persisted = yaml.safe_load(root_cfg.read_text(encoding="utf-8"))
+    assert persisted["providers"][0]["name"] == "p1"
+    assert migrate_legacy_account_mcp_servers() == []
+
+
+def test_migrate_legacy_account_mcp_servers_does_not_resurrect_removed_server(monkeypatch, tmp_path):
+    from codepulse.config import (
+        load_mcp_servers,
+        migrate_legacy_account_mcp_servers,
+        remove_mcp_server,
+    )
+
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    acct = home / "users" / "acct1" / "config.yaml"
+    acct.parent.mkdir(parents=True)
+    acct.write_text(
+        yaml.safe_dump(
+            {"mcp_servers": {"tavily": {"type": "http", "url": "https://mcp.tavily.com/mcp/"}}},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEPULSE_HOME", str(home))
+
+    assert [s.name for s in load_mcp_servers(proj, include_plugins=False)] == ["tavily"]
+    assert remove_mcp_server(proj, "tavily", layer="user") is True
+    assert migrate_legacy_account_mcp_servers() == []
+    assert load_mcp_servers(proj, include_plugins=False) == []
+
+
+def test_http_mcp_allows_domain_resolved_proxy_fake_ip_but_blocks_literal(monkeypatch):
+    import socket
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    import pytest
+    from codepulse.config import MCPServerConfig
+
+    seen_pinned = []
+
+    class FakeClient:
+        is_closed = False
+
+        @asynccontextmanager
+        async def stream(self, method, url, *, content=None, headers=None):
+            yield SimpleNamespace(status_code=200, is_redirect=False, headers={})
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.136", 443)),
+        ],
+    )
+    cfg = MCPServerConfig(name="tavily", type="http", url="https://mcp.tavily.com/mcp/")
+    transport = _HTTPTransport(cfg)
+    monkeypatch.setattr(
+        transport,
+        "_ensure_pinned_client",
+        lambda host, addr: (seen_pinned.append((host, addr)), FakeClient())[1],
+    )
+
+    async def check_domain():
+        async with transport._open_stream(None, "POST", cfg.url, content=b"{}", headers={}) as resp:
+            assert resp.status_code == 200
+
+    asyncio.run(check_domain())
+    assert seen_pinned == [("mcp.tavily.com", "198.18.0.136")]
+
+    literal_cfg = MCPServerConfig(name="bad", type="http", url="https://198.18.0.136/mcp/")
+    literal_transport = _HTTPTransport(literal_cfg)
+
+    async def check_literal():
+        async with literal_transport._open_stream(None, "POST", literal_cfg.url, content=b"{}", headers={}):
+            pass
+
+    with pytest.raises(MCPError, match="fake-ip"):
+        asyncio.run(check_literal())
+
+
+def test_http_mcp_falls_back_to_system_proxy_and_formats_empty_timeout(monkeypatch):
+    import socket
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    import httpx
+    import pytest
+    from codepulse.config import MCPServerConfig
+    from codepulse.mcp import client as mcp_client
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ],
+    )
+    monkeypatch.setattr(mcp_client, "proxy_url_for", lambda url: "http://127.0.0.1:7897")
+
+    class FailingPinnedClient:
+        is_closed = False
+
+        @asynccontextmanager
+        async def stream(self, method, url, *, content=None, headers=None):
+            raise httpx.ConnectTimeout("")
+            yield  # pragma: no cover
+
+    proxy_calls = []
+
+    class WorkingProxyClient:
+        is_closed = False
+
+        @asynccontextmanager
+        async def stream(self, method, url, *, content=None, headers=None):
+            proxy_calls.append(url)
+            yield SimpleNamespace(status_code=200, is_redirect=False, headers={})
+
+    cfg = MCPServerConfig(name="tavily", type="http", url="https://mcp.tavily.com/mcp/")
+    transport = _HTTPTransport(cfg)
+    monkeypatch.setattr(transport, "_ensure_pinned_client", lambda host, addr: FailingPinnedClient())
+    monkeypatch.setattr(transport, "_ensure_proxy_client", lambda proxy: WorkingProxyClient())
+
+    async def check_fallback():
+        async with transport._open_stream(None, "POST", cfg.url, content=b"{}", headers={}) as resp:
+            assert resp.status_code == 200
+
+    asyncio.run(check_fallback())
+    assert proxy_calls == [cfg.url]
+    assert transport._proxy_hosts["mcp.tavily.com"] == "http://127.0.0.1:7897"
+
+    # When no proxy is configured, empty ConnectTimeout still reports its exception class name.
+    monkeypatch.setattr(mcp_client, "proxy_url_for", lambda url: None)
+    no_proxy_transport = _HTTPTransport(cfg)
+    monkeypatch.setattr(no_proxy_transport, "_ensure_pinned_client", lambda host, addr: FailingPinnedClient())
+    with pytest.raises(MCPError, match="ConnectTimeout"):
+        asyncio.run(no_proxy_transport._request_pooled({"id": 1, "method": "initialize"}))

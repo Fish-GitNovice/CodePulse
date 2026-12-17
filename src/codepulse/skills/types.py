@@ -15,9 +15,10 @@ VALID_FORK_CONTEXTS = {"none", "recent", "full"}
 
 
 class SkillSource(str, Enum):
-    """三级来源；数值即扫描顺序，项目级最后扫到、覆盖前面。"""
+    """四级来源；扫描顺序为 builtin → plugin → user → project，后者覆盖前者。"""
 
     BUILTIN = "builtin"
+    PLUGIN = "plugin"
     USER = "user"
     PROJECT = "project"
 

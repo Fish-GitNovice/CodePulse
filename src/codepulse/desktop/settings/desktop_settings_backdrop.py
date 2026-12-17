@@ -9,6 +9,24 @@ from shiboken6 import isValid
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.glass.surface import window_surface_path
 
+# 设置窗真正上屏后再淡入背板：背板若抢在窗口之前压暗宿主，用户看到的是
+# 整屏先黑一下、设置面板随后才出现（2026-12-15 用户反馈的打开闪烁）。
+# InOutCubic 前段变化很慢，即使提前一两帧开始也几乎看不出压暗。
+REVEAL_MS = 160
+DISMISS_MS = 120
+
+
+def flush_native_composition() -> None:
+    """Flush pending DWM composition so the settings window is on screen first."""
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.dwmapi.DwmFlush()
+    except Exception:
+        pass
+
 
 def paint_surface_tint(widget: QWidget, shade: QColor) -> None:
     """用宿主窗口圆角廓形压暗背景，避免四角在圆角窗口外露出直角阴影。"""
@@ -30,22 +48,45 @@ class SettingsBackdrop(QWidget):
         self._owner = None
         self._owner_id = None
         self._closing = False
+        self._reveal_pending = False
         self.progress = 0.
         self.animation = QVariantAnimation(self)
-        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.animation.valueChanged.connect(self._set_progress)
         self.animation.finished.connect(self._finished)
         host.installEventFilter(self)
         theme.style_widget(self, 'background:transparent; border:0;')
 
-    def present(self, dialog):
+    def present(self, dialog, *, reveal: bool = True):
         self._owner = weakref.ref(dialog)
         self._owner_id = id(dialog)
         self._closing = False
         self.setGeometry(self.parentWidget().rect())
+        self.animation.stop()
+        already_dimmed = self.isVisible() and self.progress > 0.01
+        if not already_dimmed:
+            # 先以全透明挂上（只负责拦截宿主输入），等设置窗真正上屏后
+            # 再由 reveal() 淡入，避免「宿主先压暗、面板还没出来」的黑闪。
+            self.progress = 0.
         self.show()
         self.raise_()
-        self._animate(1., 160)
+        self.update()
+        self._set_animation(1., REVEAL_MS)
+        if reveal or already_dimmed:
+            self._reveal_pending = False
+            self.animation.start()
+        else:
+            self._reveal_pending = True
+
+    def reveal(self, owner_id=None):
+        """设置窗已上屏：开始把宿主压暗到目标浓度。"""
+        if owner_id is not None and self._owner_id != owner_id:
+            return
+        if not self._reveal_pending or self._closing:
+            return
+        self._reveal_pending = False
+        self._set_animation(1., REVEAL_MS)
+        self.animation.start()
 
     def dismiss(self, owner_id):
         # A just-closed window may be destroyed after its replacement opened.
@@ -53,13 +94,17 @@ class SettingsBackdrop(QWidget):
         if self._owner_id != owner_id or self._closing:
             return
         self._closing = True
-        self._animate(0., 120)
+        self._reveal_pending = False
+        self._animate(0., DISMISS_MS)
 
-    def _animate(self, target, duration):
+    def _set_animation(self, target, duration):
         self.animation.stop()
         self.animation.setDuration(duration)
         self.animation.setStartValue(self.progress)
         self.animation.setEndValue(target)
+
+    def _animate(self, target, duration):
+        self._set_animation(target, duration)
         self.animation.start()
 
     def _set_progress(self, value):
@@ -75,7 +120,8 @@ class SettingsBackdrop(QWidget):
             self.deleteLater()
 
     def eventFilter(self, watched, event):
-        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
+        if watched is self.parentWidget() and event.type() in (
+                QEvent.Type.Resize, QEvent.Type.WindowStateChange, QEvent.Type.Show):
             self.setGeometry(watched.rect())
         return super().eventFilter(watched, event)
 
@@ -101,12 +147,12 @@ class SettingsBackdrop(QWidget):
         event.accept()
 
 
-def present_backdrop(dialog, host):
+def present_backdrop(dialog, host, *, reveal: bool = True):
     backdrop = getattr(host, '_settings_backdrop', None)
     if backdrop is None or not isValid(backdrop):
         backdrop = SettingsBackdrop(host)
         host._settings_backdrop = backdrop
-    backdrop.present(dialog)
+    backdrop.present(dialog, reveal=reveal)
     owner_id = id(dialog)
     dialog.destroyed.connect(lambda: backdrop.dismiss(owner_id) if isValid(backdrop) else None)
     return backdrop

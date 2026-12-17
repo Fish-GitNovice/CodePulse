@@ -5,14 +5,15 @@ monospaced stack. Semantic colors and keyboard focus are shared across pages.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from math import ceil, floor
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QObject, QPointF, Property, QPropertyAnimation, QRectF, QSize, Qt, QTimer,
+    QEasingCurve, QEvent, QObject, QPoint, QPointF, Property, QPropertyAnimation, QRectF, QSize, Qt, QTimer,
     Signal,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QComboBox, QPushButton, QStyle, QStyleOptionButton, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QPushButton, QScrollArea, QStyle, QStyleOptionButton, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, visual_centre_shift  # noqa: F401  (re-export)
@@ -178,10 +179,93 @@ class HoverSuppressionMixin:
         super().leaveEvent(event)
         self.update()
 
+    def hideEvent(self, event):
+        if self._hovered or self._hover_suppressed:
+            self._hovered = False
+            self._hover_suppressed = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered and self.isEnabled():
+                self._hovered = True
+                self.update()
+        elif kind == QEvent.Type.WindowDeactivate:
+            if self._hovered or self._hover_suppressed:
+                self._hovered = False
+                self._hover_suppressed = False
+                self.update()
+        elif kind == QEvent.Type.EnabledChange and not self.isEnabled():
+            if self._hovered or self._hover_suppressed:
+                self._hovered = False
+                self._hover_suppressed = False
+                self.update()
+        return super().event(event)
+
     def hover_is_visible(self) -> bool:
         # 标记是主判据；`underMouse()` 兜住"控件出现在指针下方"时 Qt 没派
         # Enter 的窗口（如从折叠状态展开、被布局挪到指针底下）。
         return not self._hover_suppressed and (self._hovered or self.underMouse())
+
+
+def enable_item_view_hover(view) -> None:
+    """开启列表/树视图的鼠标悬停追踪，保证 ::item:hover 与 State_MouseOver 及时刷新。"""
+    view.setMouseTracking(True)
+    viewport = view.viewport() if hasattr(view, "viewport") else None
+    if viewport is not None:
+        viewport.setMouseTracking(True)
+        viewport.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+
+def mark_hover_passthrough(*widgets) -> None:
+    """把只负责展示的标签/图标设为鼠标穿透，防止移到文字上时父卡片误收 Leave。"""
+    for widget in widgets:
+        if widget is not None:
+            widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+
+class HoverTrackMixin:
+    """事件驱动的轻量悬停混入：同时兜底 Enter 丢失与离场/失活清理。"""
+
+    _hovered = False
+
+    def _on_hover_changed(self, hovered: bool) -> None:
+        self.update()
+
+    def _set_hover_state(self, hovered: bool) -> None:
+        hovered = bool(hovered) and self.isEnabled()
+        if self._hovered != hovered:
+            self._hovered = hovered
+            self._on_hover_changed(hovered)
+
+    def enterEvent(self, event):
+        self._set_hover_state(True)
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._set_hover_state(True)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hover_state(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hover_state(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._set_hover_state(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self._set_hover_state(False)
+        elif kind == QEvent.Type.EnabledChange and not self.isEnabled():
+            self._set_hover_state(False)
+        return super().event(event)
 
 
 def display_font(size: float = 34, weight: int = 600, *, tracking: float = DISPLAY_TRACKING) -> QFont:
@@ -717,6 +801,129 @@ class PulseMark(QWidget):
             draw_pulse_mark(painter, QRectF(self.rect()), color=self._tone or theme.token("accent"))
 
 
+def settle_disclosure_layout(widget: QWidget | None, *, stop_at: QWidget | None = None, max_passes: int = 8) -> None:
+    """Synchronously converge nested layouts after a disclosure toggles visibility.
+
+    Hiding a collapsible child posts ``LayoutRequest`` bottom-up, one event-loop
+    turn per ancestor layer. Without converging those passes before painting,
+    the inner ``QVBoxLayout`` lays out inside the parent's stale (expanded)
+    height for 1-3 frames, causing headers/siblings to drop and then snap back.
+    """
+    if widget is None:
+        return
+    chain: list[QWidget] = []
+    window = widget.window()
+    node: QWidget | None = widget
+    while node is not None:
+        chain.append(node)
+        if node is stop_at or node is window:
+            break
+        node = node.parentWidget()
+    for node in chain:
+        layout = node.layout()
+        if layout is not None and layout.isEnabled():
+            layout.invalidate()
+            layout.activate()
+        node.updateGeometry()
+    top_visible = window is not None and window.isVisible()
+    if not top_visible:
+        return
+    for _ in range(max(1, int(max_passes))):
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+    for node in chain:
+        layout = node.layout()
+        if layout is not None and layout.isEnabled():
+            layout.activate()
+
+
+@contextmanager
+def disclosure_batch(
+    widget: QWidget | None,
+    *,
+    anchor: QWidget | None = None,
+    expanding: bool | None = None,
+    changed_rows=None,
+    max_passes: int = 8,
+):
+    """Run a collapse/expand visibility toggle in one atomic painted frame.
+
+    Inside ``ChatTranscript`` this delegates to ``transcript.relayout_batch`` so
+    row geometry, content height, and scroll anchor commit together while
+    painting is paused. Elsewhere (settings, automation, workspace, popups) it
+    pauses repaints on the nearest enclosing ``QScrollArea`` (or window), runs
+    the toggle, settles ancestor layouts and posted ``LayoutRequest`` events,
+    and resumes painting on the final settled geometry.
+    """
+    if widget is None:
+        yield
+        return
+
+    transcript = None
+    message = None
+    activity_finished = False
+    scroll_area = None
+    node: QWidget | None = widget
+    while node is not None:
+        if message is None and hasattr(node, "column_layout") and hasattr(node, "row_layout"):
+            message = node
+        if hasattr(node, "_finished") and hasattr(node, "process_content") and getattr(node, "_finished", False):
+            activity_finished = True
+        if hasattr(node, "relayout_batch") and hasattr(node, "_commit_row_geometry") and hasattr(node, "content"):
+            transcript = node
+            break
+        if scroll_area is None and isinstance(node, QScrollArea):
+            scroll_area = node
+        node = node.parentWidget()
+
+    if transcript is not None:
+        if getattr(transcript, "_restore_depth", 0) > 0:
+            yield
+            return
+        anchor_control = anchor if (anchor is not None and anchor.isVisible()) else (
+            widget if widget.isVisible() else None
+        )
+        expanding_while_following = (
+            expanding is True
+            and bool(getattr(transcript, "follow_bottom", False))
+            and not activity_finished
+        )
+        if expanding_while_following or anchor_control is None:
+            anchor_spec = None
+        else:
+            anchor_spec = (anchor_control, None, anchor_control.mapTo(transcript.viewport(), QPoint()).y())
+        rows = changed_rows if changed_rows is not None else ((message,) if message is not None else None)
+        with transcript.relayout_batch(anchor=anchor_spec, changed=rows):
+            yield
+            cur: QWidget | None = widget
+            while cur is not None and cur is not transcript.content:
+                layout = cur.layout()
+                if layout is not None and layout.isEnabled():
+                    layout.invalidate()
+                    layout.activate()
+                cur.updateGeometry()
+                cur = cur.parentWidget()
+        return
+
+    window = widget.window()
+    host = scroll_area if scroll_area is not None else (window if window is not None else widget.parentWidget() or widget)
+    freeze = host is not None and host.isVisible() and host.updatesEnabled()
+    if freeze:
+        host.setUpdatesEnabled(False)
+    try:
+        yield
+    finally:
+        try:
+            settle_disclosure_layout(
+                widget,
+                stop_at=scroll_area if scroll_area is not None else window,
+                max_passes=max_passes,
+            )
+        finally:
+            if freeze:
+                host.setUpdatesEnabled(True)
+                host.update()
+
+
 def paint_sheet_background(widget, painter: QPainter, *, radius: float | None = None) -> None:
     """一块跟随主题的纸面，供自绘控件复用。"""
     rect = QRectF(widget.rect())
@@ -731,8 +938,8 @@ def paint_sheet_background(widget, painter: QPainter, *, radius: float | None = 
 
 __all__ = [
     "AnimatedComboBox", "ChevronAnimator", "DISPLAY_STACK", "MONO_STACK", "UI_STACK",
-    "display_font", "draw_chevron",
+    "disclosure_batch", "display_font", "draw_chevron",
     "draw_hairline", "draw_paper", "draw_pulse_mark", "elide",
     "PulseMark", "StartAction", "StatusToast", "font_css", "mono_font",
-    "paint_sheet_background", "paper_path", "text_width", "ui_font",
+    "paint_sheet_background", "paper_path", "settle_disclosure_layout", "text_width", "ui_font",
 ]

@@ -134,6 +134,9 @@ def ensure_service(*, home=None, cancel_event: threading.Event | None = None):
         except OSError:
             pass
         with log.open('ab') as output:
+            # 守护进程只运行受信任的调度代码，须保留宿主环境变量，以便 runner.py
+            # 启动具体定时任务时由 task_environment(config_paths) 按 ${VAR} 声明精准放行；
+            # 若在此处用 filtered_environment() 提前清空，所有定时 Agent 任务的密钥都会丢失。
             detach([executable, '-m', 'codepulse.automation', 'serve', '--home', str(home)],
                    stdout=output, stderr=output, cwd=str(home), **kwargs)
         deadline = time.monotonic() + 8

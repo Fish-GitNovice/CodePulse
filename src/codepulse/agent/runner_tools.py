@@ -20,14 +20,14 @@ from ..conversation import Conversation
 from ..hook import Event as HookEvent
 from ..llm import Request, ToolCallComplete
 from ..llm.tools import strict_schema, strip_optional_nulls
-from ..mutations import mutation_history
+from ..mutations import file_lock, mutation_history, path_lock
 from ..permission import FILE_TOOLS, PermissionDecision, PermissionRequest
 from ..permission.sandbox import call_grants
 from ..prompt import render_active_skills_block
 from ..tool import BaseTool, Result
 from .context import active_agent
 from .events import ToolEvent, ToolPhase
-from .runner_helpers import collect_outside_grants, pkg_symbol
+from .runner_helpers import collect_outside_grants, dynamic_tool_prompt_tokens, pkg_symbol
 from .tool_loading import DISCOVERY_DEFINITION, DISCOVERY_NAME
 from .types import (
     STEERING_INTERRUPT_GRACE,
@@ -111,9 +111,11 @@ class _AgentToolsMixin:
         _tool_loading: ToolLoading | None
         _input_failures: dict[str, str]
         cwd: str
+        system: str
         _untrusted_directive_seen: bool
         context_manager: ContextManager
         _base_request_overhead: int
+        _current_messages_tokens: int
         _mcp_warm_tasks: set[asyncio.Task[None]]
         tool_filter: Callable[[str], bool] | None
         dont_ask: bool
@@ -297,12 +299,20 @@ class _AgentToolsMixin:
         if self.context_manager is None or self._tool_loading is None:
             return False
         selected, directory = self._tool_loading.select(available)
-        tools_overhead = request_overhead(Request(tools=selected))
+        tokenizer = self.context_manager._tokenizer()
+        tools_overhead = request_overhead(Request(tools=selected), tokenizer=tokenizer)
         directory_overhead = math.ceil(len(directory.encode('utf-8')) / 3) if directory else 0
+        selected_names = {str(item.get('name') or '') for item in selected}
+        guidance_overhead = dynamic_tool_prompt_tokens(
+            self.system,
+            selected_names,
+            getattr(self.provider, 'capabilities', None),
+            tokenizer,
+        )
         output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
         safety = safety_margin(self.context_manager.context_window)
-        return (self._base_request_overhead + directory_overhead + tools_overhead + output_budget + safety
-                >= self.context_manager.context_window)
+        return (self._current_messages_tokens + self._base_request_overhead + directory_overhead
+                + guidance_overhead + tools_overhead + output_budget + safety >= self.context_manager.context_window)
 
     def _schedule_mcp_prewarm(self, discovered_names: set[str]) -> None:
         """discover_tools 命中懒加载 MCP 工具时，在后台提前预热对应服务器。"""
@@ -410,7 +420,7 @@ class _AgentToolsMixin:
                         return Result(f"无法保存永久授权，本次操作未执行；可改选本次允许。{exc}", True, "permission_persist_error")
                 elif answer == "allow_session":
                     self.permission_engine.allow_for_session(call.tool_name, call.arguments)
-                elif answer == "allow_once":
+                elif answer in {"allow_once", "allow"}:
                     self.permission_engine.allow_once(call.tool_name, call.arguments)
                 else:
                     return Result(f"用户拒绝了权限请求：{decision.reason}", True, "permission_denied")
@@ -507,8 +517,10 @@ class _AgentToolsMixin:
             def check_write() -> dict[str, str]:
                 if write_tool is None:
                     raise RuntimeError(f"工具 {call.tool_name} 不在注册表中，无法读回核验")
-                path = cast(BaseTool, write_tool).path(call.arguments['path'])
-                content = path.read_bytes()
+                tool = cast(BaseTool, write_tool)
+                path = tool.path(call.arguments['path'])
+                with path_lock(tool.cwd), file_lock(path):
+                    content = path.read_bytes()
                 if call.tool_name == 'write':
                     passed = content == call.arguments['content'].encode('utf-8')
                     detail = '落盘全文与提交内容一致'
@@ -650,6 +662,7 @@ class _AgentToolsMixin:
             queue: asyncio.Queue[tuple[ToolCallComplete, Result | ToolEvent | BaseException | None]] = asyncio.Queue()
             pending = iter(batch)
             queued_at = time.perf_counter()
+            dispatched_ids: set[str] = set()
 
             def state(call: ToolCallComplete, status: str) -> None:
                 queue.put_nowait((call, ToolEvent(call.tool_id, call.tool_name, call.arguments,
@@ -663,6 +676,7 @@ class _AgentToolsMixin:
                     mono_started = time.monotonic()
                     if timings is not None:
                         timings[call.tool_id] = (mono_started, None)
+                    dispatched_ids.add(call.tool_id)
                     queue.put_nowait((call, None))
                     try:
                         result = await self._execute_one(call, mode, conv, approval_lock,
@@ -760,11 +774,14 @@ class _AgentToolsMixin:
                 # 而不是看到一条凭空消失的步骤。
                 self._steering_interrupted.extend(
                     call.tool_name for call in calls[index:]
-                    if call.tool_id in started_ids and call.tool_id not in completed_ids
+                    if (call.tool_id in started_ids or call.tool_id in dispatched_ids)
+                    and call.tool_id not in completed_ids
                 )
                 for pending_call in calls[index:]:
                     if pending_call.tool_id in completed_ids:
                         if pending_call.tool_id not in yielded_end_ids:
+                            if pending_call.tool_id not in started_ids:
+                                yield pending_call, None
                             yield pending_call, completed_results[pending_call.tool_id]
                         continue
                     if pending_call.tool_id not in started_ids:

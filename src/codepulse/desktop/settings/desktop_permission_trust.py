@@ -361,6 +361,18 @@ class PermissionConfigDialog(GlassDialog):
         self.accept()
 
     def _refresh_runtime(self):
-        live = getattr(self.parentWidget(), "live_permission", None)
+        host = self.parentWidget()
+        live = getattr(host, "live_permission", None)
         if live is not None and live.cwd == self.rules.cwd:
             live.reload_rules()
+        runs = getattr(host, "session_runs", None)
+        run = runs.current() if runs is not None and hasattr(runs, "current") else None
+        if run is not None and getattr(run, "running", False):
+            runner = getattr(run, "runner", None)
+            run_perm = getattr(runner, "live_permission", None) if runner is not None else None
+            if run_perm is not None and run_perm is not live and run_perm.cwd == self.rules.cwd:
+                loop = getattr(runner, "loop", None)
+                if loop is not None and loop.is_running() and not loop.is_closed():
+                    loop.call_soon_threadsafe(run_perm.reload_rules)
+                else:
+                    run_perm.reload_rules()

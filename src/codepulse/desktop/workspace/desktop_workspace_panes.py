@@ -184,7 +184,6 @@ def workspace_outline_path(painter, rect, radius: float = WORKSPACE_CORNER_RADIU
 
 
 ICONS = {
-    "account_person": '<circle cx="12" cy="8" r="3.2"/><path d="M5.7 20v-1.6a6.3 6.3 0 0 1 12.6 0V20"/>',
     "tool_edit": '<path d="m15.5 4.5 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.5 15Z"/>'
                  '<path d="m4.5 15 4.5 4"/>',
     "tool_check": '<path d="M9 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M9 12l4 4L22 5"/>',
@@ -331,6 +330,8 @@ class WorkspaceEdge(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.setFixedWidth(WORKSPACE_RESIZE_GRIP)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.SplitHCursor)
         self._drag_x = None
         self._drag_left = 0
@@ -338,17 +339,99 @@ class WorkspaceEdge(QWidget):
         self._awaiting_rejoin = False
         # 会话列第一次被拖到下限时，指针的横坐标：收起距离从这里开始量。
         self._collapse_origin = None
-        self._hovered = False
+        self._edge_hovered = False
+        self._handle_hovered = False
+
+    @property
+    def _hovered(self):
+        return self._edge_hovered or self._handle_hovered
+
+    @_hovered.setter
+    def _hovered(self, value):
+        flag = bool(value)
+        self._edge_hovered = flag
+        if not flag:
+            self._handle_hovered = False
+
+    def _set_edge_hovered(self, hovered):
+        flag = bool(hovered)
+        was = self._hovered
+        self._edge_hovered = flag
+        if flag:
+            self._handle_hovered = False
+        if self._hovered != was:
+            self.update()
+
+    def set_handle_hovered(self, hovered):
+        """同步 QSplitter 零宽原生句柄的悬停态，避免移入对话区后残影不消。"""
+        flag = bool(hovered)
+        was = self._hovered
+        self._handle_hovered = flag
+        if flag:
+            self._edge_hovered = False
+        if self._hovered != was:
+            self.update()
+
+    def clear_hover(self):
+        was = self._hovered
+        self._edge_hovered = False
+        self._handle_hovered = False
+        if was:
+            self.update()
+
+    def _splitter_handle(self):
+        parent = self.parentWidget()
+        host = getattr(parent, 'host', None) if parent is not None else None
+        splitter = getattr(host, 'workspace_splitter', None) if host is not None else None
+        if splitter is not None and splitter.count() > 1:
+            return splitter.handle(1)
+        return None
+
+    def _hit_target_at(self, global_pos):
+        """返回松手时实际承接鼠标/Leave 事件的最顶层控件。
+
+        `WorkspaceHandle` 叠在 `WorkspaceEdge` 上方，二者在接缝右侧有 2px 重叠；
+        按几何 `rect().contains()` 分别判断会把被遮挡的 `WorkspaceEdge` 也置为悬停，
+        但随后指针移开时 Qt 只会给顶层的 `WorkspaceHandle` 派发 Leave，导致
+        `_edge_hovered` 永久残留。改用真实命中测试后两个悬停源严格互斥。
+        """
+        top = QApplication.widgetAt(global_pos)
+        if top is not None:
+            return top
+        win = self.window()
+        if (
+            win is not None
+            and win.isVisible()
+            and win.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        ):
+            local = win.mapFromGlobal(global_pos)
+            if win.rect().contains(local):
+                return win.childAt(local) or win
+        return None
+
+    def _sync_hover_after_release(self, event):
+        global_pos = event.globalPosition().toPoint()
+        handle = self._splitter_handle()
+        target = self._hit_target_at(global_pos)
+        edge_inside = target is self and self.isVisible()
+        handle_inside = target is handle and handle is not None and handle.isVisible()
+        was = self._hovered
+        self._edge_hovered = edge_inside
+        self._handle_hovered = handle_inside
+        if self._hovered != was:
+            self.update()
 
     def enterEvent(self, event):
-        self._hovered = True
-        self.update()
+        self._set_edge_hovered(True)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
+        self._set_edge_hovered(False)
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.clear_hover()
+        super().hideEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
@@ -371,6 +454,7 @@ class WorkspaceEdge(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._drag_x is None:
+            self._set_edge_hovered(self.rect().contains(event.position().toPoint()))
             return super().mouseMoveEvent(event)
         workspace = self.parentWidget()
         splitter = workspace.host.workspace_splitter
@@ -451,6 +535,7 @@ class WorkspaceEdge(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self._drag_x is not None:
             self._end_drag()
+            self._sync_hover_after_release(event)
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -474,8 +559,18 @@ class WorkspaceEdge(QWidget):
         self.update()
 
     def event(self, event):
-        if event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.Hide):
-            self._hovered = False
+        kind = event.type()
+        if kind == QEvent.Type.HoverEnter:
+            self._set_edge_hovered(True)
+        elif kind == QEvent.Type.HoverMove:
+            pos = event.position().toPoint() if hasattr(event, "position") else None
+            self._set_edge_hovered(True if pos is None else self.rect().contains(pos))
+        elif kind == QEvent.Type.HoverLeave:
+            self._set_edge_hovered(False)
+        elif kind == QEvent.Type.WindowDeactivate:
+            self.clear_hover()
+        elif kind in (QEvent.Type.UngrabMouse, QEvent.Type.Hide):
+            self.clear_hover()
             self._end_drag()
         return super().event(event)
 
@@ -641,13 +736,43 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
 
     def setMarkdown(self, source):
         from codepulse.desktop.chat.desktop_markdown import (
-            markdown_code_frames, markdown_selections, preserve_quote_lines, style_markdown,
+            markdown_code_frames, markdown_selections, preserve_quote_lines,
+            set_prepared_markdown, style_markdown,
         )
-        self.document().setMarkdown(
+        from codepulse.public_http import is_safe_markdown_href
+
+        set_prepared_markdown(
+            self.document(),
             preserve_quote_lines(source),
             QTextDocument.MarkdownFeature.MarkdownDialectGitHub
             | QTextDocument.MarkdownFeature.MarkdownNoHTML,
         )
+        doc = self.document()
+        unsafe_links = []
+        block = doc.firstBlock()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid():
+                    href = frag.charFormat().anchorHref()
+                    if href and not is_safe_markdown_href(href):
+                        unsafe_links.append((frag.position(), frag.length()))
+                it += 1
+            block = block.next()
+        if unsafe_links:
+            strip_cur = QTextCursor(doc)
+            strip_cur.beginEditBlock()
+            try:
+                for pos, length in unsafe_links:
+                    strip_cur.setPosition(pos)
+                    strip_cur.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
+                    clean = QTextCharFormat()
+                    clean.setAnchor(False)
+                    clean.setAnchorHref('')
+                    strip_cur.mergeCharFormat(clean)
+            finally:
+                strip_cur.endEditBlock()
         self._markdown = True
         self._live_resize = False
         self._markdown_layout_width = None
@@ -1014,6 +1139,7 @@ class _FilterCapsule(QFrame):
         self._hovered = False
         self._focused = line_edit.hasFocus()
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setProperty('focused', self._focused)
         self.setCursor(Qt.CursorShape.IBeamCursor)
         if not scaled:
@@ -1144,11 +1270,33 @@ class _FilterCapsule(QFrame):
             self._hovered = True
             self.sync_theme()
 
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.sync_theme()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         super().leaveEvent(event)
         if self._hovered:
             self._hovered = False
             self.sync_theme()
+
+    def hideEvent(self, event):
+        if self._hovered:
+            self._hovered = False
+            self.sync_theme()
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
+            self._hovered = True
+            self.sync_theme()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.sync_theme()
+        return super().event(event)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1388,7 +1536,7 @@ class _ChangesPromptPage(QWidget):
         self.sync_theme()
 
     def set_state(self, text, *, show_header, tool_tip=''):
-        self.header.hide()
+        self.header.setVisible(bool(show_header))
         self.title_label.setText(text)
         self.setToolTip(tool_tip)
 
@@ -1466,8 +1614,8 @@ class WorkspaceFiles(QWidget):
         body_layout.addWidget(self.tree, 1)
         layout.addWidget(body, 1)
         if not hasattr(owner, "code_find"):
-            find = QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find)
-            find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            self.find_shortcut = QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find)
+            self.find_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.root = None
         self.sync_theme()
 
@@ -1536,7 +1684,7 @@ class WorkspaceFiles(QWidget):
             {'title': '折叠所有文件夹', 'callback': self.tree.collapseAll},
         ]
         # 和 ⋯ 菜单同一套白色圆角弹层：原生 QMenu 在深色工作台里是黑底直角。
-        menu = GlassSessionPopup(self, entries, width=184, compact=True)
+        menu = GlassSessionPopup(self, entries, width=None, compact=True)
         menu.setObjectName('workspaceTreeMenu')
         anchor = self.tree.viewport().mapToGlobal(point)
         screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
@@ -1738,6 +1886,13 @@ class WorkbenchTabs(QTabBar):
     def _viewport(self):
         parent = self.parentWidget()
         return parent if isinstance(parent, _TabStripViewport) else None
+
+    def wheelEvent(self, event):
+        viewport = self._viewport()
+        if viewport is not None:
+            viewport.wheelEvent(event)
+            return
+        event.ignore()
 
     def tooltip_anchor_rect(self, pos=None):
         """按当前命中的单个页签胶囊定位提示气泡，并裁在可见标签视口内。"""
@@ -2088,6 +2243,8 @@ class _ChangeAccordionHeader(QFrame):
         self._hovered = False
         self.setFixedHeight(34)
         self.setMinimumWidth(0)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def minimumSizeHint(self):
@@ -2103,10 +2260,30 @@ class _ChangeAccordionHeader(QFrame):
         self.update()
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         self._hovered = False
         self.update()
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
+            self._hovered = True
+            self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.update()
+        return super().event(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -2125,16 +2302,69 @@ class _ChangeAccordionHeader(QFrame):
 
 
 class WorkspaceHandle(QSplitterHandle):
-    """Forward native handle drags to the edge that survives expanded mode."""
+    """Forward native handle drags and hover state to the edge that survives expanded mode."""
+
+    def __init__(self, orientation, parent):
+        super().__init__(orientation, parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+
+    def _divider(self):
+        splitter = self.splitter()
+        if splitter is None or splitter.count() < 2:
+            return None
+        return getattr(splitter.widget(1), 'divider', None)
+
+    def _set_hover(self, hovered):
+        divider = self._divider()
+        if divider is not None:
+            divider.set_handle_hovered(hovered)
+
+    def enterEvent(self, event):
+        self._set_hover(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hover(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hover(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.HoverEnter:
+            self._set_hover(True)
+        elif kind == QEvent.Type.HoverMove:
+            pos = event.position().toPoint() if hasattr(event, "position") else None
+            self._set_hover(True if pos is None else self.rect().contains(pos))
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
+            self._set_hover(False)
+        return super().event(event)
 
     def mousePressEvent(self, event):
-        self.splitter().widget(1).divider.mousePressEvent(event)
+        divider = self._divider()
+        if divider is not None:
+            divider.mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        self.splitter().widget(1).divider.mouseMoveEvent(event)
+        divider = self._divider()
+        if divider is not None:
+            if divider._drag_x is not None:
+                divider.mouseMoveEvent(event)
+                return
+            divider.set_handle_hovered(self.rect().contains(event.position().toPoint()))
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        self.splitter().widget(1).divider.mouseReleaseEvent(event)
+        divider = self._divider()
+        if divider is not None and divider._drag_x is not None:
+            divider.mouseReleaseEvent(event)
+            return
+        super().mouseReleaseEvent(event)
 
 
 class WorkspaceSplitter(QSplitter):

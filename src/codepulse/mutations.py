@@ -124,6 +124,27 @@ def backup(history, path):
             raise BackupError(f"无法创建文件备份，未修改文件：{exc}") from exc
 
 
+def prepare_backup(history, path):
+    """Create a staged backup before publishing a file mutation."""
+    if history is not None and path.is_relative_to(history.root):
+        try:
+            cls_track = getattr(type(history), "track_edit", None)
+            inst_track = getattr(history, "track_edit", None)
+            track_overridden = callable(inst_track) and getattr(inst_track, "__func__", None) is not cls_track
+            if not track_overridden and hasattr(history, "prepare_edit") and hasattr(history, "commit_edit"):
+                return history.prepare_edit(str(path))
+            history.track_edit(str(path))
+        except (OSError, ValueError) as exc:
+            raise BackupError(f"无法创建文件备份，未修改文件：{exc}") from exc
+    return None
+
+
+def commit_backup(history, token) -> None:
+    """Commit a staged backup after file modification succeeds."""
+    if history is not None and token is not None and hasattr(history, "commit_edit"):
+        history.commit_edit(token)
+
+
 @contextmanager
 def file_lock(path, operation=None, *, timeout: float = 30.0):
     """The lock file stays in place: unlinking it would race other processes."""
@@ -140,6 +161,7 @@ def file_lock(path, operation=None, *, timeout: float = 30.0):
         directory.mkdir(exist_ok=True)
         deadline = time.monotonic() + timeout
         with (directory / key).open("a+b") as handle:
+            handle.seek(0, os.SEEK_END)
             if handle.tell() == 0:
                 handle.write(b"\0")
                 handle.flush()
@@ -156,7 +178,7 @@ def file_lock(path, operation=None, *, timeout: float = 30.0):
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except (BlockingIOError, PermissionError) as exc:
-                    if operation is None and time.monotonic() >= deadline:
+                    if time.monotonic() >= deadline:
                         raise TimeoutError(f"等待文件锁超时：{path}") from exc
                     time.sleep(.02)
             held.add(key)
@@ -194,8 +216,11 @@ class Operation:
                 stream.flush()
                 os.fsync(stream.fileno())
             if expected is not None and os.name != "nt":
-                mode = stat.S_IMODE(target.stat().st_mode)
-                os.chmod(temporary, mode)
+                try:
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    os.chmod(temporary, mode)
+                except FileNotFoundError:
+                    pass
             current = None
             if target.exists():
                 with target.open("rb") as stream:

@@ -234,18 +234,20 @@ def stylesheet(p):
        （参考图就是这样切开的）。 */
     QWidget#settingsTabStrip {
         background: @nav;
-        border: none; border-bottom-left-radius: 11px;
+        border: none; border-right: 1px solid @soft; border-bottom-left-radius: 11px;
     }
     /* 窄窗形态：分类条折到标题栏下面成为一条通栏。左下的圆角必须收回——
        它此刻悬在窗板上方，留着会在左边掏出一道缺口。 */
     QWidget#settingsTabStrip[settingsNavCompact="true"] {
-        background: @nav; border: none; border-radius: 0;
+        background: @nav; border: none; border-bottom: 1px solid @soft; border-radius: 0;
     }
     QListWidget#settingsCategories { border: none; background: transparent; outline: none; padding: 0; }
-    /* 横排标签：行紧贴文字、左右各留一点内边距，四个分类在 320px 宽里也排得下。 */
-    QListWidget#settingsCategories[settingsNavCompact="true"]::item {
-        padding: 4px 12px; margin: 0 2px; border-radius: 8px;
-    }
+    /* 分类行的胶囊与文字由 `_GroupedNavDelegate` 整行自绘（见
+       desktop_preferences_ui）：QSS 的 `::item` 内边距会把行切成比字体行盒还矮
+       的文字盒，中文字形因此上下留白不等。下面这两条只兜住**没有挂 delegate**
+       的同名列表（主题刷新用例与预览），别指望它们影响真正的分类条。 */
+    QListWidget#settingsCategories::item { padding: 0; border: none; color: @muted; }
+    QListWidget#settingsCategories::item:selected { background: @selected; color: @text; }
     /* 横排标签排不下时的横向滚动条：跟竖条同一套语言（细把手、无箭头）。
        默认的 Fusion 横向滚动条带左右两个方块箭头，压在 32px 的标签行里很扎眼。 */
     QListWidget#settingsCategories QScrollBar:horizontal { background: transparent; height: 8px; margin: 0; }
@@ -257,15 +259,6 @@ def stylesheet(p):
     QListWidget#settingsCategories QScrollBar::sub-line:horizontal { width: 0; border: none; }
     QListWidget#settingsCategories QScrollBar::add-page:horizontal,
     QListWidget#settingsCategories QScrollBar::sub-page:horizontal { background: transparent; }
-    QListWidget#settingsCategories::item {
-        padding: 4px 10px; margin: 1px 0; border: 1px solid transparent;
-        border-radius: 6px; color: @muted;
-    }
-    QListWidget#settingsCategories::item:selected {
-        background: __NAV_SEL_BG__; color: @text; border: 1px solid __NAV_SEL_BORDER__;
-    }
-    QListWidget#settingsCategories::item:hover:!selected { background: __NAV_HOVER_BG__; color: @sub; }
-    QListWidget#settingsCategories::item:focus:!selected { background: __NAV_HOVER_BG__; }
     QTabBar#appearanceTabs::tab {
         background: transparent; color: @muted; padding: 7px 12px;
         border: 1px solid @border;
@@ -280,8 +273,8 @@ def stylesheet(p):
     QPushButton:focus { background: @hover; }
     QPushButton:disabled { color: @disabled; border-color: @line; background: @soft; }
     QPushButton#settingsClose {
-        background: transparent; border: none; border-radius:7px; padding: 0;
-        font-size:20px; color: @muted;
+        background: transparent; border: none; border-radius:13px; padding: 0;
+        font-size:18px; color: @muted;
     }
     QPushButton#settingsClose:hover { background: @hover; color: @text; }
     QPushButton#settingsClose:pressed { background: @selected; }
@@ -331,8 +324,6 @@ def stylesheet(p):
         background:transparent; border:1px solid transparent; border-radius:8px;
         color:@text; padding:6px 14px; font-size:13px;
     }
-    QListWidget#settingsCategories::item { border:1px solid transparent; border-radius:9px; margin:1px 0; padding:5px 10px; }
-    QListWidget#settingsCategories::item:selected { background:@selected; border:1px solid @line; color:@text; }
     QPushButton#settingsPrimary { background:@accent; color:@primary_ink; border:1px solid @accent; padding:5px 18px 7px 18px; }
     QPushButton#settingsPrimary:hover { background:@accent_end; }
     QFrame#preferenceSection { border:0; border-top:1px solid @soft; }
@@ -495,10 +486,6 @@ def stylesheet(p):
     sheet = sheet.replace("__TIP_PAD_BOTTOM__", str(TOOLTIP_PADDING_BOTTOM))
     sheet = sheet.replace("__TIP_PAD_X__", str(TOOLTIP_PADDING_X))
     sheet = sheet.replace("__TIP_SIZE__", str(TOOLTIP_FONT_SIZE))
-    is_dark_sheet = QColor(p["page"]).lightness() < 128
-    sheet = sheet.replace("__NAV_SEL_BG__", "#303030" if is_dark_sheet else "#e8e8e8")
-    sheet = sheet.replace("__NAV_SEL_BORDER__", "#3e3e3e" if is_dark_sheet else "#d6d6d6")
-    sheet = sheet.replace("__NAV_HOVER_BG__", "#1e1e1e" if is_dark_sheet else "#f4f4f4")
     for key in sorted(p, key=len, reverse=True):
         sheet = sheet.replace("@" + key, p[key])
     return sheet
@@ -532,11 +519,11 @@ _TOKEN_ROLES = {
 
 def adapt_sheet(template, p, *, heading=False):
     """Translate existing local field/label styles without altering chat colors."""
-    text_colors = {LIGHT_INK, "#202124", "#263b33", "#414a56", "#17364f", "#28425f", "#1d4a22", "#344152"}
+    text_colors = {LIGHT_INK, "#202124", "#263b33", "#414a56", "#17364f", "#253b55", "#28425f", "#285749", "#1d4a22", "#344152"}
     muted_colors = {LIGHT_MUTED, "#626970", "#9aa3ae", "#67717e", "#515b68", "#6b7871"}
     borders = {"#d3dae2", "#c3cbd6", "#e1e5ea", "#e4e7ea", "#dadfd8", "#cdd5ca", "#dce4ed", "#e0e4ea", "#d7dde5"}
-    accents = {"#356c60", "#334d6e", "#253b55", "#2f74e0", "#3b82f6", "#79afe5", "#85add4",
-               "#617790", "#70849d", "#7fa8d8", "#a9bcd4", "#a9bcd4", "#8db7e1"}
+    accents = {"#356c60", "#334d6e", "#2f74e0", "#3b82f6", "#79afe5", "#85add4",
+               "#617790", "#70849d", "#7fa8d8", "#a9bcd4", "#8db7e1"}
     def replace(match):
         value = match.group().lower()
         if value in text_colors:
@@ -551,8 +538,6 @@ def adapt_sheet(template, p, *, heading=False):
             return p["selected"]
         if value in {"#f1f6fc", "#eceff3", "#f2f5ef"}:
             return p["hover"]
-        if value in {"#17364f", "#253b55", "#285749"}:
-            return p["text"]
         if value in {"#edf2ee", "#edf1e9"}:
             return p["success_bg"]
         if value == "#42624c":
@@ -684,9 +669,6 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             return 14, p["card"], p["faint"] if widget.underMouse() else p["line_strong"]
         if name in {"comfyuiImageSettings", "comfyuiVideoSettings"}:
             return 14, p["card"], p["line_strong"]
-        if name == "profileAccountCard":
-            fill = p["wash"] if widget.property("profileSignedIn") else p["sheet"]
-            return 16, fill, p["border_strong"]
         if name == "providerInlineHost":
             return 16, p["wash"], p["line_strong"]
         if name == "providerEditor":
@@ -738,10 +720,6 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             return 8, p["hover"] if (not disabled and hovered) else p["panel"], border
         if name == "mediaEngineToggle":
             return 9, p["hover"] if hovered else p["panel"], p["faint"] if hovered else p["border_strong"]
-        if name in {"profileEditButton", "profileSignInButton"}:
-            fill = p["selected"] if pressed else (p["hover"] if hovered else p["sheet"])
-            border = p["focus"] if focused else (p["line_strong"] if hovered else p["border_strong"])
-            return 8, fill, border
         if widget.property("settingsActionButton"):
             if disabled:
                 return 9, p["wash"], p["line"]
@@ -751,7 +729,7 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
                 "settingsProjectPermissionPolicy", "settingsProjectConfigTrust",
                 "settingsProjectMcpTrust", "mcpTestAll",
                 "settingsOpenShortcuts", "settingsToolsResetDefaults",
-                "settingsProjectRulesSave", "settingsPermRuleAdd", "settingsTrustedDirAdd"}:
+                "settingsProjectRulesSave", "settingsPermRuleAdd", "settingsTrustedDirAdd"} or name.startswith("settingsOpenPluginConfig_"):
             if disabled:
                 return 10, p["wash"], p["line"]
             return 10, p["hover"] if hovered else p["panel"], p["border_strong"]
@@ -815,7 +793,10 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
         return None
 
     if isinstance(widget, QComboBox):
-        if type(widget).__name__ in {"UnitChoice", "FontSizeChoice", "GlassOpacityChoice", "ScrollbarWidthChoice"}:
+        if type(widget).__name__ in {
+            "UnitChoice", "FontSizeChoice", "GlassOpacityChoice",
+            "ScrollbarWidthChoice", "CodeFontSizeChoice", "TerminalScrollbackChoice",
+        }:
             return None
         if _has_ancestor(widget, "providerEditor"):
             return 10, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])

@@ -43,7 +43,13 @@ def normalize_spec(spec, *, now=None):
             raise ValueError('间隔 seconds 必须为 60 至 31536000 的整数')
         spec.setdefault('anchor', (now + timedelta(seconds=seconds)).isoformat())
     elif trigger == 'cron':
-        CronTrigger.from_crontab(spec.get('cron', ''), timezone=zone)
+        raw_cron = str(spec.get('cron', '') or '').strip()
+        fields = raw_cron.split()
+        if len(fields) != 5:
+            raise ValueError('cron 必须为 5 段表达式（分 时 日 月 周）')
+        minute, hour, day, month, weekday = fields
+        CronTrigger(minute=minute, hour=hour, day=day, month=month, day_of_week=weekday, timezone=zone)
+        spec['cron'] = ' '.join(fields)
     else:
         raise ValueError('trigger 必须为 date、interval 或 cron')
     if trigger == 'date' or spec.get('end_at') is None:

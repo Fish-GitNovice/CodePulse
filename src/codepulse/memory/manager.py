@@ -11,6 +11,7 @@ from pathlib import Path
 import yaml
 
 from ..mutations import atomic_write
+from ..userdirs import path as user_path
 
 MAX_ENTRYPOINT_LINES = 200
 MAX_ENTRYPOINT_BYTES = 25_000
@@ -54,7 +55,7 @@ class MemoryFile:
 class MemoryManager:
     def __init__(self, work_dir: str | Path, user_dir: str | Path | None = None) -> None:
         self.project_dir = Path(work_dir).resolve() / ".codepulse" / "memory"
-        self.user_dir = Path(user_dir or Path.home() / ".codepulse" / "memory").resolve()
+        self.user_dir = Path(user_dir or user_path("memory")).resolve()
         # 索引快照缓存：MEMORY.md 是 system prompt 的组成部分，桌面端每轮都会
         # 重建 system prompt。文本没变就复用上一份字符串，保证内容不变时
         # 逐字节一致——prompt cache 的前缀匹配才不会因为重新拼装而打断。
@@ -111,6 +112,7 @@ class MemoryManager:
                     continue
                 lines = [f"- [{self._one_line(n.name)}]({n.path.name}) ({n.type}) — {self._one_line(n.description)}" for n in items]
                 atomic_write(directory / "MEMORY.md", bounded_index("\n".join(lines)))
+            self._reminder_cache_key = None
 
     rebuildIndex = rebuild_index
 
@@ -126,7 +128,8 @@ class MemoryManager:
             stats = []
             for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
                 try:
-                    stats.append((scope, directory, (directory / "MEMORY.md").stat().st_mtime_ns))
+                    st = (directory / "MEMORY.md").stat()
+                    stats.append((scope, directory, (st.st_mtime_ns, st.st_size)))
                 except OSError:
                     stats.append((scope, directory, None))
             key = tuple(stats)
@@ -160,6 +163,7 @@ class MemoryManager:
         saved = []
         with _LOCK:
             for action in actions:
+                filename = "<unknown>"
                 try:
                     if not isinstance(action, dict):
                         from dataclasses import asdict
@@ -241,8 +245,7 @@ class Manager(MemoryManager):
         project = Path(project_dir)
         # Accept either <work>/.codepulse/memory or a work root.
         work = project.parent.parent if project.name == "memory" and project.parent.name == ".codepulse" else project
-        super().__init__(work, user_dir=user_dir or Path.home() / ".codepulse" / "memory")
-        self.project_dir = project.resolve()
+        super().__init__(work, user_dir=user_dir or user_path("memory"))
         self.provider, self.model = provider, model
         self._extractor = None
 
@@ -251,10 +254,17 @@ class Manager(MemoryManager):
         self._extractor = None
 
     async def update_async(self, recent_msgs) -> None:
+        import json
         from .extractor import MemoryExtractor
         if self.provider is None:
             return
-        text = "\n".join(f"{m.role}: {m.content}" for m in recent_msgs if getattr(m, "content", ""))
+        records = [
+            {"role": getattr(m, "role", ""), "content": getattr(m, "content", "")}
+            for m in recent_msgs
+            if getattr(m, "role", "") in {"user", "assistant"} and isinstance(getattr(m, "content", ""), str) and getattr(m, "content", "")
+        ]
+        if not records:
+            return
         if self._extractor is None:
             self._extractor = MemoryExtractor(self.provider, self)
-        await self._extractor.extract(text)
+        await self._extractor.extract(json.dumps(records, ensure_ascii=False))

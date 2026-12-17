@@ -510,6 +510,7 @@ class ComfyUISettings(QFrame):
                       0, Qt.AlignmentFlag.AlignVCenter)
 
         self._copy = QWidget()
+        self._copy.setMinimumWidth(0)
         copy = QVBoxLayout(self._copy)
         copy.setContentsMargins(0, 0, 0, 0)
         copy.setSpacing(4)
@@ -680,39 +681,23 @@ class ComfyUISettings(QFrame):
     # ── 折叠 ──────────────────────────────────────────────
 
     def set_drawer_open(self, opened, *, animate=True):
-        self.details.setVisible(bool(opened))
-        self.drawer_toggle.setText("收起" if opened else "配置")
-        self.drawer_toggle.set_open(bool(opened), animate=animate)
-        # 抽屉一展开，下面「图片生成方式」下拉就写着同样的内容，徽标纯属复述；
-        # 收起时才需要它把"这张卡连的是哪种引擎"补上。
-        self.badge.setVisible(not opened)
-        self._fit_share_pill()
-        self._settle_layout()
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self):
+            self.details.setVisible(bool(opened))
+            self.drawer_toggle.setText("收起" if opened else "配置")
+            self.drawer_toggle.set_open(bool(opened), animate=animate)
+            # 抽屉一展开，下面「图片生成方式」下拉就写着同样的内容，徽标纯属复述；
+            # 收起时才需要它把"这张卡连的是哪种引擎"补上。
+            self.badge.setVisible(not opened)
+            self._fit_share_pill()
 
     def _settle_layout(self):
-        """当场把挂起的布局跑完，别等下一帧。
-
-        抽屉一隐藏，卡片高度要等「卡片 → 本节 → 内容列 → 滚动区」这一串
-        布局逐层跑完才收得回去，而每层各占一个事件循环：中间那几帧卡片还是
-        展开时的高度，下面那张卡被吊在半空，然后"啪"地弹上去 —— 用户说的
-        "老是跳一下"就是这个。把挂起的 LayoutRequest 连续发掉（每发一轮
-        才解锁下一层），同一帧里就收敛，画面上不再出现中间态。
-        """
+        """当场把挂起的布局跑完，别等下一帧。"""
         if not self.isVisible():
             # 还没上屏（构造期、离屏测试）没有"中间帧"要保护，别去动别人的布局。
             return
-        # 高度是从内往外长的：抽屉里多了一行提示、或者提示换行变多了，得先让
-        # 抽屉自己的尺寸失效，卡片、本节、内容列、滚动区才会依次让步。只发
-        # LayoutRequest 不动 updateGeometry，父级会拿着旧的 sizeHint 把内容裁掉。
-        widget = self.details
-        window = self.window()
-        while widget is not None:
-            widget.updateGeometry()
-            if widget is window:
-                break
-            widget = widget.parentWidget()
-        for _ in range(6):
-            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        from codepulse.desktop.theme import desktop_ui as ui
+        ui.settle_disclosure_layout(self.details)
 
     def toggle_drawer(self, *_):
         self.set_drawer_open(self.details.isHidden())

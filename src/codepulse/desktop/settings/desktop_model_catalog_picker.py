@@ -82,6 +82,9 @@ class ModelPickerDialog(GlassDialog):
         self._list.setFrameShape(QFrame.Shape.NoFrame)
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self._list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._list.setCursor(Qt.CursorShape.PointingHandCursor)
+        from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
+        enable_item_view_hover(self._list)
         theme.style_widget(
             self._list,
             "QListWidget { background:transparent; border:none; outline:none; }"

@@ -432,8 +432,8 @@ def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(windo
     window.sessions_box.itemClicked.emit(session_item(window, "delta"))
     assert wait_for(lambda: window.session_id == "delta")
     activity = window.transcript.messages[-1].activity
-    assert not activity.process_content.isHidden()
-    assert activity.activities_toggle.isChecked()
+    assert activity.process_content.isHidden() == fold_group
+    assert activity.activities_toggle.isChecked() == (not fold_group)
     assert activity.records["read-delta"].toggle.isChecked()
     assert "saved tool output" in activity.records["read-delta"].content.toPlainText()
     assert activity._history_expanded == (not fold_group)
@@ -710,11 +710,11 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     window.apply_theme(mode)
     before = row.body.toPlainText(), row.clock, row.activity.elapsed
     activity = row.activity
+    assert not activity._records, 'Collapsed history must keep inner details deferred'
     activity.summary_toggle.click()
-    assert not activity._records, 'Opening the summary alone must keep inner details deferred'
-    activity.activities_toggle.click()
     QApplication.processEvents()
     assert activity._deferred_stream is None
+    assert activity.activities_toggle.isHidden()
     assert not activity.process_content.isHidden()
     assert (row.body.toPlainText(), row.clock, activity.elapsed) == before
     widgets = [activity.tools.itemAt(i).widget() for i in range(activity.tools.count())]
@@ -731,8 +731,8 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     first.toggle.setChecked(True)
     assert first.browser.toPlainText() == '先检查目录。'
     materialized = tuple(widgets)
-    activity.activities_toggle.click()
-    activity.activities_toggle.click()
+    activity.summary_toggle.click()
+    activity.summary_toggle.click()
     assert tuple(activity.tools.itemAt(i).widget() for i in range(activity.tools.count())) == materialized
     # Eviction rebuilds the page from saved conversation results, as on reopening.
     window.conversation_view.session_cache.max_pages = 0
@@ -776,27 +776,24 @@ def test_first_mouse_click_after_restart_opens_historical_activities(window, qap
         row = reopened.transcript.messages[-1]
         activity = row.activity
         assert activity._deferred_stream is row.stream
-        QTest.mouseClick(activity.summary_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
-        qapp.processEvents()
-        assert activity.isVisible() and activity.activities_toggle.isVisible()
         reopened.transcript.follow_bottom = True
-        before_y = activity.activities_toggle.mapTo(reopened.transcript.viewport(), QPoint()).y()
-        QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 14))
-        assert activity.activities_toggle.isChecked() and activity.process_content.isVisible()
+        before_y = activity.header.mapTo(reopened.transcript.viewport(), QPoint()).y()
+        QTest.mouseClick(activity.summary_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
+        assert activity.isVisible() and activity.activities_toggle.isHidden()
+        assert activity.process_content.isVisible()
         assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
         import time
         deadline = time.monotonic() + 2.0
         while activity._deferred_stream is not None and time.monotonic() < deadline:
             qapp.processEvents()
             time.sleep(0.01)
-        assert activity.activities_toggle.isChecked()
         assert activity.isVisible() and activity.process_content.isVisible()
         assert activity._deferred_stream is None
         assert activity._records['cold-read'].isVisible()
         assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
         first_record = activity._records['cold-read']
         assert activity.process_content.rect().contains(first_record.mapTo(activity.process_content, QPoint(0, 0)))
-        assert abs(activity.activities_toggle.mapTo(reopened.transcript.viewport(), QPoint()).y() - before_y) <= 1
+        assert abs(activity.header.mapTo(reopened.transcript.viewport(), QPoint()).y() - before_y) <= 1
         assert not reopened.transcript.follow_bottom
         read = activity._records['cold-read']
         reopened.transcript.follow_bottom = True
@@ -806,9 +803,9 @@ def test_first_mouse_click_after_restart_opens_historical_activities(window, qap
         assert read.details.isVisible()
         assert abs(read.toggle.mapTo(reopened.transcript.viewport(), QPoint()).y() - before_y) <= 1
         assert not reopened.transcript.follow_bottom
-        QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 14))
+        QTest.mouseClick(activity.summary_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
         qapp.processEvents()
-        assert not activity.activities_toggle.isChecked() and activity.process_content.isHidden()
+        assert activity.isHidden() and activity.process_content.isHidden()
     finally:
         reopened.close()
         reopened.deleteLater()
@@ -821,7 +818,6 @@ def test_first_history_expansion_keeps_details_during_reentrant_layout_queries(w
     open_chat(window, 'cold-process')
     row = window.transcript.messages[-1]
     activity = row.activity
-    activity.summary_toggle.click()
     before = row.body.toPlainText(), activity.elapsed
     original = row.stream.flush
     calls = []
@@ -838,9 +834,9 @@ def test_first_history_expansion_keeps_details_during_reentrant_layout_queries(w
         original()
 
     monkeypatch.setattr(row.stream, 'flush', replay)
-    activity.activities_toggle.setChecked(True)
+    activity.summary_toggle.click()
     assert len(calls) == 1
-    assert activity.activities_toggle.isChecked() and activity.process_content.isVisible()
+    assert activity._history_expanded and activity.process_content.isVisible()
     assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
     assert (row.body.toPlainText(), activity.elapsed) == before
 
@@ -885,7 +881,7 @@ def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window,
     class PaintProbe(QObject):
         def eventFilter(self, watched, event):
             page = reopened.transcript
-            if (event.type() == QEvent.Type.Paint and watched is page.viewport()
+            if (event.type() == QEvent.Type.Paint and watched in (page.viewport(), page.content)
                     and reopened.session_id == 'alpha'):
                 bar = page.verticalScrollBar()
                 frames.append((page, len(page.messages), bar.value(), bar.maximum(),
@@ -909,6 +905,7 @@ def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window,
         reopened.sessions_box.itemClicked.emit(session_item(reopened, 'alpha'))
         assert wait_for(lambda: reopened.session_id == 'alpha')
         page = reopened.transcript
+        page.content.repaint()
         page.viewport().repaint()
         expected_rows, expected_start = len(page.messages), view._history_start
         assert 2 <= expected_rows <= 48
@@ -975,7 +972,7 @@ def test_cold_open_fills_viewport_before_publishing_a_tool_heavy_tail(window, qa
     class PaintProbe(QObject):
         def eventFilter(self, watched, event):
             page = reopened.transcript
-            if event.type() == QEvent.Type.Paint and watched is page.viewport() and reopened.session_id == 'alpha':
+            if event.type() == QEvent.Type.Paint and watched in (page.viewport(), page.content) and reopened.session_id == 'alpha':
                 bar = page.verticalScrollBar()
                 frames.append((len(page.messages), bar.value(), bar.maximum(),
                                page.messages[-1].clock, page.messages[-1].activity.elapsed,
@@ -998,6 +995,7 @@ def test_cold_open_fills_viewport_before_publishing_a_tool_heavy_tail(window, qa
                 reopened.project, 'alpha', title='alpha', from_sidebar=False)
         assert wait_for(lambda: reopened.session_id == 'alpha')
         page = reopened.transcript
+        page.content.repaint()
         page.viewport().repaint()
         assert wait_for(lambda: frames)
         QTest.qWait(500)

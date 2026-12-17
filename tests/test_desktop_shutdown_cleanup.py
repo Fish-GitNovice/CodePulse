@@ -13,7 +13,6 @@ from codepulse.desktop import desktop_glass
 from codepulse.desktop.chat import desktop_attachments
 from codepulse.desktop.settings.desktop_provider_editor import finish_qthread_before_quit
 from codepulse.desktop.shell import desktop_instance, desktop_launch, desktop_loop
-from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
 
 
 @pytest.fixture(scope="module")
@@ -181,21 +180,12 @@ def test_single_instance_releases_only_after_desktop_main_returns(monkeypatch, t
     monkeypatch.setattr(desktop_launch, "configure_windows_app_id", lambda: None)
     monkeypatch.setattr(desktop_launch, "configure_windows_webengine_sandbox", lambda: None)
     monkeypatch.setattr(desktop_launch, "apply_app_icon", lambda *_a, **_k: None)
-    monkeypatch.setattr(desktop_launch, "startup_account", lambda *_a, **_k: None)
     monkeypatch.setattr(desktop_launch, "_start_orphan_reconcile", lambda: None)
     monkeypatch.setattr(desktop_launch, "_report_job_status", lambda: None)
     monkeypatch.setattr("codepulse.desktop.shell.desktop_logging.configure_desktop_logging", lambda *_a, **_k: None)
-    monkeypatch.setattr("codepulse.desktop.shell.desktop_boot_animation.create_boot_splash", lambda *_a, **_k: None)
+    monkeypatch.setattr("codepulse.desktop.shell.desktop_visual_shell.create_startup_shell", lambda *_a, **_k: None)
     monkeypatch.setattr("codepulse.desktop.settings.desktop_settings.open_desktop_settings", lambda: None)
     monkeypatch.setattr("codepulse.desktop.theme.desktop_theme_prefs.committed_theme", lambda *_a: None)
-
-    class FakeAccounts:
-        root = tmp_path
-
-        def close(self):
-            events.append("accounts.close")
-
-    monkeypatch.setattr("codepulse.account.AccountStore", FakeAccounts)
 
     def fake_desktop_main(**_kwargs):
         events.append("desktop_main.enter")
@@ -210,13 +200,13 @@ def test_single_instance_releases_only_after_desktop_main_returns(monkeypatch, t
     assert events == [
         "acquire",
         "desktop_main.enter",
-        "accounts.close",
         "desktop_main.exit",
         "release",
     ]
 
 
 def test_wallpaper_motion_stop_terminates_composer_thread(qapp, tmp_path):
+    WallpaperMotion = pytest.importorskip("codepulse_transparent_theme.motion").WallpaperMotion
     from PySide6.QtWidgets import QWidget
 
     host = QWidget()

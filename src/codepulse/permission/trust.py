@@ -10,6 +10,7 @@ import tempfile
 from typing import Any
 
 import yaml
+from filelock import FileLock
 
 from .. import userdirs
 
@@ -51,28 +52,34 @@ class PolicyTrust:
         root = self._load().get(self.root, {})
         return root if isinstance(root, dict) else {}
 
+    def _file_lock(self) -> FileLock:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        return FileLock(str(self.path) + ".lock", thread_local=False)
+
     def remember(self, scope: str, *, fingerprint: str | None = None, entries: Iterable[str] = ()) -> None:
-        data = self._load(strict=True)
-        root = data.setdefault(self.root, {})
-        if not isinstance(root, dict):
-            raise ValueError("权限信任记录格式无效")
-        record = root.setdefault(scope, {})
-        if not isinstance(record, dict):
-            raise ValueError("权限信任记录格式无效")
-        if fingerprint is not None:
-            record["fingerprint"] = fingerprint
-        approved = record.get("entries", [])
-        if not isinstance(approved, list):
-            raise ValueError("权限信任记录格式无效")
-        record["entries"] = sorted(set(item for item in approved if isinstance(item, str)) | set(entries))
-        self._write(data)
+        with self._file_lock():
+            data = self._load(strict=True)
+            root = data.setdefault(self.root, {})
+            if not isinstance(root, dict):
+                raise ValueError("权限信任记录格式无效")
+            record = root.setdefault(scope, {})
+            if not isinstance(record, dict):
+                raise ValueError("权限信任记录格式无效")
+            if fingerprint is not None:
+                record["fingerprint"] = fingerprint
+            approved = record.get("entries", [])
+            if not isinstance(approved, list):
+                raise ValueError("权限信任记录格式无效")
+            record["entries"] = sorted(set(item for item in approved if isinstance(item, str)) | set(entries))
+            self._write(data)
 
     def revoke(self, scope: str) -> None:
-        data = self._load(strict=True)
-        root = data.get(self.root, {})
-        if isinstance(root, dict):
-            root.pop(scope, None)
-        self._write(data)
+        with self._file_lock():
+            data = self._load(strict=True)
+            root = data.get(self.root, {})
+            if isinstance(root, dict):
+                root.pop(scope, None)
+            self._write(data)
 
     def _write(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

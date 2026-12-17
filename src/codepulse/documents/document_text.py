@@ -137,6 +137,7 @@ def _pdf(path, text, cancelled):
                     has_image = False
                 page_entries.append({'text': content, 'has_image': has_image})
 
+    budget_noted = False
     for index, entry in enumerate(page_entries, 1):
         _check_cancel(cancelled)
         if index > MAX_PAGES:
@@ -146,18 +147,24 @@ def _pdf(path, text, cancelled):
         has_image = bool(entry.get('has_image'))
         if not content.strip() or (len(content.strip()) < 80 and has_image):
             if ocr_pages >= MAX_OCR_PAGES or monotonic() >= deadline:
-                text.add(f'[OCR 已达识别预算，从第 {index} 页起尚未读取；可用 read_document_image 按页查看。]')
-                text.truncated = True
-                break
+                if not budget_noted:
+                    budget_noted = True
+                    text.truncated = True
+                    if not text.add(f'[OCR 已达识别预算，第 {index} 页及后续扫描页未做 OCR；原生文字页仍会继续读取，可用 read_document_image 按页查看。]'):
+                        break
+                if content.strip() and not text.add(f'## 第 {index} 页\n{content}'):
+                    break
+                continue
             ocr_pages += 1
             recognized = recognize_image(render_pdf_page(path, index, cancelled), cancelled)
             if recognized:
                 content = content + '\n[本页由本地 OCR 补充识别，公式、手写和图表需核对原页]\n' + recognized
             elif not content.strip():
-                text.add(f'[第 {index} 页未识别到文字，可能为空白页或图像；未解读画面。]')
+                if not text.add(f'[第 {index} 页未识别到文字，可能为空白页或图像；未解读画面。]'):
+                    break
         if content.strip() and not text.add(f'## 第 {index} 页\n{content}'):
             break
-    if not text.parts or all(part.startswith('[第 ') for part in text.parts):
+    if not text.parts or all(part.startswith(('[第 ', '[OCR ')) for part in text.parts):
         raise ValueError('PDF 经 OCR 后仍未识别到文字；请用 read_document_image 查看原页或添加清晰图片')
 
 

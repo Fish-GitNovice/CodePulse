@@ -316,7 +316,8 @@ class GlassDialog(QDialog):
             fit_dialog_to_screen(self)
         if self._acrylic:
             apply_acrylic(self)
-        clip_native_glass(self, self.corner_radius, native_border=self.native_border)
+        use_region = not bool(self.property("_codepulseWebSurface"))
+        clip_native_glass(self, self.corner_radius, native_border=self.native_border, region=use_region)
 
     def _detach_host_filter(self):
         if self._host_watched is not None:
@@ -349,10 +350,21 @@ class GlassDialog(QDialog):
             self._reclip_timer.setSingleShot(True)
             self._reclip_timer.setInterval(0)
             self._reclip_timer.timeout.connect(
-                lambda: clip_native_glass(self, self.corner_radius, native_border=self.native_border))
+                lambda: clip_native_glass(
+                    self,
+                    self.corner_radius,
+                    native_border=self.native_border,
+                    region=not bool(self.property("_codepulseWebSurface")),
+                )
+            )
         self._reclip_timer.start()
 
     def paintEvent(self, event):
+        if self.property("_codepulseWebSurface"):
+            with QPainter(self) as painter:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+            return
         if self.property("_codepulseSettingsRoot"):
             from codepulse.desktop.settings.desktop_settings_style import _fast_palette
             colors = _fast_palette()

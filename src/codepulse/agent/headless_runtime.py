@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 import json
+import queue
 import subprocess
 import sys
 import threading
@@ -226,15 +228,21 @@ class HeadlessProtocolServer:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[str] = loop.create_future()
         self._pending_permissions[perm_id] = fut
+        raw_args = getattr(req, "arguments", None)
+        args_dict = raw_args if isinstance(raw_args, dict) else {}
+        command = str(getattr(req, "command", "") or args_dict.get("command") or "")
+        path_val = str(getattr(req, "path", "") or args_dict.get("path") or args_dict.get("file_path") or "")
+        default_options = ("allow_once", "allow_session", "allow_always", "deny")
         self._write({
             "type": "permission_request",
             "id": self._active_req_id,
             "permission_id": perm_id,
             "tool": str(getattr(req, "tool_name", getattr(req, "name", ""))),
             "reason": str(getattr(req, "reason", "")),
-            "command": str(getattr(req, "command", "")),
-            "path": str(getattr(req, "path", "") or ""),
-            "options": list(getattr(req, "options", ("allow", "allow_session", "deny"))),
+            "command": command,
+            "path": path_val,
+            "arguments": dict(args_dict),
+            "options": list(getattr(req, "options", default_options)),
         })
         try:
             return await fut
@@ -243,10 +251,17 @@ class HeadlessProtocolServer:
 
     async def _run_turn_task(self, req_id: Any, mode: PlanMode) -> None:
         self._active_req_id = req_id
+        turn_cancelled = False
         try:
             async for item in self.service.stream_json_events(mode):
                 self._write({"type": "event", "id": req_id, "event": item})
-            self._emit_response(req_id, ok=True, op="run_turn")
+                if isinstance(item, dict) and item.get("done"):
+                    if item.get("stop_reason") == "cancelled" or item.get("outcome") == "interrupted":
+                        turn_cancelled = True
+            if turn_cancelled:
+                self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
+            else:
+                self._emit_response(req_id, ok=True, op="run_turn")
         except asyncio.CancelledError:
             self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
         except Exception as exc:
@@ -410,11 +425,85 @@ class HeadlessSubprocessClient:
         )
         self._next_id = 0
         self._write_lock = threading.Lock()
-        self._resp_cv = threading.Condition()
-        self._reader_active = False
+        self._state_lock = threading.Lock()
         self._reader_error: RuntimeError | None = None
-        self._responses: dict[int, dict[str, Any]] = {}
+        self._inflight: dict[int, queue.Queue[tuple[str, Any]]] = {}
         self._ignored_ids: set[int] = set()
+        self._stderr_lines: deque[str] = deque(maxlen=200)
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, name="codepulse-headless-stderr", daemon=True,
+        )
+        self._stdout_thread = threading.Thread(
+            target=self._read_stdout, name="codepulse-headless-stdout", daemon=True,
+        )
+        self._stderr_thread.start()
+        self._stdout_thread.start()
+
+    def _drain_stderr(self) -> None:
+        pipe = self._proc.stderr
+        if pipe is None:
+            return
+        try:
+            for line in pipe:
+                self._stderr_lines.append(line.rstrip("\r\n"))
+        except Exception:
+            pass
+
+    def _read_stdout(self) -> None:
+        pipe = self._proc.stdout
+        if pipe is None:
+            return
+        try:
+            while True:
+                raw = pipe.readline()
+                if not raw:
+                    break
+                try:
+                    frame = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                ftype = frame.get("type")
+                frame_id = frame.get("id")
+                target: queue.Queue[tuple[str, Any]] | None = None
+                with self._state_lock:
+                    if isinstance(frame_id, int):
+                        if ftype == "response" and frame_id in self._ignored_ids:
+                            self._ignored_ids.discard(frame_id)
+                            continue
+                        target = self._inflight.get(frame_id)
+                if ftype == "event":
+                    if target is not None:
+                        target.put(("event", frame.get("event") or {}))
+                elif ftype == "permission_request":
+                    if target is not None:
+                        target.put(("permission", frame))
+                    else:
+                        try:
+                            self._send_frame(
+                                "permission_reply",
+                                track_ignored=True,
+                                permission_id=frame.get("permission_id", ""),
+                                decision="deny",
+                            )
+                        except Exception:
+                            pass
+                elif target is not None:
+                    target.put(("response", dict(frame)))
+        except Exception as exc:
+            err = RuntimeError(f"Headless daemon reader failed: {exc}")
+        else:
+            self._stderr_thread.join(timeout=0.2)
+            stderr = "\n".join(self._stderr_lines).strip()
+            err = RuntimeError(
+                f"Headless daemon exited unexpectedly (rc={self._proc.poll()}): {stderr}"
+            )
+        with self._state_lock:
+            self._reader_error = err
+            waiters = list(self._inflight.values())
+        for waiter in waiters:
+            waiter.put(("error", err))
 
     def __enter__(self) -> HeadlessSubprocessClient:
         return self
@@ -422,24 +511,40 @@ class HeadlessSubprocessClient:
     def __exit__(self, *_exc: Any) -> None:
         self.close()
 
-    def _send_frame(self, op: str, *, track_ignored: bool = False, **params: Any) -> int:
+    def _send_frame(
+        self,
+        op: str,
+        *,
+        track_ignored: bool = False,
+        waiter: queue.Queue[tuple[str, Any]] | None = None,
+        **params: Any,
+    ) -> int:
         with self._write_lock:
             if self._proc.stdin is None or self._proc.stdout is None:
                 raise RuntimeError("Headless subprocess stdio pipes are unavailable")
-            self._next_id += 1
-            req_id = self._next_id
-            if track_ignored:
-                with self._resp_cv:
+            with self._state_lock:
+                if self._reader_error is not None:
+                    raise self._reader_error
+                self._next_id += 1
+                req_id = self._next_id
+                if track_ignored:
                     self._ignored_ids.add(req_id)
+                if waiter is not None:
+                    self._inflight[req_id] = waiter
             payload = {"id": req_id, "op": op, **params}
-            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._proc.stdin.flush()
+            try:
+                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._proc.stdin.flush()
+            except Exception:
+                with self._state_lock:
+                    self._inflight.pop(req_id, None)
+                    self._ignored_ids.discard(req_id)
+                raise
             return req_id
 
     def request(self, op: str, **params: Any) -> dict[str, Any]:
         """Send a non-streaming request (e.g. ``ping``, ``status``, ``steer``, ``cancel``, ``shutdown``)."""
-        events: list[dict[str, Any]] = []
-        return self.call(op, on_event=events.append, **params)
+        return self.call(op, **params)
 
     def call(
         self,
@@ -450,61 +555,30 @@ class HeadlessSubprocessClient:
         **params: Any,
     ) -> dict[str, Any]:
         """Send one command over JSONL stdio and read responses until completion."""
-        req_id = self._send_frame(op, **params)
-        with self._resp_cv:
-            while True:
-                if req_id in self._responses:
-                    return dict(self._responses.pop(req_id))
-                if self._reader_error is not None:
-                    raise self._reader_error
-                if not self._reader_active:
-                    self._reader_active = True
-                    break
-                self._resp_cv.wait(timeout=0.5)
-
+        waiter: queue.Queue[tuple[str, Any]] = queue.Queue()
+        req_id = self._send_frame(op, waiter=waiter, **params)
         try:
             while True:
-                if self._proc.stdout is None:
-                    raise RuntimeError("Headless subprocess stdout pipe unavailable")
-                raw = self._proc.stdout.readline()
-                if not raw:
-                    stderr = self._proc.stderr.read() if self._proc.stderr is not None else ""
-                    err = RuntimeError(
-                        f"Headless daemon exited unexpectedly (rc={self._proc.poll()}): {stderr.strip()}"
-                    )
-                    with self._resp_cv:
-                        self._reader_error = err
-                        self._resp_cv.notify_all()
-                    raise err
-                frame = json.loads(raw)
-                ftype = frame.get("type")
-                if ftype == "event":
+                kind, payload = waiter.get()
+                if kind == "event":
                     if on_event is not None:
-                        on_event(frame.get("event") or {})
+                        on_event(payload)
                     continue
-                if ftype == "permission_request":
-                    decision = str(on_permission(frame) if on_permission is not None else "deny")
+                if kind == "permission":
+                    decision = str(on_permission(payload) if on_permission is not None else "deny")
                     self._send_frame(
                         "permission_reply",
                         track_ignored=True,
-                        permission_id=frame.get("permission_id", ""),
+                        permission_id=payload.get("permission_id", ""),
                         decision=decision,
                     )
                     continue
-                frame_id = frame.get("id")
-                if frame_id == req_id:
-                    return dict(frame)
-                with self._resp_cv:
-                    if isinstance(frame_id, int) and frame_id in self._ignored_ids:
-                        self._ignored_ids.discard(frame_id)
-                        continue
-                    if isinstance(frame_id, int):
-                        self._responses[frame_id] = dict(frame)
-                        self._resp_cv.notify_all()
+                if kind == "error":
+                    raise payload
+                return dict(payload)
         finally:
-            with self._resp_cv:
-                self._reader_active = False
-                self._resp_cv.notify_all()
+            with self._state_lock:
+                self._inflight.pop(req_id, None)
 
     def run_turn(
         self,
@@ -543,6 +617,15 @@ class HeadlessSubprocessClient:
             if self._proc.poll() is None:
                 self._proc.kill()
             return int(self._proc.wait(timeout=2.0))
+        finally:
+            for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            self._stdout_thread.join(timeout=0.5)
+            self._stderr_thread.join(timeout=0.5)
 
 
 def _build_daemon_service(
@@ -557,54 +640,99 @@ def _build_daemon_service(
     from typing import cast
 
     from ..config import load_effective
-    from ..llm import new_provider
+    from ..hook import load_with_pending as load_hooks_with_pending
+    from ..llm import new_provider, summary_provider_for
+    from ..memory.instructions import load_instructions
+    from ..memory.manager import MemoryManager
     from ..permission import PermissionEngine
     from ..permission.models import PermissionMode
-    from ..tool import new_default_registry
-    from .runner import Agent
+    from ..prompt import build_system_prompt, render_skills_catalog
+    from ..runtime_services import close_provider
+    from ..session.controller import SessionController
+    from ..skills import ActiveSkills, load_catalog_with_pending
+    from ..tool import LoadSkillTool, new_default_registry
+    from .runner import make_hook_subagent_runner
     from .types import AgentOptions, AgentRuntime, MAX_ITERATIONS
 
     providers = load_effective(cwd).providers
     if not providers:
         raise RuntimeError("尚未配置任何模型提供商")
-    selected = next(
-        (p for p in providers if p.name == model or p.model == model),
-        providers[0],
-    ) if model else providers[0]
+    if model:
+        needle = model.strip()
+        selected = next(
+            (p for p in providers if p.name == needle or p.model == needle),
+            None,
+        ) or next(
+            (p for p in providers if p.name.casefold() == needle.casefold() or p.model.casefold() == needle.casefold()),
+            None,
+        )
+        if selected is None:
+            available = ", ".join(f"{item.name}({item.model})" for item in providers)
+            raise ValueError(f"未找到模型 {model!r}；可用配置：{available}")
+    else:
+        selected = providers[0]
     provider = new_provider(selected)
+    summary_provider = summary_provider_for(selected)
     registry = new_default_registry(cwd)
+    active_skills = ActiveSkills()
+    skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
+    registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
+    hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
     normalized_mode: PermissionMode = (
         cast(PermissionMode, permission_mode)
         if permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions"}
         else "default"
     )
     engine = PermissionEngine(cwd, mode=normalized_mode, sandbox=registry.sandbox)
+    system = build_system_prompt(
+        instructions=load_instructions(cwd),
+        memory=MemoryManager(cwd).build_system_reminder(),
+        skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
+    )
+    if hook_engine is not None and hasattr(hook_engine, "set_subagent_runner"):
+        hook_engine.set_subagent_runner(make_hook_subagent_runner(
+            cwd=cwd,
+            provider=provider,
+            registry=registry,
+            system_prompt=system,
+            permission_engine=engine,
+            summary_provider=summary_provider,
+        ))
+    controller = SessionController(cwd)
     conv = Conversation()
+    controller.bind(cwd, conv, active_skills=active_skills, hook_engine=hook_engine)
 
     async def _deny_prompt(_request: Any) -> str:
         return "deny"
 
-    agent = Agent(
+    agent_options = AgentOptions(
+        cwd=str(cwd),
+        max_iterations=max_turns if max_turns is not None and max_turns > 0 else MAX_ITERATIONS,
+        allowed_tools=allowed_tools,
+    )
+    agent_runtime = AgentRuntime(
+        permission_engine=engine,
+        permission_prompt=permission_prompt or _deny_prompt,
+        active_skills=active_skills,
+        hook_engine=hook_engine,
+        summary_provider=summary_provider,
+    )
+    agent = controller.create_agent(
         provider,
         registry,
-        options=AgentOptions(
-            cwd=str(cwd),
-            max_iterations=max_turns if max_turns is not None and max_turns > 0 else MAX_ITERATIONS,
-            allowed_tools=allowed_tools,
-        ),
-        runtime=AgentRuntime(
-            permission_engine=engine,
-            permission_prompt=permission_prompt or _deny_prompt,
-        ),
+        system,
+        options=agent_options,
+        runtime=agent_runtime,
     )
     service = CoreSessionService(agent, conv)
 
     async def _cleanup() -> None:
-        close = getattr(provider, "close", None)
-        if callable(close):
-            res = close()
-            if asyncio.iscoroutine(res):
-                await res
+        await asyncio.gather(
+            close_provider(summary_provider),
+            close_provider(provider),
+            return_exceptions=True,
+        )
+        controller.close(close_journals=True)
 
     return service, _cleanup
 

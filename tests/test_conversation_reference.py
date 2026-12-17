@@ -64,8 +64,10 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     assert activity.tools.indexOf(edit) < activity.tools.indexOf(second['browser']) < activity.tools.indexOf(run)
     assert edit.toggle.verb == '已编辑' and edit.summary() == 'app.py'
     assert run.toggle.verb == '已运行' and run.summary() == 'python -m pytest'
-    for expanded in (True, False):
-        activity.activities_toggle.click()
+    assert activity.activities_toggle.isHidden()
+    assert activity.process_content.isVisible()
+    for expanded in (False, True):
+        activity.summary_toggle.click()
         app.processEvents()
         assert activity.process_content.isVisible() == expanded
         assert not edit.toggle.isChecked() and not run.toggle.isChecked()
@@ -77,7 +79,6 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     assert row.time_label.isVisible() and row.heading.isHidden()
     assert row.copy_button.revealed
     assert not hasattr(row, 'more_button') and not hasattr(row, 'model_label')
-    activity.activities_toggle.click()
     run.toggle.click()
     assert run.details.isVisible()
     activity.summary_toggle.click()

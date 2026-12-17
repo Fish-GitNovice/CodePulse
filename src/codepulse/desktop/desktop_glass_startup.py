@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import sys
 import threading
 from pathlib import Path
@@ -10,7 +11,7 @@ from PySide6.QtCore import QPoint, QTimer
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout
 
 from codepulse.config import ConfigError
-from codepulse.desktop import PROJECT_ROOT
+from codepulse.desktop import default_workspace_root
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import load_user_fonts
@@ -78,8 +79,26 @@ def schedule_post_startup_warmup(
             from codepulse.desktop.shell.desktop_loop import prewarm_desktop_runtime
 
             prewarm_desktop_runtime()
+            if not getattr(window, "_closing", False) and not os.environ.get("PYTEST_CURRENT_TEST"):
+                project = getattr(window, "project", None)
+                if project:
+                    from codepulse.desktop.settings.desktop_mcp import prewarm_mcp_catalog
+
+                    prewarm_mcp_catalog(project)
 
         threading.Thread(target=_warm, name="codepulse-llm-prewarm", daemon=True).start()
+
+    def _warm_settings_page() -> None:
+        """Prewarm the hidden WebEngine settings window once the app is idle."""
+        if getattr(window, "_closing", False) or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        from codepulse.desktop.shell import desktop_visual_shell as visual_shell
+
+        if not visual_shell.should_prewarm_webengine(app_settings):
+            return
+        warm_settings = getattr(window, "warm_settings_page", None)
+        if callable(warm_settings):
+            warm_settings()
 
     if animated_startup:
         def deferred_prewarm() -> None:
@@ -92,6 +111,7 @@ def schedule_post_startup_warmup(
                 from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
 
                 prewarm_web_engine()
+                QTimer.singleShot(500, window, _warm_settings_page)
             if workspace_panel is not None:
                 workspace_panel.warm_terminal()
             warm_chat = getattr(window, "warm_chat_surface", None)
@@ -108,6 +128,7 @@ def schedule_post_startup_warmup(
                 warm_chat()
             _prewarm_llm_async()
             freeze_startup_gc()
+            QTimer.singleShot(500, window, _warm_settings_page)
 
         QTimer.singleShot(250, window, _post_startup_warm)
 
@@ -137,8 +158,8 @@ def schedule_post_startup_warmup(
     QTimer.singleShot(1200, window, record_startup)
 
 
-def launch_desktop_app(app_cls, *, account_store=None, startup_splash=None, source_file: str | None = None):
-    """跑起桌面窗口。账号门禁与单实例守卫在 ``desktop_launch.main()`` 里。"""
+def launch_desktop_app(app_cls, *, startup_splash=None, source_file: str | None = None):
+    """跑起桌面窗口。单实例守卫在 ``desktop_launch.main()`` 里。"""
     from codepulse.desktop.shell.desktop_launch import apply_app_icon, configure_windows_app_id
 
     configure_windows_app_id()
@@ -188,9 +209,8 @@ def launch_desktop_app(app_cls, *, account_store=None, startup_splash=None, sour
             splash.bump(0.30, "正在读取设置…")
             app.processEvents()
             window = app_cls(
-                PROJECT_ROOT,
+                default_workspace_root(),
                 start_on_home=True,
-                account_store=account_store,
                 progress=splash.bump,
             )
         except (ConfigError, OSError) as exc:
@@ -222,6 +242,12 @@ def launch_desktop_app(app_cls, *, account_store=None, startup_splash=None, sour
         prepare_startup_geometry(window, window._settings, screen=splash.screen())
         window._remember_geometry = True
         splash.finish(window)
+        if not getattr(window, "providers", None):
+            QTimer.singleShot(
+                300,
+                window,
+                lambda: window._set_status("尚未配置模型，请前往「设置 → 模型」添加 API Key", timeout_ms=8000),
+            )
         schedule_post_startup_warmup(
             window,
             splash,

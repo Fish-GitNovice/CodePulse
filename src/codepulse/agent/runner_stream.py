@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -42,8 +43,10 @@ from .runner_helpers import _TurnRunState, pkg_symbol
 from .types import (
     STEERING_STREAM_GRACE,
     STREAM_MAX_RETRIES,
+    STREAM_RETRY_AFTER_MAX_DELAY,
+    STREAM_RETRY_BASE_DELAY,
+    STREAM_RETRY_JITTER,
     STREAM_RETRY_MAX_DELAY,
-    STREAM_TURN_MAX_RETRIES,
     TRUNCATION_MAX_RETRIES,
     Event,
     RetryStatus,
@@ -53,6 +56,22 @@ from .types import (
     _retry_too_long,
     _truncation_exhausted,
 )
+
+
+def _compute_retry_delay(
+    attempt: int,
+    *,
+    base_delay: float = STREAM_RETRY_BASE_DELAY,
+    max_delay: float = STREAM_RETRY_MAX_DELAY,
+    jitter: float = STREAM_RETRY_JITTER,
+) -> float:
+    """Jittered exponential backoff: base * 2^(attempt-1) capped at max_delay, ±jitter."""
+    raw = min(base_delay * (2.0 ** max(0, attempt - 1)), max_delay)
+    spread = max(0.0, min(0.5, float(jitter)))
+    if spread > 0.0:
+        factor = random.uniform(1.0 - spread, 1.0 + spread)
+        return max(0.5, min(max_delay, raw * factor))
+    return max(0.5, raw)
 
 
 class _AgentStreamMixin:
@@ -272,7 +291,7 @@ class _AgentStreamMixin:
             raise
 
     async def _stream_until_steering(self, conv: Conversation, response: _Response,
-                                     request: Request, *, cuttable: bool = True) -> AsyncIterator[Event]:
+                                     request: Request, *, cuttable: bool = True) -> AsyncGenerator[Event, None]:
         """消费模型输出，同时把「等下一个事件」变成插话检查点。
 
         插话的落点原来只有两处：每轮开头消费、正文写完之后查缓冲。模型一口气写
@@ -400,14 +419,15 @@ class _AgentStreamMixin:
         while True:
             emitted = False
             try:
-                async for event in self._stream_until_steering(
+                async with aclosing(self._stream_until_steering(
                     state.conv, state.active_response, request,
                     cuttable=not final_round and state.turn_contract is None,
-                ):
-                    emitted = True
-                    if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
-                        state.pending_tools[event.tool.tool_id] = (event.tool.name, event.tool.arguments)
-                    yield event
+                )) as stream_events:
+                    async for event in stream_events:
+                        emitted = True
+                        if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
+                            state.pending_tools[event.tool.tool_id] = (event.tool.name, event.tool.arguments)
+                        yield event
                 break
             except PromptTooLongError as exc:
                 if emergency_compacted:
@@ -415,11 +435,12 @@ class _AgentStreamMixin:
                 emergency_compacted = True
                 state.active_response = _Response()
                 state.pending_tools.clear()
-                async for ev in self._prepare_emergency_compaction(
+                async with aclosing(self._prepare_emergency_compaction(
                     state.conv, request, state.tool_defs, state.active_block,
                     state.output_budget, state.safety, exc, state.skip_emergency_compaction,
-                ):
-                    yield ev
+                )) as compact_events:
+                    async for ev in compact_events:
+                        yield ev
                 state.full_input = pkg_symbol('estimate_request', estimate_request)(request, state.conv)
             except ResponseIncompleteError as exc:
                 truncated += 1
@@ -447,22 +468,41 @@ class _AgentStreamMixin:
                 state.output_budget = grown
                 request.max_output_tokens = grown
             except (RateLimitError, NetworkError) as exc:
-                if emitted:
-                    raise
                 consecutive_retries += 1
                 state.total_retries += 1
                 if consecutive_retries > STREAM_MAX_RETRIES:
                     raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
-                turn_retry_limit = pkg_symbol('STREAM_TURN_MAX_RETRIES', STREAM_TURN_MAX_RETRIES)
-                if state.total_retries > turn_retry_limit:
-                    raise _retries_exhausted(exc, turn_retry_limit, turn_total=True) from exc
+                retry_base = pkg_symbol('STREAM_RETRY_BASE_DELAY', STREAM_RETRY_BASE_DELAY)
                 retry_max_delay = pkg_symbol('STREAM_RETRY_MAX_DELAY', STREAM_RETRY_MAX_DELAY)
-                default_delay = min(2.0 ** consecutive_retries, retry_max_delay)
-                delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
-                if delay > retry_max_delay:
-                    raise _retry_too_long(exc, delay, retry_max_delay) from exc
+                retry_after_cap = pkg_symbol('STREAM_RETRY_AFTER_MAX_DELAY', STREAM_RETRY_AFTER_MAX_DELAY)
+                retry_jitter = pkg_symbol('STREAM_RETRY_JITTER', STREAM_RETRY_JITTER)
+                server_delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after is not None else None
+                if server_delay is not None:
+                    if server_delay > retry_after_cap:
+                        raise _retry_too_long(exc, server_delay, retry_after_cap) from exc
+                    delay = max(0.5, float(server_delay))
+                else:
+                    delay = _compute_retry_delay(
+                        consecutive_retries,
+                        base_delay=retry_base,
+                        max_delay=retry_max_delay,
+                        jitter=retry_jitter,
+                    )
+                if emitted:
+                    for tool_id, (name, arguments) in state.pending_tools.items():
+                        yield Event(tool=ToolEvent(
+                            tool_id, name, arguments, ToolPhase.END,
+                            Result('连接中断，正在重试。', True, 'stream_interrupted'),
+                            'not_applied'))
+                    state.pending_tools.clear()
+                    yield Event(reset_text=True)
                 state.active_response = _Response()
                 retry = RetryStatus(_retry_reason(exc), consecutive_retries, STREAM_MAX_RETRIES, time.monotonic() + delay)
-                yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
+                display_secs = max(1, round(delay))
+                yield Event(
+                    notice=f"{retry.reason}，{display_secs} 秒后自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…",
+                    notice_kind="retry",
+                    retry=retry,
+                )
                 await asyncio.sleep(delay)
                 yield Event(retry=replace(retry, retry_at=None))

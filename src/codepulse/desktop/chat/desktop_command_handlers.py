@@ -119,9 +119,17 @@ class DesktopCommandHandlers:
                 w._command_output(str(exc), True)
         elif requested in {"default", "acceptEdits", "plan", "bypassPermissions"}:
             if w._apply_permission_mode(requested):
-                w._command_output(f"权限模式已切换为 {requested}。")
+                actual = getattr(w, "permission_mode", requested)
+                if requested == "acceptEdits" and actual != "acceptEdits":
+                    from codepulse.desktop.chat.desktop_permissions import legacy_permission_notice
+                    w._command_output(legacy_permission_notice("acceptEdits"))
+                else:
+                    w._command_output(f"权限模式已切换为 {actual}。")
         elif requested == "reload":
-            w._command_output("已重新读取权限规则（每轮请求都会重新加载规则文件）。")
+            live = getattr(w, "live_permission", None)
+            if live is not None:
+                live.reload_rules()
+            w._command_output("已重新读取权限规则。")
         else:
             w._command_output(
                 "用法：/permission [mode default|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]",
@@ -137,7 +145,7 @@ class DesktopCommandHandlers:
         elif arguments == "rebuild":
             manager.rebuild_index()
             w._command_output("已重建记忆索引。")
-        elif arguments.startswith("clear"):
+        elif arguments in {"clear", "clear project", "clear user", "clear all"}:
             scope = arguments.partition(" ")[2] or "project"
             if w._confirm("清空长期记忆", f"将删除 {scope} 范围的记忆笔记文件，此操作不可撤销。", "清空"):
                 manager.clear(scope)
@@ -273,6 +281,9 @@ class DesktopCommandHandlers:
             finish(messages, changes)
         else:
             w.conversation.replace_messages(messages)
+            view = getattr(w, "conversation_view", None)
+            if view is not None and hasattr(view, "note_user_activity"):
+                view.note_user_activity()
             w._render_conversation()
             w._set_chat_mode(bool(messages))
             if w.session_id is not None:
@@ -296,6 +307,9 @@ class DesktopCommandHandlers:
         if not w.conversation.history:
             w._command_output("当前没有可压缩的对话。")
             return
+        if not getattr(w, "providers", None):
+            w._command_output("尚未配置模型，请先在「设置 → 模型」中添加 API Key。", True)
+            return
         monitor = getattr(w, "_model_config_watch", None)
         if monitor is not None:
             monitor.check_now()
@@ -310,6 +324,9 @@ class DesktopCommandHandlers:
         w._stopped = False
         w._turn_outcome = ""
         w._compacting = True
+        view = getattr(w, "conversation_view", None)
+        if view is not None and hasattr(view, "note_user_activity"):
+            view.note_user_activity()
         w._set_status("正在压缩上下文…", timeout_ms=3600)
         overview = getattr(w, "overview_store", None)
         if overview is not None:

@@ -510,7 +510,7 @@ def test_thinking_streams_into_activity_then_collapses(window, monkeypatch):
     assert activity.process_content.isHidden()         # 完成后：随过程一起收起
     assert activity.summary_toggle.isVisible()
     activity.summary_toggle.click()
-    assert activity.activities_toggle.isVisible() and '0s' not in activity.activities_toggle.toolTip()
+    assert activity.activities_toggle.isHidden() and activity.process_content.isVisible()
 
 
 def test_thinking_ignored_when_preference_off(window, monkeypatch):
@@ -632,7 +632,6 @@ def test_live_turn_keeps_narration_in_process_and_final_answer_outside(window, m
     assert window.transcript.current.body.isVisible()
     assert window.transcript.current.body.toPlainText() == '改完了。'
     assert window.transcript.current.copy_text() == '先看下文件。\n\n再写下新内容。\n\n改完了。'
-    activity.activities_toggle.click()
     assert all(run['browser'].isVisible() for run in activity._runs)
 
 

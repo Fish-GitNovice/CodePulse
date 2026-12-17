@@ -249,15 +249,21 @@ class AgentTool:
         agent = self._build_child(host, definition, args, allowed, denied, is_fork, background, label)
 
         if background:
-            task_id = await self.task_manager.launch(
-                agent,
-                conv,
-                args.name,
-                args.prompt,
-                run_task=task_text,
-                subagent_type=args.subagent_type or definition.name,
-                description=args.description,
-            )
+            try:
+                task_id = await self.task_manager.launch(
+                    agent,
+                    conv,
+                    args.name,
+                    args.prompt,
+                    run_task=task_text,
+                    subagent_type=args.subagent_type or definition.name,
+                    description=args.description,
+                )
+            except BaseException:
+                if getattr(agent, "_owns_provider", False):
+                    from ..runtime_services import close_provider
+                    await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
+                raise
             return Result(json.dumps({"task_id": task_id, "status": "async_launched"}, ensure_ascii=False))
         return await self._run_inline(agent, conv, task_text, args)
 
@@ -283,7 +289,11 @@ class AgentTool:
         except (ValueError, RuntimeError) as exc:
             return Result(f"无法创建 Worktree：{exc}", True, "worktree_create_failed")
         # 子 Agent 的工作目录设成 Worktree 路径：环境提示、Hook payload、工具解析都用它。
-        agent = self._build_child(host, definition, args, allowed, denied, False, False, label, cwd=worktree.path)
+        try:
+            agent = self._build_child(host, definition, args, allowed, denied, False, False, label, cwd=worktree.path)
+        except BaseException:
+            await asyncio.gather(manager.auto_cleanup(name), return_exceptions=True)
+            raise
         try:
             text = await run_in_worktree(
                 manager,
@@ -300,6 +310,10 @@ class AgentTool:
             return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
         except Exception as exc:
             return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
+        finally:
+            if getattr(agent, "_owns_provider", False):
+                from ..runtime_services import close_provider
+                await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
         return Result(text or "子 Agent 没有返回文本")
 
     # ── 内部 ──────────────────────────────────────────────────
@@ -381,7 +395,7 @@ class AgentTool:
             base_prompt = build_system_prompt(instructions=load_instructions(cwd or host.cwd or host.registry.cwd))
         child_provider = self._provider_for(host, definition, args)
         child_summary = host.summary_provider if child_provider is host.provider else None
-        return Agent(
+        child = Agent(
             child_provider,
             host.registry,
             system_prompt=compose_role_prompt(base_prompt, definition.system_prompt,
@@ -405,6 +419,8 @@ class AgentTool:
                 summary_provider=child_summary,
             ),
         )
+        child._owns_provider = child_provider is not host.provider
+        return child
 
     @staticmethod
     def _provider_for(host: SubAgentHost, definition: Definition, args: AgentArgs) -> Provider:
@@ -447,9 +463,10 @@ class AgentTool:
             subagent_type=args.subagent_type,
             description=args.description,
         )
-        work = asyncio.create_task(self.task_manager.run_inline(agent, conv, task_text, events))
+        work = asyncio.create_task(self.task_manager.run_inline(agent, conv, task_text, events, inline_bt=inline_bt))
         inline_bt.work = work
         self.task_manager._sync_snapshot(inline_bt)
+        adopted = False
         try:
             # shield：超时只是「不等了」，子 Agent 继续在后台跑，不重头再来。
             text = await asyncio.wait_for(asyncio.shield(work), AUTO_BACKGROUND_SECONDS)
@@ -457,6 +474,9 @@ class AgentTool:
             if work.done():
                 try:
                     text = work.result()
+                except asyncio.CancelledError:
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED)
+                    return Result("子 Agent 任务已被停止。", True, "subagent_cancelled")
                 except asyncio.TimeoutError as exc:
                     await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
                     return Result("子 Agent 达到执行时限，已停止。", True, "subagent_timeout")
@@ -484,6 +504,7 @@ class AgentTool:
                 description=args.description,
                 task_text=args.prompt,
             )
+            adopted = True
             return Result(json.dumps({"task_id": task_id, "status": "timed_out_to_background"}, ensure_ascii=False))
         except asyncio.CancelledError:
             work.cancel()
@@ -499,6 +520,10 @@ class AgentTool:
         except Exception as exc:
             await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
             return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
+        finally:
+            if not adopted and getattr(agent, "_owns_provider", False):
+                from ..runtime_services import close_provider
+                await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
         await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "")
         return Result(text or "子 Agent 没有返回文本")
 

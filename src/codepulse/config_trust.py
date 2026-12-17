@@ -16,16 +16,27 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import yaml
+from filelock import FileLock
 
 from . import userdirs
 
 DEFAULT_FILENAME = "config_trust.yaml"
 ROUTING_SECTIONS = frozenset({"providers", "image_generation", "video_generation"})
 TrustRecord = str | dict[str, str]
+_ENV_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _env_refs(value: Any) -> list[str]:
+    try:
+        dumped = yaml.safe_dump(value, allow_unicode=True)
+    except yaml.YAMLError:
+        return []
+    return sorted(set(_ENV_REF_PATTERN.findall(dumped)))
 
 
 def default_path() -> Path:
@@ -50,6 +61,7 @@ def routing_payload(data: Any) -> dict[str, Any]:
             "headers": sorted((str(key), str(value))
                               for key, value in headers.items())
             if isinstance(headers, dict) else [],
+            "env_refs": _env_refs(item),
         })
     payload: dict[str, Any] = {"providers": providers}
     image = data.get("image_generation")
@@ -60,10 +72,14 @@ def routing_payload(data: Any) -> dict[str, Any]:
             "base_url": image.get("base_url"),
             "backend": image.get("backend"),
             "comfyui_base_url": comfyui.get("base_url") if isinstance(comfyui, dict) else None,
+            "env_refs": _env_refs(image),
         }
     video = data.get("video_generation")
     if isinstance(video, dict):
-        payload["video_generation"] = {"base_url": video.get("base_url")}
+        payload["video_generation"] = {
+            "base_url": video.get("base_url"),
+            "env_refs": _env_refs(video),
+        }
     return payload
 
 
@@ -105,25 +121,32 @@ def trusted_sections(trust, project_root, data) -> set[str]:
             if record.get(section) == fingerprint(data, section)}
 
 
+def _trust_lock(target: Path) -> FileLock:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(target) + ".lock", thread_local=False)
+
+
 def remember_sections(path, project_root, before, after, sections) -> None:
     """局部保存只确认指定区域；仅迁移仍匹配保存前快照的旧授权。"""
     sections = set(sections)
     if not sections <= ROUTING_SECTIONS:
         raise ValueError("未知路由配置区域")
     target = Path(path) if path is not None else default_path()
-    trust = load_trust(target)
-    approved = trusted_sections(trust, project_root, before)
-    record = {section: fingerprint(before, section) for section in approved}
-    record.update({section: fingerprint(after, section) for section in sections})
-    trust[str(Path(project_root).resolve())] = record
-    _write_trust(target, trust)
+    with _trust_lock(target):
+        trust = load_trust(target)
+        approved = trusted_sections(trust, project_root, before)
+        record = {section: fingerprint(before, section) for section in approved}
+        record.update({section: fingerprint(after, section) for section in sections})
+        trust[str(Path(project_root).resolve())] = record
+        _write_trust(target, trust)
 
 
 def remember_trust(path: str | Path | None, project_root: str | Path, value: str) -> None:
     target = Path(path) if path is not None else default_path()
-    trust = load_trust(target)
-    trust[str(Path(project_root).resolve())] = value
-    _write_trust(target, trust)
+    with _trust_lock(target):
+        trust = load_trust(target)
+        trust[str(Path(project_root).resolve())] = value
+        _write_trust(target, trust)
 
 
 def _write_trust(target, trust) -> None:
@@ -134,9 +157,10 @@ def _write_trust(target, trust) -> None:
 
 def forget_project(path: str | Path | None, project_root: str | Path) -> None:
     target = Path(path) if path is not None else default_path()
-    trust = load_trust(target)
-    if trust.pop(str(Path(project_root).resolve()), None) is not None:
-        _write_trust(target, trust)
+    with _trust_lock(target):
+        trust = load_trust(target)
+        if trust.pop(str(Path(project_root).resolve()), None) is not None:
+            _write_trust(target, trust)
 
 
 def sanitize(data: Any, *, approved=()) -> tuple[Any, list[str]]:

@@ -49,7 +49,9 @@ def new_desktop_registry() -> Registry:
 
 def completion_candidates(registry: Registry, text: str) -> list[Command]:
     """Commands worth offering for the current draft; empty when not a slash input."""
-    stripped = text.lstrip()
+    if "\n" in text:
+        return []
+    stripped = text.lstrip(" \t")
     if not stripped.startswith("/") or any(char.isspace() for char in stripped):
         return []
     return registry.prefix_match(stripped)
@@ -100,7 +102,16 @@ class DesktopCommandUI:
         return str(getattr(self.window, 'active_cwd', '') or self.window.project)
 
     def tool_count(self) -> int:
-        return getattr(self.window, "tool_count", 7)
+        cached = getattr(self.window, "tool_count", None)
+        if isinstance(cached, int) and cached > 0:
+            return cached
+        enabled = len(getattr(self.window, "enabled_tools", ()) or ())
+        mcp = len(getattr(self.window, "mcp_tools", ()) or ())
+        if not mcp:
+            mcp_summary = getattr(self.window, "mcp_summary", ()) or ()
+            mcp = sum(int(item.get("tool_count", 0)) if isinstance(item, dict) else 1 for item in mcp_summary)
+        skill = len(getattr(self.window, "skill_tools", ()) or ())
+        return enabled + mcp + skill or 7
 
     def memory_files(self) -> list[str]:
         manager = getattr(self.window, "memory_manager", None)

@@ -170,6 +170,12 @@ class BuiltinToolsSection:
                            ' QPushButton:disabled { color:@faint; }')
         return button
 
+    def stage_defaults(self):
+        from codepulse.preferences import Preferences
+        defaults = set(Preferences.enabled_tools)
+        self.states.update({name: (name in defaults) for name in BUILTIN_TOOLS})
+        self.sync()
+
     def reset_defaults(self):
         from codepulse.preferences import Preferences
         defaults = set(Preferences.enabled_tools)
@@ -216,10 +222,12 @@ class BuiltinToolsSection:
         self._sync_expansion()
 
     def _sync_expansion(self):
+        from codepulse.desktop.theme import desktop_ui as ui
         expanded = self._expanded or self._search_expanded
-        self.body.setVisible(expanded)
-        with QSignalBlocker(self.toggle):
-            self.toggle.setChecked(expanded)
-        self.toggle.setText('收起' if expanded else '展开')
-        self.toggle.setAccessibleName('收起内置工具' if expanded else '展开内置工具')
+        with ui.disclosure_batch(self.body.parentWidget() or self.body):
+            self.body.setVisible(expanded)
+            with QSignalBlocker(self.toggle):
+                self.toggle.setChecked(expanded)
+            self.toggle.setText('收起' if expanded else '展开')
+            self.toggle.setAccessibleName('收起内置工具' if expanded else '展开内置工具')
 

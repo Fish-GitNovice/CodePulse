@@ -5,13 +5,11 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QListWidget, QLineEdit, QPushButton, QComboBox, QLabel, QStackedWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QComboBox, QLabel
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, SettingsSwitch
 from codepulse.desktop.shell.desktop_aether import StarterButton
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session
@@ -224,70 +222,34 @@ def test_projects_and_recent_chats_have_independent_navigation(window):
 
 
 def test_settings_search_filters_actual_options_and_closing_keeps_the_choice(window):
+    from theme_actions import choose_theme
+
     original = window.preferences.theme
     window._open_settings_now()
     page = window._settings_dialog
     assert page is not None
-    categories = page.findChild(QListWidget, "settingsCategories")
-    search = page.findChild(QLineEdit, "settingsSearch")
-    search.setText("run")
-    settle(window)
-    assert categories.currentRow() == category_row("tools")
-    visible = [row for row in page.findChildren(SettingRow) if row.isVisible()]
-    assert len(visible) == 1 and visible[0].control.objectName() == "settingsTool_run"
-    search.setText("definitely-no-setting")
-    settle(window)
-    assert not any(row.isVisible() for row in page.findChildren(SettingRow))
-    search.clear()
-    categories.setCurrentRow(category_row("general"))
-    settle(window)
-    from theme_actions import choose_theme
-    assert page.findChild(QComboBox, "settingsTheme") is None
     other = theme.DARK if original == theme.LIGHT else theme.LIGHT
     choose_theme(window, other)
     settle(window)
     assert theme.current() == other
-    QTest.keyClick(page, Qt.Key.Key_Escape)
+    page.reject()
     settle(window)
-    # 即改即存：Esc 只关页，不回滚——主题停在刚选的那一档。
+    # 即改即存：关闭设置页不回滚——主题停在刚选的那一档。
     assert window._settings_dialog is None and theme.current() == other
 
 
-@pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
-def test_narrow_settings_forms_and_footer_stay_reachable(window, mode):
-    window.apply_theme(mode)
-    window.resize(940, 640)
-    window._open_settings_now()
-    settle(window)
-    page = window._settings_dialog
-    assert page is not None
-    categories = page.findChild(QListWidget, "settingsCategories")
-    for index in range(categories.count()):
-        categories.setCurrentRow(index)
-        settle(window)
-        for row in page.findChildren(SettingRow):
-            if not row.isVisible():
-                continue
-            assert row.control.geometry().right() <= row.width()
-        # 设置项即改即存：页脚那排「保存 / 取消」和「返回对话」都已删除。
-        assert page.findChild(QPushButton, "settingsPrimary") is None, "保存按钮又回来了"
-        assert page.findChild(QPushButton, "preferencesBack") is None, "返回对话按钮又回来了"
-
-
 def test_tool_selection_cannot_silently_enable_a_disabled_tool_on_save(window):
+    import json
+
     window._open_settings_now()
     page = window._settings_dialog
     assert page is not None
-    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('tools'))
-    switches = [box for box in page.findChildren(SettingsSwitch)
-                if box.objectName().startswith("settingsTool_")]
-    read_box = next(box for box in switches if box.objectName() == "settingsTool_read")
-    for box in switches:
-        if box is not read_box:
-            box.setChecked(False)
-    remaining = [box for box in switches if box.isChecked()]
-    assert len(remaining) == 1 and remaining[0] is read_box and not remaining[0].isEnabled()
-    assert window._settings_builder.result().enabled_tools == ("read",)
+    bridge = page.web_bridge
+    ack = json.loads(bridge.savePreferencesWithAck(json.dumps({"enabledTools": ["read"]})))
+    assert ack["ok"] is True
+    assert window.preferences.enabled_tools == ("read",)
+    assert bridge.build_initial_state()["enabledTools"] == ["read"]
+    page.reject()
 
 
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
@@ -400,19 +362,17 @@ def test_workspace_narrow_window_keeps_library_independent(window, tmp_path):
 
 
 def test_failed_settings_save_keeps_the_draft_open(window, monkeypatch):
+    import json
     from codepulse.desktop.shell import desktop_panels
     window._open_settings_now()
     page = window._settings_dialog
-    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
-    count = page.findChild(FontSizeChoice, "appearance_chat_font_size")
-    count.setValue(18)
     monkeypatch.setattr(desktop_panels, "save_window_preferences", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
-    page.accept()
+    ack = json.loads(page.web_bridge.savePreferencesWithAck(json.dumps({"fontSize": 18})))
     settle(window)
+    assert ack["ok"] is False
     assert window._settings_dialog is page
-    assert count.value() == 18
-    feedback = page.findChild(QLabel, "settingsFeedback")
-    assert "disk full" in feedback.text()
+    assert "disk full" in (str(ack.get("error", "")) + window.status.text())
+    page.reject()
 
 
 def test_opening_history_from_sidebar_replaces_the_stage_reference(window):
@@ -432,64 +392,6 @@ def test_opening_history_from_sidebar_replaces_the_stage_reference(window):
     assert window.main_stack.currentWidget() is window.chat_panel
     assert window.stage.transcript is window.transcript
     assert "reply" in window.transcript.toPlainText()
-
-
-def test_appearance_text_remains_readable_after_both_theme_transitions(window):
-    from PySide6.QtWidgets import QLabel
-    from theme_actions import choose_theme
-    window._open_settings_now()
-    page = window._settings_dialog
-    categories = page.findChild(QListWidget, "settingsCategories")
-    for cat_name, expected_texts in (
-        ("general", {"通用", "能力档位、发送方式与运行偏好", "默认能力模式"}),
-        ("appearance", {"外观", "主题模式、排版字体、玻璃质感与对话展示", "字号大小"}),
-    ):
-        categories.setCurrentRow(category_row(cat_name))
-        for mode in (theme.DARK, theme.LIGHT):
-            choose_theme(window, mode)
-            settle(window)
-            labels = [label for label in page.findChildren(QLabel)
-                      if label.isVisible() and label.text() in expected_texts]
-            assert len(labels) >= 3
-            for label in labels:
-                ink = label.palette().color(label.foregroundRole())
-                def luminance(color):
-                    parts = [color.redF(), color.greenF(), color.blueF()]
-                    parts = [x/12.92 if x <= .04045 else ((x+.055)/1.055)**2.4 for x in parts]
-                    return sum(a*b for a,b in zip(parts, (.2126, .7152, .0722)))
-                a, b = sorted([luminance(ink), luminance(QColor(theme.token("canvas")))])
-                assert (b+.05)/(a+.05) >= 4.5, (label.text(), ink.name(), mode)
-
-
-@pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
-@pytest.mark.parametrize("size", [(940, 640), (1880, 1000)])
-def test_all_settings_categories_keep_a_centered_readable_column(window, mode, size):
-    from codepulse.desktop.settings.desktop_settings_widgets import CenteredSettingsPage
-    window.apply_theme(mode)
-    window.resize(*size)
-    window._open_settings_now()
-    settle(window)
-    page = window._settings_dialog
-    categories = page.findChild(QListWidget, "settingsCategories")
-    stack = page.findChild(QStackedWidget, "settingsContents")
-    column_spans = []
-    for index in range(categories.count()):
-        categories.setCurrentRow(index)
-        settle(window)
-        scroll = stack.currentWidget()
-        assert isinstance(scroll, CenteredSettingsPage)
-        column = scroll.content
-        left = column.mapTo(scroll.viewport(), QPoint()).x()
-        right = scroll.viewport().width() - left - column.width()
-        assert abs(left - right) <= 1
-        assert 0 < column.width() <= 640
-        column_spans.append((column.mapTo(page, QPoint()).x(), column.width()))
-        assert scroll.horizontalScrollBar().maximum() == 0
-        for row in column.findChildren(SettingRow):
-            if row.isVisible():
-                assert row.control.geometry().right() < row.width()
-        assert page.findChild(QPushButton, "preferencesBack") is None
-    assert len(set(column_spans)) == 1
 
 
 def test_legacy_system_theme_follows_system_without_a_settings_selector(window, monkeypatch):

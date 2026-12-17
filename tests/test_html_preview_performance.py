@@ -10,12 +10,12 @@ from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse.desktop import desktop_glass
-from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
+from codepulse.desktop.shell import desktop_visual_shell as visual_shell
 from codepulse.desktop.shell.desktop_splash import SplashScreen
-from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
 from codepulse.desktop.workspace.desktop_workspace_browser import (
     PREVIEW_HTTP_CACHE_MAX_BYTES,
     PREVIEW_PERF_GUARD_NAME,
+    PREVIEW_SVG_TITLE_SUPPRESSOR_NAME,
     HtmlPreview,
     WorkspaceBrowser,
     build_preview_perf_guard_source,
@@ -163,6 +163,56 @@ window.addEventListener('codepulse:perfscale', (e) => window.__scaleEvents.push(
         host.close()
 
 
+def test_html_preview_suppresses_svg_title_tooltip(app, tmp_path):
+    """整页 SVG 的 <title> 说明要被转成 aria-label 并移除——鼠标放哪都不再弹原生气泡。
+
+    回归背景：生成的 pelican 动画把整幅画的描述写成 `<svg><title>`，SVG 铺满
+    整页后鼠标悬浮处处触发原生 tooltip。预览层必须在文档创建时清掉它，同时
+    保留无障碍名称。
+    """
+    html_file = tmp_path / "scene.html"
+    html_file.write_text(
+        """<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head><body style="margin:0">
+<svg id="scene" viewBox="0 0 100 100" role="img" style="width:100vw;height:100vh">
+  <title>一只鹈鹕骑着自行车沿黄昏公路前进</title>
+  <rect width="100" height="100" fill="#345"/>
+</svg>
+</body></html>""",
+        encoding="utf-8",
+    )
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.setLayout(QVBoxLayout())
+    host.layout().setContentsMargins(0, 0, 0, 0)
+    preview = HtmlPreview(host)
+    preview.root = tmp_path
+    host.layout().addWidget(preview)
+    host.resize(800, 600)
+    host.show()
+
+    try:
+        assert preview.load(html_file)
+        assert _wait_until(
+            app,
+            lambda: preview.view is not None and not preview.view.page().isLoading()
+            and bool(_run_js(app, preview.view.page(), "Boolean(window.__codepulseSvgTitleClean)")),
+            timeout_ms=6000,
+        )
+        assert preview.view.page().scripts().find(PREVIEW_SVG_TITLE_SUPPRESSOR_NAME)
+        state = _run_js(
+            app,
+            preview.view.page(),
+            "({label: document.querySelector('#scene').getAttribute('aria-label'),"
+            " titles: document.querySelectorAll('svg title').length})",
+        )
+        assert state["label"] == "一只鹈鹕骑着自行车沿黄昏公路前进"
+        assert state["titles"] == 0
+    finally:
+        preview.unload()
+        host.close()
+
+
 def test_html_tab_switch_freezes_and_close_tab_unloads_webgl(app, window, tmp_path):
     """Switching to code freezes HtmlPreview immediately; closing the HTML tab unloads WebGL/DOM."""
     html_file = tmp_path / "demo.html"
@@ -237,6 +287,7 @@ def test_wallpaper_motion_yields_when_expanded_and_window_skips_covered_surfaces
     window._refresh_background_surfaces()
     assert ground_invalidations == [], "Expanded workspace hides chat stage and must skip ground rebuilds"
 
+    WallpaperMotion = pytest.importorskip("codepulse_transparent_theme.motion").WallpaperMotion
     motion_win = QWidget()
     motion_win._wallpaper_effects_active = False
     motion_win.resize(1000, 600)
@@ -358,7 +409,7 @@ def test_normal_theme_settings_use_minimal_splash_not_animated_reveal(app, tmp_p
     s.setValue("preferences/wallpaper_effects_enabled", False)
     s.setValue("preferences/startup_animation", True)
     s.sync()
-    splash = create_boot_splash(s)
+    splash = visual_shell.create_startup_shell(s)
     try:
         assert type(splash) is SplashScreen
     finally:
@@ -574,8 +625,8 @@ def test_workspace_browser_ignores_wheel_zoom(app, tmp_path):
 
 
 @pytest.mark.desktop
-def test_transcript_scroll_pauses_and_resumes_live_html_preview_raf(window, tmp_path):
-    """Scrolling the chat transcript pauses live HTML/WebGL rAF and resumes cleanly afterward."""
+def test_transcript_scroll_keeps_live_html_preview_raf_running(window, tmp_path):
+    """Scrolling the chat transcript must not pause live HTML/SVG/WebGL rAF animations on the right."""
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QWheelEvent
 
@@ -619,6 +670,7 @@ def test_transcript_scroll_pauses_and_resumes_live_html_preview_raf(window, tmp_
     vp = tr.viewport()
     center = QPointF(vp.width() / 2, vp.height() / 2)
     global_center = QPointF(vp.mapToGlobal(center.toPoint()))
+    frames_before = _run_js(app, page_obj.view.page(), "window.__frames") or 0
     ev = QWheelEvent(
         center,
         global_center,
@@ -632,26 +684,87 @@ def test_transcript_scroll_pauses_and_resumes_live_html_preview_raf(window, tmp_
     QApplication.sendEvent(vp, ev)
     app.processEvents()
 
-    from codepulse.desktop.theme.desktop_smooth_scroll import SmoothWheelScroll
-
-    assert getattr(page_obj.view, "_scroll_raf_paused", False) is True
-    assert tr._wheel_scroll._frame_interval() == SmoothWheelScroll._frame_interval(tr._wheel_scroll)
+    # Live preview stays unpaused while smooth wheel scroll interleaves at <= 60Hz (>= 16ms).
+    assert tr._wheel_scroll._frame_interval() >= 16
+    assert _run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused") is False
     assert _wait_until(
         app,
-        lambda: bool(_run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused")),
+        lambda: (_run_js(app, page_obj.view.page(), "window.__frames") or 0) > frames_before,
         timeout_ms=1500,
     )
 
-    assert _wait_until(
-        app,
-        lambda: not getattr(page_obj.view, "_scroll_raf_paused", False),
-        timeout_ms=2500,
+
+@pytest.mark.desktop
+def test_dragging_transcript_scrollbar_keeps_live_html_preview_running(window, tmp_path):
+    """Holding and dragging the transcript scrollbar thumb must keep live HTML preview running."""
+    html = tmp_path / "hold_loop.html"
+    html.write_text(
+        "<!doctype html><html><body><canvas id='c'></canvas><script>"
+        "window.__frames = 0;"
+        "function tick(){ window.__frames++; requestAnimationFrame(tick); }"
+        "requestAnimationFrame(tick);"
+        "</script></body></html>",
+        encoding="utf-8",
     )
+    app = QApplication.instance()
+    window.resize(1400, 900)
+    window._set_chat_mode(True)
+    tr = window.transcript
+    with tr.restore_batch():
+        for i in range(6):
+            tr.start_message("user").append(f"Turn {i}")
+            assistant = tr.start_message("assistant")
+            assistant.append("Paragraph content.\n\n" * 16)
+            assistant.stream.finish()
+
+    ws = window.file_workspace
+    ws.set_open(True)
+    ws.open_file(html)
     assert _wait_until(
         app,
-        lambda: _run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused") is False,
+        lambda: ws._html_preview_page is not None
+        and ws._html_preview_page.view is not None
+        and not ws._html_preview_page.view.page().isLoading(),
+        timeout_ms=6000,
+    )
+    page_obj = ws._html_preview_page
+    assert _wait_until(
+        app,
+        lambda: (_run_js(app, page_obj.view.page(), "window.__frames") or 0) > 0,
+        timeout_ms=3000,
+    )
+
+    bar = tr.verticalScrollBar()
+    assert bar.maximum() > 0
+
+    # 1. Press & hold without moving: live preview stays running.
+    bar.setSliderDown(True)
+    app.processEvents()
+    assert _run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused") is False
+    frames_before = _run_js(app, page_obj.view.page(), "window.__frames") or 0
+    assert _wait_until(
+        app,
+        lambda: (_run_js(app, page_obj.view.page(), "window.__frames") or 0) > frames_before,
         timeout_ms=1500,
     )
+
+    # 2. Actively drag the scrollbar thumb: live preview still stays running.
+    moved_pos = max(0, bar.value() - 40) if bar.value() >= 40 else min(bar.maximum(), bar.value() + 40)
+    frames_before_drag = _run_js(app, page_obj.view.page(), "window.__frames") or 0
+    bar.sliderMoved.emit(moved_pos)
+    bar.setValue(moved_pos)
+    app.processEvents()
+    assert _run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused") is False
+    assert _wait_until(
+        app,
+        lambda: (_run_js(app, page_obj.view.page(), "window.__frames") or 0) > frames_before_drag,
+        timeout_ms=1500,
+    )
+
+    # 3. Release scrollbar thumb: still unpaused.
+    bar.setSliderDown(False)
+    app.processEvents()
+    assert _run_js(app, page_obj.view.page(), "window.__codepulsePerfGuard.paused") is False
 
 
 @pytest.mark.desktop

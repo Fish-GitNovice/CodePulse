@@ -178,14 +178,27 @@ def test_default_workspace_restart_retains_borrowed_model_catalogue(clients, tmp
     assert reopened.selected_project is None and selected(reopened) == 'model-c'
     assert reopened._model_config_path() == project_config_path(project)
     startup_contents = project_config_path(startup).read_bytes()
-    from test_desktop_model_settings import open_models_page
-    _, page = open_models_page(reopened)
-    assert page.config_path() == project_config_path(project)
-    page._draft[1] = replace(page._draft[1], model='edited-model-c')
-    assert reopened._settings_dialog.commit_preferences()
+    import json
+    reopened._open_settings_now()
+    bridge = reopened._settings_dialog.web_bridge
+    groups = bridge._build_provider_groups()
+    idx = next(i for i, g in enumerate(groups) if 'model-c' in g['models'])
+    target = groups[idx]
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        'index': idx,
+        'providerKey': target.get('providerKey', ''),
+        'providerId': target.get('id', ''),
+        'displayName': target['name'],
+        'url': target['url'] or 'https://example.test/v1',
+        'protocol': target['protocol'],
+        'apiKey': '',
+        'models': [{'id': 'edited-model-c'}],
+    })))
+    assert res['ok'] is True, res
     assert selected(reopened) == 'edited-model-c'
     assert project_config_path(startup).read_bytes() == startup_contents
     assert yaml.safe_load(project_config_path(project).read_text(encoding='utf-8'))['providers'][1]['model'] == 'edited-model-c'
+    reopened._settings_dialog.reject()
     reopened.close()
     assert selected(clients(startup)) == 'edited-model-c'
 

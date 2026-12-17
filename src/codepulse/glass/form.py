@@ -24,21 +24,22 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
 from .controls import LiquidButton
 from .dialog import GlassDialog, ModalScrim
 from ..desktop.theme.svg_icon import render_svg, wrap_body
 from .surface import label
 
 # 表单窗的默认宽度：参考稿在 150% 缩放下约 640 物理像素，折算回来 ~420。
-FORM_WIDTH = 424
-FORM_PADDING = 22
-FORM_GAP = 14
-TITLE_SIZE = 16
-ROW_HEIGHT = 42
-CARD_RADIUS = 12
-FIELD_RADIUS = 10
-BUTTON_HEIGHT = 32
-ACTION_RADIUS = 9
+FORM_WIDTH = 388
+FORM_PADDING = 18
+FORM_GAP = 11
+TITLE_SIZE = 15
+ROW_HEIGHT = 36
+CARD_RADIUS = 10
+FIELD_RADIUS = 8
+BUTTON_HEIGHT = 30
+ACTION_RADIUS = 8
 
 
 def glyph_pixmap(body: str, color: str, size: int, dpr: float = 0.0, *, stroke: float = 1.6) -> QPixmap:
@@ -91,14 +92,14 @@ class FormDialog(GlassDialog):
     这里只负责把"标题 / 说明 / 内容 / 动作条"四段排好，并给底部按钮三档语义形态。
     """
 
-    corner_radius = 14
+    corner_radius = 12
 
     def __init__(self, parent=None, title="", *, width=FORM_WIDTH, hint="", acrylic=False):
         super().__init__(parent, acrylic=acrylic)
         self.setWindowTitle(title)
         self.setModal(True)
         root = QVBoxLayout(self)
-        root.setContentsMargins(ui_px(FORM_PADDING), ui_px(20), ui_px(FORM_PADDING), ui_px(18))
+        root.setContentsMargins(ui_px(FORM_PADDING), ui_px(16), ui_px(FORM_PADDING), ui_px(15))
         root.setSpacing(ui_px(FORM_GAP))
 
         header = QHBoxLayout()
@@ -106,7 +107,7 @@ class FormDialog(GlassDialog):
         header.setSpacing(ui_px(6))
         self.title_label = label(title, "formDialogTitle")
         theme.style_widget(self.title_label,
-            f"color:@ink; font-size:{TITLE_SIZE}px; font-weight:600; background:transparent;")
+            f"color:@ink; font-size:{TITLE_SIZE}px; font-weight:700; background:transparent;")
         header.addWidget(self.title_label)
         header.addStretch(1)
         self.close_button = QPushButton("×", self)
@@ -312,16 +313,22 @@ class FormRow(QWidget):
         self.setFixedHeight(ui_px(height))
         if on_click is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+            self.setMouseTracking(True)
         row = QHBoxLayout(self)
         row.setContentsMargins(ui_px(13), 0, ui_px(8), 0)
         row.setSpacing(ui_px(10))
         self.icon_label = None
         if icon:
             self.icon_label = glyph_label(icon, 18, color=theme.token("muted" if muted else "ink_soft"), dpr=dpr)
+            if on_click is not None:
+                mark_hover_passthrough(self.icon_label)
             row.addWidget(self.icon_label)
         self.text_label = label(text, "formRowText")
         # 省略号由 resizeEvent 按可用宽度算：标签自己再参与尺寸协商会来回抖。
         self.text_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        if on_click is not None:
+            mark_hover_passthrough(self.text_label)
         theme.style_widget(self.text_label,
             "color:@muted; font-size:14px; background:transparent;" if muted
             else "color:@ink; font-size:14px; background:transparent;")
@@ -347,11 +354,34 @@ class FormRow(QWidget):
             self.update()
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if self._on_click is not None and not self._hover and self.rect().contains(event.position().toPoint()):
+            self._hover = True
+            self.update()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         if self._hover:
             self._hover = False
             self.update()
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hover = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        if self._on_click is not None:
+            kind = event.type()
+            if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+                if not self._hover:
+                    self._hover = True
+                    self.update()
+            elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+                if self._hover:
+                    self._hover = False
+                    self.update()
+        return super().event(event)
 
     def mouseReleaseEvent(self, event):
         if (self._on_click is not None and event.button() == Qt.MouseButton.LeftButton

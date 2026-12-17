@@ -562,85 +562,105 @@ def test_probe_uses_saved_headers_and_masks_secrets_in_feedback(qapp, tmp_path, 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_inline_form_does_not_clip_controls(qapp, window, mode):
-    """内联面板按设置页的列宽排版时，控件不许越出表单。"""
-    from PySide6.QtWidgets import QScrollArea
+    """原生供应商编辑弹窗排版时，控件不许越出表单。"""
+    from codepulse.desktop.settings.desktop_provider_editor import ProviderEditorPanel
     from codepulse.desktop.theme import desktop_theme as theme
-    from test_desktop_model_settings import open_models_page
 
     theme.set_theme(mode)
-    _dialog, page = open_models_page(window)
-    page._add()
-    panel = page._editor_dialog
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    bridge._open_native_provider_editor(-1)
+    editor_dlg = bridge._provider_dialog
+    panel = editor_dlg.findChild(ProviderEditorPanel)
     panel.set_mode('custom')
-    editor = page._editor
+    editor = panel.editor
     QApplication.processEvents()
     QTest.qWait(60)
     for field in (editor._id, editor._base_url, editor._protocol, editor._api_key):
         origin = field.mapTo(editor.panel, field.rect().topLeft())
         assert origin.x() >= 0
-        assert origin.x()+field.width() <= editor.panel.width()
+        assert origin.x() + field.width() <= editor.panel.width()
     assert editor._preset.geometry().right() <= editor.panel.width()
-    # 表单太宽会先撑出横向滚动条，那是另一种"看不全"。
-    scroll = editor.panel.parentWidget()
-    while scroll is not None and not isinstance(scroll, QScrollArea):
-        scroll = scroll.parentWidget()
-    assert scroll is not None
-    assert scroll.horizontalScrollBar().maximum() == 0
+    editor_dlg.reject()
+    dialog.reject()
 
 
 def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, window):
-    from test_desktop_model_settings import open_models_page
-    _, page = open_models_page(window)
-    page._edit(0)
-    editor = page._editor
+    from codepulse.desktop.settings.desktop_provider_editor import ProviderEditorPanel
+
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    bridge._open_native_provider_editor(0)
+    editor_dlg = bridge._provider_dialog
+    panel = editor_dlg.findChild(ProviderEditorPanel)
+    editor = panel.editor
     editor._model.setCurrentText('deepseek-v4-pro')
     editor._add_model()
-    editor.save()
-    assert page._editor is editor
+    panel._save_button.click()
+    QApplication.processEvents()
     assert [cfg.model for cfg in window.providers] == ['deepseek-chat', 'deepseek-v4-pro']
     assert window.provider_menu.count() == 2
-    assert page._list_layout.count() == 1
-    page.active_combo.setCurrentIndex(1)
+    window.provider_menu.setCurrentIndex(1)
     assert window.provider_index == 1
     assert window.provider_menu.text() == 'DeepSeek-V4-Pro'
     assert window.provider_menu.level_text() == 'High'
     raw = yaml.safe_load(project_config_path(window.project).read_text(encoding='utf-8'))
     assert raw['mcp_servers'] == {'echo': {'command': 'echo-server'}}
     assert len(load(project_config_path(window.project)).providers) == 2
+    dialog.reject()
 
 
 def test_rejected_model_never_reaches_the_composer_picker(qapp, window):
-    from test_desktop_model_settings import open_models_page
-    _, page = open_models_page(window)
-    page._edit(0)
-    editor = page._editor
+    from codepulse.desktop.settings.desktop_provider_editor import ProviderEditorPanel
+
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    bridge._open_native_provider_editor(0)
+    editor_dlg = bridge._provider_dialog
+    panel = editor_dlg.findChild(ProviderEditorPanel)
+    editor = panel.editor
     editor._model.setCurrentText('deepseek-made-up')
     editor._add_model()
     assert editor._selected_models == ['deepseek-chat']
-    editor._accept()
+    panel._save_button.click()
+    QApplication.processEvents()
     assert window.provider_menu.count() == 1
     assert window.provider_menu.text() == 'DeepSeek-Chat'
+    dialog.reject()
 
 
 def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeypatch):
-    from codepulse.desktop import desktop_glass
+    import json
+    import codepulse.desktop.settings.desktop_settings_web as dsw
+
     path = project_config_path(window.project)
     before = path.read_bytes()
+
     def fail(*args, **kwargs):
         raise PermissionError('文件不可写')
-    monkeypatch.setattr(desktop_glass, 'save_providers', fail)
-    from test_desktop_model_settings import open_models_page
-    _, page = open_models_page(window)
-    page._edit(0)
-    editor = page._editor
-    editor._model.setCurrentText('deepseek-v4-pro')
-    editor._add_model()
-    editor._accept()
-    assert page._editor is editor and '保存失败' in editor._status.text()
-    assert editor._selected_models == ['deepseek-chat', 'deepseek-v4-pro']
+
+    monkeypatch.setattr(dsw, 'save_providers', fail)
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    first = bridge._build_provider_groups()[0]
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        'index': 0,
+        'providerKey': first.get('providerKey', ''),
+        'providerId': first.get('id', ''),
+        'displayName': first['name'],
+        'url': first['url'],
+        'protocol': first['protocol'],
+        'apiKey': '',
+        'models': [{'id': 'deepseek-chat'}, {'id': 'deepseek-v4-pro'}],
+    })))
+    assert res['ok'] is False and '文件不可写' in res['error']
     assert [cfg.model for cfg in window.providers] == ['deepseek-chat']
-    assert page.providers_changed() is False
     assert path.read_bytes() == before
+    dialog.reject()
 
 
 # ── 每个模型都能单独验一次 ──────────────────────────────────
@@ -1045,3 +1065,68 @@ def test_per_model_capability_toggles_work_on_builtin_provider_without_affecting
     assert [cfg.model for cfg in saved] == ['qwen3.6-flash', 'custom-vl-model']
     assert not saved[0].capabilities_explicit and 'vision' in saved[0].capabilities
     assert saved[1].capabilities_explicit and 'vision' in saved[1].capabilities
+
+
+def test_save_auto_commits_typed_model_and_auto_generates_custom_provider_id(qapp, tmp_path):
+    """自定义提供商留空 Provider ID 且直接在模型框输入 ID 后点保存，应自动补齐并成功保存。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    panel = page._editor_dialog
+    panel.set_mode('custom')
+    editor = page._editor
+    editor._display_name.setText('我的中转站')
+    editor._base_url.setText('https://api.my-relay.example/v1')
+    editor._api_key.setText('\ufeffsk-relay-key-123\u200b')
+    editor._model.setCurrentText('relay-model-1')
+    # 不先点「＋ 添加模型」，直接点保存。
+    panel._save_clicked()
+    saved = page.providers()
+    assert len(saved) == 2
+    added = saved[1]
+    assert added.model == 'relay-model-1'
+    assert added.api_key == 'sk-relay-key-123'
+    assert added.display_name == '我的中转站'
+    assert added.connection_id and added.connection_id[0].isalpha()
+
+
+def test_test_connection_works_before_adding_model_or_provider_id(qapp, tmp_path, monkeypatch):
+    """测试连接不要求先点添加模型或填写 Provider ID：填好密钥和地址即可直接验证。"""
+    probed = []
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    panel = page._editor_dialog
+    editor = page._editor
+    monkeypatch.setattr(editor, '_start_probe', lambda cfg, model: probed.append((cfg.base_url, cfg.api_key, model)))
+
+    # 1. 预设提供商只填 API Key 就点测试连接，自动用首条推荐模型探测。
+    editor._api_key.setText('sk-preset-test')
+    editor._test_connection()
+    assert len(probed) == 1
+    assert probed[0][1] == 'sk-preset-test'
+    assert probed[0][2]
+
+    # 2. 自定义提供商留空 Provider ID、只在输入框填模型名未点加号，也能直接测试连接。
+    panel.set_mode('custom')
+    editor._base_url.setText('https://relay.example/v1')
+    editor._api_key.setText('sk-custom-test')
+    editor._model.setCurrentText('custom-chat-v1')
+    editor._test_connection()
+    assert len(probed) == 2
+    assert probed[1] == ('https://relay.example/v1', 'sk-custom-test', 'custom-chat-v1')
+
+
+def test_short_api_key_shows_live_shape_warning_and_models_page_surfaces_bad_config(qapp, tmp_path):
+    """表单填过短密钥时即时提示形状异常；模型页对缺失 base_url 或短密钥给出可见告警。"""
+    bad = provider(name='broken-relay', protocol='openai-compat', api_key='k', base_url=None)
+    page = build_page(tmp_path, [bad])
+    warn_text = page._config_warnings_label.text()
+    assert 'api.openai.com' in warn_text
+    assert '1 字符' in warn_text
+
+    page._add()
+    editor = page._editor
+    editor._api_key.setText('k')
+    assert not editor._key_hint.isHidden()
+    assert '1 字符' in editor._key_hint.text()
+    editor._api_key.setText('sk-a-normal-looking-api-key-123456')
+    assert '1 字符' not in editor._key_hint.text()

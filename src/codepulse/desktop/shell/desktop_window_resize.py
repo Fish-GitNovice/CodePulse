@@ -93,10 +93,17 @@ class WindowResizeFrame(QWidget):
             self._end_drag()
         return False
 
+    def event(self, event):
+        if event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.Hide) and (self._edges or self._live_targets):
+            self._end_drag()
+        return super().event(event)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             edges = self.edges_at(event.position().toPoint())
             if edges:
+                if self._edges or self._live_targets:
+                    self._end_drag()
                 self._edges = edges
                 self._origin = QRect(self.host.geometry())
                 self._press = event.globalPosition().toPoint()

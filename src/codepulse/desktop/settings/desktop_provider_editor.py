@@ -12,7 +12,7 @@ from PySide6.QtCore import (QPropertyAnimation, QEasingCurve, QPoint, QSize,
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QCheckBox, QComboBox,
-    QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
@@ -40,6 +40,12 @@ from codepulse.reasoning import REASONING_LEVELS, REASONING_TITLES, can_disable_
 
 # 可见 ASCII（0x21–0x7E）：与官方表单同一口径，排除空格、换行与全角符号。
 _KEY_CHARSET = re.compile(r"[\x21-\x7E]+")
+_INVISIBLE_CHARS = re.compile(r"[\u200b-\u200d\ufeff\u00a0]")
+
+
+def _clean_credential_text(text: str) -> str:
+    """剥掉从网页/聊天里复制密钥或地址时常混入的零宽字符与 BOM。"""
+    return _INVISIBLE_CHARS.sub("", str(text or "")).strip()
 
 
 def note(text="", *, muted=True):
@@ -218,21 +224,15 @@ _LAYOUT_SETTLE_PASSES = 4
 
 
 def settle_layout(widget=None):
-    """把排队的重排立刻跑完，别让下一帧画到"半成品"。
-
-    `setVisible()` 只是把 `LayoutRequest` 投进队列。点一下「自定义设置」收起
-    地址/协议那一块时，表单自己的高度是外层布局给的，而外层要等下一轮才收到
-    新尺寸：中间那一帧里内层 `QVBoxLayout` 已经重排完、面板还是旧高度，多出来
-    的空隙就被摊到各行上，底部那排「搜索模型 / 取消 / 保存」直接顶出可视区
-    —— 用户看到的就是"点一下整块表单闪一下"。
-
-    在离开槽函数前把这几轮重排走完，屏幕上只会出现最终那一帧。只在面板已经
-    上屏时调用；建表阶段没有窗口，重排会白跑。
-    """
+    """把排队的重排立刻跑完，别让下一帧画到"半成品"。"""
+    if widget is not None:
+        if not widget.isVisible():
+            return
+        from codepulse.desktop.theme import desktop_ui as ui
+        ui.settle_disclosure_layout(widget)
+        return
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
-    if widget is not None and not widget.isVisible():
-        return
     for _ in range(_LAYOUT_SETTLE_PASSES):
         QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
 
@@ -408,6 +408,7 @@ class ProviderEditor:
         preset_box.addWidget(field_label("提供商"))
         self._preset = AnimatedComboBox()
         self._preset.setObjectName("providerCatalog")
+        self._preset.setMinimumWidth(0)
         self._preset.setMaximumWidth(380)
         # 弹层自带搜索框：提供商数量多，弹层里能搜才不用滚。
         self._preset.setProperty("popupSearch", True)
@@ -422,9 +423,9 @@ class ProviderEditor:
 
         self._id = QLineEdit()
         self._id.setObjectName("providerId")
-        self._id.setPlaceholderText("acme-gateway")
-        self._id.setToolTip("连接标识")
-        self._id_group = self._field(layout, "Provider ID", self._id)
+        self._id.setPlaceholderText("留空自动生成，如 acme-gateway")
+        self._id.setToolTip("连接标识（留空自动按地址生成）")
+        self._id_group = self._field(layout, "Provider ID（可选）", self._id)
         self._display_name = QLineEdit()
         self._display_name.setObjectName("providerDisplayName")
         self._display_name.setPlaceholderText("显示名称")
@@ -435,6 +436,7 @@ class ProviderEditor:
         self._base_group = self._field(None, "API 地址", self._base_url)
         self._protocol = AnimatedComboBox()
         self._protocol.setObjectName("modelProtocol")
+        self._protocol.setMinimumWidth(0)
         self._protocol.setMaximumWidth(360)
         for value, _title in PROTOCOL_CHOICES:
             self._protocol.addItem({"openai-compat": "OpenAI Chat Completions",
@@ -709,8 +711,10 @@ class ProviderEditor:
 
     def _toggle_advanced(self):
         """高级配置常驻显示，这里只保留一个显隐开关给目录里 `hidden` 的供应商。"""
-        self._advanced_holder.setVisible(self._advanced_available())
-        self._advanced_divider.setVisible(self._advanced_available())
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self.panel):
+            self._advanced_holder.setVisible(self._advanced_available())
+            self._advanced_divider.setVisible(self._advanced_available())
 
     def _build_advanced(self):
         """高级配置：能力开关、推理档位、自定义协议。
@@ -905,8 +909,7 @@ class ProviderEditor:
     def _test_connection(self):
         """用当前表单里的地址与密钥发一次真实请求。
 
-        方案里这是「测试连接」按钮：还没填模型名时也能先验证端点与密钥，
-        否则用户只能先随便填个模型名才知道密钥对不对。
+        不要求先点「＋ 添加模型」或手填 Provider ID：填完密钥/地址即可直接验证连通性。
         """
         if self._probe and self._probe.isRunning():
             return
@@ -914,9 +917,35 @@ class ProviderEditor:
         if not model:
             model = self._selected_models[0] if self._selected_models else ""
         if not model:
+            preset = resolve_provider(self._preset_key) if self._preset_key else None
+            if preset is not None:
+                defaults = suggested_models(preset.key)
+                if defaults:
+                    model = defaults[0]
+        if not model:
             self._status.setText("请先填写模型名称，再测试连接。")
             return
-        self._probe_model(model)
+        try:
+            config = self._collect_probe_config(model)
+        except (ConfigError, ValueError) as exc:
+            self._status.setText(str(exc))
+            return
+        self._start_probe(config, model)
+
+    def _collect_probe_config(self, model: str) -> ProviderConfig:
+        """基于当前表单字段构造单次连通性探测配置，不强依赖已添加模型或 Provider ID。"""
+        self._validate_endpoint()
+        previous = self._model.currentText()
+        self._model.blockSignals(True)
+        try:
+            self._model.setCurrentText(model)
+            config = self._collect_model()
+        finally:
+            self._model.setCurrentText(previous)
+            self._model.blockSignals(False)
+        if self.editing is not None and self.editing.headers:
+            config = replace(config, headers=dict(self.editing.headers))
+        return config
 
     def _apply_endpoint_mode(self, preset):
         """`endpoint_mode=readonly` 的官方网关不允许改地址。
@@ -954,30 +983,29 @@ class ProviderEditor:
         self._apply_custom_section(bool(checked))
 
     def _apply_custom_section(self, expanded):
+        from codepulse.desktop.theme import desktop_ui as ui
         from codepulse.glass.surface import permission_icon
-        self._endpoint_group.setVisible(bool(expanded))
-        self._custom_toggle.setIcon(QIcon(permission_icon(
-            "chevron-down" if expanded else "chevron-right",
-            theme.token("muted"), 14, dpr=self.panel.devicePixelRatioF())))
-        self._custom_toggle.setIconSize(QSize(14, 14))
-        self._custom_toggle.setAccessibleName(
-            "收起自定义设置" if expanded else "展开自定义设置")
-        # 地址/协议这一块是整张表单里最高的一段，收起时表单高度一次掉一百多像素；
-        # 不在这里把重排走完，下一帧就会画成"内容已经收好、面板还是旧高度"。
-        settle_layout(self.panel)
+        with ui.disclosure_batch(self.panel):
+            self._endpoint_group.setVisible(bool(expanded))
+            self._custom_toggle.setIcon(QIcon(permission_icon(
+                "chevron-down" if expanded else "chevron-right",
+                theme.token("muted"), 14, dpr=self.panel.devicePixelRatioF())))
+            self._custom_toggle.setIconSize(QSize(14, 14))
+            self._custom_toggle.setAccessibleName(
+                "收起自定义设置" if expanded else "展开自定义设置")
 
     def _apply_key_mode(self, *_args):
         """按 `auth_mode` 与地址决定显示密钥框还是"无需密钥"说明。"""
+        from codepulse.desktop.theme import desktop_ui as ui
         needed = self._api_key_required()
         preset = resolve_provider(self._preset_key) if self._preset_key else None
-        self._key_group.setVisible(needed)
-        self._no_key_group.setVisible(not needed)
-        if not needed:
-            self._no_key_note.setText(
-                "该端点不校验密钥，无需填写。" if preset is not None
-                else "本地地址（localhost / 127.0.0.1）不校验密钥，无需填写。")
-        # 地址敲成回环地址时密钥框整行消失，也是同一类显隐跳变。
-        settle_layout(self.panel)
+        with ui.disclosure_batch(self.panel):
+            self._key_group.setVisible(needed)
+            self._no_key_group.setVisible(not needed)
+            if not needed:
+                self._no_key_note.setText(
+                    "该端点不校验密钥，无需填写。" if preset is not None
+                    else "本地地址（localhost / 127.0.0.1）不校验密钥，无需填写。")
 
     def _load(self):
         editing = self.editing
@@ -1119,7 +1147,7 @@ class ProviderEditor:
             self._model.lineEdit().setPlaceholderText("搜索模型名称，或输入模型 ID")
 
     def _read_api_key(self):
-        typed = self._api_key.text().strip()
+        typed = _clean_credential_text(self._api_key.text())
         if typed:
             return typed
         preset = resolve_provider(self._preset_key)
@@ -1141,10 +1169,19 @@ class ProviderEditor:
         preset = resolve_provider(self._preset_key)
         env_name = getattr(preset, "api_key_env", "") if preset is not None else ""
         detected = bool(env_name and os.environ.get(env_name, '').strip())
-        if self._api_key.text().strip():
+        typed = _clean_credential_text(self._api_key.text())
+        if typed:
             state = '明文显示' if self._api_key.echoMode() == QLineEdit.EchoMode.Normal else '已隐藏'
             message = f"{state} · 支持环境变量"
-            hint, warning = "", False
+            if (self._api_key_required() and not typed.startswith("$")
+                    and typed != "local" and len(typed) < 12):
+                hint = f"密钥仅 {len(typed)} 字符，看起来不太像完整 API Key，请确认是否粘贴完整"
+                warning = True
+            elif self._api_key_required() and not typed.startswith("$") and typed != "local":
+                hint = "明文保存在本机配置中，也支持填写 ${环境变量名}"
+                warning = False
+            else:
+                hint, warning = "", False
         elif preset and not preset.api_key_required:
             message = "无需密钥"
             hint, warning = "", False
@@ -1336,13 +1373,18 @@ class ProviderEditor:
         # 留空 = 按模型元数据自动推断，所以默认就填着推断值，用户只在
         # 需要压到中转站的真实上限时才改。
         capacity = self._model_capacity(model)
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        for row_index, (key, title, presets) in enumerate((
+        cap_box = QVBoxLayout()
+        cap_box.setContentsMargins(0, 0, 0, 0)
+        cap_box.setSpacing(8)
+        for key, title, presets in (
                 ("context_window", "上下文窗口", TOKEN_PRESETS_INPUT),
-                ("max_output_tokens", "输出上限", TOKEN_PRESETS_OUTPUT))):
+                ("max_output_tokens", "输出上限", TOKEN_PRESETS_OUTPUT)):
+            row_group = QVBoxLayout()
+            row_group.setContentsMargins(0, 0, 0, 0)
+            row_group.setSpacing(4)
+            input_line = QHBoxLayout()
+            input_line.setContentsMargins(0, 0, 0, 0)
+            input_line.setSpacing(8)
             field = QLineEdit(capacity[key])
             field.setObjectName("providerModelCapacity")
             field.setProperty("capacity", key)
@@ -1353,13 +1395,16 @@ class ProviderEditor:
             field.textChanged.connect(
                 lambda text, name=model, slot=key: self._remember_capacity(name, slot, text))
             self._capacity_fields[(model, key)] = field
-            grid.addWidget(field_label(title), row_index, 0)
-            grid.addWidget(field, row_index, 1)
-            grid.addWidget(TokenPresets(
-                presets, lambda value, name=model, slot=key: self._pick_capacity(name, slot, value)),
-                row_index, 2)
-        grid.setColumnStretch(1, 1)
-        detail_layout.addLayout(grid)
+            lbl = field_label(title)
+            lbl.setMinimumWidth(72)
+            input_line.addWidget(lbl)
+            input_line.addWidget(field, 1)
+            row_group.addLayout(input_line)
+            preset_bar = TokenPresets(
+                presets, lambda value, name=model, slot=key: self._pick_capacity(name, slot, value))
+            row_group.addWidget(preset_bar)
+            cap_box.addLayout(row_group)
+        detail_layout.addLayout(cap_box)
 
         cap_row = QHBoxLayout()
         cap_row.setContentsMargins(0, 0, 0, 0)
@@ -1469,15 +1514,16 @@ class ProviderEditor:
         return changes
 
     def _toggle_model_detail(self, checked, detail, button, model):
+        from codepulse.desktop.theme import desktop_ui as ui
         from codepulse.glass.surface import permission_icon
-        detail.setVisible(bool(checked))
-        button.setIcon(QIcon(permission_icon(
-            "chevron-down" if checked else "chevron-right",
-            theme.token("muted" if checked else "faint"), 16,
-            dpr=self.panel.devicePixelRatioF())))
-        button.setAccessibleName(
-            f"收起 {model} 的更多设置" if checked else f"展开 {model} 的更多设置")
-        settle_layout(self.panel)
+        with ui.disclosure_batch(self.panel):
+            detail.setVisible(bool(checked))
+            button.setIcon(QIcon(permission_icon(
+                "chevron-down" if checked else "chevron-right",
+                theme.token("muted" if checked else "faint"), 16,
+                dpr=self.panel.devicePixelRatioF())))
+            button.setAccessibleName(
+                f"收起 {model} 的更多设置" if checked else f"展开 {model} 的更多设置")
 
     def _model_detail_text(self, model) -> str:
         """展开区的说明行：只讲内置元数据认出的能力。
@@ -1546,11 +1592,14 @@ class ProviderEditor:
         if not self._ready:
             return
         preset = resolve_provider(self._preset_key)
-        valid = bool(self._selected_models) and bool(self._read_api_key() or not self._api_key_required())
-        if not preset:
-            valid = valid and bool(self._id.text().strip() and self._base_url.text().strip())
+        probing = bool(self._probe and self._probe.isRunning())
+        has_key = bool(self._read_api_key() or not self._api_key_required())
+        has_endpoint = bool(preset or _clean_credential_text(self._base_url.text()))
+        valid = bool(self._selected_models) and has_key and has_endpoint
         for button in self._models.findChildren(QPushButton, 'providerModelTest'):
-            button.setEnabled(valid and not (self._probe and self._probe.isRunning()))
+            button.setEnabled(valid and not probing)
+        if hasattr(self, '_test_button'):
+            self._test_button.setEnabled(not probing)
 
     def _queue_save(self, delay=0):
         if self._ready:
@@ -1561,12 +1610,23 @@ class ProviderEditor:
                 return
             self._autosave.start(delay)
 
+    def _commit_pending_model_input(self) -> bool:
+        """若模型输入框里有尚未点「＋ 添加模型」的文本，保存前自动并入模型目录。"""
+        pending = self._model.currentText().strip()
+        if not pending or pending in self._selected_models:
+            return True
+        before = len(self._selected_models)
+        self._add_model()
+        return len(self._selected_models) > before
+
     def save(self) -> bool:
         """把当前表单校验并发布。
 
-        弹窗的「保存」按钮走这里：即使这一轮什么都没改（没有 pending），
-        也要真正跑一次校验与落盘，而不是当成"没有变化"直接返回。
+        弹窗的「保存」按钮走这里：先自动收进输入框里还没点加号的模型，再真正跑
+        一次校验与落盘，而不是当成"没有变化"或提示"请至少添加一个模型"。
         """
+        if not self._commit_pending_model_input():
+            return False
         return self._accept()
 
     def flush_pending(self):
@@ -1576,7 +1636,7 @@ class ProviderEditor:
         return True
 
     def _validate_endpoint(self):
-        url = self._base_url.text().strip()
+        url = _clean_credential_text(self._base_url.text())
         if url and (urlsplit(url).scheme not in {'http', 'https'} or not urlsplit(url).hostname):
             raise ConfigError("API 地址需要以 http:// 或 https:// 开头。")
 
@@ -1614,6 +1674,20 @@ class ProviderEditor:
             index += 1
         return f"{base}-{index}"
 
+    def _unique_connection_id(self, base: str) -> str:
+        """为留空的自定义连接自动生成合法且不冲突的 Provider ID。"""
+        slug = re.sub(r"[^a-z0-9._-]+", "-", str(base or "").lower()).strip("._-")
+        if not slug or not slug[0].isalpha():
+            slug = "custom" if not slug else f"p-{slug}"
+        others = [item for item in self.existing if item not in self.entries]
+        taken = {(item.connection_id or item.name) for item in others}
+        if slug not in taken:
+            return slug
+        index = 2
+        while f"{slug}-{index}" in taken:
+            index += 1
+        return f"{slug}-{index}"
+
     def _collect_model(self) -> ProviderConfig:
         """把表单读成一个 :class:`ProviderConfig`（尚未落盘）。
 
@@ -1632,7 +1706,7 @@ class ProviderEditor:
             # 中文引号、全角空格、换行几乎都来自"从聊天窗口里复制"：这类 Key 发出去
             # 只会得到 401，报错却指向"密钥无效"。在这里拦掉，省一轮排查。
             raise ConfigError("API 密钥只能包含可见 ASCII 字符，请检查是否混入了空格、换行或全角符号。")
-        base_url = self._base_url.text().strip() or None
+        base_url = _clean_credential_text(self._base_url.text()) or None
         if not base_url and resolve_provider(self._preset_key) is None:
             raise ConfigError("自定义接入需要填写接口地址")
         if base_url and not self._use_custom_protocol():
@@ -1691,8 +1765,17 @@ class ProviderEditor:
         # 否则"编辑连接"会把连接里所有模型抹成同一个值。
         advanced = self._advanced_values() if self._advanced_changed() else None
         preset = resolve_provider(self._preset_key)
-        connection_id = self._id.text().strip() if not preset else (
-            (self.editing.connection_id or self.editing.name) if self.editing else self._unique_name(preset.key))
+        raw_custom_id = self._id.text().strip()
+        if preset:
+            connection_id = (
+                (self.editing.connection_id or self.editing.name) if self.editing
+                else self._unique_name(preset.key)
+            )
+        elif raw_custom_id:
+            connection_id = raw_custom_id
+        else:
+            host = urlsplit(config.base_url or "").hostname or ""
+            connection_id = self._unique_connection_id(host or self._display_name.text().strip() or "custom")
         legacy_id = self.editing and connection_id == (self.editing.connection_id or self.editing.name)
         if not legacy_id and not re.fullmatch(r'[a-z][a-z0-9._-]*', connection_id):
             raise ConfigError("Provider ID 需以小写字母开头，只能包含字母、数字、点、连字符和下划线。")
@@ -1774,14 +1857,14 @@ class ProviderEditor:
             if not key and self._api_key_required():
                 raise ConfigError("请先填写 API 密钥。")
             # 与保存走同一套归一化：目录请求的基址错了，用户会以为"这个端点没有模型目录"。
-            endpoint = self._base_url.text().strip() or None
+            endpoint = _clean_credential_text(self._base_url.text()) or None
             if endpoint and not self._use_custom_protocol():
                 endpoint = normalize_base_url(endpoint, protocol=self._current_protocol()) or None
             cfg = ProviderConfig('catalog', self._current_protocol(), key or 'local', '', endpoint,
                                  headers=dict(self.editing.headers) if self.editing else {})
             cfg = self._request_config(cfg)
-        except (ConfigError, ValueError):
-            self._catalog_hint.setText("请先填写有效的 API 地址与密钥，环境变量引用需已设置。")
+        except (ConfigError, ValueError) as exc:
+            self._catalog_hint.setText(str(exc) or "请先填写有效的 API 地址与密钥，环境变量引用需已设置。")
             return
         signature = (self._preset_key, self._api_key.text(), self._base_url.text(), self._protocol.currentData())
         job = CatalogThread(cfg, QApplication.instance())
@@ -2056,6 +2139,8 @@ class ProviderEditorPanel(QFrame):
 
     def _save_clicked(self):
         editor = self.editor
+        if not editor._commit_pending_model_input():
+            return
         if not editor._selected_models and editor.editing is None:
             editor._status.setText("请先选择提供商并至少添加一个模型。")
             return

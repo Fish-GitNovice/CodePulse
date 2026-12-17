@@ -62,7 +62,6 @@ def test_intermediate_failure_stays_collapsed_and_can_be_inspected_after_recover
     assert '退出码' not in failed.toggle.text()
     assert row.activity._outcome == '已完成'
     row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
     failed.toggle.click()
     app.processEvents()
     assert failed.toggle.isChecked() and not failed.details.isHidden()
@@ -81,7 +80,6 @@ def test_failure_reason_survives_lazy_history_replay_and_refolding(row, app):
     row.activity.finish(elapsed_seconds=8)
     assert row.activity._deferred_stream is row.stream and not row.activity._records
     row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
     app.processEvents()
     record = row.activity.records['saved-error']
     assert record.isVisible() and reason in record.toggle.text()
@@ -98,13 +96,12 @@ def test_visible_activity_labels_do_not_repeat_as_hover_tips(row, app):
     activity = row.activity
     activity.finish(elapsed_seconds=5)
     activity.summary_toggle.click()
-    activity.activities_toggle.click()
     app.processEvents()
     thought = next(iter(activity._thought_rows.values()))
-    tool_left = activity.records['read'].mapTo(row, QPoint()).x()
-    for disclosure in (thought.toggle, activity.activities_toggle):
-        assert disclosure.mapTo(row, QPoint(disclosure._text_left(), 0)).x() == tool_left
-    for button in (activity.summary_toggle, activity.activities_toggle,
+    tool_text_left = activity.records['read'].toggle.mapTo(row, QPoint()).x()
+    assert activity.activities_toggle.isHidden()
+    assert thought.toggle.mapTo(row, QPoint(thought.toggle._text_left(), 0)).x() == tool_text_left
+    for button in (activity.summary_toggle,
                    thought.toggle, activity.records['read'].toggle):
         assert not button.toolTip()
         assert button.accessibleName() or button.accessibleDescription() or button.text()
@@ -141,19 +138,15 @@ def test_weather_defaults_to_group_summary_and_only_opens_raw_data_on_own_click(
     assert not activity.activities_toggle.isVisible()
     activity.summary_toggle.click()
     assert row.body.isVisible() and row.footer_slot.isVisible()
-    assert activity.activities_toggle.isVisible()
+    assert activity.activities_toggle.isHidden()
     assert activity.activities_toggle.text() == '查询了天气'
-    assert activity.process_content.isHidden()
-    activity.activities_toggle.click()
+    assert activity.process_content.isVisible()
     record = activity.records['weather']
     assert record.isVisible() and not record.details.isVisible()
     # 动作与参数分两段画（不再用「·」拼成一句），但两者都留在这一行上。
     assert record.toggle.verb == '已查询天气' and record.toggle.arguments == '玉林'
     record.toggle.click()
     assert record.details.isVisible() and '"province": "广西"' in record.content.toPlainText()
-    activity.activities_toggle.click()
-    activity.activities_toggle.click()
-    assert record.details.isVisible()
     activity.summary_toggle.click()
     assert activity.isHidden() and row.body.isVisible()
     activity.summary_toggle.click()
@@ -174,7 +167,6 @@ def test_thought_deltas_stay_with_their_own_block_between_tools(row, app):
     activity = row.activity
     activity.finish(elapsed_seconds=8)
     activity.summary_toggle.click()
-    activity.activities_toggle.click()
     app.processEvents()
     widgets = [activity.tools.itemAt(i).widget() for i in range(activity.tools.count())]
     first, second = activity._thought_rows.values()
@@ -277,7 +269,6 @@ def test_process_paragraphs_separate_tool_groups_without_bold(row, app):
     activity = row.activity
     activity.finish(elapsed_seconds=5)
     activity.summary_toggle.click()
-    activity.activities_toggle.click()
     app.processEvents()
     first, second = (run['browser'] for run in activity._runs)
     top = lambda widget: widget.mapTo(activity.process_content, QPoint()).y()
@@ -321,7 +312,6 @@ def test_late_result_does_not_open_a_closed_group_or_its_details(row, ending):
     activity = row.activity
     activity.finish(elapsed_seconds=5, **ending)
     if activity._history_expanded:
-        activity.set_activities_expanded(False)
         activity.summary_toggle.click()
     else:
         activity.summary_toggle.click()
@@ -338,7 +328,7 @@ def test_late_result_does_not_open_a_closed_group_or_its_details(row, ending):
     row.stream.flush()
     assert activity.isHidden() and activity.summary_toggle.isVisible()
     activity.summary_toggle.click()
-    assert activity.activities_toggle.isVisible() and activity.process_content.isHidden()
+    assert activity.activities_toggle.isHidden() and activity.process_content.isVisible()
 
 
 def test_summary_uses_actual_operations_deduplicates_and_keeps_unknown_tools(row):
@@ -408,7 +398,6 @@ def test_completed_long_thought_stays_bounded_with_internal_scroll(row, app):
     activity = row.activity
     activity.finish(elapsed_seconds=20)
     activity.summary_toggle.click()
-    activity.activities_toggle.click()
     thought = next(iter(activity._thought_rows.values()))
     assert isinstance(thought, ActivityThought) and thought.browser is None
     thought.toggle.click()
@@ -460,7 +449,6 @@ def test_reasoning_closes_at_its_end_before_the_turn_finishes(row, boundary):
     # A later result/final event must not undo an explicit history expansion.
     row.activity.finish(elapsed_seconds=3)
     row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
     assert thought.toggle.isChecked() and thought.browser.isVisible()
 
 
@@ -473,7 +461,6 @@ def test_finishing_without_tools_also_closes_active_reasoning(row, ending):
     assert thought.browser.isVisible()
     row.activity.finish(elapsed_seconds=3, **ending)
     row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
     assert thought.completed and thought.browser.isHidden()
     assert not thought.toggle.isChecked()
 
@@ -547,24 +534,12 @@ def test_read_only_failures_fold_into_one_counted_line(row, app):
     activity.finish(elapsed_seconds=30)
     app.processEvents()
 
-    # 摘要：只报真的做到了的，再把折起来的收成一句计数。
+    # 摘要：只报真的做到了的，内部文本记录仍保留计数；界面上不再额外挂出「另有 N 项未成功」。
     assert activity.activities_toggle.text() == '搜索了网页，另有 3 个网页未读取'
-    # 行：三条都不占位，聚合行在过程区末尾。
+    # 行：三条都不占位，过程区末尾也不再展示聚合行，原始数据仍保留在 records 供内部查证。
     assert all(activity.records[f'fetch{index}'].isHidden() for index in range(3))
-    assert activity._aggregate_row is not None and not activity._aggregate_row.isHidden()
-    assert activity._aggregate_row.text() == '另有 3 个网页未读取'
-
-    # 点开那一行才露出原始记录（原始原因仍可查证），再点收起。
-    activity.summary_toggle.click()
-    activity.activities_toggle.click()
-    app.processEvents()
-    activity._aggregate_row.click()
-    app.processEvents()
-    assert not activity.records['fetch0'].isHidden()
+    assert activity._aggregate_row is None or activity._aggregate_row.isHidden()
     assert '目标解析到 198.18.0.187' in activity.records['fetch0'].output
-    activity._aggregate_row.click()
-    app.processEvents()
-    assert activity.records['fetch0'].isHidden()
 
 
 def test_a_failed_write_keeps_its_own_row_and_the_entry(row, app):
@@ -676,6 +651,62 @@ def test_discovery_timeout_folds_into_aggregate_row(row, app):
     assert activity.activities_toggle.text() == '已读取文件，另有 1 项未成功'
 
 
+def test_search_irrelevant_stays_hidden_while_streaming_and_folds_cleanly_on_finish(row, app):
+    """流式检索未命中时既不弹红色执行失败，也不在中途露出折叠提示；收尾后才归入可展开计数。"""
+    row.add_activity(time.monotonic())
+    row.stream.tool(
+        ToolEvent(
+            's1', 'web_search', {'query': 'GPT-6.3Aatra 是什么'}, ToolPhase.END,
+            Result('{"status":"insufficient_evidence","message":"已完成有限检索，但未获得满足核心名称与内容相关性要求的资料。"}',
+                   True, 'search_irrelevant'),
+            'failed',
+        ),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent(
+            's2', 'web_search', {'query': '"GPT-6.3" Aatra model'}, ToolPhase.END,
+            Result('{"status":"insufficient_evidence","message":"已完成有限检索，但未获得满足核心名称与内容相关性要求的资料。"}',
+                   True, 'search_empty'),
+            'failed',
+        ),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent('s3', 'web_search', {'query': 'OpenAI GPT-6 官方'}, ToolPhase.END, Result('{"results": []}')),
+        immediate=True,
+    )
+    activity = row.activity
+    app.processEvents()
+
+    # 流式执行中：未命中的检索行均隐藏，仅保留有效检索。
+    assert activity.records['s1']._aggregated and activity.records['s1'].isHidden()
+    assert activity.records['s2']._aggregated and activity.records['s2'].isHidden()
+    assert not activity.records['s3'].isHidden()
+    assert activity._aggregate_row is None or activity._aggregate_row.isHidden()
+
+    # 真错误（有副作用的写操作失败）在流式执行中仍立即显示。
+    row.stream.tool(
+        ToolEvent('w1', 'write', {'path': 'out.md'}, ToolPhase.END,
+                  Result('权限不足', True, 'permission_denied'), 'failed'),
+        immediate=True,
+    )
+    app.processEvents()
+    assert not activity.records['w1']._aggregated and not activity.records['w1'].isHidden()
+
+    # 回合收尾后：只读未命中不再在末尾挂出「另有 N 项未成功」，真实写操作失败仍保持可见。
+    activity.finish(elapsed_seconds=12)
+    app.processEvents()
+    assert activity._aggregate_row is None or activity._aggregate_row.isHidden()
+    activity.summary_toggle.click()
+    app.processEvents()
+    assert activity.records['s1'].isHidden() and activity.records['s2'].isHidden()
+    assert activity.records['w1'].isVisible()
+    assert activity.records['s1'].toggle.verb == '未完成 · 搜索网页 · 未命中相关资料'
+    assert activity.records['s2'].toggle.verb == '未完成 · 搜索网页 · 暂无匹配结果'
+
+
+
 def test_read_row_shortens_absolute_path_and_shows_scope(row, app):
     """绝对路径的 read 行只显示文件名与范围，完整路径留在悬停提示。"""
     full_path = r'C:\Users\admin\.codepulse\users\0db0f9\chats\island-house.html'
@@ -769,9 +800,7 @@ def test_consecutive_same_file_reads_group_and_expand_cleanly(row, app):
         )
     row.activity.finish(elapsed_seconds=3)
     row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
     app.processEvents()
-
     # b1 失败折进末尾计数后，相邻的 b0/c0/c1 合并为一组（b0 为组头）。
     assert set(activity._read_groups) == {'a0', 'b0'}
     group2 = activity._read_groups['b0']
@@ -790,3 +819,79 @@ def test_consecutive_same_file_reads_group_and_expand_cleanly(row, app):
     activity.records['a0'].toggle.click()
     app.processEvents()
     assert not activity.records['a0'].details.isHidden()
+
+
+def test_codex_style_explore_group_folds_mixed_readonly_steps_without_swallowing_edits(row, app):
+    """连续 3 次及以上混合只读探索折叠成「已探索」行，但不吞掉编辑或失败记录。"""
+    from codepulse.desktop.chat.desktop_activity import ExploreGroupRow
+
+    row.add_activity(time.monotonic())
+    row.stream.tool(
+        ToolEvent('s1', 'search', {'path': r'C:\Users\admin\Desktop\CodePulse\src\codepulse\ui_test.py', 'pattern': 'three'},
+                  ToolPhase.END, Result('found')),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent('r1', 'read', {'path': 'index.html', 'offset': 1, 'limit': 80}, ToolPhase.END, Result('html')),
+        immediate=True,
+    )
+    row.stream.tool(
+        ToolEvent('f1', 'find', {'path': 'src/codepulse', 'pattern': '*.py'}, ToolPhase.START),
+        immediate=True,
+    )
+    activity = row.activity
+    assert len(activity._explore_groups) == 1
+    group = activity._explore_groups['s1']
+    assert isinstance(group, ExploreGroupRow)
+    assert group.toggle.verb == '正在探索'
+    assert '1 个文件' in group.toggle.arguments and '1 次搜索' in group.toggle.arguments and '1 次查找' in group.toggle.arguments
+    assert all(activity.records[k].isHidden() for k in ('s1', 'r1', 'f1'))
+
+    row.stream.tool(
+        ToolEvent('f1', 'find', {'path': 'src/codepulse', 'pattern': '*.py'}, ToolPhase.END, Result('a.py')),
+        immediate=True,
+    )
+    assert group.toggle.verb == '已探索'
+
+    # 紧随其后的编辑操作必须独立保持可见，方便用户及时核对改动。
+    row.stream.tool(
+        ToolEvent('ed1', 'edit', {'path': 'index.html', 'old_string': 'a', 'new_string': 'b'},
+                  ToolPhase.END, Result('ok')),
+        immediate=True,
+    )
+    assert not activity.records['ed1'].isHidden()
+
+    # 展开探索组后子行缩进可见，且收起后重新隐藏。
+    group.toggle.click()
+    app.processEvents()
+    assert all(not activity.records[k].isHidden() for k in ('s1', 'r1', 'f1'))
+    assert all(activity.records[k].layout().contentsMargins().left() == 20 for k in ('s1', 'r1', 'f1'))
+    group.toggle.click()
+    app.processEvents()
+    assert all(activity.records[k].isHidden() for k in ('s1', 'r1', 'f1'))
+
+
+def test_completed_thought_shows_codex_summary_preview_when_collapsed(row, app):
+    """思考块收起后在标题右侧给出首句摘要预览，展开时隐藏以避免与正文重复。"""
+    row.add_activity(time.monotonic())
+    row.stream.feed([{'t': 'thought.delta', 'itemId': 'sum', 'text': '**检查页面与依赖**\n\n先核对 index.html 结构。'}])
+    row.stream.flush()
+    thought = row.activity._thought_rows['sum']
+    # 流式展开期间不重复显示预览。
+    assert thought.toggle.text() == '思考过程'
+    assert thought.toggle.preview == ''
+    assert thought.toggle.trailing == ''
+
+    tool(row, 'after-thought', 'run', {'command': 'git status'})
+    assert thought.completed and not thought.toggle.isChecked()
+    assert thought.toggle.text() == '深度思考'
+    assert thought.toggle.preview == '检查页面与依赖'
+    assert thought.toggle.trailing == ''
+
+    thought.toggle.click()
+    app.processEvents()
+    assert thought.toggle.isChecked()
+    assert thought.toggle.preview == ''
+    thought.toggle.click()
+    app.processEvents()
+    assert thought.toggle.preview == '检查页面与依赖'

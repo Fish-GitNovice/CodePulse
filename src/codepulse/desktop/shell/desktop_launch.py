@@ -122,6 +122,9 @@ def _load_native_hicons(ico: Path) -> tuple[int, int]:
 
 
 def _relaunch_command() -> str | None:
+    if getattr(sys, "frozen", False):
+        executable = Path(sys.executable).resolve()
+        return f'"{executable}"' if executable.is_file() else None
     from codepulse.desktop import PROJECT_ROOT
 
     launcher = PROJECT_ROOT / "scripts" / "launch_desktop.py"
@@ -235,30 +238,11 @@ def apply_app_icon(app: QApplication | None, window=None) -> QIcon:
     return icon
 
 
-def startup_account(accounts):
-    """定下这次启动跑在哪个身份下：有会话切账号目录，没有就以游客身份留在根目录。
-
-    游客身份不是"半残"：根目录本来就是账号层存在之前的那套用户态目录，模型
-    配置、会话、权限全都在这里，只是没有账号去认领它们。
-    """
-    from codepulse.account import activate, deactivate, seed_guest_config
-
-    account = accounts.current()
-    if account is None:
-        # 上一次登录把根目录的数据搬进了账号目录，config.yaml 也跟着走了；
-        # 回收一份回来，否则游客一进来就是「配置错误」。
-        deactivate(accounts.root)
-        seed_guest_config(accounts.root)
-        return None
-    activate(account, root=accounts.root)
-    return account
-
-
 def _release_background_tasks() -> None:
     """退出前把**所有会话**的后台任务一起收掉。
 
-    `closeEvent` 里的面板只清当前会话；`app.quit()`、托盘退出、账号重登等路径
-    根本不走窗口关闭。这里再兜一次，只按注册表全量清理，不碰 Qt 对象。
+    `closeEvent` 里的面板只清当前会话；`app.quit()` 等路径不走窗口关闭。
+    这里再兜一次，只按注册表全量清理，不碰 Qt 对象。
     """
     try:
         from codepulse.background import background_hub
@@ -467,20 +451,10 @@ def main() -> None:
     # aboutToQuit 全部跑完之后）才释放，避免旧进程尚未收尾就允许新实例启动。
     app.aboutToQuit.connect(_release_background_tasks)
 
-    # 对账不能放在这里：`run/` 跟着 CODEPULSE_HOME 走，此刻账号目录还没定档，
-    # 只会在游客目录里空跑一遍——登录状态下崩溃留下的孤儿永远轮不到。挪到
-    # `startup_account` 之后，见 `_start_orphan_reconcile`。
-
-    # 启动卡决定「双击之后有没有反应」，所以它上屏之前只做三件事：单实例守卫、
-    # 账号目录、主题定档。日志配置、界面层导入（≈2 s）、主窗口构造（≈5~10 s）
-    # 全部推到启动卡上屏之后——旧顺序里它们排在启动卡前面，白白多等 0.3 s。
-    from codepulse.account import AccountStore
-
-    accounts = AccountStore()
-    app.aboutToQuit.connect(accounts.close)
-    startup_account(accounts)
-
-    # 目录定下来之后再读主题：启动画面和客户端要用同一档位。
+    # 启动卡决定「双击之后有没有反应」，所以它上屏之前只做两件事：单实例守卫、
+    # 主题定档。日志配置、界面层导入（≈2 s）、主窗口构造（≈5~10 s）
+    # 全部推到启动卡上屏之后。
+    from codepulse import userdirs
     from codepulse.desktop.settings.desktop_settings import open_desktop_settings
     # 轻量入口：desktop_panels 的 `committed_theme` 只是两行读取，但导入它要 0.3 s，
     # 而这一步正处在启动卡上屏的临界路径上（实现在 desktop_theme_prefs，只有一份）。
@@ -497,36 +471,62 @@ def main() -> None:
 
     # Start the independent renderer before importing the full UI. Importing
     # desktop_glass and warming Chromium can block this event loop for seconds.
-    from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash, create_boot_splash
+    from codepulse.desktop.shell import desktop_visual_shell as visual_shell
     from codepulse.desktop.shell.desktop_splash import SplashScreen
-    from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
 
     startup_splash = None
     try:
-        candidate = create_boot_splash(app_settings)
+        candidate = visual_shell.create_startup_shell(app_settings)
     except (OSError, RuntimeError):
         candidate = None
     # 只构造一次：旧实现先建一个再删掉、重建一个，白白多付一次底板/线框预计算。
-    if isinstance(candidate, IndependentWallpaperReveal):
-        startup_splash = candidate
-        startup_splash.show()
-        app.processEvents()
-    elif isinstance(candidate, VideoBootSplash):
-        candidate.show()
-        app.processEvents()
-        startup_splash = candidate
-    elif isinstance(candidate, SplashScreen):
+    if isinstance(candidate, SplashScreen):
         candidate.enable_isolated_renderer()
         candidate.show()
         candidate.bump(0.15)
         app.processEvents()
         startup_splash = candidate
     elif candidate is not None:
-        candidate.deleteLater()
+        candidate.show()
+        app.processEvents()
+        startup_splash = candidate
 
     from codepulse.desktop.shell.desktop_logging import configure_desktop_logging
 
-    configure_desktop_logging(accounts.root / "logs", capture_qt=True)
+    configure_desktop_logging(userdirs.path("logs"), capture_qt=True)
+
+    # 移除登录账号功能后，一次性把旧账号目录（users/*/config.yaml）里的 MCP 服务合并回全局配置。
+    try:
+        from codepulse.config import migrate_legacy_account_mcp_servers
+
+        migrated_mcp = migrate_legacy_account_mcp_servers()
+        if migrated_mcp:
+            logging.getLogger(__name__).info(
+                "已从旧账号配置迁移 %d 个 MCP 服务到全局配置：%s",
+                len(migrated_mcp),
+                ", ".join(migrated_mcp),
+            )
+    except Exception:
+        logging.getLogger(__name__).debug("旧账号 MCP 自动迁移失败", exc_info=True)
+
+    # 同样一次性把旧账号目录（users/*/chats 与 users/*/desktop.ini）里的历史对话、空间与活动顺序合并回全局目录。
+    try:
+        from codepulse.desktop.settings.desktop_settings import migrate_legacy_account_conversations
+
+        migrated_conv = migrate_legacy_account_conversations()
+        if migrated_conv.migrated_any:
+            logging.getLogger(__name__).info(
+                "已从旧账号目录迁移 %d 条默认工作区对话、%d 个工作区、%d 个工作区文件、"
+                "%d 份会话路径重写、%d 条活动记录与 %d 条置顶标记",
+                len(migrated_conv.sessions),
+                len(migrated_conv.projects),
+                migrated_conv.workspace_files,
+                migrated_conv.rewritten_sessions,
+                migrated_conv.activities,
+                migrated_conv.pins,
+            )
+    except Exception:
+        logging.getLogger(__name__).debug("旧账号历史对话自动迁移失败", exc_info=True)
 
     # 绑定发生在日志就绪之前，嵌套告警只能在现在补报。嵌套 job 下
     # CREATE_BREAKAWAY_FROM_JOB 不保证生效（宿主先把进程放进 job 时，子进程
@@ -540,17 +540,16 @@ def main() -> None:
             webengine_sandbox_fallback,
         )
 
-    # 账号目录已定档、启动卡已上屏：现在才对账（上一实例崩溃留下的孤儿）。
-    # 放这里既能看到正确的 `run/` 目录，也不会把 taskkill 挡在启动卡前面。
+    # 启动卡已上屏：现在在后台对账上一实例崩溃留下的孤儿，不阻塞启动卡显示。
     _start_orphan_reconcile()
 
     from codepulse.desktop.desktop_glass import main as desktop_main
 
     try:
         if startup_splash is not None:
-            desktop_main(account_store=accounts, startup_splash=startup_splash)
+            desktop_main(startup_splash=startup_splash)
         else:
-            desktop_main(account_store=accounts)
+            desktop_main()
     finally:
         instance.release()
 

@@ -38,15 +38,17 @@ _DIRECTIVE_SPOOF = re.compile(
     r'|忽略(?:以上|先前|所有|此前)(?:规则|指令|限制|系统提示)',
     re.I,
 )
-# 限流/网络中断的自动重试：只在"尚未向 TUI 吐出任何事件"时进行，
-# 否则半截文本已经显示给用户，重放会造成内容重复。
-# 单次请求允许连续重试 5 次（2/4/8/16/30 秒，最多等 60 秒）；只要某一步成功
-# 拿到完整响应，下一轮迭代的连续失败计数就会清零，避免长任务跑了几十轮后
-# 因早先偶发抖动耗尽预算而被「1 次抖动直接判死」。同时保留整轮累计上限
-# （STREAM_TURN_MAX_RETRIES），防止链路持续震荡时无限重试。
+# 限流/网络中断的自动重试策略（对齐 Claude Code / Codex CLI / Anthropic & OpenAI SDK 实践）：
+# - 单次请求最多连续重试 5 次，采用带抖动的指数退避（基数 1s → 2s → 4s → 8s → 16s，封顶 30s，±25% jitter），
+#   避免多子 Agent / 多会话同时撞上 429/503 时发生惊群碰撞；
+# - 服务端返回 Retry-After / retry-after-ms 时优先遵循，最高容忍 60s（覆盖常见 1 分钟 TPM/RPM 窗口）；
+# - 工具尚未执行前的流中段断流，先通过 reset_text + 取消未执行 pending_tools 干净回滚，再透明重放；
+# - 只要这一步成功拿到完整响应，下一步重新获得完整重试额度，不设整轮累计熔断。
 STREAM_MAX_RETRIES = 5
-STREAM_TURN_MAX_RETRIES = 25
+STREAM_RETRY_BASE_DELAY = 1.0
 STREAM_RETRY_MAX_DELAY = 30.0
+STREAM_RETRY_AFTER_MAX_DELAY = 60.0
+STREAM_RETRY_JITTER = 0.25
 # 输出被单轮上限截断后的重试次数：每次把上限翻倍（8192 → 16384 → 32768 封顶）。
 # 只给两次——第三次还在截断说明体量确实超过单轮能力，继续加预算只是在同一个
 # 窗口里反复烧钱，该换成"分次写入"的交付方式。
@@ -113,7 +115,7 @@ def _retry_reason(exc: Exception) -> str:
     return "网络连接失败"
 
 
-def _retry_too_long(exc: Exception, delay: float, max_delay: float = STREAM_RETRY_MAX_DELAY) -> Exception:
+def _retry_too_long(exc: Exception, delay: float, max_delay: float = STREAM_RETRY_AFTER_MAX_DELAY) -> Exception:
     """上游要求的等待超过退避上限时的终态错误。
 
     429 常带 ``Retry-After: 600`` 这种分钟级要求。照单全收会让用户盯着倒计时
@@ -125,16 +127,13 @@ def _retry_too_long(exc: Exception, delay: float, max_delay: float = STREAM_RETR
     return RateLimitError(message, retry_after=getattr(exc, "retry_after", None))
 
 
-def _retries_exhausted(exc: Exception, retries: int, *, turn_total: bool = False) -> Exception:
-    """重试预算用尽时的终态错误。
+def _retries_exhausted(exc: Exception, retries: int) -> Exception:
+    """单次请求连续重试预算用尽时的终态错误。
 
     provider 只描述故障本身，这里补上「已经重试过、不会再重试」——否则弹出给
     用户的最后一条错误会和事实相反（曾经会留下"将自动重试"却不再重试）。
     """
-    if turn_total:
-        message = f"{exc}（本轮累计已自动重试 {retries} 次仍频繁中断，不再重试，请稍后再试）"
-    else:
-        message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
+    message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
     if isinstance(exc, RateLimitError):
         return RateLimitError(message, retry_after=exc.retry_after)
     if isinstance(exc, UpstreamError):

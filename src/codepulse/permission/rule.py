@@ -105,7 +105,7 @@ def secret_file_name(value: str) -> str | None:
     挡不住 grep 逐文件读内容，只能靠枚举端把凭据文件排除出候选。
     """
     name, parent = _file_name(value)
-    if name == "config.yaml" and parent == ".codepulse":
+    if name == ".codepulse.yaml" or (name == "config.yaml" and parent == ".codepulse"):
         return "项目配置可能含明文密钥"
     if (name == "credentials" and parent == ".aws") or (name == "config.json" and parent == ".docker"):
         return "凭据存储文件（可能含访问令牌或明文口令）"

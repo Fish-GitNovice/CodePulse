@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from codepulse.desktop.settings.desktop_model_icons import model_icon_name
 from codepulse.desktop.theme import desktop_theme as theme
@@ -45,18 +46,19 @@ from codepulse.provider_catalog import model_selector_labels
 from codepulse.reasoning import effective_reasoning_level, reasoning_options, reasoning_title
 
 
-ROW_RADIUS = 6.5
-ROW_HOVER_INSET_X = 3.0
-ROW_HOVER_INSET_Y = 2.5
+ROW_RADIUS = 7.0
+ROW_HOVER_INSET_X = 2.0
+ROW_HOVER_INSET_Y = 1.5
 ROW_LOGO = FLAT_SELECTOR_ICON
-ROW_LOGO_GAP = 8
+ROW_LOGO_GAP = 7
 ROW_SUFFIX_GAP = 6
-ROW_RIGHT_RESERVE = 28
+ROW_RIGHT_RESERVE = 26
 SUBMENU_GAP = 3
 SUBMENU_HOVER_CLOSE_MS = 120
-LIST_MAX_HEIGHT = 270
+LIST_MAX_HEIGHT = 248
 HEADING_HEIGHT = 18
 FONT_SIZE = 12.5
+SUBMENU_ROW_HEIGHT = 26
 
 
 def _draw_checkmark(painter, x: float, y: float, color) -> None:
@@ -435,6 +437,7 @@ class _ModelCascadeGuard(QObject):
         self.root = root
         self._installed = False
         self._pressed_index = None
+        self._forwarding_wheel = False
         self._last_pointer_pos: QPoint | None = None
         self._close_timer = QTimer(self)
         self._close_timer.setSingleShot(True)
@@ -470,8 +473,11 @@ class _ModelCascadeGuard(QObject):
         self._close_timer.stop()
 
     def _on_close_timeout(self) -> None:
+        if not isValid(self.root):
+            self.detach()
+            return
         submenu = self.root.submenu
-        if submenu is None or not self.root.isVisible() or submenu.keyboard_focus:
+        if submenu is None or not isValid(submenu) or not self.root.isVisible() or submenu.keyboard_focus:
             return
         pos = self._last_pointer_pos
         if pos is not None:
@@ -487,14 +493,47 @@ class _ModelCascadeGuard(QObject):
         self.root.close_submenu(silent=True)
 
     def eventFilter(self, watched, event):
+        if not isValid(self.root):
+            self.detach()
+            return False
         submenu = self.root.submenu
-        if submenu is None or not self.root.isVisible():
+        if submenu is None or not isValid(submenu) or not self.root.isVisible():
             self._close_timer.stop()
             self._pressed_index = None
             return False
         if QApplication.activePopupWidget() is not submenu:
             return False
         etype = event.type()
+        if etype == QEvent.Type.Wheel:
+            if self._forwarding_wheel:
+                return False
+            global_pos = event.globalPosition().toPoint()
+            if _card_global_rect(submenu).contains(global_pos):
+                return False
+            if _card_global_rect(self.root).contains(global_pos):
+                scroll = getattr(self.root.choice_page, "scroll", None)
+                bar = scroll.verticalScrollBar() if scroll is not None and isValid(scroll) else None
+                if bar is not None and bar.maximum() > bar.minimum():
+                    from PySide6.QtGui import QWheelEvent
+                    local_pos = QPointF(bar.mapFromGlobal(global_pos))
+                    forwarded = QWheelEvent(
+                        local_pos,
+                        event.globalPosition(),
+                        event.pixelDelta(),
+                        event.angleDelta(),
+                        event.buttons(),
+                        event.modifiers(),
+                        event.phase(),
+                        event.inverted(),
+                        event.source(),
+                    )
+                    # Call bar.wheelEvent directly: QApplication.sendEvent routes through
+                    # Qt's activePopupWidget grab and drops wheel events targeting other windows.
+                    bar.wheelEvent(forwarded)
+                    self.root.handle_cascade_hover(global_pos)
+                    event.accept()
+                    return True
+            return False
         if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
             global_pos = event.globalPosition().toPoint()
             if _card_global_rect(submenu).contains(global_pos):
@@ -529,6 +568,26 @@ class _ModelCascadeGuard(QObject):
         if _card_global_rect(submenu).contains(global_pos):
             return False
         if _card_global_rect(self.root).contains(global_pos):
+            scroll = getattr(self.root.choice_page, "scroll", None)
+            bar = scroll.verticalScrollBar() if scroll is not None and isValid(scroll) else None
+            if (etype == QEvent.Type.MouseButtonPress
+                    and bar is not None and bar.isVisible()
+                    and QRect(bar.mapToGlobal(QPoint(0, 0)), bar.size()).contains(global_pos)):
+                from PySide6.QtGui import QMouseEvent
+                self._pressed_index = None
+                self.root.close_submenu(silent=True)
+                local_pos = QPointF(bar.mapFromGlobal(global_pos))
+                forwarded = QMouseEvent(
+                    etype,
+                    local_pos,
+                    event.globalPosition(),
+                    event.button(),
+                    event.buttons(),
+                    event.modifiers(),
+                )
+                QApplication.sendEvent(bar, forwarded)
+                event.accept()
+                return True
             if etype == QEvent.Type.MouseButtonRelease:
                 idx, self._pressed_index = self._pressed_index, None
                 if idx is not None and self.root.row_index_at(global_pos) == idx:
@@ -559,7 +618,7 @@ class ReasoningOptionRow(QPushButton):
         self.hovered = False
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.label_font = ui_font(FONT_SIZE, 500 if checked else 400, tracking=0)
-        set_ui_height(self, POPUP_ROW_HEIGHT)
+        set_ui_height(self, SUBMENU_ROW_HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -621,9 +680,9 @@ class ReasoningOptionRow(QPushButton):
 class ReasoningSubmenuPopup(GlassPopup):
     """Side card showing reasoning levels for the hovered/focused model row."""
 
-    corner_radius = 14
-    MIN_WIDTH = 148
-    MAX_WIDTH = 220
+    corner_radius = 12
+    MIN_WIDTH = 124
+    MAX_WIDTH = 196
 
     def __init__(self, root: "ModelSettingsPopup", model_index: int, options: tuple[tuple[str, str], ...], active_key: str):
         super().__init__(root.selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -633,16 +692,17 @@ class ReasoningSubmenuPopup(GlassPopup):
         self.keyboard_focus = False
         self._closing_silently = False
         self._back_to_parent = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
 
         layout = QVBoxLayout(self)
-        pad = POPUP_MARGIN + 6
-        bottom_pad = POPUP_MARGIN + 2
+        pad = POPUP_MARGIN + 4
+        bottom_pad = POPUP_MARGIN + 4
         layout.setContentsMargins(pad, pad, pad, bottom_pad)
-        layout.setSpacing(2)
+        layout.setSpacing(1)
 
         heading = label("推理等级", "muted")
-        heading.setContentsMargins(11, 0, 0, 0)
+        heading.setContentsMargins(9, 0, 0, 0)
         theme.style_widget(heading, "color:@muted; font-size:11px; font-weight:400;")
         set_ui_height(heading, HEADING_HEIGHT)
         layout.addWidget(heading)
@@ -654,7 +714,7 @@ class ReasoningSubmenuPopup(GlassPopup):
             + [metrics.horizontalAdvance(title) for title, _key in options],
             default=0.0,
         )
-        width = int(max(ui_px(self.MIN_WIDTH), min(ui_px(self.MAX_WIDTH), 2 * pad + widest + 52)))
+        width = int(max(ui_px(self.MIN_WIDTH), min(ui_px(self.MAX_WIDTH), 2 * pad + widest + 46)))
         self.setFixedWidth(width)
 
         for index, (title, key) in enumerate(options):
@@ -667,28 +727,36 @@ class ReasoningSubmenuPopup(GlassPopup):
             pad
             + bottom_pad
             + ui_px(HEADING_HEIGHT)
-            + ui_px(POPUP_ROW_HEIGHT) * len(self.rows)
-            + 2 * max(0, items - 1)
+            + ui_px(SUBMENU_ROW_HEIGHT) * len(self.rows)
+            + 1 * max(0, items - 1)
         )
 
-    def set_hovered(self, index: int | None) -> None:
-        if index is not None:
-            self.keyboard_focus = False
+    def _set_hovered(self, index: int | None) -> None:
+        if index is not None and not (0 <= index < len(self.rows)):
+            index = None
         if self.hovered_index == index:
             return
         previous, self.hovered_index = self.hovered_index, index
         if previous is not None and 0 <= previous < len(self.rows):
             self.rows[previous].hovered = False
             self.rows[previous].update()
-        if index is not None and 0 <= index < len(self.rows):
+        if index is not None:
+            self.rows[index].hovered = True
             self.rows[index].update()
 
-    def handle_hover(self, global_pos: QPoint) -> None:
-        for index, row in enumerate(self.rows):
+    def row_index_at(self, global_pos: QPoint) -> int | None:
+        for i, row in enumerate(self.rows):
             if row.isVisible() and row.rect().contains(row.mapFromGlobal(global_pos)):
-                self.set_hovered(index)
-                return
-        self.set_hovered(None)
+                return i
+        return None
+
+    def set_hovered(self, index: int | None) -> None:
+        if index is not None:
+            self.keyboard_focus = False
+        self._set_hovered(index)
+
+    def handle_hover(self, global_pos: QPoint) -> None:
+        self.set_hovered(self.row_index_at(global_pos))
 
     def mouseMoveEvent(self, event):
         self.handle_hover(event.globalPosition().toPoint())
@@ -898,6 +966,7 @@ class _ModelChoiceList(QListView):
     def __init__(self, choices: "CompactModelChoices"):
         super().__init__(choices)
         self.choices = choices
+        self.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
 
     def mouseMoveEvent(self, event):
         idx = self.indexAt(event.position().toPoint())
@@ -938,7 +1007,8 @@ class CompactModelChoices(QWidget):
             view.setItemDelegate(_ModelChoiceDelegate(self, view))
             view.setFrameShape(QListView.Shape.NoFrame)
             view.setUniformItemSizes(True)
-            view.setMouseTracking(True)
+            from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
+            enable_item_view_hover(view)
             view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             view.setStyleSheet("QListView { background:transparent; border:0; padding:0; outline:none; }")
@@ -1089,12 +1159,12 @@ class CompactModelChoices(QWidget):
 class ModelSettingsPopup(GlassPopup):
     """Single model list popup with a cascading reasoning-effort side submenu."""
 
-    corner_radius = 14
-    MIN_CARD_WIDTH = 272
-    MAX_CARD_WIDTH = 368
+    corner_radius = 12
+    MIN_CARD_WIDTH = 236
+    MAX_CARD_WIDTH = 328
 
     def _compute_card_width(self) -> int:
-        pad = POPUP_MARGIN + 5
+        pad = POPUP_MARGIN + 4
         title_metrics = QFontMetricsF(ui_font(FONT_SIZE, 500, tracking=0))
         suffix_metrics = QFontMetricsF(ui_font(FONT_SIZE, 400, tracking=0))
         widest_row = 0.0
@@ -1120,21 +1190,21 @@ class ModelSettingsPopup(GlassPopup):
         self.keyboard_focus = False
         self._cascade_guard = _ModelCascadeGuard(self)
 
-        pad = POPUP_MARGIN + 5
+        pad = POPUP_MARGIN + 4
         self.setFixedWidth(self._compute_card_width())
         layout = QVBoxLayout(self)
         layout.setContentsMargins(pad, pad, pad, pad)
-        layout.setSpacing(2)
+        layout.setSpacing(1)
 
         heading = label("模型", "muted")
-        heading.setContentsMargins(11, 0, 0, 0)
+        heading.setContentsMargins(9, 0, 0, 0)
         theme.style_widget(heading, "color:@muted; font-size:11px; font-weight:400;")
         set_ui_height(heading, HEADING_HEIGHT)
         layout.addWidget(heading)
 
         self.choice_page = CompactModelChoices(self, selector, show_logo=True)
         layout.addWidget(self.choice_page)
-        self.setFixedHeight(2 * pad + ui_px(HEADING_HEIGHT) + 2 + self.choice_page.sizeHint().height())
+        self.setFixedHeight(2 * pad + ui_px(HEADING_HEIGHT) + 1 + self.choice_page.sizeHint().height())
 
     @property
     def rows(self) -> list[CompactModelChoiceRow]:
@@ -1143,21 +1213,10 @@ class ModelSettingsPopup(GlassPopup):
     def set_hovered(self, index: int | None) -> None:
         if index is not None:
             self.keyboard_focus = False
-        if self.hovered_index == index:
-            return
-        previous, self.hovered_index = self.hovered_index, index
-        if previous is not None and 0 <= previous < len(self.rows):
-            self.rows[previous].hovered = False
-            self.rows[previous].update()
-        if index is not None and 0 <= index < len(self.rows):
-            self.rows[index].update()
+        self._set_hovered(index)
 
     def handle_hover(self, global_pos: QPoint) -> None:
-        for index, row in enumerate(self.rows):
-            if row.isVisible() and row.rect().contains(row.mapFromGlobal(global_pos)):
-                self.set_hovered(index)
-                return
-        self.set_hovered(None)
+        self.set_hovered(self.row_index_at(global_pos))
 
     def mouseMoveEvent(self, event):
         self.handle_hover(event.globalPosition().toPoint())
@@ -1185,6 +1244,8 @@ class ModelSettingsPopup(GlassPopup):
         if self.hovered_index == index:
             return
         previous, self.hovered_index = self.hovered_index, index
+        if previous is not None and 0 <= previous < len(self.rows):
+            self.rows[previous].hovered = False
         self.choice_page.repaint_row(previous)
         self.choice_page.repaint_row(index)
 

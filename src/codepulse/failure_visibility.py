@@ -8,7 +8,8 @@ QUIET_FAILURE_CODES = frozenset({
     'nonzero_exit',
     'match_count', 'file_not_found', 'not_a_file', 'file_exists',
     'size_limit', 'binary_file', 'unsupported_image', 'invalid_image',
-    'read_error', 'document_read_error', 'search_error', 'invalid_regex',
+    'read_error', 'document_read_error', 'search_error', 'search_irrelevant',
+    'search_empty', 'invalid_regex',
     'web_fetch_error', 'network_error', 'network_timeout', 'weather_data_unavailable',
     'location_not_found', 'search_configuration',
     'image_generation_not_configured', 'image_generation_config_error',
@@ -52,13 +53,26 @@ def failure_presentation(tool_name: str, code: str, execution_status: str = '') 
     return 'aggregate' if failure_state(True, code, execution_status, tool_name=tool_name) == 'notice' else 'row'
 
 
+_READ_ONLY_TOOL_QUIET_CODES = {
+    'find': frozenset({'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded', 'invalid_arguments'}),
+    'search': frozenset({'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded', 'invalid_arguments'}),
+    'discover_tools': frozenset({'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded', 'invalid_arguments'}),
+    'web_search': frozenset({'timeout', 'search_irrelevant', 'search_empty', 'invalid_arguments'}),
+    'web_fetch': frozenset({'timeout', 'invalid_arguments'}),
+    'read': frozenset({
+        'is_a_directory', 'decode_error', 'unsupported_format',
+        'invalid_column', 'non_numeric_column', 'csv_parse_error', 'empty_table', 'invalid_arguments',
+    }),
+}
+
+
 def failure_state(is_error: bool, code: str, execution_status: str = '', *, tool_name: str = '') -> str:
     """Unresolved errors stay visible; uncertainty takes precedence over styling."""
     if not is_error:
         return 'end'
-    if canonical_tool_name(tool_name) in {'find', 'search', 'discover_tools'} and code in {
-            'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded'}:
-        return 'notice'  # Read-only discovery has no uncertain external mutation.
+    canonical = canonical_tool_name(tool_name)
+    if code in _READ_ONLY_TOOL_QUIET_CODES.get(canonical, ()):
+        return 'notice'  # Read-only trial has no uncertain external mutation.
     if execution_status == 'uncertain':
         return 'uncertain'
     if not is_visible_failure(code):
@@ -107,7 +121,7 @@ def recovered_tool_failures(attempts) -> set[str]:
         name = canonical_tool_name(attempt.name)
         if result.is_error:
             if (attempt.execution_status != 'failed'
-                    or failure_state(True, result.code, attempt.execution_status) != 'notice'):
+                    or failure_state(True, result.code, attempt.execution_status, tool_name=name) != 'notice'):
                 continue
         elif result.code != 'ok' or name not in pending:
             continue

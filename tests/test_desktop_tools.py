@@ -132,3 +132,39 @@ def test_every_tool_category_has_a_registered_functional_icon():
     assert desktop_tools.tool_icon('generate_video') == 'tool_video'
     assert desktop_tools.tool_icon('schedule') == 'clock'
     assert desktop_tools.tool_icon('mcp__unknown__action') == 'tool_plugin'
+
+
+def test_tool_row_summary_prefers_run_description_and_cleans_inline_scripts():
+    summary, hover = desktop_tools.tool_row_summary(
+        'run',
+        {'command': 'curl -s https://unpkg.com/three', 'description': '验证 Three.js 资源可达性'},
+    )
+    assert summary == '验证 Three.js 资源可达性'
+    assert hover == '$ curl -s https://unpkg.com/three'
+
+    py_cmd = 'python -c "from pathlib import Path; t=Path(\'index.html\').read_text(encoding=\'utf-8\'); print(len(t))"'
+    py_summary, py_hover = desktop_tools.tool_row_summary('run', {'command': py_cmd})
+    assert py_summary == '检查 index.html · python'
+    assert py_hover.startswith('$ python -c')
+
+    node_cmd = 'node -e "const fs=require(\'fs\'); const s=fs.readFileSync(\'three_test.js\',\'utf8\'); console.log(s.length)"'
+    node_summary, _ = desktop_tools.tool_row_summary('run', {'command': node_cmd})
+    assert node_summary == '检查 three_test.js · node'
+
+    curl_cmd = 'curl -s -o three_test.js -w "%{http_code}" --max-time 25 https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js'
+    curl_summary, _ = desktop_tools.tool_row_summary('run', {'command': curl_cmd})
+    assert curl_summary == '下载 three_test.js · cdn.jsdelivr.net'
+
+    search_summary, search_hover = desktop_tools.tool_row_summary(
+        'search',
+        {'path': r'C:\Users\admin\Desktop\CodePulse\src\codepulse\ui_test.py', 'pattern': 'three'},
+    )
+    assert search_summary == 'three · codepulse/ui_test.py'
+    assert search_hover == r'C:\Users\admin\Desktop\CodePulse\src\codepulse\ui_test.py'
+
+
+def test_failure_reason_cleans_schema_validation_noise():
+    raw = '参数 <arguments> 不符合工具 schema (additionalProperties) : Additional properties are not allowed'
+    assert desktop_tools.failure_reason(raw) == '参数格式有误'
+    missing = '参数 <arguments> 不符合工具 schema: \'path\' is a required property'
+    assert desktop_tools.failure_reason(missing) == '缺少必填参数'

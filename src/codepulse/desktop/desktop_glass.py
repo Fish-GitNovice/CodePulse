@@ -49,7 +49,7 @@ from codepulse.desktop.settings.desktop_appearance import AppearanceCoordinator,
 from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
-from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, load_user_fonts as load_user_fonts, text_font, ui_px
+from codepulse.desktop.theme.desktop_typography import load_user_fonts as load_user_fonts, text_font, ui_px
 from codepulse.desktop.theme.desktop_wallpaper import compose_background as compose_background
 from codepulse.desktop.theme.desktop_wallpaper_host import BACKGROUND_FADE_MS as BACKGROUND_FADE_MS
 from codepulse.desktop.shell.desktop_shell_frames import (
@@ -119,7 +119,6 @@ _ACTIVITY_EVENTS = frozenset({
     QEvent.Type.Resize,
 })
 _WINDOW_FILTER_EVENTS = _ACTIVITY_EVENTS | frozenset({QEvent.Type.WindowActivate})
-CHAT_FONT = FONT_FAMILY
 
 # 队员邮箱的轮询间隔，与终端版一致。
 TEAM_POLL_SECONDS = 0.5
@@ -133,10 +132,10 @@ from codepulse.desktop.desktop_glass_build import (
     CAPABILITY_TITLES as CAPABILITY_TITLES,
     CHAT_FONT as CHAT_FONT,
     COMPOSER_BOTTOM_MARGIN as COMPOSER_BOTTOM_MARGIN,
-    COMPOSER_CHAT_WIDTH_RATIO as COMPOSER_CHAT_WIDTH_RATIO,
     COMPOSER_COMPACT_SIDE_MARGIN as COMPOSER_COMPACT_SIDE_MARGIN,
     COMPOSER_EMPTY_WIDTH as COMPOSER_EMPTY_WIDTH,
     COMPOSER_PANEL_WIDTH as COMPOSER_PANEL_WIDTH,
+    COMPOSER_SIDE_MARGIN as COMPOSER_SIDE_MARGIN,
     COMPOSER_WIDTH as COMPOSER_WIDTH,
     EMPTY_COMPOSER_CENTER_RATIO as EMPTY_COMPOSER_CENTER_RATIO,
     _GlassBuildMixin,
@@ -193,10 +192,10 @@ class SilverDesktopApp(
     _turn_attachment_context = ""
     _settings_dialog = None
     _settings_builder = None
+    _settings_cache = None
+    _settings_finished_handler = None
     _automation_page = None
     _plugins_page = None
-    _browser_login = None
-    _login_switch_timer = None
     _theme_reveal = None
     _wallpaper_motion = None
     _compose_relayout = None
@@ -231,13 +230,11 @@ class SilverDesktopApp(
     session_runs = None
     project_backend = None
     memory_manager = None
-    register_extra_tools = None
     enabled_tools = None
     permission_mode = None
     plan_mode = False
     capability_mode = None
     active_cwd = ""
-    team_tool_filter = None
     _consumer_task = None
     _team_consumer_task = None
     _automatic_memory_services = ()
@@ -249,8 +246,7 @@ class SilverDesktopApp(
 
     @staticmethod
     def _general_chat_project():
-        # 走 `userdirs` 而不是写死 `~/.codepulse/chats`：账号登录之后用户态全部
-        # 搬到 `users/<id>/` 下，写死的路径会让所有账号共用同一个「通用对话」目录。
+        # 走 `userdirs` 而不是写死 `~/.codepulse/chats`，保证 `CODEPULSE_HOME` 重定向生效。
         from codepulse import userdirs
         return userdirs.path("chats")
 
@@ -263,6 +259,8 @@ class SilverDesktopApp(
         from codepulse.desktop.shell.desktop_loop import _TurnHostOptions
 
         backend = self.project_backend
+        # 测试用 __new__ 跳构造时可能还没有 preferences，读不到就落默认值。
+        preferences = getattr(self, "preferences", None)
         return _TurnHostOptions(
             controller=self.session_controller,
             backend=backend,
@@ -285,6 +283,10 @@ class SilverDesktopApp(
             active_skills=self.active_skills,
             hook_engine=self.hook_engine,
             team_tool_filter=self.team_tool_filter,
+            reply_review_enabled=bool(getattr(preferences, "reply_review_enabled", True)),
+            custom_instructions=str(getattr(preferences, "custom_instructions", "") or ""),
+            auto_checkpoints_enabled=bool(getattr(preferences, "auto_checkpoints_enabled", True)),
+            auto_memory_enabled=bool(getattr(preferences, "auto_memory_enabled", True)),
         )
 
     def _startup_stage(self, fraction: float, message: str = "") -> None:
@@ -301,14 +303,13 @@ class SilverDesktopApp(
         except Exception:  # noqa: BLE001 - 进度上报不许拖垮启动
             pass
 
-    def __init__(self, project: Path, *, start_on_home: bool = True, account_store=None,
-                 progress=None):
+    def __init__(self, project: Path, *, start_on_home: bool = True, progress=None):
         super().__init__()
         # 启动画面要的是"真实进度"：构造期每过一个阶段就报一次（见 _startup_stage）。
         # 没有启动画面（测试、TUI 入口）时是空操作。
         self._startup_progress = progress
         self._startup_stage(0.31, "正在读取设置…")
-        self._init_controllers_and_settings(project, account_store=account_store)
+        self._init_controllers_and_settings(project)
         self._init_runtime_paths_and_theme()
         self._init_conversation_and_queues()
         self._setup_skills()
@@ -324,11 +325,8 @@ class SilverDesktopApp(
         self._init_post_build_services()
         self._init_launch_view(start_on_home=start_on_home)
 
-    def _init_controllers_and_settings(self, project: Path, *, account_store=None) -> None:
+    def _init_controllers_and_settings(self, project: Path) -> None:
         """初始化核心控制器、项目配置、背景壁纸与命令框架。"""
-        # 账号表由 `desktop_launch.main()` 注入；测试和旧入口不传时界面按「未登录」
-        # 呈现，其余功能照旧（这一层不能成为构造窗口的硬依赖）。
-        self._account_store = account_store
         self._edit_rewind = EditRewindController(self)
         self._project_switch = ProjectSwitchController(self)
         self._runtime_setup = RuntimeSetupController(self)
@@ -494,6 +492,8 @@ class SilverDesktopApp(
         self._pending_guidance_rows: list = []
         self._settings_dialog = None
         self._settings_builder = None
+        self._settings_cache = None
+        self._settings_finished_handler = None
         self.teams_dialog = None
         self._input_locked = False
 
@@ -571,19 +571,13 @@ class SilverDesktopApp(
         self._startup_stage(0.84, "正在搭建界面…")
 
     def _init_post_build_services(self) -> None:
-        """装配侧栏导航、窗口调节句柄、账号事件与全局快捷键/定时器。"""
+        """装配侧栏导航、窗口调节句柄与全局快捷键/定时器。"""
         self.status_toast = ui.StatusToast(self)
         # 启动即可输入：焦点落在输入框，而不是侧栏的「新任务」按钮。
         QTimer.singleShot(0, self.input, self.input.setFocus)
         self.reference_chrome = ReferenceChrome(self)
         self.sidebar_navigation = SidebarNavigation(self, refresh_entries=False)
         self._startup_stage(0.88, "正在整理侧栏…")
-        if self._account_store is not None:
-            from codepulse.desktop.settings.desktop_login import AccountSessionEvents
-            self._account_session_events = AccountSessionEvents(self._account_store.auth, self)
-            self._account_session_events.changed.connect(self._on_account_session_changed)
-            self._account_session_events.expired.connect(self._on_account_session_expired)
-            self._account_session_events.external_login.connect(self._finish_browser_login)
         from codepulse.desktop.shell.desktop_shell import install_window_commands
         install_window_commands(self)
         from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
@@ -606,7 +600,13 @@ class SilverDesktopApp(
         # No ambient window repaint timer: task progress starts it when needed.
         self._light_timer = QTimer(self)
         self._light_timer.timeout.connect(self._refresh_light)
-        QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
+        self.shortcut_open_settings = QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
+        self.shortcut_new_chat = QShortcut(QKeySequence("Ctrl+N"), self, activated=self.sidebar_navigation.new_chat)
+        self.shortcut_stop_gen = QShortcut(QKeySequence("Esc"), self, activated=self._handle_stop_shortcut)
+        self.shortcut_stop_gen.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sync_stop_shortcut_enabled()
+        from codepulse.desktop.shell.desktop_shortcuts import apply_window_shortcuts
+        apply_window_shortcuts(self)
         self._app_filter_holds = 0
         self._app_filter_installed = True
         app = QApplication.instance()
@@ -702,6 +702,7 @@ class SilverDesktopApp(
             # 忙起来/停下来都要重算：中途插入的那句话还留在输入框里时，
             # 结束一轮不能把按钮停成「停止」。
             self._sync_send_controls()
+        self._sync_stop_shortcut_enabled()
         if hasattr(self, '_light_timer'):
             self._keep_animating()
         if not value and self._deferred_message_action is not None:
@@ -1195,7 +1196,6 @@ class SilverDesktopApp(
     def _rebuild_provider_menu(self):
         self._model_runtime.rebuild_provider_menu()
 
-    # ── 账号 ────────────────────────────────────────────────────────────
     # ── 斜杠命令 ──────────────────────────────────────────────
     # ── 会话资源：运行时 / 记忆 / Hook / 检查点 ────────────────
     def _load_session_hooks(self): return self._runtime_setup._load_session_hooks()
@@ -1549,6 +1549,26 @@ class SilverDesktopApp(
     def _toggle_spaces_section(self, expanded): return self._project_switch._toggle_spaces_section(expanded)
     def _show_chat(self): return self._project_switch._show_chat()
     def _toggle_file_workspace(self): return self._project_switch._toggle_file_workspace()
+
+    def _sync_stop_shortcut_enabled(self):
+        from shiboken6 import isValid
+        shortcut = getattr(self, "shortcut_stop_gen", None)
+        if shortcut is None or not isValid(shortcut):
+            return
+        seq_text = shortcut.key().toString().strip().casefold()
+        if seq_text in {"esc", "escape"}:
+            # 裸 Esc 仅在生成进行中生效，避免空闲时拦截浮层卡片、补全菜单与终端的 Esc。
+            shortcut.setEnabled(bool(self._busy))
+        else:
+            shortcut.setEnabled(bool(seq_text))
+
+    def _handle_stop_shortcut(self):
+        if getattr(self, "busy", False):
+            self.stop()
+            return
+        ws = getattr(self, "file_workspace", None)
+        if ws is not None and ws.isVisible() and hasattr(ws, "_escape"):
+            ws._escape()
     def _close_settings_page(self): return self._project_switch._close_settings_page()
     def change_project(self): return self._project_switch.change_project()
     def open_create_project_dialog(self, *, prepare_new_session: bool = False): return self._project_switch.open_create_project_dialog(prepare_new_session=prepare_new_session)
@@ -1570,8 +1590,8 @@ class SilverDesktopApp(
     def _forget_restored_session(self, _error=None): return self._project_switch._forget_restored_session(_error)
     def warm_chat_surface(self): return self._project_switch.warm_chat_surface()
     def _prepare_for_session_switch(self): return self._project_switch._prepare_for_session_switch()
-    def _set_project(self, project: Path, *, opened: bool, silent: bool = False, reveal_in_sidebar: bool = False, for_session: bool = False): return self._project_switch._set_project(project, opened=opened, silent=silent, reveal_in_sidebar=reveal_in_sidebar, for_session=for_session)
-    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False): return self._project_switch.clear_project_selection(silent=silent, reveal_in_sidebar=reveal_in_sidebar)
+    def _set_project(self, project: Path, *, opened: bool, silent: bool = False, reveal_in_sidebar: bool = False, for_session: bool = False, restore_view: bool = True): return self._project_switch._set_project(project, opened=opened, silent=silent, reveal_in_sidebar=reveal_in_sidebar, for_session=for_session, restore_view=restore_view)
+    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False, restore_view=True): return self._project_switch.clear_project_selection(silent=silent, reveal_in_sidebar=reveal_in_sidebar, restore_view=restore_view)
 
 def configure_desktop_gc(min_thresholds=(2000, 15, 30)):
     """Raise generational GC thresholds to prevent 100ms+ gen2 pauses in long sessions."""
@@ -1607,13 +1627,12 @@ def _schedule_post_startup_warmup(window: SilverDesktopApp, splash, app_settings
     )
 
 
-def main(*, account_store=None, startup_splash=None):
-    """跑起桌面窗口。账号门禁与单实例守卫在 ``desktop_launch.main()`` 里。"""
+def main(*, startup_splash=None):
+    """跑起桌面窗口。单实例守卫在 ``desktop_launch.main()`` 里。"""
     from codepulse.desktop.desktop_glass_startup import launch_desktop_app
 
     launch_desktop_app(
         SilverDesktopApp,
-        account_store=account_store,
         startup_splash=startup_splash,
         source_file=str(Path(__file__).resolve()),
     )

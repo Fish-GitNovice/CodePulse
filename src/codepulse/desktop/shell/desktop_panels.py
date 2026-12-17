@@ -1168,19 +1168,21 @@ class ContextPopup(QWidget):
         return row
 
     def _toggle_group(self, name: str, sub_box: QWidget, chevron: QWidget | None) -> None:
-        if name in self._expanded_groups:
-            self._expanded_groups.remove(name)
-            sub_box.hide()
-            if chevron is not None and hasattr(chevron, "set_open"):
-                chevron.set_open(False)
-        else:
-            self._expanded_groups.add(name)
-            sub_box.show()
-            if chevron is not None and hasattr(chevron, "set_open"):
-                chevron.set_open(True)
-        self._relayout_after_rebuild()
-        if self._last_anchor is not None and self.isVisible():
-            self.show_at(self._last_anchor)
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self):
+            if name in self._expanded_groups:
+                self._expanded_groups.remove(name)
+                sub_box.hide()
+                if chevron is not None and hasattr(chevron, "set_open"):
+                    chevron.set_open(False)
+            else:
+                self._expanded_groups.add(name)
+                sub_box.show()
+                if chevron is not None and hasattr(chevron, "set_open"):
+                    chevron.set_open(True)
+            self._relayout_after_rebuild()
+            if self._last_anchor is not None and self.isVisible():
+                self.show_at(self._last_anchor)
 
     def set_values(self, used: int, window_tokens: int, threshold: int, hit: int,
                    show_usage: bool = True, *, breakdown=None, cache_stats=None,
@@ -1414,6 +1416,8 @@ class ContextRing(QWidget):
         #: 钉住期间才挂的应用级收卡过滤器（见 `_arm_click_away`）。
         self._click_away = False
         self.setFixedSize(self.DIAMETER, self.DIAMETER)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         # 这枚胶囊现在点了有反应，指针给手形；箭头会让人以为它只是个读数。
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popup = ContextPopup(self.app_window)
@@ -2030,7 +2034,35 @@ class SettingsDialog:
         """设置页收尾：摘掉回调，免得页面已经关掉还被引用着。"""
         self._preview_flush = None
 
+    def reset_for_reopen(self):
+        """Refresh baselines when a cached settings window is shown again.
+
+        设置项即改即存，基线只在每次打开时对齐一次；缓存复用旧窗口时若不
+        重置，上一轮已保存的值会被当成"草稿改动"，主题/壁纸预览也会带着
+        上一次的初始背景比较。
+        """
+        window = self.app_window
+        self._background_selection = window.background_image_path
+        self._background_fit = window.background_fit
+        self._background_position = window.background_position
+        self._background_zoom = window.background_zoom
+        self._background_focus_x = window.background_focus_x
+        self._background_focus_y = window.background_focus_y
+        self._appearance = replace(window.preferences)
+        self._baseline = replace(window.preferences)
+        self._initial_background = self._background_selection
+        self._initial_background_layout = self.result_background_layout()
+        self._synced_appearance = None
+        self._preview_flush = None
+        self._models_page = None
+
     def build(self):
+        from codepulse.desktop.settings.desktop_settings_web import (
+            build_web_settings,
+            web_settings_available,
+        )
+        if web_settings_available():
+            return build_web_settings(self)
         from codepulse.desktop.settings.desktop_preferences_ui import build_settings
         return build_settings(self)
 
@@ -2065,6 +2097,9 @@ class SettingsDialog:
         sync_note = getattr(self, "_sync_theme_note", None)
         if callable(sync_note):
             sync_note()
+        web_bridge = getattr(self, "_web_bridge", None)
+        if web_bridge is not None:
+            web_bridge.push_external_appearance(preferences)
         self._synced_appearance = replace(preferences)
 
     def result_changed_fields(self):

@@ -3,10 +3,39 @@ from __future__ import annotations
 
 import codecs
 import re
+import unicodedata
 from functools import lru_cache
 
-FENCE_START = re.compile(r'^```', re.MULTILINE)  # JS equivalent: /^```/gm
-FENCE = re.compile(r'^(`{3,})([^\n]*)$')
+FENCE_START = re.compile(r'^ {0,3}(?:`{3,}|~{3,})', re.MULTILINE)
+FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})([^\r\n]*)$')
+_NESTED_FENCE = re.compile(r'^(?P<bq>(?:[ \t]*>)*)[ \t]*(?P<marker>`{3,}|~{3,})(?P<info>[^\r\n]*)$')
+_LINK_REF_DEF = re.compile(
+    r'^ {0,3}\[([^\]\r\n]+)\]:[ \t]*<?([^\s>]+)>?'
+    r'(?:[ \t]+(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|\([^)\r\n]*\)))?[ \t]*$'
+)
+_TABLE_BR_RE = re.compile(r'<br\s*/?>', re.IGNORECASE)
+_MD_SPACE_SENTINELS = ('\u205f', '\u200a', '\u2009', '\u2008', '\u2006', '\u2005', '\u2004')
+_TABLE_BR_SENTINELS = ('\ue001', '\ue002', '\ue003', '\ue004')
+_URL_SKIP_RE = re.compile(
+    r'(?:https?|file)://[^\s<>"\'`()\[\]*~\u3000-\u303f\u3400-\u9fff\uff00-\uffef]+'
+)
+_DELIM_RE = re.compile(r'\*{1,3}|~~|__')
+_TABLE_SEP_RE = re.compile(r'^[ \t]*\|?[ \t]*:?-{1,}:?(?:[ \t]*\|[ \t]*:?-{1,}:?)*[ \t]*\|?[ \t]*$')
+_MD_LINK_DEST_RE = re.compile(r'\](\((?:[^()\\]|\\.|(?:\([^()]*\)))*\))')
+_TABLE_PASS_HEADER = re.compile(
+    r'(?:测试|验证|检查|校验|构建|编译|通过|结果|结论|用例|单测|test|check|pass|build|result|ci)',
+    re.IGNORECASE,
+)
+_TABLE_TASK_HEADER = re.compile(
+    r'(?:任务|进度|完成|待办|步骤|task|progress|done|todo)',
+    re.IGNORECASE,
+)
+_TABLE_HEALTH_HEADER = re.compile(
+    r'(?:状态|健康|运行|status|health)',
+    re.IGNORECASE,
+)
+_REDUNDANT_POSITIVE_ANY = re.compile(r'(?:通过|完成|成功|正常|就绪|已修复|生效)$')
+_REDUNDANT_NEGATIVE_ANY = re.compile(r'(?:失败|错误|报错|异常|缺失|未通过|未完成|超时)$')
 
 # Only heading decorations are presentation noise. Literal emoji in prose,
 # user messages and code must retain their original meaning.
@@ -63,8 +92,523 @@ def _code_span_closer(marker: str):
     return re.compile(r'(?<!`)' + re.escape(marker) + r'(?!`)')
 
 
-def _status_words(text):
+def _strip_fence_indent(line: str, indent: int) -> str:
+    """CommonMark 4.5: strip up to ``indent`` (0..3) leading spaces from fenced code lines."""
+    if indent <= 0:
+        return line
+    cut = 0
+    while cut < indent and cut < len(line) and line[cut] == ' ':
+        cut += 1
+    return line[cut:]
+
+
+def _match_fence_opener(line: str) -> tuple[str, str] | None:
+    """CommonMark fenced code opener: 0-3 leading spaces, ``` or ~~~, no ` in backtick info."""
+    match = FENCE.fullmatch(line)
+    if not match:
+        return None
+    marker, info = match.group(1), match.group(2)
+    if marker[0] == '`' and '`' in info:
+        return None
+    return marker, info.strip()
+
+
+def _match_fence_opener_indent(line: str) -> tuple[str, str, int] | None:
+    opened = _match_fence_opener(line)
+    if opened is None:
+        return None
+    indent = len(line) - len(line.lstrip(' '))
+    return opened[0], opened[1], indent
+
+
+def _match_nested_fence_opener(line: str) -> tuple[int, str, str] | None:
+    """Fence opener at any indentation or blockquote depth (for hard-break protection)."""
+    match = _NESTED_FENCE.fullmatch(line)
+    if not match:
+        return None
+    marker, info = match.group('marker'), match.group('info')
+    if marker[0] == '`' and '`' in info:
+        return None
+    return match.group('bq').count('>'), marker, info.strip()
+
+
+def _is_nested_fence_closer(line: str, quote_depth: int, marker: str) -> bool:
+    stripped = line
+    for _ in range(quote_depth):
+        m = re.match(r'^[ \t]*>', stripped)
+        if not m:
+            return False
+        stripped = stripped[m.end():]
+    stripped = stripped.lstrip(' \t')
+    if not stripped.startswith(marker[0] * len(marker)):
+        return False
+    return not stripped.lstrip(marker[0]).strip()
+
+
+def _is_cjk_char(ch: str) -> bool:
+    if not ch:
+        return False
+    code = ord(ch)
+    return (
+        0x3040 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xF900 <= code <= 0xFAFF
+    )
+
+
+def _is_md_punct(ch: str) -> bool:
+    return bool(ch) and unicodedata.category(ch)[0] in ('P', 'S')
+
+
+def _pick_sentinel(source: str, candidates: tuple[str, ...]) -> str | None:
+    for ch in candidates:
+        if ch not in source:
+            return ch
+    return None
+
+
+def _code_span_ranges(text: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == '\\' and pos + 1 < n:
+            pos += 2
+            continue
+        if ch == '`':
+            end = pos
+            while end < n and text[end] == '`':
+                end += 1
+            marker = text[pos:end]
+            closing = _code_span_closer(marker).search(text, end)
+            if closing is not None:
+                ranges.append((pos, closing.end()))
+                pos = closing.end()
+                continue
+            pos = end
+            continue
+        pos += 1
+    return ranges
+
+
+def _prepare_cjk_paragraph(chunk: str, sentinel: str) -> str:
+    if not any(ch in chunk for ch in ('*', '~', '_')):
+        return chunk
+    n = len(chunk)
+    skip_ranges = _code_span_ranges(chunk)
+    for m in _MD_LINK_DEST_RE.finditer(chunk):
+        skip_ranges.append((m.start(1), m.end(1)))
+    for m in _URL_SKIP_RE.finditer(chunk):
+        skip_ranges.append((m.start(), m.end()))
+    skip_ranges.sort()
+    merged_skips: list[tuple[int, int]] = []
+    for s, e in skip_ranges:
+        if merged_skips and s <= merged_skips[-1][1]:
+            if e > merged_skips[-1][1]:
+                merged_skips[-1] = (merged_skips[-1][0], e)
+        else:
+            merged_skips.append((s, e))
+
+    # Collect candidate delimiter runs outside code spans, URLs and escapes.
+    tokens: list[tuple[str, int, int]] = []
+    pos = 0
+    skip_idx = 0
+    skip_len = len(merged_skips)
+    while pos < n:
+        if skip_idx < skip_len and pos >= merged_skips[skip_idx][0]:
+            pos = max(pos, merged_skips[skip_idx][1])
+            skip_idx += 1
+            continue
+        ch = chunk[pos]
+        if ch == '\\' and pos + 1 < n:
+            pos += 2
+            continue
+        if ch in ('*', '~', '_'):
+            end = pos
+            while end < n and chunk[end] == ch:
+                end += 1
+            run = chunk[pos:end]
+            if (ch == '*' and 1 <= len(run) <= 3) or (ch in ('~', '_') and len(run) == 2):
+                tokens.append((run, pos, end))
+            pos = end
+            continue
+        pos += 1
+
+    if len(tokens) < 2:
+        return chunk
+
+    inserts: dict[int, str] = {}
+    stack: list[tuple[str, int, int]] = []
+    for run, s, e in tokens:
+        before = chunk[s - 1] if s > 0 else ''
+        after = chunk[e] if e < n else ''
+        matched_idx = None
+        split_len = 0
+        if before and not before.isspace():
+            for idx in range(len(stack) - 1, -1, -1):
+                cand = stack[idx][0]
+                if cand == run:
+                    matched_idx = idx
+                    break
+                if (
+                    run[0] == '*'
+                    and cand == '***'
+                    and len(run) < 3
+                    and (not after or after.isspace() or _is_md_punct(before) or not _is_md_punct(after))
+                ):
+                    matched_idx = idx
+                    split_len = 3 - len(run)
+                    break
+        if matched_idx is not None:
+            cand, os, oe = stack[matched_idx]
+            inner_start = oe
+            inner = chunk[inner_start:s]
+            if inner and not inner[0].isspace() and not inner[-1].isspace():
+                if split_len:
+                    # Keep the outer portion of a split `***` run on the stack (e.g. `***"a"*b**`).
+                    stack[matched_idx] = (cand[:split_len], os, os + split_len)
+                    del stack[matched_idx + 1:]
+                    open_pos = os + split_len
+                else:
+                    del stack[matched_idx:]
+                    open_pos = os
+                before_open = chunk[os - 1] if os > 0 else ''
+                after_open = chunk[oe] if oe < n else ''
+                before_close = chunk[s - 1] if s > 0 else ''
+                after_close = chunk[e] if e < n else ''
+                has_cjk = (
+                    _is_cjk_char(before_open)
+                    or _is_cjk_char(after_close)
+                    or any(_is_cjk_char(c) for c in inner)
+                )
+                need_left = False
+                need_right = False
+                if run[0] == '*':
+                    if (
+                        _is_md_punct(after_open)
+                        and before_open
+                        and not before_open.isspace()
+                        and not _is_md_punct(before_open)
+                        and (_is_cjk_char(before_open) or (len(run) >= 2 and has_cjk))
+                    ):
+                        need_left = True
+                    if (
+                        _is_md_punct(before_close)
+                        and after_close
+                        and not after_close.isspace()
+                        and not _is_md_punct(after_close)
+                        and (_is_cjk_char(after_close) or (len(run) >= 2 and has_cjk))
+                    ):
+                        need_right = True
+                elif run == '~~':
+                    if has_cjk:
+                        if before_open and not before_open.isspace() and not _is_md_punct(before_open):
+                            need_left = True
+                        if after_close and not after_close.isspace() and not _is_md_punct(after_close):
+                            need_right = True
+                elif run == '__':
+                    if _is_cjk_char(before_open) or _is_cjk_char(after_close):
+                        if before_open and not before_open.isspace() and not _is_md_punct(before_open):
+                            need_left = True
+                        if after_close and not after_close.isspace() and not _is_md_punct(after_close):
+                            need_right = True
+                if need_left:
+                    inserts[os if split_len else open_pos] = sentinel
+                if need_right:
+                    inserts[e] = sentinel
+                continue
+        if after and not after.isspace():
+            stack.append((run, s, e))
+
+    if not inserts:
+        return chunk
+    out: list[str] = []
+    last = 0
+    for offset in sorted(inserts):
+        out.append(chunk[last:offset])
+        out.append(inserts[offset])
+        last = offset
+    out.append(chunk[last:])
+    return ''.join(out)
+
+
+def prepare_cjk_markdown(source: str) -> tuple[str, str | None]:
+    """Insert a removable Unicode Zs sentinel where CommonMark CJK punctuation blocks emphasis.
+
+    CommonMark's flanking delimiter rules reject ``因为**"发布"...**``, ``**内容（注）**后面``,
+    ``调用**`fn()`**方法``, ``这是~~旧值~~后面`` and ``中文__强调__中文``. Inserting an unused
+    Unicode whitespace sentinel lets MD4C / markdown-it parse the formatting cleanly, and callers
+    strip the sentinel right after parsing so rendered text and copy output stay exact.
+    """
+    if not source or not any(ch in source for ch in ('*', '~', '_')):
+        return source, None
+    sentinel = _pick_sentinel(source, _MD_SPACE_SENTINELS)
+    if sentinel is None:
+        return source, None
+
+    lines = source.splitlines(keepends=True)
+    out: list[str] = []
+    para_buf: list[str] = []
+    fence: tuple[int, str] | None = None
+
+    def flush_para():
+        if para_buf:
+            out.append(_prepare_cjk_paragraph(''.join(para_buf), sentinel))
+            para_buf.clear()
+
+    for line in lines:
+        raw = line.rstrip('\r\n')
+        if fence is not None:
+            if fence[0] > 0 and _blockquote_depth(raw) < fence[0]:
+                fence = None
+            else:
+                out.append(line)
+                if _is_nested_fence_closer(raw, fence[0], fence[1]):
+                    fence = None
+                continue
+        opened = _match_nested_fence_opener(raw)
+        if opened is not None:
+            flush_para()
+            fence = (opened[0], opened[1])
+            out.append(line)
+            continue
+        if not raw.strip():
+            flush_para()
+            out.append(line)
+            continue
+        para_buf.append(line)
+    flush_para()
+    result = ''.join(out)
+    return (result, sentinel) if sentinel in result else (source, None)
+
+
+def ensure_table_blank_line(source: str) -> str:
+    """Insert a blank line before a GFM table that immediately follows prose.
+
+    MD4C / CommonMark tables cannot interrupt a preceding paragraph without a
+    blank line, causing ``说明如下：\\n| A | B |\\n| --- | --- |`` to collapse
+    into raw pipe text.
+    """
+    if not source or '|' not in source or '-' not in source:
+        return source
+    lines = source.splitlines(keepends=True)
+    n = len(lines)
+    if n < 3:
+        return source
+    out: list[str] = []
+    fence: tuple[int, str] | None = None
+    in_table = False
+    for index, line in enumerate(lines):
+        raw = line.rstrip('\r\n')
+        if fence is not None:
+            if fence[0] > 0 and _blockquote_depth(raw) < fence[0]:
+                fence = None
+            else:
+                out.append(line)
+                if _is_nested_fence_closer(raw, fence[0], fence[1]):
+                    fence = None
+                continue
+        opened = _match_nested_fence_opener(raw)
+        if opened is not None:
+            fence = (opened[0], opened[1])
+            in_table = False
+            out.append(line)
+            continue
+        if not raw.strip():
+            in_table = False
+            out.append(line)
+            continue
+        if in_table:
+            if '|' not in raw:
+                in_table = False
+            out.append(line)
+            continue
+        if (
+            index + 1 < n
+            and '|' in raw
+            and '|' in lines[index + 1]
+            and _TABLE_SEP_RE.match(lines[index + 1].rstrip('\r\n'))
+        ):
+            in_table = True
+            out.append(line)
+            continue
+        if (
+            index + 2 < n
+            and not raw.lstrip().startswith('>')
+            and '|' in lines[index + 1]
+            and '|' in lines[index + 2]
+            and not lines[index + 1].lstrip().startswith('>')
+            and _TABLE_SEP_RE.match(lines[index + 2].rstrip('\r\n'))
+        ):
+            eol = line[len(raw):] or '\n'
+            out.append(raw.rstrip() + eol)
+            out.append('\n')
+            in_table = True
+            continue
+        out.append(line)
+    return ''.join(out)
+
+
+def prepare_table_line_breaks(source: str) -> tuple[str, str | None]:
+    """Replace ``<br>`` inside Markdown table rows (outside code) with a removable sentinel."""
+    if not source or '<br' not in source.lower() or '|' not in source:
+        return source, None
+    sentinel = _pick_sentinel(source, _TABLE_BR_SENTINELS)
+    if sentinel is None:
+        return source, None
+
+    lines = source.splitlines(keepends=True)
+    out: list[str] = []
+    fence: tuple[int, str] | None = None
+    replaced = False
+
+    for line in lines:
+        raw = line.rstrip('\r\n')
+        if fence is not None:
+            if fence[0] > 0 and _blockquote_depth(raw) < fence[0]:
+                fence = None
+            else:
+                out.append(line)
+                if _is_nested_fence_closer(raw, fence[0], fence[1]):
+                    fence = None
+                continue
+        opened = _match_nested_fence_opener(raw)
+        if opened is not None:
+            fence = (opened[0], opened[1])
+            out.append(line)
+            continue
+        if '|' in raw and '<br' in raw.lower():
+            spans = _code_span_ranges(line)
+            parts: list[str] = []
+            last = 0
+            for s, e in spans:
+                seg = line[last:s]
+                new_seg = _TABLE_BR_RE.sub(sentinel, seg)
+                if new_seg != seg:
+                    replaced = True
+                parts.append(new_seg)
+                parts.append(line[s:e])
+                last = e
+            tail = line[last:]
+            new_tail = _TABLE_BR_RE.sub(sentinel, tail)
+            if new_tail != tail:
+                replaced = True
+            parts.append(new_tail)
+            out.append(''.join(parts))
+        else:
+            out.append(line)
+
+    return (''.join(out), sentinel) if replaced else (source, None)
+
+
+def has_link_reference_definition(source: str) -> bool:
+    """Return True when *source* has a Markdown link reference definition outside fences."""
+    if ']:' not in source:
+        return False
+    fence: tuple[int, str] | None = None
+    for line in source.splitlines():
+        if fence is not None:
+            if fence[0] > 0 and _blockquote_depth(line) < fence[0]:
+                fence = None
+            else:
+                if _is_nested_fence_closer(line, fence[0], fence[1]):
+                    fence = None
+                continue
+        opened = _match_nested_fence_opener(line)
+        if opened is not None:
+            fence = (opened[0], opened[1])
+            continue
+        if _LINK_REF_DEF.match(line):
+            return True
+    return False
+
+
+def _blockquote_depth(raw: str) -> int:
+    depth = 0
+    probe = raw
+    while True:
+        m_q = re.match(r'^ {0,3}> ?', probe)
+        if not m_q:
+            return depth
+        depth += 1
+        probe = probe[m_q.end():]
+
+
+def _table_column_words(header_cell: str) -> tuple[str, str]:
+    text = header_cell.strip()
+    if _TABLE_PASS_HEADER.search(text):
+        return '通过', '失败'
+    if _TABLE_TASK_HEADER.search(text):
+        return '已完成', '未完成'
+    if _TABLE_HEALTH_HEADER.search(text):
+        return '正常', '异常'
+    return '支持', '不支持'
+
+
+def _mask_code_spans(text: str) -> str:
+    spans = _code_span_ranges(text)
+    if not spans:
+        return text
+    out: list[str] = []
+    last = 0
+    for s, e in spans:
+        out.append(text[last:s])
+        out.append(' ' * (e - s))
+        last = e
+    out.append(text[last:])
+    return ''.join(out)
+
+
+def _split_table_cells(line: str) -> list[str]:
+    body = line.strip()
+    if body.startswith('|'):
+        body = body[1:]
+    if body.endswith('|'):
+        body = body[:-1]
+    masked = _mask_code_spans(body)
+    cells: list[str] = []
+    start = 0
+    for m in re.finditer(r'(?<!\\)\|', masked):
+        cells.append(body[start:m.start()].strip())
+        start = m.end()
+    cells.append(body[start:].strip())
+    return cells
+
+
+def _status_words(text, table_headers: tuple[str, ...] | None = None):
+    def _column_for_pos(pos: int) -> int:
+        prefix_text = _mask_code_spans(text[:pos])
+        pipes = len(re.findall(r'(?<!\\)\|', prefix_text))
+        return max(0, pipes - 1) if text.lstrip().startswith('|') else pipes
+
+    # 预先计算所有行内代码区间（含未闭合尾部反引号），整行扫描以保证列号、^ 锚点与后续上下文不错位。
+    code_ranges: list[tuple[int, int]] = []
+    pos = 0
+    while pos < len(text):
+        opening = _TICKS.search(text, pos)
+        if opening is None:
+            break
+        begin = opening.start()
+        marker = opening.group()
+        closing = _code_span_closer(marker).search(text, begin + len(marker))
+        finish = len(text) if closing is None else closing.end()
+        code_ranges.append((begin, finish))
+        pos = finish
+
+    def _in_code(offset: int) -> bool:
+        for begin, finish in code_ranges:
+            if offset < begin:
+                return False
+            if begin <= offset < finish:
+                return True
+        return False
+
     def replace(match):
+        if _in_code(match.start('mark')):
+            return match.group(0)
         tail = match.string[match.end():].lstrip()
         content = _BOLD_PREFIX.sub('', tail).split('|', 1)[0].strip()
         mark = match.group('mark')
@@ -73,26 +617,22 @@ def _status_words(text):
             return match.group(0)
         positive = mark in '√✓✔✅☑'
         redundant = _REDUNDANT_POSITIVE if positive else _REDUNDANT_NEGATIVE
-        if redundant.match(content):
+        redundant_tail = _REDUNDANT_POSITIVE_ANY if positive else _REDUNDANT_NEGATIVE_ANY
+        if redundant.match(content) or (content and redundant_tail.search(content)):
             return match.group('prefix')
-        word = '支持' if positive else '不支持'
-        return match.group('prefix') + word + ('' if not content else '：')
+        pos_word, neg_word = '支持', '不支持'
+        if table_headers and match.group('prefix').lstrip().startswith('|'):
+            col = _column_for_pos(match.start('mark'))
+            if 0 <= col < len(table_headers):
+                pos_word, neg_word = _table_column_words(table_headers[col])
+        word = pos_word if positive else neg_word
+        if not content:
+            # Preserve spacing before the closing pipe in `| ✅ |` -> `| 通过 |`.
+            trailing_space = ' ' if match.group(0).endswith((' ', '\t')) and tail.startswith('|') else ''
+            return match.group('prefix') + word + trailing_space
+        return match.group('prefix') + word + '：'
 
-    # Code spans (including an unfinished live span) remain literal.
-    parts, start = [], 0
-    while start < len(text):
-        opening = _TICKS.search(text, start)
-        if opening is None:
-            parts.append(_STATUS_LABEL.sub(replace, text[start:]))
-            break
-        begin = opening.start()
-        parts.append(_STATUS_LABEL.sub(replace, text[start:begin]))
-        marker = opening.group()
-        closing = _code_span_closer(marker).search(text, begin + len(marker))
-        finish = len(text) if closing is None else closing.end()
-        parts.append(text[begin:finish])
-        start = finish
-    return ''.join(parts)
+    return _STATUS_LABEL.sub(replace, text)
 
 
 def _new_label_state() -> dict:
@@ -103,6 +643,8 @@ def _new_label_state() -> dict:
         'top_ol_last': 0,
         'section_ol_offset': 0,
         'awaiting_section_ol': False,
+        'table_headers': None,
+        'table_pending': None,
     }
 
 
@@ -114,6 +656,8 @@ def _copy_label_state(state: dict) -> dict:
         'top_ol_last': state['top_ol_last'],
         'section_ol_offset': state['section_ol_offset'],
         'awaiting_section_ol': state['awaiting_section_ol'],
+        'table_headers': state['table_headers'],
+        'table_pending': state['table_pending'],
     }
 
 
@@ -199,19 +743,34 @@ def _maybe_dedent_child(line: str, state: dict) -> str:
 
 
 def _label_line(line: str, state: dict) -> str:
-    marker = _STYLE_FENCE.match(line)
     if state['fence']:
         if _fence_closer(state['fence'][0], len(state['fence']), keep_newline=True).fullmatch(line):
             state['fence'] = None
         return line
-    if marker:
-        state['fence'] = marker.group(1)
+    opened = _match_fence_opener(line.rstrip('\r\n'))
+    if opened is not None:
+        state['fence'] = opened[0]
         state['pending_dedent'] = None
         state['dedent_active'] = False
         return line
     line = _maybe_dedent_child(line, state)
     if line.startswith(('    ', '\t')) or line.lstrip().startswith('>'):
+        state['table_headers'] = None
+        state['table_pending'] = None
         return line
+    raw_line = line.rstrip('\r\n')
+    if not raw_line.strip():
+        state['table_headers'] = None
+        state['table_pending'] = None
+    elif '|' in raw_line:
+        if state['table_pending'] is not None and _TABLE_SEP_RE.match(raw_line):
+            state['table_headers'] = state['table_pending']
+            state['table_pending'] = None
+        elif state['table_headers'] is None:
+            state['table_pending'] = tuple(_split_table_cells(raw_line))
+    else:
+        state['table_headers'] = None
+        state['table_pending'] = None
     # 剥离误写的 `1. ### 标题` / `- ### 标题` 混合前缀，还原为干净的 ATX 标题，
     # 不向标题里强加序号；同时保留缩进回收状态，防止下方子列表退化成代码块。
     list_heading = _LIST_HEADING.match(line)
@@ -226,7 +785,7 @@ def _label_line(line: str, state: dict) -> str:
         line = f'{indent}{hashes} {clean}{eol}'
         state['pending_dedent'] = (indent_cols, strip_cols)
         state['dedent_active'] = False
-    line = _status_words(line)
+    line = _status_words(line, state['table_headers'])
     # Require Markdown heading syntax; ordinary sentences are literal.
     if _HEADING_PREFIX.match(line):
         line = _HEADING_ICON.sub(r'\1', line)
@@ -292,7 +851,9 @@ class PlainLabelStream:
                 self.revision += 1
             self.reset()
             return plain_response_labels(source)
-        cut = max(source.rfind('\n'), source.rfind('\r')) + 1
+        # 若流式分片刚好停在 CRLF 的 \r 处，不提前冻结该孤立 \r，避免下一帧的 \n 被误判成空行。
+        scan = source[:-1] if source.endswith('\r') else source
+        cut = max(scan.rfind('\n'), scan.rfind('\r')) + 1
         if cut < self._done or not self._prefix_matches(source):
             if self._done:
                 self.revision += 1
@@ -324,9 +885,22 @@ class PlainLabelStream:
 
 
 def splitStable(source: str):
-    """Split at the final unmatched line-start fence; inline ``` is inert."""
-    fences = list(FENCE_START.finditer(source))
-    cut = fences[-1].start() if len(fences) % 2 else len(source)
+    """Split at the final unmatched line-start fence; inline ``` / ~~~ is inert."""
+    opened = None
+    open_offset = len(source)
+    offset = 0
+    for line in source.splitlines(keepends=True):
+        raw = line.rstrip('\r\n')
+        if opened is not None:
+            if _fence_closer(opened[0], len(opened)).fullmatch(raw):
+                opened = None
+        else:
+            match = _match_fence_opener(raw)
+            if match is not None:
+                opened = match[0]
+                open_offset = offset
+        offset += len(line)
+    cut = open_offset if opened is not None else len(source)
     return source[:cut], source[cut:]
 
 
@@ -336,18 +910,18 @@ def fence_blocks(source: str, *, include_open=False):
     语言标签和内容行必须来自同一次扫描：早前语言是另用一条正则取
     "每个开围栏行"，一旦有围栏被跳过（比如单行围栏不配卡片），下标就错位了。
     """
-    blocks, body, marker, language = [], None, None, ''
+    blocks, body, marker, language, indent = [], None, None, '', 0
     for line in source.splitlines():
-        match = FENCE.fullmatch(line)
         if body is None:
-            if match:
-                body, marker = [], match.group(1)
-                language = match.group(2).strip()
+            opened = _match_fence_opener_indent(line)
+            if opened is not None:
+                marker, language, indent = opened
+                body = []
         elif _fence_closer(marker[0], len(marker)).fullmatch(line):
             blocks.append((language, body))
-            body, marker, language = None, None, ''
+            body, marker, language, indent = None, None, '', 0
         else:
-            body.append(line)
+            body.append(_strip_fence_indent(line, indent))
     if include_open and body is not None:
         blocks.append((language, body))
     return blocks
@@ -367,18 +941,22 @@ class UTF8Stream:
 def fence_tail(source: str):
     """Return (language, body, closed) for a tail beginning with a fence."""
     first, sep, rest = source.partition('\n')
-    match = FENCE.fullmatch(first)
-    if not match:
+    opened = _match_fence_opener_indent(first.rstrip('\r'))
+    if opened is None:
         return None
-    marker, language = match.groups()
+    marker, language, indent = opened
     closer = _fence_closer(marker[0], len(marker))
     lines = rest.splitlines(keepends=True) if sep else []
     body = []
     for line in lines:
         if closer.fullmatch(line.rstrip('\r\n')):
-            return language.strip(), ''.join(body).removesuffix('\n'), True
-        body.append(line)
-    return language.strip(), ''.join(body).removesuffix('\n'), False
+            joined = ''.join(body)
+            joined = joined[:-2] if joined.endswith('\r\n') else joined.removesuffix('\n')
+            return language, joined, True
+        body.append(_strip_fence_indent(line, indent))
+    joined = ''.join(body)
+    joined = joined[:-2] if joined.endswith('\r\n') else joined.removesuffix('\n')
+    return language, joined, False
 
 
 def stable_cut(source: str, *, done=False) -> int:
@@ -397,18 +975,47 @@ def stable_cut(source: str, *, done=False) -> int:
     for line in source.splitlines(keepends=True):
         raw = line.rstrip('\r\n')
         complete = line.endswith('\n')
-        match = FENCE.fullmatch(raw)
-        if opened:
-            if _fence_closer(opened[0], len(opened)).fullmatch(raw):
-                if complete:
-                    cut = offset+len(line)
+        if opened is not None:
+            if opened[0] > 0:
+                depth = 0
+                probe = raw
+                while True:
+                    m_q = re.match(r'^ {0,3}> ?', probe)
+                    if not m_q:
+                        break
+                    depth += 1
+                    probe = probe[m_q.end():]
+                if depth < opened[0] and (not raw.strip() or complete):
+                    # 引用块遇到更浅层/空行自动结束，随之关闭内部未显式闭合的围栏。
                     opened = None
-            offset += len(line)
-            continue
-        if match and complete:
-            cut = offset
-            opened = match.group(1)
-            list_group = blank_after_list = False
+                else:
+                    if _is_nested_fence_closer(raw, opened[0], opened[1]):
+                        if complete:
+                            opened = None
+                    offset += len(line)
+                    continue
+            else:
+                if _is_nested_fence_closer(raw, opened[0], opened[1]):
+                    if complete:
+                        if not list_group:
+                            cut = offset + len(line)
+                        opened = None
+                offset += len(line)
+                continue
+        fence_open = _match_fence_opener(raw)
+        nested_open = None if fence_open is not None else _match_nested_fence_opener(raw)
+        if fence_open is not None and complete:
+            if list_group and raw.startswith((' ', '\t')):
+                # 列表项内的缩进代码块属于当前列表，不提前切断列表分组。
+                opened = (0, fence_open[0])
+                blank_after_list = False
+            else:
+                cut = offset
+                opened = (0, fence_open[0])
+                list_group = blank_after_list = False
+        elif nested_open is not None and complete:
+            opened = (nested_open[0], nested_open[1])
+            blank_after_list = False
         elif not raw.strip() and complete:
             if list_group:
                 blank_after_list = True

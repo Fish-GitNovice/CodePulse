@@ -723,6 +723,7 @@ class _QuickActionRow(QWidget):
         self.setObjectName("overviewQuickRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         set_ui_height(self, 30)
         theme.style_widget(
@@ -781,6 +782,11 @@ class _QuickActionRow(QWidget):
         self.chevron.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.chevron.setVisible(show_chevron)
         layout.addWidget(self.chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(
+            self.icon_label, self.title_label, self.added_label,
+            self.removed_label, self.meta_label, self.chevron,
+        )
         self.sync_theme()
 
     def set_diff_stats(self, added: int, removed: int, *, visible: bool) -> None:
@@ -812,11 +818,35 @@ class _QuickActionRow(QWidget):
             self._hovered = True
             self.sync_theme()
 
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.sync_theme()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         super().leaveEvent(event)
         if self._hovered:
             self._hovered = False
             self.sync_theme()
+
+    def hideEvent(self, event):
+        if self._hovered:
+            self._hovered = False
+            self.sync_theme()
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.sync_theme()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self.sync_theme()
+        return super().event(event)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -844,6 +874,7 @@ class _SubagentRow(QWidget):
         self.setObjectName("overviewSubagentRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         set_ui_height(self, 28)
         theme.style_widget(
@@ -887,6 +918,8 @@ class _SubagentRow(QWidget):
         self.stop_button.setToolTip("停止")
         self.stop_button.hide()
         layout.addWidget(self.stop_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(self.icon_label, self.title_label, self.ring, self.pct_label, self.model_badge)
 
         self.update_item(item)
         self.sync_theme()
@@ -959,9 +992,27 @@ class _SubagentRow(QWidget):
         super().enterEvent(event)
         self.stop_button.setVisible(self._cancellable)
 
+    def mouseMoveEvent(self, event):
+        if self._cancellable and not self.stop_button.isVisible() and self.rect().contains(event.position().toPoint()):
+            self.stop_button.setVisible(True)
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         super().leaveEvent(event)
         self.stop_button.hide()
+
+    def hideEvent(self, event):
+        self.stop_button.hide()
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if self._cancellable and not self.stop_button.isVisible():
+                self.stop_button.setVisible(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self.stop_button.hide()
+        return super().event(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -988,6 +1039,7 @@ class _OverviewBgTaskRow(QWidget):
         self.setObjectName("overviewBgRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         set_ui_height(self, 28)
         theme.style_widget(
@@ -1023,6 +1075,8 @@ class _OverviewBgTaskRow(QWidget):
         self.cancel_button.setToolTip("取消")
         self.cancel_button.hide()
         layout.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(self.dot, self.name, self.status)
 
         self.update_view(view)
         self.sync_theme()
@@ -1054,9 +1108,28 @@ class _OverviewBgTaskRow(QWidget):
         super().enterEvent(event)
         self.cancel_button.setVisible(self._running and self.board.cancel_supported)
 
+    def mouseMoveEvent(self, event):
+        want = self._running and self.board.cancel_supported
+        if want and not self.cancel_button.isVisible() and self.rect().contains(event.position().toPoint()):
+            self.cancel_button.setVisible(True)
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         super().leaveEvent(event)
         self.cancel_button.hide()
+
+    def hideEvent(self, event):
+        self.cancel_button.hide()
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if self._running and self.board.cancel_supported and not self.cancel_button.isVisible():
+                self.cancel_button.setVisible(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self.cancel_button.hide()
+        return super().event(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1084,6 +1157,8 @@ class _ArtifactItemRow(QWidget):
         self._name_raw = item.name
         self.setObjectName("overviewArtifactRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         set_ui_height(self, 28)
         theme.style_widget(
@@ -1108,6 +1183,8 @@ class _ArtifactItemRow(QWidget):
             f"color:@ink; font-family:{_OVERVIEW_FONT_CSS}; font-size:13px; font-weight:400; background:transparent;",
         )
         layout.addWidget(self.name_label, 1)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(self.icon_label, self.name_label)
 
         self.update_item(item)
         self.sync_theme()
@@ -1306,6 +1383,7 @@ class _SectionHeader(QWidget):
         self.setObjectName("overviewSectionHeader")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         if collapsible:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         theme.style_widget(self, "QWidget#overviewSectionHeader { background:transparent; }")
@@ -1340,6 +1418,8 @@ class _SectionHeader(QWidget):
         self.chevron.hide()
         layout.addWidget(self.chevron, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addStretch(1)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(self.title_label, self.badge, self.chevron)
         self.sync_theme()
 
     def set_badge(self, text: str, *, visible: bool = True, accent: bool | None = None) -> None:
@@ -1368,15 +1448,45 @@ class _SectionHeader(QWidget):
 
     def enterEvent(self, event):
         super().enterEvent(event)
-        self._hovered = True
-        self._refresh_active_visual()
-        self.sync_theme()
+        if not self._hovered:
+            self._hovered = True
+            self._refresh_active_visual()
+            self.sync_theme()
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self._refresh_active_visual()
+            self.sync_theme()
+        super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._hovered = False
-        self._refresh_active_visual()
-        self.sync_theme()
+        if self._hovered:
+            self._hovered = False
+            self._refresh_active_visual()
+            self.sync_theme()
+
+    def hideEvent(self, event):
+        if self._hovered:
+            self._hovered = False
+            self._refresh_active_visual()
+            self.sync_theme()
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self._refresh_active_visual()
+                self.sync_theme()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self._refresh_active_visual()
+                self.sync_theme()
+        return super().event(event)
 
     def sync_theme(self) -> None:
         active = self._expanded or self._hovered
@@ -1430,6 +1540,8 @@ class _CustomizeOptionRow(QWidget):
         self._on_toggle = on_toggle
         self.setObjectName("overviewCustomizeRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         set_ui_height(self, 26)
         theme.style_widget(
@@ -1454,6 +1566,8 @@ class _CustomizeOptionRow(QWidget):
         self.check_icon.setFixedSize(ui_px(14), ui_px(14))
         self.check_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.check_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(self.label, self.check_icon)
         self.set_checked(self._checked)
 
     def set_checked(self, checked: bool) -> None:
@@ -1501,7 +1615,7 @@ class _CustomizeSectionsPopup(WhitePopup):
             card = QFrame(self)
             theme.style_widget(card, "background:transparent; border:none;")
             layout = QVBoxLayout(card)
-            layout.setContentsMargins(5, 6, 5, 6)
+            layout.setContentsMargins(4, 4, 4, 4)
             layout.setSpacing(1)
 
             heading = centered_label("自定义显示项", "overviewCustomizeHeading")
@@ -1531,7 +1645,7 @@ class _CustomizeSectionsPopup(WhitePopup):
                 layout.addWidget(row)
 
             outer.addWidget(card)
-            card_w = ui_px(164)
+            card_w = ui_px(140)
             self.setFixedWidth(card_w + POPUP_MARGIN * 2)
             self.adjustSize()
 

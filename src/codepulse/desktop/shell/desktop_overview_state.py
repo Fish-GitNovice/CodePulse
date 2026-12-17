@@ -837,13 +837,12 @@ class OverviewStore(QObject):
         enabled_plugins = 0
         total_plugins = 0
         try:
-            from codepulse.desktop.settings.desktop_plugins import BUILTIN_PLUGINS
-            total_plugins = len(BUILTIN_PLUGINS)
-            prefs = getattr(self.window, "preferences", None)
-            if prefs is not None and getattr(prefs, "wallpaper_effects_enabled", False):
-                enabled_plugins = 1
+            from codepulse.desktop.plugins.registry import list_plugins
+            plugins = list_plugins()
+            total_plugins = len(plugins)
+            enabled_plugins = sum(1 for plugin in plugins if plugin.is_enabled(self.window))
         except Exception:
-            log.debug("统计内置插件数失败", exc_info=True)
+            log.debug("统计插件数失败", exc_info=True)
 
         tick_key = (
             project,
@@ -1129,30 +1128,52 @@ class OverviewStore(QObject):
             return ()
         tail_count = sum(len(getattr(m, "tool_results", ()) or ()) for m in history[-2:])
         sig = (project, id(conv), id(history), len(history), tail_count)
-        if sig == self._artifact_sig:
-            return self._artifact_cache
-        if self._artifact_sig is not None and sig in self._artifact_lru:
-            self._artifact_lru.move_to_end(sig)
-            self._artifact_sig = sig
-            self._artifact_cache = self._artifact_lru[sig]
-            return self._artifact_cache
+        records_cache = getattr(self, "_artifact_records_lru", None)
+        if records_cache is None:
+            from collections import OrderedDict
+            records_cache = OrderedDict()
+            self._artifact_records_lru = records_cache
         try:
             from pathlib import Path
-            from codepulse.artifacts import history_artifacts
+            from codepulse.artifacts import history_artifact_records, resolve_artifact_source
             root = Path(project).resolve()
-            paths = history_artifacts(history, root)
+            records = records_cache.get(sig)
+            if records is None:
+                records = tuple(history_artifact_records(history, root))
+                records_cache[sig] = records
+                records_cache.move_to_end(sig)
+                while len(records_cache) > 8:
+                    records_cache.popitem(last=False)
+            else:
+                records_cache.move_to_end(sig)
+            stamps = []
+            for rec in records:
+                try:
+                    st = rec.path.stat()
+                    stamps.append((st.st_mtime_ns, st.st_size))
+                except OSError:
+                    stamps.append(None)
+            full_sig = (sig, tuple(stamps))
+            if full_sig == self._artifact_sig:
+                return self._artifact_cache
+            if self._artifact_sig is not None and full_sig in self._artifact_lru:
+                self._artifact_lru.move_to_end(full_sig)
+                self._artifact_sig = full_sig
+                self._artifact_cache = self._artifact_lru[full_sig]
+                return self._artifact_cache
             items = []
-            for p in paths:
-                path_obj = Path(p)
+            for rec in records:
+                path_obj = Path(rec.path)
+                effective, _is_snapshot = resolve_artifact_source(path_obj, rec.snapshot)
                 try:
                     rel = path_obj.resolve().relative_to(root).as_posix()
                 except (OSError, ValueError):
                     rel = path_obj.name
-                items.append(ArtifactItem(path=str(path_obj), name=path_obj.name, rel_path=rel))
-            self._artifact_sig = sig
+                items.append(ArtifactItem(path=str(effective), name=path_obj.name, rel_path=rel))
+            self._artifact_sig = full_sig
             self._artifact_cache = tuple(items)
-            self._artifact_lru[sig] = self._artifact_cache
-            self._artifact_lru.move_to_end(sig)
+            self._artifact_lru[full_sig] = self._artifact_cache
+            self._artifact_lru.move_to_end(full_sig)
             while len(self._artifact_lru) > 8:
                 self._artifact_lru.popitem(last=False)
         except Exception:

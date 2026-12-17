@@ -9,6 +9,7 @@ from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QPainter
 from PySide6.QtWidgets import QWidget
 
+from codepulse.desktop.theme import desktop_backdrop
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
@@ -571,6 +572,7 @@ class MessageNavigator(QWidget):
                 except (RuntimeError, TypeError):
                     pass
         self._transcript = transcript
+        self._pinned_active = None
         transcript.navigationChanged.connect(self.refresh)
         transcript.turnPreviewChanged.connect(self._on_turn_preview_changed)
         transcript.verticalScrollBar().valueChanged.connect(self._sync_active)
@@ -646,6 +648,7 @@ class MessageNavigator(QWidget):
         keep_open = False
         if signature != self._signature:
             self._signature = signature
+            self._pinned_active = None
             self._active = min(max(0, self._active), max(0, len(self._entries) - 1))
             self._visual_widths.clear()
             if was_visible and hovered_msg is not None and hovered_msg in messages:
@@ -720,6 +723,7 @@ class MessageNavigator(QWidget):
             self.raise_()
             if self._card.isVisible() and self._rail_hovered:
                 self._show_card()
+        self._sync_opaque_rail()
 
     def _dash_center_y(self, index: int) -> float:
         if not self._compressed:
@@ -1077,9 +1081,33 @@ class MessageNavigator(QWidget):
             return
         super().wheelEvent(event)
 
+    def _wants_opaque_rail(self) -> bool:
+        transcript = self._transcript
+        if transcript is None:
+            return False
+        stage = transcript.parentWidget()
+        wants = getattr(stage, "_wants_opaque_backdrop", None)
+        if callable(wants) and wants():
+            return True
+        host = self.window()
+        return bool(
+            host is not None
+            and getattr(host, "main_panel_frame", None) is not None
+            and host.main_panel_frame.isVisible()
+            and desktop_backdrop.is_solid_backdrop(host)
+            and not getattr(host, "_background_fade_start", 0)
+        )
+
+    def _sync_opaque_rail(self) -> bool:
+        opaque = self._wants_opaque_rail()
+        if opaque != self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
+        return opaque
+
     def paintEvent(self, event):
         if not self._entries:
             return
+        opaque = self._sync_opaque_rail()
         ink_color = theme.token_color("ink")
         hover_color = QColor(ink_color)
         hover_color.setAlpha(225)
@@ -1090,6 +1118,8 @@ class MessageNavigator(QWidget):
         neighbor_color.setAlpha(195)
 
         with QPainter(self) as painter:
+            if opaque:
+                painter.fillRect(event.rect(), theme.token_color("canvas"))
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             for index in self._visible_dash_indices():

@@ -258,6 +258,7 @@ class _TurnHostOptions:
     reply_review_enabled: bool = True
     custom_instructions: str = ""
     auto_checkpoints_enabled: bool = True
+    auto_memory_enabled: bool = True
 
 
 def _read_host_options(host: Any) -> _TurnHostOptions:
@@ -292,6 +293,9 @@ def _read_host_options(host: Any) -> _TurnHostOptions:
         reply_review_enabled=bool(getattr(host, "reply_review_enabled", True)),
         custom_instructions=str(getattr(host, "custom_instructions", "") or ""),
         auto_checkpoints_enabled=bool(getattr(host, "auto_checkpoints_enabled", True)),
+        # worker 不一定持有整个 preferences（SessionTurn 只快照一部分），
+        # 所以这里逐层兜底，而不是直接 self.preferences.xxx。
+        auto_memory_enabled=bool(getattr(getattr(host, "preferences", None), "auto_memory_enabled", True)),
     )
 
 
@@ -455,8 +459,14 @@ class TurnRunner:
         """Run one coroutine on the shared worker loop and wait for it."""
         loop = self.worker_loop()
         finished = concurrent.futures.Future()
-        self.loop = loop
-        self.task = None
+        lock = getattr(self, "_worker_lock", None)
+        if lock is not None:
+            with lock:
+                self.loop = loop
+                self.task = None
+        else:
+            self.loop = loop
+            self.task = None
 
         def done(task):
             try:
@@ -467,7 +477,11 @@ class TurnRunner:
         def start():
             try:
                 task = loop.create_task(coro)
-                self.task = task
+                if lock is not None:
+                    with lock:
+                        self.task = task
+                else:
+                    self.task = task
                 task.add_done_callback(done)
                 requested = getattr(self, "_cancel_requested", None)
                 if requested is not None and requested.is_set():
@@ -476,7 +490,18 @@ class TurnRunner:
                 coro.close()
                 finished.set_exception(exc)
 
-        loop.call_soon_threadsafe(start)
+        try:
+            loop.call_soon_threadsafe(start)
+        except RuntimeError:
+            coro.close()
+            if lock is not None:
+                with lock:
+                    self.loop = None
+                    self.task = None
+            else:
+                self.loop = None
+                self.task = None
+            return None
         try:
             # A run_coroutine_threadsafe Future becomes cancelled immediately,
             # before its coroutine has finished unwinding. Observe the actual
@@ -485,8 +510,13 @@ class TurnRunner:
         except (asyncio.CancelledError, concurrent.futures.CancelledError):
             return None
         finally:
-            self.loop = None
-            self.task = None
+            if lock is not None:
+                with lock:
+                    self.loop = None
+                    self.task = None
+            else:
+                self.loop = None
+                self.task = None
 
     def _run_turn(self) -> None:
         opts = _read_host_options(self)
@@ -569,11 +599,12 @@ class TurnRunner:
                 mcp = DesktopMCP(self.project, registry,
                                  lambda request: self._permission_through(messages, request)
                                  if hasattr(self, '_permission_through') else self._ask_permission(request),
-                                 lambda text: messages.put(events.ModelEvent(Event(notice=text))),
+                                 lambda text: messages.put(events.Stage(text)),
                                  trust_path=opts.mcp_trust_path,
                                  session_grants=controller.mcp_session_grants if controller is not None else None,
                                  user_config=opts.user_config_path)
-                if mcp.manager.servers:
+                needs_live = getattr(mcp, "needs_live_connect", None)
+                if needs_live is None or needs_live():
                     messages.put(events.Stage("正在连接工具服务"))
 
                 async def _connect_mcp_phase() -> None:
@@ -702,11 +733,13 @@ class TurnRunner:
                 self.live_permission = permission
                 permission_prompt = lambda request: self._permission_through(messages, request)
                 if backend is not None:
-                    backend.host = self._subagent_host()
-                    child_sink = self.messages.bind(events.EventScope(
-                        self.project, controller.identity.session_id, controller.identity.generation)
-                        if controller is not None else events.EventScope(self.project))
-                    backend.host.permission_prompt = lambda request: self._permission_through(child_sink, request)
+                    sub_host = self._subagent_host()
+                    if sub_host is not None:
+                        child_sink = self.messages.bind(events.EventScope(
+                            self.project, controller.identity.session_id, controller.identity.generation)
+                            if controller is not None else events.EventScope(self.project))
+                        sub_host.permission_prompt = lambda request: self._permission_through(child_sink, request)
+                        backend.host = sub_host
                 live_window = int(getattr(provider, "context_window", 0) or 0)
                 if live_window:
                     self.context_window = live_window
@@ -776,7 +809,7 @@ class TurnRunner:
                 from codepulse.model_scope import execution_source
                 self.agent.model_source = execution_source(self)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
-                if memory_manager is not None and getattr(self.preferences, "auto_memory_enabled", True):
+                if memory_manager is not None and opts.auto_memory_enabled:
                     from codepulse.memory.automatic import AutomaticMemory
                     services = getattr(self, '_automatic_memory_services', None)
                     if not isinstance(services, list):

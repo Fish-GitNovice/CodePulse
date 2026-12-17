@@ -4,15 +4,15 @@ import re
 from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSize,
                             QSortFilterProxyModel, Qt, Signal)
 from PySide6.QtGui import QFontMetrics, QPainter, QPen, QPixmap, QTextCharFormat, QTextLayout
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QListView,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QHBoxLayout, QLabel, QLineEdit, QListView,
                                QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
-from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, POPUP_ROW_HEIGHT, WhitePopup
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
-from codepulse.desktop.theme.desktop_ui import draw_text_centred, ui_font, visual_centre_shift
+from codepulse.desktop.theme.desktop_ui import draw_text_centred, enable_item_view_hover, ui_font, visual_centre_shift
 
 
 class ContainsFilterProxy(QSortFilterProxyModel):
@@ -129,8 +129,8 @@ def _highlight_pattern(query: str):
 
 
 class ChoiceDelegate(QStyledItemDelegate):
-    HEIGHT = POPUP_ROW_HEIGHT
-    ICON = 18
+    HEIGHT = 26
+    ICON = 16
 
     def __init__(self, combo, parent, source_row=None, query=None):
         super().__init__(parent)
@@ -161,11 +161,11 @@ class ChoiceDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         role = index.data(Qt.ItemDataRole.AccessibleDescriptionRole)
         if role == 'separator':
-            return QSize(100, 10)
+            return QSize(100, 8)
         if role == 'group':
             # 组标题只是分隔，比选项矮一截：一眼能看出"下面这组属于谁"，
             # 又不会抢走选项的视觉重量。
-            return QSize(100, ui_px(26))
+            return QSize(100, ui_px(22))
         return QSize(100, ui_px(self.HEIGHT))
 
     def paint(self, painter, option, index):
@@ -195,11 +195,11 @@ class ChoiceDelegate(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
         if (chosen or active) and enabled:
             painter.setBrush(theme.token_color('hover' if active else 'sheet_alt'))
-            painter.drawRoundedRect(rect, 9, 9)
+            painter.drawRoundedRect(rect, 7, 7)
         if active and enabled and not (option.state & QStyle.StateFlag.State_MouseOver):
             # 键盘高亮态在悬停底色之上加一圈 1px 内描边：纯键盘导航也看得清落点。
             # 内缩由 `paint_outline` 统一吸附到设备像素网格（以前写死 1/2，横竖不等宽）。
-            theme.paint_outline(painter, rect, 9, 'border_strong')
+            theme.paint_outline(painter, rect, 7, 'border_strong')
         painter.setFont(self.fonts[chosen])
         painter.setPen(theme.token_color('ink' if enabled else 'faint'))
         # 行首图标（品牌 logo）：只要这一列有图标，就统一留槽位（见 icon_gutter），
@@ -268,7 +268,7 @@ class ComboPopup(WhitePopup):
     """
 
     closed = Signal()
-    corner_radius = 14
+    corner_radius = 12
     EMPTY_HINT = "没有匹配的模型"
 
     def __init__(self, combo):
@@ -277,6 +277,8 @@ class ComboPopup(WhitePopup):
         self._catalogue = bool(combo.property('modelCatalogue'))
         self._committed = False
         self._line = combo.lineEdit() if combo.isEditable() else None
+        if self._line is not None:
+            self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         # 不可编辑的下拉（供应商选择器）同样要能搜：弹层自带输入框。
         # 它和可编辑下拉的输入框是两回事——后者就是模型 ID 输入框本身，
         # 前者只负责过滤，改它不影响下拉的当前选择。
@@ -285,14 +287,14 @@ class ComboPopup(WhitePopup):
         self._restore_text = combo.itemText(combo.currentIndex())
         self.setObjectName('roundedComboPopup')
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(*([POPUP_MARGIN+6]*4))
+        layout.setContentsMargins(*([POPUP_MARGIN+4]*4))
         layout.setSpacing(0)
         self._summary = QLabel(self)
         self._summary.setObjectName('modelSearchSummary')
-        self._summary.setFont(ui_font(13, 400))
-        set_ui_height(self._summary, 26)
-        self._summary.setContentsMargins(10, 0, 10, 0)
-        theme.style_widget(self._summary, 'color:@muted; background:transparent; font-size:13px;')
+        self._summary.setFont(ui_font(12, 400))
+        set_ui_height(self._summary, 22)
+        self._summary.setContentsMargins(8, 0, 8, 0)
+        theme.style_widget(self._summary, 'color:@muted; background:transparent; font-size:12px;')
         self._summary.setVisible(self._catalogue or self._search is not None)
         if self._search is not None:
             # 供应商选择器：搜索框在最上面（WorkBuddy 那套交互），统计行垫在下面。
@@ -301,8 +303,9 @@ class ComboPopup(WhitePopup):
         self.view = QListView(self)
         self.view.setObjectName('roundedComboChoices')
         self.view.setFrameShape(QListView.Shape.NoFrame)
-        self.view.setMouseTracking(True)
+        enable_item_view_hover(self.view)
         self.view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.view.setUniformItemSizes(self._catalogue)
@@ -449,7 +452,7 @@ class ComboPopup(WhitePopup):
         rows = self._row_count() if rows is None else rows
         # 过滤到空时留一行的高度给"没有匹配"的提示，弹层不会缩成一条缝。
         height = min(max(rows, 1), 8)*ui_px(ChoiceDelegate.HEIGHT)+2*(POPUP_MARGIN+6)
-        if self._catalogue:
+        if self._catalogue or self._search is not None:
             height += self._summary.height()
         width = min(ui_px(360), max(ui_px(122) + 2*POPUP_MARGIN,
                                     self.combo.width()+2*POPUP_MARGIN,
@@ -530,6 +533,57 @@ class ComboPopup(WhitePopup):
             self._search.edit.clear()
         self.close()
 
+    def _handle_line_key(self, event) -> bool | None:
+        """Handle list navigation/commit/cancel keys while editing `_line`.
+
+        Returns ``True`` if handled, ``False`` if the event must keep propagating
+        to `_line` (e.g. manual model-ID submission), or ``None`` if it is a normal
+        editing key that belongs to `_line`.
+        """
+        key = event.key()
+        if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+            self._step(key == Qt.Key.Key_Down)
+            return True
+        if self._catalogue and key in (Qt.Key.Key_PageDown, Qt.Key.Key_PageUp):
+            self._step(key == Qt.Key.Key_PageDown, max(1, self.view.viewport().height() // ui_px(ChoiceDelegate.HEIGHT) - 1))
+            return True
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self._catalogue and not self.view.currentIndex().isValid():
+                self.close()
+                return False  # Keep manual model-ID submission available.
+            self.choose(self.view.currentIndex())
+            return True
+        if key == Qt.Key.Key_Escape:
+            self._restore()
+            return True
+        return None
+
+    def keyPressEvent(self, event):
+        # While ComboPopup is Qt's activePopupWidget(), OS keystrokes route to
+        # the popup window instead of `self._line` (which lives in the parent dialog).
+        line = self._line
+        if line is not None and isValid(line):
+            handled = self._handle_line_key(event)
+            if handled is True:
+                event.accept()
+                return
+            self._forwarding_line_key = True
+            try:
+                QApplication.sendEvent(line, event)
+            finally:
+                self._forwarding_line_key = False
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def inputMethodEvent(self, event):
+        line = self._line
+        if line is not None and isValid(line):
+            QApplication.sendEvent(line, event)
+            event.accept()
+            return
+        super().inputMethodEvent(event)
+
     def eventFilter(self, watched, event):
         if watched is self.view and event.type() == QEvent.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
@@ -539,23 +593,11 @@ class ComboPopup(WhitePopup):
                 self.choose(self.view.currentIndex())
                 return True
         # 搜索时焦点在输入框里，方向键/回车/Esc 得从这里转给列表。
-        if watched is self._line and event.type() == QEvent.Type.KeyPress:
-            key = event.key()
-            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
-                self._step(key == Qt.Key.Key_Down)
-                return True
-            if self._catalogue and key in (Qt.Key.Key_PageDown, Qt.Key.Key_PageUp):
-                self._step(key == Qt.Key.Key_PageDown, max(1, self.view.viewport().height() // ui_px(ChoiceDelegate.HEIGHT) - 1))
-                return True
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if self._catalogue and not self.view.currentIndex().isValid():
-                    self.close()
-                    return False  # Keep manual model-ID submission available.
-                self.choose(self.view.currentIndex())
-                return True
-            if key == Qt.Key.Key_Escape:
-                self._restore()
-                return True
+        if (watched is self._line and event.type() == QEvent.Type.KeyPress
+                and not getattr(self, '_forwarding_line_key', False)):
+            handled = self._handle_line_key(event)
+            if handled is not None:
+                return handled
         # 弹层自带搜索框：同样的键盘约定。
         if self._search is not None and watched is self._search.edit \
                 and event.type() == QEvent.Type.KeyPress:

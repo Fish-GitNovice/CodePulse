@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import os
 import tempfile
 from typing import Any
 
 import yaml
+from filelock import FileLock
 
 from .rule import normalize_tool
 from .sandbox import PathSandbox
@@ -48,27 +50,37 @@ def _write(target: Path, data: dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _target_lock(target: Path) -> FileLock:
+    lock_dir = Path(tempfile.gettempdir()) / "codepulse-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(os.path.normcase(str(target.resolve(strict=False))).encode("utf-8")).hexdigest()[:24]
+    return FileLock(str(lock_dir / f"perm-{digest}.lock"), thread_local=False)
+
+
 def persist_local_allow(cwd: str | Path, tool_name: str, content: str) -> Path:
     target = _local_path(cwd)
     if not PathSandbox(cwd).contains(target):
         raise ValueError("权限配置路径超出项目，无法保存永久授权")
-    data = _load(target)
-    rules = data.setdefault("rules", [])
-    if isinstance(rules, dict):
-        rules = data["rules"] = [rules]
-    if not isinstance(rules, list):
-        raise ValueError("现有 rules 必须为列表，已保留原文件")
-    normalized_tool = normalize_tool(tool_name)
-    # MCP calls are authorized by their stable names rather than an argument
-    # payload. A bare rule also avoids writing the misleading empty pattern
-    # ``mcp__server__tool()``.
-    if normalized_tool.startswith("mcp__"):
-        entry = {"rule": normalized_tool, "effect": "allow"}
-    else:
-        entry = {"rule": f"{normalized_tool}({content})", "effect": "allow", "match": "exact"}
-    if entry not in rules:
-        rules.append(entry)
-    _write(target, data)
+    with _target_lock(target):
+        data = _load(target)
+        rules = data.get("rules")
+        if rules is None:
+            rules = data["rules"] = []
+        if isinstance(rules, dict):
+            rules = data["rules"] = [rules]
+        if not isinstance(rules, list):
+            raise ValueError("现有 rules 必须为列表，已保留原文件")
+        normalized_tool = normalize_tool(tool_name)
+        # MCP calls are authorized by their stable names rather than an argument
+        # payload. A bare rule also avoids writing the misleading empty pattern
+        # ``mcp__server__tool()``.
+        if normalized_tool.startswith("mcp__"):
+            entry = {"rule": normalized_tool, "effect": "allow"}
+        else:
+            entry = {"rule": f"{normalized_tool}({content})", "effect": "allow", "match": "exact"}
+        if entry not in rules:
+            rules.append(entry)
+        _write(target, data)
     return target
 
 
@@ -86,25 +98,28 @@ def persist_local_directory(cwd: str | Path, directory: str | Path) -> Path:
     if not resolved.is_absolute():
         resolved = Path(cwd).resolve() / resolved
     resolved = resolved.resolve(strict=False)
-    data = _load(target)
-    directories = data.setdefault("additionalDirectories", [])
-    if isinstance(directories, str):
-        directories = data["additionalDirectories"] = [directories]
-    if not isinstance(directories, list):
-        raise ValueError("现有 additionalDirectories 必须为列表，已保留原文件")
-    known = set()
-    for item in directories:
-        if isinstance(item, str) and item.strip():
-            candidate = Path(item).expanduser()
-            if not candidate.is_absolute():
-                candidate = Path(cwd).resolve() / candidate
-            try:
-                known.add(os.path.normcase(str(candidate.resolve(strict=False))))
-            except (OSError, ValueError, RuntimeError):
-                continue
-    if os.path.normcase(str(resolved)) not in known:
-        directories.append(str(resolved))
-    _write(target, data)
+    with _target_lock(target):
+        data = _load(target)
+        directories = data.get("additionalDirectories")
+        if directories is None:
+            directories = data["additionalDirectories"] = []
+        if isinstance(directories, str):
+            directories = data["additionalDirectories"] = [directories]
+        if not isinstance(directories, list):
+            raise ValueError("现有 additionalDirectories 必须为列表，已保留原文件")
+        known = set()
+        for item in directories:
+            if isinstance(item, str) and item.strip():
+                candidate = Path(item).expanduser()
+                if not candidate.is_absolute():
+                    candidate = Path(cwd).resolve() / candidate
+                try:
+                    known.add(os.path.normcase(str(candidate.resolve(strict=False))))
+                except (OSError, ValueError, RuntimeError):
+                    continue
+        if os.path.normcase(str(resolved)) not in known:
+            directories.append(str(resolved))
+        _write(target, data)
     return target
 
 
@@ -150,32 +165,35 @@ def forget_local_directory(cwd: str | Path, directory: str | Path) -> Path:
     if not resolved.is_absolute():
         resolved = Path(cwd).resolve() / resolved
     resolved = resolved.resolve(strict=False)
-    data = _load(target)
-    directories = data.get("additionalDirectories")
-    if directories is None:
+    if not target.exists():
         return target
-    if isinstance(directories, str):
-        directories = data["additionalDirectories"] = [directories]
-    if not isinstance(directories, list):
-        raise ValueError("现有 additionalDirectories 必须为列表，已保留原文件")
-    target_key = os.path.normcase(str(resolved))
-    kept = []
-    for item in directories:
-        if not isinstance(item, str) or not item.strip():
-            continue
-        candidate = Path(item).expanduser()
-        if not candidate.is_absolute():
-            candidate = Path(cwd).resolve() / candidate
-        try:
-            key = os.path.normcase(str(candidate.resolve(strict=False)))
-        except (OSError, ValueError, RuntimeError):
-            kept.append(item)
-            continue
-        if key != target_key:
-            kept.append(item)
-    if kept != directories:
-        data["additionalDirectories"] = kept
-        _write(target, data)
+    with _target_lock(target):
+        data = _load(target)
+        directories = data.get("additionalDirectories")
+        if directories is None:
+            return target
+        if isinstance(directories, str):
+            directories = data["additionalDirectories"] = [directories]
+        if not isinstance(directories, list):
+            raise ValueError("现有 additionalDirectories 必须为列表，已保留原文件")
+        target_key = os.path.normcase(str(resolved))
+        kept = []
+        for item in directories:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            candidate = Path(item).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path(cwd).resolve() / candidate
+            try:
+                key = os.path.normcase(str(candidate.resolve(strict=False)))
+            except (OSError, ValueError, RuntimeError):
+                kept.append(item)
+                continue
+            if key != target_key:
+                kept.append(item)
+        if kept != directories:
+            data["additionalDirectories"] = kept
+            _write(target, data)
     return target
 
 
@@ -191,9 +209,10 @@ def persist_default_mode(user_dir: str | Path | None, mode: str) -> Path:
         raise ValueError(f"未知权限模式：{mode}")
     target = (Path(user_dir).expanduser() / "permissions.yaml"
               if user_dir is not None else userdirs.path("permissions.yaml"))
-    data = _load(target)
-    data["defaultMode"] = mode
-    _write(target, data)
+    with _target_lock(target):
+        data = _load(target)
+        data["defaultMode"] = mode
+        _write(target, data)
     return target
 
 
@@ -252,16 +271,19 @@ def persist_user_rule(
     entry = {"rule": rule_expr, "effect": clean_effect}
     if _parse_entry(entry, target) is None:
         raise ValueError("规则格式无效")
-    data = _load(target)
-    rules = data.setdefault("rules", [])
-    if isinstance(rules, dict):
-        rules = data["rules"] = [rules]
-    if not isinstance(rules, list):
-        raise ValueError("现有 rules 必须为列表，已保留原文件")
-    if not any(isinstance(item, dict) and str(item.get("rule") or "").strip() == rule_expr
-               and str(item.get("effect") or "").strip().lower() == clean_effect for item in rules):
-        rules.append(entry)
-    _write(target, data)
+    with _target_lock(target):
+        data = _load(target)
+        rules = data.get("rules")
+        if rules is None:
+            rules = data["rules"] = []
+        if isinstance(rules, dict):
+            rules = data["rules"] = [rules]
+        if not isinstance(rules, list):
+            raise ValueError("现有 rules 必须为列表，已保留原文件")
+        if not any(isinstance(item, dict) and str(item.get("rule") or "").strip() == rule_expr
+                   and str(item.get("effect") or "").strip().lower() == clean_effect for item in rules):
+            rules.append(entry)
+        _write(target, data)
     return target
 
 
@@ -270,22 +292,25 @@ def remove_user_rule(user_dir: str | Path | None, rule_expr: str, effect: str) -
     target = user_permissions_path(user_dir)
     if not target.exists():
         return False
-    data = _load(target)
-    rules = data.get("rules")
-    if not isinstance(rules, list):
-        return False
-    clean_rule = str(rule_expr or "").strip()
-    clean_effect = str(effect or "").strip().lower()
-    kept = [
-        item for item in rules
-        if not (
-            isinstance(item, dict)
-            and str(item.get("rule") or "").strip() == clean_rule
-            and str(item.get("effect") or "").strip().lower() == clean_effect
-        )
-    ]
-    if len(kept) == len(rules):
-        return False
-    data["rules"] = kept
-    _write(target, data)
+    with _target_lock(target):
+        if not target.exists():
+            return False
+        data = _load(target)
+        rules = data.get("rules")
+        if not isinstance(rules, list):
+            return False
+        clean_rule = str(rule_expr or "").strip()
+        clean_effect = str(effect or "").strip().lower()
+        kept = [
+            item for item in rules
+            if not (
+                isinstance(item, dict)
+                and str(item.get("rule") or "").strip() == clean_rule
+                and str(item.get("effect") or "").strip().lower() == clean_effect
+            )
+        ]
+        if len(kept) == len(rules):
+            return False
+        data["rules"] = kept
+        _write(target, data)
     return True

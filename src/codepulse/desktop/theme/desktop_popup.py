@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import weakref
 
 from codepulse.desktop import ASSETS
 from math import ceil
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer, QPointF, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPixmap, QTextLayout
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QPointF, Signal
+from PySide6.QtGui import QColor, QEnterEvent, QFont, QFontMetrics, QHoverEvent, QMouseEvent, QPainter, QPalette, QPixmap, QTextLayout
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
@@ -361,6 +363,316 @@ def arm_trigger_replay_guard(trigger, ms: int | None = None) -> None:
         toggle.arm(ms)
 
 
+class _PopupHoverForwarder(QObject):
+    """在 Qt::Popup 抓取鼠标期间，把卡面外的悬停与移动事件同步给底下窗口里的控件。
+
+    Qt::Popup 打开时会全局抓取鼠标，导致主窗口里的会话行、侧栏按钮等控件收不到
+    Enter / Leave / HoverMove / MouseMove，鼠标滑过时完全不亮底框。这里在保持
+    Qt::Popup 语义（activePopupWidget、级联守卫、点击外部收起）的前提下，把落在
+    所有已开弹层卡面之外的指针移动同步给下方控件，并在弹层关闭时清理手动写入的
+    悬停态避免残留。
+    """
+
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        self._popups: dict[int, tuple[weakref.ref[QWidget], int]] = {}
+        self._connected_destroy: set[int] = set()
+        self._installed = False
+        self._forwarding = False
+        self._entered_chain: list[weakref.ref[QWidget]] = []
+        self._last_local_pos: QPointF | None = None
+
+    def register(self, popup: QWidget, *, inset: int = POPUP_MARGIN) -> None:
+        key = id(popup)
+        if key not in self._connected_destroy:
+            self._connected_destroy.add(key)
+            popup.destroyed.connect(lambda *_args, target_key=key: self._on_destroyed(target_key))
+        self._popups[key] = (weakref.ref(popup), int(inset))
+        self._sync_filter()
+
+    def unregister(self, popup: QWidget) -> None:
+        self._popups.pop(id(popup), None)
+        self._prune_popups()
+        if not self._visible_popups():
+            self._clear_target(settling=True)
+        self._sync_filter()
+
+    def _on_destroyed(self, key: int) -> None:
+        self._connected_destroy.discard(key)
+        self._popups.pop(key, None)
+        self._prune_popups()
+        if not self._visible_popups():
+            self._clear_target(settling=True)
+        self._sync_filter()
+
+    def _prune_popups(self) -> None:
+        stale = []
+        for key, (ref, _inset) in self._popups.items():
+            popup = ref()
+            if popup is None or not isValid(popup):
+                stale.append(key)
+        for key in stale:
+            self._popups.pop(key, None)
+            self._connected_destroy.discard(key)
+
+    def _visible_popups(self) -> list[tuple[QWidget, int]]:
+        self._prune_popups()
+        visible: list[tuple[QWidget, int]] = []
+        for ref, inset in self._popups.values():
+            popup = ref()
+            if popup is not None and isValid(popup) and popup.isVisible():
+                visible.append((popup, inset))
+        return visible
+
+    def _sync_filter(self) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        want = bool(self._visible_popups())
+        if want and not self._installed:
+            app.installEventFilter(self)
+            self._installed = True
+        elif not want and self._installed:
+            app.removeEventFilter(self)
+            self._installed = False
+
+    def _inside_any_popup_card(self, global_pos: QPoint) -> bool:
+        for popup, inset in self._visible_popups():
+            card = popup.rect().adjusted(inset, inset, -inset, -inset)
+            if card.isValid() and QRect(popup.mapToGlobal(card.topLeft()), card.size()).contains(global_pos):
+                return True
+        return False
+
+    def _in_popup_window(self, widget: QWidget | None) -> bool:
+        if widget is None or not isValid(widget):
+            return False
+        win = widget.window()
+        if win is None or not isValid(win):
+            return False
+        if id(win) in self._popups:
+            return True
+        return win.windowType() == Qt.WindowType.Popup
+
+    @staticmethod
+    def _host_window(popup: QWidget) -> QWidget | None:
+        trigger = getattr(popup, "trigger", None)
+        if isinstance(trigger, QWidget) and isValid(trigger):
+            win = trigger.window()
+            if win is not None and isValid(win) and win is not popup:
+                return win
+        parent = popup.parentWidget()
+        if parent is not None and isValid(parent):
+            win = parent.window()
+            if win is not None and isValid(win) and win is not popup:
+                return win
+        return None
+
+    @staticmethod
+    def _deepest_child_at(root: QWidget, global_pos: QPoint) -> QWidget | None:
+        pos = root.mapFromGlobal(global_pos)
+        if not root.rect().contains(pos):
+            return None
+        current = root
+        while True:
+            child = current.childAt(pos)
+            if child is None:
+                return current
+            pos = child.mapFrom(current, pos)
+            current = child
+
+    def _target_at(self, global_pos: QPoint, active: QWidget) -> QWidget | None:
+        widget_at = QApplication.widgetAt(global_pos)
+        if widget_at is not None and not self._in_popup_window(widget_at):
+            return widget_at
+        host = self._host_window(active)
+        if host is not None and host.isVisible():
+            return self._deepest_child_at(host, global_pos)
+        return None
+
+    def _live_entered_chain(self) -> list[QWidget]:
+        live: list[QWidget] = []
+        for ref in self._entered_chain:
+            w = ref()
+            if w is not None and isValid(w):
+                live.append(w)
+        return live
+
+    def _current_target(self) -> QWidget | None:
+        live = self._live_entered_chain()
+        return live[-1] if live else None
+
+    @staticmethod
+    def _chain_for(target: QWidget | None) -> list[QWidget]:
+        if target is None or not isValid(target) or not target.isVisible():
+            return []
+        chain: list[QWidget] = []
+        top = target.window()
+        current: QWidget | None = target
+        while current is not None and isValid(current):
+            chain.append(current)
+            if current is top:
+                break
+            current = current.parentWidget()
+        chain.reverse()
+        return chain
+
+    def _leave_widget(self, widget: QWidget, global_pos: QPoint, *, settling: bool, is_leaf: bool) -> None:
+        if not isValid(widget):
+            return
+        widget.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+        had_settling = getattr(widget, "_settling_hover_leave", False)
+        if settling:
+            widget._settling_hover_leave = True
+        try:
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.Leave))
+            if widget.testAttribute(Qt.WidgetAttribute.WA_Hover) or isinstance(widget.parentWidget(), QAbstractItemView):
+                old_lp = self._last_local_pos if (is_leaf and self._last_local_pos is not None) else QPointF(-1, -1)
+                QApplication.sendEvent(
+                    widget,
+                    QHoverEvent(QEvent.Type.HoverLeave, QPointF(-1, -1), QPointF(global_pos), old_lp),
+                )
+        finally:
+            if settling:
+                widget._settling_hover_leave = had_settling
+        if is_leaf:
+            widget.update()
+
+    @staticmethod
+    def _enter_widget(widget: QWidget, global_pos: QPoint, *, is_leaf: bool) -> None:
+        if not isValid(widget) or not widget.isVisible():
+            return
+        widget.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+        lp = QPointF(widget.mapFromGlobal(global_pos))
+        QApplication.sendEvent(widget, QEnterEvent(lp, lp, QPointF(global_pos)))
+        if widget.testAttribute(Qt.WidgetAttribute.WA_Hover) or isinstance(widget.parentWidget(), QAbstractItemView):
+            QApplication.sendEvent(
+                widget,
+                QHoverEvent(QEvent.Type.HoverEnter, lp, QPointF(global_pos), lp),
+            )
+        if is_leaf:
+            widget.update()
+
+    def _clear_target(self, global_pos: QPoint | None = None, *, settling: bool = False) -> None:
+        if not self._entered_chain:
+            self._last_local_pos = None
+            return
+        pos = global_pos if global_pos is not None else QPoint(-1, -1)
+        old_chain = self._live_entered_chain()
+        self._entered_chain = []
+        leaf = old_chain[-1] if old_chain else None
+        was_forwarding = self._forwarding
+        self._forwarding = True
+        try:
+            for w in reversed(old_chain):
+                self._leave_widget(w, pos, settling=settling, is_leaf=(w is leaf))
+        finally:
+            self._forwarding = was_forwarding
+            self._last_local_pos = None
+
+    def _forward_to(self, target: QWidget | None, global_pos: QPoint, modifiers: Qt.KeyboardModifier) -> None:
+        old_chain = self._live_entered_chain()
+        old_target = old_chain[-1] if old_chain else None
+        new_chain = self._chain_for(target)
+        new_target = new_chain[-1] if new_chain else None
+
+        prefix = 0
+        limit = min(len(old_chain), len(new_chain))
+        while prefix < limit and old_chain[prefix] is new_chain[prefix]:
+            prefix += 1
+
+        to_leave = list(reversed(old_chain[prefix:]))
+        to_enter = new_chain[prefix:]
+
+        self._forwarding = True
+        try:
+            for w in to_leave:
+                self._leave_widget(w, global_pos, settling=False, is_leaf=(w is old_target))
+            self._entered_chain = [weakref.ref(w) for w in new_chain]
+            for w in to_enter:
+                self._enter_widget(w, global_pos, is_leaf=(w is new_target))
+
+            if new_target is None or not isValid(new_target):
+                self._last_local_pos = None
+                return
+
+            lp = QPointF(new_target.mapFromGlobal(global_pos))
+            old_lp = self._last_local_pos if (old_target is new_target and self._last_local_pos is not None) else lp
+            self._last_local_pos = lp
+            for w in new_chain:
+                if not isValid(w):
+                    continue
+                if w is new_target or w.testAttribute(Qt.WidgetAttribute.WA_Hover):
+                    w_lp = lp if w is new_target else QPointF(w.mapFromGlobal(global_pos))
+                    w_old = old_lp if w is new_target else w_lp
+                    QApplication.sendEvent(
+                        w,
+                        QHoverEvent(QEvent.Type.HoverMove, w_lp, QPointF(global_pos), w_old),
+                    )
+            if isValid(new_target) and new_target.hasMouseTracking():
+                QApplication.sendEvent(
+                    new_target,
+                    QMouseEvent(
+                        QEvent.Type.MouseMove,
+                        lp,
+                        QPointF(global_pos),
+                        Qt.MouseButton.NoButton,
+                        Qt.MouseButton.NoButton,
+                        modifiers,
+                    ),
+                )
+        finally:
+            self._forwarding = False
+
+    def eventFilter(self, watched, event):
+        if self._forwarding or event.type() != QEvent.Type.MouseMove:
+            return False
+        if not isinstance(watched, QWidget) or not isValid(watched):
+            return False
+        active = QApplication.activePopupWidget()
+        if active is None or id(active) not in self._popups or not active.isVisible():
+            return False
+        if watched.window() is not active:
+            return False
+        global_pos = event.globalPosition().toPoint()
+        if event.buttons() != Qt.MouseButton.NoButton:
+            if not self._inside_any_popup_card(global_pos):
+                self._clear_target(global_pos)
+            return False
+        if self._inside_any_popup_card(global_pos):
+            self._clear_target(global_pos)
+            return False
+        target = self._target_at(global_pos, active)
+        self._forward_to(target, global_pos, event.modifiers())
+        return False
+
+
+_HOVER_FORWARDER: _PopupHoverForwarder | None = None
+
+
+def _hover_forwarder() -> _PopupHoverForwarder | None:
+    global _HOVER_FORWARDER
+    app = QApplication.instance()
+    if app is None:
+        return None
+    if _HOVER_FORWARDER is None or not isValid(_HOVER_FORWARDER) or _HOVER_FORWARDER.parent() is not app:
+        _HOVER_FORWARDER = _PopupHoverForwarder(app)
+    return _HOVER_FORWARDER
+
+
+def register_hover_popup(popup: QWidget, *, inset: int = POPUP_MARGIN) -> None:
+    """在弹层可见期间登记指针悬停转发。"""
+    forwarder = _hover_forwarder()
+    if forwarder is not None:
+        forwarder.register(popup, inset=inset)
+
+
+def unregister_hover_popup(popup: QWidget) -> None:
+    """弹层收起后注销指针悬停转发并清理残留的悬停状态。"""
+    forwarder = _hover_forwarder()
+    if forwarder is not None:
+        forwarder.unregister(popup)
+
+
 class WhitePopup(QWidget):
     """Opaque themed menu with a small neutral shadow inside its own bounds."""
     corner_radius = 14
@@ -369,6 +681,8 @@ class WhitePopup(QWidget):
     trigger = None
 
     def __init__(self, owner, flags=Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint):
+        if flags & Qt.WindowType.FramelessWindowHint:
+            flags |= Qt.WindowType.NoDropShadowWindowHint
         super().__init__(owner, flags)
         self._font_refresh_pending = False
         self._typography_ready = False
@@ -461,6 +775,8 @@ class WhitePopup(QWidget):
         super().showEvent(event)
         self._refresh_fonts()
         clamp_popup_to_screen(self)
+        if self.windowType() == Qt.WindowType.Popup:
+            register_hover_popup(self, inset=POPUP_MARGIN)
 
     def hideEvent(self, event):
         """收起时把触发器拉回静止态（设计说明见 `settle_popup_trigger`）。
@@ -471,6 +787,7 @@ class WhitePopup(QWidget):
         只在"有鼠标按下进过这个弹层"时为真——用它区分 Esc 的键盘收起，键盘流程
         不清焦点。
         """
+        unregister_hover_popup(self)
         super().hideEvent(event)
         trigger = self.trigger
         if not isinstance(trigger, QWidget):

@@ -649,3 +649,80 @@ def test_inline_other_input_caret_matches_prompt_edit_style_and_position(window,
     text_mid = (text_ys[0] + text_ys[-1] + 1) / 2.0
     assert abs(caret_mid - text_mid) <= 1.5 * dpr
     assert caret_ys[0] < text_ys[0] and caret_ys[-1] > text_ys[-1]
+
+
+def test_multi_question_page_switch_paints_settled_geometry_without_flicker(window, qapp):
+    """多题来回切换时首帧绘制就必须落在最终几何，禁止先画一帧虚高错位的字迹。"""
+    from types import SimpleNamespace
+    from PySide6.QtCore import QEvent, QObject
+    from codepulse.desktop.chat.desktop_clarification import ClarificationCard, ClarificationOptionButton
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    window.resize(1100, 720)
+    window.show()
+    QApplication.processEvents()
+
+    question = SimpleNamespace(
+        question='GitHub 配置就绪，PAT 怎么给？',
+        reason='',
+        options=[],
+        questions=[
+            SimpleNamespace(
+                question='GitHub 配置就绪，PAT 怎么给？',
+                reason='',
+                options=[
+                    {'label': '粘在下面，你写成明文，立即生效（推荐）'},
+                    {'label': '我自己 setx GITHUB_PAT，然后重启 CodePulse'},
+                    {'label': '先保持现状，以后再说'},
+                ],
+            ),
+            SimpleNamespace(
+                question='同步写入哪种默认权限范围？',
+                reason='',
+                options=[
+                    {'label': '仅读取公开与当前项目仓库（推荐）'},
+                    {'label': '允许读写当前项目 PR 与 Issue'},
+                ],
+            ),
+        ],
+    )
+    window.conversation.history.append(SimpleNamespace(role='assistant', content=''))
+    card = ClarificationCard(window, question)
+    card._progress = 1.0
+    card.relayout()
+    card.show()
+    QTest.qWait(30)
+    QApplication.processEvents()
+
+    bad_paints = []
+    label_paints = []
+
+    class PaintWatch(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() != QEvent.Type.Paint:
+                return False
+            if obj is card.question_label:
+                label_paints.append((card.current_index, obj.y(), card.content.height(), card.height()))
+                if obj.y() > ui_px(18) or card.content.height() > card.height():
+                    bad_paints.append(('question_label', obj.y(), card.content.height(), card.height()))
+            elif isinstance(obj, ClarificationOptionButton) and card.isAncestorOf(obj):
+                if obj.width() < card.content.width() - ui_px(64) or obj.geometry().bottom() > card.content.height():
+                    bad_paints.append(('option', obj.geometry().getRect(), card.content.height()))
+            return False
+
+    watch = PaintWatch()
+    qapp.installEventFilter(watch)
+    try:
+        for action in (card.next_button.click, card.prev_button.click, card.next_button.click, card.prev_button.click):
+            action()
+            QApplication.processEvents()
+            QTest.qWait(30)
+            QApplication.processEvents()
+    finally:
+        qapp.removeEventFilter(watch)
+        card.dispose()
+        QApplication.processEvents()
+
+    assert label_paints, '切页期间未捕获到任何标题绘制事件'
+    assert not bad_paints, f'切页首帧出现未落定的错位绘制: {bad_paints}'
+

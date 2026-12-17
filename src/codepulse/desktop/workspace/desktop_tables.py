@@ -21,6 +21,10 @@ _TABLE_KIND = QTextFormat.Property.UserProperty + 39
 _BASE_PADDING = QTextFormat.Property.UserProperty + 40
 _INDEX_TEXT_WIDTH = QTextFormat.Property.UserProperty + 41
 _COLUMN_WEIGHTS = QTextFormat.Property.UserProperty + 42
+TABLE_CELL_BLOCK = QTextFormat.Property.UserProperty + 43
+_COLUMN_MAX_WIDTHS = QTextFormat.Property.UserProperty + 44
+_EXTRA_RIGHT_COLUMNS = QTextFormat.Property.UserProperty + 45
+_EXPLICIT_ALIGNMENTS = QTextFormat.Property.UserProperty + 46
 _INDEX_HEADERS = {'#', '序号', '编号', '序', 'no', 'no.', 'index'}
 _NUMBER = re.compile(r'^[¥￥$€£]?[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:%|％|ms|s|秒|分|分钟|h|小时|天|元|万|亿|KB|MB|GB|TB|次|个|人)?$', re.I)
 
@@ -31,6 +35,7 @@ class TableProfile:
     numeric_columns: tuple[int, ...]
     weights: tuple[float, ...]
     index_text_width: float = 0
+    max_widths: tuple[float, ...] = ()
 
 
 def cell_text(cell):
@@ -39,17 +44,52 @@ def cell_text(cell):
     return cursor.selectedText()
 
 
+def _cell_line_width(cell, metrics):
+    """Measure the widest single line in a cell, including inline-code pill inset."""
+    best = 0.0
+    cursor = cell.firstCursorPosition()
+    end = cell.lastCursorPosition().position()
+    while cursor.position() <= end:
+        block = cursor.block()
+        line_w = 0.0
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid():
+                text = frag.text()
+                cf = frag.charFormat()
+                fm = QFontMetricsF(cf.font()) if cf.fontFixedPitch() else metrics
+                parts = re.split(r'[\r\n\u2028\u2029]', text)
+                for idx, part in enumerate(parts):
+                    if idx > 0:
+                        best = max(best, line_w)
+                        line_w = 0.0
+                    if part:
+                        line_w += fm.horizontalAdvance(part)
+                if cf.fontFixedPitch() and text.strip():
+                    # Inline code pills paint a horizontal backdrop (~5.5px per side).
+                    line_w += 12.0
+            it += 1
+        best = max(best, line_w)
+        if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
+            break
+    return best
+
+
 def table_profile(table, metrics):
     """Infer only presentation from actual cells; never invent labels or values."""
     columns = [[cell_text(table.cellAt(row, column)).strip()
                 for row in range(table.rows())] for column in range(table.columns())]
     numeric = []
     weights = []
+    max_widths = []
     for column, values in enumerate(columns):
         populated = [value for value in values[1:] if value not in {'', '-', '—', '–', 'N/A'}]
         if populated and sum(bool(_NUMBER.fullmatch(value.replace('\u202f', ''))) for value in populated) / len(populated) >= .8:
             numeric.append(column)
-        lengths = sorted(metrics.horizontalAdvance(value) for value in values)
+        advances = [_cell_line_width(table.cellAt(row, column), metrics) for row in range(table.rows())]
+        max_widths.append(max(advances, default=0.0))
+        lengths = sorted(advances)
         typical = lengths[min(len(lengths) - 1, round((len(lengths) - 1) * .8))]
         weights.append(math.sqrt(max(metrics.height() * 3, min(typical, metrics.height() * 28))))
     # A row number is navigation, not a quantitative data series. Do not let
@@ -77,19 +117,132 @@ def table_profile(table, metrics):
             first = min(.22, max(.13, weights[0] / sum(weights)))
             rest = sum(weights[1:])
             weights = [first] + [(1 - first) * weight / rest for weight in weights[1:]]
-    return TableProfile(kind, tuple(numeric), tuple(weights), index_text_width)
+    return TableProfile(kind, tuple(numeric), tuple(weights), index_text_width, tuple(max_widths))
 
 
-def _column_constraints(weights, index_text_width, width, padding):
-    if index_text_width:
+def _extra_right_padding(h_padding):
+    return max(8, round(h_padding * .85)) if h_padding > 6 else max(4, round(h_padding * .5))
+
+
+def _detect_explicit_alignments(table):
+    """Capture explicit Markdown column alignments before auto-styling runs."""
+    cols = table.columns()
+    sample_row = 1 if table.rows() > 1 else 0
+    explicit = []
+    for col in range(cols):
+        align = table.cellAt(sample_row, col).firstCursorPosition().blockFormat().alignment()
+        if align & Qt.AlignmentFlag.AlignHCenter:
+            explicit.append('center')
+        elif align & Qt.AlignmentFlag.AlignRight:
+            explicit.append('right')
+        else:
+            explicit.append('left')
+    return tuple(explicit)
+
+
+def _resolve_column_alignments(table, profile, explicit):
+    """Keep tables uniformly left-aligned; only auto-right-align trailing numeric series in data tables."""
+    cols = table.columns()
+    numeric_set = set(profile.numeric_columns)
+    trailing_numeric = set()
+    if profile.kind == 'data':
+        for col in range(cols - 1, -1, -1):
+            if col == 0 and profile.index_text_width:
+                break
+            if col in numeric_set:
+                trailing_numeric.add(col)
+            elif explicit[col] == 'right':
+                continue
+            else:
+                break
+    alignments = []
+    for col in range(cols):
+        if col == 0 and profile.index_text_width:
+            alignments.append('center')
+        elif explicit[col] in {'center', 'right'}:
+            alignments.append(explicit[col])
+        elif col in trailing_numeric:
+            alignments.append('right')
+        else:
+            alignments.append('left')
+    extra_right = tuple(
+        col for col in range(cols - 1)
+        if alignments[col] == 'right' and alignments[col + 1] == 'left'
+    )
+    return tuple(alignments), extra_right
+
+
+def _column_constraints(
+    weights, index_text_width, width, padding, max_widths=None, extra_right_columns=(), kind=None,
+):
+    n = len(weights)
+    if n <= 0:
+        return []
+    width = max(1.0, float(width))
+    if not max_widths or len(max_widths) != n:
+        if index_text_width and n > 1:
+            index_percent = min(90, (index_text_width + padding * 2) / width * 100)
+            rest = sum(weights[1:])
+            percentages = [index_percent] + [(100 - index_percent) * weight / rest for weight in weights[1:]]
+        else:
+            total = sum(weights)
+            percentages = [weight / total * 100 for weight in weights]
+        return [QTextLength(QTextLength.Type.PercentageLength, value) for value in percentages]
+
+    extra_set = set(extra_right_columns or ())
+    extra_pad = _extra_right_padding(padding)
+    alloc = {}
+    if index_text_width and n > 1:
         # Qt percentages refer to the entire frame, not the space remaining
         # after a fixed column. Reserve the index first, then share the rest.
-        index_percent = min(90, (index_text_width + padding * 2) / max(1, width) * 100)
-        rest = sum(weights[1:])
-        percentages = [index_percent] + [(100 - index_percent) * weight / rest for weight in weights[1:]]
+        index_px = min(width * .9, index_text_width + padding * 2)
+        alloc[0] = index_px
+        cols = list(range(1, n))
+        avail = max(1.0, width - index_px)
     else:
-        total = sum(weights)
-        percentages = [weight / total * 100 for weight in weights]
+        cols = list(range(n))
+        avail = width
+
+    desired = {
+        col: max(0.0, float(max_widths[col])) + padding * 2 + (extra_pad if col in extra_set else 0.0) + 4.0
+        for col in cols
+    }
+    desired_total = sum(desired.values())
+    if desired_total <= avail:
+        surplus = avail - desired_total
+        # Equal surplus per column produces uniform inter-column visual gaps and right margin.
+        share = surplus / len(cols)
+        for col in cols:
+            alloc[col] = desired[col] + share
+        # Keep 2-column key-value description tables from stretching a short label across half the card.
+        if kind == 'description' and len(cols) == 2:
+            key_cap = max(desired[cols[0]], avail * .32)
+            if alloc[cols[0]] > key_cap:
+                excess = alloc[cols[0]] - key_cap
+                alloc[cols[0]] = key_cap
+                alloc[cols[1]] += excess
+    else:
+        # Water-fill short columns at their natural single-line width so compact
+        # metadata/counts never bloat or wrap, and share remaining space among wrapping prose.
+        remaining = list(cols)
+        budget = avail
+        while remaining:
+            fair = budget / len(remaining)
+            settled = [col for col in remaining if desired[col] <= fair]
+            if not settled:
+                break
+            for col in settled:
+                alloc[col] = desired[col]
+                budget -= desired[col]
+            remaining = [col for col in remaining if col not in alloc]
+        if remaining:
+            rem_weight = sum(weights[col] for col in remaining)
+            for col in remaining:
+                alloc[col] = budget * weights[col] / rem_weight if rem_weight > 0 else budget / len(remaining)
+
+    px_widths = [max(1.0, alloc[col]) for col in range(n)]
+    total_px = sum(px_widths)
+    percentages = [px / total_px * 100.0 for px in px_widths]
     return [QTextLength(QTextLength.Type.PercentageLength, value) for value in percentages]
 
 
@@ -99,7 +252,7 @@ def table_kind(table):
 
 def table_clipboard(table):
     """Offer both plain TSV and an HTML table for spreadsheet/document paste."""
-    values = [[cell_text(table.cellAt(row, column)).replace('\u2029', '\n')
+    values = [[cell_text(table.cellAt(row, column)).replace('\u2029', '\n').replace('\u2028', '\n')
                for column in range(table.columns())] for row in range(table.rows())]
     mime = QMimeData()
     mime.setText('\n'.join('\t'.join(value.replace('\t', ' ').replace('\n', ' ') for value in row)
@@ -140,36 +293,55 @@ def _horizontal_padding(padding):
     return padding + (max(3, round(padding * .28)) if padding > 6 else 0)
 
 
-def _apply_cell_padding(cell, v_padding, h_padding):
+def _apply_cell_padding(cell, v_padding, l_padding, r_padding=None):
+    if r_padding is None:
+        r_padding = l_padding
     cell_fmt = cell.format().toTableCellFormat()
     changed = (
         cell_fmt.topPadding() != v_padding
         or cell_fmt.bottomPadding() != v_padding
-        or cell_fmt.leftPadding() != h_padding
-        or cell_fmt.rightPadding() != h_padding
+        or cell_fmt.leftPadding() != l_padding
+        or cell_fmt.rightPadding() != r_padding
     )
     if changed:
         cell_fmt.setTopPadding(v_padding)
         cell_fmt.setBottomPadding(v_padding)
-        cell_fmt.setLeftPadding(h_padding)
-        cell_fmt.setRightPadding(h_padding)
+        cell_fmt.setLeftPadding(l_padding)
+        cell_fmt.setRightPadding(r_padding)
         cell.setFormat(cell_fmt)
 
 
-def style_tables(document, font):
+def style_tables(document, font, width=None):
     """Keep Qt's text layout, selection and wrapping; replace its default grid."""
     metrics = QFontMetricsF(font)
     base_px = font.pixelSize() if font.pixelSize() > 0 else max(12, round(metrics.height() * .7))
     header_px = max(11, round(base_px * .93))
+    align_map = {
+        'left': Qt.AlignmentFlag.AlignLeft,
+        'center': Qt.AlignmentFlag.AlignHCenter,
+        'right': Qt.AlignmentFlag.AlignRight,
+    }
+    target_width = float(width) if (width is not None and width > 0) else document.textWidth()
     for table in tables(document):
         profile = table_profile(table, metrics)
         fmt = table.format()
+        stored_explicit = fmt.property(_EXPLICIT_ALIGNMENTS)
+        if fmt.property(_ROUNDED_TABLE) and stored_explicit and len(stored_explicit) == table.columns():
+            explicit = tuple(stored_explicit)
+        else:
+            explicit = _detect_explicit_alignments(table)
+        col_alignments, extra_right_columns = _resolve_column_alignments(table, profile, explicit)
+        extra_right_set = set(extra_right_columns)
         fmt.setProperty(_ROUNDED_TABLE, True)
         fmt.setProperty(_TABLE_KIND, profile.kind)
         fmt.setProperty(_INDEX_TEXT_WIDTH, profile.index_text_width)
         fmt.setProperty(_COLUMN_WEIGHTS, profile.weights)
+        fmt.setProperty(_COLUMN_MAX_WIDTHS, profile.max_widths)
+        fmt.setProperty(_EXTRA_RIGHT_COLUMNS, extra_right_columns)
+        fmt.setProperty(_EXPLICIT_ALIGNMENTS, explicit)
         padding = max(11, round(metrics.height() * .58))
         h_padding = _horizontal_padding(padding)
+        extra_right = _extra_right_padding(h_padding)
         fmt.setProperty(_BASE_PADDING, padding)
         fmt.setBorder(0)
         fmt.setCellSpacing(0)
@@ -177,9 +349,10 @@ def style_tables(document, font):
         fmt.setTopMargin(max(14, round(metrics.height() * .75)))
         fmt.setBottomMargin(max(10, round(metrics.height() * .5)))
         fmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
-        width = document.textWidth() - document.documentMargin() * 2
+        inner_width = target_width - document.documentMargin() * 2 if target_width > 0 else 640
         fmt.setColumnWidthConstraints(_column_constraints(
-            profile.weights, profile.index_text_width, width if width > 0 else 640, h_padding))
+            profile.weights, profile.index_text_width, inner_width if inner_width > 0 else 640, h_padding,
+            profile.max_widths, extra_right_columns, profile.kind))
         fmt.setHeaderRowCount(1)
         fmt.setBackground(QBrush(Qt.BrushStyle.NoBrush))
         table.setFormat(fmt)
@@ -193,8 +366,9 @@ def style_tables(document, font):
                 cell_fmt.setTopPadding(padding)
                 cell_fmt.setBottomPadding(padding)
                 cell_fmt.setLeftPadding(h_padding)
-                cell_fmt.setRightPadding(h_padding)
+                cell_fmt.setRightPadding(h_padding + (extra_right if column in extra_right_set else 0))
                 cell.setFormat(cell_fmt)
+                target_align = align_map[col_alignments[column]]
                 cursor = cell.firstCursorPosition()
                 while cursor.position() <= cell.lastCursorPosition().position():
                     block = cursor.block()
@@ -205,11 +379,9 @@ def style_tables(document, font):
                     # short labels toward the bottom border of each row.
                     layout.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
                     layout.setNonBreakableLines(False)
-                    if column == 0 and profile.index_text_width:
-                        layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-                    elif column in profile.numeric_columns:
-                        if not layout.alignment() & Qt.AlignmentFlag.AlignHCenter:
-                            layout.setAlignment(Qt.AlignmentFlag.AlignRight)
+                    layout.setProperty(TABLE_CELL_BLOCK, True)
+                    v_align = layout.alignment() & Qt.AlignmentFlag.AlignVertical_Mask
+                    layout.setAlignment(target_align | v_align)
                     cursor.setBlockFormat(layout)
                     if row == 0:
                         runs = []
@@ -235,8 +407,8 @@ def style_tables(document, font):
                                 hc.mergeCharFormat(hfmt)
                     if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
                         break
-    if document.textWidth() > 0:
-        reflow_tables(document, document.textWidth(), font)
+    if target_width > 0:
+        reflow_tables(document, target_width, font)
 
 
 def reflow_tables(document, width, font):
@@ -261,16 +433,26 @@ def reflow_tables(document, width, font):
         room = width / max(1, table.columns())
         padding = max(4, min(base, round((room - em * 3) / 2)))
         h_padding = _horizontal_padding(padding)
+        extra_right_columns = tuple(fmt.property(_EXTRA_RIGHT_COLUMNS) or ())
+        extra_right_set = set(extra_right_columns)
+        extra_right = _extra_right_padding(h_padding)
         changed = fmt.cellPadding() != padding
         if changed:
             fmt.setCellPadding(padding)
             for row in range(table.rows()):
                 for column in range(table.columns()):
-                    _apply_cell_padding(table.cellAt(row, column), padding, h_padding)
-        if fmt.property(_INDEX_TEXT_WIDTH):
+                    _apply_cell_padding(
+                        table.cellAt(row, column),
+                        padding,
+                        h_padding,
+                        h_padding + (extra_right if column in extra_right_set else 0),
+                    )
+        max_widths = fmt.property(_COLUMN_MAX_WIDTHS)
+        if fmt.property(_INDEX_TEXT_WIDTH) or max_widths:
             constraints = _column_constraints(
                 fmt.property(_COLUMN_WEIGHTS), fmt.property(_INDEX_TEXT_WIDTH),
-                width - document.documentMargin() * 2, h_padding)
+                width - document.documentMargin() * 2, h_padding,
+                max_widths, extra_right_columns, fmt.property(_TABLE_KIND))
             existing = fmt.columnWidthConstraints()
             if (len(existing) != len(constraints)
                     or any(abs(a.rawValue() - b.rawValue()) * max(1.0, width) / 100.0 >= 1.0

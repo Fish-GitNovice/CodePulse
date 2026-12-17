@@ -149,3 +149,39 @@ def test_composer_outline_stays_uniform_at_half_pixel_origin_and_casts_soft_shad
     mid_y = int((tl.y() + composer.height() * 0.6) * dpr)
     assert image.pixelColor(right_x + 2, mid_y).red() < image.pixelColor(right_x + 18, mid_y).red()
     assert image.pixelColor(mid_x, top_row - 3).red() == image.pixelColor(mid_x, top_row - 1).red()
+
+
+def test_composer_glow_does_not_paint_shifted_ghost_in_transcript(client):
+    """`_TranscriptContent`/`TranscriptViewport` 与 `composer` 是兄弟控件，
+    不能直接用 `composer.mapTo(target, QPoint())` 换算坐标，否则会把输入卡阴影
+    错位画到对话区右侧。"""
+    from PySide6.QtCore import QPoint
+    from codepulse.desktop.chat.desktop_transcript import _composer_origin_in
+    from theme_actions import choose_theme
+
+    choose_theme(client, theme.LIGHT)
+    client.transcript.start_message('user', '你好')
+    client.transcript.start_message('assistant', '你好，需要我帮你做什么？')
+    settle(client)
+
+    composer = client.composer
+    stage = client.transcript.parentWidget()
+    content = client.transcript.content
+    vp = client.transcript.viewport()
+
+    # 1. Verify exact local coordinates against global mapping for both siblings.
+    assert _composer_origin_in(composer, vp, stage) == vp.mapFromGlobal(composer.mapToGlobal(QPoint()))
+    assert _composer_origin_in(composer, content, stage) == content.mapFromGlobal(composer.mapToGlobal(QPoint()))
+
+    # 2. Verify no ghost gray shadow block appears in the right-hand blank area of the transcript.
+    image = vp.grab().toImage()
+    dpr = image.devicePixelRatio()
+    canvas = theme.token_color('canvas')
+    # Sample well above the composer (>24px above composer top) on the right side of the viewport.
+    composer_top = _composer_origin_in(composer, vp, stage).y()
+    probe_y = int(max(40, composer_top - 45) * dpr)
+    probe_x = int((vp.width() - 36) * dpr)
+    pixel = image.pixelColor(probe_x, probe_y)
+    assert abs(pixel.red() - canvas.red()) <= 2, (pixel.name(), canvas.name())
+    assert abs(pixel.green() - canvas.green()) <= 2, (pixel.name(), canvas.name())
+    assert abs(pixel.blue() - canvas.blue()) <= 2, (pixel.name(), canvas.name())

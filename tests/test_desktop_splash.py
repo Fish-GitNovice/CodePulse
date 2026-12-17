@@ -89,12 +89,7 @@ def test_finish_shows_window_and_closes_splash(app):
 
 
 def test_main_creates_splash_after_single_instance_guard():
-    """接线契约：splash 必须在单实例守卫之后——重复启动应唤醒旧窗口而非闪新 splash。
-
-    守卫已随账号门禁一起上移到 ``desktop_launch.main()``：第二实例要在登录窗
-    之前被拦下，而登录窗又必须早于 ``desktop_glass`` 的导入。所以这里的顺序
-    断言改为「launch 里守卫在最前」+「glass.main 里 splash 在主窗口之前」。
-    """
+    """接线契约：splash 必须在单实例守卫之后——重复启动应唤醒旧窗口而非闪新 splash。"""
     import inspect
 
     from codepulse.desktop import desktop_glass, desktop_glass_startup
@@ -102,11 +97,10 @@ def test_main_creates_splash_after_single_instance_guard():
 
     launch_source = inspect.getsource(desktop_launch.main)
     guard = launch_source.find("instance.acquire()")
-    gate = launch_source.find("startup_account(accounts)")
-    glass_call = launch_source.find("desktop_main(account_store=accounts")
+    glass_call = launch_source.find("desktop_main(")
     assert guard != -1, "launch.main() 里应保留单实例守卫"
     assert glass_call != -1, "launch.main() 里应调用桌面主入口"
-    assert guard < gate < glass_call, "顺序必须是 守卫 → 登录门禁 → 桌面主入口"
+    assert guard < glass_call, "顺序必须是 守卫 → 桌面主入口"
 
     glass_source = inspect.getsource(desktop_glass.main)
     assert "launch_desktop_app(" in glass_source

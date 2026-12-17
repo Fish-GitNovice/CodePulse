@@ -243,3 +243,41 @@ def test_workspace_and_detail_viewports_keep_transparent_base(window):
         assert detail.output.viewport().palette().color(QPalette.ColorRole.Base).alpha() == 0
     bg.deleteLater()
     sd.deleteLater()
+
+
+def test_closing_last_foreign_or_deleted_session_tab_keeps_workspace_open(window):
+    from codepulse.sessions import get_session_file_path
+
+    ws = window.file_workspace
+    window._adopt_session("sess-a")
+    session_file = get_session_file_path(window.project, "sess-a").parent / "notes.md"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text("# Session A\n", encoding="utf-8")
+
+    ws.open_file(session_file)
+    settle(window)
+    assert ws.requested_open is True
+    assert not ws.isHidden()
+    assert ws.tabs.count() == 1
+
+    # Switching to another session closes sess-a's internal file tab, but must keep the right panel open.
+    window._adopt_session("sess-b")
+    ws.sync_context(force=True)
+    assert ws.requested_open is True
+    assert not ws.isHidden()
+    assert ws.tabs.count() == 1
+    assert ws._tab_kind(0) == FileWorkspace.TAB_HOME
+
+    # Deleting a session whose internal file is the only open tab must also keep the right panel open.
+    ws.close_tab(0)
+    assert ws.requested_open is False
+    ws.open_file(session_file)
+    settle(window)
+    assert ws.requested_open is True
+    assert not ws.isHidden()
+
+    ws.close_session_paths(session_file.parent)
+    assert ws.requested_open is True
+    assert not ws.isHidden()
+    assert ws.tabs.count() == 1
+    assert ws._tab_kind(0) == FileWorkspace.TAB_HOME

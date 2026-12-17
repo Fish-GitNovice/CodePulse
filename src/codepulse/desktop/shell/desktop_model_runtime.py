@@ -1,7 +1,7 @@
 """Model configuration loading, caching, provider switching, and runtime synchronization."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 import os
 from pathlib import Path
 from typing import Callable
@@ -10,7 +10,11 @@ from PySide6.QtCore import QSignalBlocker
 
 from codepulse import model_scope
 from codepulse.config import ConfigChangedError, ConfigError, user_config_path
-from codepulse.desktop.chat.desktop_model_selection import model_index, model_key
+from codepulse.desktop.chat.desktop_model_selection import (
+    filter_enabled_providers,
+    model_index,
+    model_key,
+)
 from codepulse.desktop.shell import desktop_panels
 from codepulse.runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
 
@@ -139,6 +143,8 @@ class ModelRuntimeController:
         if index < 0:
             return
         host = self.host
+        if not getattr(host, "providers", None) or not (0 <= host.provider_index < len(host.providers)):
+            return
         if getattr(host.providers[host.provider_index], "thinking", None) is False:
             self.sync_reasoning_picker()
             return
@@ -181,6 +187,7 @@ class ModelRuntimeController:
             return None
         providers = builder.result_providers()
         if not providers:
+            host._set_status("请至少保留或配置一个模型提供商。")
             return None
         page = builder._models_page
         try:
@@ -203,18 +210,24 @@ class ModelRuntimeController:
         except ConfigChangedError as exc:
             latest = self.model_config_path()
             try:
-                selected_cfg = host.providers[min(max(host.provider_index, 0), len(host.providers) - 1)]
+                selected_cfg = (
+                    host.providers[min(max(host.provider_index, 0), len(host.providers) - 1)]
+                    if host.providers else None
+                )
                 loaded = self.load_model_config_file(latest)
                 host.config = (
                     replace(host.config, providers=loaded.providers, image_providers=loaded.image_providers)
                     if self.source_override else loaded
                 )
-                host.providers = host.config.providers
-                host.provider_index = next(
-                    (i for i, cfg in enumerate(host.providers)
-                     if cfg.name == selected_cfg.name and cfg.model == selected_cfg.model),
-                    next((i for i, cfg in enumerate(host.providers) if cfg.name == selected_cfg.name), 0),
-                )
+                host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
+                if selected_cfg is not None and host.providers:
+                    host.provider_index = next(
+                        (i for i, cfg in enumerate(host.providers)
+                         if cfg.name == selected_cfg.name and cfg.model == selected_cfg.model),
+                        next((i for i, cfg in enumerate(host.providers) if cfg.name == selected_cfg.name), 0),
+                    )
+                else:
+                    host.provider_index = 0
                 self.rebuild_provider_menu()
                 with QSignalBlocker(host.provider_menu):
                     host.provider_menu.setCurrentIndex(host.provider_index)
@@ -228,9 +241,12 @@ class ModelRuntimeController:
         except (OSError, ConfigError) as exc:
             host._set_status(f"保存模型配置失败：{exc}")
             return None
-        host.providers = host.config.providers
-        host.provider_index = min(max(host.provider_index, 0), max(0, len(host.providers) - 1))
+        host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
+        host.provider_index = model_index(host.providers, host.preferences)
         self.rebuild_provider_menu()
+        with QSignalBlocker(host.provider_menu):
+            if host.providers:
+                host.provider_menu.setCurrentIndex(host.provider_index)
         self.sync_provider_runtime()
         page.mark_saved()
         if host._model_config_watch is not None:
@@ -290,7 +306,9 @@ class ModelRuntimeController:
         if target_stat is not None and cache_key in cache:
             cfg = cache.pop(cache_key)
             cache[cache_key] = cfg
-            return replace(cfg, providers=list(cfg.providers), image_providers=list(cfg.image_providers))
+            if is_dataclass(cfg) and not isinstance(cfg, type):
+                return replace(cfg, providers=list(cfg.providers), image_providers=list(cfg.image_providers))
+            return cfg
         if is_global or project is None or not target.is_file():
             cfg = load_fn(target)
         else:
@@ -324,7 +342,7 @@ class ModelRuntimeController:
             replace(host.config, providers=loaded.providers, image_providers=loaded.image_providers)
             if self.source_override else loaded
         )
-        host.providers = host.config.providers
+        host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
         host.provider_index = model_index(host.providers, host.preferences)
         same_connection = False
         if previous is not None and not any(model_key(item) == preferred for item in host.providers):
@@ -336,7 +354,8 @@ class ModelRuntimeController:
         host.preferences.provider_index = host.provider_index
         self.rebuild_provider_menu()
         with QSignalBlocker(host.provider_menu):
-            host.provider_menu.setCurrentIndex(host.provider_index)
+            if host.providers:
+                host.provider_menu.setCurrentIndex(host.provider_index)
         self.sync_provider_runtime()
         if same_connection:
             self.persist_preferences(provider_index=host.provider_index)
@@ -345,6 +364,9 @@ class ModelRuntimeController:
         if page is not None and page._editor is None and not page.providers_changed():
             if page.config_path() != path or page.source_version() != config_version(path):
                 page.replace_from_disk(host.providers, host.provider_index, path)
+        web_bridge = getattr(builder, "_web_bridge", None)
+        if web_bridge is not None:
+            web_bridge.push_external_providers()
 
     def adopt_remembered_catalogue(self) -> bool:
         host = self.host
@@ -365,11 +387,21 @@ class ModelRuntimeController:
         if not any(model_key(item) == key for item in remembered.providers):
             return False
         host.config = replace(host.config, providers=remembered.providers)
-        host.providers = host.config.providers
+        host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
         self.source_override = Path(source)
         return True
 
+    @staticmethod
+    def _is_empty_or_missing_config(path: Path, exc: ConfigError) -> bool:
+        msg = str(exc)
+        if not path.exists() and "配置文件不存在" in msg:
+            return True
+        if path.is_file() and "providers 列表不能为空" in msg:
+            return True
+        return False
+
     def load_project_context(self, config=None) -> None:
+        from codepulse.config import Config
         from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
 
         host = self.host
@@ -381,15 +413,20 @@ class ModelRuntimeController:
             )
             if path is None and host.model_scope == model_scope.GLOBAL:
                 path = model_scope.user_path(host.user_config_path)
-            host.config = self.load_model_config_file(
-                path if path is not None else host.project / ".codepulse" / "config.yaml"
-            )
+            target = path if path is not None else host.project / ".codepulse" / "config.yaml"
+            try:
+                host.config = self.load_model_config_file(target)
+            except ConfigError as exc:
+                if self._is_empty_or_missing_config(target, exc):
+                    host.config = Config(providers=[], image_providers=[])
+                else:
+                    raise
             own_catalogue = path is not None and not model_scope.is_user_level(
                 path, host.user_config_path)
             self.source_override = None
             if not own_catalogue:
                 self.adopt_remembered_catalogue()
-        host.providers = host.config.providers
+        host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
         host.provider_index = 0
         host.context_window = (
             desktop_panels.resolve_window_tokens(host.providers[0]) if host.providers else DEFAULT_CONTEXT_WINDOW
@@ -426,6 +463,38 @@ class ModelRuntimeController:
         if host._model_config_watch is not None:
             host._model_config_watch.reset()
 
+    def sync_disabled_providers(self) -> None:
+        """Re-apply disabled provider IDs from QSettings to active providers, model picker, and runtime."""
+        host = self.host
+        all_configured = list(getattr(getattr(host, "config", None), "providers", None) or ())
+        if not all_configured and getattr(host, "providers", None):
+            all_configured = list(host.providers)
+        host.providers = filter_enabled_providers(all_configured, getattr(host, "_settings", None))
+        host.provider_index = model_index(host.providers, host.preferences) if host.providers else 0
+        if getattr(host, "preferences", None) is not None:
+            host.preferences.provider_index = host.provider_index
+        self.rebuild_provider_menu()
+        menu = getattr(host, "provider_menu", None)
+        if menu is not None:
+            with QSignalBlocker(menu):
+                if host.providers and 0 <= host.provider_index < menu.count():
+                    menu.setCurrentIndex(host.provider_index)
+        if host.providers:
+            self.sync_provider_runtime()
+        else:
+            from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
+
+            host.context_window = DEFAULT_CONTEXT_WINDOW
+            selector = getattr(host, "reasoning_menu", None)
+            if selector is not None:
+                with QSignalBlocker(selector):
+                    selector.clear()
+                    selector._current = -1
+                    selector.setText("")
+                    selector.setEnabled(False)
+            if menu is not None:
+                menu.refresh_summary()
+
     def rebuild_provider_menu(self) -> None:
         menu = getattr(self.host, "provider_menu", None)
         if menu is None:
@@ -435,5 +504,9 @@ class ModelRuntimeController:
             menu.clear()
             for provider in self.host.providers:
                 menu.add_provider(provider)
+            if not self.host.providers:
+                menu._current = -1
+                menu.setText("暂无可用模型")
+            menu.setEnabled(bool(self.host.providers))
         finally:
             menu.blockSignals(False)

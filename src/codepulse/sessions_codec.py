@@ -58,11 +58,28 @@ class SessionMeta:
 def _preview_text(content: str) -> str:
     """Flatten assistant markdown into a quiet one-paragraph card preview."""
     text = content or ""
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"`([^`]*)`", r"\1", text)
-    text = re.sub(r"[*_#>]+", "", text)
+    text = re.sub(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)", " ", text)
+    text = re.sub(r"```.*?```|~~~.*?~~~", " ", text, flags=re.S)
+    code_spans: list[str] = []
+
+    def _stash_code(match: re.Match[str]) -> str:
+        code_spans.append(match.group(2))
+        return f"\ue010{len(code_spans) - 1}\ue011"
+
+    text = re.sub(r"(`+)([^`\n]+?)\1", _stash_code, text)
+    text = re.sub(r"!\[[^\]]*\]\((?:[^()\\]|\\.|(?:\([^()]*\)))*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\((?:[^()\\]|\\.|(?:\([^()]*\)))*\)", r"\1", text)
+    text = re.sub(r"<br\s*/?>", " ", text, flags=re.I)
+    text = re.sub(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|>+[ \t]?)", "", text)
+    text = re.sub(r"\*{1,3}|~~", "", text)
+    text = re.sub(r"(?<![A-Za-z0-9])__(.+?)__(?![A-Za-z0-9])", r"\1", text)
+    text = re.sub(r"(?<![A-Za-z0-9])_([^_\s][^_]*?)_(?![A-Za-z0-9])", r"\1", text)
+    if code_spans:
+        text = re.sub(
+            r"\ue010(\d+)\ue011",
+            lambda m: code_spans[int(m.group(1))] if int(m.group(1)) < len(code_spans) else m.group(0),
+            text,
+        )
     text = " ".join(text.split())
     if len(text) > PREVIEW_MAX_CHARS:
         text = text[:PREVIEW_MAX_CHARS].rstrip() + "…"
@@ -437,6 +454,17 @@ class _ArchiveReplay:
                 if last_replace_pos > 0:
                     for raw in prefix_raws:
                         self.feed(raw)
+                    # 快路径跳过中间大消息体，但仍轻扫中间区间的元数据/重命名标题/首条用户消息，
+                    # 保证与全量回放的标题、模型、provider、explicitly_created 完全一致。
+                    if prefix_end < last_replace_pos:
+                        handle.seek(prefix_end)
+                        skipped_pos = prefix_end
+                        while skipped_pos < last_replace_pos:
+                            raw = handle.readline()
+                            if not raw:
+                                break
+                            skipped_pos += len(raw)
+                            self._feed_skipped_meta(raw)
                     handle.seek(last_replace_pos)
                     consumed = last_replace_pos
                     for raw in handle:
@@ -455,6 +483,42 @@ class _ArchiveReplay:
                 self.feed(raw)
         self.offset = consumed
         return consumed
+
+    def _feed_skipped_meta(self, raw: bytes) -> None:
+        """从大文件快路径跳过的中间行中轻量提取元信息，不构造完整消息列表。"""
+        want_user = not self.original_seen
+        if (
+            b'"metadata"' not in raw
+            and b'"snapshot"' not in raw
+            and b'"model"' not in raw
+            and b'"provider"' not in raw
+            and not (want_user and (b'"role": "user"' in raw or b'"role":"user"' in raw))
+        ):
+            return
+        try:
+            record = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(record, dict):
+                return
+            kind = record.get("type")
+            if kind == "metadata" and record.get("explicitly_created") is True:
+                self.explicitly_created = True
+            raw_ts = record.get("ts")
+            timestamp = float(raw_ts) if raw_ts is not None else 0.0
+            if math.isfinite(timestamp) and timestamp > 0:
+                self.updated = max(self.updated, timestamp)
+            if kind == "snapshot" and isinstance(record.get("title"), str):
+                raw_title = record["title"]
+                self.saved_title = raw_title
+                if raw_title in PLACEHOLDER_TITLES:
+                    self.fallback_title = None
+            elif want_user and kind not in {"metadata", "compact", "compact_boundary", "snapshot"}:
+                if record.get("role") == "user":
+                    message = _sessions_symbol('_valid_message', _valid_message)(record)
+                    self._remember_original(message)
+            self.model = record.get("model", "") or self.model
+            self.provider = record.get("provider", "") or self.provider
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return
 
     def feed(self, raw: bytes) -> None:
         try:

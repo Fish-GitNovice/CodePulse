@@ -18,7 +18,7 @@ for candidate in (ROOT, ROOT / "src"):
         sys.path.insert(0, str(candidate))
 
 from codepulse.llm import (  # noqa: E402
-    StreamEnd, TextComplete, TextDelta, ToolCallComplete,
+    StreamEnd, TextDelta, ToolCallComplete,
 )
 
 from evals.harness.runner import run_task  # noqa: E402

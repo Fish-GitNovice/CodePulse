@@ -7,8 +7,6 @@ from PySide6.QtCore import QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash
-from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal
 from codepulse.desktop.shell.desktop_window_border import WindowBorder
 from codepulse.desktop.shell.desktop_window_shape import (ANIMATION_BORDER_COLOR,
                                                           paint_window_frame)
@@ -75,6 +73,7 @@ def assert_frame_is_outermost(image, fill="#f28798", rows=12, columns=12):
 
 @pytest.mark.parametrize("entrance", [0, .4, 1])
 def test_startup_round_from_blank_through_color(app, entrance):
+    WallpaperReveal = pytest.importorskip("codepulse_transparent_theme.reveal").WallpaperReveal
     splash = WallpaperReveal()
     try:
         splash.resize(240, 160)
@@ -88,6 +87,7 @@ def test_startup_round_from_blank_through_color(app, entrance):
 
 
 def test_legacy_video_uses_the_same_round_corners(app):
+    VideoBootSplash = pytest.importorskip("codepulse_transparent_theme.boot_animation").VideoBootSplash
     splash = VideoBootSplash()
     try:
         splash.resize(240, 160)

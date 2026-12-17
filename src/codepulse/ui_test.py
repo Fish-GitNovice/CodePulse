@@ -751,7 +751,9 @@ def run_plan(url, plan, output):
                             and (target_facts.get('rect_height', target_facts.get('css_height', 0)) or 0) > 0
                             and not target_facts.get('invisible')
                         )
-                        if auto_selector and auto_selector not in regions and visible_box and target_coverage < 0.92:
+                        if auto_selector and visible_box and target_coverage < 0.92 and not any(
+                            c.get('name') == '主图形区域' for c in captures
+                        ):
                             try:
                                 capture('主图形区域', 'region', auto_selector)
                                 page.evaluate('window.scrollTo({top: 0, left: 0, behavior: "instant"})')
@@ -759,8 +761,9 @@ def run_plan(url, plan, output):
                                 logging.getLogger(__name__).debug("自动截取主图形区域失败", exc_info=True)
                     if errors:
                         raise AssertionError('浏览器运行错误：' + _format_browser_errors(errors, blocked_external))
-                    # 纯展示的 canvas 或 SVG 场景没有两处可交互，画面指标可以顶替交互断言。
-                    if len(checks) < 2 and not (wants_visual and (facts or v_facts)):
+                    # 纯展示的 canvas 或 SVG 场景没有两处可交互，画面指标可以顶替交互断言；
+                    # 省略 plan 的默认静态 HTML 冒烟测试同样允许零交互检查。
+                    if len(checks) < 2 and not plan.get('smoke') and not (wants_visual and (facts or v_facts)):
                         raise ValueError('每个视口至少验证两条真实交互路径')
                     layout = _check_layout(page, selectors)
                     if not (layout.get('ok') if isinstance(layout, dict) else layout):
@@ -777,11 +780,9 @@ def run_plan(url, plan, output):
                             if figure_mode:
                                 v_facts['figure'] = True
                             metrics['vector'] = v_facts
-                        artwork_cap = next(
-                            (c for c in captures if c.get('name') == '主图形区域'
-                             or (auto_selector and c.get('selector') == auto_selector)),
-                            None,
-                        )
+                        artwork_cap = next((c for c in captures if c.get('name') == '主图形区域'), None)
+                        if artwork_cap is None and auto_selector and target_coverage < 0.92:
+                            artwork_cap = next((c for c in captures if c.get('selector') == auto_selector), None)
                         reg = measure(artwork_cap['path']) if artwork_cap is not None else (
                             metrics if target_coverage >= 0.92 else None
                         )
@@ -854,7 +855,7 @@ def run_plan(url, plan, output):
 
 def _default_smoke_plan():
     smoke = [{'action': 'wait', 'ms': 350}]
-    return {'steps': smoke, 'mobile_steps': list(smoke), 'visual': True}
+    return {'steps': smoke, 'mobile_steps': list(smoke), 'visual': True, 'smoke': True}
 
 
 def main():

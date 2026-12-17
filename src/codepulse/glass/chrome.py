@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPalette, Q
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
 from .editors import ChatPlainTextEdit
 from .dialog import belongs_to
 from .surface import surface_has_curves, window_corner_radius, window_surface_path
@@ -38,20 +39,62 @@ class SessionList(QListWidget):
         # Conversation delegates use one row height per list. Avoid measuring
         # every archive again whenever a disclosure changes the viewport.
         self.setUniformItemSizes(True)
-        # 不按下鼠标也要收 MouseMove，否则悬停卡只在拖拽时才更新。
-        self.viewport().setMouseTracking(True)
+        # 不按下鼠标也要收 MouseMove，否则悬停卡只在拖拽时才更新；同时开启 WA_Hover 保证
+        # 列表行 hover 样式与自绘 delegate 在首次进入/切窗返回时稳定触发。
+        enable_item_view_hover(self)
         self._hovered_item = None
+        self._hovered_rect = None
+        self._menu_hover_row = -1
+        self._menu_pressed_row = -1
+
+    def clear(self):
+        self._hovered_item = None
+        self._hovered_rect = None
+        self._menu_hover_row = -1
+        self._menu_pressed_row = -1
+        super().clear()
+
+    def _menu_target_for(self, item) -> QRectF:
+        row = self.visualItemRect(item)
+        delegate = self.itemDelegate()
+        button_rect = getattr(delegate, 'menu_button_rect', None)
+        if callable(button_rect):
+            return button_rect(row, self.indexFromItem(item))
+        menu_rect = getattr(delegate, 'menu_rect', None)
+        if callable(menu_rect):
+            return menu_rect(row, self.indexFromItem(item))
+        return QRectF(row).adjusted(row.width() - 36, 0, 0, 0)
+
+    def _set_menu_state(self, hover_row: int, pressed_row: int) -> None:
+        prev_hover = self._menu_hover_row
+        prev_pressed = self._menu_pressed_row
+        if prev_hover == hover_row and prev_pressed == pressed_row:
+            return
+        self._menu_hover_row = hover_row
+        self._menu_pressed_row = pressed_row
+        dirty = {r for r in (prev_hover, prev_pressed, hover_row, pressed_row) if 0 <= r < self.count()}
+        for row_idx in dirty:
+            target = self.item(row_idx)
+            if target is not None:
+                self.viewport().update(self.visualItemRect(target))
+
+    def hideEvent(self, event):
+        self._set_menu_state(-1, -1)
+        super().hideEvent(event)
 
     def viewportEvent(self, event):
         kind = event.type()
-        if kind == QEvent.Type.MouseMove:
+        if kind in (QEvent.Type.MouseMove, QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
             item = self.itemAt(event.position().toPoint())
             if item is None:
+                self._set_menu_state(-1, self._menu_pressed_row)
                 if self._hovered_item is not None:
                     self._hovered_item = None
                     self._hovered_rect = None
                     self.hoverCleared.emit()
             else:
+                menu_hover = self.row(item) if self._menu_target_for(item).contains(event.position()) else -1
+                self._set_menu_state(menu_hover, self._menu_pressed_row)
                 row = self.visualItemRect(item)
                 mapped = QRect(self.viewport().mapTo(self.window(), row.topLeft()), row.size())
                 # 只在行或其窗口位置变化时上报：行内移动本就不重建卡片，每次
@@ -61,20 +104,32 @@ class SessionList(QListWidget):
                     self._hovered_item = item
                     self._hovered_rect = mapped
                     self.rowHovered.emit(item, mapped)
-        elif kind == QEvent.Type.Leave:
-            self.hoverCleared.emit()
-        if (theme.is_dark() or self.property("compactConversation")) and event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+        elif kind in (QEvent.Type.Leave, QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
+            self._set_menu_state(-1, -1)
+            if self._hovered_item is not None:
+                self._hovered_item = None
+                self._hovered_rect = None
+                self.hoverCleared.emit()
+        if (theme.is_dark() or self.property("compactConversation")) and kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
             item = self.itemAt(event.position().toPoint())
-            if item is not None:
-                row = self.visualItemRect(item)
-                menu_rect = getattr(self.itemDelegate(), 'menu_rect', None)
-                target = (menu_rect(row, self.indexFromItem(item)) if callable(menu_rect)
-                          else QRectF(row).adjusted(row.width()-36, 0, 0, 0))
-                if target.contains(event.position()):
-                    self.menuRequested.emit(event.position().toPoint())
-                    event.accept()
-                    return True
-        if event.type() == QEvent.Type.ContextMenu:
+            if item is not None and self._menu_target_for(item).contains(event.position()):
+                row_idx = self.row(item)
+                self._set_menu_state(row_idx, row_idx)
+                event.accept()
+                return True
+        if (theme.is_dark() or self.property("compactConversation")) and kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            pressed_row = self._menu_pressed_row
+            item = self.itemAt(event.position().toPoint())
+            hit_row = self.row(item) if (item is not None and self._menu_target_for(item).contains(event.position())) else -1
+            self._set_menu_state(hit_row, -1)
+            if hit_row != -1 and (pressed_row == -1 or pressed_row == hit_row):
+                self.menuRequested.emit(event.position().toPoint())
+                event.accept()
+                return True
+            if pressed_row != -1:
+                event.accept()
+                return True
+        if kind == QEvent.Type.ContextMenu:
             self.menuRequested.emit(event.pos())
             event.accept()
             return True
@@ -147,6 +202,7 @@ class PromptEdit(ChatPlainTextEdit):
         self.history: list[str] = []
         self._history_index = None
         self._history_draft = ""
+        self._navigating_history = False
         self._height = self.BASE_HEIGHT
         # 单行时给视口加的上留白：把光标条和文字推到输入框的垂直中线（见
         # `_sync_content_inset`）。0 表示顶部对齐（多行/滚动时就是这样）。
@@ -163,6 +219,7 @@ class PromptEdit(ChatPlainTextEdit):
         self.setFixedHeight(self._height)
         self.textChanged.connect(self._sync_placeholder)
         self.textChanged.connect(self.sync_height)
+        self.textChanged.connect(self._on_text_changed_history)
         # 自动换行折出来的行不会触发 textChanged，只会让文档尺寸变，得单独听。
         self.document().documentLayout().documentSizeChanged.connect(self.sync_height)
         self._init_caret()
@@ -208,7 +265,6 @@ class PromptEdit(ChatPlainTextEdit):
 
     def hideEvent(self, event):
         self._set_app_filter(False)
-        self._caret_timer.stop()
         super().hideEvent(event)
 
     def changeEvent(self, event):
@@ -256,8 +312,6 @@ class PromptEdit(ChatPlainTextEdit):
             # 双击时它是被选中那个词的起点，随后的拖动仍从词首延伸。
             self._drag_anchor = self.textCursor().anchor()
             self._drag_point = event.position().toPoint()
-            # 原生光标在同一批事件里重置闪烁节拍，这里跟一下，两边才同相。
-            self._restart_caret()
 
     def mouseMoveEvent(self, event):
         via_viewport = self._drag_via_viewport
@@ -442,14 +496,16 @@ class PromptEdit(ChatPlainTextEdit):
     # 取不到所在字时用它量墨迹：CJK 方块字的字形盒最稳定。
     CARET_PROBE_GLYPH = "国"
     # 原生光标关不掉（`setCursorWidth(0)` 仍会画 1 个物理像素，见下），只能盖住。
-    # 自绘条照常闪，但节拍必须和 Qt 那根对齐：两边都在同一个事件里重置（focusIn /
-    # 按键 / 鼠标按下 / 光标移动），间隔同为 cursorFlashTime/2，才能同亮同灭——
-    # 错相的话，灭的那半拍会露出原生那根细线。
+    # 自绘条不再另起独立定时器：Qt 的 `QPlainTextEdit` 在单击、双击或按键时并不会
+    # 重置内部闪烁计时器，独立计时必然与原生节拍错相，在灭的那半拍露出底下 1px
+    # 细线。这里直接读取 Qt 自身的绘制状态 `getPaintContext().cursorPosition >= 0`
+    # 并在 `updateRequest` 时同帧刷新浮层，两边天然锁相。
     CARET_BLINKS = True
 
     def _init_caret(self):
         self.setCursorWidth(0)
         self._caret_on = True
+        self._native_caret_on = False
         self._caret_layout_key = None
         self._caret_layout_ascent = 0.0
         # 占位文字的墨迹中线（视口坐标），量一次缓存；见 `_measure_placeholder_ink`。
@@ -460,44 +516,47 @@ class PromptEdit(ChatPlainTextEdit):
         self._ink_timer.setSingleShot(True)
         self._ink_timer.setInterval(0)
         self._ink_timer.timeout.connect(self._measure_placeholder_ink)
-        self._caret_timer = QTimer(self)
-        self._caret_timer.timeout.connect(self._toggle_caret)
-        self.cursorPositionChanged.connect(self._restart_caret)
-        self.textChanged.connect(self._restart_caret)
         self._caret_layer = CaretLayer(self)
         self._sync_caret_layer()
+        self.updateRequest.connect(self._on_caret_update_request)
+        self.cursorPositionChanged.connect(self._refresh_caret)
+        self.selectionChanged.connect(self._refresh_caret)
+        self.textChanged.connect(self._refresh_caret)
         # 滚动只改 cursorRect、不发 cursorPositionChanged：不跟着刷，光标条会僵在
         # 原来的位置，文字从它底下滚过去。
-        self.verticalScrollBar().valueChanged.connect(lambda *_: self._caret_layer.update())
+        self.verticalScrollBar().valueChanged.connect(lambda *_: self._refresh_caret())
 
-    def _caret_flash_interval(self) -> int:
-        if not self.CARET_BLINKS:
-            return 0
-        hints = QGuiApplication.styleHints()
-        flash = hints.cursorFlashTime() if hints is not None else 0
-        # 系统关掉闪烁（0）时保持常亮；半周期就是「亮/灭」各一半。
-        return max(200, flash // 2) if flash > 0 else 0
+    def _native_caret_visible(self) -> bool:
+        """Qt 原生光标当前这一拍是否处于亮起状态。"""
+        return self.getPaintContext().cursorPosition >= 0
+
+    def _on_caret_update_request(self, _rect, dy: int) -> None:
+        """原生光标翻转或视口滚动时同步标脏整层浮层（早于本帧绘制）。
+
+        原生闪烁只局部脏化行盒内那条窄带，而自绘条上下对称补长、左退 1px；
+        在亮灭翻转或滚动时把浮层标脏，同一帧就能完整盖住或擦净，不留残尾。
+        """
+        native_on = self._native_caret_visible()
+        if native_on != self._native_caret_on or dy != 0:
+            self._native_caret_on = native_on
+            self._caret_layer.update()
+
+    def _refresh_caret(self) -> None:
+        self._native_caret_on = self._native_caret_visible()
+        self._caret_layer.update()
 
     def _restart_caret(self):
-        """光标移动/输入后重新亮起，并从头计时——和原生光标的节奏一致。"""
+        """刷新自绘光标浮层，与 Qt 原生光标当前亮灭状态保持同步。"""
         self._caret_on = True
-        interval = self._caret_flash_interval()
-        if interval:
-            self._caret_timer.start(interval)
-        else:
-            self._caret_timer.stop()
-        self._caret_layer.update()
-
-    def _toggle_caret(self):
-        self._caret_on = not self._caret_on
-        # 浮层是自己的控件，整块重画即可：不存在"只刷旧位置、新位置留残影"的问题。
-        self._caret_layer.update()
+        self._refresh_caret()
 
     def _caret_should_show(self) -> bool:
         if not self._caret_on or not self.hasFocus() or self.isReadOnly() or not self.isEnabled():
             return False
         # 有选区或正在输入法组字时不画：前者原生也不画，后者由输入法自己定位。
-        return not self.textCursor().hasSelection() and not self._is_composing
+        if self.textCursor().hasSelection() or self._is_composing:
+            return False
+        return (not self.CARET_BLINKS) or self._native_caret_visible()
 
     def _caret_line_ascent(self) -> float:
         """光标所在行的基线高度（含 CJK 回退字体，可能高于 fontMetrics）。"""
@@ -765,8 +824,8 @@ class PromptEdit(ChatPlainTextEdit):
         self._set_app_filter(False)
         self._end_drag_selection()
         self._is_composing = False
-        self._caret_timer.stop()
         self._caret_on = False
+        self._native_caret_on = False
         self._sync_placeholder()
         self._caret_layer.update()
 
@@ -827,6 +886,7 @@ class PromptEdit(ChatPlainTextEdit):
             super().setPlaceholderText("")
         super().inputMethodEvent(event)
         self._sync_placeholder()
+        self._refresh_caret()
 
     def event(self, event):
         # Tab never reaches keyPressEvent while tabChangesFocus is on, so the
@@ -864,9 +924,6 @@ class PromptEdit(ChatPlainTextEdit):
             return
         else:
             super().keyPressEvent(event)
-        # 原生光标在按键时重置闪烁节拍（哪怕光标没动），自绘条要跟着重置，
-        # 否则两边错相——灭的那半拍会露出原生那根细线。
-        self._restart_caret()
 
     def _at_history_edge(self, key):
         cursor = QTextCursor(self.textCursor())
@@ -874,16 +931,66 @@ class PromptEdit(ChatPlainTextEdit):
         return not cursor.movePosition(move)
 
     def _complete_command(self):
-        """Tab completes the first matching slash command when one applies."""
+        """Tab completes the leading slash command token without clobbering other text."""
         provider = self.completion_provider
         if provider is None:
             return False
-        candidates = provider(self.toPlainText())
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return False
+        text = self.toPlainText()
+        if "\n" in text:
+            return False
+        pos = cursor.position()
+        before = text[:pos]
+        after = text[pos:]
+        stripped_all = text.lstrip(" \t")
+        if stripped_all.startswith("/") and not any(char.isspace() for char in stripped_all):
+            candidates = provider(text)
+            if not candidates:
+                return False
+            token_start = len(text) - len(stripped_all)
+            cursor.beginEditBlock()
+            cursor.setPosition(token_start)
+            cursor.setPosition(len(text), QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(f"/{candidates[0].name} ")
+            cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            return True
+        stripped = before.lstrip(" \t")
+        if not stripped.startswith("/") or any(char.isspace() for char in stripped):
+            return False
+        if after and not after[0].isspace():
+            return False
+        candidates = provider(before)
         if not candidates:
             return False
-        self.setPlainText(f"/{candidates[0].name} ")
-        self.moveCursor(self.textCursor().MoveOperation.End)
+        token_start = len(before) - len(stripped)
+        suffix = "" if after.startswith(" ") else " "
+        cursor.beginEditBlock()
+        cursor.setPosition(token_start)
+        cursor.setPosition(pos, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(f"/{candidates[0].name}{suffix}")
+        cursor.endEditBlock()
+        self.setTextCursor(cursor)
         return True
+
+    def reset_history_navigation(self):
+        """Clear recalled prompt history state when the draft changes or is submitted."""
+        self._history_index = None
+        self._history_draft = ""
+
+    def _on_text_changed_history(self):
+        if not self._navigating_history:
+            self.reset_history_navigation()
+
+    def _set_history_text(self, text: str):
+        self._navigating_history = True
+        try:
+            self.setPlainText(text)
+        finally:
+            self._navigating_history = False
+        self.moveCursor(self.textCursor().MoveOperation.End)
 
     def _navigate_history(self, key):
         """Up/Down recall previously sent prompts, like the terminal client."""
@@ -903,12 +1010,10 @@ class PromptEdit(ChatPlainTextEdit):
                 return False
             if self._history_index >= len(history) - 1:
                 self._history_index = None
-                self.setPlainText(self._history_draft)
-                self.moveCursor(self.textCursor().MoveOperation.End)
+                self._set_history_text(self._history_draft)
                 return True
             self._history_index += 1
-        self.setPlainText(history[self._history_index])
-        self.moveCursor(self.textCursor().MoveOperation.End)
+        self._set_history_text(history[self._history_index])
         return True
 
 

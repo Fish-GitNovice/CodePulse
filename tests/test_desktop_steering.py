@@ -213,7 +213,7 @@ def test_finished_dispatches_queue_with_attachments_and_preserves_draft(window, 
     window._attached_files['new.txt'] = 'later attachment'
     received = []
     monkeypatch.setattr(window, '_submit', lambda text, **kwargs:
-                        received.append((text, dict(window._attached_files))))
+                        (received.append((text, dict(window._attached_files))), True)[-1])
     window.messages.put(events.Finished())
     window._drain()
     assert received == [('原排队消息', {'report.txt': 'original attachment'})]
@@ -381,7 +381,7 @@ def test_queue_attachment_snapshot_survives_async_prompt_gate(window, monkeypatc
     monkeypatch.setattr(window.session_runs, 'start_gate', lambda *args: None)
     monkeypatch.setattr(window, '_prompt_gate_events', lambda: (HookEvent.USER_PROMPT_SUBMIT,))
     accepted = []
-    monkeypatch.setattr(window, '_begin_turn', lambda prompt:
+    monkeypatch.setattr(window, '_begin_turn', lambda prompt, **_kwargs:
                         accepted.append((prompt, dict(window._attached_files))))
     window._send_pending_message(staged)
     assert window.busy and gate.gate['staged_message'] is staged

@@ -16,7 +16,7 @@ from codepulse.desktop.chat.desktop_chat import ChatLineEdit
 from codepulse.desktop.chat.desktop_session_cache import session_key
 from codepulse.desktop.shell.desktop_navigation import PINNED_ROLE, RUNNING_ROLE, TIP_ROLE, is_empty_task
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import control_font
+from codepulse.desktop.theme.desktop_typography import control_font, ui_px
 from codepulse.sessions import delete_session, export_session, list_sessions, rename_session
 
 _LOG = logging.getLogger(__name__)
@@ -380,18 +380,22 @@ class _ConversationSessionsMixin:
                 # Keep every recent row at full height; the shared sidebar
                 # viewport scrolls both sections together.
                 from codepulse.desktop.theme.desktop_typography import ui_px
-                recent.reveal_extent = len(display_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+                recent.reveal_extent = (
+                    len(display_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+                    if display_recent else 0
+                )
             else:
                 navigation.sync_listing_tips(
                     recent, {(project, session.session_id): session for session, project in display_recent}
                 )
             # 标题计数在签名门外即时刷新（箭头由 SectionHeading 自己画，不进文本）。
-            # 计数始终是会话总数，不随「查看更多」折叠变。
-            w.recent_heading.setText(f"最近 ({len(visible_recent)})")
+            # 计数始终是会话总数，不随「查看更多」折叠变；空态保留标题与提示。
+            w.recent_heading.setText(f"最近 ({len(visible_recent)})" if visible_recent else "最近")
             has_recent = bool(visible_recent)
-            w.recent_heading.setVisible(has_recent)
+            w.recent_heading.setVisible(True)
             w.recent_reveal.set_expanded(has_recent and w.recent_heading.isChecked(), recent.reveal_extent)
             navigation.sync_recent_more_row()
+            navigation.sync_recent_empty()
         self._sync_running_rows()
         # 三处列表都可能刚被重排或重建，点击留下的选中会随行一起丢；把高亮重新
         # 对到「现在正在看的那条会话」上——程序性打开（`/resume`、恢复上次会话、
@@ -445,11 +449,11 @@ class _ConversationSessionsMixin:
             snapshot.setData(role, item.data(role))
         item = snapshot
         actions = [
-            ("重命名", lambda: w._rename_session(item)),
-            ("导出", lambda: w._export_session(item)),
+            {"title": "重命名", "icon_name": "rename", "callback": lambda: w._rename_session(item)},
+            {"title": "导出", "icon_name": "export", "callback": lambda: w._export_session(item)},
             (None, None),
-            # 删除不可逆：菜单里用红字，别和上面几项长得一样。
-            {'title': "删除", 'callback': lambda: w._delete_session(item), 'danger': True},
+            # 删除不可逆：菜单里用红字与垃圾桶图标，别和上面几项长得一样。
+            {"title": "删除", "icon_name": "trash", "callback": lambda: w._delete_session(item), "danger": True},
         ]
         navigation = getattr(w, "sidebar_navigation", None)
         if navigation is not None:
@@ -457,9 +461,13 @@ class _ConversationSessionsMixin:
             # 根本没人读这个标志（见 docs/ui-component-audit.md 缺陷 3）。
             project = w._session_project(item)
             session_id = item.data(Qt.ItemDataRole.UserRole)
-            actions.insert(0, ("取消置顶" if navigation.is_pinned(session_id, project) else "置顶",
-                               lambda: navigation.toggle_pin(session_id, project)))
-        menu = self.session_popup_factory(w, actions, width=136, compact=True)
+            pinned = navigation.is_pinned(session_id, project)
+            actions.insert(0, {
+                "title": "取消置顶" if pinned else "置顶",
+                "icon_name": "unpin" if pinned else "pin",
+                "callback": lambda: navigation.toggle_pin(session_id, project),
+            })
+        menu = self.session_popup_factory(w, actions, width=None, compact=True)
         w._session_menu = menu
         point = source.viewport().mapToGlobal(position)
         screen = QApplication.screenAt(point) or QApplication.primaryScreen()
@@ -471,27 +479,31 @@ class _ConversationSessionsMixin:
     def _ask_session_title(self, current):
         w = self.window
         dialog = self.dialog_factory(w)
+        dialog.corner_radius = 12
         dialog.setWindowTitle("重命名会话")
         dialog.setModal(True)
         layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(15)
-        layout.addWidget(self.label_factory("重命名会话", font_size=20))
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+        title_lbl = self.label_factory("重命名会话", font_size=15)
+        theme.style_widget(title_lbl, "color:@ink; font-size:15px; font-weight:700; background:transparent;")
+        layout.addWidget(title_lbl)
         field = ChatLineEdit(current)
-        field.setFont(control_font(17))
-        field.setFixedHeight(43)
-        theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid rgba(255,255,255,155); border-radius: 11px; padding: 0 12px; color: @ink; selection-background-color: @text_selection; selection-color:@text_selection_ink; }")
+        field.setFont(control_font(14))
+        field.setFixedHeight(ui_px(34))
+        theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid @border_strong; border-radius: 8px; padding: 0 10px; color: @ink; selection-background-color: @text_selection; selection-color:@text_selection_ink; }")
         field.returnPressed.connect(dialog.accept)
         layout.addWidget(field)
         actions = QHBoxLayout()
+        actions.setSpacing(8)
         actions.addStretch()
         actions.addWidget(self.button_factory("取消", dialog.reject))
         actions.addWidget(self.button_factory("保存", dialog.accept, "newChat"))
         layout.addLayout(actions)
         if hasattr(dialog, "set_responsive_width"):
-            dialog.set_responsive_width(420, scale_ui_px=False, min_floor=260)
+            dialog.set_responsive_width(340, scale_ui_px=True, min_floor=240)
         else:
-            dialog.setFixedWidth(420)
+            dialog.setFixedWidth(340)
         QTimer.singleShot(0, lambda: (field.setFocus(), field.selectAll()))
         return field.text() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
@@ -587,6 +599,18 @@ class _ConversationSessionsMixin:
         current = w.session_id == session_id and project == w.project
         if current:
             w.session_controller.close()
+        session_dir = None
+        try:
+            from codepulse.sessions import get_session_file_path
+            session_dir = get_session_file_path(project, session_id).parent
+        except (OSError, ValueError):
+            session_dir = None
+        if session_dir is not None:
+            from codepulse.tool.static_preview import previews
+            previews.close_project(session_dir)
+            workspace = getattr(w, "file_workspace", None)
+            if workspace is not None and hasattr(workspace, "close_session_paths"):
+                workspace.close_session_paths(session_dir)
         try:
             if not delete_session(project, session_id):
                 raise FileNotFoundError("会话不存在")
@@ -594,6 +618,8 @@ class _ConversationSessionsMixin:
             w._refresh_sessions()
             w._set_status(f"删除失败：{exc}", timeout_ms=5000)
             return False
+        from codepulse.artifacts import release_session_deliverables
+        release_session_deliverables(Path(project), session_id)
         if current:
             w.new_chat()
         # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留下孤儿进程。
@@ -657,9 +683,23 @@ class _ConversationSessionsMixin:
             if not w.session_runs.release(project, session_id):
                 failed += 1
                 continue
+            session_dir = None
+            try:
+                from codepulse.sessions import get_session_file_path
+                session_dir = get_session_file_path(str(project), session_id).parent
+            except (OSError, ValueError):
+                session_dir = None
+            if session_dir is not None:
+                from codepulse.tool.static_preview import previews
+                previews.close_project(session_dir)
+                workspace = getattr(w, "file_workspace", None)
+                if workspace is not None and hasattr(workspace, "close_session_paths"):
+                    workspace.close_session_paths(session_dir)
             try:
                 if delete_session(str(project), session_id):
                     deleted += 1
+                    from codepulse.artifacts import release_session_deliverables
+                    release_session_deliverables(project, session_id)
             except (OSError, ValueError):
                 failed += 1
                 continue

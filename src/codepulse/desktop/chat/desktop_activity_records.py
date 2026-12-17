@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
-    QFontMetrics, QFontMetricsF,
-    QPainter, QTextCursor,
+    QColor, QFont, QFontMetrics, QFontMetricsF,
+    QPainter, QPainterPath, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -22,10 +23,14 @@ from codepulse.failure_visibility import (
     failure_presentation,
     failure_state,
 )
-from codepulse.desktop.desktop_tools import code_reason, failure_reason, quiet_tool_activity, tool_activity_title, tool_display, tool_icon, tool_summary
+from codepulse.desktop.desktop_tools import (
+    code_reason, failure_reason, quiet_tool_activity,
+    tool_activity_title, tool_display, tool_icon, tool_row_summary, tool_summary,
+)
 from codepulse.toolnames import canonical_tool_name
 from codepulse.desktop.workspace.desktop_diff import DiffStatsLabel
 from codepulse.desktop.chat.desktop_stream import ReasoningMarkdown
+from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 from codepulse.desktop.theme.desktop_scrollbars import ReasoningScrollBar
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
@@ -58,6 +63,7 @@ from codepulse.desktop.chat.desktop_chat import ChatTextBrowser
 from codepulse.desktop.chat.desktop_activity_items import (
     ContentHitButton,
     _row_optical_center_y,
+    _row_optical_metrics,
     RowTitle,
     weather_card,
     search_card,
@@ -151,6 +157,7 @@ class ToolRecord(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
@@ -182,6 +189,7 @@ class ToolRecord(QFrame):
         detail = self._detail_layout = QVBoxLayout(self.details)
         detail.setContentsMargins(14, 10, 14, 10)
         detail.setSpacing(6)
+        detail.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.kind = QLabel(tool_display(self.name)[1])
         if self.kind.isVisible():
             self.kind.hide()
@@ -244,19 +252,20 @@ class ToolRecord(QFrame):
         self.dot.set_row_alignment(height, _row_optical_center_y(toggle.verb_font, height))
 
     def _toggle(self, checked):
-        if checked and self._stats_deferred:
-            self.added, self.removed = edit_stats(self.name, self.arguments)
-            self._stats_deferred = False
-        if checked and self._deferred_content is not None:
-            output = self._deferred_content
-            self._deferred_content = None
-            # _set_content 结尾已经同步过卡片，这里不再重复构建。
-            self._set_content(self._format_arguments(), output)
-        else:
-            self._sync_card()
-        self.details.setVisible(checked)
-        self._render_title()
-        self.changed.emit()
+        with ui.disclosure_batch(self, anchor=self.toggle, expanding=bool(checked)):
+            if checked and self._stats_deferred:
+                self.added, self.removed = edit_stats(self.name, self.arguments)
+                self._stats_deferred = False
+            if checked and self._deferred_content is not None:
+                output = self._deferred_content
+                self._deferred_content = None
+                # _set_content 结尾已经同步过卡片，这里不再重复构建。
+                self._set_content(self._format_arguments(), output)
+            else:
+                self._sync_card()
+            self.details.setVisible(checked)
+            self._render_title()
+            self.changed.emit()
 
     def _user_toggle(self):
         self.user_toggled = True
@@ -330,7 +339,7 @@ class ToolRecord(QFrame):
             self.kind.hide()
         reason = self.failure_reason()
         title = tool_activity_title(self.name, self.state, reason)
-        summary = self.summary()
+        summary, summary_hover = tool_row_summary(self.name, self.arguments)
         raw_path = str(self.arguments.get('path') or self.arguments.get('file_path') or '')
         file_path = str(self.arguments.get('path') or '') if self.name in EDIT_TOOLS else ''
         display_path = raw_path
@@ -341,7 +350,7 @@ class ToolRecord(QFrame):
         hover_path = (
             raw_path
             if (file_path or (self.name in {'read', 'validate_file', 'read_media'} and raw_path and raw_path != display_path))
-            else ''
+            else summary_hover
         )
         if file_path:
             summary = file_path.replace('\\', '/').rsplit('/', 1)[-1]
@@ -679,6 +688,10 @@ class ProcessSummary(ui.KeyboardFocusMixin, QPushButton):
 class ProcessHeader(QWidget):
     """The persistent completion disclosure, above the collapsible turn."""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
     def paintEvent(self, event):
         if self.property('completed') and self.property('show_divider') is not False:
             with QPainter(self) as painter:
@@ -686,10 +699,38 @@ class ProcessHeader(QWidget):
                                  color=theme.token('line_strong'))
 
 
+_THOUGHT_MD_PREFIX_RE = re.compile(r'^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s+)+')
+_THOUGHT_MD_MARK_RE = re.compile(r'[*_`~]+')
+
+
+def summarize_thought_text(text: str, *, max_chars: int = 46) -> str:
+    """Extract a crisp 1-line Codex-style heading or first clause from reasoning markdown."""
+    for raw_line in str(text or '').splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(('```', '~~~', '---', '***')):
+            continue
+        cleaned = _THOUGHT_MD_PREFIX_RE.sub('', line)
+        cleaned = _THOUGHT_MD_MARK_RE.sub('', cleaned)
+        cleaned = ' '.join(cleaned.split()).strip('：: ')
+        if not cleaned:
+            continue
+        # Stop at the first clear sentence boundary so the preview stays scannable.
+        for sep in ('。', '；', '！', '？', '. '):
+            idx = cleaned.find(sep)
+            if 4 <= idx <= max_chars:
+                cleaned = cleaned[:idx].strip()
+                break
+        if len(cleaned) > max_chars:
+            cleaned = cleaned[:max_chars - 1].rstrip() + '…'
+        return cleaned
+    return ''
+
+
 class ActivityDisclosure(ContentHitButton):
-    """Single-line disclosure with its chevron after the visible text."""
+    """Single-line disclosure with optional preview and chevron after visible text."""
 
     CHEVRON_ROOM = 16
+    PREVIEW_SEP = ' · '
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -697,19 +738,36 @@ class ActivityDisclosure(ContentHitButton):
         # 紧跟标题的小字（这一段用了多久）。不拼进 text()：读屏和测试拿到的
         # 仍是「思考过程」这句，耗时不污染可访问名。
         self.trailing = ''
+        # 思考首句摘要（与计时 trailing 分离，不污染 text() 与无耗时契约）。
+        self.preview = ''
         self.setCheckable(True)
-        self.setFixedHeight(28)
+        self.setProperty(ABSOLUTE_TEXT, True)
+        self._lock_label_font = False
+        self.setFixedHeight(26)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.label_font = ui.ui_font(14, 500, tracking=0)
+        self.label_font = chat_font(13)
+        self.label_font.setWeight(QFont.Weight.Medium)
+        self.label_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
         self.setFont(self.label_font)
-        theme.style_widget(self, "QPushButton { background:transparent; border:0; color:@muted; text-align:left; }")
+        theme.style_widget(
+            self,
+            "QPushButton { background:transparent; border:0; padding:0; color:@muted; text-align:left;"
+            f" font-family:{typography.font_css()}; font-size:13px; font-weight:500; }}",
+        )
+        self.ensurePolished()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QSize(hint.width(), max(self.height(), hint.height()))
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
-            if hasattr(self, "label_font") and self.font() != self.label_font:
+            if (not getattr(self, "_lock_label_font", False)
+                    and hasattr(self, "label_font")
+                    and self.font() != self.label_font):
                 self.label_font = self.font()
                 self.update()
 
@@ -723,20 +781,50 @@ class ActivityDisclosure(ContentHitButton):
             room -= QFontMetrics(self.label_font).horizontalAdvance(self.trailing)+20
         return QFontMetrics(self.label_font).elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0, room))
 
+    def _preview_font(self):
+        font = QFont(self.label_font)
+        font.setWeight(QFont.Weight.Normal)
+        return font
+
+    def _display_preview(self, text_width: int) -> str:
+        if not self.preview:
+            return ''
+        avail = self.width() - self._text_left() - text_width - self.CHEVRON_ROOM - 4
+        if self.trailing:
+            avail -= QFontMetrics(self.label_font).horizontalAdvance(self.trailing) + 20
+        if avail <= 24:
+            return ''
+        return QFontMetrics(self._preview_font()).elidedText(
+            self.PREVIEW_SEP + self.preview, Qt.TextElideMode.ElideRight, avail,
+        )
+
     def set_trailing(self, text):
         text = text or ''
         if text != self.trailing:
             self.trailing = text
             self.update()
 
+    def set_preview(self, text):
+        text = (text or '').strip()
+        if text != self.preview:
+            self.preview = text
+            self.update()
+
     def _trailing_rect(self):
         metrics = QFontMetrics(self.label_font)
-        left = self._text_left()+metrics.horizontalAdvance(self._display_text())+20
+        text_w = metrics.horizontalAdvance(self._display_text())
+        preview = self._display_preview(text_w)
+        preview_w = QFontMetrics(self._preview_font()).horizontalAdvance(preview) if preview else 0
+        left = self._text_left() + text_w + preview_w + 20
         return QRect(left, 0, max(0, self.width()-left-self.CHEVRON_ROOM-4), self.height())
 
     def _content_end(self):
         metrics = QFontMetrics(self.label_font)
-        end = self._text_left()+metrics.horizontalAdvance(self._display_text())
+        text_w = metrics.horizontalAdvance(self._display_text())
+        end = self._text_left() + text_w
+        preview = self._display_preview(text_w)
+        if preview:
+            end += QFontMetrics(self._preview_font()).horizontalAdvance(preview)
         if self.trailing:
             end += 20+metrics.horizontalAdvance(self.trailing)
         return end
@@ -747,20 +835,50 @@ class ActivityDisclosure(ContentHitButton):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            ink = theme.token_color('activity_hover' if self._content_hover else 'activity_ink')
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            hover = self._content_hover or self.paints_keyboard_focus()
+            ink = theme.token_color('activity_hover' if hover else 'activity_ink')
+            preview_ink = theme.token_color('activity_ink' if hover else 'faint')
             center_y = _row_optical_center_y(self.label_font, self.height())
-            if self.leading_symbol:
+            if hover:
+                pill = self.interactive_rect().adjusted(max(0, self._text_left() - 3), 2, 2, -2).intersected(self.rect())
+                if self.leading_symbol:
+                    pill = self.interactive_rect().adjusted(0, 2, 2, -2).intersected(self.rect())
+                if pill.width() > 4 and pill.height() > 4:
+                    fill = QColor(theme.token_color('hover'))
+                    fill.setAlpha(140 if theme.is_dark() else 160)
+                    path = QPainterPath()
+                    path.addRoundedRect(QRectF(pill), 6.0, 6.0)
+                    painter.fillPath(path, fill)
+            if self.leading_symbol == 'timeline_dot':
+                painter.save()
+                dot_color = theme.token_color('activity_ink' if hover else 'faint')
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(dot_color)
+                painter.drawEllipse(QPointF(9.0, center_y), 2.6, 2.6)
+                painter.restore()
+            elif self.leading_symbol:
                 from codepulse.desktop.workspace.desktop_workspace import ICONS, paint_icon
                 ICONS.setdefault('thought', '<ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(45 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-45 12 12)"/><circle cx="12" cy="12" r="1"/>')
                 paint_icon(painter, self.leading_symbol, ink.name(),
-                           QRectF(0, center_y - 9.0, 18, 18))
+                           QRectF(1.5, center_y - 7.5, 15, 15))
             if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
-                ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), center_y), size=3,
-                                color=ink, direction="down" if self.isChecked() else "right")
+                chevron_ink = theme.token_color('activity_hover' if hover else 'faint')
+                ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), center_y), size=3.0,
+                                color=chevron_ink, direction="down" if self.isChecked() else "right")
             painter.setPen(ink)
             painter.setFont(self.label_font)
             text = self._display_text()
-            typography.draw_text_centred(painter, self.rect().adjusted(self._text_left(), 0, -self.CHEVRON_ROOM-4, 0), text)
+            text_w = QFontMetrics(self.label_font).horizontalAdvance(text)
+            typography.draw_text_centred(painter, QRect(self._text_left(), 0, text_w + 2, self.height()), text)
+            preview = self._display_preview(text_w)
+            if preview:
+                pfont = self._preview_font()
+                painter.setFont(pfont)
+                painter.setPen(preview_ink)
+                p_left = self._text_left() + text_w
+                p_w = max(0, self.width() - p_left - self.CHEVRON_ROOM - 4)
+                typography.draw_text_centred(painter, QRect(p_left, 0, p_w, self.height()), preview)
             if self.trailing:
                 trailing = self._trailing_rect()
                 painter.save()
@@ -768,13 +886,15 @@ class ActivityDisclosure(ContentHitButton):
                 painter.setBrush(ink)
                 painter.drawEllipse(QPointF(trailing.left()-10, center_y), 1.9, 1.9)
                 painter.restore()
+                painter.setFont(self.label_font)
+                painter.setPen(ink)
                 typography.draw_text_centred(painter, trailing, self.trailing)
             # 键盘焦点不再画虚线框：那圈点线读起来像"选中了一个调试面板"，
             # 也让整块过程区看起来有边框。焦点只提亮文字颜色。
 
 
 class ActivityThought(QFrame):
-    """Show the active thought, then collapse it at its timeline position."""
+    """Show the active thought, then collapse it with a 1-line summary at its timeline position."""
     changed = Signal()
     # Both live and completed reasoning stay inside the same bounded viewport.
     LIVE_HEIGHT = 240
@@ -791,20 +911,47 @@ class ActivityThought(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 4)
         layout.setSpacing(4)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.toggle = ActivityDisclosure(self)
         self.toggle.setProperty('persistentDisclosure', True)
-        self.toggle.label_font = ui.ui_font(14, 400, tracking=0)
-        self.toggle.setFont(self.toggle.label_font)
-        # 不再叠一枚「思考」图标：它画出来是个方框叉，和矢量图标混排时最像
-        # 缺字形；标题行只留文字和尾部折叠箭头，与工具行共用同一条基线。
-        self.toggle.leading_symbol = None
+        # 左侧用极简时间轴圆点，让思考行与工具行的图标轴、文字左边界完全对齐，
+        # 彻底消除原先「思考顶格、工具缩进 26px」的锯齿跳动。
+        self.toggle.leading_symbol = 'timeline_dot'
         self.toggle.toggled.connect(self._toggle)
+        self._sync_toggle_typography()
         layout.addWidget(self.toggle)
         self._sync_label()
         self.hide()
 
+    def _sync_toggle_typography(self):
+        font = self._font() if self._font else chat_font(typography.ui_px(typography.BODY_SIZE))
+        families = font.families() or list(typography.FONT_STACK)
+        base_px = font.pixelSize() if font.pixelSize() > 0 else typography.ui_px(typography.BODY_SIZE)
+        label_size = max(12, base_px - 1)
+        label_font = chat_font(label_size, family=families)
+        label_font.setWeight(QFont.Weight.Medium)
+        label_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
+        self.toggle._lock_label_font = True
+        self.toggle.label_font = label_font
+        self.toggle.setFont(label_font)
+        theme.style_widget(
+            self.toggle,
+            "QPushButton { background:transparent; border:0; padding:0; color:@muted; text-align:left;"
+            f" font-family:{typography.font_css(families)}; font-size:{label_size}px; font-weight:500; }}",
+        )
+        self.toggle.ensurePolished()
+        self.toggle.label_font = label_font
+        self.toggle.setFont(label_font)
+        line_height = math.ceil(_row_optical_metrics(label_font)[0])
+        target_h = max(24, QFontMetrics(label_font).height() + 5, line_height + 5)
+        if self.toggle.height() != target_h:
+            self.toggle.setFixedHeight(target_h)
+        self.toggle.update()
+
     def _sync_label(self):
         self.toggle.setText("深度思考" if self.completed else "思考过程")
+        preview = summarize_thought_text(self.text) if self.completed and not self.toggle.isChecked() else ''
+        self.toggle.set_preview(preview)
         self.toggle.setAccessibleDescription(
             f"{len(self.text)} 字 · 点击" + ("收起思考" if self.toggle.isChecked() else "展开完整思考"))
 
@@ -858,42 +1005,44 @@ class ActivityThought(QFrame):
         bar.setValue(bar.maximum())
 
     def _toggle(self, checked):
-        if checked and self.browser is None:
-            browser = self.browser = ChatTextBrowser(self)
-            browser.setProperty("codepulseAbsoluteTypography", True)
-            browser.setFrameShape(QFrame.Shape.NoFrame)
-            browser.setFont(self._font())
-            browser.setOpenLinks(False)
-            browser.setOpenExternalLinks(False)
-            browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            browser.setVerticalScrollBar(ReasoningScrollBar(browser))
-            browser.viewport().setAutoFillBackground(False)
-            browser.document().setDocumentMargin(0)
-            browser.document().documentLayout().documentSizeChanged.connect(self._fit)
-            self.layout().addWidget(browser)
-            self.markdown = ReasoningMarkdown(browser, self._font(), theme.color(typography.MUTED))
-            self.markdown.append(self.shown, done=not self.streaming, live=self.streaming)
-            self.apply_layout()
-            if self.streaming:
-                self._scroll_to_bottom()
-            else:
-                browser.moveCursor(QTextCursor.MoveOperation.Start)
-                browser.verticalScrollBar().setValue(0)
-        if self.browser is not None:
-            self.browser.setVisible(checked)
-            self._fit()
-        self.changed.emit()
+        with ui.disclosure_batch(self, anchor=self.toggle, expanding=bool(checked)):
+            if checked and self.browser is None:
+                browser = self.browser = ChatTextBrowser(self)
+                browser.setProperty("codepulseAbsoluteTypography", True)
+                browser.setFrameShape(QFrame.Shape.NoFrame)
+                browser.setFont(self._font())
+                browser.setOpenLinks(False)
+                browser.setOpenExternalLinks(False)
+                browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+                browser.setVerticalScrollBar(ReasoningScrollBar(browser))
+                browser.viewport().setAutoFillBackground(False)
+                browser.document().setDocumentMargin(0)
+                browser.document().documentLayout().documentSizeChanged.connect(self._fit)
+                self.layout().addWidget(browser)
+                self.markdown = ReasoningMarkdown(browser, self._font(), theme.color(typography.MUTED))
+                self.markdown.append(self.shown, done=not self.streaming, live=self.streaming)
+                self.apply_layout()
+                if self.streaming:
+                    self._scroll_to_bottom()
+                else:
+                    browser.moveCursor(QTextCursor.MoveOperation.Start)
+                    browser.verticalScrollBar().setValue(0)
+            if self.browser is not None:
+                self.browser.setVisible(checked)
+                self._fit()
+            self._sync_label()
+            self.changed.emit()
 
     def apply_layout(self):
-        self.toggle.update()
+        font = self._font()
+        self._sync_toggle_typography()
         if self.browser is not None:
-            font = self._font()
             self.markdown.set_font(font)
-            # The quote edge and capped viewport keep long reasoning contained.
+            # Align the 3px quote edge right onto the x=9 timeline axis.
             theme.style_widget(self.browser,
                 "QTextBrowser { background:transparent; border:0; border-left:3px solid @border;"
-                " padding:4px 8px 6px 12px; color:@muted;"
+                " margin-left:8px; padding:4px 8px 6px 14px; color:@muted;"
                 f" font-family:{typography.font_css(font.families())};"
                 f" font-size:{font.pixelSize()}px; font-weight:400; font-style:normal; }}")
             self.markdown.set_ink(theme.color(typography.MUTED))

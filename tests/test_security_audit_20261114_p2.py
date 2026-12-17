@@ -265,6 +265,75 @@ def test_webengine_local_file_access_is_disabled():
         assert page.settings().applied.get(attribute) is False, name
 
 
+def test_file_fallback_keeps_no_js_but_allows_local_media():
+    """`file://` 降级页：脚本仍关闭，本地子资源（图片/视频）放行（2026-12-10）。
+
+    外发链路的必要环节是脚本把本地内容拼进请求；脚本关闭后放开
+    `LocalContentCanAccessFileUrls` 只剩静态 `<img>`/`<video>` 能读本地文件，
+    没有外发通道。远程子资源依旧关闭。
+    """
+    pytest.importorskip("PySide6.QtCore")
+    from PySide6.QtCore import QUrl
+    from codepulse.desktop.workspace.desktop_workspace_browser import (
+        apply_page_security, page_security_policy,
+    )
+
+    # 唯一推导点与显式参数两种途径，结果必须一致。
+    assert page_security_policy(QUrl("file:///C:/demo/index.html")) == {
+        "javascript": False, "local_files": True,
+    }
+    assert page_security_policy(QUrl("http://127.0.0.1:8000/index.html")) == {
+        "javascript": True, "local_files": False,
+    }
+    page = _FakePage()
+    apply_page_security(page, **page_security_policy(QUrl("file:///C:/demo/index.html")))
+    checks = {
+        "LocalContentCanAccessFileUrls": True,
+        "LocalContentCanAccessRemoteUrls": False,
+        "JavascriptCanOpenWindows": False,
+        "JavascriptEnabled": False,
+    }
+    for name, expected in checks.items():
+        attribute = _attribute_value(name)
+        if attribute is None:
+            continue
+        assert page.settings().applied.get(attribute) is expected, name
+
+
+def test_guarded_page_reapplies_policy_from_url_on_navigation():
+    """导航守卫必须按导航 URL 现算策略，不能退回旧口径覆盖（2026-12-10 回归）。
+
+    曾经的 bug：open_location 给 file:// 页面放行了本地子资源，导航守卫在
+    acceptNavigationRequest 里又用"local_files 恒为 False"的旧口径覆盖回去，
+    导致图片/视频加载失败。现在守卫与所有入口共用 `page_security_policy`。
+    """
+    pytest.importorskip("PySide6.QtCore")
+    from PySide6.QtCore import QUrl
+    from codepulse.desktop.workspace.desktop_workspace_browser import _apply_navigation_security
+
+    page = _FakePage()
+    _apply_navigation_security(page, QUrl("file:///C:/demo/index.html"), True)
+    checks = {
+        "LocalContentCanAccessFileUrls": True,
+        "JavascriptEnabled": False,
+        "LocalContentCanAccessRemoteUrls": False,
+    }
+    for name, expected in checks.items():
+        attribute = _attribute_value(name)
+        if attribute is None:
+            continue
+        assert page.settings().applied.get(attribute) is expected, name
+
+    # 非主导航不动策略；http 导航恢复正常脚本权限。
+    page_http = _FakePage()
+    _apply_navigation_security(page_http, QUrl("http://127.0.0.1:8000/x.html"), False)
+    assert not page_http.settings().applied
+    _apply_navigation_security(page_http, QUrl("http://127.0.0.1:8000/x.html"), True)
+    attribute = _attribute_value("JavascriptEnabled")
+    if attribute is not None:
+        assert page_http.settings().applied.get(attribute) is True
+
+
 def test_file_urls_get_no_javascript():
     pytest.importorskip("PySide6.QtCore")
     from PySide6.QtCore import QUrl
@@ -439,26 +508,3 @@ def test_sync_folder_detection_ignores_local_paths(tmp_path):
     from codepulse.sessions import sync_folder_warning
 
     assert sync_folder_warning(tmp_path / "projects" / "demo") is None
-
-
-# ─── L-4：协议注册参数的纵深防御 ────────────────────────────────────────
-
-@pytest.mark.parametrize("value", [
-    "codepulse://open", "codePulse://OPEN", "codepulse://open/",
-    "codepulse://connect", "codepulse://connect/",
-])
-def test_valid_desktop_uris_are_accepted(value):
-    from codepulse.desktop.shell.desktop_protocol import valid_desktop_uri
-
-    assert valid_desktop_uri(value) is True
-
-
-@pytest.mark.parametrize("value", [
-    "", None, 123,
-    "codepulse://open a", 'codepulse://open"\n', "codepulse://open\x00",
-    "x" * 100, "codepulse://open/../../etc/passwd", "https://example.com",
-])
-def test_invalid_desktop_uris_are_refused(value):
-    from codepulse.desktop.shell.desktop_protocol import valid_desktop_uri
-
-    assert valid_desktop_uri(value) is False

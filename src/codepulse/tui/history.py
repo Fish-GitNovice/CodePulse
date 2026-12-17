@@ -152,6 +152,15 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
             return
         from ..sessions import delete_session
 
+        current_sid = getattr(getattr(self.app, "context_runtime", None), "session_id", None)
+        if current_sid == meta.session_id:
+            if getattr(self.app, "stream_task", None) is not None:
+                self.query_one("#history-detail", Static).update(
+                    "会话正在输出中，请先取消或等待本轮结束后再删除。")
+                return
+            switch_new = getattr(self.app, "_clear_and_new_session", None)
+            if callable(switch_new):
+                switch_new()
         try:
             delete_session(self._project_dir, meta.session_id)
         except OSError as exc:

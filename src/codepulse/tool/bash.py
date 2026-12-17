@@ -41,7 +41,6 @@ from ..git_safety import inspection_environment
 from ..child_env import filtered_environment
 from ..permission.commands import command_kind
 from ..permission.os_sandbox import wrap_posix_command
-from ..permission.sandbox import PathSandbox
 from ..python_runtime import command_environment
 from ..secret_guard import redact
 
@@ -131,7 +130,7 @@ class Bash(BaseTool):
     }
     parameters['properties']['description'] = {
         'type': 'string',
-        'description': '可选，一句话说明这条命令在做什么，显示为后台任务标题（如「启动 Vite 开发服务器」）',
+        'description': '建议填写：用 6–16 字简短中文说明这条命令的目的（如「检查 index.html 结构」「运行单元测试」「启动开发服务器」），会直接显示在执行进度和后台任务标题中',
     }
     parameters['properties']['env'] = {
         'type': 'object', 'additionalProperties': {'type': 'string'},
@@ -209,7 +208,11 @@ class Bash(BaseTool):
         # 凭据不外传：子进程拿到的是剔除密钥后的环境。显式 env 参数仍然
         # 可以把它加回来——那条路会显示在确认框里，且已经过了用户批准。
         child_env = filtered_environment()
-        is_read_only = not args.get('env') and command_kind(args['command'], PathSandbox(work_dir)) == 'read_only'
+        eval_sandbox = (
+            self.sandbox if self.sandbox is not None and Path(work_dir).resolve(strict=False) == self.sandbox.root
+            else PathSandbox(work_dir, extra_roots=tuple(self.sandbox.extra_roots) if self.sandbox is not None else ())
+        )
+        is_read_only = not args.get('env') and command_kind(args['command'], eval_sandbox) == 'read_only'
         if is_read_only:
             child_env = inspection_environment(child_env)
         # Pipes on Chinese Windows otherwise make Python use GBK. A diagnostic
@@ -228,10 +231,30 @@ class Bash(BaseTool):
                 overridden = {key.upper() for key in args['env']}
                 child_env = {key: value for key, value in child_env.items() if key.upper() not in overridden}
             child_env.update(args['env'])
-        if args.get('run_in_background') is True:
-            return self._start_background(args, shell, argv, work_dir, child_env)
         if os.name != 'nt' and shell != 'cmd':
             argv = wrap_posix_command(argv, sandbox=self.sandbox, cwd=work_dir, read_only=is_read_only)
+        if args.get('run_in_background') is True:
+            return self._start_background(args, shell, argv, work_dir, child_env)
+        guarded_deliverables: dict[Path, tuple[int, int, str, bytes]] = {}
+        if not is_read_only:
+            from ..agent.context import current_caller
+            from ..artifacts import snapshot_protected_deliverables
+            caller = current_caller()
+            if caller is not None:
+                agent, conversation = caller
+                runtime = getattr(getattr(agent, 'context_manager', None), 'runtime', None)
+                session_id = str(getattr(runtime, 'session_id', '') or '')
+                if session_id:
+                    fh = getattr(agent, 'file_history', None)
+                    tracked_keys: set[str] = set()
+                    if fh is not None and isinstance(getattr(fh, 'tracked', None), dict):
+                        tracked_keys = {
+                            os.path.normcase(str(k).replace('\\', '/').lstrip('/'))
+                            for k in fh.tracked
+                        }
+                    guarded_deliverables = snapshot_protected_deliverables(
+                        work_dir, session_id, conversation, current_session_tracked=tracked_keys
+                    )
         try:
             captured = await run_process(
                 command=args['command'] if shell == 'cmd' else None,
@@ -243,6 +266,15 @@ class Bash(BaseTool):
             return Result(str(exc), True, 'process_protected')
         except OSError as exc:
             return Result(json.dumps({"error": f"无法启动命令进程：{exc}", "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_start_error")
+        except BaseException:
+            if guarded_deliverables:
+                from ..artifacts import restore_violated_deliverables
+                restore_violated_deliverables(guarded_deliverables)
+            raise
+        violated_files: list[str] = []
+        if guarded_deliverables:
+            from ..artifacts import restore_violated_deliverables
+            violated_files = restore_violated_deliverables(guarded_deliverables)
         exit_code = captured.exit_code if captured.exit_code is not None else -1
         # 总输出上限分配给两个流，字段仍是完整的 JSON 结构。
         out_text, err_text = _shell_output(captured.stdout, shell), _shell_output(captured.stderr, shell)
@@ -261,6 +293,20 @@ class Bash(BaseTool):
             metadata['output_note'] = '命令进程已结束或已停止等待，输出管道未完整关闭。后台任务请重定向日志并单独验证就绪状态；不要仅因此重跑启动命令。'
         was_truncated = bool(metadata['output_truncated'])
         raw_total = len(out_text) + len(err_text)
+        if violated_files:
+            names = '、'.join(violated_files)
+            payload = {
+                "stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
+                **metadata,
+                "restored_files": violated_files,
+                "error": (
+                    f"已自动恢复被命令覆盖或删除的已有成品文件：{names}。"
+                    "这些文件属于其他会话且用户本轮未要求修改或替换它们，命令对它们的改动已被撤销。"
+                    "请改用按当前任务主题命名的独立文件名（如 <topic>.html）或独立子目录（如 <topic>/index.html）重新生成。"
+                ),
+            }
+            encoded = json.dumps(payload, ensure_ascii=False)
+            return Result(encoded, True, 'deliverable_conflict', truncated=was_truncated, raw_size=raw_total, returned_size=len(encoded))
         if captured.timed_out:
             payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                        **metadata, "timed_out": True, "timeout_seconds": limit,

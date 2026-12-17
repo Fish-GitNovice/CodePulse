@@ -174,3 +174,136 @@ def test_expand_commits_geometry_before_paint_without_later_scroll(view, app):
         assert bar.value() == bar.maximum()
     finally:
         record.toggle.removeEventFilter(probe)
+
+
+def test_turn_failure_diagnostics_collapse_has_zero_intermediate_frames(app):
+    """Collapsing TurnFailureCard diagnostics must not stretch ProcessHeader or paint stale geometry."""
+    view = ChatTranscript()
+    view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    view.resize(700, 480)
+    view.apply_appearance(Preferences(theme="dark"))
+    view.show()
+    try:
+        row = view.start_message("assistant", "")
+        act = row.add_activity(time.monotonic())
+        act.finish(error="OpenAI 认证失败", elapsed_seconds=2.0)
+        row.show_failure({
+            "code": "AuthenticationError",
+            "status_code": 401,
+            "message": "OpenAI 认证失败: Error code: 401 - Incorrect API key provided. " * 4,
+        })
+        for _ in range(6):
+            app.processEvents()
+
+        toggle = row.failure_card.diagnostic_toggle
+        toggle.click()
+        for _ in range(6):
+            app.processEvents()
+        assert row.failure_card.diagnostic_view.isVisible()
+        expanded_header_h = act.header.height()
+
+        def snapshot():
+            return (
+                act.header.height(),
+                row.failure_card.y(),
+                row.footer_slot.y(),
+                row.height(),
+                view.content.height(),
+                row.failure_card.diagnostic_view.isHidden(),
+            )
+
+        paint_frames = []
+
+        class Probe(QObject):
+            def eventFilter(self, watched, event):
+                if event.type() == QEvent.Type.Paint and not toggle.isChecked():
+                    paint_frames.append(snapshot())
+                return False
+
+        probe = Probe(view)
+        app.installEventFilter(probe)
+        try:
+            toggle.click()
+            immediate = snapshot()
+            for _ in range(8):
+                app.processEvents()
+                view.viewport().repaint()
+            settled = snapshot()
+        finally:
+            app.removeEventFilter(probe)
+
+        assert immediate == settled, "failure diagnostics collapse must settle immediately"
+        assert settled[0] == expanded_header_h, "ProcessHeader must keep its fixed height on collapse"
+        assert settled[-1] is True
+        assert all(frame == settled for frame in paint_frames), "no intermediate collapse geometry may paint"
+    finally:
+        view.close()
+        view.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_disclosure_batch_settles_scroll_area_collapse_atomically(app):
+    """Outside ChatTranscript, disclosure_batch must settle QScrollArea children before painting."""
+    from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+    from codepulse.desktop.theme import desktop_ui as ui
+
+    scroll = QScrollArea()
+    scroll.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    scroll.setWidgetResizable(True)
+    scroll.resize(520, 400)
+
+    canvas = QWidget()
+    canvas_layout = QVBoxLayout(canvas)
+    canvas_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+    card = QFrame(canvas)
+    card_layout = QVBoxLayout(card)
+    card_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+    header = QLabel("Header", card)
+    header.setFixedHeight(28)
+    detail = QLabel("Line\n" * 8, card)
+    detail.setFixedHeight(140)
+    card_layout.addWidget(header)
+    card_layout.addWidget(detail)
+    canvas_layout.addWidget(card)
+
+    sibling = QLabel("Below Card", canvas)
+    sibling.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    sibling.setFixedHeight(32)
+    canvas_layout.addWidget(sibling)
+
+    scroll.setWidget(canvas)
+    scroll.show()
+    for _ in range(6):
+        app.processEvents()
+
+    def snapshot():
+        return (card.height(), sibling.y(), detail.isHidden())
+
+    paint_frames = []
+
+    class Probe(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Paint and detail.isHidden():
+                paint_frames.append(snapshot())
+            return False
+
+    probe = Probe(scroll)
+    scroll.viewport().installEventFilter(probe)
+    try:
+        with ui.disclosure_batch(card):
+            detail.setVisible(False)
+        immediate = snapshot()
+        for _ in range(6):
+            app.processEvents()
+            scroll.viewport().repaint()
+        settled = snapshot()
+        assert immediate == settled, "QScrollArea collapse must converge before returning"
+        assert all(frame == settled for frame in paint_frames), "no intermediate frame may paint in QScrollArea"
+    finally:
+        scroll.viewport().removeEventFilter(probe)
+        scroll.close()
+        scroll.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()

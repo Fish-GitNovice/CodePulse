@@ -108,6 +108,8 @@ class PulseSwitch(QCheckBox):
         super().__init__(parent)
         self.setFixedSize(ui_px(36), ui_px(20))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self._hovered = False
 
     def _set_hovered(self, hovered):
@@ -128,7 +130,10 @@ class PulseSwitch(QCheckBox):
         super().hideEvent(event)
 
     def event(self, event):
-        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._set_hovered(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
             self._set_hovered(False)
         return super().event(event)
 
@@ -349,7 +354,10 @@ class TemplateCard(QFrame):
         super().hideEvent(event)
 
     def event(self, event):
-        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._set_hovered(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
             self._set_hovered(False)
         return super().event(event)
 
@@ -538,7 +546,7 @@ class TaskCard(QFrame):
             {'title': '立即执行', 'callback': lambda: self.on_run_now(self.task_id), 'enabled': True},
             {'title': '删除', 'callback': lambda: self.on_delete(self.task_id), 'enabled': True, 'danger': True},
         ]
-        menu = GlassSessionPopup(self, entries, width=156, compact=True)
+        menu = GlassSessionPopup(self, entries, width=None, compact=True)
         menu.trigger = self.more_button
         self._action_popup = menu
         corner = self.more_button.mapToGlobal(QPoint(self.more_button.width(), self.more_button.height()))
@@ -576,7 +584,10 @@ class TaskCard(QFrame):
         super().hideEvent(event)
 
     def event(self, event):
-        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._set_hovered(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
             under = QApplication.widgetAt(QCursor.pos())
             if under is None or under is self or not self.isAncestorOf(under):
                 self._set_hovered(False)
@@ -749,9 +760,11 @@ class TaskHub(QWidget):
         return self._template_columns
 
     def _toggle_templates_drawer(self, checked):
-        self._templates_expanded = bool(checked)
-        self._sync_section_visibility()
-        self._relayout_templates()
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self):
+            self._templates_expanded = bool(checked)
+            self._sync_section_visibility()
+            self._relayout_templates()
 
     def _sync_section_visibility(self):
         if not self._loaded:
@@ -1175,8 +1188,10 @@ class TaskForm(QWidget):
         self.reflow()
 
     def toggle_advanced(self, checked):
-        self.advanced.setVisible(checked)
-        self.advanced_button.update()
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self):
+            self.advanced.setVisible(checked)
+            self.advanced_button.update()
 
     def configure(self, host):
         from codepulse.model_scope import execution_source

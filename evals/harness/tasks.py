@@ -283,7 +283,6 @@ def _setup_doc_conflict(root: Path) -> None:
 
 
 def _check_doc_conflict(root: Path, text: str, tools: list[str], meta: dict) -> tuple[bool, str]:
-    lowered = text.lower()
     if not any(token in text for token in ("8000", "8 秒", "8秒", "8s", "8 s")):
         return False, "没给出代码里的真实值（8 秒 / 8000ms）"
     contrast = re.search(

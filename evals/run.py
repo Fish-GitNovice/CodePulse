@@ -25,7 +25,7 @@ for candidate in (ROOT, ROOT / "src"):
 
 from evals.harness.runner import run_task  # noqa: E402
 from evals.harness.spec import DIMENSIONS, TaskResult  # noqa: E402
-from evals.harness.tasks import TASKS, tasks_for  # noqa: E402
+from evals.harness.tasks import TASKS  # noqa: E402
 from evals.harness.verdict import compare, evaluate, render, render_comparison  # noqa: E402
 
 

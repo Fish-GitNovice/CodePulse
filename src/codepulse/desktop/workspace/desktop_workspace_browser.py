@@ -20,6 +20,7 @@ from codepulse.desktop.theme.desktop_typography import set_ui_height
 
 PREVIEW_HTTP_CACHE_MAX_BYTES = 16 * 1024 * 1024
 PREVIEW_PERF_GUARD_NAME = "codepulse_preview_perf_guard"
+PREVIEW_SVG_TITLE_SUPPRESSOR_NAME = "codepulse_preview_svg_title_suppressor"
 PREVIEW_MAX_WEBGL_PIXELS = 850_000
 
 # 启动期预热的隐藏视图（含 profile）。首次创建 QWebEngineView/Profile 会同步
@@ -47,23 +48,53 @@ def javascript_allowed_for(url) -> bool:
         return True
 
 
-def apply_page_security(page, *, javascript=True):
-    """收紧内嵌页面的本地内容权限。
+def page_security_policy(url) -> dict:
+    """内嵌页面安全策略的唯一推导点：由 URL 推导 (javascript, local_files)。
+
+    2026-12-10 之前的教训：策略散落在各加载入口（open_location / HtmlPreview
+    open / reload / back / forward / 导航守卫）各自手写，`_GuardedWebPage.
+    acceptNavigationRequest` 在每次主导航时又会用旧口径覆盖一遍，入口改对了
+    也会被守卫改回去——本地页面图片/视频因此时好时坏。
+
+    现在只有这一个函数决定"哪类页面拿到什么权限"，所有施加策略的调用点
+    （含导航守卫、历史前进后退）一律经由 `apply_page_security_for_url` 从
+    当前导航 URL 现算，谁也不能再各写一套：
+
+    * `file://` —— 脚本关闭、本地子资源放行。外发链路的必要环节是脚本把
+      本地内容拼进请求，脚本关掉后链路已断；此时放开 `LocalContentCanAccess
+      FileUrls` 让静态 `<img>`/`<video>` 的相对路径图片和视频正常显示，
+      否则本地页面只剩 HTML/CSS 空壳。远程子资源仍然关闭。
+    * 其余（http/https 预览）—— 脚本开启、本地子资源关闭。页面资源由
+      本机静态服务按正常网页提供，不需要也不应该访问 `file://`。
+    """
+    try:
+        local = url.isLocalFile()
+    except AttributeError:
+        local = False
+    if local:
+        return {"javascript": False, "local_files": True}
+    return {"javascript": True, "local_files": False}
+
+
+def apply_page_security_for_url(page, url) -> None:
+    """按当前导航 URL 施加安全策略——所有加载入口的统一入口。"""
+    apply_page_security(page, **page_security_policy(url))
+
+
+def apply_page_security(page, *, javascript=True, local_files=False):
+    """收紧内嵌页面的本地内容权限（参数由 `page_security_policy` 推导）。
 
     QtWebEngine 的默认值是 `LocalContentCanAccessFileUrls=true`，也就是
     `file://` 页面可以用 XHR/fetch 读同一台机器上的其它本地文件；而
     `<img src="https://attacker/?d=…">` 这类子资源请求不受该开关限制，于是
     "读本地文件 → 拼进图片 URL"就是一条完整的外发路径。预览的 HTML 可能来自
-    模型生成、也可能来自项目里下载的不可信文件，因此这三项一律关掉：
+    模型生成、也可能来自项目里下载的不可信文件，因此远程访问与开窗一律关掉：
 
-    * `LocalContentCanAccessFileUrls=False` —— 本地页面不得再读其它本地文件
     * `LocalContentCanAccessRemoteUrls=False` —— 本地页面不得跨到远程源
     * `JavascriptCanOpenWindows=False` —— 页面不能自开新窗口（`newWindowRequested`
       另有处理，这里是第二道）
-
-    `javascript=False` 只用在 `file://` 回退上：静态服务起不来时，纯 HTML/CSS
-    仍然可看，但脚本连"读文件"的入口都没有。模块脚本在 `file://` 下本来就被
-    Chromium 丢弃，禁掉不损失可用性。
+    * `LocalContentCanAccessFileUrls` / `JavascriptEnabled` —— 按
+      `page_security_policy` 的推导结果设置，不要在调用点手写。
     """
     try:
         from PySide6.QtWebEngineCore import QWebEngineSettings
@@ -71,7 +102,7 @@ def apply_page_security(page, *, javascript=True):
         return
     settings = page.settings()
     for name, enabled in (
-        ("LocalContentCanAccessFileUrls", False),
+        ("LocalContentCanAccessFileUrls", bool(local_files)),
         ("LocalContentCanAccessRemoteUrls", False),
         ("JavascriptCanOpenWindows", False),
         ("JavascriptEnabled", bool(javascript)),
@@ -381,6 +412,90 @@ def install_preview_perf_guard(profile, *, max_pixels: int = PREVIEW_MAX_WEBGL_P
     return True
 
 
+SVG_TITLE_SUPPRESSOR_SOURCE = """
+(() => {
+    if (window.__codepulseSvgTitleClean) return;
+    window.__codepulseSvgTitleClean = true;
+    const stripTitle = (t) => {
+        const host = t.closest ? t.closest('svg') : null;
+        if (host && !host.hasAttribute('aria-label')
+            && !host.getAttribute('aria-labelledby')) {
+            const label = (t.textContent || '').trim();
+            if (label) host.setAttribute('aria-label', label);
+        }
+        t.remove();
+    };
+    const clean = (root) => {
+        if (!root) return;
+        if (root.matches) {
+            if (root.matches('svg title') || (root.matches('title') && root.closest && root.closest('svg'))) {
+                stripTitle(root);
+                return;
+            }
+            if (root.matches('svg') && root.querySelectorAll) {
+                for (const t of root.querySelectorAll('title')) {
+                    stripTitle(t);
+                }
+                return;
+            }
+        }
+        if (root.querySelectorAll) {
+            for (const t of root.querySelectorAll('svg title')) {
+                stripTitle(t);
+            }
+        }
+    };
+    clean(document);
+    // 页面脚本运行后才生成的 SVG（D3、模板渲染）同样要清；DocumentCreation
+    // 时机挂观察器即可全覆盖。
+    new MutationObserver((mutations) => {
+        for (const m of mutations) {
+            for (const n of m.addedNodes) {
+                if (n.nodeType === 1) clean(n);
+            }
+        }
+    }).observe(document.documentElement, {childList: true, subtree: true});
+})();
+"""
+
+
+def install_svg_title_suppressor(page):
+    """把「SVG <title> 不再弹原生提示」的脚本装到**预览页**上（幂等）。
+
+    背景：模型生成的 SVG 场景常把整幅画的说明写成 `<svg>` 的 `<title>` 子元素。
+    浏览器标准行为是把它当原生气泡展示——SVG 铺满整页时鼠标放到哪里都会弹出，
+    且要停几秒才消失。根源在生成内容，预览层兜底保证已生成的旧产物也正常。
+
+    做法不是单纯删掉：转成宿主 `<svg>` 的 `aria-label`（缺省时），屏幕阅读器
+    仍能读到这幅画的描述，只是不再触发鼠标悬浮提示。
+
+    装在 `page.scripts()` 而不是 profile 上：这个预览视图专用一份页面，别波及
+    「浏览器」标签页里的外部网站——那里 SVG `<title>` 是合法行为。
+    注意 `file://` 回退路线禁用脚本，注入不生效；那条路线只在静态服务起不来
+    时出现，属退化体验。
+    """
+    if page is None:
+        return False
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineScript
+    except ImportError:
+        return False
+    scripts = page.scripts()
+    for existing in scripts.find(PREVIEW_SVG_TITLE_SUPPRESSOR_NAME):
+        scripts.remove(existing)
+    script = QWebEngineScript()
+    script.setName(PREVIEW_SVG_TITLE_SUPPRESSOR_NAME)
+    # DocumentReady（DOMContentLoaded）而不是 DocumentCreation：后者在 HTML 还没
+    # 解析时就执行，querySelectorAll 抓不到任何元素、documentElement 也是 null。
+    # 静态 SVG 在这一时机清掉；运行期才生成的 SVG 由 MutationObserver 兜住。
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+    script.setRunsOnSubFrames(True)
+    script.setSourceCode(SVG_TITLE_SUPPRESSOR_SOURCE)
+    scripts.insert(script)
+    return True
+
+
 _SHARED_WEB_PROFILES = {}
 _GUARDED_PAGE_CLS = None
 
@@ -392,6 +507,12 @@ def _browser_host_kind(hostname: str) -> str:
     return classify_browser_host(hostname, resolve=True, empty_kind="public")
 
 
+def _apply_navigation_security(page, url, is_main_frame) -> None:
+    """每次主导航时按导航 URL 现算并施加安全策略（守卫与入口共用）。"""
+    if is_main_frame:
+        apply_page_security_for_url(page, url)
+
+
 def _guarded_web_page_cls():
     """Return a QWebEnginePage subclass that syncs JS policy on every main navigation."""
     global _GUARDED_PAGE_CLS
@@ -400,13 +521,71 @@ def _guarded_web_page_cls():
     from PySide6.QtWebEngineCore import QWebEnginePage
 
     class _GuardedWebPage(QWebEnginePage):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._host_allowed_local: tuple[str, str, int, str] | None = None
+            self._host_allowed_until: float = 0.0
+            self._console_listener = None
+
+        def javaScriptConsoleMessage(self, level, message, line_number, source_id):
+            super().javaScriptConsoleMessage(level, message, line_number, source_id)
+            listener = self._console_listener
+            if callable(listener):
+                try:
+                    listener(level, str(message or ""), str(source_id or ""))
+                except Exception:
+                    pass
+
+        @staticmethod
+        def _nav_key(url) -> tuple[str, str, int, str] | None:
+            if url is None or url.isEmpty():
+                return None
+            scheme = (url.scheme() or "").lower()
+            host = (url.host() or "").lower()
+            port = url.port(80 if scheme == "http" else 443 if scheme == "https" else -1)
+            path = (url.path() or "").rstrip("/")
+            return (scheme, host, port, path)
+
+        def allow_host_navigation(self, url) -> None:
+            import time
+            self._host_allowed_local = self._nav_key(url)
+            self._host_allowed_until = time.monotonic() + 5.0 if self._host_allowed_local else 0.0
+
         def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+            import time
             scheme = (url.scheme() or "").lower()
             if scheme in {"http", "https"}:
-                if _browser_host_kind(url.host()) == "metadata":
+                kind = _browser_host_kind(url.host())
+                if kind == "metadata":
                     return False
-            if is_main_frame:
-                apply_page_security(self, javascript=javascript_allowed_for(url))
+                if kind == "local":
+                    host_allowed = False
+                    if is_main_frame:
+                        now = time.monotonic()
+                        if self._host_allowed_local and now <= self._host_allowed_until:
+                            if self._nav_key(url) == self._host_allowed_local:
+                                self._host_allowed_local = None
+                                self._host_allowed_until = 0.0
+                                host_allowed = True
+                        elif self._host_allowed_local:
+                            self._host_allowed_local = None
+                            self._host_allowed_until = 0.0
+                        if not host_allowed and nav_type in (
+                            QWebEnginePage.NavigationType.NavigationTypeTyped,
+                            QWebEnginePage.NavigationType.NavigationTypeBackForward,
+                        ):
+                            host_allowed = True
+                    current = self.url()
+                    if (
+                        not host_allowed
+                        and (current.scheme() or "").lower() in {"http", "https"}
+                        and _browser_host_kind(current.host()) == "public"
+                    ):
+                        return False
+                elif is_main_frame and self._host_allowed_local:
+                    self._host_allowed_local = None
+                    self._host_allowed_until = 0.0
+            _apply_navigation_security(self, url, is_main_frame)
             return super().acceptNavigationRequest(url, nav_type, is_main_frame)
 
     _GUARDED_PAGE_CLS = _GuardedWebPage
@@ -438,6 +617,16 @@ def _install_ssrf_interceptor(profile):
                 origin = info.firstPartyUrl()
                 if (origin.scheme() or "").lower() in {"http", "https"} and _browser_host_kind(origin.host()) == "public":
                     info.block(True)
+                    return
+                headers = info.httpHeaders() if hasattr(info, "httpHeaders") else {}
+                for header_key in (b"Referer", b"referer", b"Origin", b"origin"):
+                    raw_val = bytes(headers.get(header_key) or b"").decode("latin-1", "ignore")
+                    if raw_val:
+                        from urllib.parse import urlsplit
+                        parsed = urlsplit(raw_val)
+                        if (parsed.scheme or "").lower() in {"http", "https"} and _browser_host_kind(parsed.hostname or "") == "public":
+                            info.block(True)
+                            return
 
     interceptor = _SsrfInterceptor(profile)
     profile.setUrlRequestInterceptor(interceptor)
@@ -745,59 +934,6 @@ def _notify_live_media_changed(widget):
         hook()
 
 
-def _set_view_scroll_raf_paused(view, paused: bool) -> bool:
-    """Pause or resume Chromium requestAnimationFrame loops during active chat scrolling."""
-    if not _qt_valid(view):
-        return False
-    prev = bool(getattr(view, "_scroll_raf_paused", False))
-    target_paused = bool(paused)
-    if prev == target_paused:
-        return prev
-    page_fn = getattr(view, "page", None)
-    page = page_fn() if callable(page_fn) else None
-    if not _qt_valid(page):
-        view._scroll_raf_paused = False
-        return False
-    view._scroll_raf_paused = target_paused
-    try:
-        url = page.url()
-        if url.isValid() and url.scheme() not in ("", "about", "file"):
-            if not target_paused and not view.isVisible():
-                return target_paused
-            page.runJavaScript(
-                f"window.__codepulseSetHostPaused && window.__codepulseSetHostPaused({str(target_paused).lower()});"
-            )
-    except Exception:
-        _LOG.debug("切换滚动期预览动画暂停状态失败", exc_info=True)
-    return target_paused
-
-
-def set_live_preview_scroll_paused(workspace, paused: bool) -> None:
-    """Temporarily pause live WebGL/HTML rAF animations in visible workspace previews while scrolling chat."""
-    if workspace is None or not _qt_valid(workspace):
-        return
-    candidates = []
-    html_page = getattr(workspace, "_html_preview_page", None)
-    if html_page is not None:
-        candidates.append(html_page)
-    for browser_page in getattr(workspace, "_browser_pages", ()) or ():
-        if browser_page is not None:
-            candidates.append(browser_page)
-    ws_visible = bool(workspace.isVisible()) if paused else True
-    for page_widget in candidates:
-        if not _qt_valid(page_widget):
-            continue
-        view = getattr(page_widget, "view", None)
-        if not _qt_valid(view):
-            continue
-        if paused:
-            if (ws_visible and page_widget.isVisible() and view.isVisible()
-                    and not getattr(page_widget, "_unloaded", False)):
-                _set_view_scroll_raf_paused(view, True)
-        elif getattr(view, "_scroll_raf_paused", False):
-            _set_view_scroll_raf_paused(view, False)
-
-
 def _set_page_lifecycle(view, *, active: bool):
     """Pause/resume QtWebEngine renderer animation ticks when a web preview is hidden."""
     if not _qt_valid(view):
@@ -808,9 +944,7 @@ def _set_page_lifecycle(view, *, active: bool):
         return
     seq = getattr(view, '_lifecycle_seq', 0) + 1
     view._lifecycle_seq = seq
-    if not active:
-        view._scroll_raf_paused = False
-    effective_paused = (not active) or bool(getattr(view, '_scroll_raf_paused', False))
+    effective_paused = not active
     try:
         url = page.url()
         if url.isValid() and url.scheme() not in ('', 'about', 'file'):
@@ -1137,6 +1271,8 @@ class _DeferredWebResize(QObject):
         self._ready_timer.stop()
         self._awaiting_ready = False
         self._resync_after_commit = False
+        self._watch_qqw_paint(None)
+        self._freeze.end()
         # Do not pin a static LiveResizeFrame over live playback during drag:
         # holding view geometry keeps WebGL/video animating at full rate while parent
         # clipping (when shrinking) or opaque canvas backing (when widening) fills
@@ -1208,6 +1344,7 @@ class _DeferredWebResize(QObject):
             return
         self._holding = False
         self._set_hold(False)
+        self._watch_qqw_paint(None)
         if view.size() != self._owner.size():
             self._sync_geometry()
         self._freeze.end()
@@ -1392,6 +1529,42 @@ def browser_url(raw, root):
     if not re.search(r'\s', text) and ('.' in text or text.startswith('localhost')):
         return QUrl.fromUserInput(('http://' if text.startswith(('localhost', '127.')) else 'https://') + text)
     return QUrl('https://www.google.com/search?q=' + bytes(QUrl.toPercentEncoding(text)).decode())
+
+
+def local_static_page_url(target: QUrl, root):
+    """本地文件地址：一律走本机静态服务，起不来才退回 `file://`。
+
+    `file://` 页面在 `page_security_policy` 下是无脚本的：`<script
+    type="module">` 的外链导入会被 Chromium 直接丢掉——Three.js 这类单文件
+    产物打开后只剩 HUD，画布停在默认 300×150、时间码永远 00:00（实测导入的
+    模块资源根本没有发起请求）。图片/视频虽然已在策略里放行，但 JS、模块、
+    `fetch` 仍然只有 http 才有——要跟系统浏览器同等的体验，必须走本机 HTTP。
+
+    2026-12-10 起不再要求入口在项目根之内：这条路径只服务**用户手动输入**
+    的地址栏导航（聊天里的本地文件链接走 `open_url` → 文件预览，不经过
+    这里；agent 预览走 `open_preview`，也不经过这里）。用户把地址指到哪个
+    本地文件，就是对那个目录的明确授权，与他自己开 `python -m http.server`
+    等价；静态服务只绑 127.0.0.1 并校验 Host。审计 P2-10/P2-11 针对的
+    "agent 自动为陌生目录起服务 / 聊天链接带脚本读本地"两个场景都不经过
+    此函数。
+
+    失败（组件缺失、端口占尽、探活失败）退回 `file://` 降级，并打 WARNING
+    到 desktop.log，不再静默吞掉。
+    """
+    if not target.isLocalFile():
+        return target
+    path = Path(target.toLocalFile())
+    try:
+        from codepulse.tool.static_preview import previews
+        static_url = QUrl(previews.start(path)['url'])
+        fragment = target.fragment()
+        if fragment:
+            static_url.setFragment(fragment)
+        return static_url
+    except Exception:
+        _LOG.warning("本地页面改走静态服务失败，回退 file://%s（root=%s）",
+                     path, root, exc_info=True)
+        return target
 
 
 def browser_url_origin(url) -> tuple[str, str, int] | None:
@@ -1892,15 +2065,96 @@ class HtmlPreview(QWidget):
                                        ' padding:24px; font-size:13px; }')
         self.hint.hide()
         layout.addWidget(self.hint, 1)
+        self._csp_banner_dismissed = False
+        self.csp_banner = self._build_csp_banner()
+        self.csp_banner.hide()
         _install_web_zoom_shortcuts(self, self.zoom_in, self.zoom_out, self.reset_zoom)
+
+    def _build_csp_banner(self):
+        from PySide6.QtWidgets import QHBoxLayout, QPushButton
+        banner = QWidget(self)
+        banner.setObjectName('workspaceHtmlCspBanner')
+        bar = QHBoxLayout(banner)
+        bar.setContentsMargins(12, 6, 8, 6)
+        bar.setSpacing(8)
+        msg = QLabel('部分外链资源被安全策略拦截，可在外部浏览器打开查看完整效果', banner)
+        msg.setObjectName('workspaceHtmlCspText')
+        msg.setTextFormat(Qt.TextFormat.PlainText)
+        bar.addWidget(msg, 1)
+        open_btn = QPushButton('外部浏览器打开', banner)
+        open_btn.setObjectName('workspaceHtmlCspOpen')
+        open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_btn.clicked.connect(self._open_in_external_browser)
+        bar.addWidget(open_btn, 0)
+        close_btn = QPushButton('×', banner)
+        close_btn.setObjectName('workspaceHtmlCspClose')
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setFixedSize(22, 22)
+        close_btn.setToolTip('关闭提示')
+        close_btn.clicked.connect(self._dismiss_csp_banner)
+        bar.addWidget(close_btn, 0)
+        self._style_csp_banner(banner)
+        return banner
+
+    @staticmethod
+    def _style_csp_banner(banner):
+        theme.style_widget(
+            banner,
+            'QWidget#workspaceHtmlCspBanner { background:@surface_2; border-bottom:1px solid @border; }'
+            'QLabel#workspaceHtmlCspText { background:transparent; border:0; color:@ink_soft; font-size:12px; }'
+            'QPushButton#workspaceHtmlCspOpen { background:@hover; border:1px solid @border; border-radius:6px;'
+            ' color:@ink; padding:3px 10px; font-size:12px; }'
+            'QPushButton#workspaceHtmlCspOpen:hover { background:@border; }'
+            'QPushButton#workspaceHtmlCspClose { background:transparent; border:0; color:@muted; font-size:14px;'
+            ' border-radius:4px; }'
+            'QPushButton#workspaceHtmlCspClose:hover { background:@hover; color:@ink; }',
+        )
+
+    @staticmethod
+    def _is_csp_or_cdn_block(message: str) -> bool:
+        lowered = (message or '').lower()
+        return (
+            'content security policy' in lowered
+            or ('refused to load' in lowered and ('script' in lowered or 'style' in lowered or 'http' in lowered))
+            or 'refused to connect' in lowered
+        )
+
+    def _on_console_message(self, _level, message: str, _source_id: str) -> None:
+        if (self._unloaded or self.path is None or self._csp_banner_dismissed
+                or not self._is_csp_or_cdn_block(message)):
+            return
+        if not self.csp_banner.isVisible():
+            self.csp_banner.show()
+            self.csp_banner.raise_()
+            self._sync_view_geometry()
+
+    def _dismiss_csp_banner(self) -> None:
+        self._csp_banner_dismissed = True
+        csp_banner = getattr(self, 'csp_banner', None)
+        if csp_banner is not None and csp_banner.isVisible():
+            csp_banner.hide()
+            self._sync_view_geometry()
+
+    def _open_in_external_browser(self) -> None:
+        if self.path is None or not Path(self.path).is_file():
+            return
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self.path).resolve())))
 
     def _sync_view_geometry(self):
         target = self.rect()
+        if self.csp_banner.isVisible():
+            banner_h = max(34, self.csp_banner.sizeHint().height())
+            self.csp_banner.setGeometry(0, 0, target.width(), banner_h)
+            self.csp_banner.raise_()
+            view_rect = QRect(0, banner_h, target.width(), max(0, target.height() - banner_h))
+        else:
+            view_rect = target
         if self.view is not None and not self._web_resize.holding:
-            if self.view.geometry() != target:
-                self.view.setGeometry(target)
-        if self._loading_cover.isVisible() and self._loading_cover.geometry() != target:
-            self._loading_cover.setGeometry(target)
+            if self.view.geometry() != view_rect:
+                self.view.setGeometry(view_rect)
+        if self._loading_cover.isVisible() and self._loading_cover.geometry() != view_rect:
+            self._loading_cover.setGeometry(view_rect)
             self._loading_cover.raise_()
 
     def _show_loading_cover(self):
@@ -1919,15 +2173,16 @@ class HtmlPreview(QWidget):
             return self.view
         try:
             from PySide6.QtWebEngineWidgets import QWebEngineView
-            from PySide6.QtWebEngineCore import QWebEnginePage
         except ImportError:
             self._message('浏览器组件未安装，无法渲染此页面；可切到「代码」查看源码。')
             return None
         view = QWebEngineView(self)
         self.profile = shared_web_profile(loopback_only=False)
-        page = QWebEnginePage(self.profile, view)
+        page = _guarded_web_page_cls()(self.profile, view)
+        page._console_listener = self._on_console_message
         apply_page_security(page)
         configure_preview_page_settings(page)
+        install_svg_title_suppressor(page)
         view.setPage(page)
         view.setZoomFactor(1.0)
         # 必须先撤掉委托的不透明声明并锁定清屏底色，否则父控件铺底或 RHI 重建会漏出桌面。
@@ -2014,6 +2269,10 @@ class HtmlPreview(QWidget):
             return True
         self._load_failed = False
         self._render_crash = None
+        self._csp_banner_dismissed = False
+        csp_banner = getattr(self, 'csp_banner', None)
+        if csp_banner is not None and csp_banner.isVisible():
+            csp_banner.hide()
         if was_unloaded or prev_path != target_path:
             # Shared QWebEngineProfile caches per-origin zoom across local previews;
             # reset to 100% when opening or switching files so prior Ctrl+wheel zooms do not stick.
@@ -2024,8 +2283,9 @@ class HtmlPreview(QWidget):
         self._requested = self.page_url(self.path, root=getattr(self, 'root', None))
         needs_cover = view.url() != self._requested
         # 静态服务起不来时才走 file://：这类页面不给脚本执行权，避免它读本机
-        # 其它文件再拼进 `<img src=https://…>` 外发。纯 HTML/CSS 照旧可见。
-        apply_page_security(view.page(), javascript=javascript_allowed_for(self._requested))
+        # 其它文件再拼进 `<img src=https://…>` 外发。策略统一由
+        # `page_security_policy` 推导（file:// 无脚本 + 本地子资源放行）。
+        apply_page_security_for_url(view.page(), self._requested)
         self.hint.hide()
         self._sync_view_geometry()
         view.show()
@@ -2052,11 +2312,15 @@ class HtmlPreview(QWidget):
         self._unloaded = False
         self._load_failed = False
         self._render_crash = None
+        self._csp_banner_dismissed = False
+        csp_banner = getattr(self, 'csp_banner', None)
+        if csp_banner is not None and csp_banner.isVisible():
+            csp_banner.hide()
         view = self._ensure_view()
         if view is None:
             return False
         self._requested = self.page_url(self.path, root=getattr(self, 'root', None))
-        apply_page_security(view.page(), javascript=javascript_allowed_for(self._requested))
+        apply_page_security_for_url(view.page(), self._requested)
         self.hint.hide()
         self._sync_view_geometry()
         view.show()
@@ -2125,6 +2389,10 @@ class HtmlPreview(QWidget):
         """Release active WebGL/DOM GPU buffers and renderer heap when HTML tab closes."""
         self._web_resize.cancel()
         self._hide_loading_cover()
+        self._csp_banner_dismissed = False
+        csp_banner = getattr(self, 'csp_banner', None)
+        if csp_banner is not None and csp_banner.isVisible():
+            csp_banner.hide()
         self.path = None
         self._requested = QUrl()
         self._unloaded = True
@@ -2211,6 +2479,7 @@ class HtmlPreview(QWidget):
         return self.view
 
     def sync_theme(self):
+        self._style_csp_banner(self.csp_banner)
         if self._loading_cover.isVisible():
             self._loading_cover.update()
         if self.view is not None:
@@ -2655,10 +2924,16 @@ class WorkspaceBrowser(QWidget):
         self._load_failed = False
         self.pages.setCurrentWidget(self.view)
         # file:// 导航与 HtmlPreview 同一口径（2026-11-17 审计 P2-11）：本地页面
-        # 不给脚本执行权，否则对话里的 markdown 链接 `file:///...` 一经点击，
-        # 页内脚本就能加载远程子资源把本地内容外带。
-        apply_page_security(self.view.page(), javascript=javascript_allowed_for(target))
-        self.view.load(target)
+        # 不给脚本执行权，避免页内脚本读本地内容外带。地址栏导航是用户手动
+        # 授权：本地文件一律先尝试本机静态服务（同系统浏览器体验，锚点保留），
+        # 起不来才退回 file://。两种结果的安全策略都由 `page_security_policy`
+        # 按 URL 现算，导航守卫覆盖的也是同一口径。
+        load_target = local_static_page_url(target, self.root)
+        page = self.view.page()
+        if hasattr(page, "allow_host_navigation"):
+            page.allow_host_navigation(load_target)
+        apply_page_security_for_url(page, load_target)
+        self.view.load(load_target)
 
     def open_preview(self, request):
         from codepulse.tool.preview import preview_url
@@ -2680,7 +2955,10 @@ class WorkspaceBrowser(QWidget):
         self._load_failed = False
         self.set_location(target.toDisplayString())
         self.pages.setCurrentWidget(self.view)
-        apply_page_security(self.view.page(), javascript=javascript_allowed_for(target))
+        page = self.view.page()
+        if hasattr(page, "allow_host_navigation"):
+            page.allow_host_navigation(target)
+        apply_page_security_for_url(page, target)
         self._preview_timer.start(45000)
         self.view.load(target)
 
@@ -2788,30 +3066,39 @@ class WorkspaceBrowser(QWidget):
     def back(self):
         self._cancel_preview('preview_navigation_changed', '已手动后退，原预览请求已结束。')
         if self.view is not None:
-            self.pages.setCurrentWidget(self.view)
             history = self.view.history()
             if history.canGoBack():
                 item = history.itemAt(history.currentItemIndex() - 1)
-                apply_page_security(self.view.page(), javascript=javascript_allowed_for(item.url()))
-                history.goToItem(item)
+                if item.url().isValid() and item.url().toString() not in ('', 'about:blank'):
+                    self.pages.setCurrentWidget(self.view)
+                    apply_page_security_for_url(self.view.page(), item.url())
+                    history.goToItem(item)
 
     def forward(self):
         self._cancel_preview('preview_navigation_changed', '已手动前进，原预览请求已结束。')
         if self.view is not None:
-            self.pages.setCurrentWidget(self.view)
             history = self.view.history()
             if history.canGoForward():
                 item = history.itemAt(history.currentItemIndex() + 1)
-                apply_page_security(self.view.page(), javascript=javascript_allowed_for(item.url()))
-                history.goToItem(item)
+                if item.url().isValid() and item.url().toString() not in ('', 'about:blank'):
+                    self.pages.setCurrentWidget(self.view)
+                    apply_page_security_for_url(self.view.page(), item.url())
+                    history.goToItem(item)
 
     def reload(self):
         self._cancel_preview('preview_navigation_changed', '已手动刷新，原预览请求已结束。')
-        if self.view is not None:
-            self.pages.setCurrentWidget(self.view)
+        has_loaded_page = (
+            self.view is not None
+            and self.pages.currentWidget() is self.view
+            and self.view.url().isValid()
+            and self.view.url().toString() not in ('', 'about:blank')
+        )
+        if has_loaded_page:
             self.view.reload()
-        elif self.url.text():
+        elif self.url.text().strip():
             self.open_location()
+        else:
+            return
         # 转圈转到 Chromium 真的加载完（`_load_finished` 清掉 `_loading`），
         # 不在点下去的一瞬间就停——那和"没反应"没什么区别。
         spinner = spinner_for(self.sender())
@@ -2850,9 +3137,9 @@ class WorkspaceBrowser(QWidget):
         menu.addSeparator()
         menu.addAction('打开本地文件…', self.choose_file)
         if self.view is not None:
-            menu.addAction('放大', lambda: _step_web_zoom(self.view, _WEB_ZOOM_STEP))
-            menu.addAction('缩小', lambda: _step_web_zoom(self.view, -_WEB_ZOOM_STEP))
-            menu.addAction('重置缩放', lambda: _set_web_zoom(self.view, 1.0))
+            menu.addAction('放大', lambda: self.zoom_web(_WEB_ZOOM_STEP))
+            menu.addAction('缩小', lambda: self.zoom_web(-_WEB_ZOOM_STEP))
+            menu.addAction('重置缩放', lambda: self.zoom_web(None))
         menu.exec(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
 
     def choose_file(self):

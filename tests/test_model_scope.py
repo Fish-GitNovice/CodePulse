@@ -10,7 +10,6 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse import model_scope
 from codepulse.desktop import desktop_glass
-from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.config import project_config_path
 from codepulse.session.projects import ProjectRegistry
 from test_desktop_redesign import app, settle  # noqa: F401
@@ -204,8 +203,9 @@ def test_model_list_shows_only_choices(client):
 
 def test_settings_do_not_offer_a_scope_switch(client):
     """「模型清单」范围不再出现在设置里：那是"配置从哪来"的实现细节。"""
-    from PySide6.QtWidgets import QComboBox, QListWidget
-
     client._open_settings_now()
-    client._settings_dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("models"))
-    assert client._settings_dialog.findChild(QComboBox, "settingsModelScope") is None
+    dialog = client._settings_dialog
+    state = dialog.web_bridge.build_initial_state()
+    assert "modelScope" not in state
+    assert "model_scope" not in state
+    dialog.reject()

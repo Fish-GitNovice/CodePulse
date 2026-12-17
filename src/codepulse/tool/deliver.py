@@ -17,13 +17,19 @@ from .background import _background
 
 class Deliver(BaseTool):
     name = "deliver"
-    description = ("把本轮真正交付给用户的成品文件登记为产物（界面会把它作为产物卡片展示并可直接打开）。"
-                   "只登记用户要的最终成果，如作业、报告、文档、生成的表格、可打开的网页/HTML5 游戏主入口（如 index.html，含交互或视觉修改后的最终可预览入口）或用户明确要保存的文件；"
+    description = ("把本轮真正交付给用户的成品文件登记为产物（界面会在产物面板中展示简介并支持直接预览/打开）。"
+                   "只登记用户要的最终成果，如作业、报告、文档、生成的表格、可打开的网页/HTML5 游戏主入口（如按主题命名的 *.html 或独立子目录的 index.html；"
+                   "同工作目录已有其他任务的无关 index.html 时不得覆盖，应使用独立文件名或子目录，含交互或视觉修改后的最终可预览入口）或用户明确要保存的文件；"
+                   "建议填写 summary（一句简洁中文，说明文件用途或主要内容）以便在产物面板中清晰介绍给用户；"
                    "登记时会在已有读取授权内自动重新打开文件检查格式与结构，返回检查证据及未检查项；"
                    "检查失败时先修复再交付，检查通过不代表事实、答案或完整排版正确。"
                    "一次任务可多次调用，每次一个文件。过程中的临时脚本、构建工具、测试截图、零散的 JS/CSS 子文件不要登记；"
                    "纯问答、后端/库代码小修等没有用户可打开成品的任务不调用。generate_image/generate_video 的产物会自动登记，无需再调用。")
-    parameters = schema(["path"], path="要交付给用户的成品文件路径")
+    parameters = schema(
+        ["path"],
+        path="要交付给用户的成品文件路径",
+        summary="可选：用一句简洁的中文介绍这个产出的用途或主要内容（建议 10–40 字），将展示在产物面板中",
+    )
     requires_permission = False
     # 交付包含只读文件检查，但它描述的是写入成果；保持非 read_only，
     # 规划模式的只读工具清单就不会出现它——规划阶段不该宣布交付物。
@@ -32,7 +38,22 @@ class Deliver(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..agent.context import current_caller
+        from ..artifacts import capture_artifact_snapshot, record_workspace_deliverable
         caller = current_caller()
+        session_id = ""
+        session_dir: Path | None = None
+        if caller is not None:
+            agent = caller[0]
+            runtime = getattr(getattr(agent, "context_manager", None), "runtime", None)
+            if runtime is not None:
+                session_id = str(getattr(runtime, "session_id", "") or "")
+                if session_id:
+                    session_dir = getattr(runtime, "session_dir", None)
+            if session_dir is None:
+                fh = getattr(agent, "file_history", None)
+                if fh is not None and getattr(fh, "directory", None) is not None:
+                    session_dir = Path(fh.directory).parent
+
         def declare(cancelled: Event) -> Result:
             # 不走沙箱：成品常在项目外（如桌面上的作业），登记也不受目录限制。
             raw = resolve_path(args["path"])
@@ -53,6 +74,7 @@ class Deliver(BaseTool):
                                 and agent._tool_allowed('validate_file')
                                 and (agent.tool_filter is None or agent.tool_filter('validate_file'))
                                 and agent.permission_engine.check('validate_file', {'path': str(path)}).effect == 'allow')
+            can_snapshot = False
             if caller is not None and not in_sandbox and not can_validate:
                 report = {'status': 'unverified', 'path': str(path),
                           'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
@@ -61,6 +83,7 @@ class Deliver(BaseTool):
                     return Result(f"文件不存在，无法交付：{path}", True, "file_not_found")
                 if not path.is_file():
                     return Result(f"交付的必须是文件，不是目录：{path}", True, "not_a_file")
+                can_snapshot = True
                 if not can_validate:
                     report = {'status': 'unverified', 'path': str(path),
                               'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
@@ -69,7 +92,23 @@ class Deliver(BaseTool):
                     from ..verification import file_verification
                     raw_report = validate_file(path, cancelled)
                     report = file_verification(raw_report)
+            payload: dict[str, Any] = {'path': str(path), 'verification': report}
+            raw_summary = args.get('summary')
+            if isinstance(raw_summary, str):
+                summary = ' '.join(raw_summary.split()).strip()[:160]
+                if summary:
+                    payload['summary'] = summary
+            snapshot = capture_artifact_snapshot(path, session_dir) if (can_snapshot and session_dir is not None) else None
+            if snapshot is not None:
+                payload['snapshot'] = snapshot.to_dict()
+            if can_snapshot and session_id:
+                record_workspace_deliverable(
+                    self.cwd,
+                    path,
+                    session_id,
+                    sha256=snapshot.sha256 if snapshot is not None else "",
+                )
             failed = report['status'] == 'failed'
-            return Result(json.dumps({'path': str(path), 'verification': report}, ensure_ascii=False),
+            return Result(json.dumps(payload, ensure_ascii=False),
                           failed, 'verification_failed' if failed else 'ok', verification=report)
         return await _background(declare)

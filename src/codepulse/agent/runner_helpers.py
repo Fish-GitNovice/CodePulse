@@ -4,14 +4,17 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..compact.token import estimate_request, request_overhead
 from ..conversation import Conversation
-from ..llm import Message, Request, ToolCallComplete, ToolResultBlock, ToolUseBlock
+from ..llm import Message, Request, System, ToolCallComplete, ToolResultBlock, ToolUseBlock
 from ..permission import FILE_TOOLS, PermissionEngine
+from ..prompt import render_capabilities
+from ..prompt.projection import is_builtin_system_prompt, render_tool_guidance
 from ..tool import Result
 from .events import ToolPhase
 from .types import CANCELLED_NOTICE, MAX_ITERATIONS_NOTICE, Event, PlanMode, _Response, _SYNTHETIC_TEXTS
@@ -31,6 +34,21 @@ def pkg_symbol(name: str, fallback: _T) -> _T:
     if pkg is not None and name in pkg.__dict__:
         return cast(_T, pkg.__dict__[name])
     return fallback
+
+
+def dynamic_tool_prompt_tokens(
+    system_prompt: str,
+    exposed: Collection[str],
+    model_capabilities: Any,
+    tokenizer: Any,
+) -> int:
+    """Estimate dynamic tool guidance + capability prompt tokens for a candidate tool set."""
+    text = render_capabilities(exposed, model_capabilities=model_capabilities)
+    if is_builtin_system_prompt(system_prompt):
+        guidance = render_tool_guidance(exposed)
+        if guidance:
+            text = guidance + "\n\n" + text
+    return request_overhead(Request(system=System(environment=text)), tokenizer=tokenizer)
 
 
 @dataclass

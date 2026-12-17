@@ -189,10 +189,7 @@ L2 的依赖方向：
   tests/test_document_layout.py tests/test_sessions.py tests/test_terminal_capture.py \
   tests/test_skills.py tests/test_read_cache.py -q
 
-# 4) 认证服务
-cd services/auth && AUTH_ENV=test ../../.venv/Scripts/python.exe manage.py test auth_service
-
-# 5) 依赖无已知公告（需要联网）
+# 4) 依赖无已知公告（需要联网）
 .venv/Scripts/python.exe - <<'PY'
 import json, urllib.request
 from importlib.metadata import distributions

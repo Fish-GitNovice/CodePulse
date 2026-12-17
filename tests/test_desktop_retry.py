@@ -45,7 +45,6 @@ def test_retry_countdown_uses_deadline_and_yields_to_real_response(qapp, monkeyp
 
 @pytest.mark.parametrize('code, message, allowed, expected_detail', [
     ('NetworkError', '网络连接失败（已自动重试 5 次仍失败，不再重试）', True, '网络连接失败，已自动重试 5 次。'),
-    ('NetworkError', '网络连接失败（本轮累计已自动重试 25 次仍频繁中断，不再重试）', True, '网络连接失败，本轮累计已自动重试 25 次。'),
     ('RateLimitError', '429 rate limit', True, None),
     ('AuthenticationError', 'invalid api key', False, None),
     ('quota', 'quota exhausted', False, None),
@@ -54,7 +53,7 @@ def test_failure_continuation_is_for_transient_errors(qapp, code, message, allow
     card = TurnFailureCard()
     try:
         card.set_error({'code': code, 'message': message})
-        assert card.retry_button.isHidden() != allowed
+        assert card.retryable == allowed
         if expected_detail is not None:
             assert card.details.text() == expected_detail
     finally:
@@ -90,6 +89,7 @@ def test_continue_resends_the_last_request_without_touching_the_draft(window, mo
     以前这里会 `_submit('继续上次未完成的任务。')`，等于把「继续」当成一句新的
     用户输入：历史里凭空多一条指令，提示词 Hook、工具轮次全部重来一遍。
     """
+    window._set_chat_mode(True)
     window.conversation.add_user('帮我完成这个任务')
     window.conversation.add_assistant('', turn_status='failed', turn_error='连接中断')
     failed = window._start_message('assistant')
@@ -99,7 +99,9 @@ def test_continue_resends_the_last_request_without_touching_the_draft(window, mo
     launches, gates = [], []
     monkeypatch.setattr(window, '_launch_turn', lambda: launches.append(True))
     monkeypatch.setattr(window.session_runs, 'start_gate', lambda *args: gates.append(args))
-    failed.failure_card.retry_button.click()
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.isEnabled()
+    window.retry_notice.retry_button.click()
 
     assert launches == [True]
     # 重发不是新的用户输入：既不跑提示词判定，也不往历史里塞一条假消息。
@@ -108,7 +110,8 @@ def test_continue_resends_the_last_request_without_touching_the_draft(window, mo
     assert window.conversation.history[-1].content == '帮我完成这个任务'
     assert window.input.toPlainText() == '另一个尚未发送的问题'
     assert window._attached_files == {'C:/draft/作业.txt': '草稿附件内容'}
-    assert not failed.failure_card.retry_button.isEnabled()
+    assert window.retry_notice.isHidden()
+    assert not window.retry_notice.retry_button.isEnabled()
     failed.retryRequested.emit(failed)
     assert launches == [True]
 
@@ -117,6 +120,7 @@ def test_continue_keeps_tool_results_and_drops_only_the_failed_placeholder(windo
     """断在工具之后：工具结果留在历史里，重发的请求正好从那里接着走。"""
     from codepulse.llm import ToolUseBlock
 
+    window._set_chat_mode(True)
     window.conversation.add_user('查一下玉林天气')
     window.conversation.add_assistant('', tool_uses=[ToolUseBlock('t1', 'get_weather', {'city': '玉林'})])
     window.conversation.add_tool_result('t1', '{"status":"ok"}')
@@ -125,7 +129,8 @@ def test_continue_keeps_tool_results_and_drops_only_the_failed_placeholder(windo
     failed.show_failure({'code': 'NetworkError', 'message': '断流'})
     launches = []
     monkeypatch.setattr(window, '_launch_turn', lambda: launches.append(True))
-    failed.failure_card.retry_button.click()
+    assert window.retry_notice.isVisible()
+    window.retry_notice.retry_button.click()
 
     history = window.conversation.history
     assert launches == [True]
@@ -150,7 +155,8 @@ def test_restored_failure_continuation_uses_current_session(window, monkeypatch,
         pump(window, lambda: window.transcript is original)
     launches = []
     monkeypatch.setattr(window, '_launch_turn', lambda: launches.append(True))
-    window.transcript.messages[-1].failure_card.retry_button.click()
+    assert window.retry_notice.isVisible()
+    window.retry_notice.retry_button.click()
     assert launches == [True]
     # 恢复出来的会话同样只补发请求：失败占位被摘掉，历史回到那条用户消息。
     assert [message.content for message in window.conversation.history] == ['保留的任务']
@@ -161,12 +167,14 @@ def test_resume_runs_the_real_turn_on_the_existing_history(window, agents):
 
     只要历史里还留着「继续上次未完成的任务。」这条合成输入，这里读到的就会是它。
     """
+    window._set_chat_mode(True)
     window.conversation.add_user('查一下玉林天气')
     failed = window._start_message('assistant')
     failed.show_failure({'code': 'NetworkError', 'message': '连接中断'})
     window.conversation.add_assistant('', turn_status='failed', turn_error='连接中断')
 
-    failed.failure_card.retry_button.click()
+    assert window.retry_notice.isVisible()
+    window.retry_notice.retry_button.click()
     pump(window, lambda: '查一下玉林天气' in agents.started)
     agents.releases['查一下玉林天气'].set()
     pump(window, lambda: not window.busy)
@@ -217,7 +225,9 @@ def test_mid_turn_network_failure_keeps_timeline_change_summary_and_diagnostics(
     assert card.progress_label.isVisible()
     assert '已完成 2 次操作' in card.progress_label.text()
     assert '修改了 1 个文件' in card.progress_label.text()
-    assert card.retry_button.isVisible() and card.retry_button.text() == '从中断处继续'
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.text() == '从中断处继续'
+    assert '已完成 2 次操作' in window.retry_notice.subtitle_label.text()
     assert card.diagnostic_toggle.isVisible() and card.diagnostic_view.isHidden()
     card.diagnostic_toggle.click()
     assert card.diagnostic_view.isVisible()
@@ -243,11 +253,12 @@ def test_mid_turn_network_failure_keeps_timeline_change_summary_and_diagnostics(
     assert restored.summary_card is not None and restored.summary_card.isVisible()
     assert restored.failure_card.details.text() == '网络连接失败，已自动重试 5 次。'
     assert '已完成 2 次操作' in restored.failure_card.progress_label.text()
-    assert restored.failure_card.retry_button.text() == '从中断处继续'
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.text() == '从中断处继续'
 
 
 def test_zero_progress_failure_stays_compact_without_progress_line(window, qapp):
-    """刚发起就失败（零进度）：不显示多余进度提示，按钮保持「继续尝试」。"""
+    """刚发起就失败（零进度）：不显示多余进度提示，输入框上方弹窗保持「继续尝试」。"""
     window._set_chat_mode(True)
     row = window._start_message('assistant')
     activity = row.add_activity()
@@ -259,4 +270,27 @@ def test_zero_progress_failure_stays_compact_without_progress_line(window, qapp)
     assert row.summary_card is None
     assert row.failure_card.isVisible()
     assert row.failure_card.progress_label.isHidden()
-    assert row.failure_card.retry_button.text() == '继续尝试'
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.subtitle_label.isHidden()
+    assert window.retry_notice.retry_button.text() == '继续尝试'
+
+
+def test_retry_notice_dismiss_and_non_retryable_isolation(window, qapp):
+    """重试弹窗支持关闭，且不可重试错误不弹出输入框上方重试提示。"""
+    window._set_chat_mode(True)
+    row = window._start_message('assistant')
+    row.show_failure({'code': 'NetworkError', 'message': '连接中断'})
+    qapp.processEvents()
+    assert window.retry_notice.isVisible()
+
+    window.retry_notice.dismiss_button.click()
+    qapp.processEvents()
+    assert window.retry_notice.isHidden()
+    assert row.failure_card.isVisible()
+
+    row2 = window._start_message('assistant')
+    row2.show_failure({'code': 'quota', 'message': 'insufficient_quota'})
+    qapp.processEvents()
+    assert row2.failure_card.isVisible()
+    assert not row2.failure_card.retryable
+    assert window.retry_notice.isHidden()

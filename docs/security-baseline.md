@@ -53,7 +53,6 @@
 | 对话历史（含工具读到的文件片段） | `.codepulse/sessions/**/conversation.jsonl` |
 | 定时任务定义与结果 | `.codepulse/tasks/` |
 | "始终允许"的授权记录 | `.codepulse/permissions.local.yaml` |
-| 本地账号库（`scrypt` 口令哈希） | `services/auth/local.sqlite3` |
 
 ### 项目不要放在同步盘里
 
@@ -64,12 +63,6 @@ Drive、坚果云、Yandex.Disk、pCloud、Synology Drive、Box Sync、Seafile�
 理由：同步盘会把上面这些文件上传到云端、分发到每一台登录设备。对话里可能包含
 读过的配置文件片段、内部文档正文、调试日志。加密解决不了这件事（密钥也得同步），
 选对目录才能。
-
-### `local.sqlite3` 是开发产物
-
-`services/auth/local.sqlite3` 含账号与口令哈希，已被 `.gitignore` / `.dockerignore`
-排除。口令是 `scrypt` 哈希，泄露不会直接还原明文，但仍应视为敏感文件：**不要随
-项目目录一起打包分发**。
 
 ---
 
@@ -115,7 +108,6 @@ MCP server、Hook 脚本、Skill 工具都跑在本机、以当前用户身份�
 
 | 服务 | 绑定 | 访问控制 |
 | --- | --- | --- |
-| 账号服务 | `127.0.0.1` | Host 白名单 + CSRF + 限流（DB 级，跨 worker） |
 | 静态预览 | `127.0.0.1`（随机端口） | Host 白名单 + 禁目录列举 + 禁点文件 |
 | 自动化调度 | `127.0.0.1`（随机端口） | 令牌（`endpoint.json`，仅当前账户可读） |
 
@@ -167,4 +159,3 @@ LibreOffice 转换生成的 PDF，不接受外部输入，因此不在同一条�
 - **安全链路（维护者视角：范围、接口、依赖、验收）**：`docs/security-chain.md`
 - 审计报告（按风险等级、含复现与修复状态）：`docs/security-audit/`
 - 权限模式说明：`docs/permission-modes.md`
-- 账号与部署：`docs/account-local.md`、`docs/account-production.md`

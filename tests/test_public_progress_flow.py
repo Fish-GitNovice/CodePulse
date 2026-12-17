@@ -55,7 +55,6 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
     assert activity.phase_label.isHidden() and not activity.phase_label._timer.isActive()
     assert activity.process_content.isHidden()
     activity.summary_toggle.click()
-    activity.activities_toggle.click()
     first, second = activity._runs
     widgets = [activity.tools.itemAt(index).widget() for index in range(activity.tools.count())]
     assert widgets == [first['browser'], activity.records['one'], second['browser'], activity.records['two']]
@@ -66,7 +65,6 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
     assert restored.body.toPlainText() == final
     assert not restored.activity._runs
     restored.activity.summary_toggle.click()
-    restored.activity.activities_toggle.click()
     assert [run['text'] for run in restored.activity._runs] == introductions
 
 

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QFontMetrics
@@ -505,11 +505,11 @@ class OverviewPanelContent(QWidget):
     def eventFilter(self, obj, event):
         if obj is getattr(self, "pin_button", None):
             etype = event.type()
-            if etype in (QEvent.Type.Enter, QEvent.Type.HoverEnter):
+            if etype in (QEvent.Type.Enter, QEvent.Type.HoverEnter, QEvent.Type.HoverMove, QEvent.Type.MouseMove):
                 if not self._pin_hovered:
                     self._pin_hovered = True
                     self._update_pin_button()
-            elif etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave, QEvent.Type.Hide):
+            elif etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave, QEvent.Type.Hide, QEvent.Type.WindowDeactivate):
                 if self._pin_hovered:
                     self._pin_hovered = False
                     self._update_pin_button()
@@ -917,6 +917,8 @@ class OverviewPanelContent(QWidget):
             self.sync_inner_layouts()
             self.controller.relayout()
             self.sync_layout_now()
+            from codepulse.desktop.theme import desktop_ui as ui
+            ui.settle_disclosure_layout(self.body, stop_at=host)
         finally:
             if host is not None:
                 host.setUpdatesEnabled(True)
@@ -1068,13 +1070,30 @@ class OverviewPanelContent(QWidget):
         popup.show_anchored(self.more_button, self.window)
 
 
-from codepulse.desktop.shell.desktop_overview_controller import (  # noqa: E402
-    OverviewCapsule as OverviewCapsule,
-    OverviewController as OverviewController,
-    OverviewDockFrame as OverviewDockFrame,
-    OverviewFloatingCard as OverviewFloatingCard,
-    OverviewTopbarButton as OverviewTopbarButton,
+if TYPE_CHECKING:
+    from codepulse.desktop.shell.desktop_overview_controller import (
+        OverviewCapsule as OverviewCapsule,
+        OverviewController as OverviewController,
+        OverviewDockFrame as OverviewDockFrame,
+        OverviewFloatingCard as OverviewFloatingCard,
+        OverviewTopbarButton as OverviewTopbarButton,
+    )
+
+_CONTROLLER_EXPORTS = (
+    "OverviewCapsule",
+    "OverviewController",
+    "OverviewDockFrame",
+    "OverviewFloatingCard",
+    "OverviewTopbarButton",
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CONTROLLER_EXPORTS:
+        from codepulse.desktop.shell import desktop_overview_controller as _ctrl
+
+        return getattr(_ctrl, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "OverviewCapsule",

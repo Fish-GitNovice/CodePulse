@@ -105,3 +105,26 @@ def test_discovery_timeout_folds_while_exact_nonzero_run_rerun_is_resolved_for_s
     assert resolved_nonzero_run_retries([first, other_ok]) == set()
     assert resolved_nonzero_run_retries([first, other_ok, same_ok]) == {'r1'}
     assert resolved_nonzero_run_retries([same_ok, first]) == set()
+
+
+def test_read_only_search_misses_and_read_probes_fold_while_mutations_stay_visible():
+    from codepulse.failure_visibility import failure_presentation
+
+    for code in ('search_irrelevant', 'search_empty', 'timeout'):
+        assert failure_state(True, code, 'failed', tool_name='web_search') == 'notice'
+        assert failure_presentation('web_search', code, 'failed') == 'aggregate'
+    assert failure_presentation('web_fetch', 'timeout', 'failed') == 'aggregate'
+    for code in ('is_a_directory', 'decode_error', 'unsupported_format', 'empty_table'):
+        assert failure_state(True, code, 'failed', tool_name='read') == 'notice'
+        assert failure_presentation('read', code, 'failed') == 'aggregate'
+    # 有副作用工具（写/改）或权限/规则拦截仍保持醒目报错行，绝不静默折叠。
+    assert failure_state(True, 'is_a_directory', 'failed', tool_name='write') == 'failed'
+    assert failure_presentation('write', 'is_a_directory', 'failed') == 'row'
+    assert failure_state(True, 'decode_error', 'failed', tool_name='edit') == 'failed'
+    assert failure_presentation('edit', 'decode_error', 'failed') == 'row'
+    assert failure_presentation('web_search', 'permission_denied', 'failed') == 'row'
+    # 只读工具参数笔误静默折叠，不向界面刷屏；写操作参数错误仍保留。
+    assert failure_presentation('search', 'invalid_arguments', 'failed') == 'aggregate'
+    assert failure_presentation('read', 'invalid_arguments', 'failed') == 'aggregate'
+    assert failure_presentation('write', 'invalid_arguments', 'failed') == 'row'
+

@@ -6,15 +6,15 @@ import re
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextDocumentLayout,
+    QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem, QPlainTextDocumentLayout,
     QPlainTextEdit, QPushButton, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout,
     QWidget,
 )
 
 from codepulse.font_catalog import DIFF_FONT_STACK, DIFF_FONT_STACK_CSS, UI_FONT_STACK
 from codepulse.desktop.workspace.desktop_file_preview import NumberedCode
-from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, SectionHeading, draw_chevron, navigation_font
-from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
+from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, SectionHeading, draw_chevron, enable_item_view_hover, navigation_font
+from codepulse.desktop.theme.desktop_scrollbars import RevealListWidget, RevealScrollAreaMixin
 from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 from codepulse.desktop.theme.desktop_typography import (
     apply_font_weight, draw_sidebar_text, draw_text_centred, text_font, workspace_mono_font,
@@ -55,6 +55,8 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self._diff_bands = False
         self._round_diff_bottom = False
         self._raw_patch = None
+        # 补丁自带的行号（来自 hunk 头）。文档重新排版时不能拿块序号覆盖它。
+        self._diff_numbers = []
         self._line_kinds = []
         self._inline_ranges = {}
         self._unpaired_emphasis = set()
@@ -64,6 +66,10 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self.setFont(workspace_mono_font(self.CODE_FONT_SIZE))
         self.apply_code_preferences()
         self.blockCountChanged.connect(self._sync_lines)
+        # 只在构造时连一次：apply_code_preferences 每次换主题/改字号都会重跑，
+        # 放在里面会让同一根滚动条接出 N 条同样的信号，滚动一次刷 N 遍。
+        self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
+        self.updateRequest.connect(self._repaint_scrolled_diff_corner)
 
     def apply_code_preferences(self):
         """应用代码与 Diff 的字号及自动换行偏好。"""
@@ -75,25 +81,29 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         )
         size = self.DIFF_FONT_SIZE if self._diff_bands else self.CODE_FONT_SIZE
         font = workspace_mono_font(size, scaled=not self._diff_bands)
+        sheet = ''
         if self._diff_bands:
             font.setFamilies(list(DIFF_FONT_STACK))
             font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
-            self.setStyleSheet(
+            sheet = (
                 f'QPlainTextEdit {{ font-family:{DIFF_FONT_STACK_CSS}; '
                 f'font-size:{self.DIFF_FONT_SIZE}px; font-weight:400; }}'
             )
-        else:
-            self.setStyleSheet('')
+        # 同样的样式表再设一次也会触发整棵子树重新 polish，换主题时能省则省。
+        if self.styleSheet() != sheet:
+            self.setStyleSheet(sheet)
         self.setFont(font)
         self._sync_gutter_metrics()
         self.viewport().update()
-        self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
-        self.updateRequest.connect(self._repaint_scrolled_diff_corner)
         self._sync_lines()
 
     def set_diff_bands(self, enabled: bool, *, round_bottom: bool = True):
         self._diff_bands = bool(enabled)
         self._round_diff_bottom = self._diff_bands and round_bottom
+        if not self._diff_bands:
+            # 退出 Diff 模式后回到按块编号，避免沿用上一次补丁的行号。
+            self._diff_numbers = []
+            self.line_numbers = range(1, self.blockCount() + 1)
         layout = self.document().documentLayout()
         if isinstance(layout, _DiffDocumentLayout):
             layout._extra_pad = (self.DIFF_ROW_PAD_TOP + self.DIFF_ROW_PAD_BOTTOM) if self._diff_bands else 0.0
@@ -361,6 +371,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
 
     def clear(self):
         self._raw_patch = None
+        self._diff_numbers = []
         self._line_kinds = []
         self._inline_ranges = {}
         self._unpaired_emphasis = set()
@@ -380,6 +391,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
 
     def setPlainText(self, text):
         self._raw_patch = None
+        self._diff_numbers = []
         self._line_kinds = []
         self._inline_ranges = {}
         self._unpaired_emphasis = set()
@@ -451,7 +463,18 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             self._sync_gutter_metrics()
 
     def _sync_lines(self, *_):
-        self.line_numbers = range(1, self.blockCount() + 1)
+        # Diff 的行号来自补丁 hunk 头（+ 侧新行号 / - 侧旧行号），不是块序号。
+        # 文档因为字号、换行偏好或主题重新排版时也会走到这里，如果无条件写成
+        # range(1, N)，行号就会整体变成 1..N —— 同一份补丁在两种主题下显示
+        # 两套行号，正是用户截图里那种“只是换了个主题”的漂移。
+        if self._diff_bands and self._diff_numbers:
+            count = self.blockCount()
+            numbers = list(self._diff_numbers[:count])
+            if len(numbers) < count:
+                numbers.extend([None] * (count - len(numbers)))
+            self.line_numbers = numbers
+        else:
+            self.line_numbers = range(1, self.blockCount() + 1)
         self._sync_gutter_metrics()
 
     def set_patch(self, patch):
@@ -493,6 +516,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             kinds.append(kind)
             display_lines.append(display_line)
         self._raw_patch = patch if self._diff_bands else None
+        self._diff_numbers = numbers if self._diff_bands else []
         self._line_kinds = kinds if self._diff_bands else []
         if self._diff_bands:
             self._compute_inline_diff(display_lines, kinds)
@@ -635,9 +659,9 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
         self.setDragEnabled(True)
         self.setDragDropMode(QTreeView.DragDropMode.DragOnly)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.setEditTriggers(QTreeView.EditTrigger.NoEditTriggers)
         self._hover_row_index = None
-        self.setMouseTracking(True)
-        self.viewport().setMouseTracking(True)
+        enable_item_view_hover(self)
         self.setFont(navigation_font(13, 500))
         self.setItemDelegate(_WorkspaceTreeDelegate(self))
 
@@ -658,9 +682,10 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
             self._repaint_hover_row(next_index)
 
     def viewportEvent(self, event):
-        if event.type() == QEvent.Type.HoverMove:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
             self._set_hover_pos(event.position().toPoint())
-        elif event.type() == QEvent.Type.HoverLeave:
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
             if self._hover_row_index is not None:
                 prev = self._hover_row_index
                 self._hover_row_index = None
@@ -713,7 +738,7 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
         )
 
 
-class WorkspaceResults(_NoFocusRing, RevealScrollAreaMixin, QListWidget):
+class WorkspaceResults(_NoFocusRing, RevealListWidget):
     pass
 
 
@@ -870,6 +895,9 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
         self.kind = kind
         self._factory = pixmap_factory
         self._glyph = None
+        self._hovered = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.sync_theme()
 
     def sync_theme(self):
@@ -877,7 +905,7 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
         self.update()
 
     def _is_active(self):
-        return self.underMouse() or self.isDown() or self.paints_keyboard_focus()
+        return self._hovered or self.underMouse() or self.isDown() or self.paints_keyboard_focus()
 
     def _repaint_row(self):
         self.update()
@@ -887,12 +915,36 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
 
     # 自绘的行不经过原生样式，悬停/焦点要自己触发重绘并同步父卡片隐藏相邻分隔线。
     def enterEvent(self, event):
+        self._hovered = True
         self._repaint_row()
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self._repaint_row()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
+        self._hovered = False
         self._repaint_row()
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self._repaint_row()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self._repaint_row()
+        return super().event(event)
 
     def focusInEvent(self, event):
         self._repaint_row()
@@ -1063,8 +1115,10 @@ class WorkbenchHome(QFrame):
         open_artifact(self, item.data(Qt.ItemDataRole.UserRole))
 
     def _toggle_artifacts(self, expanded):
-        self.artifact_list.setVisible(expanded)
-        self.artifact_heading.setText(f'产物 ({len(self.artifact_paths)})')
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self.artifact_section):
+            self.artifact_list.setVisible(expanded)
+            self.artifact_heading.setText(f'产物 ({len(self.artifact_paths)})')
 
     def set_artifacts(self, paths):
         # 本地已删除的文件不再列出：产物列表反映“现在还能打开的东西”。

@@ -11,7 +11,7 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "codepulse"
 DESKTOP = PACKAGE / "desktop"
-GROUPS = {"shell", "chat", "settings", "workspace", "theme", "automation"}
+GROUPS = {"shell", "chat", "settings", "workspace", "theme", "automation", "plugins"}
 # 组合根（含 desktop_glass 拆分后的顶层入口片段）与跨包契约留在包顶，不归属任何一组。
 TOP_LEVEL = {
     "desktop_glass.py",

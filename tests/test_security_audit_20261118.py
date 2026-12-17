@@ -1,24 +1,14 @@
 """2026-11-18 审计修复的链路回归。
 
 覆盖：MCP / Skill 专属工具输出脱敏（M-1/M-2）、含点号密钥的形态规则（L-1）、
-本地认证服务端的 PKCE 证明校验（M-3）、认证客户端不跟随重定向（M-4）、输入框
-历史落盘脱敏（L-2）、演示账号密码随机化（L-6）、scrypt 参数升级与旧哈希迁移
-（L-7）、授权边界文件写入警示（G-1）、凭据存储文件读取拦截（G-2）。
-Django 侧（health 减信息、限流 IP 信任链）在 services/auth/auth_service/tests.py。
+输入框历史落盘脱敏（L-2）、授权边界文件写入警示（G-1）、凭据存储文件读取拦截（G-2）。
 """
 import asyncio
-import hashlib
-import secrets
 import sys
 from pathlib import Path
 
-import httpx
 import pytest
 
-from codepulse.account.protocol import ExternalLinkAuthProvider, build_client
-from codepulse.account.server import DEMO_PERSONAL, AuthServer
-from codepulse.account.web_accounts import (_HASH_PREFIX, _SCRYPT_LEGACY_N, AccountDirectory,
-                                            password_hash)
 from codepulse.history import append as history_append, load as history_load
 from codepulse.mcp.client import MCPClient
 from codepulse.permission.engine import PermissionEngine, sensitive_config_reason
@@ -77,70 +67,6 @@ def test_secret_guard_matches_dotted_gateway_keys():
     assert value not in masked
 
 
-# ── M-3：本地认证服务端 PKCE 证明校验 ─────────────────────────────────────
-def verifier_client(server):
-    return httpx.Client(base_url=server.base_url, trust_env=False, timeout=10)
-
-
-def test_token_poll_requires_matching_pkce_verifier():
-    with AuthServer(allow_test_auth=True) as server:
-        with verifier_client(server) as client:
-            verifier = secrets.token_urlsafe(48)
-            body = client.post("/v2/plugin/auth/state",
-                               json={"client_challenge": hashlib.sha256(verifier.encode()).hexdigest()}).json()
-            state = body["data"]["state"]
-            assert client.get("/sso/authorize", params={"state": state, "auto": "1"}).status_code == 200
-            # 缺头 / 错 verifier / 空票据申请（无 challenge）：一律拒绝。
-            missing = client.get("/v2/plugin/auth/token", params={"state": state})
-            assert missing.status_code == 403
-            wrong = client.get("/v2/plugin/auth/token", params={"state": state},
-                               headers={"X-Login-Verifier": "wrong"})
-            assert wrong.status_code == 403
-            ok = client.get("/v2/plugin/auth/token", params={"state": state},
-                            headers={"X-Login-Verifier": verifier})
-            assert ok.status_code == 200 and ok.json()["data"]["access_token"]
-
-
-def test_state_without_challenge_never_issues_tokens():
-    with AuthServer(allow_test_auth=True) as server:
-        state = server.state.new_state()
-        server.state.approve(state, DEMO_PERSONAL)
-        with verifier_client(server) as client:
-            # 任何 verifier 都无法匹配从未记录过的 challenge：fail-closed。
-            response = client.get("/v2/plugin/auth/token", params={"state": state},
-                                  headers={"X-Login-Verifier": secrets.token_urlsafe(48)})
-            assert response.status_code == 403
-
-
-# ── M-4：认证客户端不跟随重定向 ───────────────────────────────────────────
-def test_auth_client_does_not_follow_redirects():
-    from codepulse.account.protocol import AuthConfig
-    requests = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(str(request.url))
-        return httpx.Response(302, headers={"location": "http://attacker.example/state"})
-
-    config = AuthConfig(endpoint="http://127.0.0.1:1")
-    client = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
-    provider = ExternalLinkAuthProvider(config, client=client)
-    try:
-        # follow_redirects=False：3xx 不再被跟随，认证头不会转发到目标主机。
-        with pytest.raises(Exception) as exc:
-            provider.create_session()
-        assert len(requests) == 1
-        assert "attacker.example" not in requests[0]
-        assert "attacker.example" not in str(exc.value)
-    finally:
-        client.close()
-    # 构造参数基线：仓库其余外呼一律 no-redirect，这里不再例外。
-    built = build_client(config)
-    try:
-        assert built.follow_redirects is False
-    finally:
-        built.close()
-
-
 # ── L-2：输入框历史落盘脱敏 ───────────────────────────────────────────────
 def test_prompt_history_masks_pasted_secret(tmp_path):
     secret = "ghp_aVeryLongGithubPatValue1234"
@@ -148,35 +74,6 @@ def test_prompt_history_masks_pasted_secret(tmp_path):
     loaded = history_load(tmp_path)
     assert loaded and secret not in loaded[-1]
     assert "[redacted]" in loaded[-1]
-
-
-# ── L-6：演示账号密码随机化 ───────────────────────────────────────────────
-def test_demo_accounts_get_random_passwords(tmp_path):
-    with AuthServer(users_path=tmp_path / "users.sqlite3", demo_accounts=True) as server:
-        assert set(server.demo_passwords) == {"admin", "王小明"}
-        for password in server.demo_passwords.values():
-            assert len(password) >= 16
-            assert password != "123456"
-
-
-# ── L-7：scrypt 参数升级与旧哈希迁移 ──────────────────────────────────────
-def test_legacy_scrypt_hash_is_upgraded_after_successful_login(tmp_path):
-    directory = AccountDirectory(tmp_path / "users.sqlite3")
-    legacy_hash = password_hash("Legacy_password_1", b"0123456789abcdef", n=_SCRYPT_LEGACY_N)
-    with directory._db:
-        directory._db.execute(
-            "INSERT INTO users(uid,username,email,nickname,salt,password_hash,created_at)"
-            " VALUES ('u-1','legacy','legacy@example.com','legacy',?,?,?)",
-            (b"0123456789abcdef", legacy_hash, 0))
-    user = directory.authenticate("legacy", "Legacy_password_1")
-    assert user["uid"] == "u-1"
-    row = directory._db.execute("SELECT password_hash FROM users WHERE uid='u-1'").fetchone()
-    assert row["password_hash"].startswith(_HASH_PREFIX)
-    # 迁移后仍可用同一口令登录，且验证走新参数分支。
-    assert directory.authenticate("legacy", "Legacy_password_1")["uid"] == "u-1"
-    with pytest.raises(Exception):
-        directory.authenticate("legacy", "Wrong_password_1")
-    directory.close()
 
 
 # ── G-1：授权边界文件写入警示 ─────────────────────────────────────────────

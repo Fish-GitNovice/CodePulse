@@ -29,9 +29,64 @@ class RuntimeSetupController:
     def __init__(self, app) -> None:
         self._app = app
 
+    def bind_hook_subagent_runner(self, engine) -> None:
+        if engine is None or not hasattr(engine, "set_subagent_runner"):
+            return
+        from codepulse.agent.contracts import run_hook_subagent
+        from codepulse.hook import ExecutionResult
+        from codepulse.llm import new_provider, summary_provider_for
+        from codepulse.runtime_services import close_provider
+
+        async def _runner(action, payload, timeout, blocking):
+            app = self._app
+            live_provider = getattr(app, "live_provider", None)
+            temp_provider = None
+            temp_summary = None
+            provider = live_provider
+            summary_provider = getattr(app, "live_summary_provider", None)
+            if provider is None:
+                providers = getattr(app, "providers", ()) or ()
+                if not providers:
+                    return ExecutionResult(error="no provider configured for subagent hook")
+                index = min(max(getattr(app, "provider_index", 0), 0), len(providers) - 1)
+                cfg = app._effective_provider_config(providers[index])
+                temp_provider = provider = new_provider(cfg)
+                temp_summary = summary_provider = summary_provider_for(cfg)
+            registry = getattr(app, "live_registry", None)
+            if registry is None:
+                from codepulse.tool import new_default_registry
+                registry = new_default_registry(self.effective_cwd())
+            perm = getattr(app, "live_permission", None)
+            if perm is None:
+                mode = "plan" if getattr(app, "plan_mode", False) else getattr(app, "permission_mode", "default")
+                perm = PermissionEngine(self.effective_cwd(), mode=mode, sandbox=registry.sandbox)
+            try:
+                return await run_hook_subagent(
+                    provider=provider,
+                    registry=registry,
+                    cwd=self.effective_cwd(),
+                    action=action,
+                    payload=payload,
+                    timeout=timeout,
+                    blocking=blocking,
+                    system_prompt=self._skill_system_prompt(),
+                    permission_engine=perm,
+                    summary_provider=summary_provider,
+                )
+            finally:
+                if temp_provider is not None or temp_summary is not None:
+                    await asyncio.gather(
+                        *(close_provider(item) for item in (temp_provider, temp_summary) if item is not None),
+                        return_exceptions=True,
+                    )
+
+        engine.set_subagent_runner(_runner)
+
     def _load_session_hooks(self):
         """加载当前项目的 hooks；返回 (引擎, 被信任门挡下的项目级规则)。"""
-        return load_hooks_with_pending(self._app.project, trust_path=self._app.hook_trust_path)
+        engine, pending = load_hooks_with_pending(self._app.project, trust_path=self._app.hook_trust_path)
+        self.bind_hook_subagent_runner(engine)
+        return engine, pending
 
     def _hooks_allow_command(self, name):
         """`/hooks allow <名称>` 的 GUI 线程落地：写信任库并重载 hooks 引擎。
@@ -93,6 +148,10 @@ class RuntimeSetupController:
     def _setup_skills(self):
         """Same three-layer scan and tool wiring the terminal client uses."""
         self._app.active_skills = ActiveSkills()
+        self.refresh_skills()
+
+    def refresh_skills(self) -> int:
+        """Reload skills from disk with trust gate, rebuild skill tools, and update slash commands."""
         # 信任门与 hooks 同构：项目级 Skill 在 /skill allow 确认前不进目录。
         self._app.skills_catalog, self._app.pending_skills = load_catalog_with_pending(
             self._app.project, trust_path=self._app.skill_trust_path)
@@ -126,11 +185,19 @@ class RuntimeSetupController:
             self._app.skill_tools.extend(
                 registry.get(spec.name) for spec in skill.tool_specs if registry.get(spec.name) is not None
             )
+        providers = getattr(self._app, "providers", ()) or ()
+        active_cfg = (
+            self._app._effective_provider_config(
+                providers[min(max(self._app.provider_index, 0), len(providers) - 1)]
+            )
+            if providers
+            else None
+        )
         self._app.skill_executor = Executor(
             self._app.skills_catalog,
             self._app.active_skills,
             registry,
-            self._app._effective_provider_config(self._app.providers[self._app.provider_index]),
+            active_cfg,
             self._skill_system_prompt,
             permission_engine=self._skill_fork_permission_engine,
             permission_prompt=self._app._ask_permission,
@@ -145,6 +212,7 @@ class RuntimeSetupController:
             make_checkpoint=lambda label: self._app.session_controller.checkpoint(label),
         )
         self._reload_skill_commands()
+        return len(self._app.skills_catalog.list())
 
     def _skill_fork_permission_engine(self):
         """Skill fork 子代理的权限引擎。
@@ -164,7 +232,9 @@ class RuntimeSetupController:
         )
 
     def _skill_system_prompt(self):
-        return self._app._agent_system_prompt(self._app.providers[self._app.provider_index])
+        providers = getattr(self._app, "providers", ()) or ()
+        cfg = providers[min(max(self._app.provider_index, 0), len(providers) - 1)] if providers else None
+        return self._app._agent_system_prompt(cfg)
 
     def register_extra_tools(self, registry):
         """Give the turn registry the Skill tools plus the sub-Agent / team tools."""
@@ -315,7 +385,10 @@ class RuntimeSetupController:
             return None
         from codepulse.agent.contracts import SubAgentHost
         from codepulse.llm import new_provider
-        cfg = self._app.providers[min(max(self._app.provider_index, 0), len(self._app.providers) - 1)]
+        providers = getattr(self._app, "providers", ()) or ()
+        if not providers:
+            return None
+        cfg = providers[min(max(self._app.provider_index, 0), len(providers) - 1)]
 
         def _subagent_provider(model):
             switched = cfg.for_subagent_model(model) if model else None
@@ -542,8 +615,10 @@ class RuntimeSetupController:
             task = manager.get(task_id)
             if task is None:
                 continue
+            task_sid = str(getattr(task, "session_id", "") or "")
             runtime = getattr(self._app, "context_runtime", None)
-            if runtime is not None and self._app.project == project:
+            same_session = not task_sid or task_sid == getattr(self._app, "session_id", None)
+            if runtime is not None and self._app.project == project and same_session:
                 runtime.append_reminders([self._task_notification(task)])
             sink.put(events.TaskNotice(str(task.id), str(task.name)))
 

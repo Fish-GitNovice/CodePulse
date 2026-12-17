@@ -57,6 +57,7 @@ class ExecutionJournal:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         from .checkpoint_store import MessageStore
         self.messages = MessageStore(self.path.parent / 'execution-history')
+        self._messages_lock = threading.Lock()
         self._prefixes = {}
         self._last_prefix = ([], [])
         self._processed_steering: set[str] = set()
@@ -224,46 +225,126 @@ class ExecutionJournal:
             local.depth = depth
             self._release_db(db, local)
 
+    def _gc_lock(self):
+        from filelock import FileLock
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        return FileLock(str(self.path.parent / 'journal.gc.lock'), thread_local=False)
+
     def begin(self, messages, policy, run_id=None):
         run_id = run_id or uuid4().hex
-        with self.connect() as db:
-            db.execute('INSERT INTO executions VALUES (?,?,?,?,?,?,?)',
-                       (run_id, self.project, 'running', self._messages(run_id, messages), encoded(policy), '{}', stamp()))
-            if policy.get('resumed_from'):
-                db.execute("UPDATE executions SET status='continued',report=?,updated=? WHERE id=? AND project=?",
-                           (encoded({'resumed_by': run_id}), stamp(), policy['resumed_from'], self.project))
+        with self._gc_lock():
+            with self.connect() as db:
+                db.execute('INSERT INTO executions VALUES (?,?,?,?,?,?,?)',
+                           (run_id, self.project, 'running', self._messages(run_id, messages), encoded(policy), '{}', stamp()))
+                if policy.get('resumed_from'):
+                    db.execute("UPDATE executions SET status='continued',report=?,updated=? WHERE id=? AND project=?",
+                               (encoded({'resumed_by': run_id}), stamp(), policy['resumed_from'], self.project))
         return run_id
 
     def _messages(self, run_id, messages):
         from .sessions import _message_to_dict
-        previous, tails = self._prefixes.get(run_id, self._last_prefix)
-        common = 0
-        # Conversation messages are immutable after append; recheck the final
-        # shared entry in case a caller amended the most recent message.
-        while common < min(len(previous), len(messages)) - 1 and previous[common] is messages[common]:
-            common += 1
-        tails = tails[:common]
-        parent = tails[-1] if tails else None
-        for message in messages[common:]:
-            parent = self.messages._put({'parent': parent, 'message': self.messages._put(_message_to_dict(message))})
-            tails.append(parent)
-        snapshot = (list(messages), tails)
-        self._prefixes[run_id] = snapshot
-        self._last_prefix = snapshot
-        return encoded({'tail': parent})
+        with self._messages_lock:
+            previous, tails = self._prefixes.get(run_id, self._last_prefix)
+            common = 0
+            # Conversation messages are immutable after append; recheck the final
+            # shared entry in case a caller amended the most recent message.
+            while common < min(len(previous), len(messages)) - 1 and previous[common] is messages[common]:
+                common += 1
+            while common > 0 and tails[common - 1] not in self.messages.known:
+                common -= 1
+            tails = tails[:common]
+            parent = tails[-1] if tails else None
+            for message in messages[common:]:
+                parent = self.messages._put({'parent': parent, 'message': self.messages._put(_message_to_dict(message))})
+                tails.append(parent)
+            snapshot = (list(messages), tails)
+            self._prefixes[run_id] = snapshot
+            self._last_prefix = snapshot
+            return encoded({'tail': parent})
+
+    def prune_completed(self, *, keep: int = 100) -> int:
+        """Retain active/resumable runs plus recent finished executions, then GC orphan message blobs."""
+        from filelock import FileLock, Timeout
+
+        keep = max(1, int(keep))
+        lock = FileLock(str(self.path.parent / 'journal.gc.lock'), thread_local=False)
+        try:
+            lock.acquire(timeout=0)
+        except Timeout:
+            return 0
+        try:
+            with self._messages_lock:
+                with self.connect() as db:
+                    candidates = [
+                        row['id'] for row in db.execute(
+                            "SELECT id FROM executions WHERE project=? AND status NOT IN ('running','interrupted') "
+                            "ORDER BY updated DESC, rowid DESC LIMIT -1 OFFSET ?",
+                            (self.project, keep),
+                        ).fetchall()
+                    ]
+                    if not candidates:
+                        return 0
+                    cand_set = set(candidates)
+                    survivors = db.execute(
+                        'SELECT id,policy FROM executions WHERE project=?', (self.project,),
+                    ).fetchall()
+                    protected: set[str] = set()
+                    for row in survivors:
+                        if row['id'] not in cand_set:
+                            try:
+                                parent = json.loads(row['policy']).get('resumed_from')
+                            except (TypeError, ValueError, AttributeError):
+                                parent = None
+                            if isinstance(parent, str) and parent:
+                                protected.add(parent)
+                    stale = [rid for rid in candidates if rid not in protected]
+                    if not stale:
+                        return 0
+                    marks = ','.join('?' for _ in stale)
+                    db.execute(f'DELETE FROM steps WHERE run_id IN ({marks})', stale)
+                    db.execute(f'DELETE FROM steering_inputs WHERE run_id IN ({marks})', stale)
+                    db.execute(f'DELETE FROM executions WHERE project=? AND id IN ({marks})', [self.project, *stale])
+                    rows = db.execute('SELECT messages FROM executions').fetchall()
+                tails: list[str] = []
+                for row in rows:
+                    try:
+                        saved = json.loads(row['messages'])
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(saved, dict) and isinstance(saved.get('tail'), str) and saved['tail']:
+                        tails.append(saved['tail'])
+                self.messages.collect(tails)
+                known = self.messages.known
+                for rid in list(self._prefixes):
+                    _, cached_tails = self._prefixes[rid]
+                    if cached_tails and cached_tails[-1] not in known:
+                        self._prefixes.pop(rid, None)
+                if self._last_prefix[1] and self._last_prefix[1][-1] not in known:
+                    self._last_prefix = ([], [])
+            return len(stale)
+        finally:
+            lock.release()
 
     def checkpoint(self, run_id, messages, *, status='running', report=None):
-        with self.connect() as db:
-            db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=? WHERE id=? AND project=?',
-                       (self._messages(run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
-            for message in messages:
-                sid = message.steering_id
-                if sid and message.turn_status != 'steering_pending' and sid not in self._processed_steering:
-                    db.execute("UPDATE steering_inputs SET status='processed' WHERE id=? AND status='pending'",
-                               (sid,))
-                    self._processed_steering.add(sid)
+        newly_processed: list[str] = []
+        with self._gc_lock():
+            with self.connect() as db:
+                db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=? WHERE id=? AND project=?',
+                           (self._messages(run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
+                for message in messages:
+                    sid = message.steering_id
+                    if sid and message.turn_status != 'steering_pending' and sid not in self._processed_steering:
+                        db.execute("UPDATE steering_inputs SET status='processed' WHERE id=? AND status='pending'",
+                                   (sid,))
+                        newly_processed.append(sid)
+        if newly_processed:
+            with self._messages_lock:
+                self._processed_steering.update(newly_processed)
         if status != 'running':
-            self._prefixes.pop(run_id, None)
+            with self._messages_lock:
+                self._prefixes.pop(run_id, None)
+            self.prune_completed()
 
     def accept_steering(self, run_id: str, text: str, *, images=(), attachment_context='') -> str:
         from .llm import Message

@@ -154,13 +154,10 @@ def test_synthetic_enter_after_closing_the_popup_does_not_light_the_ring(window,
 
 
 def test_every_hover_sensitive_capsule_shares_the_same_state(window, qapp):
-    """同一个 bug 在别处也会有：模型选择器、账号胶囊、工作区选择器。"""
-    from codepulse.desktop.shell.desktop_account import AccountChip
+    """同一个 bug 在别处也会有：模型选择器、权限选择器、工作区选择器。"""
     from codepulse.desktop.shell.desktop_aether import WorkspacePicker
 
     widgets = {"permission": window.permission_menu, "model": window.provider_menu}
-    widgets.update({f"account{index}": widget
-                    for index, widget in enumerate(window.findChildren(AccountChip))})
     widgets.update({f"workspace{index}": widget
                     for index, widget in enumerate(window.findChildren(WorkspacePicker))})
     checked = 0
@@ -215,3 +212,302 @@ def test_the_hover_wash_is_visible_against_the_composer_surface():
                 assert gap <= -12, f"浅色悬停底必须比卡面深 ≥12 灰阶，实际 {gap:+d}"
     finally:
         theme.set_theme(before)
+
+
+def test_session_popup_hover_and_cursor_stay_alive_across_directions_and_edges(qapp):
+    """右键菜单上下滑动、直跳与 1px 边界落回父容器时，悬停与手形光标都不得丢失。"""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QWidget
+
+    from codepulse.glass.controls import GlassSessionPopup
+
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.resize(400, 400)
+    host.show()
+
+    actions = [
+        {"title": "置顶", "icon_name": "pin", "callback": lambda: None},
+        {"title": "重命名", "icon_name": "rename", "callback": lambda: None},
+        {"title": "导出", "icon_name": "export", "callback": lambda: None},
+        (None, None),
+        {"title": "删除", "icon_name": "trash", "callback": lambda: None, "danger": True},
+    ]
+    menu = GlassSessionPopup(host, actions, width=164, compact=True)
+    menu.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    menu.show()
+    qapp.processEvents()
+
+    try:
+        assert bool(menu.windowFlags() & Qt.WindowType.NoDropShadowWindowHint)
+        assert menu.hasMouseTracking()
+        assert menu.testAttribute(Qt.WidgetAttribute.WA_Hover)
+        assert all(row.has_visual_icon() for row in menu.rows)
+
+        # 模拟 150% DPI 下 MouseMove 直接落到父弹窗（包括行中段与底边 +1px 边界）
+        for idx in (0, 1, 2, 3, 2, 1, 0, 2):
+            row = menu.rows[idx]
+            pt = QPointF(row.geometry().center())
+            QApplication.sendEvent(
+                menu,
+                QMouseEvent(
+                    QEvent.Type.MouseMove,
+                    pt,
+                    QPointF(menu.mapToGlobal(pt.toPoint())),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+            qapp.processEvents()
+            assert [r._hovered for r in menu.rows] == [i == idx for i in range(4)]
+            assert menu.cursor().shape() == Qt.CursorShape.PointingHandCursor
+
+        # 导出底边 +1px 处（模拟 150% PassThrough 舍入边界）仍归属到「导出」
+        edge_pt = QPointF(menu.rows[2].geometry().center().x(), menu.rows[2].geometry().bottom() + 1)
+        QApplication.sendEvent(
+            menu,
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                edge_pt,
+                QPointF(menu.mapToGlobal(edge_pt.toPoint())),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        qapp.processEvents()
+        assert menu.rows[2]._hovered is True
+        assert menu.cursor().shape() == Qt.CursorShape.PointingHandCursor
+
+        # 离开弹层后悬停态与光标复位
+        QApplication.sendEvent(menu, QEvent(QEvent.Type.Leave))
+        qapp.processEvents()
+        assert not any(r._hovered for r in menu.rows)
+        assert menu.cursor().shape() == Qt.CursorShape.ArrowCursor
+    finally:
+        menu.close()
+        host.close()
+
+
+def test_list_views_and_liquid_panel_enable_hover_tracking(qapp):
+    """列表视口与玻璃面板必须显式开启悬停追踪，避免移上去完全不重绘。"""
+    from PySide6.QtCore import QEvent, QObject, QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QComboBox, QWidget
+
+    from codepulse.desktop.theme.desktop_combo_popup import ComboPopup
+    from codepulse.desktop.theme.desktop_scrollbars import RevealListWidget
+    from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceResults, WorkspaceTree
+    from codepulse.glass.chrome import SessionList
+    from codepulse.glass.controls import LiquidPanel
+
+    for cls in (RevealListWidget, WorkspaceResults, WorkspaceTree, SessionList):
+        view = cls()
+        assert view.hasMouseTracking()
+        assert view.viewport().hasMouseTracking()
+        assert view.viewport().testAttribute(Qt.WidgetAttribute.WA_Hover)
+        view.deleteLater()
+
+    combo_host = QWidget()
+    combo = QComboBox(combo_host)
+    combo.addItems(["Alpha", "Beta"])
+    combo_popup = ComboPopup(combo)
+    try:
+        assert combo_popup.view.hasMouseTracking()
+        assert combo_popup.view.viewport().hasMouseTracking()
+        assert combo_popup.view.viewport().testAttribute(Qt.WidgetAttribute.WA_Hover)
+    finally:
+        combo_popup.close()
+        combo_popup.deleteLater()
+        combo_host.deleteLater()
+        qapp.processEvents()
+
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.resize(300, 200)
+    panel = LiquidPanel()
+    panel.setParent(host)
+    panel.setGeometry(40, 40, 140, 40)
+    host.show()
+    qapp.processEvents()
+
+    paints = []
+
+    class _Watch(QObject):
+        def eventFilter(self, _obj, ev):
+            if ev.type() == QEvent.Type.Paint:
+                paints.append(1)
+            return False
+
+    watch = _Watch()
+    panel.installEventFilter(watch)
+    try:
+        assert panel.testAttribute(Qt.WidgetAttribute.WA_Hover)
+        win = host.windowHandle()
+        QTest.mouseMove(win, QPoint(5, 5))
+        qapp.processEvents()
+        paints.clear()
+        QTest.mouseMove(win, QPoint(90, 60))
+        qapp.processEvents()
+        assert panel._hovered is True
+        assert len(paints) >= 1
+    finally:
+        panel.removeEventFilter(watch)
+        host.close()
+
+
+def test_cards_and_hover_buttons_recover_after_hover_leave_and_pass_through_labels(qapp, tmp_path):
+    """自绘卡片与按钮在 HoverLeave/WindowDeactivate 丢状态后，靠 HoverMove/MouseMove 能自愈，且子标签不截断悬停。"""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QHoverEvent
+    from PySide6.QtWidgets import QWidget
+
+    from codepulse.desktop.automation.desktop_automation_ui import PulseSwitch
+    from codepulse.desktop.chat.desktop_attachments import FileAttachmentCard, SentFileChip
+    from codepulse.desktop.chat.desktop_clarification import _HoverButton
+    from codepulse.desktop.shell.desktop_overview_rows import _ArtifactItemRow, _CustomizeOptionRow, _QuickActionRow
+    from codepulse.desktop.shell.desktop_overview_state import ArtifactItem
+
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.resize(400, 400)
+    sample = tmp_path / "notes.md"
+    sample.write_text("hello", encoding="utf-8")
+
+    fc = FileAttachmentCard(sample, removable=False, parent=host)
+    sc = SentFileChip(sample, parent=host)
+    qr = _QuickActionRow("file", "文件", lambda: None, parent=host)
+    ar = _ArtifactItemRow(ArtifactItem(name="notes.md", path=str(sample), rel_path="notes.md"), lambda _p: None, parent=host)
+    cr = _CustomizeOptionRow("活动任务", True, lambda _c: None, parent=host)
+    hb = _HoverButton("选项", host)
+    ps = PulseSwitch(host)
+
+    try:
+        # 展示性子标签全部鼠标穿透，不会让父卡片误收 Leave
+        assert fc.name_label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        assert fc.badge.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        assert sc.name_label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        assert qr.title_label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        assert ar.name_label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        assert cr.label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        assert ar.testAttribute(Qt.WidgetAttribute.WA_Hover)
+        assert cr.testAttribute(Qt.WidgetAttribute.WA_Hover)
+
+        # WindowDeactivate 清掉 _hovered 后，仅收到 HoverMove（无 Enter）也能恢复悬停
+        for widget in (fc, sc, qr, hb, ps):
+            widget._hovered = True
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.WindowDeactivate))
+            assert widget._hovered is False
+            QApplication.sendEvent(
+                widget,
+                QHoverEvent(QEvent.Type.HoverMove, QPointF(6, 6), QPointF(6, 6), QPointF(4, 4)),
+            )
+            assert widget._hovered is True, f"{type(widget).__name__} 收到 HoverMove 后未恢复悬停态"
+    finally:
+        host.close()
+
+
+def test_session_popup_keyboard_clears_mouse_hover_and_seam_click_activates(qapp):
+    """键盘接管焦点时必须清掉旧的鼠标悬停行，且落在 1px 行缝上的左键点击能命中点亮的那一行。"""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QWidget
+
+    from codepulse.glass.controls import GlassSessionPopup
+    from codepulse.glass.editors import TextContextPopup
+
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.resize(400, 400)
+    host.show()
+
+    hits = []
+    menu = GlassSessionPopup(
+        host,
+        [
+            {"title": "置顶", "icon_name": "pin", "callback": lambda: hits.append("pin")},
+            {"title": "重命名", "icon_name": "rename", "callback": lambda: hits.append("rename")},
+        ],
+        width=168,
+        compact=False,
+    )
+    menu.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    menu.show()
+    qapp.processEvents()
+    try:
+        menu._set_hovered_row(menu.rows[0])
+        assert menu.rows[0]._hovered is True
+        QTest.keyClick(menu, Qt.Key.Key_Down)
+        qapp.processEvents()
+        assert menu.keyboard_focus is True
+        assert not any(r._hovered for r in menu.rows)
+        assert sum(1 for r in menu.rows if bool(r.property("keyboardFocus"))) == 1
+
+        seam = QPointF(menu.rows[0].geometry().center().x(), menu.rows[0].geometry().bottom() + 1)
+        QApplication.sendEvent(
+            menu,
+            QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                seam,
+                QPointF(menu.mapToGlobal(seam.toPoint())),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        qapp.processEvents()
+        assert hits == ["pin"]
+    finally:
+        from shiboken6 import isValid
+
+        if isValid(menu):
+            menu.close()
+
+    # 编辑器右键菜单同样支持弹层级悬停同步与禁用行退回箭头光标
+    tmenu = TextContextPopup(
+        host,
+        [
+            ("复制", "Ctrl+C", lambda: None, True),
+            ("剪切", "Ctrl+X", lambda: None, False),
+            ("粘贴", "Ctrl+V", lambda: None, True),
+        ],
+    )
+    tmenu.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    tmenu.show()
+    qapp.processEvents()
+    try:
+        pt_en = QPointF(tmenu.rows[2].geometry().center())
+        QApplication.sendEvent(
+            tmenu,
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                pt_en,
+                QPointF(tmenu.mapToGlobal(pt_en.toPoint())),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        assert tmenu.rows[2]._hovered is True
+        assert tmenu.cursor().shape() == Qt.CursorShape.PointingHandCursor
+
+        pt_dis = QPointF(tmenu.rows[1].geometry().center())
+        QApplication.sendEvent(
+            tmenu,
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                pt_dis,
+                QPointF(tmenu.mapToGlobal(pt_dis.toPoint())),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        assert not any(r._hovered for r in tmenu.rows)
+        assert tmenu.cursor().shape() == Qt.CursorShape.ArrowCursor
+    finally:
+        tmenu.close()
+        host.close()

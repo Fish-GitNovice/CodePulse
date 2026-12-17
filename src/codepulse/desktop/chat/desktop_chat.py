@@ -255,6 +255,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         # 本轮还在跑时收到的交付物先记账（路径, 标注），收尾再建卡：卡片是这条
         # 回复的落点，运行中就摆出来会让人以为任务已经结束。
         self._deferred_artifacts = []
+        self._deferred_artifact_snapshots = {}
+        self._deferred_artifact_summaries = {}
         self.artifact_root = Path.cwd()
         self._show_elapsed = True
         self._available_width = 0
@@ -302,6 +304,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         margins = (0, 0, 0, 0) if role == "user" else (8, 10, 8, 8)
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(6)
+        self.column_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.user_bubble = UserBubble() if role == "user" else None
         if defer_body:
             if self.user_bubble is not None:
@@ -425,6 +428,7 @@ class ChatMessage(CodeCardMixin, QWidget):
 
     def _configure_body_browser(self, browser: ChatTextBrowser) -> None:
         self._body = browser
+        browser._owner_message_ref = weakref.ref(self)
         browser.marker_backdrop = "user_bg" if self.role == "user" else "canvas"
         browser.suppress_context_menu = self.role == "user"
         browser.setFrameShape(QFrame.Shape.NoFrame)
@@ -827,7 +831,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         # QTextDocument keeps literal colours. Include animation colours when
         # restoring the original theme as well as when entering animation mode.
         for name in ('ink', 'ink_soft', 'muted', 'activity_ink', 'code_ink', 'inline_code', 'inline_code_accent'):
-            for palette in (*theme.DESIGN_TOKENS.values(), *theme.ANIMATION_TOKENS.values()):
+            for palette in theme.all_palettes():
+                if name not in palette:
+                    continue
                 target = (self._ink() if name == 'ink' else
                           theme.color(typography.MUTED).name() if name in {'muted', 'activity_ink'}
                           else theme.token(name))
@@ -980,6 +986,10 @@ class ChatMessage(CodeCardMixin, QWidget):
             if self.activity is not None:
                 for record in self.activity._records.values():
                     record.toggle.refresh_typography()
+                for group in self.activity._read_groups.values():
+                    group.apply_layout()
+                for group in self.activity._explore_groups.values():
+                    group.apply_layout()
                 for thought in self.activity._thought_rows.values():
                     thought.apply_layout()
                 for run in self.activity._runs:
@@ -1050,16 +1060,17 @@ class ChatMessage(CodeCardMixin, QWidget):
     def expand_body(self):
         if self._full_body_text is None:
             return
-        if self.activity is not None:
-            self.activity.ensure_history_details()
-        full_text = self._full_body_text
-        self.reset_body()
-        self.append(full_text)
-        self.stream.finish()
-        self._full_body_text = full_text
-        if self.body_expand_button is not None:
-            self.body_expand_button.hide()
-        self.changed.emit()
+        with ui.disclosure_batch(self, anchor=self.body_expand_button or self):
+            if self.activity is not None:
+                self.activity.ensure_history_details()
+            full_text = self._full_body_text
+            self.reset_body()
+            self.append(full_text)
+            self.stream.finish()
+            self._full_body_text = full_text
+            if self.body_expand_button is not None:
+                self.body_expand_button.hide()
+            self.changed.emit()
 
     def _copy(self):
         text = self.copy_text()
@@ -1144,6 +1155,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         # current content again, including deferred history and sealed runs.
         copyable = not generating and self._is_copyable()
         self.copy_button.setEnabled(copyable)
+        if self.artifacts is not None and not generating:
+            self.artifacts._update_header_copy()
 
     def set_generating(self, generating):
         if self._generating != generating:
@@ -1290,6 +1303,9 @@ class ChatMessage(CodeCardMixin, QWidget):
             parts.append(f'修改了 {len(edited_paths)} 个文件')
         prefix = '，'.join(parts)
         self.failure_card.set_progress(prefix, has_progress=bool(parts or has_context))
+        transcript = getattr(self, 'artifact_transcript', None)
+        if transcript is not None and hasattr(transcript, 'notify_failure_state'):
+            transcript.notify_failure_state()
 
     def show_failure(self, error):
         if not hasattr(self, 'failure_card'):
@@ -1300,10 +1316,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.failure_card.set_error(error)
         self._sync_failure_progress()
         transcript = getattr(self, 'artifact_transcript', None)
-        if transcript is not None:
-            last_fn = getattr(transcript, '_last_history_message', None)
-            is_last = (last_fn() is self) if callable(last_fn) else (bool(transcript.messages) and transcript.messages[-1] is self)
-            self.failure_card.retry_button.setEnabled(not transcript.busy and is_last)
+        if transcript is not None and hasattr(transcript, 'notify_failure_state'):
+            transcript.notify_failure_state(reset_dismissed=True)
 
     def set_width(self, available):
         if self.is_dehydrated:
@@ -1552,7 +1566,8 @@ class ChatMessage(CodeCardMixin, QWidget):
             if has_files:
                 self.body.setVisible(has_text)
                 self.file_strip.layout().setContentsMargins(0, 7, 0, 4 if has_text else 7)
-        height = max(20, math.ceil(self.body.document().size().height())+4)
+        pad = 2 if (self.user_bubble is not None and not getattr(self.body, '_code_cards', ())) else 4
+        height = max(20, math.ceil(self.body.document().size().height()) + pad)
         if height != self.body.height():
             self.body.setFixedHeight(height)
             self.changed.emit()
@@ -1858,6 +1873,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self.artifacts is None:
             from codepulse.desktop.workspace.desktop_artifacts import ArtifactPanel
             self.artifacts = ArtifactPanel(self.column)
+            self.artifacts.root = self.artifact_root
             # 产物是用户要的成果，排在正文之后（对话最后），不插在回复上方。
             self.column_layout.insertWidget(self._artifact_slot(), self.artifacts)
             self.artifacts.changed.connect(self.changed)
@@ -1869,13 +1885,17 @@ class ChatMessage(CodeCardMixin, QWidget):
             return self.column_layout.indexOf(self.artifacts)
         return self._artifact_slot()
 
-    def _defer_artifact(self, path, note=''):
+    def _defer_artifact(self, path, note='', snapshot=None, summary=''):
         """本轮还在跑：交付物先记账，收尾时一次落屏。
 
         卡片落在页脚正上方，是这条回复的「落点」。运行中就把它建出来，用户
         看到的画面是「正文结束 → 成品卡片 → 正在准备工具调用…」——成品像是
         已经定稿，底下却还挂着进行中的阶段行，分不清任务到底跑完没有。
         """
+        if snapshot is not None:
+            self._deferred_artifact_snapshots[path] = snapshot
+        if summary:
+            self._deferred_artifact_summaries[path] = summary
         for index, (known, old_note) in enumerate(self._deferred_artifacts):
             if known == path:
                 self._deferred_artifacts[index] = (known, note or old_note)
@@ -1888,7 +1908,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         返回是否命中：命中说明这条路径确实由本行交付过。
         """
         if self.artifacts is not None and path in self.artifacts.paths:
-            self.artifacts.add_path(path, note)
+            self.artifacts.add_path(path, note, root=self.artifact_root)
             return True
         for index, (known, old_note) in enumerate(self._deferred_artifacts):
             if known == path:
@@ -1903,19 +1923,28 @@ class ChatMessage(CodeCardMixin, QWidget):
         这时不亮卡片，用户就再也找不到入口了。
         """
         entries, self._deferred_artifacts = self._deferred_artifacts, []
+        snapshots, self._deferred_artifact_snapshots = self._deferred_artifact_snapshots, {}
+        summaries, self._deferred_artifact_summaries = self._deferred_artifact_summaries, {}
         if not entries:
             return
         panel = self._artifact_panel()
         panel.show()
         for path, note in entries:
-            panel.add_path(path, note)
+            panel.add_path(
+                path, note, snapshot=snapshots.get(path),
+                summary=summaries.get(path, ''), root=self.artifact_root,
+            )
+        panel.refresh_session_count()
+        panel._update_header_copy()
         if self._available_width and not self.defer_width:
             self.set_width(self._available_width)
         self.changed.emit()
 
     def observe_artifact(self, event):
         from codepulse.artifacts import validation_updates
-        from codepulse.desktop.workspace.desktop_artifacts import artifact_note, event_artifact
+        from codepulse.desktop.workspace.desktop_artifacts import (
+            artifact_note, event_artifact, event_artifact_snapshot, event_artifact_summary,
+        )
         if self.role == 'assistant' and event.phase == ToolPhase.END and event.result is not None:
             updates = validation_updates(event.name, event.arguments, event.result.content, self.artifact_root)
             for update in updates:
@@ -1928,28 +1957,43 @@ class ChatMessage(CodeCardMixin, QWidget):
         path = event_artifact(event, self.artifact_root)
         if self.role != 'assistant' or path is None:
             return
+        snapshot = event_artifact_snapshot(event)
+        summary = event_artifact_summary(event)
         if self._generating:
             # 本轮的成品要等这一轮说完再出现，见 `reveal_artifacts`。
-            self._defer_artifact(path, artifact_note(event))
+            self._defer_artifact(path, artifact_note(event), snapshot=snapshot, summary=summary)
             return
-        self._artifact_panel().add_path(path, artifact_note(event))
+        self._artifact_panel().add_path(
+            path, artifact_note(event), snapshot=snapshot, summary=summary, root=self.artifact_root,
+        )
 
     def set_artifacts(self, entries):
-        """用已存下的 (路径, 标注) 重建产物区。
+        """用已存下的 (路径, 标注[, 快照[, 简介]]) 重建产物区。
 
         定时任务的历史执行没有实时事件流：路径是跟着执行记录一起存下来的，
         但卡片必须是同一个组件，用户在这两处看到的东西才一致。
         """
-        entries = [(Path(path), note) for path, note in entries if Path(path).is_file()]
+        from codepulse.artifacts import resolve_artifact_source
+        normalized = []
+        for item in entries:
+            if len(item) >= 4:
+                path, note, snapshot, summary = Path(item[0]), item[1], item[2], item[3]
+            elif len(item) >= 3:
+                path, note, snapshot, summary = Path(item[0]), item[1], item[2], ''
+            else:
+                path, note, snapshot, summary = Path(item[0]), item[1], None, ''
+            effective, _ = resolve_artifact_source(path, snapshot)
+            if effective.is_file():
+                normalized.append((path, note, snapshot, summary))
         if self.artifacts is not None:
             self.artifacts.reset()
-        if not entries:
+        if not normalized:
             if self.artifacts is not None:
                 self.artifacts.hide()
             return
         self._artifact_panel().show()
-        for path, note in entries:
-            self.artifacts.add_path(path, note)
+        for path, note, snapshot, summary in normalized:
+            self.artifacts.add_path(path, note, snapshot=snapshot, summary=summary, root=self.artifact_root)
 
     def _capture_turn_summary_snapshot(self, card, files):
         host = self.window()

@@ -525,14 +525,14 @@ def preferred_side(anchor: QWidget, pos: QPoint | None = None) -> str:
 
 
 class _TipWindowFilter(QObject):
-    """Per-tooltip filter handling Paint/Hide/Move/Resize/StyleChange without global dispatch."""
+    """Per-tooltip filter handling Paint without global QApplication Paint dispatch."""
 
     def __init__(self, owner):
         super().__init__(owner)
         self._owner = owner
 
     def eventFilter(self, watched, event):
-        if event.type() not in _TIP_WATCH_EVENTS:
+        if event.type() != QEvent.Type.Paint:
             return False
         return self._owner._handle_tip_event(watched, event)
 
@@ -554,8 +554,7 @@ class _TooltipStyle(QObject):
         self._tip_filter = _TipWindowFilter(self)
 
     def eventFilter(self, watched, event):
-        kind = event.type()
-        if kind not in _GLOBAL_TIP_WATCH_EVENTS and watched is not self._active_tip:
+        if event.type() not in _GLOBAL_TIP_WATCH_EVENTS:
             return False
         return self._handle_tip_event(watched, event)
 

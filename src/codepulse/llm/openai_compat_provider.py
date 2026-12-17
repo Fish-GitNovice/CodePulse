@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from uuid import uuid4
 from typing import TYPE_CHECKING, Any, AsyncIterator
+from urllib.parse import urlsplit
 
 import openai as _openai
 from openai import AsyncOpenAI
@@ -62,6 +63,8 @@ class OpenAICompatProvider:
         self._client = disable_redirects(AsyncOpenAI(
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         ))
+        self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.openai.com"
+        self._default_openai_endpoint = not bool(cfg.base_url)
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
@@ -155,6 +158,7 @@ class OpenAICompatProvider:
         reasoning_tokens = 0
         reasoning_tokens_available = False
         calls: dict[int, dict[str, Any]] = {}
+        active_raw_index: dict[int, int] = {}
         call_namespace = uuid4().hex
         thinking_parts: list[str] = []
 
@@ -210,16 +214,33 @@ class OpenAICompatProvider:
                         yield TextDelta(text=delta_obj.content)
                     for delta in delta_obj.tool_calls or []:
                         raw_index = delta.index if isinstance(delta.index, int) else None
-                        if raw_index is not None and raw_index in calls and delta.id and calls[raw_index]["id"] and delta.id != calls[raw_index]["id"]:
-                            raw_index = None
-                        if raw_index is None:
-                            if delta.id:
+                        if raw_index is not None:
+                            if raw_index in active_raw_index:
+                                mapped_index = active_raw_index[raw_index]
+                            else:
+                                used_by_other = set(active_raw_index.values())
+                                mapped_index = (
+                                    (max(calls, default=-1) + 1)
+                                    if (raw_index in calls or raw_index in used_by_other)
+                                    else raw_index
+                                )
+                            existing_call = calls.get(mapped_index)
+                            if (
+                                delta.id
+                                and existing_call is not None
+                                and existing_call["id"]
+                                and delta.id != existing_call["id"]
+                            ):
                                 existing = next((idx for idx, item in calls.items() if item["id"] == delta.id), None)
                                 call_index = existing if existing is not None else (max(calls, default=-1) + 1)
                             else:
-                                call_index = max(calls, default=0)
+                                call_index = mapped_index
+                            active_raw_index[raw_index] = call_index
+                        elif delta.id:
+                            existing = next((idx for idx, item in calls.items() if item["id"] == delta.id), None)
+                            call_index = existing if existing is not None else (max(calls, default=-1) + 1)
                         else:
-                            call_index = raw_index
+                            call_index = max(calls, default=0)
                         state = calls.setdefault(call_index, {"id": "", "name": "", "args": [], "started": False})
                         if delta.id:
                             state["id"] = delta.id
@@ -272,16 +293,32 @@ class OpenAICompatProvider:
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务
         except _openai.AuthenticationError as e:
-            raise AuthenticationError(f"OpenAI 认证失败：{safe_error_text(e)}") from e
+            if self._default_openai_endpoint:
+                raise AuthenticationError(
+                    f"认证失败（端点：{self._endpoint_host}；未配置 base_url 时默认请求 OpenAI，"
+                    f"若使用的不是 OpenAI 请检查 base_url）：{safe_error_text(e)}"
+                ) from e
+            raise AuthenticationError(
+                f"认证失败（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
         except _openai.RateLimitError as e:
-            raise RateLimitError(f"OpenAI 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
+            raise RateLimitError(
+                f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                retry_after=parse_retry_after(e),
+            ) from e
         except _openai.APIConnectionError as e:
-            raise NetworkError(f"OpenAI 连接失败：{safe_error_text(e)}") from e
+            raise NetworkError(
+                f"连接失败（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
         except _openai.APIStatusError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{safe_error_text(e)}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:
                 # 5xx 是上游故障而非本地网络问题；「会自动重试」由 Agent 补。
-                raise UpstreamError(f"上游返回 {status}：服务暂时不可用。") from e
-            raise LLMError(f"OpenAI API 错误：{safe_error_text(e)}") from e
+                raise UpstreamError(
+                    f"上游返回 {status}（端点：{self._endpoint_host}）：服务暂时不可用。"
+                ) from e
+            raise LLMError(
+                f"兼容接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e

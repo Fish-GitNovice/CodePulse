@@ -46,7 +46,7 @@ def open_menu(window, project=None):
 
 
 def action(menu, title):
-    return next(item for item in menu.actions() if item.text() == title)
+    return next(row for row in menu.rows if row.text() == title)
 
 
 def add_history(root, identity, text):
@@ -63,17 +63,14 @@ def test_right_click_opens_the_project_menu_in_both_themes(window, appearance):
     menu = open_menu(window)
     assert menu.isVisible()
     # 工作区右键只有这三件事（2026-11-02）：置顶、分区、归档聊天都不在菜单里了。
-    assert [item.text() for item in menu.actions() if not item.isSeparator()] == [
-        "打开文件夹", "重命名", "移除项目"]
-    assert not any(item.menu() is not None for item in menu.actions()), "子菜单应该一并去掉"
+    assert [row.text() for row in menu.rows] == ["打开文件夹", "重命名", "移除项目"]
+    assert bool(menu.rows[-1].property("danger")) is True
     from codepulse.desktop.theme import desktop_theme as theme
-    from codepulse.desktop.theme.desktop_menu import MENU_SHADOW_RING
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
 
-    # 卡面颜色只能验像素：投影环那版起，QMenu 面板本身是 transparent（卡片由
-    # RoundedMenu.paintEvent 自绘，环里留给投影），style 里的 transparent 会
-    # 把 palette 的 Window 刷成全透明——palette 已经不是"卡面"的载体了。
+    # 卡面颜色只能验像素：外圈 POPUP_MARGIN 留给高斯投影，卡片本体由 GlassPopup.paintEvent 自绘。
     image = menu.grab().toImage()
-    ring = round(MENU_SHADOW_RING * image.devicePixelRatio())
+    ring = round(POPUP_MARGIN * image.devicePixelRatio())
     card = image.pixelColor(image.width() // 2, ring + 3)
     assert card == QColor(theme.token("sheet"))
 
@@ -110,16 +107,18 @@ def test_menu_group_rules_are_actually_drawn(window, appearance):
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
 def test_project_menu_is_a_rounded_card(window, appearance):
-    """右键菜单必须是圆角卡片（用户 2026-11-02 截图报的方角）。
+    """右键菜单必须是与会话菜单同款的圆角玻璃卡片。
 
-    断言看窗口自己的像素：QSS 里的 `border-radius` 只有在窗口能透（translucent）
-    时才裁得出圆角，只查样式表等于什么都没验。
+    断言看窗口自己的像素与类型：必须走 `GlassSessionPopup` 且开启透明底，
+    `grab()` 出来的四角必须是透明的。
     """
-    from codepulse.desktop.theme.desktop_menu import RoundedMenu
+    from PySide6.QtCore import Qt
+    from codepulse.glass.controls import GlassSessionPopup
 
     window.apply_theme(appearance)
     menu = open_menu(window)
-    assert isinstance(menu, RoundedMenu)
+    assert isinstance(menu, GlassSessionPopup)
+    assert menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     image = menu.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
     corners = [image.pixelColor(x, y).alpha()
                for x, y in ((0, 0), (image.width() - 1, 0),
@@ -162,7 +161,7 @@ def test_edit_targets_the_clicked_project_and_never_renames_its_folder(window, m
             return [], []
 
     monkeypatch.setattr(desktop_project_editor, "ProjectEditorDialog", FakeEditor)
-    rename.trigger()
+    rename.click()
     assert seen["project"] == second
     assert window.project == original
     assert window.project_buttons[second].text() == "后端项目"
@@ -177,7 +176,7 @@ def test_reveal_opens_the_right_clicked_folder(window, monkeypatch):
     window._refresh_projects()
     seen = []
     monkeypatch.setattr(window, "_reveal_folder", lambda path: seen.append(path))
-    action(open_menu(window, second), "打开文件夹").trigger()
+    action(open_menu(window, second), "打开文件夹").click()
     assert seen == [second]
     assert window.project != second
 
@@ -214,7 +213,7 @@ def test_remove_deletes_the_chat_archive_and_stays_removed_on_restart(window):
     window.project_registry.add(other)
     window._confirm = lambda *args, **kwargs: True
     window._refresh_sessions()
-    action(open_menu(window), "移除项目").trigger()
+    action(open_menu(window), "移除项目").click()
     assert window.selected_project is None
     assert root not in window.project_paths and root not in window.project_buttons
     assert not path.exists(), "移除项目后聊天档案必须删掉"
@@ -253,7 +252,7 @@ def test_remove_project_with_an_open_chat_releases_the_writer_and_deletes_it(win
     archive = get_session_file_path(project, session_id)
     assert archive.exists() and window.session_controller.writer is not None
     window._confirm = lambda *args, **kwargs: True
-    action(open_menu(window), "移除项目").trigger()
+    action(open_menu(window), "移除项目").click()
     assert not archive.exists() and not archive.parent.exists()
     assert window.selected_project is None
     assert window.session_id is None
@@ -288,7 +287,7 @@ def test_remove_from_the_editor_dialog_deletes_history_too(window, monkeypatch):
             return [], []
 
     monkeypatch.setattr(desktop_project_editor, "ProjectEditorDialog", FakeEditor)
-    action(open_menu(window), "重命名").trigger()
+    action(open_menu(window), "重命名").click()
     assert not path.exists()
     assert window.selected_project is None
     assert root not in window.project_paths
@@ -300,7 +299,7 @@ def test_remove_keeps_everything_when_the_confirmation_is_declined(window):
     path, data = add_history(root, "preserved", "still here")
     window._confirm = lambda *args, **kwargs: False
     window._refresh_sessions()
-    action(open_menu(window), "移除项目").trigger()
+    action(open_menu(window), "移除项目").click()
     assert window.project == root
     assert root in window.project_paths
     assert not window.project_registry.is_removed(root)
@@ -315,7 +314,7 @@ def test_remove_aborts_when_the_current_chat_cannot_be_saved(window, monkeypatch
         raise PermissionError("disk unavailable")
     monkeypatch.setattr(window.session_controller, "save", fail)
     window._confirm = lambda *args, **kwargs: True
-    action(open_menu(window), "移除项目").trigger()
+    action(open_menu(window), "移除项目").click()
     assert window.project == root and root in window.project_paths
     assert not window.project_registry.is_removed(root)
     assert path.read_bytes() == data, "落盘失败时不许动聊天档案"
@@ -348,7 +347,7 @@ def test_remove_releases_watcher_and_preview_handles_for_rmtree(window, tmp_path
 
     previews.start(root / 'index.html')
     window._confirm = lambda *args, **kwargs: True
-    action(open_menu(window, root), "移除项目").trigger()
+    action(open_menu(window, root), "移除项目").click()
 
     watched = window._model_config_watch.watcher.files() + window._model_config_watch.watcher.directories()
     assert not any(str(root.resolve()).lower() in item.lower() for item in watched)

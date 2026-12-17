@@ -569,6 +569,14 @@ class _WorkspaceSetupMixin:
         change_actions.addSpacing(4)
         self._change_file_chevron = _AccordionChevron(True, self.change_actions)
         change_actions.addWidget(self._change_file_chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(
+            self._change_file_icon,
+            self._change_file_title,
+            self._change_file_dir,
+            self._change_file_stats,
+            self._change_file_chevron,
+        )
 
         secondary_layout = self.secondary_controls.layout()
         self.open_changed = self._tool('open_file', '打开文件', self.open_selected_change, secondary_layout)

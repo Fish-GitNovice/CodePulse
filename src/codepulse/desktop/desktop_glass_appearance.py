@@ -147,9 +147,19 @@ class _GlassAppearanceMixin:
         for k in keys:
             os.environ[k] = clean
 
-    def _sync_sleep_guard(self):
+    def _sync_sleep_guard(self, *, force_release: bool = False):
         """在长任务运行期间按用户偏好阻止系统休眠，结束后立即恢复。"""
-        active = bool(getattr(self, "busy", False)) and bool(getattr(self, "prevent_sleep_during_turn", False))
+        session_runs = getattr(self, "session_runs", None)
+        bg_running = bool(
+            session_runs is not None
+            and any(getattr(r, "running", False) for r in getattr(session_runs, "runs", {}).values())
+        )
+        active = (
+            False
+            if force_release
+            else (bool(getattr(self, "busy", False)) or bg_running)
+            and bool(getattr(self, "prevent_sleep_during_turn", False))
+        )
         previous = bool(getattr(self, "_sleep_guard_active", False))
         if active == previous:
             return
@@ -201,6 +211,8 @@ class _GlassAppearanceMixin:
 
         if getattr(self, "edit_notice", None) is not None and hasattr(self.edit_notice, "sync_theme"):
             self.edit_notice.sync_theme()
+        if getattr(self, "retry_notice", None) is not None and hasattr(self.retry_notice, "sync_theme"):
+            self.retry_notice.sync_theme()
         self._apply_input_surface_style()
         style(self.plan_badge,
               "QLabel { color: @warning; background: @warning_soft;"
@@ -250,6 +262,42 @@ class _GlassAppearanceMixin:
         from codepulse.desktop.theme.desktop_theme_transition import turn_animating
 
         return bool(getattr(self, '_theme_smooth_restyle', False)) or turn_animating(self)
+
+    def _begin_pending_theme_reveal(self, name):
+        """消费 UI 主题切换标记并在任何重贴之前罩下旧帧遮罩。"""
+        from PySide6.QtWidgets import QApplication
+
+        from codepulse.desktop.theme import desktop_theme as theme
+        from codepulse.desktop.theme.desktop_theme_transition import begin_theme_reveal
+
+        chosen = theme.resolve(name, app=QApplication.instance())
+        unchanged = (chosen == theme.current() and self._rendered_theme == chosen)
+        # 只有设置页 UI 发起的换档才配扩散动画（见 commit() 里立的标记）；
+        # 系统配色联动、跨窗同步、程序化落账保持安静，测试与自动化不受扰动。
+        pending = getattr(self, "_ui_theme_switch_pending", False)
+        self._ui_theme_switch_pending = False
+        origin = getattr(self, "_ui_theme_switch_origin", None)
+        self._ui_theme_switch_origin = None
+        return begin_theme_reveal(self, origin=origin) if (pending and not unchanged) else None
+
+    def _apply_theme_with_reveal(self, name):
+        """主题变更统一走右上角扩散过渡（与顶栏切换按钮同一条视觉路线）。
+
+        遮罩必须在**任何控件状态改变之前**罩下旧帧：选中态这类小重绘总是先于
+        大重贴上屏，不先罩住，重贴卡住的那一秒里屏幕上就是"两张主题卡片同时
+        选中"的中间态。`toggle_theme` 的路线已经装了遮罩（`_theme_reveal` 在
+        场），这里再装会被 `begin_theme_reveal` 拒掉，两条路自然合流。
+        """
+        from codepulse.desktop.theme.desktop_theme_transition import complete_theme_reveal
+
+        reveal = self._begin_pending_theme_reveal(name)
+        try:
+            chosen = self.apply_theme(name)
+        except Exception:
+            complete_theme_reveal(self, reveal, ok=False)
+            raise
+        complete_theme_reveal(self, reveal)
+        return chosen
 
     def apply_theme(self, name, *, smooth=None):
         """切换浅色 / 深色：改调色板 → 重算样式表 → 重塞亚克力着色 → 整窗重绘。
@@ -383,18 +431,27 @@ class _GlassAppearanceMixin:
         )
         if getattr(controller, "_forcing", False):
             self._rendered_theme = None
-        self.apply_theme(appearance.theme)
-        self._apply_appearance(appearance, fields=controller.preview_fields,
-                               live=controller.live_preview)
+        from codepulse.desktop.theme.desktop_theme_transition import complete_theme_reveal
+        reveal = self._begin_pending_theme_reveal(appearance.theme)
+        try:
+            self.apply_theme(appearance.theme)
+            self._apply_appearance(appearance, fields=controller.preview_fields,
+                                   live=controller.live_preview)
+            # 拖动中的中间态不必再核一遍壁纸：它读 QSettings，还会对壁纸文件做一次
+            # stat——外观调节期间壁纸不可能被别的窗口换掉，逐帧核纯属白读。
+            if not controller.live_preview:
+                from codepulse.desktop.theme.desktop_background_state import apply_saved_background
+                apply_saved_background(self)
+        except Exception:
+            complete_theme_reveal(self, reveal, ok=False)
+            raise
+        # 等主窗样式、消息区与壁纸全部落定后再抓新帧并开启同步等待，再紧接着向 Web 设置页推送：
+        # 避免 _apply_appearance 耗时白白吃掉主窗等待超时导致主窗抢跑。
+        complete_theme_reveal(self, reveal)
         builder = self._settings_builder
         sync = getattr(builder, "sync_saved_appearance", None)
         if callable(sync):
             sync(controller.committed)
-        # 拖动中的中间态不必再核一遍壁纸：它读 QSettings，还会对壁纸文件做一次
-        # stat——外观调节期间壁纸不可能被别的窗口换掉，逐帧核纯属白读。
-        if not controller.live_preview:
-            from codepulse.desktop.theme.desktop_background_state import apply_saved_background
-            apply_saved_background(self)
 
     def _preview_appearance(self, preferences, changed_fields=None, *, live=False):
         """Keep the settings draft separate from committed preferences.

@@ -232,7 +232,6 @@ def _ink_row_bounds(image: QImage, threshold: int) -> tuple[int, int] | None:
 
 
 _LATIN_CAP_SHIFT: dict[str, float] = {}
-_LATIN_DESC_SHIFT: dict[str, float] = {}
 
 
 def _has_wide_script(text: str) -> bool:
@@ -248,9 +247,6 @@ def _has_wide_script(text: str) -> bool:
         ):
             return True
     return False
-
-
-_LATIN_DESCENDERS = frozenset("gjpqy")
 
 
 def _probe_centre_shift(font: QFont, probe_text: str, cache: dict[str, float]) -> float:
@@ -290,11 +286,15 @@ def _probe_centre_shift(font: QFont, probe_text: str, cache: dict[str, float]) -
 
 
 def _shift_for_text(font: QFont, text: str) -> float:
-    """Choose the cached vertical centering probe matching text script/descenders."""
+    """Choose the cached vertical centering probe matching text script.
+
+    Latin UI labels always centre on the cap-height / baseline body (``"Hx"``)
+    instead of descender bounds (``g/j/p/q/y``): centring on ``"Hp"`` lifts the
+    whole line noticeably above the visual midline and breaks baseline alignment
+    between adjacent labels with and without descenders.
+    """
     if _has_wide_script(text):
         return visual_centre_shift(font)
-    if any(ch in _LATIN_DESCENDERS for ch in text):
-        return _probe_centre_shift(font, "Hp", _LATIN_DESC_SHIFT)
     return _probe_centre_shift(font, "Hx", _LATIN_CAP_SHIFT)
 
 

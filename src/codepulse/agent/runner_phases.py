@@ -35,7 +35,7 @@ from .events import ToolEvent, ToolPhase
 from .plan import PlanDoc, PlanStore
 from .repair_guard import RepairGuard
 from .reply_review import review_reply
-from .runner_helpers import DEFAULT_ESTIMATE_REQUEST, _TurnRunState, pkg_symbol
+from .runner_helpers import DEFAULT_ESTIMATE_REQUEST, _TurnRunState, dynamic_tool_prompt_tokens, pkg_symbol
 from .types import (
     ERROR_NOTICE,
     META_TOOL_NAMES,
@@ -784,6 +784,7 @@ class _AgentPhasesMixin:
         compact_started = time.perf_counter()
         yield Event(compact=CompactEvent("auto", "before", before))
         await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="auto")
+        after = before
         try:
             if await manager.acompact(state.conv, tool_defs, reason="auto", messages=messages):
                 state.compact_messages = state.conv.messages()
@@ -807,10 +808,11 @@ class _AgentPhasesMixin:
             suffix = ("；连续失败三次，已暂停自动压缩，可用 /compact 手动重试"
                       if manager.runtime.auto_compact.tripped() else "；保留原上下文继续请求")
             yield Event(compact=CompactEvent("auto", "failed", before, error=str(exc) + suffix))
-        # PostCompact 与 PreCompact 成对：没压缩成功也要收尾，否则依赖配对的 Hook 会一直悬着。
-        await self._dispatch_hook(HookEvent.POST_COMPACT, trigger="auto", before_tokens=before, after_tokens=after)
-        self._trace.write('compaction', reason='auto', before_tokens=before, after_tokens=after,
-                          duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
+        finally:
+            # PostCompact 与 PreCompact 成对：没压缩成功或中途异常也要收尾，否则依赖配对的 Hook 会一直悬着。
+            await self._dispatch_hook(HookEvent.POST_COMPACT, trigger="auto", before_tokens=before, after_tokens=after)
+            self._trace.write('compaction', reason='auto', before_tokens=before, after_tokens=after,
+                              duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
 
     async def _prepare_iteration_request(
         self,
@@ -947,12 +949,19 @@ class _AgentPhasesMixin:
                 output_contract=budget_request.output_contract,
             ), tokenizer=tokenizer)
             dir_overhead = math.ceil(len(tool_directory.encode('utf-8')) / 3) if (tool_directory and not final_round) else 0
-            self._base_request_overhead = max(0, non_tool_overhead - dir_overhead)
+            guidance_overhead = dynamic_tool_prompt_tokens(
+                self.system,
+                () if final_round else exposed,
+                getattr(self.provider, 'capabilities', None),
+                tokenizer,
+            )
+            self._base_request_overhead = max(0, non_tool_overhead - dir_overhead - guidance_overhead)
             budget_overhead = request_overhead(budget_request, tokenizer=tokenizer) if budget_request.tools else non_tool_overhead
             est_fn = pkg_symbol('estimate_request', estimate_request)
             full_input = est_fn(
                 budget_request, conv, overhead_tokens=budget_overhead,
             ) if est_fn is DEFAULT_ESTIMATE_REQUEST else est_fn(budget_request, conv)
+            self._current_messages_tokens = max(0, full_input - budget_overhead)
             output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
             safety = safety_margin(manager.context_window)
             input_limit = manager.input_limit(output_budget)
@@ -988,16 +997,24 @@ class _AgentPhasesMixin:
             and not final_round and mode is PlanMode.NORMAL
             and state.turn_contract is None and not completion.ui.active
         )
-        safety = safety_margin(self.context_manager.context_window)
+        context_window = (
+            self.context_manager.context_window
+            if self.context_manager is not None
+            else int(getattr(self.provider, 'context_window', 0) or 0)
+        )
+        safety = safety_margin(context_window) if context_window > 0 else 0
         current_budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
-        reserve = raise_output_budget(
-            current_budget, completion.ui.output_floor(),
-            available=self.context_manager.context_window - full_input - safety,
+        reserve = (
+            raise_output_budget(
+                current_budget, completion.ui.output_floor(),
+                available=context_window - full_input - safety,
+            )
+            if context_window > 0 else current_budget
         )
         if reserve > current_budget:
             request.max_output_tokens = reserve
         output_budget = max(current_budget, reserve)
-        if full_input + output_budget + safety >= self.context_manager.context_window:
+        if context_window > 0 and full_input + output_budget + safety >= context_window:
             raise ContextCompactionError(
                 f"完整请求预计需要 {full_input:,} 输入 tokens 和 {output_budget:,} 输出 tokens，"
                 "超过上下文安全预算；请减少工具、附件或输出上限，或选择更大窗口的模型")
@@ -1015,4 +1032,4 @@ class _AgentPhasesMixin:
         state.safety = safety
         yield Event(usage_by_category=request.usage_by_category,
                     context_used=sum(request.usage_by_category.values()),
-                    context_size=self.context_manager.context_window)
+                    context_size=context_window)

@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 from PySide6.QtWidgets import QPushButton, QWidget
 
-from codepulse.desktop.settings.desktop_plugins import BUILTIN_PLUGINS, open_theme_configuration
+from codepulse.desktop.settings.desktop_plugins import installed_plugins, open_theme_configuration
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from test_desktop_redesign import app, settle, window  # noqa: F401
 
@@ -15,7 +15,8 @@ def test_schedules_and_plugins_are_independent_destinations(window, monkeypatch)
     monkeypatch.setattr(desktop_automation, 'call', lambda *a: {'tasks': [], 'runs': []})
     assert window.plugins_button is not window.schedules_button
     assert window.schedules_button.text() == '定时任务'
-    assert {plugin.key for plugin in BUILTIN_PLUGINS} == {'transparent-theme'}
+    pytest.importorskip('codepulse_transparent_theme')
+    assert {plugin.key for plugin in installed_plugins()} == {'transparent-theme'}
     window.input.setPlainText('保留草稿')
     window.schedules_button.click()
     settle(window)
@@ -36,6 +37,7 @@ def test_schedules_and_plugins_are_independent_destinations(window, monkeypatch)
 
 
 def test_theme_plugin_toggle_configuration_return_and_new_chat(window):
+    pytest.importorskip('codepulse_transparent_theme')
     window._apply_settings(replace(window.preferences, wallpaper_effects_enabled=False),
                            changed_fields={'wallpaper_effects_enabled'}, announce=False)
     window._open_plugins()
@@ -65,6 +67,7 @@ def test_theme_plugin_toggle_configuration_return_and_new_chat(window):
 
 
 def test_config_reopen_cannot_be_closed_by_previous_return_timer(window):
+    pytest.importorskip('codepulse_transparent_theme')
     open_theme_configuration(window)
     window._settings_dialog.reject()
     open_theme_configuration(window)
@@ -77,6 +80,7 @@ def test_config_reopen_cannot_be_closed_by_previous_return_timer(window):
 
 
 def test_catalog_search_enabled_filter_and_responsive_reflow(window):
+    pytest.importorskip('codepulse_transparent_theme')
     window._apply_settings(replace(window.preferences, wallpaper_effects_enabled=False),
                            changed_fields={'wallpaper_effects_enabled'}, announce=False)
     window._open_plugins()
@@ -111,6 +115,7 @@ def test_catalog_search_enabled_filter_and_responsive_reflow(window):
 
 
 def test_theme_switch_failed_save_restores_committed_state(window, monkeypatch):
+    pytest.importorskip('codepulse_transparent_theme')
     window._apply_settings(replace(window.preferences, wallpaper_effects_enabled=False),
                            changed_fields={'wallpaper_effects_enabled'}, announce=False)
     window._open_plugins()

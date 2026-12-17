@@ -136,6 +136,7 @@ class ModelsPage:
         read_config: Callable | None = None,
         scope: str | None = None,
         heading_actions=None,
+        config_warnings: tuple[str, ...] = (),
     ) -> None:
         self._layout = layout
         self._card = card
@@ -174,6 +175,8 @@ class ModelsPage:
         self._editor_dialog = None
         self._editor_slot = None
         self._heading_actions = heading_actions
+        self._config_warnings_source = tuple(config_warnings or ())
+        self._config_warnings_label = None
         self._generation = 0
 
     def _image_entries(self):
@@ -271,7 +274,11 @@ class ModelsPage:
         self.active_combo.currentIndexChanged.connect(lambda _index: self._notify())
         self._refresh_active_combo(selected_name)
 
-        from codepulse.desktop.settings.desktop_provider_editor import action
+        from codepulse.desktop.settings.desktop_provider_editor import FeedbackLabel, action
+        self._config_warnings_label = FeedbackLabel()
+        self._config_warnings_label.setObjectName("modelConfigWarnings")
+        overview.addWidget(self._config_warnings_label)
+
         holder = QFrame()
         holder.setObjectName("settingsModelList")
         holder_layout = QVBoxLayout(holder)
@@ -319,9 +326,6 @@ class ModelsPage:
         self._media_section.add_card(self.comfyui_settings)
         self._load_video_settings(self._media_section)
 
-        from codepulse.desktop.settings.desktop_provider_editor import FeedbackLabel
-        # 页面级反馈行（如"配置文件尚未创建"）。连通性测试不在这里做——
-        # 每个模型的「测试」在编辑表单的模型行上，结果也显示在那里。
         self._probe_status = FeedbackLabel()
         self._probe_status.setObjectName("modelConnectionStatus")
         if self._image_error:
@@ -329,7 +333,10 @@ class ModelsPage:
         overview.addWidget(self._probe_status)
         layout.addStretch()
 
+        from codepulse.desktop.settings.desktop_settings_style import bind_crisp_surfaces
+        bind_crisp_surfaces(self._overview)
         self._render_list()
+        self._refresh_config_warnings()
         clear_snapshot = getattr(self._read_config, 'clear', None)
         if clear_snapshot is not None:
             clear_snapshot()
@@ -361,6 +368,33 @@ class ModelsPage:
             groups.setdefault(provider.connection_id or provider.name, []).append(index)
         for indices in groups.values():
             self._list_layout.addWidget(self._provider_row(indices[0], self._draft[indices[0]], indices))
+        self._refresh_config_warnings()
+
+    def _refresh_config_warnings(self) -> None:
+        """把配置里的实质性风险（缺失 base_url、疑似占位短密钥、旧 name: 漂移）呈现给用户。"""
+        label = self._config_warnings_label
+        if label is None:
+            return
+        from codepulse.provider_catalog import is_loopback_url
+        issues: list[str] = []
+        for cfg in self._draft:
+            preset = resolve_provider(cfg.provider) if cfg.provider else None
+            display = cfg.display_name or (preset.label if preset else cfg.name)
+            if cfg.protocol == "openai-compat" and preset is None and not cfg.base_url:
+                issues.append(f"「{display}」未配置 API 地址，将默认请求 api.openai.com，请点击编辑补充地址。")
+            requires_key = preset.api_key_required if preset is not None else not is_loopback_url(cfg.base_url or "")
+            key = str(cfg.api_key or "").strip()
+            if requires_key and key and key != "local" and not key.startswith("$") and len(key) < 12:
+                issues.append(f"「{display}」的 API 密钥仅 {len(key)} 字符，疑似无效或占位值，请核对。")
+        for warning in self._config_warnings_source:
+            if "仅写了 name:" in warning and warning not in issues:
+                issues.append(warning)
+        if issues:
+            # 最多展示前 2 条，避免长文本撑爆顶部区域。
+            shown = list(dict.fromkeys(issues))[:2]
+            label.set_state("warn", "\n".join(shown))
+        else:
+            label.clear()
 
     def _provider_row(self, index: int, provider: ProviderConfig, indices=None) -> QWidget:
         from codepulse.desktop.settings.desktop_provider_editor import action
@@ -381,6 +415,8 @@ class ModelsPage:
         label.setObjectName("providerCardTitle")
         label.setProperty("settingsWeight", 500)
         label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setMinimumWidth(0)
+        label.setToolTip(title)
         outer.addWidget(label)
         dot = QWidget()
         dot.setObjectName("providerCardDot")
@@ -640,25 +676,27 @@ class ModelsPage:
         ``self._editor_dialog`` 指向面板本身（旧名沿用，调用点不必全改）。
         """
         from codepulse.desktop.settings.desktop_provider_editor import ProviderEditorPanel
+        from codepulse.desktop.theme import desktop_ui as ui
         if self._close_editor() is False:
             return
         entries = [self._draft[i] for i in indices]
         credential = self._credential_for(entries)
-        panel = ProviderEditorPanel(
-            self._editor_slot, existing=self._draft, editing=entries, credential=credential,
-            on_save=lambda items: self._save_editor(indices, items),
-            on_close=self._on_editor_dialog_closed)
-        self._editor_slot.layout().addWidget(panel)
-        self._editor_slot.show()
-        # 面板展开时把虚线空槽收起来：同一屏里只留一个"添加"入口，免得
-        # 用户分不清面板里那张表单和下面那条虚线是两条路。
-        if getattr(self, "_add_row", None) is not None:
-            self._add_row.hide()
-        self._editor = panel.editor
-        self._editor_dialog = panel
-        from codepulse.desktop.settings.desktop_settings_style import finish_surface
-        finish_surface(panel)
-        panel.open()
+        with ui.disclosure_batch(self._editor_slot):
+            panel = ProviderEditorPanel(
+                self._editor_slot, existing=self._draft, editing=entries, credential=credential,
+                on_save=lambda items: self._save_editor(indices, items),
+                on_close=self._on_editor_dialog_closed)
+            self._editor_slot.layout().addWidget(panel)
+            self._editor_slot.show()
+            # 面板展开时把虚线空槽收起来：同一屏里只留一个"添加"入口，免得
+            # 用户分不清面板里那张表单和下面那条虚线是两条路。
+            if getattr(self, "_add_row", None) is not None:
+                self._add_row.hide()
+            self._editor = panel.editor
+            self._editor_dialog = panel
+            from codepulse.desktop.settings.desktop_settings_style import finish_surface
+            finish_surface(panel)
+            panel.open()
         self._reveal(panel)
 
     def _reveal(self, widget):
@@ -687,12 +725,15 @@ class ModelsPage:
 
     def _on_editor_dialog_closed(self, *_):
         """面板收起（保存、取消）：清掉引用并让出位置。"""
+        from codepulse.desktop.theme import desktop_ui as ui
         self._editor = None
         self._editor_dialog = None
-        if self._editor_slot is not None:
-            self._editor_slot.hide()
-        if getattr(self, "_add_row", None) is not None:
-            self._add_row.show()
+        target = self._editor_slot if self._editor_slot is not None else getattr(self, "_add_row", None)
+        with ui.disclosure_batch(target):
+            if self._editor_slot is not None:
+                self._editor_slot.hide()
+            if getattr(self, "_add_row", None) is not None:
+                self._add_row.show()
 
     def _credential_for(self, entries):
         """编辑已落盘连接时，尽量拿回 ``${环境变量}`` 原文而不是展开值。"""
@@ -755,7 +796,8 @@ class ModelsPage:
                 return False  # Another writer changed the file; callback loaded its new list.
             self._draft = previous
             self._refresh_active_combo(original_selection)
-            self._editor._status.setText("保存失败，请检查配置文件后重试；表单内容已保留。")
+            if not self._editor._status.text().strip():
+                self._editor._status.setText("保存失败，请检查配置文件后重试；表单内容已保留。")
             return False
         # Keep editing the same connection after every save, including additions
         # and removals that change its span in the model list.
@@ -840,6 +882,8 @@ class ModelsPage:
         self._source_version = config_version(self._config_path)
         self._original_image_provider = self._image_provider
         self._original_image_defaults = deepcopy(self.image_defaults)
+        self._config_warnings_source = ()
+        self._refresh_config_warnings()
 
     def replace_from_disk(self, providers: list[ProviderConfig], index: int, path: Path) -> None:
         """Discard a stale settings draft after another writer changed the file."""

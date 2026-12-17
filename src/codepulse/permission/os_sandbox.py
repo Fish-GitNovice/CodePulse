@@ -28,6 +28,7 @@ _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 
 _JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
 _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 _JOB_OBJECT_UILIMIT_HANDLES = 0x00000001
 _JOB_OBJECT_UILIMIT_DISPLAYSETTINGS = 0x00000010
@@ -164,6 +165,7 @@ def create_run_job(
     *,
     active_process_limit: int = _DEFAULT_ACTIVE_PROCESS_LIMIT,
     memory_limit_bytes: int = _DEFAULT_JOB_MEMORY_BYTES,
+    kill_on_close: bool = False,
 ) -> WindowsRunJob | None:
     """Create a per-run Windows Job Object with resource & UI isolation limits."""
     if not _is_nt() or not sandbox_enabled():
@@ -190,6 +192,8 @@ def create_run_job(
         ext_cls, ui_cls = _win32_structures()
         ext = ext_cls()
         flags = _JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        if kill_on_close:
+            flags |= _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         ext.BasicLimitInformation.ActiveProcessLimit = max(4, int(active_process_limit))
         max_size_t = ctypes.c_size_t(-1).value
         if memory_limit_bytes > 0 and memory_limit_bytes <= max_size_t:

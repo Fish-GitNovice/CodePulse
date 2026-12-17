@@ -158,10 +158,15 @@ class SessionController:
                 and self.session_id
                 and sessions._get_remembered_meta(str(self.project), self.session_id) is None
             ):
+                # Conversation._append fires on_append before pushing into history,
+                # so include the just-persisted message when seeding live metadata.
+                preview_history = self.conversation.messages()
+                if not preview_history or preview_history[-1] is not message:
+                    preview_history.append(message)
                 sessions.seed_live_meta(
                     str(self.project),
                     self.session_id,
-                    self.conversation.history,
+                    preview_history,
                     model=writer.model,
                     provider=writer.provider,
                     explicitly_created=True,

@@ -31,6 +31,7 @@ from typing import Callable, Iterator
 
 from . import background_registry
 from .child_env import runtime_environment
+from .permission.os_sandbox import create_run_job
 from .process_runtime import kill_process_tree_sync
 
 # 单个任务保留的输出上限（字节）。与 WorkBuddy 的 clampOutputBytes 一致。
@@ -149,7 +150,7 @@ class TerminalView:
 
 class _Task:
     __slots__ = ("terminal_id", "command", "cwd", "description", "scope", "output",
-                 "process", "started_at", "ended_at", "exit_code", "signal_name",
+                 "process", "job", "started_at", "ended_at", "exit_code", "signal_name",
                  "interrupted", "truncated", "drained", "notified_at", "lock")
 
     def __init__(self, terminal_id: str, command: str, cwd: str, description: str,
@@ -161,6 +162,7 @@ class _Task:
         self.scope = scope
         self.output = bytearray()
         self.process: subprocess.Popen | None = None
+        self.job = None
         self.started_at = time.time()
         self.ended_at: float | None = None
         self.exit_code: int | None = None
@@ -305,6 +307,12 @@ class BackgroundTasks:
                    if argv is None else subprocess.Popen(argv, **options))
         task = _Task(self._next_id(), command, work_dir, description, scope)
         task.process = process
+        job = create_run_job(kill_on_close=True)
+        if job is not None:
+            if job.assign_handle(getattr(process, "_handle", None)) or job.assign_pid(process.pid):
+                task.job = job
+            else:
+                job.close()
         # 落盘登记：主进程崩溃后内存表就没了，只有磁盘上的 pid 还能被下次
         # 启动对账找到。失败只记日志，不影响任务本身。
         background_registry.record(
@@ -364,6 +372,8 @@ class BackgroundTasks:
                         task.output += chunk[:room]
                         if len(chunk) > room:
                             task.truncated = True
+                    else:
+                        task.truncated = True
                 self._notify(task)
         finally:
             task.drained.set()
@@ -390,6 +400,11 @@ class BackgroundTasks:
                 if code is not None and code < 0:
                     task.signal_name = _signal_name(-code)
         background_registry.forget(process.pid)
+        with task.lock:
+            job = task.job
+            task.job = None
+        if job is not None:
+            job.close()
         self._notify(task, force=True)
 
     # ── 查询 ──────────────────────────────────────────────────────
@@ -412,7 +427,7 @@ class BackgroundTasks:
         return sum(1 for view in self.snapshot(scope) if view.running)
 
     def has_active_tasks(self) -> bool:
-        """账号目录切换前检查所有会话，避免终止其它会话里的后台命令。"""
+        """检查所有会话是否仍有运行中的后台命令。"""
         with self._lock:
             return any(task.ended_at is None for task in self._tasks.values())
 
@@ -454,16 +469,40 @@ class BackgroundTasks:
             task.signal_name = "SIGTERM"
         if process is None or not _terminate(process):
             with task.lock:
-                if task.ended_at is None:
-                    task.interrupted = False
-                    task.signal_name = ""
-            return "cancel_failed"
+                job = task.job
+            if job is not None and job.terminate():
+                with task.lock:
+                    if task.job is job:
+                        task.job = None
+                job.close()
+            else:
+                with task.lock:
+                    if task.ended_at is None:
+                        task.interrupted = False
+                        task.signal_name = ""
+                return "cancel_failed"
+        else:
+            with task.lock:
+                job = task.job
+                task.job = None
+            if job is not None:
+                job.terminate()
+                job.close()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and process.poll() is None:
             time.sleep(0.02)
-        with task.lock:
-            if task.ended_at is None:
-                task.ended_at = time.time()
+        code = process.poll()
+        if code is not None:
+            background_registry.forget(process.pid)
+            with task.lock:
+                if task.ended_at is None:
+                    task.ended_at = time.time()
+                    task.exit_code = code
+                    if code < 0:
+                        task.signal_name = _signal_name(-code)
+        else:
+            # 2s 内进程未退出：不提前落账以免成为孤儿，改为异步按进程树强杀。
+            _force_kill_async(process)
         self._notify(task, force=True)
         return "cancelled"
 
@@ -531,16 +570,26 @@ class BackgroundTasks:
                 # 它拉起的真进程在 Windows 上不会跟着死，反而制造孤儿。按进程树
                 # 硬杀，与前面的 _terminate 同一口径——但必须异步，见函数注释。
                 _force_kill_async(process)
+                with task.lock:
+                    job = task.job
+                    task.job = None
+                if job is not None:
+                    job.terminate()
+                    job.close()
                 continue
             # 确认退出就立刻摘掉落盘记录：否则关窗后磁盘上会留一批
             # 指向已死 pid 的条目，只能等下次启动对账清理。
             background_registry.forget(process.pid)
             with task.lock:
+                job = task.job
+                task.job = None
                 if task.ended_at is None:
                     task.ended_at = time.time()
                     task.exit_code = code
                     if code < 0:
                         task.signal_name = _signal_name(-code)
+            if job is not None:
+                job.close()
             self._notify(task, force=True)
         return settled + len(pending) - survivors
 

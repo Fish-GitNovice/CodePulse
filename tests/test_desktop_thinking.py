@@ -216,7 +216,6 @@ def test_actual_reasoning_stays_in_place_and_reopens_as_markdown(transcript, qap
     activity.finish()
     answer = message.body.toPlainText()
     activity.summary_toggle.click()
-    activity.activities_toggle.click()
     assert thought.browser.isHidden()
     thought.toggle.click()
     assert thought.isVisible() and thought.browser.isVisible()
@@ -551,7 +550,8 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         assert browser.toPlainText() == text + '新增的思考内容。'
         assert activity.summary_toggle.isVisible()
         activity.summary_toggle.click()
-        assert activity.activities_toggle.isVisible() and activity.activities_toggle.text() == '进行了思考'
+        assert activity.activities_toggle.isHidden() and activity.process_content.isVisible()
+        assert activity.activities_toggle.text() == '进行了思考'
     finally:
         theme.set_theme(original)
 
@@ -759,8 +759,6 @@ def test_long_historical_reasoning_renders_in_scrollbox_without_expand_button(qa
 
         row = window.transcript.current
         row.activity.summary_toggle.click()
-        qapp.processEvents()
-        row.activity.activities_toggle.click()
         qapp.processEvents()
         thought = next(iter(row.activity._thought_rows.values()))
         assert thought.findChild(QPushButton, 'expandHistoricalReasoning') is None

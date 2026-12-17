@@ -7,7 +7,7 @@ import hashlib
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .blacklist import dangerous_command_reason
+from .blacklist import _split_unquoted, dangerous_command_reason
 from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
 from ..shell_runtime import SHELL_NAMES, command_identity, validate_run_options
@@ -17,6 +17,7 @@ from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 from .scope import TaskScope, gate as scope_gate
+from .trust import config_fingerprint
 from ..git_specs import GIT_TOOL_NAMES, GIT_READ_TOOLS, validate_git
 from ..toolnames import (
     AUTOMATION_TOOLS,
@@ -83,6 +84,12 @@ def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
                     return dir_label
                 if rest[0] in _INSTRUCTION_FILES:
                     return "项目指令文件（内容会进入系统提示词）"
+            if part == ".git" and index + 1 < len(parts):
+                rest = parts[index + 1:]
+                if rest[0] == "config":
+                    return "Git 仓库配置（hooksPath / fsmonitor 会在本机执行）"
+                if rest[0] == "hooks" and len(rest) > 1:
+                    return "Git Hook 脚本（会在本机执行）"
         if parts and parts[-1] in _INSTRUCTION_FILES:
             return "项目指令文件（内容会进入系统提示词）"
     return None
@@ -570,7 +577,9 @@ class PermissionEngine:
                 return PermissionDecision("deny", danger_reason, "dangerous_command")
             # A denied command cannot hide behind a different shell or a safe
             # first segment. All denies still precede mode and reusable grants.
-            for part in dict.fromkeys([value, args["command"], *parts]):
+            shell_only_value = command_identity(args["command"], shell=args.get("shell"))
+            raw_segments = [seg.lstrip(";&|\n \t") for seg in _split_unquoted(args["command"])]
+            for part in dict.fromkeys([value, shell_only_value, args["command"], *parts, *(seg for seg in raw_segments if seg)]):
                 part_rule = self.rules.evaluate(tool, part)
                 if part_rule and part_rule[0] == "deny":
                     return PermissionDecision("deny", part_rule[1], "rule")
@@ -714,7 +723,32 @@ class PermissionEngine:
         """
         self._session_allows |= set(other.session_grants())
 
+    def _should_preserve_local_trust(self) -> bool:
+        local_path = self.rules.paths[2]
+        if not local_path.exists():
+            return True
+        try:
+            raw = local_path.read_bytes()
+        except OSError:
+            return False
+        approvals = self.rules.trust.approvals()
+        record = approvals.get("local")
+        if not isinstance(record, dict):
+            return False
+        expected = record.get("fingerprint")
+        return bool(isinstance(expected, str) and expected == config_fingerprint(local_path, raw))
+
+    def _refresh_local_trust_fingerprint(self) -> None:
+        local_path = self.rules.paths[2]
+        try:
+            raw = local_path.read_bytes()
+        except OSError:
+            return
+        self.rules.trust.remember("local", fingerprint=config_fingerprint(local_path, raw))
+
     def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
+        from ..tool.ctx import resolve_path as _resolve_ctx_path
+
         tool = normalize_tool(tool_name)
         extra_keys = ('reference_path', 'previous_path')
         if tool == 'review_ui' and any(k in args for k in extra_keys):
@@ -725,24 +759,30 @@ class PermissionEngine:
             return self.allow_always(tool, main)
         value = self._grant_value(tool, args)
         if tool in WRITE_TOOLS | PATH_READ_TOOLS:
-            value = str(self.sandbox.resolve(value))
+            value = str(self.sandbox.resolve(_resolve_ctx_path(value)))
         elif tool in {"find", "search"}:
             # find / search 是只读工具，本来就会走 READ_TOOLS 自动放行；唯一会弹窗的
             # 是"搜索路径在项目外"这条检查，而它排在规则放行之前。所以对它们而言
             # 存一条 pattern 规则永远轮不到生效——用户点了"永久允许"下次照样弹窗。
             # 真正有效的持久化是把搜索根目录挂成受信任目录（范围比"该 pattern 全局
             # 生效"更小，也没有放松任何写入权限）。
-            target = str(args.get("path") or ".")
+            target = _resolve_ctx_path(str(args.get("path") or "."))
             if not self.sandbox.contains(target):
                 directory = self.sandbox.resolve(target)
                 if directory.is_file():
                     directory = directory.parent
+                preserve_trust = self._should_preserve_local_trust()
                 path = persist_local_directory(self.cwd, directory)
                 self.rules.approve_local_directory(directory)
+                if preserve_trust:
+                    self._refresh_local_trust_fingerprint()
                 self.reload_rules()
                 return path
+        preserve_trust = self._should_preserve_local_trust()
         path = persist_local_allow(self.cwd, tool, value)
         self.rules.approve_local_rule(tool, value)
+        if preserve_trust:
+            self._refresh_local_trust_fingerprint()
         self.reload_rules()
         return path
 

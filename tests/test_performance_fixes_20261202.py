@@ -5,7 +5,7 @@ import threading
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QEventLoop, QSettings
+from PySide6.QtCore import QEvent, QEventLoop, QSettings
 from PySide6.QtWidgets import QApplication
 
 from codepulse import mutations, session_cache
@@ -53,6 +53,8 @@ def test_refresh_markdown_frames_batches_table_updates_in_single_edit_block(app)
         theme.set_theme(previous)
         preview.close()
         preview.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
 
 
 def test_appearance_slow_poll_skips_reentering_active_theme_restyle(app, tmp_path, monkeypatch):
@@ -64,22 +66,30 @@ def test_appearance_slow_poll_skips_reentering_active_theme_restyle(app, tmp_pat
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     controller = AppearanceCoordinator(settings, Preferences(), app)
     controller._timer.stop()
-    fake_window = _Win()
-    controller._windows.add(fake_window)
-    refreshes = 0
+    try:
+        fake_window = _Win()
+        controller._windows.add(fake_window)
+        refreshes = 0
 
-    def record_refresh(*args, **kwargs):
-        nonlocal refreshes
-        refreshes += 1
+        def record_refresh(*args, **kwargs):
+            nonlocal refreshes
+            refreshes += 1
 
-    monkeypatch.setattr(controller, "refresh", record_refresh)
-    controller._slow_poll()
-    assert refreshes == 0
+        monkeypatch.setattr(controller, "refresh", record_refresh)
+        controller._slow_poll()
+        assert refreshes == 0
 
-    fake_window._applying_theme = False
-    monkeypatch.setattr(theme, "is_restyle_active", lambda: True)
-    controller._slow_poll()
-    assert refreshes == 0
+        fake_window._applying_theme = False
+        monkeypatch.setattr(theme, "is_restyle_active", lambda: True)
+        controller._slow_poll()
+        assert refreshes == 0
+    finally:
+        controller._debounce.stop()
+        controller._timer.stop()
+        controller.setParent(None)
+        controller.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
 
 
 def test_bounded_markdown_preview_caps_large_docs_and_closes_open_fence():
@@ -150,6 +160,8 @@ def test_paginated_preview_rasterizes_pages_off_gui_thread(app, monkeypatch):
         viewer.shutdown()
         viewer.close()
         viewer.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
 
 
 def test_large_activity_panel_expands_in_batches_and_ensure_details_drains_all(app):
@@ -177,6 +189,8 @@ def test_large_activity_panel_expands_in_batches_and_ensure_details_drains_all(a
     assert activity._deferred_stream is None
     row.close()
     row.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 def test_chat_transcript_defers_offscreen_relayout_beyond_threshold(app):
@@ -204,6 +218,8 @@ def test_chat_transcript_defers_offscreen_relayout_beyond_threshold(app):
     assert transcript._laid_out_width == max(150, transcript.viewport().width())
     transcript.close()
     transcript.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 def test_session_cache_write_skips_hardware_fsync(tmp_path, monkeypatch):

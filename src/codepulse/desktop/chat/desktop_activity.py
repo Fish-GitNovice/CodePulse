@@ -5,9 +5,9 @@ import math
 import time
 from contextlib import nullcontext
 
-from PySide6.QtCore import QPoint, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (
-    QTextBlockFormat, QTextCharFormat,
+    QColor, QPainter, QPen, QTextBlockFormat, QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -22,7 +22,7 @@ from codepulse.failure_visibility import (
     recovered_tool_failures,
     resolved_nonzero_run_retries,
 )
-from codepulse.desktop.desktop_tools import quiet_tool_activity, tool_display
+from codepulse.desktop.desktop_tools import quiet_tool_activity, shorten_display_path, tool_display, tool_row_summary
 from codepulse.desktop.chat.desktop_stream import regular_process_text
 from codepulse.desktop.chat.desktop_stream_widgets import PhaseBar, span_text
 from codepulse.desktop.theme import desktop_theme as theme
@@ -106,6 +106,7 @@ class ReadGroupRow(QFrame):
         self.dot = ToolGlyph(self)
         layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.toggle = RowTitle(self)
+        self.toggle.setProperty('persistentDisclosure', True)
         self.toggle.setCheckable(True)
         self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle.toggled.connect(self._on_toggled)
@@ -137,10 +138,11 @@ class ReadGroupRow(QFrame):
         self._render_title()
 
     def _on_toggled(self, checked):
-        self._render_title()
-        for record in self._records:
-            record.set_grouped(True, revealed=checked)
-        self.changed.emit()
+        with ui.disclosure_batch(self, anchor=self.toggle, expanding=bool(checked)):
+            self._render_title()
+            for record in self._records:
+                record.set_grouped(True, revealed=checked)
+            self.changed.emit()
 
     def _render_title(self):
         records = self._records
@@ -167,6 +169,220 @@ class ReadGroupRow(QFrame):
         self.toggle.set_row_state(verb, summary, self.toggle.isChecked(), hover_path=hover_path)
         self.toggle.setAccessibleName(f'{verb} · {summary}')
         self.toggle.setAccessibleDescription('收起分段读取' if self.toggle.isChecked() else '展开分段读取')
+
+
+_EXPLORE_TOOLS = frozenset({'read', 'search', 'find', 'web_search', 'web_fetch'})
+
+
+class ExploreGroupRow(QFrame):
+    """Codex 风格的「已探索」折叠行：将连续多次只读探索归纳为一句摘要。"""
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._records = []
+        self._frozen = False
+        self.setObjectName('streamToolRow')
+        theme.style_widget(self, 'QFrame#streamToolRow { border:0; background:transparent; }')
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.dot = ToolGlyph(self)
+        layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.toggle = RowTitle(self)
+        self.toggle.setProperty('persistentDisclosure', True)
+        self.toggle.setCheckable(True)
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle.toggled.connect(self._on_toggled)
+        layout.addWidget(self.toggle, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._sync_glyph_alignment()
+
+    def _sync_glyph_alignment(self):
+        toggle = getattr(self, 'toggle', None)
+        if toggle is None:
+            return
+        height = toggle.height()
+        self.dot.set_row_alignment(height, _row_optical_center_y(toggle.verb_font, height))
+
+    def is_expanded(self) -> bool:
+        return self.toggle.isChecked()
+
+    def set_records(self, records):
+        self._records = list(records)
+        self._render_title()
+
+    def freeze(self):
+        if self._frozen:
+            return
+        self._frozen = True
+        self._render_title()
+
+    def apply_layout(self):
+        self.toggle.refresh_typography()
+        self._render_title()
+
+    def _on_toggled(self, checked):
+        with ui.disclosure_batch(self, anchor=self.toggle, expanding=bool(checked)):
+            self._render_title()
+            for record in self._records:
+                record.set_grouped(True, revealed=checked)
+            self.changed.emit()
+
+    def _render_title(self):
+        records = self._records
+        if not records:
+            return
+        running_records = [r for r in records if r.state in {'requested', 'start'}]
+        any_running = bool(running_records)
+        all_requested = all(r.state == 'requested' for r in records)
+        verb = '准备探索' if all_requested else ('正在探索' if any_running else '已探索')
+        has_search = any(r.name in {'search', 'find', 'web_search'} for r in records)
+        self.dot.set_symbol('search' if has_search else 'file', 'activity_ink')
+        self.dot.set_pulsing(any_running and not self._frozen)
+
+        read_files = []
+        search_count = 0
+        find_count = 0
+        web_search_count = 0
+        web_fetch_count = 0
+        tip_lines = []
+        for rec in records:
+            if rec.name == 'read':
+                _, display_path, raw_path = format_read_summary(rec.arguments)
+                key = (raw_path or display_path or rec.tool_id).replace('\\', '/')
+                if key not in read_files:
+                    read_files.append(key)
+                if display_path:
+                    tip_lines.append(f'读取 {display_path}')
+            elif rec.name == 'search':
+                search_count += 1
+                s, _ = tool_row_summary(rec.name, rec.arguments)
+                tip_lines.append(f'搜索 {s}' if s else '搜索文件内容')
+            elif rec.name == 'find':
+                find_count += 1
+                s, _ = tool_row_summary(rec.name, rec.arguments)
+                tip_lines.append(f'查找 {s}' if s else '查找文件')
+            elif rec.name == 'web_search':
+                web_search_count += 1
+                s, _ = tool_row_summary(rec.name, rec.arguments)
+                tip_lines.append(f'检索 {s}' if s else '搜索网页')
+            elif rec.name == 'web_fetch':
+                web_fetch_count += 1
+                s, _ = tool_row_summary(rec.name, rec.arguments)
+                tip_lines.append(f'读取网页 {s}' if s else '读取网页')
+
+        parts = []
+        if read_files:
+            parts.append(f'{len(read_files)} 个文件')
+        if search_count:
+            parts.append(f'{search_count} 次搜索')
+        if find_count:
+            parts.append(f'{find_count} 次查找')
+        if web_search_count:
+            parts.append(f'{web_search_count} 次网页检索')
+        if web_fetch_count:
+            parts.append(f'{web_fetch_count} 个网页')
+        summary = '、'.join(parts) if parts else f'{len(records)} 项检查'
+
+        if any_running:
+            active = running_records[-1]
+            active_summary, _ = tool_row_summary(active.name, active.arguments)
+            if active.name == 'read':
+                _, display_path, _ = format_read_summary(active.arguments)
+                active_summary = display_path or active_summary
+            elif active.name in {'search', 'find'} and not active_summary:
+                raw_path = str(active.arguments.get('path') or '')
+                active_summary = shorten_display_path(raw_path, keep_parts=1)
+            if active_summary:
+                summary = f'{summary} · {active_summary}'
+
+        hover_tip = '\n'.join(tip_lines[:8])
+        if len(tip_lines) > 8:
+            hover_tip += f'\n… 共 {len(tip_lines)} 项'
+        self.toggle.set_row_state(verb, summary, self.toggle.isChecked(), hover_path=hover_tip)
+        self.toggle.setAccessibleName(f'{verb} · {summary}')
+        self.toggle.setAccessibleDescription('收起探索详情' if self.toggle.isChecked() else '展开探索详情')
+
+
+class ProcessTimelineCanvas(QWidget):
+    """Paints a quiet vertical timeline rail connecting consecutive process items."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._tools_layout = None
+
+    def set_tools_layout(self, layout):
+        self._tools_layout = layout
+
+    def _node_center_y(self, widget) -> float:
+        top = widget.mapTo(self, QPoint(0, 0)).y()
+        toggle = getattr(widget, 'toggle', None)
+        if toggle is not None and toggle.isVisible():
+            return float(top + toggle.y() + toggle.height() / 2.0)
+        return float(top + min(26, widget.height()) / 2.0)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        layout = self._tools_layout
+        if layout is None:
+            return
+        segments: list[list[tuple[float, float]]] = []
+        current: list[tuple[float, float]] = []
+        child_segments: list[list[tuple[float, float]]] = []
+        current_child: list[tuple[float, float]] = []
+
+        for idx in range(layout.count()):
+            item = layout.itemAt(idx)
+            widget = item.widget() if item is not None else None
+            if widget is None or widget.isHidden():
+                continue
+            is_node = isinstance(widget, (ToolRecord, ReadGroupRow, ExploreGroupRow, ActivityThought))
+            if not is_node:
+                if len(current) >= 2:
+                    segments.append(current)
+                current = []
+                if len(current_child) >= 2:
+                    child_segments.append(current_child)
+                current_child = []
+                continue
+            cy = self._node_center_y(widget)
+            if getattr(widget, '_grouped', False):
+                current_child.append((29.0, cy))
+                continue
+            if len(current_child) >= 2:
+                child_segments.append(current_child)
+            current_child = []
+            current.append((9.0, cy))
+
+        if len(current) >= 2:
+            segments.append(current)
+        if len(current_child) >= 2:
+            child_segments.append(current_child)
+        if not segments and not child_segments:
+            return
+
+        rail_color = QColor(theme.token_color('border'))
+        rail_color.setAlpha(110 if theme.is_dark() else 145)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(rail_color, 1.0)
+            painter.setPen(pen)
+            for seg in segments:
+                for (x, y1), (_, y2) in zip(seg, seg[1:]):
+                    top_y = y1 + 10.5
+                    bot_y = y2 - 10.5
+                    if bot_y - top_y >= 2.0:
+                        painter.drawLine(QPointF(x, top_y), QPointF(x, bot_y))
+            child_color = QColor(rail_color)
+            child_color.setAlpha(85 if theme.is_dark() else 115)
+            painter.setPen(QPen(child_color, 1.0))
+            for seg in child_segments:
+                for (x, y1), (_, y2) in zip(seg, seg[1:]):
+                    top_y = y1 + 9.5
+                    bot_y = y2 - 9.5
+                    if bot_y - top_y >= 2.0:
+                        painter.drawLine(QPointF(x, top_y), QPointF(x, bot_y))
 
 
 
@@ -205,9 +421,12 @@ class ActivityPanel(QWidget):
         # 工具事件不会重复计数。
         self._image_strip = None
         self._image_strip_tools = set()
-        # 「另有 N 项未成功 ›」：只读失败折成的一行，点开才是那几条原始记录。
+        # 「另有 N 项未成功 ›」：只读失败折成的一行，点开后紧贴在它正下方展开那几条记录。
         self._aggregate_row = None
+        self._aggregate_box = None
+        self._aggregate_layout = None
         self._read_groups = {}
+        self._explore_groups = {}
         self._deferred_stream = None
         self._thought_rows = {}
         self._active_thought = None
@@ -216,6 +435,7 @@ class ActivityPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 14)
         layout.setSpacing(7)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.elapsed_label = QLabel(self)
         self.elapsed_label.setObjectName('liveProcessingTime')
         self.elapsed_label.setFixedHeight(26)
@@ -246,12 +466,15 @@ class ActivityPanel(QWidget):
         self.activities_toggle.toggled.connect(self._toggle_activities)
         self.activities_toggle.hide()
         layout.addWidget(self.activities_toggle)
-        self.process_content = QWidget(self)
+        self.process_content = ProcessTimelineCanvas(self)
         process_layout = self._process_layout = QVBoxLayout(self.process_content)
         process_layout.setContentsMargins(0, 0, 0, 0)
         process_layout.setSpacing(7)
+        process_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.tools = QVBoxLayout()
-        self.tools.setSpacing(0)
+        self.tools.setSpacing(2)
+        self.tools.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.process_content.set_tools_layout(self.tools)
         # 过程组在正文之前，内部严格按发生顺序排列：思考块、工具行、封存叙述
         # 都进同一个 `tools` 布局，读到的是「想了什么 → 做了什么 → …」。
         # 不再有顶部「思考过程」总块——思考就长在它发生的位置上。
@@ -389,34 +612,33 @@ class ActivityPanel(QWidget):
                 if record._aggregated and not record._recovered_failure and not record._quiet_activity]
 
     def _refresh_aggregate_row(self):
-        """把这一轮折起来的只读失败收在过程区末尾，默认收起。"""
-        names = self._trial_failures()
+        """只读试探的普通失败不再在时间轴或末尾单列「另有 N 项未成功」，真正影响结果的问题由流式正文直接说明。"""
         records = self._aggregated_records()
-        if not records:
-            # 历史首屏的明细还没建：等展开过程区时再补这一行。
-            if self._aggregate_row is not None:
-                self._aggregate_row.hide()
-            return
-        if self._aggregate_row is None:
-            row = ActivityDisclosure(self.process_content)
-            row.setProperty('persistentDisclosure', True)
-            row.label_font = ui.ui_font(14, 400, tracking=0)
-            row.setFont(row.label_font)
-            row.toggled.connect(self._toggle_aggregated)
-            # 紧跟在工具组之后、验收记录之前。
-            self._process_layout.insertWidget(1, row)
-            self._aggregate_row = row
-        row = self._aggregate_row
-        row.setText(aggregated_phrase(names))
-        row.setVisible(True)
-        row.setAccessibleDescription(
-            '收起这几条记录' if row.isChecked() else '展开这几条未成功的记录')
+        record_set = set(records)
+        if self._aggregate_layout is not None:
+            for idx in range(self._aggregate_layout.count() - 1, -1, -1):
+                item = self._aggregate_layout.itemAt(idx)
+                widget = item.widget() if item is not None else None
+                if widget is not None and widget not in record_set:
+                    self._aggregate_layout.removeWidget(widget)
+                    if not getattr(widget, '_recovered_failure', False) and not getattr(widget, '_quiet_activity', False):
+                        self.tools.addWidget(widget)
+                    else:
+                        widget.hide()
+        for record in records:
+            record.set_revealed(False)
+        if self._aggregate_row is not None:
+            self._aggregate_row.hide()
+        if self._aggregate_box is not None:
+            self._aggregate_box.hide()
 
     def _toggle_aggregated(self, checked):
         records = self._aggregated_records()
         def change():
             for record in records:
                 record.set_revealed(checked)
+            if self._aggregate_box is not None:
+                self._aggregate_box.setVisible(bool(checked and records))
         self._change_disclosure(self._aggregate_row, change)
 
     def _reasoning_font(self):
@@ -445,13 +667,25 @@ class ActivityPanel(QWidget):
         self._history_expanded = expanded
         owner = getattr(self, '_stream_owner', None)
 
+        def expand_segment(panel, target):
+            show = bool(target and panel.has_own_details())
+            try:
+                if show:
+                    panel.ensure_history_details(batch_limit=self.HISTORY_EXPAND_BATCH)
+            except Exception:
+                panel._history_expanded = not panel.process_content.isHidden()
+                panel._sync_activities_expansion(panel._history_expanded)
+                raise
+            panel._history_expanded = bool(target)
+            panel._sync_activities_expansion(show)
+            panel.setVisible(show)
+
         def change():
-            self.setVisible(self.has_own_details() and expanded)
+            expand_segment(self, expanded)
             if owner is not None:
                 for seg in owner.turn_segments:
                     if seg.activity is not None:
-                        seg.activity._history_expanded = expanded
-                        seg.activity.setVisible(seg.activity.has_own_details() and expanded)
+                        expand_segment(seg.activity, expanded)
                         seg.activity._refresh_summary()
 
         self._change_disclosure(self.header, change)
@@ -477,8 +711,12 @@ class ActivityPanel(QWidget):
             except Exception:
                 self._sync_activities_expansion(not self.process_content.isHidden())
                 raise
+            if self._finished:
+                self._history_expanded = expanded
+                self.setVisible(self.has_own_details() and expanded)
             self._sync_activities_expansion(expanded)
-        self._change_disclosure(self.activities_toggle, change)
+        anchor = self.header if self.header.isVisible() else self
+        self._change_disclosure(anchor, change)
 
     def _change_disclosure(self, control, change):
         transcript = self.parentWidget()
@@ -489,7 +727,12 @@ class ActivityPanel(QWidget):
         # rather than let the ordinary bottom-follow timer hide its beginning.
         anchor = ((control, None, control.mapTo(transcript.viewport(), QPoint()).y())
                   if transcript is not None else None)
-        with transcript.relayout_batch(anchor=anchor) if transcript is not None else nullcontext():
+        owner = getattr(self, '_stream_owner', None)
+        changed_rows = None
+        if owner is not None:
+            head = owner.turn_head or owner
+            changed_rows = tuple(dict.fromkeys((owner, head, *head.turn_segments)))
+        with transcript.relayout_batch(anchor=anchor, changed=changed_rows) if transcript is not None else nullcontext():
             change()
             self._refresh_summary()
             # Lazy history creates nested layouts for the first time. Commit
@@ -497,6 +740,9 @@ class ActivityPanel(QWidget):
             # for programmatic/cache opens that bypass nextCheckState().
             self.tools.invalidate()
             self.tools.activate()
+            if self._aggregate_layout is not None:
+                self._aggregate_layout.invalidate()
+                self._aggregate_layout.activate()
             self._process_layout.invalidate()
             self._process_layout.activate()
             widget = self
@@ -528,8 +774,17 @@ class ActivityPanel(QWidget):
                 record._card.apply_theme()
         for group in self._read_groups.values():
             group.apply_layout()
+        for group in self._explore_groups.values():
+            group.apply_layout()
         for thought in self._thought_rows.values():
             thought.apply_layout()
+        if self._aggregate_row is not None:
+            label_size = max(12, self._reasoning_font().pixelSize() - 1)
+            self._aggregate_row.label_font = ui.ui_font(label_size, 500, tracking=0)
+            self._aggregate_row.setFont(self._aggregate_row.label_font)
+            self._aggregate_row.update()
+        if hasattr(self, 'process_content'):
+            self.process_content.update()
         if hasattr(self, 'activities_toggle'):
             self.activities_toggle.update()
 
@@ -642,7 +897,9 @@ class ActivityPanel(QWidget):
         self.activities_toggle.setText(text)
         self.activities_toggle.setAccessibleDescription(
             '收起活动列表' if self.activities_toggle.isChecked() else '展开活动列表')
-        self.activities_toggle.setVisible(self._finished and details)
+        # 顶部的「已完成，用时 …」已直接控制过程区展开/收起，不再在时间轴上方
+        # 叠一行「查找了文件，已读取文件，运行了命令等」二级开关。
+        self.activities_toggle.setVisible(False)
 
     def has_own_details(self, *, names=None):
         if names is None:
@@ -792,27 +1049,28 @@ class ActivityPanel(QWidget):
         return "\n\n".join(run["text"] for run in self._runs)
 
     def _expand_run(self, run):
-        browser = run["browser"]
-        browser.clear()
-        cursor = browser.textCursor()
-        font = self._reasoning_font()
-        style = QTextCharFormat()
-        style.setFont(font)
-        style.setForeground(theme.color(typography.INK))
-        block = QTextBlockFormat()
-        block.setLineHeight(
-            typography.chat_line_height(font.pixelSize()),
-            QTextBlockFormat.LineHeightTypes.MinimumHeight.value,
-        )
-        cursor.setBlockFormat(block)
-        cursor.insertText(run["text"], style)
-        regular_process_text(browser.document())
-        if run["button"] is not None:
-            run["button"].hide()
-        browser.show()
-        self._wrap_runs()
-        self._fit_run(run)
-        self.changed.emit()
+        with ui.disclosure_batch(self, anchor=run.get("button") or self):
+            browser = run["browser"]
+            browser.clear()
+            cursor = browser.textCursor()
+            font = self._reasoning_font()
+            style = QTextCharFormat()
+            style.setFont(font)
+            style.setForeground(theme.color(typography.INK))
+            block = QTextBlockFormat()
+            block.setLineHeight(
+                typography.chat_line_height(font.pixelSize()),
+                QTextBlockFormat.LineHeightTypes.MinimumHeight.value,
+            )
+            cursor.setBlockFormat(block)
+            cursor.insertText(run["text"], style)
+            regular_process_text(browser.document())
+            if run["button"] is not None:
+                run["button"].hide()
+            browser.show()
+            self._wrap_runs()
+            self._fit_run(run)
+            self.changed.emit()
 
     def _fit_run(self, run):
         browser = run["browser"]
@@ -1047,14 +1305,24 @@ class ActivityPanel(QWidget):
             return ''
         return raw_path.replace('\\', '/')
 
+    @staticmethod
+    def _is_explorable_record(record) -> bool:
+        if getattr(record, 'name', None) not in _EXPLORE_TOOLS:
+            return False
+        if record.failed or record.state not in {'requested', 'start', 'end'}:
+            return False
+        if record._quiet_activity or record._aggregated or record._recovered_failure:
+            return False
+        return True
+
     def _sync_read_groups(self):
-        """将同一文件的连续 2 次及以上成功/进行中读取收成一行可展开摘要。"""
+        """将同一文件的连续 2 次及以上成功/进行中读取收成一行，并将 3 次及以上连续只读探索收成「已探索」组。"""
         runs = []
         current = []
         current_key = ''
         for idx in range(self.tools.count()):
             widget = self.tools.itemAt(idx).widget()
-            if widget is None or isinstance(widget, ReadGroupRow):
+            if widget is None or isinstance(widget, (ReadGroupRow, ExploreGroupRow)):
                 continue
             if isinstance(widget, ToolRecord):
                 if widget._quiet_activity or widget._recovered_failure or (widget._aggregated and not widget.revealed):
@@ -1076,7 +1344,7 @@ class ActivityPanel(QWidget):
             runs.append(current)
 
         active_groups = {}
-        grouped_ids = set()
+        read_grouped_ids = set()
         for run in runs:
             head = run[0]
             group_id = head.tool_id
@@ -1101,7 +1369,7 @@ class ActivityPanel(QWidget):
             active_groups[group_id] = group
             expanded = group.is_expanded()
             for rec in run:
-                grouped_ids.add(rec.tool_id)
+                read_grouped_ids.add(rec.tool_id)
                 rec.set_grouped(True, revealed=expanded)
 
         for obsolete in self._read_groups.values():
@@ -1110,9 +1378,77 @@ class ActivityPanel(QWidget):
             obsolete.deleteLater()
         self._read_groups = active_groups
 
+        # 第二层：Codex 风格「已探索」折叠组（连续 3 次及以上未进入同文件读取组的只读探索）。
+        explore_runs = []
+        explore_current = []
+        for idx in range(self.tools.count()):
+            widget = self.tools.itemAt(idx).widget()
+            if widget is None or isinstance(widget, ExploreGroupRow):
+                continue
+            if isinstance(widget, ReadGroupRow):
+                if len(explore_current) >= 3:
+                    explore_runs.append(explore_current)
+                explore_current = []
+                continue
+            if isinstance(widget, ToolRecord):
+                if widget.tool_id in read_grouped_ids:
+                    continue
+                if widget._quiet_activity or widget._recovered_failure or (widget._aggregated and not widget.revealed):
+                    continue
+                if self._is_explorable_record(widget):
+                    explore_current.append(widget)
+                    continue
+                if len(explore_current) >= 3:
+                    explore_runs.append(explore_current)
+                explore_current = []
+            else:
+                if len(explore_current) >= 3:
+                    explore_runs.append(explore_current)
+                explore_current = []
+        if len(explore_current) >= 3:
+            explore_runs.append(explore_current)
+
+        active_explore = {}
+        explore_grouped_ids = set()
+        for run in explore_runs:
+            head = run[0]
+            group_id = head.tool_id
+            group = self._explore_groups.pop(group_id, None)
+            if group is None:
+                group = ExploreGroupRow(self.process_content)
+                group.changed.connect(self.changed)
+            head_index = self.tools.indexOf(head)
+            current_index = self.tools.indexOf(group)
+            if current_index != head_index - 1:
+                if current_index >= 0:
+                    self.tools.removeWidget(group)
+                    head_index = self.tools.indexOf(head)
+                self.tools.insertWidget(max(0, head_index), group)
+            group.set_records(run)
+            if any(rec.user_toggled and rec.toggle.isChecked() for rec in run) and not group.is_expanded():
+                with QSignalBlocker(group.toggle):
+                    group.toggle.setChecked(True)
+                group.toggle.opened = True
+                group._render_title()
+            group.show()
+            active_explore[group_id] = group
+            expanded = group.is_expanded()
+            for rec in run:
+                explore_grouped_ids.add(rec.tool_id)
+                rec.set_grouped(True, revealed=expanded)
+
+        for obsolete in self._explore_groups.values():
+            self.tools.removeWidget(obsolete)
+            obsolete.hide()
+            obsolete.deleteLater()
+        self._explore_groups = active_explore
+
+        grouped_ids = read_grouped_ids | explore_grouped_ids
         for record in self._records.values():
             if record.tool_id not in grouped_ids:
                 record.set_grouped(False)
+        if hasattr(self, 'process_content'):
+            self.process_content.update()
 
     def _observe_image_views(self, event, record):
         """图片查看类工具完成 → 并入「已查看 N 张图像」折叠条。
@@ -1297,6 +1633,8 @@ class ActivityPanel(QWidget):
         for record in self._records.values():
             record.freeze()
         for group in self._read_groups.values():
+            group.freeze()
+        for group in self._explore_groups.values():
             group.freeze()
         for thought in self._thought_rows.values():
             thought.set_completed()

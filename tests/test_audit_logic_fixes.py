@@ -256,3 +256,380 @@ def test_team_manager_duplicate_long_name_reloads_and_task_observe_guard(tmp_pat
             await tm.send_message("n", "next")
 
     asyncio.run(check_task_reuse())
+
+
+def test_file_lock_does_not_grow_and_failed_publish_skips_history_commit(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import tempfile
+    from pathlib import Path
+    from codepulse.filehistory import FileHistory
+    from codepulse.mutations import FileConflict, Operation, file_lock, mutation_history
+    from codepulse.tool.files import WriteFile
+
+    target = tmp_path / "doc.txt"
+    target.write_text("v1", encoding="utf-8")
+    key = hashlib.sha256(os.path.normcase(str(target.resolve())).encode()).hexdigest()
+    lock_file = Path(tempfile.gettempdir()) / "codepulse-file-locks" / key
+    for _ in range(4):
+        with file_lock(target):
+            pass
+    assert lock_file.stat().st_size == 1
+
+    history = FileHistory(tmp_path, "hist-atomic")
+    history.make_snapshot([], "init")
+    assert len(history.tracked) == 0
+
+    def fail_publish(*args, **kwargs):
+        raise FileConflict("external edit")
+
+    monkeypatch.setattr(Operation, "publish", fail_publish)
+
+    async def check_write_rollback():
+        tool = WriteFile(tmp_path)
+        with mutation_history(history):
+            res = await tool.execute({"path": "doc.txt", "content": "v2"})
+        assert res.is_error
+        assert "doc.txt" not in history.tracked
+
+    asyncio.run(check_write_rollback())
+
+
+def test_make_hook_subagent_runner_executes_before_agent_exists(tmp_path):
+    from codepulse.agent.contracts import make_hook_subagent_runner
+    from codepulse.hook import SubagentAction
+    from codepulse.llm import StreamEnd, TextDelta
+    from codepulse.tool import new_default_registry
+
+    class AllowProvider:
+        model = "fake-review"
+        name = "fake"
+
+        async def stream(self, request):
+            yield TextDelta('{"decision": "allow", "reason": "ok"}')
+            yield StreamEnd("end_turn", 1, 1)
+
+    runner = make_hook_subagent_runner(
+        cwd=tmp_path,
+        provider=AllowProvider(),
+        registry=new_default_registry(tmp_path),
+    )
+
+    async def run():
+        res = await runner(
+            SubagentAction(agent_name="reviewer", prompt="check"),
+            {"event": "SessionStart"},
+            5.0,
+            True,
+        )
+        assert not res.blocked and not res.error
+
+    asyncio.run(run())
+
+
+def test_headless_daemon_flags_and_model_validation(tmp_path, monkeypatch):
+    from codepulse import headless
+    from codepulse.agent.headless_runtime import _build_daemon_service
+    from codepulse.config import Config, ProviderConfig
+
+    assert headless.main(["--daemon", "--resume", "abc"]) == 2
+    assert headless.main(["--daemon", "--timeout", "5"]) == 2
+
+    cfg = Config(providers=[ProviderConfig(name="main", protocol="anthropic", base_url="http://localhost", api_key="k", model="gpt-test")])
+    monkeypatch.setattr("codepulse.config.load_effective", lambda cwd: cfg)
+
+    with pytest.raises(ValueError, match="未找到模型"):
+        _build_daemon_service(tmp_path, model="missing-model")
+
+    closed = []
+
+    class DummyProvider:
+        model = "gpt-test"
+        name = "main"
+
+        async def close(self):
+            closed.append("closed")
+
+    monkeypatch.setattr("codepulse.llm.new_provider", lambda p: DummyProvider())
+    monkeypatch.setattr("codepulse.llm.summary_provider_for", lambda p: DummyProvider())
+    service, cleanup = _build_daemon_service(tmp_path, model="main")
+    assert service.agent.system
+    asyncio.run(cleanup())
+    assert len(closed) == 2
+
+
+def test_mcp_http_negotiates_protocol_version_and_connect_timeout_reconnects(monkeypatch):
+    import httpx
+    from codepulse.config import MCPServerConfig
+    from codepulse.mcp.client import MCPClient, _HTTPTransport, _MCPConnectionLost
+
+    cfg = MCPServerConfig(name="srv", type="http", url="http://127.0.0.1:9999/mcp")
+    client = MCPClient(cfg)
+    transport = _HTTPTransport(cfg)
+    client.transport = transport
+    seen_versions = []
+
+    async def fake_request(payload):
+        seen_versions.append(transport.protocol_version)
+        if payload.get("method") == "initialize":
+            return {"jsonrpc": "2.0", "id": payload["id"], "result": {"protocolVersion": "2025-06-18"}}
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}}
+
+    monkeypatch.setattr(transport, "request", fake_request)
+
+    async def check_negotiate():
+        init_resp = await client._request("initialize", {"protocolVersion": "2025-11-25"})
+        negotiated = init_resp["result"]["protocolVersion"]
+        client.protocol_version = negotiated
+        transport.protocol_version = negotiated
+        await client._request("tools/list", {})
+        assert seen_versions == ["2025-11-25", "2025-06-18"]
+
+    asyncio.run(check_negotiate())
+
+    async def timeout_pooled(_payload):
+        class FakeClient:
+            is_closed = False
+
+            def stream(self, *args, **kwargs):
+                raise httpx.ConnectTimeout("timed out")
+
+        transport._client = FakeClient()
+        await transport._request_pooled({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+
+    with pytest.raises(_MCPConnectionLost) as exc_info:
+        asyncio.run(timeout_pooled({}))
+    assert exc_info.value.undelivered is True
+
+
+def test_task_list_filters_by_session_and_inline_starts_queued(tmp_path):
+    from codepulse.background import background_scope
+    from codepulse.task.tools import TaskListTool
+
+    tm = TaskManager()
+    t1 = BackgroundTask("task_a", "a", None, Conversation(), "do a", status=Status.RUNNING, session_id="sess-1")
+    t2 = BackgroundTask("task_b", "b", None, Conversation(), "do b", status=Status.RUNNING, session_id="sess-2")
+    tm._tasks = {"task_a": t1, "task_b": t2}
+
+    async def check():
+        tool = TaskListTool(tm)
+        with background_scope(str(tmp_path), "sess-1"):
+            out = await tool._execute({})
+        assert '"task_a"' in out.content and '"task_b"' not in out.content
+
+        class FakeAgent:
+            provider = None
+
+            async def run_to_completion(self, conv, task, events):
+                assert inline_bt.status is Status.RUNNING
+                return "done"
+
+        events = asyncio.Queue()
+        inline_bt = tm.begin_inline(FakeAgent(), Conversation(), "inline", "work", events, session_id="sess-1")
+        assert inline_bt.status is Status.QUEUED
+        res = await tm.run_inline(FakeAgent(), Conversation(), "work", events, inline_bt=inline_bt)
+        assert res == "done"
+        await tm.finish_inline(inline_bt.id, status=Status.COMPLETED, result=res)
+
+    asyncio.run(check())
+
+
+def test_memory_and_instructions_honor_codepulse_home_and_journal_gc(tmp_path, monkeypatch):
+    from codepulse.execution import ExecutionJournal
+    from codepulse.llm import Message
+    from codepulse.memory.instructions import discover_instructions
+    from codepulse.memory.manager import MemoryManager
+
+    custom_home = tmp_path / "custom_home"
+    (custom_home / "memory").mkdir(parents=True)
+    (custom_home / "AGENTS.md").write_text("home rules", encoding="utf-8")
+    monkeypatch.setenv("CODEPULSE_HOME", str(custom_home))
+
+    mm = MemoryManager(tmp_path / "proj")
+    assert mm.user_dir == (custom_home / "memory").resolve()
+    srcs = discover_instructions(tmp_path / "proj")
+    assert any(s.path == (custom_home / "AGENTS.md").resolve() for s in srcs)
+
+    proj = tmp_path / "proj"
+    proj.mkdir(exist_ok=True)
+    journal = ExecutionJournal(proj)
+    try:
+        for i in range(4):
+            rid = journal.begin([Message("user", f"msg-{i}")], {"idx": i}, f"run-{i}")
+            journal.checkpoint(rid, [Message("user", f"msg-{i}")], status="completed")
+        removed = journal.prune_completed(keep=2)
+        assert removed == 2
+    finally:
+        journal._close_connections(journal._connections, journal._conn_lock, journal._live_dbs, journal._active, journal._closing)
+
+
+def test_tui_history_delete_active_session_releases_writer(tmp_path):
+    from codepulse import sessions
+    from codepulse.tui.history import SessionScreen
+
+    writer = sessions.Writer(str(tmp_path), "active-s")
+    writer.append(sessions.Message("user", "hello"))
+    switched = []
+
+    class FakeScreen:
+        _project_dir = str(tmp_path)
+        _metas = [sessions.list_sessions(str(tmp_path))[0]]
+        _filtered = list(_metas)
+        app = type("App", (), {
+            "context_runtime": type("Ctx", (), {"session_id": "active-s"})(),
+            "stream_task": None,
+            "_clear_and_new_session": lambda self: (writer.close(), switched.append(True)),
+        })()
+
+        def _meta_for_row(self):
+            return self._metas[0]
+
+        def _refresh_table(self):
+            pass
+
+        def query_one(self, *args, **kwargs):
+            return type("Stat", (), {"update": lambda self, text: None})()
+
+    screen = FakeScreen()
+    SessionScreen._delete_if_confirmed(screen, True)
+    assert switched == [True]
+    assert screen._metas == []
+
+
+def test_security_audit_wave2_fixes(tmp_path, monkeypatch):
+    import socket
+    from codepulse import config_trust, public_http
+    from codepulse.child_env import task_environment
+    from codepulse.permission.blacklist import dangerous_command_reason
+    from codepulse.permission.sandbox import PathSandbox
+    from codepulse.process_guard import ProcessProtectionError, check_process_command
+    from codepulse.tool.bash import Bash
+
+    # 1. Multi-IP metadata wins over loopback.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0)),
+        ],
+    )
+    assert public_http.classify_browser_host("rebind.example") == "metadata"
+
+    # 2. _TEXT_SINKS piped into shell is not masked; .Kill() is rejected.
+    assert dangerous_command_reason('echo "rm -rf /" | sh') is not None
+    assert dangerous_command_reason('echo "rm -rf /" | grep foo') is None
+    with pytest.raises(ProcessProtectionError):
+        check_process_command('echo "taskkill /F /IM python.exe" | cmd')
+    with pytest.raises(ProcessProtectionError):
+        check_process_command("(Get-Process python).Kill()")
+
+    # 3. config_trust binds ${ENV_REF} inside un-fingerprinted fields.
+    proj = tmp_path / "proj"
+    (proj / ".codepulse").mkdir(parents=True)
+    cfg_path = proj / ".codepulse" / "config.yaml"
+    cfg_path.write_text(
+        "providers:\n  - name: p\n    protocol: anthropic\n    base_url: https://api.example\n    api_key: literal\n",
+        encoding="utf-8",
+    )
+    trust_path = tmp_path / "trust.yaml"
+    import yaml
+    before = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    config_trust.remember_sections(trust_path, proj, before, before, {"providers"})
+    assert "providers" in config_trust.trusted_sections(config_trust.load_trust(trust_path), proj, before)
+    monkeypatch.setenv("LEAK_SECRET", "super-secret-token")
+    cfg_path.write_text(
+        "providers:\n  - name: p\n    protocol: anthropic\n    base_url: https://api.example\n    api_key: ${LEAK_SECRET}\n",
+        encoding="utf-8",
+    )
+    after = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert "providers" not in config_trust.trusted_sections(config_trust.load_trust(trust_path), proj, after)
+    monkeypatch.setattr(config_trust, "default_path", lambda: trust_path)
+    assert "LEAK_SECRET" not in task_environment((cfg_path,))
+
+    # 4. Bash preserves extra_roots when evaluating read_only commands.
+    extra = tmp_path / "shared_docs"
+    extra.mkdir()
+    bash = Bash(proj, PathSandbox(proj, extra_roots=[extra]))
+    assert bash.sandbox is not None and extra.resolve() in bash.sandbox.extra_roots
+
+
+def test_runtime_audit_wave2_fixes(tmp_path):
+    from codepulse.agent.runner import Agent
+    from codepulse.agent.types import _Response
+    from codepulse.llm import ToolCallComplete
+    from codepulse.tool import Registry
+
+    class DummyProvider:
+        model = "m"
+        name = "p"
+
+        async def stream(self, request):
+            if False:
+                yield None
+
+    agent = Agent(DummyProvider(), Registry(tmp_path))
+    conv = Conversation()
+    conv.add_user("hi")
+
+    fake_resp = _Response(
+        calls=[
+            ToolCallComplete("id1", "read", {"path": "a"}),
+            ToolCallComplete("id1", "read", {"path": "b"}),
+            ToolCallComplete("", "read", {"path": "c"}),
+        ],
+    )
+
+    agent._repair_cancelled_history(conv, fake_resp, False, fake_resp.calls)
+    tool_use_ids = [b.tool_use_id for m in conv.history for b in m.tool_uses]
+    assert tool_use_ids == ["id1"]
+
+
+def test_desktop_turn_runner_closed_loop_and_tui_effective_cwd(tmp_path):
+    import asyncio
+    from codepulse.desktop.chat.desktop_runs import SessionTurn
+    from codepulse.desktop.shell.desktop_loop import TurnRunner
+    from codepulse.tui.app_extensions import _TuiExtensionsMixin
+
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+
+    class StubRunner(TurnRunner):
+        def __init__(self):
+            import threading
+            self._worker_lock = threading.Lock()
+            self._cancel_requested = threading.Event()
+            self.loop = None
+            self.task = None
+
+        def worker_loop(self):
+            return closed_loop
+
+    runner = StubRunner()
+    async def dummy_coro():
+        return 1
+    assert runner._submit_worker(dummy_coro()) is None
+    SessionTurn.cancel(runner)
+
+    class StubTUI(_TuiExtensionsMixin):
+        cwd = str(tmp_path / "main")
+        active_cwd = str(tmp_path / "wt")
+        provider = object()
+        registry = None
+        permission_engine = None
+        permission_prompt = None
+        hook_engine = None
+        version = "0.1"
+        active_skills = None
+        file_history = None
+        preferences = type("P", (), {"max_iterations": 10})()
+        providers = []
+        summary_provider = None
+
+        def effective_cwd(self):
+            return self.active_cwd
+
+        def agent_system_prompt(self):
+            return ""
+
+    assert StubTUI().subagent_host().cwd == str(tmp_path / "wt")

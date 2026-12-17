@@ -113,11 +113,16 @@ async def has_worktree_changes(wt_path: str | Path, base_commit: str) -> bool:
         )
     except RuntimeError:
         return True
-    # Ignore only untracked generated logs. Tracked files in those directories
-    # still belong to the user and must prevent destructive auto-cleanup.
-    if any(entry and not (entry.startswith("?? .codepulse/sessions/") or
-                          re.fullmatch(r'\?\? \.codepulse/metrics/turns/[0-9a-f]{64}\.json', entry))
-           for entry in status.split('\0')):
+    # Ignore only untracked generated logs and runtime execution state. Tracked files
+    # in those directories still belong to the user and prevent destructive cleanup.
+    if any(entry and not (
+        entry.startswith("?? .codepulse/sessions/")
+        or entry.startswith("?? .codepulse/execution-history/")
+        or entry.startswith("?? .codepulse/executions.sqlite3")
+        or entry == "?? .codepulse/journal.gc.lock"
+        or re.fullmatch(r'\?\? \.codepulse/[0-9a-f]{32}\.execution\.lock', entry)
+        or re.fullmatch(r'\?\? \.codepulse/metrics/turns/[0-9a-f]{64}\.json', entry)
+    ) for entry in status.split('\0')):
         return True
     try:
         return int(ahead.strip() or "0") > 0

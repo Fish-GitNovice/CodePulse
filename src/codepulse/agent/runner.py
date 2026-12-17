@@ -22,7 +22,7 @@ from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 
 from ..conversation import Conversation
 from ..compact import ContextManager, SessionRuntime, new_session_runtime
@@ -75,7 +75,6 @@ from .spec_check import audit as audit_spec, checklist_reminder, extract_turn_co
 from ..skills import ActiveSkills
 from .steering import SteeringInbox, SteerResult, wrap_steering_content
 from ..request_trace import TurnTrace
-from ..runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
 
 from .types import (
     CANCELLED_NOTICE,
@@ -141,6 +140,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
         self._mcp_warm_tasks: set[asyncio.Task[None]] = set()
         self._base_request_overhead = 0
+        self._current_messages_tokens = 0
         self._repair_guard = RepairGuard('', str(cwd or registry.cwd))
         self._input_failures: dict[str, str] = {}
         self._untrusted_directive_seen = False
@@ -188,12 +188,17 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self.turn_id = ''
         self._trace_iteration: int = 0
         self.execution_journal: ExecutionJournal | None = None
+        self._owns_execution_journal: bool = False
+        self._owns_provider: bool = False
         from .context import current_caller
         caller = current_caller()
         if caller is not None and getattr(caller[0], 'execution_journal', None) is not None:
             from ..execution import ExecutionJournal
-            self.execution_journal = (caller[0].execution_journal if self.cwd == caller[0].cwd
-                                      else ExecutionJournal(self.cwd))
+            if self.cwd == caller[0].cwd:
+                self.execution_journal = caller[0].execution_journal
+            else:
+                self.execution_journal = ExecutionJournal(self.cwd)
+                self._owns_execution_journal = True
         self.execution_id = ''
         self.resume_execution_id = ''
         self.completion_report: dict[str, object] = {}
@@ -404,69 +409,19 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         blocking: bool,
     ) -> ExecutionResult:
         """Execute a bounded, read-only review subagent for a ``subagent`` hook rule."""
-        from ..conversation import Conversation
-        from ..secret_guard import redact
-        from ..subagent import load_catalog
-
-        if self.is_subagent:
-            return ExecutionResult(error="nested subagent hook is disallowed")
-
-        role_prompt = (
-            "你是一个只读安全与规范审查子 Agent。仅使用只读工具核查上下文，禁止任何修改。\n"
-            "最后必须输出一行 JSON 判定：{\"decision\": \"allow\" | \"block\", \"reason\": \"简明原因\"}。"
+        return await run_hook_subagent(
+            provider=self.provider,
+            registry=self.registry,
+            cwd=self.cwd,
+            action=action,
+            payload=payload,
+            timeout=timeout,
+            blocking=blocking,
+            system_prompt=self.system,
+            permission_engine=self.permission_engine,
+            summary_provider=self.context_manager.summary_provider,
+            is_subagent=self.is_subagent,
         )
-        try:
-            catalog = load_catalog(self.cwd)
-            definition = catalog.resolve(action.agent_name)
-            if definition is not None and definition.system_prompt:
-                role_prompt = f"{definition.system_prompt}\n\n{role_prompt}"
-        except Exception:
-            pass
-
-        try:
-            review_system = compose_role_prompt(self.system, role_prompt, source=f"hook:{action.agent_name}")
-        except ValueError:
-            review_system = self.system
-
-        read_only_tools = ["read", "find", "search", "read_image", "git_status", "git_diff", "git_log"]
-        user_dir = self.permission_engine.rules.user_dir if self.permission_engine is not None else None
-        sandbox = self.permission_engine.sandbox if self.permission_engine is not None else None
-        review_engine = PermissionEngine(
-            self.cwd,
-            mode="plan",
-            user_dir=user_dir,
-            sandbox=sandbox,
-            parent=self.permission_engine,
-        )
-        reviewer = Agent(
-            self.provider,
-            self.registry,
-            system_prompt=review_system,
-            options=AgentOptions(
-                cwd=self.cwd,
-                max_turns=4,
-                allowed_tools=read_only_tools,
-                dont_ask=True,
-                origin="definition",
-                tool_loading="full",
-            ),
-            runtime=AgentRuntime(
-                permission_engine=review_engine,
-                hook_engine=None,
-                summary_provider=self.context_manager.summary_provider,
-            ),
-        )
-        safe_payload, _ = redact(json.dumps(payload, ensure_ascii=False, sort_keys=True)[:12000])
-        review_task = (
-            f"审查要求（来自 Hook 角色 {action.agent_name}）：\n{action.prompt}\n\n"
-            f"事件负载：\n```json\n{safe_payload}\n```\n\n"
-            "请先用只读工具核实必要上下文，最后严格输出 JSON：{\"decision\": \"allow\" 或 \"block\", \"reason\": \"...\"}。"
-        )
-        reply = await asyncio.wait_for(
-            reviewer.run_to_completion(Conversation(), review_task),
-            timeout=max(0.1, float(timeout)),
-        )
-        return parse_subagent_decision(reply, blocking=blocking)
 
     async def _dispatch_hook(self, event: HookEvent, **extra: Any) -> DispatchResult:
         """派发一个生命周期事件；prompt 动作的文本进入下一轮 reminder 队列。
@@ -563,10 +518,29 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         """取消时补齐 assistant/tool-result 配对，避免下一轮请求失效。"""
         if response is not None and not saved:
             if response.calls:
+                valid_calls: list[ToolCallComplete] = []
+                seen_ids: set[str] = set()
+                for call in response.calls:
+                    if not call.tool_id or call.tool_id in seen_ids:
+                        continue
+                    seen_ids.add(call.tool_id)
+                    valid_calls.append(call)
+                if len(valid_calls) != len(response.calls):
+                    response = replace(response, calls=valid_calls)
+            if response.calls:
                 self._save(conv, response)
                 pending_calls = response.calls
             elif response.text:
                 conv.add_assistant(response.text, turn_status=status)
+        if pending_calls:
+            dedup_pending: list[ToolCallComplete] = []
+            seen_pending: set[str] = set()
+            for call in pending_calls:
+                if not call.tool_id or call.tool_id in seen_pending:
+                    continue
+                seen_pending.add(call.tool_id)
+                dedup_pending.append(call)
+            pending_calls = dedup_pending
         if pending_calls:
             if not conv.history or conv.history[-1].role == "assistant":
                 completed = completed or []
@@ -1104,3 +1078,134 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         if stop_reason == "no_progress":
             raise RuntimeError(NO_PROGRESS_NOTICE + ('\n' + text if text else ''))
         return text
+
+
+async def run_hook_subagent(
+    *,
+    provider: Any,
+    registry: Registry,
+    cwd: str | Path,
+    action: SubagentAction,
+    payload: dict[str, Any],
+    timeout: float,
+    blocking: bool,
+    system_prompt: str = "",
+    permission_engine: PermissionEngine | None = None,
+    summary_provider: Any = None,
+    is_subagent: bool = False,
+) -> ExecutionResult:
+    """Execute a bounded, read-only review subagent for a ``subagent`` hook rule."""
+    from ..conversation import Conversation
+    from ..secret_guard import redact
+    from ..subagent import load_catalog
+
+    if is_subagent:
+        return ExecutionResult(error="nested subagent hook is disallowed")
+    if provider is None:
+        return ExecutionResult(error="no provider configured for subagent hook")
+
+    cwd_str = str(cwd)
+    role_prompt = (
+        "你是一个只读安全与规范审查子 Agent。仅使用只读工具核查上下文，禁止任何修改。\n"
+        "最后必须输出一行 JSON 判定：{\"decision\": \"allow\" | \"block\", \"reason\": \"简明原因\"}。"
+    )
+    try:
+        catalog = load_catalog(cwd_str)
+        definition = catalog.resolve(action.agent_name)
+        if definition is not None and definition.system_prompt:
+            role_prompt = f"{definition.system_prompt}\n\n{role_prompt}"
+    except Exception:
+        pass
+
+    base_system = system_prompt or build_system_prompt()
+    try:
+        review_system = compose_role_prompt(base_system, role_prompt, source=f"hook:{action.agent_name}")
+    except ValueError:
+        review_system = base_system
+
+    read_only_tools = ["read", "find", "search", "read_image", "git_status", "git_diff", "git_log"]
+    user_dir = permission_engine.rules.user_dir if permission_engine is not None else None
+    sandbox = permission_engine.sandbox if permission_engine is not None else None
+    review_engine = PermissionEngine(
+        cwd_str,
+        mode="plan",
+        user_dir=user_dir,
+        sandbox=sandbox,
+        parent=permission_engine,
+    )
+    reviewer = Agent(
+        provider,
+        registry,
+        system_prompt=review_system,
+        options=AgentOptions(
+            cwd=cwd_str,
+            max_turns=4,
+            allowed_tools=read_only_tools,
+            dont_ask=True,
+            origin="definition",
+            tool_loading="full",
+        ),
+        runtime=AgentRuntime(
+            permission_engine=review_engine,
+            hook_engine=None,
+            summary_provider=summary_provider,
+        ),
+    )
+    safe_payload, _ = redact(json.dumps(payload, ensure_ascii=False, sort_keys=True)[:12000])
+    review_task = (
+        f"审查要求（来自 Hook 角色 {action.agent_name}）：\n{action.prompt}\n\n"
+        f"事件负载：\n```json\n{safe_payload}\n```\n\n"
+        "请先用只读工具核实必要上下文，最后严格输出 JSON：{\"decision\": \"allow\" 或 \"block\", \"reason\": \"...\"}。"
+    )
+    reply = await asyncio.wait_for(
+        reviewer.run_to_completion(Conversation(), review_task),
+        timeout=max(0.1, float(timeout)),
+    )
+    return parse_subagent_decision(reply, blocking=blocking)
+
+
+def make_hook_subagent_runner(
+    *,
+    cwd: str | Path | Callable[[], str | Path],
+    provider: Any = None,
+    registry: Registry | None = None,
+    system_prompt: str = "",
+    permission_engine: PermissionEngine | None = None,
+    summary_provider: Any = None,
+    provider_getter: Callable[[], Any] | None = None,
+    registry_getter: Callable[[], Registry | None] | None = None,
+    system_getter: Callable[[], str] | None = None,
+    permission_engine_getter: Callable[[], PermissionEngine | None] | None = None,
+    summary_provider_getter: Callable[[], Any] | None = None,
+) -> Callable[[SubagentAction, dict[str, Any], float, bool], Awaitable[ExecutionResult]]:
+    """Build a lazily-resolved subagent runner so Turn-1 hooks work before ``Agent(...)``."""
+
+    async def _runner(
+        action: SubagentAction,
+        payload: dict[str, Any],
+        timeout: float,
+        blocking: bool,
+    ) -> ExecutionResult:
+        resolved_cwd = cwd() if callable(cwd) else cwd
+        resolved_provider = provider_getter() if provider_getter is not None else provider
+        resolved_registry = registry_getter() if registry_getter is not None else registry
+        if resolved_registry is None:
+            from ..tool import new_default_registry
+            resolved_registry = new_default_registry(resolved_cwd)
+        resolved_system = system_getter() if system_getter is not None else system_prompt
+        resolved_perm = permission_engine_getter() if permission_engine_getter is not None else permission_engine
+        resolved_summary = summary_provider_getter() if summary_provider_getter is not None else summary_provider
+        return await run_hook_subagent(
+            provider=resolved_provider,
+            registry=resolved_registry,
+            cwd=resolved_cwd,
+            action=action,
+            payload=payload,
+            timeout=timeout,
+            blocking=blocking,
+            system_prompt=resolved_system,
+            permission_engine=resolved_perm,
+            summary_provider=resolved_summary,
+        )
+
+    return _runner

@@ -655,3 +655,56 @@ def test_mcp_persistent_cooldown_survives_restart_and_clears_on_force_success(co
 
     asyncio.run(check())
 
+
+def test_prewarm_mcp_catalog_warms_only_trusted_uncached_servers(configured_project):
+    from codepulse.desktop.settings.desktop_mcp import prewarm_mcp_catalog
+    from codepulse.mcp.trust import remember_trust, server_fingerprint
+
+    trust_path = configured_project / "mcp_trust.yaml"
+    catalog_path = configured_project / "mcp_catalog.json"
+
+    # Untrusted project server must never be launched by background prewarm.
+    assert prewarm_mcp_catalog(
+        configured_project,
+        trust_path=trust_path,
+        catalog_path=catalog_path,
+    ) == []
+
+    # After trusting the project server, background prewarm populates the catalog cache.
+    servers = load_mcp_servers(configured_project, user_config=configured_project / "absent_user.yaml")
+    assert len(servers) == 1
+    remember_trust(trust_path, str(configured_project.resolve()), servers[0].name, server_fingerprint(servers[0]))
+
+    bridge_before = DesktopMCP(
+        configured_project,
+        new_default_registry(configured_project),
+        lambda _: None,
+        lambda _: None,
+        trust_path=trust_path,
+        catalog_path=catalog_path,
+    )
+    assert bridge_before.needs_live_connect() is True
+
+    warmed = prewarm_mcp_catalog(
+        configured_project,
+        trust_path=trust_path,
+        catalog_path=catalog_path,
+    )
+    assert warmed == ["weather"]
+
+    # Once cached, DesktopMCP needs no live connect and a second prewarm is a no-op.
+    bridge_after = DesktopMCP(
+        configured_project,
+        new_default_registry(configured_project),
+        lambda _: None,
+        lambda _: None,
+        trust_path=trust_path,
+        catalog_path=catalog_path,
+    )
+    assert bridge_after.needs_live_connect() is False
+    assert prewarm_mcp_catalog(
+        configured_project,
+        trust_path=trust_path,
+        catalog_path=catalog_path,
+    ) == []
+

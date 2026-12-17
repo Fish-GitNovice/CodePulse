@@ -95,6 +95,29 @@ class ConnectionPool:
         if obsolete:
             await asyncio.gather(*(entry.resource.close() for entry in obsolete), return_exceptions=True)
 
+    async def evict(self, kind: str) -> int:
+        """Retire pooled resources of *kind* and close any idle ones immediately.
+
+        Active leases (``users > 0``) stay alive for the in-flight turn and are
+        closed automatically when :meth:`release` runs.
+        """
+        to_close: list[ResourceLease] = []
+        async with self._lock:
+            current = self._current.pop(kind, None)
+            if current is not None:
+                current.retired = True
+            for entry in self._entries:
+                if entry.kind == kind and not entry.closed:
+                    entry.retired = True
+                    if entry.users == 0:
+                        entry.closed = True
+                        to_close.append(entry)
+            if to_close:
+                self._entries = [entry for entry in self._entries if not entry.closed]
+        if to_close:
+            await asyncio.gather(*(entry.resource.close() for entry in to_close), return_exceptions=True)
+        return len(to_close)
+
     @staticmethod
     async def _close(entry: ResourceLease) -> None:
         if not entry.closed:

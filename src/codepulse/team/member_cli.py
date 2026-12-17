@@ -122,13 +122,11 @@ async def run(args):
                 pass
         for writer in runtime.writers.values():
             writer.close()
+        from ..runtime_services import close_provider
         for client_provider in (summary_provider, provider):
-            close = getattr(client_provider, "aclose", None) or getattr(client_provider, "close", None)
-            if close is not None:
+            if client_provider is not None:
                 try:
-                    result = close()
-                    if asyncio.iscoroutine(result):
-                        await result
+                    await close_provider(client_provider)
                 except Exception:
                     logging.getLogger(__name__).debug("关闭队员模型客户端失败", exc_info=True)
 

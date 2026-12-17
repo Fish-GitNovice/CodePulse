@@ -226,22 +226,22 @@ class CenteredSettingsPage(QScrollArea):
     All categories, including future additions, share this width rule.
     """
 
-    CONTENT_MAX_WIDTH = 640
-    EDGE_FADE_HEIGHT = 34
+    CONTENT_MAX_WIDTH = 580
+    EDGE_FADE_HEIGHT = 30
 
     def __init__(self, category, parent=None):
         super().__init__(parent)
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        # 始终保留一致的纵向滚动条槽位，避免在无滚动条页（如「个人资料」「模型」）
-        # 与有滚动条页（如「通用设置」「工具」）之间切换时视口宽度变化导致内容区左右跳动。
+        # 始终保留一致的纵向滚动条槽位，避免在无滚动条页与有滚动条页之间切换时
+        # 视口宽度变化导致内容区左右跳动。
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         canvas = QWidget()
         canvas.setObjectName("settingsScrollCanvas")
         self.canvas_layout = QVBoxLayout(canvas)
-        self.canvas_layout.setContentsMargins(40, 24, 40, 28)
-        self.canvas_layout.setSpacing(22)
+        self.canvas_layout.setContentsMargins(32, 12, 32, 24)
+        self.canvas_layout.setSpacing(18)
         self.intro_container = QWidget()
         self.intro_container.setObjectName("settingsIntroColumn")
         self.intro_layout = QVBoxLayout(self.intro_container)
@@ -255,6 +255,7 @@ class CenteredSettingsPage(QScrollArea):
         self.content_layout = QVBoxLayout(self.content)
         self.content_layout.setContentsMargins(0, 0, 0, 0)
         self.content_layout.setSpacing(16)
+        self.content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.canvas_layout.addWidget(self.content, 1, Qt.AlignmentFlag.AlignHCenter)
         self.setWidget(canvas)
         # 渐隐挂在 viewport 上（不是 canvas）：滚动移动的是 canvas，挂在它上面
@@ -278,8 +279,8 @@ class CenteredSettingsPage(QScrollArea):
 
     def _sync_width(self):
         available = self.viewport().width()
-        gutter = 20 if available < 560 else 40
-        self.canvas_layout.setContentsMargins(gutter, 24, gutter, 28)
+        gutter = 14 if available < 460 else (22 if available < 600 else 32)
+        self.canvas_layout.setContentsMargins(gutter, 12, gutter, 24)
         column_w = max(1, min(self.CONTENT_MAX_WIDTH, available - gutter * 2))
         self.intro_container.setFixedWidth(column_w)
         self.content.setFixedWidth(column_w)
@@ -322,22 +323,26 @@ class SettingRow(QFrame):
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(0, 11, 0, 11)
         self._root.setSpacing(10)
+        self._root.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self.row.setContentsMargins(0, 0, 0, 0)
         self.row.setSpacing(16)
         self._root.addLayout(self.row)
         self.copy = QWidget()
+        self.copy.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         copy = QVBoxLayout(self.copy)
         copy.setContentsMargins(0, 0, 0, 0)
         copy.setSpacing(3)
         self.title = QLabel(title)
         self.title.setFont(ui_font(14, 400))
         self.title.setWordWrap(True)
+        self.title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         copy.addWidget(self.title)
         if description:
             note = QLabel(description)
             note.setObjectName("settingDescription")
             note.setWordWrap(True)
+            note.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             note.setFont(ui_font(12, 400))
             copy.addWidget(note)
         self.copy.setMinimumWidth(0)
@@ -406,13 +411,29 @@ class SettingRow(QFrame):
             painter.fillRect(QRectF(0, self.height() - 1, self.width(), 1), QColor(_widget_palette()["soft"]))
 
     def _sync_stacked(self):
-        stacked = self.width() < max(510, self.control.minimumSizeHint().width() + 270)
+        # 只在剩余文字宽度真正不够放（< 180px）时才上下折行：
+        # 42px 开关或 120px 下拉框在中等窗口里完全放得下，不需要提前折成双行。
+        ctrl_hint = max(
+            self.control.minimumSizeHint().width(),
+            self.control.sizeHint().width(),
+            self.control.minimumWidth(),
+        )
+        stacked = self.width() > 0 and self.width() < ctrl_hint + ui_px(180)
         if stacked != self._stacked:
             self._stacked = stacked
             self.row.setDirection(QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight)
-            self.row.setSpacing(10 if stacked else 16)
+            self.row.setSpacing(8 if stacked else 16)
+            # 折成竖排时必须把 copy 的 stretch 归零，否则在 AlignTop 的 _root 里
+            # copy 会被压成和下方控件（如 42px 开关）一样窄导致文字被截成两三个字。
+            self.row.setStretch(0, 0 if stacked else 1)
             self.row.setAlignment(self.control, Qt.AlignmentFlag.AlignLeft if stacked else Qt.AlignmentFlag.AlignVCenter)
+            self.copy.updateGeometry()
+            self.row.invalidate()
+            self._root.invalidate()
             self.updateGeometry()
+            parent = self.parentWidget()
+            if parent is not None:
+                parent.updateGeometry()
 
     def _bump_parent_epoch(self):
         parent = self.parentWidget()
@@ -675,15 +696,19 @@ class _OptionCardButton(QPushButton):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(5)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(4)
+        self._card_layout = layout
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(8)
         if swatch:
-            top.addWidget(_ThemeMiniSwatch(swatch, self), 0, Qt.AlignmentFlag.AlignVCenter)
-        elif icon_name:
+            self._swatch_widget = _ThemeMiniSwatch(swatch, self)
+            top.addWidget(self._swatch_widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            self._swatch_widget = None
+        if not swatch and icon_name:
             from codepulse.desktop.workspace.desktop_workspace import icon as ws_icon
             icon_lbl = QLabel(self)
             icon_lbl.setFixedSize(ui_px(18), ui_px(18))
@@ -698,11 +723,11 @@ class _OptionCardButton(QPushButton):
 
         self.title_lbl = QLabel(title, self)
         self.title_lbl.setObjectName("settingsSectionLabel")
-        self.title_lbl.setFont(ui_font(14, 500))
-        self.title_lbl.setProperty("settingsWeight", True)
+        self.title_lbl.setFont(ui_font(13, 500))
+        self.title_lbl.setProperty("settingsWeight", 500)
         self.title_lbl.setProperty("preserveTypography", True)
         self.title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        theme.style_widget(self.title_lbl, "font-size:14px; font-weight:500; color:@ink; background:transparent;")
+        theme.style_widget(self.title_lbl, "font-size:13px; font-weight:500; color:@ink; background:transparent;")
         top.addWidget(self.title_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(top)
 
@@ -713,6 +738,15 @@ class _OptionCardButton(QPushButton):
         self.desc_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         theme.style_widget(self.desc_lbl, "font-size:12px; font-weight:400; color:@muted; background:transparent;")
         layout.addWidget(self.desc_lbl)
+        self.setMinimumWidth(0)
+
+    def set_compact(self, compact: bool):
+        pad_x = 8 if compact else 12
+        pad_y = 8 if compact else 10
+        self._card_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
+        self.desc_lbl.setVisible(not compact)
+        if self._swatch_widget is not None:
+            self._swatch_widget.setVisible(not compact)
 
     def paintEvent(self, event):
         p = _widget_palette()
@@ -795,3 +829,9 @@ class ModeCardGroup(QFrame):
             card.update()
         if emit:
             self.currentIndexChanged.emit(index)
+
+    def resizeEvent(self, event):
+        compact = self.width() > 0 and self.width() < ui_px(380)
+        for card in self._cards:
+            card.set_compact(compact)
+        super().resizeEvent(event)

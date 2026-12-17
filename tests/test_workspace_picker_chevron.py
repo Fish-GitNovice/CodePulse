@@ -339,3 +339,38 @@ def test_workspace_keyboard_navigation_skips_filtered_rows_and_scrolls(app):
     QTest.keyClick(popup.project_rows[10], Qt.Key.Key_Space)
     assert chosen == [10]
     picker.close()
+
+
+def test_workspace_search_up_arrow_targets_last_project_not_add_action(app):
+    picker = WorkspacePicker()
+    added = []
+    picker.open_menu(
+        [(1, "CodePulse"), (2, "RiskGuard"), (3, "lab-agent")],
+        1,
+        lambda _: None,
+        lambda: added.append(True),
+    )
+    popup = picker.popup
+    app.processEvents()
+    add_row = popup.rows[-1]
+    assert add_row.add is True
+
+    # Pressing Up from the search box must land on the last matching project row, not "添加空间…".
+    QTest.keyClick(popup.search, Qt.Key.Key_Up)
+    assert popup.project_rows[-1].hasFocus()
+    assert not add_row.hasFocus()
+
+    # Cycling Down from the last project wraps back to the first project, skipping "添加空间…".
+    QTest.keyClick(popup.project_rows[-1], Qt.Key.Key_Down)
+    assert popup.project_rows[0].hasFocus()
+    assert not add_row.hasFocus()
+
+    # Filtered list respects the same project-only cycle.
+    popup.search.setText("a")
+    visible_projects = [row for row in popup.project_rows if not row.isHidden()]
+    assert [row.text() for row in visible_projects] == ["RiskGuard", "lab-agent"]
+    QTest.keyClick(popup.search, Qt.Key.Key_Up)
+    assert visible_projects[-1].hasFocus()
+    assert not add_row.hasFocus()
+    assert added == []
+    picker.close()

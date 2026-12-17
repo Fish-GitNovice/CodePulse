@@ -189,12 +189,57 @@ class BrowserWorker:
                 return
             if target_kind == 'local':
                 frame = getattr(req, 'frame', None)
-                frame_url = frame.url if frame is not None else ''
-                frame_parsed = urlsplit(frame_url) if frame_url else None
-                if (frame_parsed and frame_parsed.scheme.lower() in {'http', 'https'}
-                        and _host_classification(frame_parsed.hostname or '') == 'public'):
-                    route.abort('accessdenied')
+                sources: list[str] = []
+                seen_frames: set[int] = set()
+                cur = frame
+                while cur is not None and id(cur) not in seen_frames:
+                    seen_frames.add(id(cur))
+                    cur_url = getattr(cur, 'url', '')
+                    if isinstance(cur_url, str) and cur_url:
+                        sources.append(cur_url)
+                    page_obj = getattr(cur, 'page', None)
+                    page_url = getattr(page_obj, 'url', '') if page_obj is not None else ''
+                    if isinstance(page_url, str) and page_url:
+                        sources.append(page_url)
+                    cur = getattr(cur, 'parent_frame', None)
+                headers = getattr(req, 'headers', None) or {}
+                for key in ('referer', 'origin'):
+                    val = headers.get(key)
+                    if isinstance(val, str) and val:
+                        sources.append(val)
+                for src_url in sources:
+                    frame_parsed = urlsplit(src_url) if src_url else None
+                    if (frame_parsed and frame_parsed.scheme.lower() in {'http', 'https'}
+                            and _host_classification(frame_parsed.hostname or '') == 'public'):
+                        route.abort('accessdenied')
+                        return
+            # 对公网文档/子帧/XHR/Fetch 请求校验 3xx 服务端重定向目标，防止通过
+            # `302 Location: http://169.254.169.254/...` 或 `http://127.0.0.1/...` 绕过 route 守卫。
+            resource_type = getattr(req, 'resource_type', '')
+            if (target_kind == 'public'
+                    and resource_type in {'document', 'sub_frame', 'xhr', 'fetch'}
+                    and callable(getattr(route, 'fetch', None))
+                    and callable(getattr(route, 'fulfill', None))):
+                try:
+                    resp = route.fetch(max_redirects=0)
+                except Exception:
+                    route.abort('failed')
                     return
+                if 300 <= getattr(resp, 'status', 0) < 400:
+                    resp_headers = getattr(resp, 'headers', None) or {}
+                    loc = resp_headers.get('location') or resp_headers.get('Location') or ''
+                    if loc:
+                        from urllib.parse import urljoin
+                        dest = urlsplit(urljoin(req.url, loc))
+                        dest_scheme = dest.scheme.lower()
+                        if dest_scheme not in {'http', 'https'}:
+                            route.abort('accessdenied')
+                            return
+                        if _host_classification(dest.hostname or '') in {'metadata', 'local'}:
+                            route.abort('accessdenied')
+                            return
+                route.fulfill(response=resp)
+                return
             route.continue_()
 
         if callable(getattr(context, 'route', None)):

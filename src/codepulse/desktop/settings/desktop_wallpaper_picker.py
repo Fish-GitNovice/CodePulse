@@ -37,17 +37,23 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
     strip.setObjectName("wallpaperActions")
     strip_row = QHBoxLayout(strip)
     strip_row.setContentsMargins(0, 0, 0, 0)
-    strip_row.setSpacing(8)
-    name_label = _text_label(_current_name(window, state["selection"]), muted=True, size=13)
+    strip_row.setSpacing(6)
+    name_label = _text_label(_current_name(window, state["selection"]), muted=True, size=12)
     name_label.setObjectName("wallpaperCurrentName")
+    name_label.setVisible(False)
     strip_row.addWidget(name_label)
-    strip_row.addStretch(1)
 
     def refresh():
         has_image = bool(state["selection"])
-        name_label.setText(_current_name(window, state["selection"]))
+        current_name = _current_name(window, state["selection"])
+        name_label.setText(current_name)
+        desc = wallpaper_row.findChild(QLabel, "settingDescription")
+        if desc is not None:
+            desc.setText(f"当前：{current_name}" if has_image else "窗口底层壁纸，随玻璃透明度透出")
         adjust.setEnabled(has_image)
         clear.setEnabled(has_image)
+        adjust.setVisible(has_image)
+        clear.setVisible(has_image)
         if restore is not None:
             restore.setEnabled(has_image or window.preferences.wallpaper_effects_enabled)
         if transparent is not None:
@@ -113,12 +119,12 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
     def clear():
         apply("")
 
-    strip_row.addWidget(button("选择图片", choose, "settingsWallpaperPick", width=ui_px(92)))
-    adjust = button("调整", adjust, "settingsWallpaperAdjust", width=ui_px(64))
-    clear = button("移除", clear, "settingsWallpaperClear", width=ui_px(64))
+    strip_row.addWidget(button("选择图片", choose, "settingsWallpaperPick", width=ui_px(78)))
+    adjust = button("调整", adjust, "settingsWallpaperAdjust", width=ui_px(54))
+    clear = button("移除", clear, "settingsWallpaperClear", width=ui_px(54))
     for control in (adjust, clear):
         strip_row.addWidget(control)
-    option(parent, "当前壁纸", strip, "作为窗口底层壁纸，随面板透明度柔和透出")
+    wallpaper_row = option(parent, "当前壁纸", strip, "窗口底层壁纸，随玻璃透明度透出")
 
     restore = None
     if disable_wallpaper is not None:

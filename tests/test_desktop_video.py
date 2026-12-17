@@ -12,7 +12,6 @@ from PySide6.QtTest import QTest
 import yaml
 import pytest
 
-from codepulse.desktop.settings import desktop_comfyui
 from codepulse.media.comfyui_video import load_video_config
 from codepulse.desktop.workspace.desktop_artifacts import artifact_path, history_artifacts
 from codepulse.desktop.workspace.desktop_workspace_data import read_preview
@@ -36,101 +35,118 @@ def prepare_video(page, video_settings):
     return card
 
 
-def test_video_settings_save_enable_tool_reopen_without_changing_image(window, tmp_path, video_settings):
+def test_video_settings_save_enable_tool_reopen_without_changing_image(window, tmp_path, video_settings, monkeypatch):
+    import codepulse.desktop.settings.desktop_settings_web as dsw
+    from codepulse.config import project_config_path
+
     window._apply_settings(replace(window.preferences, enabled_tools=("read", "write")))
-    dialog, page = open_models_page(window)
-    before = read_mapping(page.config_path())
-    card = prepare_video(page, video_settings)
-    assert card.configuration()["comfyui"]["timeout"] == 2400 and card.backend.isHidden()
-    assert card.save(), card.status.text()
-    saved = load_video_config(page.config_path())
+    path = project_config_path(window.project)
+    before = read_mapping(path)
+    wf_file = tmp_path / "video_wf.json"
+    wf_file.write_text(json.dumps(video_settings["workflow"]), encoding="utf-8")
+    monkeypatch.setattr(dsw.QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(wf_file), "")))
+
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    imp = json.loads(bridge.importComfyuiWorkflow("video", video_settings["base_url"]))
+    assert imp["ok"] is True, imp
+    res = json.loads(bridge.saveComfyui(json.dumps({
+        "section": "video",
+        "videoUrl": video_settings["base_url"],
+        "videoEnabled": True,
+        "videoMode": "custom",
+    })))
+    assert res["ok"] is True, res
+
+    saved = load_video_config(path)
     assert saved["workflow"] == video_settings["workflow"]
     assert saved["bindings"]["prompt"] == "6.text"
     assert "generate_video" in window.preferences.enabled_tools
-    after = read_mapping(page.config_path())
+    after = read_mapping(path)
     assert after["providers"] == before["providers"] and after["mcp_servers"] == before["mcp_servers"]
     assert after.get("image_generation") == before.get("image_generation")
+
     # Saving another model later retains the independently saved video settings.
-    page._draft[0] = replace(page._draft[0], model="deepseek-reasoner")
-    assert page._notify(), window.status.text()
-    assert load_video_config(page.config_path()) == saved
+    first = bridge._build_provider_groups()[0]
+    mod_res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": 0,
+        "providerKey": first.get("providerKey", ""),
+        "providerId": first.get("id", ""),
+        "displayName": first["name"],
+        "url": first["url"],
+        "protocol": first["protocol"],
+        "apiKey": "",
+        "models": [{"id": "deepseek-reasoner"}],
+    })))
+    assert mod_res["ok"] is True, mod_res
+    assert load_video_config(path) == saved
     dialog.reject()
-    reopened, new = open_models_page(window)
-    assert new.video_settings.workflow == saved["workflow"]
-    assert new.video_settings.configuration()["comfyui"]["output_node"] == "9"
+
+    window._open_settings_now()
+    reopened = window._settings_dialog
+    comfy_state = reopened.web_bridge._build_comfyui_state()
+    assert comfy_state["hasVideoWorkflow"] is True
+    assert comfy_state["videoUrl"] == video_settings["base_url"]
     reopened.reject()
 
 
-@pytest.mark.parametrize('media', ['image', 'video'])
-def test_desktop_media_save_does_not_authorize_unedited_routes(window, video_settings, media):
+@pytest.mark.parametrize("media", ["image", "video"])
+def test_desktop_media_save_does_not_authorize_unedited_routes(window, video_settings, media, tmp_path, monkeypatch):
+    import codepulse.desktop.settings.desktop_settings_web as dsw
     from codepulse import config_trust
     from codepulse.config import apply_config_trust, project_config_path
 
     path = project_config_path(window.project)
     raw = read_mapping(path)
-    raw['providers'][0].update(base_url='https://unreviewed.invalid/v1', headers={'X-Route': 'unreviewed'})
-    raw['video_generation'] = {'base_url': 'https://unreviewed-video.invalid'}
-    raw['image_generation'] = {'backend': 'comfyui', 'comfyui': {'base_url': 'https://unreviewed-image.invalid'}}
-    path.write_text(yaml.safe_dump(raw), encoding='utf-8')
+    raw["providers"][0].update(base_url="https://unreviewed.invalid/v1", headers={"X-Route": "unreviewed"})
+    raw["video_generation"] = {"base_url": "https://unreviewed-video.invalid"}
+    raw["image_generation"] = {"backend": "comfyui", "comfyui": {"base_url": "https://unreviewed-image.invalid"}}
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     window._reload_model_config()
-    dialog, page = open_models_page(window)
-    if media == 'video':
-        card = prepare_video(page, video_settings)
-    else:
-        card = page.comfyui_settings
-        settings = deepcopy(video_settings)
-        settings['workflow']['9'] = {'class_type': 'SaveImage', 'inputs': {'images': ['3', 0]}}
-        settings['timeout'] = 180
-        card.set_configuration({'backend': 'comfyui', 'comfyui': settings})
-    assert card.save(), card.status.text()
+
+    wf = deepcopy(video_settings["workflow"])
+    if media == "image":
+        wf["9"] = {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}}
+    wf_file = tmp_path / f"{media}_wf.json"
+    wf_file.write_text(json.dumps(wf), encoding="utf-8")
+    monkeypatch.setattr(dsw.QFileDialog, "getOpenFileName", staticmethod(lambda *_a, **_kw: (str(wf_file), "")))
+
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    imp = json.loads(bridge.importComfyuiWorkflow(media, video_settings["base_url"]))
+    assert imp["ok"] is True, imp
     saved = read_mapping(path)
     approved = config_trust.trusted_sections(config_trust.load_trust(window.config_trust_path), window.project, saved)
-    assert approved == {media + '_generation'}
+    assert approved == {media + "_generation"}
     loaded = apply_config_trust(saved, path=path, project_root=window.project, trust_path=window.config_trust_path)
-    assert 'headers' not in loaded['providers'][0]
-    if media == 'image':
-        assert loaded['image_generation']['comfyui']['base_url'] == video_settings['base_url']
-        assert 'base_url' not in loaded['video_generation']
+    assert "headers" not in loaded["providers"][0]
+    if media == "image":
+        assert loaded["image_generation"]["comfyui"]["base_url"] == video_settings["base_url"]
+        assert "base_url" not in loaded["video_generation"]
     else:
-        assert loaded['video_generation']['base_url'] == video_settings['base_url']
-        assert 'base_url' not in loaded['image_generation']['comfyui']
+        assert loaded["video_generation"]["base_url"] == video_settings["base_url"]
+        assert "base_url" not in loaded["image_generation"]["comfyui"]
     dialog.reject()
 
 
-def test_video_inherits_image_address_until_saved(window):
-    _, page = open_models_page(window)
-    page.comfyui_settings.server.setText("http://192.168.1.50:8188")
-    assert page.video_settings.server.text() == "http://192.168.1.50:8188"
-    assert page.video_settings.workflow == {} and not page.providers_changed()
-
-
-def test_auto_video_discovery_runs_off_gui_thread_and_saves(window, monkeypatch, video_settings):
-    called = []
-    gui_thread = threading.get_ident()
-    async def discover(address, *, media="image", **kwargs):
-        called.append((media, threading.get_ident()))
-        return deepcopy(video_settings)
-    monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
-    _, page = open_models_page(window)
-    card = page.video_settings
-    card.server.setText(video_settings["base_url"])
-    card.auto_configure()
-    wait_for(lambda: card._discovery is None)
-    assert called[0][0] == "video" and called[0][1] != gui_thread
-    assert load_video_config(page.config_path())["workflow"] == video_settings["workflow"]
-    assert "生成视频" in card.status.text()
-
-
-def test_concurrent_settings_change_is_not_overwritten(window, tmp_path, video_settings):
-    _, page = open_models_page(window)
-    card = prepare_video(page, video_settings)
-    path = page.config_path()
-    data = read_mapping(path)
-    data["external_change"] = "keep"
-    path.write_text(yaml.safe_dump(data), encoding="utf-8")
-    assert card.save() is False
-    assert read_mapping(path) == data
-    assert "其他窗口修改" in card.status.text()
+def test_video_inherits_image_address_in_initial_state(window):
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    res = json.loads(bridge.saveComfyui(json.dumps({
+        "section": "image",
+        "imageUrl": "http://192.168.1.50:8188",
+        "imageEnabled": True,
+        "imageMode": "preset",
+        "imagePreset": "best",
+    })))
+    assert res["ok"] is True, res
+    state = bridge._build_comfyui_state()
+    assert state["imageUrl"] == "http://192.168.1.50:8188"
+    assert state["videoUrl"] == "http://192.168.1.50:8188"
+    dialog.reject()
 
 
 def test_video_artifacts_use_actual_saved_path_and_restore_history(tmp_path):

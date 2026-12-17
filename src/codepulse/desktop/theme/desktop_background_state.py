@@ -59,6 +59,15 @@ def background_signature(settings) -> tuple:
     return _signature(read_background_state(settings))
 
 
+_effective_background_hook = None
+
+
+def register_effective_background_hook(hook) -> None:
+    """Register an optional shell/plugin hook that overrides effective wallpaper state."""
+    global _effective_background_hook
+    _effective_background_hook = hook
+
+
 def apply_saved_background(window) -> bool:
     """Apply a changed canonical wallpaper; retain the old one if the new file is invalid.
 
@@ -67,8 +76,8 @@ def apply_saved_background(window) -> bool:
     previous attributes and the last valid pixmap intact.
     """
     state = read_background_state(window._settings)
-    from codepulse.desktop.theme.desktop_wallpaper_effects import effective_background
-    state = effective_background(window, state)
+    if _effective_background_hook is not None:
+        state = _effective_background_hook(window, state)
     signature = _signature(state)
     if signature == getattr(window, "_saved_background_signature", None):
         return False

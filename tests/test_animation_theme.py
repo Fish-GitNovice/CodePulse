@@ -2,6 +2,8 @@
 from dataclasses import replace
 
 import pytest
+
+pytest.importorskip("codepulse_transparent_theme")
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QTextCursor
 from PySide6.QtWidgets import QLabel
@@ -252,7 +254,7 @@ def test_navigation_corner_cutout_matches_the_adjacent_header(window, monkeypatc
 
 def test_wallpaper_exposure_is_shared_with_startup_and_disappears_when_disabled(window):
     from PySide6.QtGui import QPixmap
-    from codepulse.desktop.theme.desktop_wallpaper_reveal import paint_wallpaper_shade
+    from codepulse_transparent_theme.reveal import paint_wallpaper_shade
 
     def paint_background():
         image = QImage(window.size(), QImage.Format.Format_ARGB32_Premultiplied)

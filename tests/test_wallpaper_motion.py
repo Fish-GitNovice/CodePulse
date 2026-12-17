@@ -1,13 +1,15 @@
 """Exercise real decoding across the initial seek and window visibility race."""
 import pytest
+
+pytest.importorskip("codepulse_transparent_theme")
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop.theme.desktop_wallpaper_motion import LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS, WallpaperMotion
-from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER
+from codepulse_transparent_theme.motion import LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS, WallpaperMotion
+from codepulse_transparent_theme.reveal import REVEAL_POSTER
 
 
 @pytest.fixture(scope="module")

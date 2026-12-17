@@ -237,7 +237,14 @@ class AutomationPage(QWidget):
             policy.update(provider_name=choice[0], provider_model=choice[1])
             if len(choice) == 4 and choice[2]:
                 policy.update(model_scope=choice[2], model_config_path=choice[3])
-            if choice != previous:
+            rs = getattr(self.detail.model, 'reasoning_selector', None)
+            if rs is not None and rs.isEnabled():
+                level = rs.currentData()
+                if level:
+                    policy['reasoning_level'] = level
+                else:
+                    policy.pop('reasoning_level', None)
+            elif choice != previous:
                 policy.pop('reasoning_level', None)
             arguments['_execution'] = policy
         self.followup_pending = (task['id'], self.detail.input.toPlainText())

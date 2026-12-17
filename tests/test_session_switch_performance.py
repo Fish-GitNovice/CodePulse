@@ -628,3 +628,110 @@ def test_session_page_cache_ignores_checkpoint_weight_on_save(window, qapp):
     assert cached is not None
     assert cached.cost < window.conversation_view.session_cache.max_bytes
 
+
+def test_background_load_survives_active_turn_completion_and_cleans_stale_failure(
+    window, qapp, monkeypatch
+):
+    """1) 活跃会话流式结束导致 history 变长时，不误杀切向另一会话的后台加载；
+    2) 真正因会话上下文变化而丢弃时，必须清理「正在打开会话…」并回调 on_failure。"""
+    _open(window, qapp, "small")
+    entered, release = Event(), Event()
+    original_load = desktop_conversations.load_session
+
+    def controlled_load(project, session_id):
+        if session_id == "large":
+            entered.set()
+            release.wait(timeout=3)
+        return original_load(project, session_id)
+
+    view = window.conversation_view
+    monkeypatch.setattr(desktop_conversations, "load_session", controlled_load)
+    monkeypatch.setattr(view, "_requires_background_load",
+                        lambda _project, session_id: session_id == "large")
+
+    # 1) Simulate active turn in 'small' finishing while 'large' loads in background.
+    window.busy = True
+    opened_calls = []
+    failed_calls = []
+    try:
+        accepted = view._request_session_open(
+            window.project, "large", title="large", from_sidebar=True,
+            announce=True, on_opened=lambda: opened_calls.append(True),
+            on_failure=failed_calls.append,
+        )
+        assert accepted is True
+        assert entered.wait(timeout=1)
+        assert window.status.text() == "正在打开会话…"
+
+        window.conversation.add_assistant("当前会话这一轮回复结束")
+        window.busy = False
+
+        release.set()
+        deadline = monotonic() + 2
+        while window.session_id != "large" and monotonic() < deadline:
+            qapp.processEvents()
+            sleep(0.01)
+        assert window.session_id == "large"
+        assert opened_calls == [True]
+        assert failed_calls == []
+        assert window.status.text() != "正在打开会话…"
+    finally:
+        release.set()
+        window.busy = False
+
+    # 2) Genuine user activity while background load is in flight -> discards cleanly,
+    # clears "正在打开会话…" and invokes on_failure.
+    _open(window, qapp, "small")
+    view.session_cache.take(window.project, "large")
+    entered.clear()
+    release.clear()
+    stale_opened = []
+    stale_failed = []
+    try:
+        view._request_session_open(
+            window.project, "large", title="large", from_sidebar=True,
+            announce=True, on_opened=lambda: stale_opened.append(True),
+            on_failure=stale_failed.append,
+        )
+        assert entered.wait(timeout=1)
+        assert window.status.text() == "正在打开会话…"
+        view.note_user_activity()
+
+        release.set()
+        deadline = monotonic() + 2
+        while not stale_failed and monotonic() < deadline:
+            qapp.processEvents()
+            sleep(0.01)
+        assert window.session_id == "small"
+        assert stale_opened == []
+        assert len(stale_failed) == 1
+        assert window.status.text() != "正在打开会话…"
+    finally:
+        release.set()
+
+    # 3) Same cleanup when staged restore becomes stale mid-slicing.
+    _open(window, qapp, "small")
+    view.session_cache.take(window.project, "large")
+    entered.clear()
+    release.set()
+    staged_failed = []
+    view._request_session_open(
+        window.project, "large", title="large", from_sidebar=True,
+        announce=True, on_failure=staged_failed.append,
+    )
+    deadline = monotonic() + 2
+    while view._staged_restore is None and monotonic() < deadline:
+        qapp.processEvents()
+        sleep(0.01)
+    assert view._staged_restore is not None
+    assert window.status.text() == "正在打开会话…"
+    view.note_user_activity()
+    deadline = monotonic() + 2
+    while not staged_failed and monotonic() < deadline:
+        qapp.processEvents()
+        sleep(0.01)
+    assert window.session_id == "small"
+    assert view._staged_restore is None
+    assert len(staged_failed) == 1
+    assert window.status.text() != "正在打开会话…"
+

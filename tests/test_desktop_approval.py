@@ -134,6 +134,17 @@ def test_abandoned_approval_cannot_allow_work(window, approval_loop, abandon):
     assert future.cancelled() or future.result() == 'deny'
 
 
+def test_short_request_fits_compactly_without_empty_slack(window, approval_loop):
+    card, future = show(window, approval_loop, '写入 src/permission_gate.py （引入 Path.resolve() 防止路径穿越）')
+    card.animation.setCurrentTime(REVEAL_MS)
+    assert card.height() < 150
+    assert card.details.verticalScrollBar().maximum() == 0
+    card.reject()
+    card.animation.setCurrentTime(0)
+    tick(approval_loop)
+    assert future.result() == 'deny'
+
+
 def test_long_plain_request_scrolls_and_follows_resized_composer(window, approval_loop):
     card, future = show(window, approval_loop, '<b>literal command</b>\n' * 200)
     card.animation.setCurrentTime(REVEAL_MS)

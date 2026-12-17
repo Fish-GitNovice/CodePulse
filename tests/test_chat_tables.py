@@ -423,3 +423,91 @@ def test_table_after_fenced_code_aligns_header_cells(app):
     assert table.cellAt(0, 0).firstCursorPosition().block().text().strip() == '模块'
     row.close()
     row.deleteLater()
+
+
+def test_interior_numeric_column_keeps_uniform_left_alignment_and_even_gutters(app):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(760)
+    row.apply_appearance(replace(Preferences(), theme='light', chat_font_size=16))
+    row.show()
+    row.append(
+        '| 服务 | 类型 | 工具数 | 状态 |\n'
+        '| --- | --- | --- | --- |\n'
+        '| `rea` | stdio | 207 | 启用 |\n'
+        '| `notion` | stdio | 24 | 启用 |\n'
+        '| `tavily` | http | 5 | 启用 |\n'
+        '| `context7` | stdio | 2 | 启用 |\n'
+        '| `figma` | stdio | 2 | 启用 (`figma-developer-mcp --stdio`) |\n'
+        '| `github` | http | — | 停用，缺 PAT |\n'
+        '| `ddg` | stdio | — | 停用，被反爬拦 |\n'
+    )
+    row.stream.finish()
+    settle(app)
+    doc = row.body.document()
+    table, = tables(doc)
+    for r in range(table.rows()):
+        for col in range(table.columns()):
+            align = table.cellAt(r, col).firstCursorPosition().blockFormat().alignment()
+            assert align & Qt.AlignmentFlag.AlignLeft
+            assert not (align & Qt.AlignmentFlag.AlignRight)
+    rect, cols, _ = table_geometry(doc, table)
+    col_widths = [
+        cols[0] - rect.left(),
+        cols[1] - cols[0],
+        cols[2] - cols[1],
+        rect.right() - cols[2],
+    ]
+    assert rect.width() * 0.11 < col_widths[1] < rect.width() * 0.18
+    assert rect.width() * 0.12 < col_widths[2] < rect.width() * 0.18
+    assert col_widths[3] > rect.width() * 0.45
+    assert table.cellAt(5, 3).firstCursorPosition().block().layout().lineCount() == 1
+    row.close()
+    row.deleteLater()
+
+
+def test_explicit_right_aligned_column_before_left_text_gets_extra_right_gutter(app):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(760)
+    row.apply_appearance(replace(Preferences(), theme='light', chat_font_size=16))
+    row.show()
+    row.append(
+        '| 服务 | 类型 | 工具数 | 状态 |\n'
+        '| --- | --- | ---: | --- |\n'
+        '| `rea` | stdio | 207 | 启用 |\n'
+        '| `figma` | stdio | 2 | 启用 (`figma-developer-mcp --stdio`) |\n'
+    )
+    row.stream.finish()
+    for size in (16, 20, 16):
+        row.apply_appearance(replace(Preferences(), theme='light', chat_font_size=size))
+        settle(app)
+        table, = tables(row.body.document())
+        for r in range(table.rows()):
+            align = table.cellAt(r, 2).firstCursorPosition().blockFormat().alignment()
+            assert align & Qt.AlignmentFlag.AlignRight
+        cell_fmt = table.cellAt(1, 2).format().toTableCellFormat()
+        assert cell_fmt.rightPadding() > cell_fmt.leftPadding()
+    row.close()
+    row.deleteLater()
+
+
+def test_standalone_trailing_numeric_column_in_comparison_table_stays_left_aligned(app):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(760)
+    row.show()
+    row.append(
+        '| 服务 | 类型 | 状态 | 工具数 |\n'
+        '| --- | --- | --- | --- |\n'
+        '| `rea` | stdio | 启用 | 207 |\n'
+        '| `figma` | stdio | 启用 (`figma-developer-mcp --stdio`) | 2 |\n'
+    )
+    row.stream.finish()
+    settle(app)
+    table, = tables(row.body.document())
+    for r in range(table.rows()):
+        align = table.cellAt(r, 3).firstCursorPosition().blockFormat().alignment()
+        assert align & Qt.AlignmentFlag.AlignLeft
+    row.close()
+    row.deleteLater()

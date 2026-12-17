@@ -351,18 +351,29 @@ class PtyWorker(QObject):
             if self.stopped.is_set():
                 self._kill()
                 return
-            self.ready.emit(process)
+            self._emit_safe(self.ready, process)
             while not self.stopped.is_set():
                 data = process.read(16384)
                 if data and not self.stopped.is_set():
-                    self.data.emit(data)
+                    self._emit_safe(self.data, data)
         except EOFError:
             pass
         except Exception as exc:
             error = str(exc)
         finally:
             if not self.stopped.is_set():
-                self.finished.emit(error)
+                self._emit_safe(self.finished, error)
+
+    def _emit_safe(self, signal, *args):
+        if self.stopped.is_set():
+            return
+        try:
+            from shiboken6 import isValid
+            if not isValid(self):
+                return
+            signal.emit(*args)
+        except RuntimeError:
+            pass
 
     def _kill(self):
         with self._kill_lock:
@@ -399,7 +410,10 @@ class PtyWorker(QObject):
             return
         self.stopped.set()
         for signal in (self.data, self.ready, self.finished):
-            signal.disconnect()
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
         # The terminal can be reset/deleted while cleanup is still using this
         # QObject. Only release it once the reader can no longer emit signals.
         self.setParent(None)
@@ -627,6 +641,7 @@ class WorkspaceTerminal(QWidget):
         self.process = None
         self.worker = None
         self._retired_workers = []
+        self._start_failed = False
         self._pty_size = None
         self._bash = False
         self._pending = []
@@ -717,6 +732,7 @@ class WorkspaceTerminal(QWidget):
 
     def reset(self, root):
         self.shutdown()
+        self._start_failed = False
         self.root = self.cwd = Path(root).resolve()
         self._sync_cwd_label()
         self._status_dot.set_alive(False)
@@ -730,6 +746,7 @@ class WorkspaceTerminal(QWidget):
     def start(self):
         if self.worker is not None or not self.isVisible():
             return
+        self._start_failed = False
         # Let the tab/explorer layouts settle before choosing the initial PTY size.
         self.layout().activate()
         self.resize_timer.stop()
@@ -756,18 +773,28 @@ class WorkspaceTerminal(QWidget):
         if worker is not self.worker:
             return
         self._flush()
+        self.worker = None
+        if hasattr(worker, 'cleanup_done') and not worker.cleanup_done.is_set():
+            self._retired_workers.append(worker)
+        self._retired_workers = [
+            item for item in self._retired_workers
+            if not hasattr(item, 'cleanup_done') or not item.cleanup_done.is_set()
+        ]
         self.process = None
+        self._pty_size = None
+        self._start_failed = bool(error)
         self._status_dot.set_alive(False)
         self._receive('\r\n' + ('终端启动失败：' + error if error else '[会话已结束，右键可重启终端]'))
 
     def focus_input(self):
-        if self.worker is None:
+        if self.worker is None and not self._start_failed:
             self.start_timer.start(0)
         self.output.setFocus()
 
     def showEvent(self, event):
         super().showEvent(event)
         if hasattr(self, 'start_timer') and self.worker is None:
+            self._start_failed = False
             self.start_timer.start(0)
 
     def write(self, text):

@@ -119,6 +119,9 @@ class DesktopPendingQueue:
             kwargs["images"] = list(resolved_images.values())
         result = w.session_runs.steer(message.text or "请查看我添加的图片或文件。", **kwargs)
         if result and getattr(result, "steered", False):
+            view = getattr(w, "conversation_view", None)
+            if view is not None and hasattr(view, "note_user_activity"):
+                view.note_user_activity()
             message.kind = "pending"
             message.steering_id = getattr(result, "steering_id", "")
             w._sync_pending_messages()
@@ -257,8 +260,9 @@ class DesktopPendingQueue:
         if w._document_imports.pending_paths():
             w._set_status("正在读取当前草稿的附件，请完成后再编辑消息。", timeout_ms=3600)
             return
-        if getattr(w, "_editing_message", None) is not None:
-            w._cancel_message_edit(restore=False)
+        editing = getattr(w, "_editing_message", None) is not None
+        edit_draft = getattr(w, "_edit_draft", "") if editing else ""
+        edit_attachments = getattr(w, "_edit_attachments", None) if editing else None
         draft = w.input.toPlainText()
         replacement = (
             PendingMessage(draft, dict(w._attached_files), dict(w._attached_images), kind="held")
@@ -267,6 +271,13 @@ class DesktopPendingQueue:
         )
         if not w._withdraw_pending_message(message):
             return
+        if editing:
+            w._cancel_message_edit(restore=False)
+            ef, ei = edit_attachments or ({}, {})
+            if edit_draft or ef or ei:
+                w._pending_prompt_queue.append(
+                    PendingMessage(edit_draft, dict(ef), dict(ei), kind="held")
+                )
         if replacement is not None:
             w._pending_prompt_queue.append(replacement)
         w.input.setPlainText(message.text)
@@ -327,24 +338,31 @@ class DesktopPendingQueue:
         if w.busy or message not in w._pending_prompt_queue or message.kind == "pending":
             return
         if getattr(w, "_editing_message", None) is not None:
-            w._cancel_message_edit(restore=False)
+            w._cancel_message_edit(restore=True)
         draft = w.input.toPlainText()
         files, images = w._attached_files, w._attached_images
         w._attached_files, w._attached_images = dict(message.files), dict(message.images)
+        original_index = w._pending_prompt_queue.index(message)
         w._pending_prompt_queue.remove(message)
         w._sync_pending_messages()
         started = False
         try:
-            res = w._submit(message.text or "请查看我添加的图片或文件。", draft=message.text)
-            started = res is not False
-            run = w.session_runs.current()
-            if run is not None and run.gate is not None:
-                run.gate["staged_message"] = message
+            res = w._submit(message.text or "请查看我添加的图片或文件。", draft="")
+            started = bool(res)
+            if started:
+                run = w.session_runs.current()
+                if run is not None and run.gate is not None:
+                    run.gate["staged_message"] = message
         finally:
             if not started:
-                w._pending_prompt_queue.appendleft(message)
+                if message not in w._pending_prompt_queue:
+                    w._pending_prompt_queue.insert(
+                        min(original_index, len(w._pending_prompt_queue)),
+                        message,
+                    )
                 w._sync_pending_messages()
-            w.input.setPlainText(draft)
+            if w.input.toPlainText() != draft:
+                w.input.setPlainText(draft)
             w._attached_files, w._attached_images = files, images
             w._refresh_attachments()
 
@@ -354,7 +372,11 @@ class DesktopPendingQueue:
             return
         message = next((item for item in w._pending_prompt_queue if item.kind == "queued"), None)
         if message is not None:
-            w._send_pending_message(message)
+            self._flushing_queued = True
+            try:
+                w._send_pending_message(message)
+            finally:
+                self._flushing_queued = False
 
     def continue_pending_guidance(self) -> None:
         w = self.window

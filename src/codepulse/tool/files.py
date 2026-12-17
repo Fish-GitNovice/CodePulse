@@ -14,7 +14,9 @@ from typing import Any
 
 from ..permission.sandbox import PathSandbox
 from .base import BaseTool, MAX_EDIT_BYTES, Result, SandboxViolation, schema
-from ..mutations import BackupError, FileConflict, backup, run_mutation, win_long_path
+from ..mutations import (
+    BackupError, FileConflict, commit_backup, prepare_backup, run_mutation, win_long_path,
+)
 from ..documents.document_text import DOCUMENT_SUFFIXES, read_document
 from ..secret_guard import redact_with_notice
 
@@ -325,16 +327,67 @@ class ReadFile(BaseTool):
 
 class WriteFile(BaseTool):
     name = "write"
-    description = "创建或覆盖 UTF-8 文本文件，自动创建父目录。只在用户要求写入时使用。"
+    description = (
+        "创建或覆盖 UTF-8 文本文件，自动创建父目录。只在用户要求写入时使用；"
+        "在同一空间/工作目录新建与现有文件无关的独立成品时，禁止覆盖目录中已有的同名文件（尤其是 index.html），"
+        "必须改用按主题命名的独立文件名或独立子目录。"
+    )
     parameters = schema(["path", "content"], path="要写入的路径", content="完整文件内容，允许空字符串")
+    parameters["properties"]["overwrite"] = {
+        "type": "boolean",
+        "description": "可选：仅当用户明确要求整体替换已有成品文件时设为 true；若用户未要求替换旧文件，即使设为 true 也会被拒绝。",
+    }
     requires_permission = True
 
     async def _execute(self, args: dict[str, Any]) -> Result:
+        import os
+        from ..agent.context import current_caller
+        from ..artifacts import find_preexisting_space_deliverable, user_requested_file_replacement
         path = self.path(args["path"])
+        caller = current_caller()
+        session_id = ""
+        conversation = None
+        if caller is not None:
+            runtime = getattr(getattr(caller[0], "context_manager", None), "runtime", None)
+            session_id = str(getattr(runtime, "session_id", "") or "")
+            conversation = caller[1]
+        allow_overwrite_deliverable = bool(args.get("overwrite"))
+
         def write(operation: Any, history: Any) -> Result:
             io_path = win_long_path(path)
             if io_path.is_dir():
                 return Result('目标是目录而非文件，不能覆盖写入：' + str(args['path']), True, 'is_a_directory')
+            if io_path.exists() and session_id:
+                tracked_keys: set[str] = set()
+                if history is not None and isinstance(getattr(history, "tracked", None), dict):
+                    tracked_keys = {
+                        os.path.normcase(str(k).replace("\\", "/").lstrip("/"))
+                        for k in history.tracked
+                    }
+                foreign = find_preexisting_space_deliverable(
+                    self.cwd, path, session_id, current_session_tracked=tracked_keys
+                )
+                if foreign is not None:
+                    user_intent = user_requested_file_replacement(conversation, path)
+                    allowed = allow_overwrite_deliverable and (user_intent is not False)
+                    if not allowed:
+                        owner = str(foreign.get("session_id") or "其他会话")
+                        suffix = path.suffix or ".html"
+                        if user_intent is False:
+                            return Result(
+                                f"已拒绝覆盖：{path.name} 是{owner}留下的已有文件，且用户本轮并未要求修改或替换该文件。"
+                                f"请不要覆盖 {path.name}，改用按当前任务主题命名的独立文件名（如 <topic>{suffix}）"
+                                f"或独立子目录（如 <topic>/{path.name}）。",
+                                True,
+                                "deliverable_conflict",
+                            )
+                        return Result(
+                            f"已阻止直接覆盖：{path.name} 是{owner}在该工作区留下的已有成品文件。"
+                            f"如果当前是新的独立任务，请改用按主题命名的独立文件名（如 <topic>{suffix}）或独立子目录（如 <topic>/{path.name}），"
+                            "避免同名覆盖导致历史会话文件错乱；仅当用户明确要求替换该现有文件时，才可传 overwrite=true 重写，或改用 edit 原地修改。",
+                            True,
+                            "deliverable_conflict",
+                        )
             data = args["content"].encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("写入内容超过 16 MiB 上限", True, "size_limit")
@@ -344,8 +397,9 @@ class WriteFile(BaseTool):
                     original = handle.read(MAX_EDIT_BYTES + 1)
             if original is not None and len(original) > MAX_EDIT_BYTES:
                 return Result("目标文件超过 16 MiB 修改上限", True, "size_limit")
-            backup(history, path)
+            staged = prepare_backup(history, path)
             operation.publish(path, data, original)
+            commit_backup(history, staged)
             return Result(f"已写入 {path}（{len(data)} 字节）")
         try:
             return await run_mutation(self.cwd, path, write)
@@ -376,6 +430,7 @@ def _locate_unique_span(text: str, raw_old: str, raw_new: str) -> tuple[int, int
                 new = new.replace("\n", "\r\n")
             count = 1
         elif crlf_count > 1:
+            old = crlf_old
             count = crlf_count
     if count != 1:
         if count > 1:
@@ -457,16 +512,45 @@ class EditFile(BaseTool):
         return [(old, new)]
 
     async def _execute(self, args: dict[str, Any]) -> Result:
+        import os
+        from ..agent.context import current_caller
+        from ..artifacts import find_preexisting_space_deliverable, user_requested_file_replacement
         hunks_or_err = self._normalize_hunks(args)
         if isinstance(hunks_or_err, Result):
             return hunks_or_err
         hunks = hunks_or_err
         path = self.path(args["path"])
+        caller = current_caller()
+        session_id = ""
+        conversation = None
+        if caller is not None:
+            runtime = getattr(getattr(caller[0], "context_manager", None), "runtime", None)
+            session_id = str(getattr(runtime, "session_id", "") or "")
+            conversation = caller[1]
 
         def edit(operation: Any, history: Any) -> Result:
             io_path = win_long_path(path)
             if io_path.is_dir():
                 return Result('目标是目录而非文件，不能编辑：' + str(args['path']), True, 'is_a_directory')
+            if io_path.exists() and session_id:
+                tracked_keys: set[str] = set()
+                if history is not None and isinstance(getattr(history, "tracked", None), dict):
+                    tracked_keys = {
+                        os.path.normcase(str(k).replace("\\", "/").lstrip("/"))
+                        for k in history.tracked
+                    }
+                foreign = find_preexisting_space_deliverable(
+                    self.cwd, path, session_id, current_session_tracked=tracked_keys
+                )
+                if foreign is not None and user_requested_file_replacement(conversation, path) is False:
+                    owner = str(foreign.get("session_id") or "其他会话")
+                    suffix = path.suffix or ".html"
+                    return Result(
+                        f"已拒绝编辑：{path.name} 是{owner}留下的已有成品文件，且用户本轮并未要求修改或替换该文件。"
+                        f"请改用按当前任务主题命名的独立文件名（如 <topic>{suffix}）或独立子目录（如 <topic>/{path.name}）新建文件。",
+                        True,
+                        "deliverable_conflict",
+                    )
             with io_path.open("rb") as handle:
                 raw = handle.read(MAX_EDIT_BYTES + 1)
             if len(raw) > MAX_EDIT_BYTES:
@@ -493,8 +577,9 @@ class EditFile(BaseTool):
             data = updated.encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("编辑结果超过 16 MiB 上限", True, "size_limit")
-            backup(history, path)
+            staged = prepare_backup(history, path)
             operation.publish(path, data, raw)
+            commit_backup(history, staged)
             return Result(f"已编辑 {path}（唯一匹配替换 {len(spans)} 处）")
         try:
             return await run_mutation(self.cwd, path, edit)

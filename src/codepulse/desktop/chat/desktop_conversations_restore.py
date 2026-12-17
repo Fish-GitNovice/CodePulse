@@ -92,13 +92,11 @@ class _ConversationRestoreMixin:
         (request, origin, project, session_id, title, from_sidebar, announce, on_opened, on_failure,
          metadata, conversation, _error) = payload
         w = self.window
-        valid = not (request != self._session_load_generation
-                     or w.project != origin[0] or w.session_id != origin[1]
-                     or w.conversation is not origin[2]
-                     or w.conversation.history is not origin[3]
-                     or (not w.busy and len(w.conversation.history) != origin[4]))
-        if not valid:
+        state = self._open_request_state(request, origin)
+        if state != "valid":
             self._cancel_staged_restore()
+            if state == "stale":
+                self._discard_stale_open(on_failure, announce=announce, reason="会话上下文已变化，已取消打开")
             return
         deadline = time.perf_counter() + .014
         try:
@@ -140,6 +138,7 @@ class _ConversationRestoreMixin:
                     QTimer.singleShot(0, self._flush_pending_meta_refresh)
             else:
                 page.deleteLater()
+                self._notify_open_failure(RuntimeError("无法提交已加载的会话"), on_failure)
             return
         except Exception as error:
             self._cancel_staged_restore()

@@ -106,7 +106,11 @@ async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...
     candidate = Path(configured).expanduser()
     if not candidate.is_absolute():
         candidate = repo_root / candidate
-    await run_git_config(wt_path, "config", "core.hooksPath", str(candidate))
+    if (wt_path / ".git").is_file():
+        await run_git_config(repo_root, "config", "extensions.worktreeConfig", "true")
+        await run_git_config(wt_path, "config", "--worktree", "core.hooksPath", str(candidate))
+    else:
+        await run_git_config(wt_path, "config", "core.hooksPath", str(candidate))
 
 
 async def _symlink_large_dirs(repo_root: Path, wt_path: Path, dirs: tuple[str, ...]) -> None:

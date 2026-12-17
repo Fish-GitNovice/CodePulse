@@ -79,11 +79,15 @@ class ProjectSwitchController:
     def _toggle_recent_section(self, expanded):
         """侧栏「最近」区的折叠开关；状态记进设置，重开应用保持。"""
         self._app._settings.setValue("navigation/recentExpanded", bool(expanded))
-        self._app.recent_reveal.set_expanded(expanded, max(0, self._app.recent_reveal.extent), animate=True)
-        # 「查看更多」行跟着「最近」区一起藏/现。
         navigation = self._app.sidebar_navigation
+        has_recent = bool(navigation is not None and navigation.entries)
+        self._app.recent_reveal.set_expanded(
+            bool(expanded) and has_recent, max(0, self._app.recent_reveal.extent), animate=True
+        )
+        # 「查看更多」与空态提示跟着「最近」区一起藏/现。
         if navigation is not None:
             navigation.sync_recent_more_row()
+            navigation.sync_recent_empty()
 
     def _toggle_spaces_section(self, expanded):
         """侧栏「空间」树的折叠开关；状态记进设置，重开应用保持。"""
@@ -445,7 +449,8 @@ class ProjectSwitchController:
             QTimer.singleShot(0, menu, lambda: menu.review_pending(automatic=True))
 
     def _set_project(self, project: Path, *, opened: bool, silent: bool = False,
-                     reveal_in_sidebar: bool = False, for_session: bool = False):
+                     reveal_in_sidebar: bool = False, for_session: bool = False,
+                     restore_view: bool = True):
         # `opened` 原本决定要不要在输入框里显示「当前工作文件夹」胶囊。那个胶囊已经删掉
         # （它把系统已知的项目回显进输入框，而输入框的内容是要发给 agent 的），所以这个
         # 参数现在不再影响界面；保留签名是因为调用点很多（侧栏 / 顶部菜单 / 测试）。
@@ -532,7 +537,7 @@ class ProjectSwitchController:
                 self._app.new_chat(silent=silent)
             self._app._setup_worktree()
             self._app._setup_subagents()
-            if not silent:
+            if not silent and restore_view:
                 self._restore_project_view()
                 if not getattr(self._app, "_project_restore_done", True):
                     self._refresh_projects()
@@ -545,7 +550,7 @@ class ProjectSwitchController:
             elif origin == "current":
                 self._app._set_status(f"{project.name} 还没有自己的配置，沿用当前模型设置")
 
-    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False):
+    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False, restore_view=True):
         """Leave project chats intact and switch to the separate general workspace.
 
         `reveal_in_sidebar=False` 给**程序性**恢复用（启动时 `project_unselected`
@@ -565,5 +570,5 @@ class ProjectSwitchController:
             self._app._set_status(f"无法取消项目选择：{exc}")
             return
         self._set_project(self._app._general_project, opened=False, silent=silent,
-                          reveal_in_sidebar=reveal_in_sidebar)
+                          reveal_in_sidebar=reveal_in_sidebar, restore_view=restore_view)
 

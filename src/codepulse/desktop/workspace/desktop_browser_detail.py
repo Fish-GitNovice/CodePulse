@@ -160,7 +160,9 @@ class BrowserToolDetail(QFrame):
             details.hide()
             layout.addWidget(details)
             def show_metadata(checked):
-                details.setVisible(checked)
-                toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
-                self.changed.emit()
+                from codepulse.desktop.theme import desktop_ui as ui
+                with ui.disclosure_batch(self, anchor=toggle, expanding=bool(checked)):
+                    details.setVisible(checked)
+                    toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
+                    self.changed.emit()
             toggle.toggled.connect(show_metadata)

@@ -127,30 +127,34 @@ def test_automation_permission_change_preserves_tasks_and_queues_over_poll(qapp,
     assert page.content.currentWidget() is not page.hub_scroll or len(page.hub.cards) >= 0
 
 
-def test_mcp_add_and_probe_success_show_ok_feedback_not_save_failed(window, tmp_path):
+def test_mcp_add_and_probe_success_show_ok_feedback_not_save_failed(window, tmp_path, monkeypatch):
+    import json
+    import codepulse.desktop.settings.desktop_settings_web as dsw
+
     window._open_settings_now()
-    builder = window._settings_builder
     page = window._settings_dialog
-    # 切到 tools 分类触发 MCP 区域懒构建
-    builder.show_named_category("tools")
-    QApplication.processEvents()
-    mcp = builder._mcp_tools_section
-    assert mcp is not None
+    bridge = page.web_bridge
 
-    mcp.add_form.name.setText("demo-mcp")
-    mcp.add_form.endpoint.setText("echo hello")
-    mcp.add_form.submit()
-    feedback = page.findChild(QLabel, "settingsFeedback")
-    assert feedback is not None
-    assert feedback.property("feedbackState") == "ok"
-    assert not feedback.text().startswith("保存失败")
+    res = json.loads(bridge.upsertMcp(json.dumps({
+        "name": "demo-mcp",
+        "kind": "stdio",
+        "endpoint": "echo hello",
+        "kv": "",
+    })))
+    assert res["ok"] is True
+    assert any(m["name"] == "demo-mcp" for m in res["mcp"])
 
-    # 模拟探测成功回调
-    mcp._probing.add("demo-mcp")
-    mcp._on_probe_finished("demo-mcp", True, "已连接 · 1 个工具", "demo-mcp 连接成功，提供 1 个工具：ping")
-    assert feedback.property("feedbackState") == "ok"
-    assert "连接成功" in feedback.text()
-    assert "保存失败" not in feedback.text()
+    async def _fake_probe(cfg, project_root, **kwargs):
+        return True, "已连接 · 1 个工具", "demo-mcp 连接成功，提供 1 个工具：ping"
+
+    monkeypatch.setattr(dsw, "probe_mcp_server", _fake_probe)
+    results = []
+    bridge.mcpProbeDone.connect(lambda *args: results.append(args))
+    bridge.probeMcp("demo-mcp")
+    assert _wait_until(SimpleNamespace(_drain=lambda: None), lambda: bool(results))
+    name, ok, _ms, tool_count, detail = results[0]
+    assert name == "demo-mcp" and ok is True and tool_count == 1
+    assert "连接成功" in detail and "保存失败" not in detail
     page.reject()
 
 
@@ -317,15 +321,18 @@ def test_switching_to_parked_run_cancels_edit_and_avoids_duplicate_render(window
 
 
 def test_retry_button_stays_enabled_after_slash_command(window):
+    window._set_chat_mode(True)
     window.conversation.add_user("问题")
     window._render_conversation()
     failed = window._start_message("assistant")
-    failed.show_failure({"message": "网络错误"})
+    failed.show_failure({"code": "network", "message": "网络错误"})
     window.transcript.set_busy(False)
-    assert failed.failure_card.retry_button.isEnabled()
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.isEnabled()
 
     window._command_output("状态报告")
-    assert failed.failure_card.retry_button.isEnabled()
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.isEnabled()
 
 
 def test_edit_message_with_file_attachments_preserves_files_on_rewind(window, monkeypatch, tmp_path):
@@ -345,7 +352,7 @@ def test_edit_message_with_file_attachments_preserves_files_on_rewind(window, mo
     assert window.input.toPlainText() == "带附件的提问"
 
 
-def test_html_preview_forces_reload_when_file_stamp_changes(tmp_path):
+def test_html_preview_forces_reload_when_file_stamp_changes(qapp, tmp_path):
     from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
 
     html = tmp_path / "demo.html"

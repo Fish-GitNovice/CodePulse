@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import TYPE_CHECKING, Any, AsyncIterator
+from urllib.parse import urlsplit
 
 import openai as _openai
 from openai import AsyncOpenAI
@@ -68,6 +70,7 @@ class OpenAIProvider:
         self._client = disable_redirects(AsyncOpenAI(
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         ))
+        self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.openai.com"
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
@@ -248,9 +251,23 @@ class OpenAIProvider:
                             raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{text}")
                         if etype == "response.incomplete" and reason in {"max_output_tokens", "length", None}:
                             raise ResponseIncompleteError(f"OpenAI 响应未成功完成：{etype}；{text}")
+                        err_code = str(getattr(detail, "code", None) or getattr(event, "code", None) or "").lower()
+                        lowered = f"{err_code} {text.lower()}"
+                        if any(term in lowered for term in ("rate_limit", "too_many_requests")) or re.search(r"\b429\b", lowered):
+                            raise RateLimitError(f"OpenAI 限流：{text}")
+                        if any(term in lowered for term in (
+                            "server_error", "overloaded", "service_unavailable", "bad_gateway",
+                            "gateway_timeout", "timeout",
+                        )) or re.search(r"\b(?:500|502|503|504|529)\b", lowered):
+                            raise UpstreamError(f"OpenAI 上游暂时不可用：{text}")
                         raise LLMError(f"OpenAI 请求失败：{etype}；{text}")
             if not completed:
                 raise UpstreamError("OpenAI 响应异常断流，未收到 response.completed")
+            if not kwargs.get("store", False) and output_items:
+                output_items = [
+                    item for item in output_items
+                    if not (item.get("type") == "reasoning" and not item.get("encrypted_content"))
+                ]
             stop_reason = "tool_calls" if has_calls else "end_turn"
             # 思考块收尾：Responses 的推理摘要没有签名（也不参与回传），但上层
             # 靠 ThinkingComplete 才把这一轮的思考整块入库/折叠展示——只发
@@ -276,19 +293,28 @@ class OpenAIProvider:
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务
         except _openai.AuthenticationError as e:
-            raise AuthenticationError(f"OpenAI 认证失败：{safe_error_text(e)}") from e
+            raise AuthenticationError(
+                f"认证失败（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
         except _openai.RateLimitError as e:
-            raise RateLimitError(f"OpenAI 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
+            raise RateLimitError(
+                f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                retry_after=parse_retry_after(e),
+            ) from e
         except _openai.APIConnectionError as e:
             # 本机代理死亡、DNS 失败等都归这里
-            raise NetworkError(f"OpenAI 连接失败：{safe_error_text(e)}") from e
+            raise NetworkError(
+                f"连接失败（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
         except _openai.APIStatusError as e:
             if looks_like_prompt_too_long(e):
-                raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{safe_error_text(e)}") from e
+                raise PromptTooLongError(f"请求超过上下文窗口（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:
                 # 500/502/503/504 这类上游故障是瞬时的：归 UpstreamError（NetworkError
                 # 的子类）让 Agent 自动重试，而不是当作终态失败。措辞只说清故障本身，
                 # 「会自动重试」由 Agent 在决定重试时补——重试耗尽后那句承诺就是假的。
-                raise UpstreamError(f"上游返回 {status}：服务暂时不可用。") from e
-            raise LLMError(f"OpenAI API 错误：{safe_error_text(e)}") from e
+                raise UpstreamError(
+                    f"上游返回 {status}（端点：{self._endpoint_host}）：服务暂时不可用。"
+                ) from e
+            raise LLMError(f"接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e

@@ -25,10 +25,15 @@ from PySide6.QtGui import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.desktop.chat.desktop_stream import MarkdownStream
-from codepulse.desktop.workspace.desktop_tables import reflow_tables, strip_leading_empty_header_blocks, style_tables
+from codepulse.desktop.chat.desktop_stream import MarkdownStream, set_prepared_markdown
+from codepulse.desktop.workspace.desktop_tables import (
+    TABLE_CELL_BLOCK, reflow_tables, strip_leading_empty_header_blocks, style_tables,
+)
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, text_font
-from codepulse.stream_markdown import PlainLabelStream, fence_blocks
+from codepulse.stream_markdown import (
+    PlainLabelStream, _fence_closer, _is_nested_fence_closer, _match_fence_opener_indent,
+    _match_nested_fence_opener, _strip_fence_indent, fence_blocks,
+)
 
 
 # Fallback status offset while a fence has not yet grown into a card.
@@ -95,10 +100,29 @@ CODE_TOKEN_RE = re.compile(
 )
 
 
-def _isolated_emphasis(text, paragraph):
+def _isolated_emphasis(text, paragraph, *, between_code=False):
     """A lone CJK connector between code spans should not become a bold island."""
+    if not between_code:
+        return False
     text = text.strip()
     return bool(text != paragraph.strip() and re.fullmatch(r'[\u3400-\u9fff]', text))
+
+
+def _is_between_code_fragments(items, index):
+    """Return True when the nearest non-whitespace fragments on both sides are code."""
+    left_code = False
+    for i in range(index - 1, -1, -1):
+        txt, is_code = items[i]
+        if txt.strip():
+            left_code = is_code
+            break
+    if not left_code:
+        return False
+    for i in range(index + 1, len(items)):
+        txt, is_code = items[i]
+        if txt.strip():
+            return is_code
+    return False
 
 
 # 模型写"小节标题"最常用的不是 `###`，而是**整行加粗**：`**他的身份和内容方向**`。
@@ -126,9 +150,15 @@ def _standalone_bold(block):
     while not iterator.atEnd():
         fragment = iterator.fragment()
         if fragment.isValid() and fragment.text().strip():
+            fmt = fragment.charFormat()
+            # Qt/MD4C 与 _normalize_text_fonts 不会给行内代码芯片写粗体字重；
+            # 只要同段其余非代码文字全部加粗，含芯片的小节标题同样成立。
+            if fmt.fontFixedPitch():
+                iterator += 1
+                continue
             length = len(fragment.text())
             visible += length
-            if fragment.charFormat().fontWeight() >= 600:
+            if fmt.fontWeight() >= 600:
                 bold += length
         iterator += 1
     return bool(visible) and bold >= visible
@@ -141,13 +171,23 @@ def _standalone_bold(block):
 # 的是文档/产物，点进去是预览；目录（`D:\REA`、`D:\nodejs`、
 # `C:\Program Files\nodejs`）在正文里只是位置说明，点开只会在浏览器里铺一页
 # 目录索引——那就保持普通文字，没有手型、没有悬停、没有跳转。
-LINK_URL_RE = re.compile(r'(?:https?|file)://[^\s<>"\'`]+')
-LINK_PATH_RE = re.compile(r'(?<![\w])[A-Za-z]:[\\/](?:[^\s\\/:*?"<>|]+[\\/])*[^\s\\/:*?"<>|]+')
+LINK_URL_RE = re.compile(
+    r'https?://[^\s<>"\'`\u3000-\u303f\u3400-\u9fff\uff00-\uffef]+'
+    r'|file://[^\s<>"\'`]+'
+)
+LINK_PATH_RE = re.compile(
+    r'(?<![\w])[A-Za-z]:[\\/](?:[^\s\\/:*?"<>|，。、；：！？（）【】「」『』]+[\\/])*'
+    r'[^\s\\/:*?"<>|，。、；：！？（）【】「」『』]+'
+)
+_PATH_TRAILING_CJK_EXT = re.compile(
+    r'^((?:.*[\\/])?[^\\/]+?\.[A-Za-z0-9]{1,12})[\u3000-\u303f\u3400-\u9fff\uff00-\uffef].*$'
+)
 # 行内代码整段就是一条路径时允许空格（`C:\Program Files\x.txt`）：正文靠空格
 # 断词，代码芯片里没有这个边界，含空格的路径只能是"整段都是路径"。
 LINK_CHIP_PATH_RE = re.compile(r'[A-Za-z]:[\\/][^<>|*?"`\r\n]+')
-# 紧跟在地址后面的标点属于句子，不属于链接。
+# 紧跟在地址后面的标点属于句子，不属于链接（成对括号如 Wikipedia 链接除外）。
 LINK_TRAILERS = '.,;:!?)]}>\'"。，、；：！？）】」』'
+_PAIRED_CLOSERS = {')': '(', ']': '[', '}': '{'}
 # 后缀超过这个长度就不像扩展名了（`v1.2024-11-17-release` 那种目录名）。
 PATH_SUFFIX_LIMIT = 12
 # 项目内的相对路径（`README.md`、`output/report.md`、`报告.md`）：没有盘符也没有
@@ -156,13 +196,14 @@ PATH_SUFFIX_LIMIT = 12
 #
 # 字符表刻意收窄到 `\w` 与连字符（`\w` 已经含中日韩汉字）：正文是连着写的，
 # 放开到"非空白"会把前一句的「报告已经生成：」一起吞进 token（全角冒号不是
-# ASCII `:`，挡不住）。
+# ASCII `:`，挡不住）。尾部边界只限制 ASCII 标识符字符，允许「详见README.md文件」。
 LINK_RELATIVE_RE = re.compile(
     r'(?<![\w.~/\\:\-])'
     r'(?:[\w\-]+[\\/])*'
     r'[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z0-9]{1,12}'
-    r'(?![\w])'
+    r'(?![A-Za-z0-9_])'
 )
+_LEADING_CJK_RE = re.compile(r'^[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+(?=[A-Za-z0-9_])')
 # 同一个 token 的存在性多久重问一次磁盘：流式期间每帧都会扫一遍正文，命中缓存
 # 就是一次字典查找；而"文件是这一轮才写出来的"要能在两秒内认出来。
 RELATIVE_LINK_TTL = 2.0
@@ -191,6 +232,17 @@ def resolved_root(root):
     return base
 
 
+def _trim_link_trailers(token: str) -> str:
+    """Strip sentence-ending punctuation while preserving balanced (), [], {} in URLs."""
+    while token and token[-1] in LINK_TRAILERS:
+        last = token[-1]
+        opener = _PAIRED_CLOSERS.get(last)
+        if opener is not None and token.count(last) <= token.count(opener):
+            break
+        token = token[:-1]
+    return token
+
+
 def path_is_file(text):
     """路径末段像不像一个文件名：有后缀，且不是 `.codepulse` 这种隐藏目录。
 
@@ -200,7 +252,7 @@ def path_is_file(text):
     """
     segment = re.split(r'[\\/]', text.rstrip('\\/'))[-1]
     stem, dot, suffix = segment.rpartition('.')
-    if not dot or not suffix.isalnum() or len(suffix) > PATH_SUFFIX_LIMIT:
+    if not dot or not suffix.isascii() or not suffix.isalnum() or len(suffix) > PATH_SUFFIX_LIMIT:
         return False
     return bool(stem.strip('.'))
 
@@ -247,19 +299,29 @@ def link_matches(text, resolve=None):
     found = []
     if '://' in text:
         for match in LINK_URL_RE.finditer(text):
-            token = match.group(0).rstrip(LINK_TRAILERS)
+            token = _trim_link_trailers(match.group(0))
             if token:
                 found.append((match.start(), match.start() + len(token)))
     if ':' in text and ('/' in text or '\\' in text):
         for match in LINK_PATH_RE.finditer(text):
-            token = match.group(0).rstrip(LINK_TRAILERS)
+            token = _trim_link_trailers(match.group(0))
+            trimmed = _PATH_TRAILING_CJK_EXT.match(token)
+            if trimmed:
+                token = trimmed.group(1)
             if token and path_is_file(token):
                 found.append((match.start(), match.start() + len(token)))
     if resolve is not None and ('.' in text or '/' in text or '\\' in text):
         for match in LINK_RELATIVE_RE.finditer(text):
-            token = match.group(0).rstrip(LINK_TRAILERS)
+            start_pos = match.start()
+            token = _trim_link_trailers(match.group(0))
             if token and resolve(token):
-                found.append((match.start(), match.start() + len(token)))
+                found.append((start_pos, start_pos + len(token)))
+            elif token:
+                lead = _LEADING_CJK_RE.match(token)
+                if lead:
+                    sub = token[lead.end():]
+                    if sub and resolve(sub):
+                        found.append((start_pos + lead.end(), start_pos + len(token)))
     found.sort()
     result, end = [], -1
     for start, stop in found:
@@ -465,27 +527,23 @@ class CodeCardMixin:
         """CommonMark folds a soft break into a space; keep the model's own lines.
 
         Two trailing spaces are CommonMark's hard-break syntax, which renders as
-        a real line break instead of a space. Fenced code keeps its literal text.
+        a real line break instead of a space. Fenced code (including inside lists
+        and blockquotes) keeps its literal text.
         """
-        from codepulse.stream_markdown import _STYLE_FENCE, _fence_closer
-
         lines = text.split("\n")
         out = []
-        fence_marker = None
+        fence = None
         for index, line in enumerate(lines):
-            if fence_marker is not None:
+            if fence is not None:
                 out.append(line)
-                if _fence_closer(fence_marker[0], len(fence_marker)).fullmatch(line):
-                    fence_marker = None
+                if _is_nested_fence_closer(line, fence[0], fence[1]):
+                    fence = None
                 continue
-            opener = _STYLE_FENCE.match(line)
-            if opener is not None:
-                marker = opener.group(1)
-                rest = line[opener.end():]
-                if marker[0] == "~" or "`" not in rest:
-                    fence_marker = marker
-                    out.append(line)
-                    continue
+            opened = _match_nested_fence_opener(line)
+            if opened is not None:
+                fence = (opened[0], opened[1])
+                out.append(line)
+                continue
             following = lines[index + 1] if index + 1 < len(lines) else ""
             if line.strip() and following.strip():
                 cur_list = cls._LIST_START_RE.match(line)
@@ -509,8 +567,7 @@ class CodeCardMixin:
         scratch = QTextDocument()
         scratch.setDefaultFont(self._body_font())
         scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
-        scratch.setMarkdown(text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
-                            | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+        set_prepared_markdown(scratch, text)
         strip_leading_empty_header_blocks(scratch)
         # Raw HTML is disabled; additionally strip all link schemes outside http(s)
         # (and strip Markdown image elements to prevent automatic SMB/local fetches).
@@ -563,8 +620,7 @@ class CodeCardMixin:
         if highlight and code_ranges:
             self._highlight_code_blocks(code_ranges, document=scratch)
         if '`' in text:
-            important_code = {match[1].strip() for match in re.findall(
-                r'(?:\*\*|__)(`+)([^\n]+?)\1(?:\*\*|__)', text)}
+            important_code = self._important_code_occurrences(text)
             self._style_inline_code(scratch, important=important_code)
         # 链接最后收口：行内代码芯片会重写前景色，先上链接色就会被压回代码色。
         self._annotate_links(scratch)
@@ -690,11 +746,15 @@ class CodeCardMixin:
                     if fragment.isValid():
                         runs.append((fragment.position(), fragment.length(), fragment.charFormat(), fragment.text()))
                     iterator += 1
-                for position, length, emphasis, fragment_text in runs:
+                run_flags = [(fragment_text, emphasis.fontFixedPitch()) for _, _, emphasis, fragment_text in runs]
+                for idx, (position, length, emphasis, fragment_text) in enumerate(runs):
                     emphasis.clearProperty(QTextFormat.Property.FontSizeAdjustment)
                     emphasis.clearProperty(QTextFormat.Property.FontPointSize)
                     emphasis.setProperty(QTextFormat.Property.FontPixelSize, size)
-                    emphasis.setFontWeight(400 if _isolated_emphasis(fragment_text, block.text()) else 700)
+                    between_code = _is_between_code_fragments(run_flags, idx)
+                    emphasis.setFontWeight(
+                        400 if _isolated_emphasis(fragment_text, block.text(), between_code=between_code) else 700
+                    )
                     cursor.setPosition(position)
                     cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(emphasis)
@@ -797,11 +857,51 @@ class CodeCardMixin:
             block = block.next()
 
         if seen_table:
-            style_tables(document, self._body_font())
+            wrap_w = (
+                self.body.lineWrapColumnOrWidth()
+                if (self.body.lineWrapMode() == self.body.LineWrapMode.FixedPixelWidth
+                    and self.body.lineWrapColumnOrWidth() > 0)
+                else self.body.viewport().width()
+            )
+            style_tables(document, self._body_font(), width=wrap_w if wrap_w > 0 else None)
+
+    @staticmethod
+    def _important_code_occurrences(text: str) -> set[tuple[str, int]]:
+        """Return ``(code_text, occurrence_index)`` pairs wrapped in ``**...**`` / ``__...__``."""
+        from codepulse.stream_markdown import _code_span_ranges
+
+        result: set[tuple[str, int]] = set()
+        counts: dict[str, int] = {}
+        fence = None
+        for line in text.splitlines():
+            if fence is not None:
+                if _is_nested_fence_closer(line, fence[0], fence[1]):
+                    fence = None
+                continue
+            opened = _match_nested_fence_opener(line)
+            if opened is not None:
+                fence = (opened[0], opened[1])
+                continue
+            if '`' not in line:
+                continue
+            for s, e in _code_span_ranges(line):
+                raw = line[s:e]
+                ticks = len(raw) - len(raw.lstrip('`'))
+                inner = raw[ticks:-ticks].strip()
+                if not inner:
+                    continue
+                idx = counts.get(inner, 0)
+                counts[inner] = idx + 1
+                before = line[max(0, s - 2):s]
+                after = line[e:min(len(line), e + 2)]
+                if (before == '**' and after == '**') or (before == '__' and after == '__'):
+                    result.add((inner, idx))
+        return result
 
     def _style_inline_code(self, document, *, important=()):
         """Give a few reference points blue emphasis; keep ordinary code neutral."""
         spans = []
+        occ_counts: dict[str, int] = {}
         block = document.firstBlock()
         while block.isValid():
             fmt = block.blockFormat()
@@ -813,8 +913,15 @@ class CodeCardMixin:
                     if (fragment.isValid() and fragment.charFormat().fontFixedPitch()
                             and not fragment.charFormat().isAnchor()):
                         text = fragment.text().strip()
+                        occ_idx = occ_counts.get(text, 0)
+                        occ_counts[text] = occ_idx + 1
                         weight = 0
-                        if text in important or (fragment.charFormat().fontWeight() >= 600 and not fmt.headingLevel()):
+                        is_explicit = (
+                            (text, occ_idx) in important
+                            or text in important
+                            or (fragment.charFormat().fontWeight() >= 600 and not fmt.headingLevel())
+                        )
+                        if is_explicit:
                             weight = 4
                         elif re.search(r'(?:[/\\]|\.(?:py|java|js|jsx|ts|tsx|vue|html|css|json|ya?ml|toml|xml|md|sql|properties)\b)', text, re.I):
                             weight = 3
@@ -1073,6 +1180,7 @@ class CodeCardMixin:
             # 只有夹在正文里的行内芯片按 INLINE_CODE_SCALE 缩一档。
             fenced = (block_style.hasProperty(QTextFormat.Property.BlockCodeFence)
                       or block_style.hasProperty(QTextFormat.Property.BlockCodeLanguage))
+            block_frags = []
             iterator = block.begin()
             while not iterator.atEnd():
                 fragment = iterator.fragment()
@@ -1082,13 +1190,23 @@ class CodeCardMixin:
                     code = fmt.fontFixedPitch() or any(
                         family.casefold() in {"consolas", "monospace", "courier", "courier new"}
                         for family in families)
-                    weight = fmt.fontWeight()
-                    if not code and weight >= 600 and _isolated_emphasis(fragment.text(), block.text()):
-                        weight = 400
-                    ranges.append((max(start, fragment.position()),
-                                   min(end, fragment.position()+fragment.length()),
-                                   code, weight, fenced))
+                    block_frags.append((
+                        fragment.position(),
+                        fragment.length(),
+                        fragment.text(),
+                        code,
+                        fmt.fontWeight(),
+                    ))
                 iterator += 1
+            frag_flags = [(txt, is_code) for _, _, txt, is_code, _ in block_frags]
+            block_text = block.text()
+            for idx, (f_pos, f_len, f_txt, code, weight) in enumerate(block_frags):
+                if (not code and weight >= 600
+                        and _isolated_emphasis(
+                            f_txt, block_text, between_code=_is_between_code_fragments(frag_flags, idx)
+                        )):
+                    weight = 400
+                ranges.append((max(start, f_pos), min(end, f_pos + f_len), code, weight, fenced))
             block = block.next()
         inline_size = max(1, round(self.font_size * typography.INLINE_CODE_SCALE))
         family = self.font_family
@@ -1153,14 +1271,13 @@ class CodeCardMixin:
             text = block.text()
             end = block.position() + block.length()
             if not text.strip():
-                # 空行在代码块内部很常见：仅当带有代码块属性或衔接下一条代码行时续接，
-                # 避免把 `---`/表格边界空行粘进上一代码块导致围栏匹配失败。
+                blk_fmt = block.blockFormat()
+                in_fence_blank = (
+                    blk_fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)
+                    or blk_fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
+                )
+                # 空行在代码块内部很常见：既包括块中/块尾空行，也包括围栏第一行就是空行。
                 if current:
-                    blk_fmt = block.blockFormat()
-                    in_fence_blank = (
-                        blk_fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)
-                        or blk_fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
-                    )
                     if not in_fence_blank and not blk_fmt.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
                         probe = block.next()
                         while probe.isValid() and not probe.text().strip():
@@ -1184,11 +1301,26 @@ class CodeCardMixin:
                     else:
                         runs.append(current)
                         current = None
+                elif in_fence_blank and QTextCursor(block).currentTable() is None:
+                    # 围栏首行即空行：确认下方紧接同一围栏里的非空代码行后再起段，
+                    # 保证与 `_fence_blocks` 的行数对齐，不丢代码卡片与复制按钮。
+                    probe = block.next()
+                    has_code_body = False
+                    while probe.isValid():
+                        pfmt = probe.blockFormat()
+                        if not (pfmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)
+                                or pfmt.hasProperty(QTextFormat.Property.BlockCodeFence)):
+                            break
+                        if probe.text().strip():
+                            has_code_body = True
+                            break
+                        probe = probe.next()
+                    if has_code_body:
+                        current = (block.position(), end)
                 block = block.next()
                 continue
-            # 标题和列表项都不是围栏里的代码行，哪怕整行只有一个 code span：
-            # `#### \`disconnect(name)\`` 与 `- \`backend/run.py\`` 曾因此被算进
-            # 代码块，前者丢卡片，后者跳过列表圆点间距字体。
+            # 标题、列表项和表格单元格都不是围栏里的代码行，哪怕整行只有一个 code span：
+            # `#### \`disconnect(name)\``、`- \`backend/run.py\`` 与 `| \`pytest\` |` 不得被算进代码块。
             code_line = not block.blockFormat().headingLevel() and block.textList() is None
             iterator = block.begin()
             while code_line and not iterator.atEnd():
@@ -1197,6 +1329,11 @@ class CodeCardMixin:
                         and not fragment.charFormat().fontFixedPitch()):
                     code_line = False
                 iterator += 1
+            if code_line and (
+                block.blockFormat().boolProperty(TABLE_CELL_BLOCK)
+                or QTextCursor(block).currentTable() is not None
+            ):
+                code_line = False
             if code_line:
                 if current and current[1] == block.position():
                     current = (current[0], end)
@@ -1231,8 +1368,6 @@ class CodeCardMixin:
         记下来，下次只扫新增的完整行，把 O(n²) 的全文 `splitlines + fullmatch`
         降成 O(增量)。
         """
-        from codepulse.stream_markdown import FENCE, _fence_closer
-
         sealed_sources = self._sealed_md_sources
         sealed_key = tuple(len(source) for source in sealed_sources)
         sealed_cache = getattr(self, "_sealed_fence_cache", None)
@@ -1255,31 +1390,32 @@ class CodeCardMixin:
             prev_cut = len(scan[0])
             closed = list(scan[1])
             body = None if scan[2] is None else list(scan[2])
-            marker, language = scan[3], scan[4]
+            marker, language, indent = scan[3], scan[4], scan[5]
         else:
             prev_cut = 0
-            closed, body, marker, language = [], None, None, ''
+            closed, body, marker, language, indent = [], None, None, '', 0
 
         last_nl = text.rfind("\n")
         new_cut = last_nl + 1 if last_nl >= 0 else 0
         if new_cut > prev_cut:
             for line in text[prev_cut:new_cut].splitlines():
-                match = FENCE.fullmatch(line)
                 if body is None:
-                    if match:
-                        body, marker = [], match.group(1)
-                        language = match.group(2).strip()
+                    opened = _match_fence_opener_indent(line)
+                    if opened is not None:
+                        marker, language, indent = opened
+                        body = []
                 elif _fence_closer(marker[0], len(marker)).fullmatch(line):
                     closed.append((language, body))
-                    body, marker, language = None, None, ''
+                    body, marker, language, indent = None, None, '', 0
                 else:
-                    body.append(line)
+                    body.append(_strip_fence_indent(line, indent))
             self._live_fence_scan = (
                 text[:new_cut],
                 tuple(closed),
                 None if body is None else tuple(body),
                 marker,
                 language,
+                indent,
             )
 
         # 未以换行结束的最后一行单独试探，不污染已冻结的 `new_cut` 状态。
@@ -1287,14 +1423,14 @@ class CodeCardMixin:
         open_block = None
         if new_cut < len(text):
             tail_line = text[new_cut:]
-            match = FENCE.fullmatch(tail_line)
             if body is None:
-                if match:
-                    open_block = (match.group(2).strip(), [])
+                opened = _match_fence_opener_indent(tail_line)
+                if opened is not None:
+                    open_block = (opened[1], [])
             elif _fence_closer(marker[0], len(marker)).fullmatch(tail_line):
                 tail_closed = [*closed, (language, body)]
             else:
-                open_block = (language, [*body, tail_line])
+                open_block = (language, [*body, _strip_fence_indent(tail_line, indent)])
         elif body is not None:
             open_block = (language, body)
 
@@ -1395,12 +1531,17 @@ class CodeCardMixin:
             language, content = blocks[index]
             if len([line for line in content if line.strip()]) <= 1:
                 continue
-            # 行数不等必然不匹配，先挡掉再建比较列表：流式期间每个代码块
-            # 每帧都会走到这里，逐块建全量行列表是大头。
-            if len(content) != len(lines):
-                continue
-            if [line.rstrip() for line in content] == lines:
+            # 行数不等必然不匹配，先挡掉再建比较列表；Qt Markdown 导入器会丢掉
+            # 围栏开头的纯空行，首行空时同时允许按去前导空行对齐。
+            if len(content) == len(lines) and [line.rstrip() for line in content] == lines:
                 return index
+            first_non_empty = 0
+            while first_non_empty < len(content) and not content[first_non_empty].strip():
+                first_non_empty += 1
+            if first_non_empty:
+                trimmed = content[first_non_empty:]
+                if len(trimmed) == len(lines) and [line.rstrip() for line in trimmed] == lines:
+                    return index
         return None
 
     def _framed_ranges(self, ranges=None):
@@ -1541,10 +1682,16 @@ class CodeCardMixin:
                     cursor.mergeCharFormat(style)
                 block = block.next()
 
-    def _apply_code_reveal(self):
+    def _apply_code_reveal(self, *, focused_button=None, unfocused_button=None):
         """Show a card's copy icon only while that card is hovered or focused."""
         for index, button in enumerate(self._code_buttons):
-            button.set_revealed(index == self._hovered_code or button.hasFocus())
+            if button is unfocused_button:
+                focused = False
+            elif button is focused_button:
+                focused = True
+            else:
+                focused = button.hasFocus()
+            button.set_revealed(index == self._hovered_code or focused)
 
     def _set_hovered_code(self, index):
         if self._hovered_code == index:
@@ -1580,6 +1727,10 @@ class CodeCardMixin:
             QEvent.Type.FocusIn, QEvent.Type.FocusOut,
         ):
             self._sync_code_hover_from_cursor()
+            self._apply_code_reveal(
+                focused_button=obj if event.type() == QEvent.Type.FocusIn else None,
+                unfocused_button=obj if event.type() == QEvent.Type.FocusOut else None,
+            )
         return super().eventFilter(obj, event)
 
     def _pad_code_first_message(self):

@@ -399,14 +399,19 @@ def test_settings_window_is_not_modal(window):
 
 def test_changing_a_setting_persists_immediately(window):
     """即改即存：拨一下「显示用量」就落盘，不需要点保存。"""
+    import json
     from PySide6.QtWidgets import QCheckBox
 
     window._open_settings_now()
     page = window._settings_dialog
-    box = page.findChild(QCheckBox, "settingsUsage")
-    assert box is not None
     before = window.preferences.show_usage
-    box.setChecked(not before)
+    if getattr(page, "web_bridge", None) is not None:
+        ack = json.loads(page.web_bridge.savePreferencesWithAck(json.dumps({"usage": not before})))
+        assert ack["ok"] is True
+    else:
+        box = page.findChild(QCheckBox, "settingsUsage")
+        assert box is not None
+        box.setChecked(not before)
     QApplication.processEvents()
     assert window.preferences.show_usage is (not before)
     saved = desktop_panels.load_window_preferences(window.project, len(window.providers))
@@ -419,18 +424,23 @@ def test_changing_a_setting_persists_immediately(window):
 
 def test_save_failure_still_reports_in_the_status_bar(window, monkeypatch):
     """静默的只该是"成功"这一种预期结果；失败必须照旧说出来。"""
+    import json
     from PySide6.QtWidgets import QCheckBox
 
     window._open_settings_now()
     page = window._settings_dialog
-    box = page.findChild(QCheckBox, "settingsUsage")
-    assert box is not None
 
     def fails(*_args, **_kwargs):
         raise OSError("磁盘只读")
 
     monkeypatch.setattr(desktop_panels, "save_window_preferences", fails)
-    box.setChecked(not box.isChecked())
+    if getattr(page, "web_bridge", None) is not None:
+        ack = json.loads(page.web_bridge.savePreferencesWithAck(json.dumps({"usage": not window.preferences.show_usage})))
+        assert ack["ok"] is False
+    else:
+        box = page.findChild(QCheckBox, "settingsUsage")
+        assert box is not None
+        box.setChecked(not box.isChecked())
     QApplication.processEvents()
     assert "保存设置失败" in window.status.text()
     assert "磁盘只读" in window.status.text()
@@ -533,8 +543,12 @@ def test_settings_dialog_is_populated_and_fits_on_screen(window):
     window._open_settings_now()
     dialog = window._settings_dialog
     assert dialog is not None
-    labels = [item.text() for item in dialog.findChildren(QLabel)]
-    assert sum(1 for text in labels if text.strip()) >= 10
+    if getattr(dialog, "web_bridge", None) is not None:
+        assert getattr(dialog, "web_view", None) is not None
+        assert len(dialog.web_bridge.build_initial_state()) >= 10
+    else:
+        labels = [item.text() for item in dialog.findChildren(QLabel)]
+        assert sum(1 for text in labels if text.strip()) >= 10
     assert dialog._acrylic is False                     # opaque glass: never composites blank
     # 面板是居中的固定宽度列，不铺满整个内容区；它必须落在可用屏幕内。
     available = window.screen().availableGeometry()
@@ -563,7 +577,8 @@ def test_settings_window_fits_over_the_chat_at_different_sizes(window, size):
     texts = {button.text() for button in dialog.findChildren(QPushButton)}
     assert "返回对话" not in texts
     assert "保存" not in texts and "取消" not in texts
-    assert len(dialog.findChildren(QScrollArea)) >= 1
+    if getattr(dialog, "web_view", None) is None:
+        assert len(dialog.findChildren(QScrollArea)) >= 1
     dialog.reject()
     QApplication.processEvents()
 
@@ -600,35 +615,45 @@ def test_settings_dialog_is_roomy_on_a_normal_screen(window):
     dialog = window._settings_dialog
     assert dialog is not None
     assert dialog.width() >= 600 and dialog.height() >= 500
-    assert len(dialog.findChildren(QScrollArea)) >= 1
+    if getattr(dialog, "web_view", None) is None:
+        assert len(dialog.findChildren(QScrollArea)) >= 1
     dialog.reject()
     QApplication.processEvents()
 
 
 def test_settings_categories_match_the_definition_and_save_immediately(window):
-    from PySide6.QtWidgets import QListWidget, QStackedWidget
+    import json
+    from PySide6.QtWidgets import QCheckBox, QListWidget, QStackedWidget
 
     from codepulse.desktop.settings.desktop_preferences_ui import CATEGORY_DEFS
 
     window._open_settings_now()
     page = window._settings_dialog
-    navigation = page.findChild(QListWidget, "settingsCategories")
-    contents = page.findChild(QStackedWidget, "settingsContents")
-    expected = [title for _name, title, _symbol in CATEGORY_DEFS]
-    assert [navigation.item(i).text() for i in range(navigation.count())] == expected
-    # 导航顺序就是内容栈顺序：改分类表时这条会一起红。
-    for row in range(len(expected)):
-        navigation.setCurrentRow(row)
-        assert contents.currentIndex() == row
-    # 没有「保存」按钮：改完立刻生效。
-    from PySide6.QtWidgets import QCheckBox
-
-    box = page.findChild(QCheckBox, "settingsUsage")
-    assert box is not None
-    before = window.preferences.show_usage
-    box.setChecked(not before)
-    QApplication.processEvents()
-    assert window.preferences.show_usage is (not before)
+    if getattr(page, "web_bridge", None) is not None:
+        from codepulse.desktop.settings.desktop_settings_web import WEB_CATEGORY_IDS
+        for cat_id in WEB_CATEGORY_IDS:
+            assert window._settings_builder.show_named_category(cat_id) is True
+        before = window.preferences.show_usage
+        ack = json.loads(page.web_bridge.savePreferencesWithAck(json.dumps({"usage": not before})))
+        assert ack["ok"] is True
+        QApplication.processEvents()
+        assert window.preferences.show_usage is (not before)
+    else:
+        navigation = page.findChild(QListWidget, "settingsCategories")
+        contents = page.findChild(QStackedWidget, "settingsContents")
+        expected = [title for _name, title, _symbol in CATEGORY_DEFS]
+        assert [navigation.item(i).text() for i in range(navigation.count())] == expected
+        # 导航顺序就是内容栈顺序：改分类表时这条会一起红。
+        for row in range(len(expected)):
+            navigation.setCurrentRow(row)
+            assert contents.currentIndex() == row
+        # 没有「保存」按钮：改完立刻生效。
+        box = page.findChild(QCheckBox, "settingsUsage")
+        assert box is not None
+        before = window.preferences.show_usage
+        box.setChecked(not before)
+        QApplication.processEvents()
+        assert window.preferences.show_usage is (not before)
     page.reject()
     QApplication.processEvents()
 
@@ -678,63 +703,44 @@ def test_settings_page_has_no_back_to_chat_button(window):
     assert window._settings_dialog is None
 
 
-def _sidebar_account_chip(window):
-    """侧栏底部的账号胶囊（点击直接打开设置中的个人资料）。"""
-    return window.sidebar_navigation.account_chip
-
-
-def test_account_chip_sits_at_the_bottom_left(window):
-    """账号胶囊住在悬浮账号栏里：栏钉在侧栏底缘，列表从栏背后穿过。
-
-    2026-11-03 参考界面的分层感：栏不再占布局里的一行（旧设计是「分隔线 +
-    胶囊行」拼在列表下方），而是铺在滚动区上方的覆盖层——栏顶永远压着一条
-    被裁掉一半的会话行。整栏一块平色（同日用户定稿去掉渐变投影带），胶囊
-    上下的留白仍须相等（2026-11-02 用户报过「底色上下留白不一样」）。
-    """
-    button = _sidebar_account_chip(window)
+def test_settings_button_sits_at_the_bottom_footer(window):
+    """侧栏底部的设置入口住在悬浮底栏里：栏钉在侧栏底缘，上下留白对称。"""
+    settings_button = window.sidebar_navigation.settings_destination
     sidebar = window.navigation_sidebar
     footer = sidebar.account_footer
     assert footer is not None and footer.parent() is sidebar
+    assert not hasattr(window.sidebar_navigation, "account_chip")
     # 悬浮栏不进侧栏布局：布局里没有它，列表视口才能一直伸到底缘。
     layout = sidebar.layout()
     layout_widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
     assert footer not in [widget for widget in layout_widgets if widget is not None]
-    assert button.parentWidget().parentWidget() is footer
-    chip_row = button.parentWidget()
+    assert settings_button.parentWidget().parentWidget() is footer
+    chip_row = settings_button.parentWidget()
     chip_margins = chip_row.layout().contentsMargins()
-    chip_spacing = chip_row.layout().spacing()
-    settings_button = window.sidebar_navigation.settings_destination
     assert chip_margins.top() == chip_margins.bottom()
-    # 扩大后的底色左右各留 8，内部头像与文字自行留白；设置按钮固定在最右侧。
     assert chip_margins.left() == 8 and chip_margins.right() == 8
-    assert button.mapTo(sidebar, QPoint()).x() == 8
-    assert settings_button.parentWidget() is chip_row
+    assert settings_button.mapTo(sidebar, QPoint()).x() == 8
     assert settings_button.x() + settings_button.width() == chip_row.width() - 8
-    assert button.width() + chip_spacing + settings_button.width() == chip_row.width() - 8 - 8
-    # 栏的下缘钉在侧栏底缘；整栏一块平色，胶囊直接落在表面里。
+    assert settings_button.width() == chip_row.width() - 16
+    # 栏的下缘钉在侧栏底缘；整栏一块平色。
     assert footer.mapTo(sidebar, footer.rect().bottomLeft()).y() == sidebar.height() - 1
     footer_margins = footer.layout().contentsMargins()
     assert footer_margins.top() == 0 and footer_margins.bottom() == 0
-    chip_top = button.mapTo(sidebar, QPoint()).y()
-    assert chip_top == footer.mapTo(sidebar, QPoint()).y() + chip_margins.top()
+    btn_top = settings_button.mapTo(sidebar, QPoint()).y()
+    assert btn_top == footer.mapTo(sidebar, QPoint()).y() + chip_margins.top()
+    # 底部「设置」按钮与顶部导航项（「定时任务」「插件」）保持同一行高，不显得厚重。
+    assert settings_button.height() == window.schedules_button.height()
+    assert settings_button.height() == window.plugins_button.height()
 
 
 def test_sidebar_account_footer_floats_without_divider(window):
-    """底部账号栏不画 1px 分隔线、没有投影带，整栏一块与列表同色的平色。
-
-    2026-11-01 用户要求「以线为边缘，然后把线弄长点」；2026-11-03 参考界面
-    （用户截图）改成悬浮层，同日用户定稿「把分层统一颜色」——渐变投影带
-    在 150% 缩放下横穿栏的中部、把颜色劈成两半，整栏回到一块平色；随后再按
-    参考截图把表面从抬高一档的 `sheet` 换成与列表同色的 `sidebar`。侧栏里
-    不再有任何 `_Rule`——分隔线只属于弹层。
-    """
-    from codepulse.desktop.shell.desktop_account import AccountFooter, _Rule
+    """底部设置栏不画 1px 分隔线、没有投影带，整栏一块与列表同色的平色。"""
+    from codepulse.desktop.shell.desktop_aether import AccountFooter
 
     sidebar = window.navigation_sidebar
-    assert sidebar.findChildren(_Rule) == [], "侧栏底部不再画分隔线"
     footer = sidebar.account_footer
     assert isinstance(footer, AccountFooter)
-    assert not hasattr(footer, "shadow_band"), "2026-11-03 用户定稿：整栏一块平色，不再有渐变投影带"
+    assert not hasattr(footer, "shadow_band"), "整栏一块平色，不再有渐变投影带"
 
 
 def test_turn_registry_honours_enabled_tools(tmp_path, monkeypatch):

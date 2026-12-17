@@ -9,6 +9,7 @@ import pytest
 import yaml
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QPushButton
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell import desktop_panels
@@ -276,8 +277,8 @@ def test_pending_project_rules_are_surfaced_and_trusted(window, app):
     selector = window.permission_menu
     popup = selector._create_popup()
     try:
-        assert not popup.policy_button.isHidden()
-        assert "待确认" in popup.policy_button.text()
+        # 权限弹层只保留「完全访问」开关，不再放项目权限配置入口（避免多出按钮/闪窗）。
+        assert not any(isinstance(child, QPushButton) for child in popup.findChildren(QPushButton))
     finally:
         popup.close()
 

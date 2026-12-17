@@ -81,14 +81,21 @@ class SessionTurn(SessionHost, TurnRunner):
         self._shared_loop = window.worker_loop()
         self.loop = self.task = self.agent = None
         self._cancel_requested = threading.Event()
+        self._worker_lock = threading.Lock()
         for name in (*SESSION_FIELDS, "providers", "provider_index", "project_backend",
                      "agent_tools", "team_tools", "team_manager", "agent_tool",
                      "worktree_manager", "file_history", "active_cwd",
                      "permission_mode", "plan_mode", "capability_mode", "max_iterations",
-                     "enabled_tools", "user_config_path", "mcp_trust_path", "model_scope"):
+                     "enabled_tools", "user_config_path", "mcp_trust_path", "config_trust_path", "model_scope",
+                     # 偏好快照：TurnRunner 里的记忆自动写入 / 回复自审 / 自定义指令
+                     # 都从这里读。漏拷任何一个，worker 里就是"没有这个属性"或静默走默认值。
+                     "preferences", "reply_review_enabled", "custom_instructions",
+                     "auto_checkpoints_enabled"):
             if hasattr(window, name):
                 value = getattr(window, name)
-                setattr(self, name, value.copy() if isinstance(value, (list, dict, set)) else value)
+                if isinstance(value, (list, dict, set)):
+                    value = value.copy()
+                setattr(self, name, value)
         services = getattr(window, "_automatic_memory_services", None)
         if not isinstance(services, list):
             services = window._automatic_memory_services = []
@@ -106,7 +113,7 @@ class SessionTurn(SessionHost, TurnRunner):
         self._reasoning_level = (
             window._model_runtime.requested_level_for(active_provider)
             if active_provider is not None and hasattr(window, "_model_runtime")
-            else getattr(window.preferences, "reasoning_level", "")
+            else getattr(getattr(window, "preferences", None), "reasoning_level", "")
         )
         self._apply_reasoning_level = with_reasoning_level
         for name in ("register_extra_tools", "_subagent_host", "effective_cwd",
@@ -124,11 +131,23 @@ class SessionTurn(SessionHost, TurnRunner):
 
     def cancel(self):
         self._cancel_requested.set()
-        gate = getattr(self, "gate_future", None)
+        lock = getattr(self, "_worker_lock", None)
+        if lock is not None:
+            with lock:
+                gate = getattr(self, "gate_future", None)
+                loop = self.loop
+                task = self.task
+        else:
+            gate = getattr(self, "gate_future", None)
+            loop = self.loop
+            task = self.task
         if gate is not None:
             gate.cancel()
-        if self.loop is not None and self.task is not None and not self.loop.is_closed():
-            self.loop.call_soon_threadsafe(self.task.cancel)
+        if loop is not None and task is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
 
 
 @dataclass
@@ -257,6 +276,8 @@ class DesktopRuns:
         from codepulse.session.hooks import HookBinding
 
         w = self.window
+        if not getattr(w, "providers", None):
+            return None
         if w.session_id is None:
             w.session_id = w.context_runtime.session_id
         w.session_controller.ensure_writer().mark_created()
@@ -271,17 +292,22 @@ class DesktopRuns:
         pending = w._pending_prompt
         include_attachments = pending[2] if pending and len(pending) > 2 else True
         extra_context = pending[3] if pending and len(pending) > 3 else ""
+        held_files = pending[4] if pending and len(pending) > 4 else w._attached_files
+        held_images = pending[5] if pending and len(pending) > 5 else w._attached_images
         run = SessionRun(runner, w._current_session_title(), gate={
             "prompt": prompt, "draft": draft,
             "include_attachments": include_attachments,
             "extra_context": extra_context,
-            "files": dict(w._attached_files) if include_attachments else {},
-            "images": list(w._attached_images.values()) if include_attachments else [],
+            "files": dict(held_files) if include_attachments else {},
+            "images": list(held_images.values()) if include_attachments else [],
             "goal": w.goal_text,
             "edit": w._editing_message.history_index if w._editing_message is not None else None,
         })
         self.runs[session_key(w.project, w.session_id)] = run
         w._cancel_requested = runner._cancel_requested
+        runtime_setup = getattr(w, "_runtime_setup", None)
+        if runtime_setup is not None and hasattr(runtime_setup, "bind_hook_subagent_runner"):
+            runtime_setup.bind_hook_subagent_runner(w.hook_engine)
         binding = HookBinding(w.hook_engine, w.context_runtime)
         steps = [(event, w._hook_payload(event, **({"prompt": prompt}
                   if event is HookEvent.USER_PROMPT_SUBMIT else {}))) for event in hook_events]
@@ -346,15 +372,24 @@ class DesktopRuns:
                     on_ready=lambda: self._launch_accepted_turn(
                         run, controller, page, gate, prompt, context))
         host = getattr(self, "window", None)
-        if hasattr(host, "_enqueue_persist") and hasattr(host, "prompt_history"):
+        if (
+            host is not None
+            and getattr(host, "project", None) == controller.project
+            and hasattr(host, "_enqueue_persist")
+            and hasattr(host, "prompt_history")
+        ):
             host.prompt_history, changed = prompt_history.append_memory(host.prompt_history, prompt)
             if getattr(host, "input", None) is not None:
                 host.input.history = host.prompt_history
             if changed:
                 host._enqueue_persist(prompt_history.save, controller.project / ".codepulse", list(host.prompt_history))
+        elif host is not None and hasattr(host, "_enqueue_persist"):
+            host._enqueue_persist(prompt_history.append, controller.project / ".codepulse", prompt)
         else:
             prompt_history.append(controller.project / ".codepulse", prompt)
-        controller.submit_user(prompt, images=gate["images"], attachment_context=context, defer_checkpoint=True)
+        from codepulse.desktop.chat.desktop_attachments import resolve_image_block
+        resolved_images = [resolve_image_block(img) for img in gate["images"]] if gate["images"] else []
+        controller.submit_user(prompt, images=resolved_images, attachment_context=context, defer_checkpoint=True)
         if sum(m.role == "user" for m in controller.conversation.history) == 1:
             run.title = prompt
         if page is not None and gate["edit"] is not None:
@@ -476,6 +511,8 @@ class DesktopRuns:
         w.send_controls.setCurrentWidget(w.send_button)
         w.permission_menu.setEnabled(not w.plan_mode)
         w._input_changed()
+        if hasattr(w, "_sync_sleep_guard"):
+            w._sync_sleep_guard()
 
     def park(self):
         if self.current() is not None:
@@ -689,6 +726,8 @@ class DesktopRuns:
         w.permission_menu.setEnabled(not w.plan_mode)
         w._set_chat_title(title or run.title)
         w._set_chat_mode(bool(w.conversation.history))
+        if hasattr(w, "_sync_sleep_guard"):
+            w._sync_sleep_guard()
         w._refresh_attachments()
         w._reload_skill_commands()
         w._refresh_usage()
@@ -729,12 +768,21 @@ class DesktopRuns:
     def close(self):
         for run in self.runs.values():
             if not run.running and run.controller.session_id is not None:
+                state = getattr(run, "state", None)
                 fields = getattr(run, "fields", None) or {}
-                total_in = int(fields.get("total_input_tokens", 0) or 0)
-                total_out = int(fields.get("total_output_tokens", 0) or 0)
-                cache_read = int(fields.get("cache_read_tokens", 0) or 0)
-                cache_write = int(fields.get("cache_write_tokens", 0) or 0)
-                last_input = fields.get("last_input_tokens")
+                if state is not None and getattr(state, "usage", None) is not None:
+                    base_in, base_out, base_cr, base_cw = state.usage
+                    total_in = int(base_in or 0)
+                    total_out = int(base_out or 0)
+                    cache_read = int(base_cr or 0)
+                    cache_write = int(base_cw or 0)
+                    last_input = getattr(state, "last_input", None)
+                else:
+                    total_in = int(fields.get("total_input_tokens", 0) or 0)
+                    total_out = int(fields.get("total_output_tokens", 0) or 0)
+                    cache_read = int(fields.get("cache_read_tokens", 0) or 0)
+                    cache_write = int(fields.get("cache_write_tokens", 0) or 0)
+                    last_input = fields.get("last_input_tokens")
                 for item in getattr(run, "pending", ()) or ():
                     if isinstance(item, events.Usage):
                         total_in += int(getattr(item, "input_tokens", 0) or 0)

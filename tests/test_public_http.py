@@ -12,7 +12,8 @@ import pytest
 from codepulse.desktop.desktop_tools import failure_reason
 from codepulse.failure_visibility import failure_presentation
 from codepulse.public_http import (
-    PublicAddressError, _checked, address_problem, is_public_address, public_target_async,
+    PublicAddressError, _checked, address_problem, is_public_address,
+    proxy_url_for, public_target, public_target_async,
 )
 from codepulse.tool import web
 
@@ -82,22 +83,90 @@ def test_lookup_failure_reaches_the_reader_with_the_resolved_address(monkeypatch
     monkeypatch.setattr(socket, "getaddrinfo",
                         lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.187", 443))])
     with pytest.raises(PublicAddressError) as exc:
-        asyncio.run(public_target_async("https://www.deepseek.com/"))
+        asyncio.run(public_target_async("https://198.18.0.187/"))
     message = str(exc.value)
     assert "198.18.0.187" in message and "fake-ip" in message
+
+    # Public domain names resolving to a local TUN proxy fake-ip are permitted by default.
+    assert asyncio.run(public_target_async("https://www.deepseek.com/")) == ("www.deepseek.com", "198.18.0.187")
+    assert public_target("https://www.deepseek.com/") == ("www.deepseek.com", "198.18.0.187")
 
 
 def test_the_short_row_reason_keeps_the_whole_sentence(tmp_path, monkeypatch):
     """折叠行只取第一行前 60 字；这句话必须整句留存，否则"怎么办"被吃掉。"""
     monkeypatch.setattr(socket, "getaddrinfo",
                         lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.187", 443))])
-    result = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://www.deepseek.com/"}))
+    result = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://198.18.0.187/"}))
     assert result.is_error and result.code == "web_fetch_error"
     assert "198.18.0.187" in result.content
     row_reason = failure_reason(result.content)
     assert "198.18.0.187" in row_reason and "关掉代理" in row_reason and not row_reason.endswith("…")
     # 只读尝试的失败折成计数，不逐条占行；但展开后这句原因必须能指向修法。
     assert failure_presentation("web_fetch", result.code) == "aggregate"
+
+
+def test_proxy_url_for_normalizes_and_skips_private_or_bypassed_hosts(monkeypatch):
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "127.0.0.1:7897"})
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: host == "bypassed.example")
+    assert proxy_url_for("https://mcp.tavily.com/mcp/") == "http://127.0.0.1:7897"
+    assert proxy_url_for("https://bypassed.example/") is None
+    assert proxy_url_for("https://localhost:8080/") is None
+    assert proxy_url_for("https://127.0.0.1:8080/") is None
+    assert proxy_url_for("https://192.168.1.5/") is None
+    assert proxy_url_for("https://169.254.169.254/") is None
+    assert proxy_url_for("https://198.18.0.136/") is None
+
+
+def test_open_public_stream_falls_back_to_proxy_and_never_bypasses_ssrf(monkeypatch):
+    import httpx
+    from codepulse import public_http
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setattr(public_http, "proxy_url_for", lambda url: "http://127.0.0.1:7897")
+
+    seen = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def stream(self, method, url):
+            seen.append((method, url, self.kwargs.get("proxy")))
+            if not self.kwargs.get("proxy"):
+                raise httpx.ConnectTimeout("")
+            from contextlib import nullcontext
+            return nullcontext(httpx.Response(200, content=b"ok"))
+
+    monkeypatch.setattr(public_http.httpx, "Client", FakeClient)
+    with public_http.open_public_stream("https://example.com/archive.zip", timeout=5.0) as resp:
+        assert resp.status_code == 200
+        assert resp.content == b"ok"
+    assert seen == [
+        ("GET", "https://example.com/archive.zip", None),
+        ("GET", "https://example.com/archive.zip", "http://127.0.0.1:7897"),
+    ]
+
+    # SSRF private/metadata target must still fail before any proxy is used.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))],
+    )
+    with pytest.raises(PublicAddressError, match="元数据"):
+        with public_http.open_public_stream("https://example.com/meta"):
+            pass
 
 
 def test_ipv6_fake_ip_classification_and_problem_message(monkeypatch):
@@ -117,3 +186,32 @@ def test_ipv6_fake_ip_classification_and_problem_message(monkeypatch):
         ],
     )
     assert classify_browser_host("example.com") == "public"
+
+
+def test_public_target_async_allow_fake_ip_permits_domain_only(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.136", 443)),
+        ],
+    )
+    host, addr = asyncio.run(
+        public_target_async("https://mcp.tavily.com/mcp", allow_custom_ports=True, allow_fake_ip=True)
+    )
+    assert (host, addr) == ("mcp.tavily.com", "198.18.0.136")
+
+    # Literal fake-ip URL must remain rejected even when allow_fake_ip=True.
+    with pytest.raises(PublicAddressError, match="fake-ip"):
+        asyncio.run(public_target_async("https://198.18.0.136/mcp", allow_custom_ports=True, allow_fake_ip=True))
+
+    # Non-fake-ip private/metadata answers must remain rejected even when allow_fake_ip=True.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443)),
+        ],
+    )
+    with pytest.raises(PublicAddressError, match="元数据"):
+        asyncio.run(public_target_async("https://mcp.tavily.com/mcp", allow_custom_ports=True, allow_fake_ip=True))

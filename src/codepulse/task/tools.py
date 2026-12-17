@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..background import current_scope
 from ..tool.base import BaseTool, Result
 from .manager import Manager, Status, TaskBusy, TaskNotFound, task_detail, task_row
 
@@ -38,7 +39,11 @@ class TaskListTool(_TaskTool):
     read_only = True
 
     async def _execute(self, args: dict[str, Any]) -> Result:
-        rows = [task_row(task) for task in self.manager.list()]
+        session_id = current_scope()[1]
+        tasks = self.manager.list()
+        if session_id:
+            tasks = [task for task in tasks if task.session_id == session_id]
+        rows = [task_row(task) for task in tasks]
         return Result(_dump(rows))
 
 

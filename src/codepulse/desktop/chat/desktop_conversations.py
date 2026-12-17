@@ -237,6 +237,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._history_start = 0
         self._connected_transcript = None
         self._session_load_generation = 0
+        self._user_activity_generation = 0
         self._session_load_bridge = _SessionLoadBridge(self, window)
         self.session_cache = SessionPageCache()
         self._view_conversation = None
@@ -424,7 +425,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             for name, value in state.skills.items():
                 setattr(w, name, value)
             if state.skills:
-                target_cfg = w.providers[w.provider_index]
+                target_cfg = (
+                    w.providers[min(max(w.provider_index, 0), len(w.providers) - 1)]
+                    if getattr(w, "providers", None)
+                    else None
+                )
                 cfg_changed = getattr(w.skill_executor, "config", None) != target_cfg
                 w.skill_executor.config = target_cfg
                 if prev_skills[0] is not w.skills_catalog or prev_skills[1] is not w.skill_executor or cfg_changed:
@@ -585,6 +590,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         transcript.undoRequested.connect(w._undo_turn_changes)
         transcript.diffRequested.connect(w._show_turn_diff)
         transcript.retryRequested.connect(w._retry_failed_reply)
+        sync_retry = getattr(w, "_sync_retry_notice", None)
+        if callable(sync_retry):
+            transcript.failureStateChanged.connect(sync_retry)
         transcript.setProperty("sessionActionsConnected", True)
 
     def _activate_page(self, conversation, key, cached=None):
@@ -656,6 +664,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
              w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w, conversation)
             w.last_input_tokens = _archived_last_input(w, conversation)
             w._refresh_attachments()
+        w._sync_retry_notice(reset_dismissed=True)
 
     def _restore_cached_scroll(self, page):
         transcript = self.window.transcript
@@ -1163,6 +1172,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         if first_reply is not None:
             row.set_timestamp(first_reply.created_at)
 
+    def note_user_activity(self) -> None:
+        """Record an explicit user submission or history mutation in the active session."""
+        self._user_activity_generation += 1
+
     def cancel_pending_navigation(self):
         """Let a new-task action supersede delayed sidebar/session loads."""
         self._session_load_generation += 1
@@ -1170,6 +1183,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._pending_selection = None
         self._loader.cancel_pending()
         self._cancel_staged_restore()
+        if not self._closed:
+            status = getattr(self.window, "status", None)
+            if status is not None and status.text() == "正在打开会话…":
+                self.window._set_status("")
 
     @staticmethod
     def _requires_background_load(project, session_id):
@@ -1243,8 +1260,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         # Read the target before touching the visible/session state. A missing
         # archive must leave the current conversation and project together.
         if interactive or self._requires_background_load(project, session_id):
-            origin = (w.project, w.session_id, w.conversation,
-                      w.conversation.history, len(w.conversation.history))
+            origin = (w.project, w.session_id, w.conversation, self._user_activity_generation)
             bridge = self._session_load_bridge
 
             pending_cache = []
@@ -1319,13 +1335,36 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._set_status("")
         return True
 
-    def _report_open_failure(self, error, on_failure):
+    def _notify_open_failure(self, error, on_failure):
         if on_failure is not None:
             try:
                 on_failure(error)
             except Exception:
                 logging.getLogger(__name__).warning("会话打开失败回调出错", exc_info=True)
+
+    def _report_open_failure(self, error, on_failure):
+        self._notify_open_failure(error, on_failure)
         self.window._set_status(f"无法打开会话：{error}", timeout_ms=4200)
+
+    def _open_request_state(self, request, origin) -> str:
+        """Return 'valid', 'superseded', or 'stale' for an in-flight session open."""
+        if self._closed or request != self._session_load_generation:
+            return "superseded"
+        w = self.window
+        if (w.project != origin[0]
+                or w.session_id != origin[1]
+                or w.conversation is not origin[2]
+                or self._user_activity_generation != origin[3]):
+            return "stale"
+        return "valid"
+
+    def _discard_stale_open(self, on_failure, *, announce: bool, reason: str) -> None:
+        if self._closed:
+            return
+        status = getattr(self.window, "status", None)
+        if announce and status is not None and status.text() == "正在打开会话…":
+            self.window._set_status("")
+        self._notify_open_failure(RuntimeError(reason), on_failure)
 
     def _enqueue_deferred_cache(self, pending: list) -> None:
         if not pending or self._closed:
@@ -1368,13 +1407,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         (request, origin, project, session_id, title, from_sidebar, announce, on_opened, on_failure,
          metadata, conv, error) = payload
         predecoded, pending_cache = self._request_extras.pop(request, ({}, []))
-        w = self.window
-        if (request != self._session_load_generation
-                or w.project != origin[0] or w.session_id != origin[1]
-                or w.conversation is not origin[2]
-                or w.conversation.history is not origin[3]
-                or (not w.busy and len(w.conversation.history) != origin[4])):
+        state = self._open_request_state(request, origin)
+        if state != "valid":
             self._sync_meta_warm_gate()
+            if state == "stale":
+                self._discard_stale_open(on_failure, announce=announce, reason="会话上下文已变化，已取消打开")
             return
         if error is not None:
             self._sync_meta_warm_gate()

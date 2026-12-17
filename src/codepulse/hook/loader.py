@@ -86,7 +86,8 @@ def warn_pending(pending: list[Rule]) -> None:
 
 
 def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None = None,
-                      trust_path: str | Path | None = None) -> tuple[Engine, list[Rule]]:
+                      trust_path: str | Path | None = None,
+                      include_plugins: bool | None = None) -> tuple[Engine, list[Rule]]:
     """同 :func:`load`，但把被信任门挡下的规则一并返回，供界面提供确认入口。
 
     重名去重发生在信任过滤**之后**（2026-11-17 审计 P2-3）：项目里一条
@@ -96,7 +97,13 @@ def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None =
     """
     home = Path(user_dir).expanduser() if user_dir is not None else userdirs.home()
     project_file = Path(project_root).resolve() / CONFIG_DIR / CONFIG_NAME
-    sources = [str(path) for path in (project_file, home / CONFIG_NAME) if path.is_file()]
+    if include_plugins is None:
+        include_plugins = user_dir is None
+    plugin_files: list[Path] = []
+    if include_plugins:
+        from codepulse.plugins.store import PluginStore
+        plugin_files = PluginStore().enabled_hook_files()
+    sources = [str(path) for path in (project_file, home / CONFIG_NAME, *plugin_files) if path.is_file()]
     project_rules = _load_file(project_file) if project_file.is_file() else []
     user_rules = _load_file(home / CONFIG_NAME) if (home / CONFIG_NAME).is_file() else []
     trust = load_trust(Path(trust_path) if trust_path is not None else None)
@@ -117,6 +124,13 @@ def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None =
             continue
         taken.add(rule.name)
         rules.append(rule)
+    for plugin_file in plugin_files:
+        for rule in _load_file(plugin_file):
+            if rule.name in taken:
+                _warn(f'hook "{rule.name}": duplicate name in {rule.source}, skipped')
+                continue
+            taken.add(rule.name)
+            rules.append(rule)
     return Engine(rules, sources), pending
 
 

@@ -26,11 +26,15 @@ from .errors import (
     NetworkError,
     PromptTooLongError,
     RateLimitError,
+    ResponseIncompleteError,
     UpstreamError,
 )
 
 PROBE_PROMPT = "只回复 OK 两个字母，不要任何其他内容。"
 _PROBE_OUTPUT_TOKENS = 32
+# 强制思考模型（如 o1 / gpt-5-pro / deepseek-reasoner）无法关闭推理，32 token 预算
+# 很容易被思考过程吃光撞上 length 截断；抬到 512 既保证成本极低又避免误报失败。
+_MANDATORY_REASONING_PROBE_TOKENS = 512
 DEFAULT_PROBE_TIMEOUT = 25.0
 
 
@@ -97,11 +101,21 @@ def probe_provider(
     所有失败都转成一句人话，绝不把 SDK 异常抛给界面。
     """
     known_switch = bool(reasoning_options(cfg)) or cfg.protocol == 'anthropic'
-    probe_cfg = replace(cfg, thinking=False if known_switch and can_disable_thinking(cfg) else None,
-                        max_output_tokens=_PROBE_OUTPUT_TOKENS)
+    disableable = can_disable_thinking(cfg)
+    probe_tokens = _PROBE_OUTPUT_TOKENS if disableable else _MANDATORY_REASONING_PROBE_TOKENS
+    probe_cfg = replace(
+        cfg,
+        thinking=False if known_switch and disableable else None,
+        max_output_tokens=probe_tokens,
+    )
     started = time.perf_counter()
     try:
         asyncio.run(_probe_async(probe_cfg, timeout))
+    except ResponseIncompleteError:
+        # 仅在探测阶段触发输出上限截断（如强制思考模型耗尽探测预算）：鉴权、端点和模型
+        # 本身都已正常响应流式输出，不应误判为连接失败。
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return True, f"连接正常，模型已成功响应 · {elapsed} ms"
     except AuthenticationError as exc:
         return False, f"认证失败，请检查 API Key：{exc}"
     except RateLimitError as exc:

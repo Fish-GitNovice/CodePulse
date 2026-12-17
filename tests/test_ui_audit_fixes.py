@@ -183,7 +183,6 @@ def test_the_activity_summary_respects_the_show_elapsed_setting(window):
     assert text.startswith("已完成") and text.strip(), "关掉耗时后结果词和展开入口不能一起丢"
     # 展开过程区的入口必须留着，否则这一轮的工具记录就点不开了。
     activity.summary_toggle.click()
-    activity.activities_toggle.click()
     assert activity.process_content.isVisible()
 
 

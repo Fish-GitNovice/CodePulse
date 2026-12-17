@@ -30,7 +30,8 @@ def test_repeated_new_task_keeps_identity_page_and_unsent_draft(window):
 
 
 def test_file_menu_and_sidebar_reuse_the_same_unstarted_task(window):
-    action = next(action for action in window.window_bar.file_menu.actions() if action.text() == "新任务")
+    action = next(action for action in window.window_bar.file_menu.actions()
+                  if action.text().split("\t", 1)[0] == "新任务")
     action.trigger()
     identity = window.session_id
     window.input.setPlainText("菜单入口也保留草稿")
@@ -236,8 +237,26 @@ def test_new_task_pill_matches_recent_session_pill_size_and_alignment(window):
     item_rect = window.recent_box.visualItemRect(item)
     session_area = theme.sidebar_row_area(item_rect).translated(
         window.recent_box.viewport().mapTo(sidebar, QPoint(0, 0)))
+    assert button_area.left() == 8
     assert button_area.left() == session_area.left()
+    assert button_area.left() == window.sidebar_navigation.settings_destination.mapTo(sidebar, QPoint(0, 0)).x()
     assert button_area.right() == session_area.right()
     assert button_area.width() == session_area.width()
     assert button_area.height() == session_area.height()
+
+
+def test_sidebar_header_nav_pills_gap(window):
+    """「新任务」「定时任务」「插件」相邻胶囊的视觉缝隙保持在 4 逻辑像素（含各 1px 内缩）。"""
+    from PySide6.QtCore import QPoint
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    QTest.qWait(40)
+    sidebar = window.navigation_sidebar
+    pills = [
+        theme.sidebar_row_area(btn.rect()).translated(btn.mapTo(sidebar, QPoint(0, 0)))
+        for btn in (window.new_button, window.schedules_button, window.plugins_button)
+    ]
+    assert pills[1].top() - pills[0].bottom() == 4
+    assert pills[2].top() - pills[1].bottom() == 4
+
 

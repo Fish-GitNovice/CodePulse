@@ -114,21 +114,26 @@ def test_non_font_changes_do_not_relayout_the_transcript(window, recorded, qapp)
 
 def test_font_change_reaches_every_message(window, qapp):
     """按字段裁剪不能把该做的事裁掉——字体类改动必须逐条落到消息上。"""
+    import json
+
     first = window._start_message("assistant", "第一条。")
     second = window._start_message("assistant", "第二条。")
     qapp.processEvents()
     page = open_settings(window)
-    spin_of(page, "chat_font_size").setValue(18)
+    page.web_bridge.savePreferences(json.dumps({"fontSize": 18}))
     QApplication.processEvents()
     for message in (first, second):
         assert message.body.font().pixelSize() == 18
         assert message.body.document().begin().blockFormat().lineHeight() == chat_line_height(18)
+    page.reject()
 
 
 def test_closing_the_settings_page_releases_the_preview(window, qapp):
     """关掉设置页后：预览回调被摘掉，界面不再被草稿牵着走。"""
+    import json
+
     page = open_settings(window)
-    spin_of(page, "chat_font_size").setValue(18)
+    page.web_bridge.savePreferences(json.dumps({"fontSize": 18}))
     assert window._appearance_preferences.chat_font_size == 18
 
     page.reject()

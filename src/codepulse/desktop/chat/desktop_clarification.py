@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor, QFontMetrics, QFontMetricsF, QGuiApplication, QImage, QKeyEvent, QKeySequence,
     QPainter, QPalette, QPen, QShortcut, QTextCursor,
@@ -233,6 +233,8 @@ def close_question(window):
         window.input.setPlaceholderText(placeholder)
         window._clarification_placeholder = None
     window.composer.show()
+    if hasattr(window, '_sync_retry_notice'):
+        window._sync_retry_notice()
     window.compose_layout.invalidate()
     window._layout_stage()
 
@@ -248,6 +250,8 @@ def show_question(window):
     card = ClarificationCard(window, question)
     window._clarification_card = card
     window._clarification_placeholder = None
+    if hasattr(window, '_sync_retry_notice'):
+        window._sync_retry_notice()
     window.composer.show()
     # 先按最终尺寸定宽再播生长，否则问题行会按 0 宽折行、量出离谱的高度。
     card.relayout()
@@ -281,12 +285,19 @@ class _HoverButton(QPushButton):
         self._hovered = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
 
     def enterEvent(self, event):
         if not self._hovered:
             self._hovered = True
             self.update()
         super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         if self._hovered:
@@ -299,7 +310,12 @@ class _HoverButton(QPushButton):
         super().hideEvent(event)
 
     def event(self, event):
-        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
             self._hovered = False
             self.update()
         return super().event(event)
@@ -549,8 +565,10 @@ class ClarificationOptionButton(_HoverButton):
         self._display_label, self._tag = _split_recommended_tag(self._label)
         self._subdued = subdued
         self._inline_editor: _InlinePromptEdit | None = None
+        self._sized_by_layout = False
         self.setProperty('questionOption', True)
         self.setCheckable(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         self.setFont(ui_font(13, 400))
         policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         policy.setHeightForWidth(True)
@@ -562,6 +580,36 @@ class ClarificationOptionButton(_HoverButton):
         editor.setParent(self)
         editor.hide()
         self._layout_inline_editor()
+
+    def _owning_card(self):
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, ClarificationCard):
+                return parent
+            parent = parent.parentWidget()
+        return None
+
+    def inputMethodQuery(self, query):
+        card = self._owning_card()
+        if card is not None:
+            result = card.inputMethodQuery(query)
+            if query == Qt.InputMethodQuery.ImCursorRectangle and isinstance(result, (QRect, QRectF)):
+                offset = card.mapTo(self, QPoint(0, 0))
+                return QRectF(
+                    result.x() + offset.x(),
+                    result.y() + offset.y(),
+                    float(result.width()),
+                    float(result.height()),
+                )
+            return result
+        return super().inputMethodQuery(query)
+
+    def inputMethodEvent(self, event):
+        card = self._owning_card()
+        if card is not None:
+            card.inputMethodEvent(event)
+            return
+        super().inputMethodEvent(event)
 
     def _layout_inline_editor(self):
         if self._inline_editor is None:
@@ -578,6 +626,7 @@ class ClarificationOptionButton(_HoverButton):
         )
 
     def resizeEvent(self, event):
+        self._sized_by_layout = True
         super().resizeEvent(event)
         self._layout_inline_editor()
 
@@ -605,7 +654,12 @@ class ClarificationOptionButton(_HoverButton):
         return max(ui_px(30), rect.height() + ui_px(10))
 
     def sizeHint(self):
-        width = self.width() if self.width() > 40 else ui_px(420)
+        if self._sized_by_layout and self.width() > 40:
+            width = self.width()
+        else:
+            parent = self.parentWidget()
+            parent_w = parent.width() if parent is not None else 0
+            width = max(ui_px(420), parent_w - ui_px(32)) if parent_w > ui_px(120) else ui_px(420)
         return QSize(width, self.heightForWidth(width))
 
     def minimumSizeHint(self):
@@ -740,7 +794,10 @@ class ClarificationCard(QWidget):
         self._anchor = QPoint(0, 0)
         self._width = 1
         self._height = 1
+        self._content_width = 1
+        self._content_height = 1
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         # 外层只是个"剪窗口"：它按进度长高，把定好尺寸的卡片一点点让出来。
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.body = _ClarificationSurface(self)
@@ -935,9 +992,17 @@ class ClarificationCard(QWidget):
         """Switch the visible card page to question ``index`` while preserving answers."""
         if self._disposed or not (0 <= index < len(self._items)) or index == self.current_index:
             return
-        self._sync_current_answer()
-        self._populate_question(index)
-        self.relayout()
+        was_enabled = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            self._sync_current_answer()
+            self._populate_question(index)
+            self.scroll.verticalScrollBar().setValue(0)
+            self.relayout()
+        finally:
+            self.setUpdatesEnabled(was_enabled)
+        if was_enabled:
+            self.update()
 
     def go_previous(self):
         self.go_to(self.current_index - 1)
@@ -962,16 +1027,20 @@ class ClarificationCard(QWidget):
         stage = self.parentWidget() or self.owner.stage
         anchor = composer.mapTo(stage, QPoint(0, 0))
         width = max(1, composer.width())
-        frame = 2 * self.body.frameWidth()
+        body_margins = self.body.layout().contentsMargins()
+        frame_h = 2 * self.body.frameWidth() + body_margins.left() + body_margins.right()
+        frame_v = 2 * self.body.frameWidth() + body_margins.top() + body_margins.bottom()
         available = max(ui_px(96), anchor.y() - CARD_GAP)
         # 先量"不出现滚动条"的那种宽度；放不下才把竖向滚动条的宽度也让出来
         # （宽度一变问题行就多折几行，所以顺序只能是这样，反过来会来回抖）。
-        inner = max(40, width - frame)
-        needed = self._measure(inner) + frame
+        inner = max(40, width - frame_h)
+        content_h = self._measure(inner)
+        needed = content_h + frame_v
         scrolls = needed > available
         if scrolls:
             inner = max(40, inner - self.scroll.verticalScrollBar().sizeHint().width())
-            needed = self._measure(inner) + frame
+            content_h = self._measure(inner)
+            needed = content_h + frame_v
         # 刚好放得下时把滚动条钉死为"不出现"：像素取整偶尔差一行，
         # AsNeeded 会让滚动条闪一下、顺带把正文挤窄。
         policy = (Qt.ScrollBarPolicy.ScrollBarAsNeeded if scrolls
@@ -981,6 +1050,8 @@ class ClarificationCard(QWidget):
         self._anchor = anchor
         self._width = width
         self._height = min(needed, available)
+        self._content_width = inner
+        self._content_height = content_h
         self._place()
 
     def _measure(self, inner):
@@ -1011,6 +1082,20 @@ class ClarificationCard(QWidget):
         if self.body.height() != shown:
             self.body.setGeometry(0, 0, self._width, shown)
         self.setGeometry(self._anchor.x(), self._anchor.y() - gap - shown, self._width, shown)
+        if shown > 0:
+            # 同步把 body -> scroll -> content 的最终几何落定，避免切页第一帧
+            # `self.content` 仍停留在旧高度或虚高 sizeHint 上而闪出一帧错位字迹。
+            body_layout = self.body.layout()
+            if body_layout is not None:
+                body_layout.activate()
+            vp_h = max(0, self.scroll.viewport().height())
+            target_h = max(self._content_height, vp_h)
+            if self.content.width() != self._content_width or self.content.height() != target_h:
+                self.content.resize(self._content_width, target_h)
+            self._options_layout.activate()
+            content_layout = self.content.layout()
+            if content_layout is not None:
+                content_layout.activate()
         self.raise_()
 
     def reveal(self):
@@ -1140,6 +1225,38 @@ class ClarificationCard(QWidget):
         else:
             super().keyPressEvent(event)
 
+    def inputMethodQuery(self, query):
+        if query == Qt.InputMethodQuery.ImEnabled:
+            return True
+        if query == Qt.InputMethodQuery.ImCursorRectangle:
+            if self.other_input.isVisible():
+                rect = self.other_input.inputMethodQuery(query)
+                if isinstance(rect, (QRect, QRectF)):
+                    offset = self.other_input.mapTo(self, QPoint(0, 0))
+                    return QRectF(
+                        rect.x() + offset.x(),
+                        rect.y() + offset.y(),
+                        max(1.0, float(rect.width())),
+                        max(1.0, float(rect.height())),
+                    )
+            if self.other is not None:
+                pos = self.other.mapTo(self, QPoint(ui_px(32), 0))
+                return QRectF(float(pos.x()), float(pos.y()), 1.0, float(max(16, self.other.height())))
+        return self.other_input.inputMethodQuery(query)
+
+    def inputMethodEvent(self, event):
+        if not (event.preeditString() or event.commitString() or event.replacementLength() > 0):
+            super().inputMethodEvent(event)
+            return
+        self.other.setChecked(True)
+        self._sync_other_inline()
+        field = self.answer_field
+        QApplication.sendEvent(field, event)
+        if not field.hasFocus():
+            field.setFocus(Qt.FocusReason.OtherFocusReason)
+        if (method := QGuiApplication.inputMethod()) is not None:
+            method.update(Qt.InputMethodQuery.ImCursorRectangle | Qt.InputMethodQuery.ImEnabled)
+
     def forward_typing(self, event):
         """卡片拿到焦点时，直接打字就自动切到「其他 / 自由说明」并落在卡片内输入框。"""
         text = event.text()
@@ -1181,6 +1298,17 @@ class ClarificationCard(QWidget):
             return False
         return True
 
+    def _restore_after_failed_submit(self):
+        w = self.owner
+        self._submitted = False
+        if not self._disposed:
+            self.skip_button.setEnabled(True)
+            self.update_submit()
+        if (getattr(w, '_clarification_card', None) is None
+                and getattr(w, '_clarification_reopen', None) is None
+                and not getattr(w, 'busy', False)):
+            show_question(w)
+
     def skip(self):
         w = self.owner
         if not self._can_submit():
@@ -1189,9 +1317,16 @@ class ClarificationCard(QWidget):
         self._submitted = True
         self.submit_button.setEnabled(False)
         self.skip_button.setEnabled(False)
-        self.answer_field.clear()
-        close_question(w)
-        w._submit(reply, extra_context=context)
+        result = w._submit(reply, extra_context=context)
+        if result in (False, None):
+            self._restore_after_failed_submit()
+            return
+        try:
+            self.answer_field.clear()
+        except RuntimeError:
+            pass
+        if not self._disposed:
+            close_question(w)
 
     def submit(self):
         w = self.owner
@@ -1220,6 +1355,13 @@ class ClarificationCard(QWidget):
         self._submitted = True
         self.submit_button.setEnabled(False)
         self.skip_button.setEnabled(False)
-        self.answer_field.clear()
-        close_question(w)
-        w._submit(reply, extra_context=context)
+        result = w._submit(reply, extra_context=context)
+        if result in (False, None):
+            self._restore_after_failed_submit()
+            return
+        try:
+            self.answer_field.clear()
+        except RuntimeError:
+            pass
+        if not self._disposed:
+            close_question(w)

@@ -16,7 +16,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from ..public_http import PinnedTransport, PublicAddressError, http_url, public_target
+from ..public_http import PublicAddressError, http_url, open_public_stream
 from .catalog import Catalog
 from .types import NAME_PATTERN
 
@@ -73,12 +73,7 @@ def _download(source: str, timeout: float) -> bytes:
     url = http_url(source)
     for _ in range(5):
         try:
-            host, address = public_target(url)
-        except PublicAddressError as exc:
-            raise ValueError(f"Skill 下载失败：{exc}") from exc
-        with httpx.Client(transport=PinnedTransport(host, address), trust_env=False,
-                          timeout=timeout, follow_redirects=False) as client:
-            with client.stream("GET", url) as response:
+            with open_public_stream(url, timeout=timeout) as response:
                 if response.is_redirect:
                     location = response.headers.get("location")
                     if not location:
@@ -88,6 +83,8 @@ def _download(source: str, timeout: float) -> bytes:
                 if not response.is_success:
                     raise ValueError(f"Skill 下载返回 HTTP {response.status_code}：{source}")
                 return _bounded_read(response)
+        except PublicAddressError as exc:
+            raise ValueError(f"Skill 下载失败：{exc}") from exc
     raise ValueError("Skill 下载重定向次数过多")
 
 

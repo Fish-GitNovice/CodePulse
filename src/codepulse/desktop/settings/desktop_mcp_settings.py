@@ -194,6 +194,7 @@ class McpServerRow(SettingRow):
         proto_text, compact_line = _compact_transport_summary(row["config"])
         super().__init__(row["name"], header_control, description="")
         self._root.setContentsMargins(0, 10, 0, 10)
+        self._root.setAlignment(Qt.AlignmentFlag.AlignTop)
         summary_row = QHBoxLayout()
         summary_row.setContentsMargins(0, 0, 0, 0)
         summary_row.setSpacing(6)
@@ -304,13 +305,15 @@ class McpServerRow(SettingRow):
         self._probe_note.show()
 
     def set_expanded(self, expanded: bool):
-        self._detail.setVisible(expanded)
-        self._chevron.set_expanded(expanded)
-        if hasattr(self.section, "_expanded_names"):
-            if expanded:
-                self.section._expanded_names.add(self.data["name"])
-            else:
-                self.section._expanded_names.discard(self.data["name"])
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self):
+            self._detail.setVisible(expanded)
+            self._chevron.set_expanded(expanded)
+            if hasattr(self.section, "_expanded_names"):
+                if expanded:
+                    self.section._expanded_names.add(self.data["name"])
+                else:
+                    self.section._expanded_names.discard(self.data["name"])
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -750,11 +753,13 @@ class McpToolsSection:
 
     def _toggle_form(self):
         if self.add_form is not None:
+            from codepulse.desktop.theme import desktop_ui as ui
             expanded = self.add_form.isHidden()
-            self.add_form.setVisible(expanded)
-            self.add_toggle.setChecked(expanded)
-            self.add_toggle.setText("收起" if expanded else "添加服务")
-            self.add_toggle.setAccessibleName("收起添加表单" if expanded else "添加 MCP 服务")
+            with ui.disclosure_batch(self.add_form.parentWidget() or self.add_form):
+                self.add_form.setVisible(expanded)
+                self.add_toggle.setChecked(expanded)
+                self.add_toggle.setText("收起" if expanded else "添加服务")
+                self.add_toggle.setAccessibleName("收起添加表单" if expanded else "添加 MCP 服务")
             if expanded:
                 self.add_form.name.setFocus()
 

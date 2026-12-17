@@ -235,9 +235,8 @@ def test_process_precedes_answer_without_owning_its_content(make_message, qapp, 
     settle_layout(qapp)
     assert activity.summary_toggle.isVisible() and message.body.isVisible()
     activity.summary_toggle.click()
-    assert activity.activities_toggle.isVisible() and activity.process_content.isHidden()
-    activity.activities_toggle.click()
     settle_layout(qapp)
+    assert activity.activities_toggle.isHidden() and activity.process_content.isVisible()
     assert next(iter(activity._thought_rows.values())).isVisible()
     assert bounds(activity, message).bottom() < bounds(message.body, message).top()
     assert bounds(message.body, message).bottom() < bounds(message.footer_slot, message).top()
@@ -251,24 +250,23 @@ def test_elapsed_header_stays_above_reply_through_theme_changes_and_collapse(mak
     message.append("回答正文。")
     assert activity.summary_toggle.isHidden()
     activity.finish(elapsed_seconds=15)
-    activity.summary_toggle.click()
     for chosen in (theme.DARK, theme.LIGHT):
         theme.set_theme(chosen)
         message.apply_appearance(Preferences(theme=chosen, chat_font_size=14))
         for _ in range(2):
-            activity.activities_toggle.click()
+            activity.summary_toggle.click()
             settle_layout(qapp)
-            assert activity.activities_toggle.isVisible()
+            assert activity.summary_toggle.isVisible()
+            assert activity.activities_toggle.isHidden()
             assert activity.elapsed >= 15
             if activity.isVisible():
                 assert bounds(activity, message).bottom() < bounds(message.body, message).top()
             assert message.body.isVisible() and '回答正文' in message.body.toPlainText()
     activity.set_show_elapsed(False)
     settle_layout(qapp)
-    assert activity.activities_toggle.isVisible() and '用时' not in activity.activities_toggle.toolTip()
-    # 收尾行在开关关闭时只留结果词；摘要行 tooltip 同样不带用时。
+    assert activity.summary_toggle.isVisible() and activity.summary_toggle.text() == '已完成'
     assert activity.process_content.isHidden()
-    assert bounds(activity, message).bottom() < bounds(message.body, message).top()
+    assert bounds(activity.header, message).bottom() < bounds(message.body, message).top()
 
 
 @pytest.mark.parametrize('historical', [False, True])
@@ -313,11 +311,9 @@ def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending
     assert activity.summary_toggle.text() == title + '，用时 45m 9s'
     assert message.body.isVisible()
     QTest.keyClick(activity.summary_toggle, Qt.Key.Key_Space)
-    assert activity.activities_toggle.isVisible()
-    assert '用时' not in activity.activities_toggle.toolTip()
-    assert activity.process_content.isHidden()
-    QTest.keyClick(activity.activities_toggle, Qt.Key.Key_Space)
     settle_layout(qapp)
+    assert activity.activities_toggle.isHidden()
+    assert activity.process_content.isVisible()
     thought = next(iter(activity._thought_rows.values()))
     assert thought.isVisible() and activity.summary_toggle.expanded
     assert thought.toggle.text() == '深度思考'
@@ -344,8 +340,6 @@ def test_long_completed_process_opens_at_header_without_bottom_jump(qapp):
         before = activity.header.mapTo(view.viewport(), QPoint()).y()
         assert view.follow_bottom
         QTest.mouseClick(activity.summary_toggle, Qt.MouseButton.LeftButton)
-        QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton,
-                         pos=activity.activities_toggle.interactive_rect().center())
         thought = next(iter(activity._thought_rows.values()))
         # Opening the completed process exposes its rows; expanding the long
         # thought is a separate user action and must keep the header anchored.
@@ -363,7 +357,7 @@ def test_long_completed_process_opens_at_header_without_bottom_jump(qapp):
         assert thought.browser.verticalScrollBar().maximum() > 0
         assert view.verticalScrollBar().maximum() > 0
         assert message.body.isVisible()
-        activity.activities_toggle.click()
+        activity.summary_toggle.click()
         settle_layout(qapp)
         assert not activity.process_content.isVisible() and message.body.isVisible()
     finally:
@@ -460,11 +454,10 @@ def test_restored_history_retains_clock_and_first_aggregated_assistant_timestamp
                 assert assistant.body.isVisible()
                 assistant.activity.summary_toggle.click()
             assert user.footer.isVisible() and assistant.footer.isVisible()
-            if assistant.activity.process_content.isHidden():
-                assistant.activity.activities_toggle.click()
             settle_layout(qapp)
             assert assistant.activity.summary_toggle.isVisible()
-            assert assistant.activity.activities_toggle.isVisible()
+            assert assistant.activity.activities_toggle.isHidden()
+            assert assistant.activity.process_content.isVisible()
             assert bounds(assistant.activity, assistant).bottom() < bounds(assistant.body, assistant).top()
     finally:
         window.close()

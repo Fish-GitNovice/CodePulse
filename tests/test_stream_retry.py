@@ -109,30 +109,36 @@ def test_scattered_transient_errors_across_iterations_recover_independently(tmp_
 
     assert error_of(events) is None
     assert provider.calls == (STREAM_MAX_RETRIES + 2) * 2 + 1
-    assert notices(events) == [
-        f"网络连接失败，2 秒后自动重试（第 1/{STREAM_MAX_RETRIES} 次）…"
-        for _ in range(STREAM_MAX_RETRIES + 2)
-    ]
-
-
-def test_turn_total_retry_cap_bounds_flapping_connections(tmp_path, monkeypatch):
-    """连续成功但链路持续频繁震荡时，仍受整轮累计重试上限约束。"""
-    monkeypatch.setattr("codepulse.agent.STREAM_TURN_MAX_RETRIES", 7)
-    upstream = UpstreamError("上游返回 503：服务暂时不可用。")
-    # 第 1 轮消耗 5 次后成功，第 2 轮消耗 2 次后成功（累计 7 次），第 3 轮第 1 次失败即触顶收场
-    scripts = (
-        [[upstream] for _ in range(STREAM_MAX_RETRIES)]
-        + [TOOL_ROUND]
-        + [[upstream], [upstream], TOOL_ROUND]
-        + [[upstream]]
+    retry_notices = notices(events)
+    assert len(retry_notices) == STREAM_MAX_RETRIES + 2
+    assert all(
+        f"网络连接失败，" in item and f"自动重试（第 1/{STREAM_MAX_RETRIES} 次）…" in item
+        for item in retry_notices
     )
+
+
+def test_long_session_recovers_beyond_historical_cumulative_retries(tmp_path):
+    """长会话多轮推进时只按单次请求的连续失败计数，不因历史累计重试次数误杀。"""
+    upstream = UpstreamError("上游返回 503：服务暂时不可用。")
+    rounds = 8
+    scripts = []
+    for index in range(rounds):
+        target = tmp_path / f"long_{index}.txt"
+        target.write_text(f"ok-{index}", encoding="utf-8")
+        # 每轮重试 4 次后成功（累计 32 次，超过旧的 25 次上限），单步仍未超过 STREAM_MAX_RETRIES=5
+        scripts.extend([[upstream] for _ in range(STREAM_MAX_RETRIES - 1)])
+        scripts.append([
+            TextDelta("继续执行"),
+            ToolCallStart(f"lt{index}", "read"),
+            ToolCallComplete(f"lt{index}", "read", {"path": target.name}),
+            StreamEnd(stop_reason="tool_calls"),
+        ])
+    scripts.append([TextDelta("长任务全部完成。"), StreamEnd()])
     events, provider = run(tmp_path, scripts)
 
-    assert provider.calls == 5 + 1 + 2 + 1 + 1
-    err = error_of(events)
-    assert err is not None
-    assert "不再重试" in str(err)
-    assert "本轮累计已自动重试 7 次" in str(err)
+    assert error_of(events) is None
+    assert provider.calls == rounds * STREAM_MAX_RETRIES + 1
+    assert any(ev.text == "长任务全部完成。" for ev in events)
 
 
 def test_empty_premature_stream_cut_recovers_via_retry(tmp_path):
@@ -231,12 +237,60 @@ def test_exhausted_retries_stop_promising_a_retry(tmp_path):
     assert f"已自动重试 {STREAM_MAX_RETRIES} 次" in str(err)
 
 
-def test_a_failed_stream_that_already_emitted_is_not_replayed(tmp_path):
-    """已经吐过内容的流不能重放，否则用户会看到两份半截回答。"""
-    events, provider = run(tmp_path, [[TextDelta("半截"), NetworkError("boom")]])
-    assert provider.calls == 1
-    assert not notices(events)
-    assert error_of(events) is not None
+def test_mid_stream_disconnect_rolls_back_and_recovers_cleanly(tmp_path):
+    """流式输出中途断流时（工具尚未执行），通过 reset_text 撤销未完成内容后透明重试，不产生重复正文。"""
+    events, provider = run(tmp_path, [
+        [TextDelta("半截回答"), ToolCallStart("t-drop", "read"), NetworkError("connection reset mid-stream")],
+        [TextDelta("完整恢复后的回答。"), StreamEnd()],
+    ])
+    assert provider.calls == 2
+    assert error_of(events) is None
+    assert any(ev.reset_text for ev in events)
+    assert any(
+        ev.tool is not None and ev.tool.tool_id == "t-drop" and ev.tool.execution_status == "not_applied"
+        for ev in events
+    )
+    assert any(ev.text == "完整恢复后的回答。" for ev in events)
+    assert len(notices(events)) == 1
+
+
+def test_jittered_backoff_stays_within_bounds_and_grows(tmp_path, backoff_delays):
+    """退避按指数增长并带 ±25% 抖动，避免多子 Agent 同时重试产生惊群。"""
+    events, provider = run(tmp_path, [[UpstreamError("503")] for _ in range(STREAM_MAX_RETRIES + 1)])
+    assert provider.calls == STREAM_MAX_RETRIES + 1
+    assert len(backoff_delays) == STREAM_MAX_RETRIES
+    expected_bases = [1.0, 2.0, 4.0, 8.0, 16.0]
+    for delay, base in zip(backoff_delays, expected_bases):
+        assert max(0.5, base * 0.75) <= delay <= min(30.0, base * 1.25)
+
+
+def test_parse_retry_after_supports_ms_numeric_and_http_date():
+    """Retry-After 支持 retry-after-ms、数字秒数和 RFC 9110 HTTP-date 三种格式。"""
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    from types import SimpleNamespace
+    from codepulse.llm.errors import parse_retry_after
+
+    def err_with(headers):
+        return SimpleNamespace(response=SimpleNamespace(headers=headers))
+
+    assert parse_retry_after(err_with({"retry-after-ms": "1500"})) == pytest.approx(1.5)
+    assert parse_retry_after(err_with({"retry-after": "12"})) == pytest.approx(12.0)
+    future = datetime.now(timezone.utc) + timedelta(seconds=25)
+    parsed = parse_retry_after(err_with({"retry-after": format_datetime(future, usegmt=True)}))
+    assert parsed is not None and 20.0 <= parsed <= 27.0
+
+
+def test_retry_after_honors_one_minute_window_up_to_cap(tmp_path, backoff_delays):
+    """429 返回 45 秒 Retry-After（常见 1 分钟 TPM/RPM 窗口）应遵循等待并自动恢复。"""
+    events, provider = run(tmp_path, [
+        [RateLimitError("限流", retry_after=45.0)],
+        [TextDelta("窗口恢复后成功。"), StreamEnd()],
+    ])
+    assert provider.calls == 2
+    assert error_of(events) is None
+    assert backoff_delays == [45.0]
+    assert "45 秒后自动重试" in notices(events)[0]
 
 
 def test_retry_after_header_wins_over_backoff(tmp_path):
@@ -245,13 +299,16 @@ def test_retry_after_header_wins_over_backoff(tmp_path):
 
 
 def test_retry_events_distinguish_backoff_from_reconnecting(tmp_path, monkeypatch):
+    seen = []
+
     async def no_wait(delay):
-        assert delay == 2
+        seen.append(delay)
 
     monkeypatch.setattr(asyncio, 'sleep', no_wait)
     events, provider = run(tmp_path, [[NetworkError('offline')], [TextDelta('恢复'), StreamEnd()]])
     waiting, connecting = [event.retry for event in events if event.retry is not None]
     assert provider.calls == 2
+    assert len(seen) == 1 and 0.75 <= seen[0] <= 1.25
     assert waiting.reason == '网络连接失败'
     assert waiting.attempt == connecting.attempt == 1
     assert waiting.limit == connecting.limit == STREAM_MAX_RETRIES
@@ -300,7 +357,10 @@ def test_post_tool_stall_recovers_without_re_running_the_tool(tmp_path):
                                       [TextDelta("图片已生成并保存。"), StreamEnd()]])
 
     assert provider.calls == 3                     # 工具轮 + 断掉的跟流 + 重试成功
-    assert f"上游服务暂时不可用，2 秒后自动重试（第 1/{STREAM_MAX_RETRIES} 次）…" in notices(events)
+    assert any(
+        "上游服务暂时不可用" in item and f"自动重试（第 1/{STREAM_MAX_RETRIES} 次）…" in item
+        for item in notices(events)
+    )
     assert error_of(events) is None
     assert any(event.text == "图片已生成并保存。" for event in events)
 
@@ -325,3 +385,111 @@ def test_long_retry_after_fails_fast_instead_of_waiting_minutes(tmp_path, monkey
     err = error_of(events)
     assert isinstance(err, RateLimitError)
     assert "600 秒" in str(err) and "已停止本轮自动重试" in str(err)
+
+
+def test_openai_compat_reused_zero_index_with_null_id_followup():
+    """中转站复用 index=0 发第二个工具调用且后续分片 id=None 时，不能污染第一个工具的参数。"""
+    from types import SimpleNamespace
+    from codepulse.config import ProviderConfig
+    from codepulse.llm import Message, Request, ToolCallComplete
+    from codepulse.llm.openai_compat_provider import OpenAICompatProvider
+
+    def make_chunk(tool_calls, finish_reason=None):
+        delta = SimpleNamespace(content=None, reasoning_content=None, tool_calls=tool_calls)
+        choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
+        return SimpleNamespace(usage=None, choices=[choice])
+
+    chunks = [
+        make_chunk([SimpleNamespace(index=0, id="call_a", function=SimpleNamespace(name="read", arguments='{"path":'))]),
+        make_chunk([SimpleNamespace(index=0, id=None, function=SimpleNamespace(name="", arguments=' "a.py"}'))]),
+        make_chunk([SimpleNamespace(index=0, id="call_b", function=SimpleNamespace(name="read", arguments='{"path":'))]),
+        make_chunk([SimpleNamespace(index=0, id=None, function=SimpleNamespace(name="", arguments=' "b.py"}'))], finish_reason="tool_calls"),
+    ]
+
+    class FakeStream:
+        def __init__(self, items):
+            self._items = iter(items)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._items)
+            except StopIteration:
+                raise StopAsyncIteration
+
+    class FakeClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **_kwargs):
+            return FakeStream(chunks)
+
+    async def collect():
+        cfg = ProviderConfig("demo", "openai-compat", "sk-test", "demo-model", base_url="https://api.example.com/v1")
+        provider = OpenAICompatProvider(cfg)
+        provider._client = FakeClient()
+        req = Request(messages=[Message("user", "read both")])
+        return [ev async for ev in provider.stream(req)]
+
+    events = asyncio.run(collect())
+    completed = [ev for ev in events if isinstance(ev, ToolCallComplete)]
+    assert [(c.tool_id, c.tool_name, c.arguments) for c in completed] == [
+        ("call_a", "read", {"path": "a.py"}),
+        ("call_b", "read", {"path": "b.py"}),
+    ]
+
+
+def test_openai_compat_third_tool_index1_without_id_does_not_collide_after_remap():
+    """index=0 被重映射到槽位 1 后，新来的 index=1 且 id=None 不得撞进槽位 1。"""
+    from types import SimpleNamespace
+    from codepulse.config import ProviderConfig
+    from codepulse.llm import Message, Request, ToolCallComplete
+    from codepulse.llm.openai_compat_provider import OpenAICompatProvider
+
+    def make_chunk(tool_calls, finish_reason=None):
+        delta = SimpleNamespace(content=None, reasoning_content=None, tool_calls=tool_calls)
+        choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
+        return SimpleNamespace(usage=None, choices=[choice])
+
+    chunks = [
+        make_chunk([SimpleNamespace(index=0, id="call_a", function=SimpleNamespace(name="read", arguments='{"path":"a.py"}'))]),
+        make_chunk([SimpleNamespace(index=0, id="call_b", function=SimpleNamespace(name="read", arguments='{"path":"b.py"}'))]),
+        make_chunk([SimpleNamespace(index=1, id=None, function=SimpleNamespace(name="read", arguments='{"path":"c.py"}'))], finish_reason="tool_calls"),
+    ]
+
+    class FakeStream:
+        def __init__(self, items): self._items = iter(items)
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): return False
+        def __aiter__(self): return self
+        async def __anext__(self):
+            try: return next(self._items)
+            except StopIteration: raise StopAsyncIteration
+
+    class FakeClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+        async def _create(self, **_kwargs):
+            return FakeStream(chunks)
+
+    async def collect():
+        cfg = ProviderConfig("demo", "openai-compat", "sk-test", "demo-model", base_url="https://api.example.com/v1")
+        provider = OpenAICompatProvider(cfg)
+        provider._client = FakeClient()
+        return [ev async for ev in provider.stream(Request(messages=[Message("user", "read three")]))]
+
+    events = asyncio.run(collect())
+    completed = [ev for ev in events if isinstance(ev, ToolCallComplete)]
+    assert [(c.tool_name, c.arguments) for c in completed] == [
+        ("read", {"path": "a.py"}),
+        ("read", {"path": "b.py"}),
+        ("read", {"path": "c.py"}),
+    ]

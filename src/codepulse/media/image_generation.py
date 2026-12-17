@@ -305,18 +305,53 @@ async def _bounded_image(response, maximum=MAX_IMAGE_BYTES):
 async def download_image(url):
     # Generated URLs are untrusted. Pin each public destination and never forward
     # the service's Authorization header to image storage or a redirect target.
-    from codepulse.tool.web import _PinnedTransport, _public_target
+    from codepulse.public_http import proxy_url_for
+    from codepulse.tool.web import WebError, _PinnedTransport, _public_target
+
+    async def _stream_once(client, target_url):
+        async with client.stream("GET", target_url) as response:
+            if response.is_redirect and response.headers.get("location"):
+                return ("redirect", urljoin(target_url, response.headers["location"]))
+            if not response.is_success:
+                raise ImageGenerationError(f"下载生成图片失败（HTTP {response.status_code}）。")
+            return ("ok", await _bounded_image(response))
+
     for _ in range(5):
-        host, address = await _public_target(url)
-        async with httpx.AsyncClient(transport=_PinnedTransport(host, address), trust_env=False,
-                                     timeout=30, follow_redirects=False) as client:
-            async with client.stream("GET", url) as response:
-                if response.is_redirect and response.headers.get("location"):
-                    url = urljoin(url, response.headers["location"])
-                    continue
-                if not response.is_success:
-                    raise ImageGenerationError(f"下载生成图片失败（HTTP {response.status_code}）。")
-                return await _bounded_image(response)
+        proxy_fallback = None
+        try:
+            host, address = await _public_target(url)
+        except OSError:
+            proxy_fallback = proxy_url_for(url)
+            if not proxy_fallback:
+                raise
+            host = address = ""
+        except WebError as exc:
+            if "未能解析出任何地址" in str(exc):
+                proxy_fallback = proxy_url_for(url)
+            if not proxy_fallback:
+                raise
+            host = address = ""
+
+        if proxy_fallback:
+            async with httpx.AsyncClient(proxy=proxy_fallback, trust_env=False,
+                                         timeout=30, follow_redirects=False) as client:
+                status, payload = await _stream_once(client, url)
+        else:
+            try:
+                async with httpx.AsyncClient(transport=_PinnedTransport(host, address), trust_env=False,
+                                             timeout=30, follow_redirects=False) as client:
+                    status, payload = await _stream_once(client, url)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                fallback = proxy_url_for(url)
+                if not fallback:
+                    raise
+                async with httpx.AsyncClient(proxy=fallback, trust_env=False,
+                                             timeout=30, follow_redirects=False) as proxy_client:
+                    status, payload = await _stream_once(proxy_client, url)
+        if status == "redirect":
+            url = payload
+            continue
+        return payload
     raise ImageGenerationError("下载图片的重定向次数过多。")
 
 

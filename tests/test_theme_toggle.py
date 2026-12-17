@@ -12,7 +12,6 @@ from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from codepulse.desktop.shell import desktop_panels
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
 from codepulse.desktop.theme.desktop_theme_transition import ThemeReveal, ThemeToggleButton, toggle_theme
 from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.agent import ToolPhase, ToolEvent
@@ -131,14 +130,16 @@ def test_revealed_region_paints_live_changes_without_recapture(window, app, monk
 
 
 def test_new_theme_survives_font_edit_and_closing_settings(window, app):
+    import json
+
     window._open_settings_now()
-    choice = window._settings_dialog.findChild(FontSizeChoice, 'appearance_chat_font_size')
-    choice.setValue(17)
+    bridge = window._settings_dialog.web_bridge
+    bridge.savePreferences(json.dumps({'fontSize': 17}))
     assert window._appearance_preview is None
     window.theme_toggle.click()
     target = window.preferences.theme
     complete(window, app)
-    choice.setValue(18)
+    bridge.savePreferences(json.dumps({'fontSize': 18}))
     window._settings_dialog.reject()
     assert window.preferences.theme == target
     assert desktop_panels.load_window_preferences(window.project, 1, settings=window._settings).theme == target
@@ -307,16 +308,21 @@ def test_reveal_leaves_no_stale_pixels_behind(window, app):
     遮罩收掉的一瞬 Qt 会把露出的整片区域判脏重画。验证收尾后的窗口与
     稳定后的窗口逐像素一致——不会留下"迟到的旧色残影"。
     """
-    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
-    settle(window)
-    before = window.grab()
-    window.theme_toggle.click()
-    complete(window, app)
-    settle(window)
-    after = window.grab()
-    assert before.toImage() != after.toImage(), '主题应当真的翻档'
-    QTest.qWait(120)
-    assert window.grab().toImage() == after.toImage(), '收尾后不得再有像素变化（迟到残影）'
+    flash_before = app.cursorFlashTime()
+    app.setCursorFlashTime(0)
+    try:
+        window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+        settle(window)
+        before = window.grab()
+        window.theme_toggle.click()
+        complete(window, app)
+        settle(window)
+        after = window.grab()
+        assert before.toImage() != after.toImage(), '主题应当真的翻档'
+        QTest.qWait(120)
+        assert window.grab().toImage() == after.toImage(), '收尾后不得再有像素变化（迟到残影）'
+    finally:
+        app.setCursorFlashTime(flash_before)
 
 
 @pytest.mark.parametrize('initial', ['light', 'dark'])
@@ -786,3 +792,192 @@ def test_theme_toggle_and_sidebar_add_button_use_circular_surfaces(window, app):
         add_space.style().drawControl(QStyle.ControlElement.CE_PushButton, option, painter, add_space)
     assert side_img.pixelColor(1, 1).alpha() == 0, '侧栏 + 按钮四角必须是透明正圆'
     assert side_img.pixelColor(add_space.width() // 2, 3).alpha() > 0
+
+
+def test_settings_theme_card_switch_runs_the_top_right_reveal(window, app):
+    """设置页切换主题必须走右上角扩散过渡并保持设置页与主窗状态同步。"""
+    import json
+
+    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+    settle(window)
+    window._open_settings_now()
+    app.processEvents()
+    page = window._settings_dialog
+    bridge = page.web_bridge
+    assert bridge.build_initial_state()['theme'] == 'light'
+
+    bridge.savePreferences(json.dumps({'theme': 'dark'}))
+    reveal = window._theme_reveal
+    assert isinstance(reveal, ThemeReveal), '设置页换主题也要有扩散过渡'
+    reveal.animation.pause()
+    assert reveal.origin.toPoint() == window.rect().topRight()
+    complete(window, app)
+    assert window.preferences.theme == theme.current() == 'dark'
+    assert bridge.build_initial_state()['theme'] == 'dark'
+
+    # 反向再切一次：走同一条路，不出双过渡。
+    bridge.savePreferences(json.dumps({'theme': 'light'}))
+    assert isinstance(window._theme_reveal, ThemeReveal)
+    complete(window, app)
+    assert window.preferences.theme == 'light'
+    assert bridge.build_initial_state()['theme'] == 'light'
+    page.reject()
+
+
+def test_reveal_never_eats_repaints_of_floating_windows(window, app):
+    """遮罩的事件过滤器只管宿主窗口自己的控件。
+
+    浮动设置页、各类弹窗是独立顶层窗口，浮在遮罩**上方**：它们的重绘被吃掉
+    只会留下旧主题残影（选中态、卡片底色全都停在旧帧），主题切完也不刷新。
+    内嵌页（走 main_stack 的形态）仍在宿主树里，必须照旧被遮罩管辖。
+    """
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtWidgets import QLabel, QWidget
+
+    update = QEvent(QEvent.Type.UpdateRequest)
+
+    # 浮动窗口（独立顶层）：重绘必须放行。
+    floater = QWidget(window, Qt.WindowType.Window)
+    floater.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    floater.setStyleSheet('background:#202020;')
+    floater.resize(120, 60)
+    floater.move(window.rect().topRight() - QPoint(60, 0))
+    float_child = QLabel(floater)
+    floater.show()
+    app.processEvents()
+
+    QTest.mouseClick(window.theme_toggle, Qt.MouseButton.LeftButton)
+    reveal = window._theme_reveal
+    assert isinstance(reveal, ThemeReveal)
+    assert not reveal.eventFilter(floater, update), '浮动窗口的重绘不得被吃'
+    assert not reveal.eventFilter(float_child, update), '浮动窗口的子控件同样放行'
+    # 宿主自己的控件：在旧帧底下，照旧吃掉（重贴期间画了也是白画）。
+    assert reveal.eventFilter(window.composer, update)
+    complete(window, app)
+    floater.deleteLater()
+
+
+@pytest.mark.parametrize('initial', ['dark', 'light'])
+@pytest.mark.parametrize('expanded', [False, True])
+def test_workspace_live_media_hole_preserves_main_panel_frame_corners_and_borders(
+    window, app, initial, expanded,
+):
+    """右侧栏内嵌实时网页/视频视图切主题时，媒体洞不得把 MainPanelFrame 的圆角和描边抠空。
+
+    回归视频故障：HTML 预览的 `QWebEngineView` 紧贴主卡片右边与底边（展开态还贴左边），
+    遮罩按视图外接矩形直接挖洞会把压在上面的 `MainPanelFrame` 1px 描边与 12px 右下
+    圆角一起露出来；点击切主题瞬间、扩散圆还没启动前，右下角和右/底边就抢先翻成新主题
+    色，呈现明显的亮/暗色镂空缺口；且小数 DPI 下重复路径裁剪还会留下一圈 alpha<255
+    的半透明缝。
+    """
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QVBoxLayout
+
+    class _WorkspaceLivePreview(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self.color = QColor('#122944')
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(0, 0, 0, 0)
+            self.view = QWidget(self)
+            self.view.paintEvent = self._paint_view
+            lay.addWidget(self.view)
+
+        def _paint_view(self, event):
+            with QPainter(self.view) as painter:
+                painter.fillRect(event.rect(), self.color)
+
+        def paintEvent(self, event):
+            with QPainter(self) as painter:
+                painter.fillRect(event.rect(), theme.token_color('canvas'))
+
+        def theme_live_surface(self):
+            return self.isVisible() and self.view.isVisible()
+
+        def theme_live_rect(self):
+            return self.view
+
+    window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    window.file_workspace.set_open(True)
+    preview = _WorkspaceLivePreview(window.file_workspace.pages)
+    window.file_workspace.pages.addWidget(preview)
+    window.file_workspace.pages.setCurrentWidget(preview)
+    if window.file_workspace.expanded != expanded:
+        window.file_workspace.toggle_expanded()
+    settle(window)
+
+    frame = window.main_panel_frame
+    assert frame.isVisible()
+    fo = frame.mapTo(window, QPoint(0, 0))
+    br_pt = QPoint(fo.x() + frame.width() - 2, fo.y() + frame.height() - 2)
+    bl_pt = QPoint(fo.x() + 1, fo.y() + frame.height() - 2)
+    right_edge_pt = QPoint(fo.x() + frame.width() - 1, fo.y() + frame.height() // 2)
+    bottom_edge_pt = QPoint(fo.x() + frame.width() - 100, fo.y() + frame.height() - 1)
+    interior_pt = preview.view.mapTo(window, preview.view.rect().center())
+
+    before = window.grab().toImage()
+    dpr = before.devicePixelRatio()
+
+    def sample(img, pt):
+        return img.pixelColor(round(pt.x() * dpr), round(pt.y() * dpr))
+
+    old_br = sample(before, br_pt)
+    old_bl = sample(before, bl_pt)
+    old_right = sample(before, right_edge_pt)
+    old_bottom = sample(before, bottom_edge_pt)
+
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    assert isinstance(reveal, ThemeReveal) and reveal.live and reveal.media_rects
+    reveal.animation.pause()
+    reveal.animation.setCurrentTime(0)
+    # 洞内实时画面仍须在 r=0 时立即刷新，不能被旧帧冻住。
+    preview.color = QColor('#00cc66')
+    preview.view.update()
+    app.processEvents()
+
+    # r=0：主卡片外框右下角（及展开态左下角）与右/底描边必须仍在旧帧遮罩之下。
+    assert reveal.covered.contains(br_pt)
+    assert reveal.covered.contains(right_edge_pt)
+    assert reveal.covered.contains(bottom_edge_pt)
+    if expanded:
+        assert reveal.covered.contains(bl_pt)
+
+    at_zero = window.grab().toImage()
+    assert sample(at_zero, interior_pt).name() == '#00cc66', '洞内实时画面在 r=0 必须照常刷新'
+    assert sample(at_zero, br_pt) == old_br, '切主题瞬间右下圆角不得提前翻成新主题色'
+    assert sample(at_zero, right_edge_pt) == old_right, '切主题瞬间右边线不得提前翻色'
+    assert sample(at_zero, bottom_edge_pt) == old_bottom, '切主题瞬间底边线不得提前翻色'
+    if expanded:
+        assert sample(at_zero, bl_pt) == old_bl, '展开态左下圆角不得提前翻色'
+
+    # 扩散圆扫过右下角后，外框与圆角翻为新主题，且 backing store 不留任何半透明镂空像素。
+    target = 'light' if initial == 'dark' else 'dark'
+    expected_shell = theme.DESIGN_TOKENS[target]['canvas_shell']
+    for frac in (0.45, 0.90):
+        reveal.set_radius(reveal.max_radius * frac)
+        app.processEvents()
+        store = window.backingStore().paintDevice().convertToFormat(QImage.Format.Format_ARGB32)
+        sdpr = store.devicePixelRatio()
+        x0 = round(fo.x() * sdpr)
+        y0 = round(fo.y() * sdpr)
+        x1 = round((fo.x() + frame.width()) * sdpr)
+        y1 = round((fo.y() + frame.height()) * sdpr)
+        # 抽样扫描主卡片全区与媒体洞四周边界，确认无 alpha < 255 缝隙。
+        for x in range(x0, x1, 4):
+            assert store.pixelColor(x, y0 + 1).alpha() == 255
+            assert store.pixelColor(x, y1 - 2).alpha() == 255
+        for rect in reveal.media_rects:
+            ry = round(rect.top() * sdpr)
+            for x in range(round(rect.left() * sdpr), round(rect.right() * sdpr), 4):
+                assert store.pixelColor(x, max(0, ry - 1)).alpha() == 255
+                assert store.pixelColor(x, ry).alpha() == 255
+
+    assert _backing_pixel(window, frame, QPoint(frame.width() - 2, frame.height() - 2)).name() == expected_shell
+    complete(window, app)
+    window.file_workspace.pages.removeWidget(preview)
+    preview.deleteLater()
+    if window.file_workspace.expanded:
+        window.file_workspace.toggle_expanded()
+

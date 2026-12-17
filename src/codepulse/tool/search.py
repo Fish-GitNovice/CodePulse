@@ -17,7 +17,6 @@ from typing import Any
 from dataclasses import dataclass, field
 from time import monotonic
 from pathlib import Path
-from typing import Any
 
 from ..secret_guard import redact_with_notice
 from ..permission.rule import secret_file_name
@@ -499,20 +498,18 @@ def _grep_with_rg(
 
     timeout_s = max(0.5, budget.deadline - monotonic())
     options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    # 流式逐行读取 rg 输出并设字节上限与结果数早停，避免大仓库高频命中时 capture_output OOM。
+    rg_byte_limit = 8 * 1024 * 1024
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(root),
-            capture_output=True,
-            timeout=timeout_s,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=inspection_environment(),
             **options,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode not in (0, 1):
-        # Exit code 2+ indicates unsupported regex syntax (e.g. lookaround) or invalid glob;
-        # fall back seamlessly to the Python regex worker.
+    except OSError:
         return None
 
     sandbox = PathSandbox(root)
@@ -523,61 +520,101 @@ def _grep_with_rg(
     seen_bad_files: set[str] = set()
     decode_errors = 0
     clipped = False
-    stdout_text = proc.stdout.decode("utf-8", errors="replace")
-    for raw_line in stdout_text.splitlines():
-        if not raw_line.strip():
-            continue
-        try:
-            event = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") != "match":
-            continue
-        data = event.get("data") or {}
-        path_obj = data.get("path") or {}
-        rel_raw = path_obj.get("text")
-        if not isinstance(rel_raw, str) or not rel_raw:
-            continue
-        rel_clean = rel_raw.replace("\\", "/").removeprefix("./")
-        if not rel_clean:
-            continue
-        rel_os = rel_clean.replace("/", os.sep)
-        candidate_str = os.path.join(root_str, rel_os)
-        clean_rel = _clean_relative_str(root_str, root_prefix, candidate_str, require_file=True)
-        if clean_rel is not None:
-            if secret_file_name(os.path.join(str(sandbox.root), clean_rel)) is not None:
-                continue
-            candidate_path = root / clean_rel
-        else:
-            candidate_path = Path(candidate_str)
-            if not (sandbox.contains(candidate_path) and candidate_path.is_file()):
+    early_stopped = False
+    read_bytes = 0
+    deadline = monotonic() + timeout_s
+    try:
+        assert proc.stdout is not None
+        for raw_bytes in proc.stdout:
+            if monotonic() > deadline:
+                early_stopped = True
+                clipped = True
+                break
+            read_bytes += len(raw_bytes)
+            if read_bytes > rg_byte_limit:
+                early_stopped = True
+                clipped = True
+                break
+            raw_line = raw_bytes.decode("utf-8", errors="replace")
+            if not raw_line.strip():
                 continue
             try:
-                resolved = candidate_path.resolve(strict=False)
-            except (OSError, RuntimeError):
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
                 continue
-            if secret_file_name(str(resolved)) is not None:
+            if event.get("type") != "match":
                 continue
+            data = event.get("data") or {}
+            path_obj = data.get("path") or {}
+            rel_raw = path_obj.get("text")
+            if not isinstance(rel_raw, str) or not rel_raw:
+                continue
+            rel_clean = rel_raw.replace("\\", "/").removeprefix("./")
+            if not rel_clean:
+                continue
+            if any(part in IGNORED_DIRS for part in rel_clean.split("/")[:-1]):
+                continue
+            rel_os = rel_clean.replace("/", os.sep)
+            candidate_str = os.path.join(root_str, rel_os)
+            clean_rel = _clean_relative_str(root_str, root_prefix, candidate_str, require_file=True)
+            if clean_rel is not None:
+                if secret_file_name(os.path.join(str(sandbox.root), clean_rel)) is not None:
+                    continue
+                candidate_path = root / clean_rel
+            else:
+                candidate_path = Path(candidate_str)
+                if not (sandbox.contains(candidate_path) and candidate_path.is_file()):
+                    continue
+                try:
+                    resolved = candidate_path.resolve(strict=False)
+                except (OSError, RuntimeError):
+                    continue
+                if secret_file_name(str(resolved)) is not None:
+                    continue
 
-        shown_path = display_path(candidate_path, base)
-        lines_obj = data.get("lines") or {}
-        line_text = lines_obj.get("text")
-        if not isinstance(line_text, str) or "\ufffd" in line_text:
-            if shown_path not in seen_bad_files:
-                seen_bad_files.add(shown_path)
-                decode_errors += 1
-                if len(bad_encoding_files) < 5:
-                    bad_encoding_files.append(shown_path)
-            continue
-        stripped_line = line_text.rstrip("\r\n")
-        if len(stripped_line) > 2000:
-            clipped = True
-        if len(results) == MAX_RESULTS:
-            clipped = True
-            break
-        line_number = int(data.get("line_number") or 0)
-        results.append(f"{shown_path}:{line_number}:{stripped_line[:2000]}")
-        matched_paths.append(shown_path)
+            shown_path = display_path(candidate_path, base)
+            lines_obj = data.get("lines") or {}
+            line_text = lines_obj.get("text")
+            if not isinstance(line_text, str) or "\ufffd" in line_text:
+                if shown_path not in seen_bad_files:
+                    seen_bad_files.add(shown_path)
+                    decode_errors += 1
+                    if len(bad_encoding_files) < 5:
+                        bad_encoding_files.append(shown_path)
+                continue
+            stripped_line = line_text.rstrip("\r\n")
+            if len(stripped_line) > 2000:
+                clipped = True
+            if len(results) == MAX_RESULTS:
+                clipped = True
+                early_stopped = True
+                break
+            line_number = int(data.get("line_number") or 0)
+            results.append(f"{shown_path}:{line_number}:{stripped_line[:2000]}")
+            matched_paths.append(shown_path)
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if early_stopped and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=max(0.2, min(2.0, deadline - monotonic())))
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if not early_stopped and proc.returncode not in (0, 1):
+        # Exit code 2+ indicates unsupported regex syntax (e.g. lookaround) or invalid glob;
+        # fall back seamlessly to the Python regex worker.
+        return None
 
     content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
     if clipped and matched_paths:

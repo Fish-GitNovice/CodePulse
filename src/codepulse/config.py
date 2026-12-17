@@ -24,6 +24,7 @@ from .child_env import ENV_REF_PATTERN, filtered_environment, is_credential
 from .secret_guard import redact, register_secret
 from .provider_catalog import (
     CAP_THINKING,
+    is_loopback_url,
     provider_keys,
     resolve_capabilities,
     resolve_model,
@@ -167,14 +168,17 @@ class Config:
     coordinator_mode: bool = False
     # Compatibility view of the unified catalogue for image consumers.
     image_providers: list[ProviderConfig] = field(default_factory=list)
+    # 非阻断的配置诊断警告（如缺少 base_url、疑似过短密钥、明文密钥、旧 name: 自动匹配），
+    # 桌面端模型设置页与诊断工具可直接消费，不再只打进用户看不见的 stderr。
+    warnings: tuple[str, ...] = ()
 
     @property
     def all_providers(self) -> list[ProviderConfig]:
-        # 重名条目（例如两段 `use: dashscope` 未手写 name）不能按 name 覆盖吞掉。
-        seen: set[tuple[str, str, str]] = set()
+        # 重名条目（例如两段 `use: dashscope` 未手写 name，或同端点不同密钥）不能互相覆盖吞掉。
+        seen: set[tuple[str, str, str, str, str]] = set()
         merged: list[ProviderConfig] = []
         for cfg in (*self.providers, *self.image_providers):
-            key = (cfg.name, cfg.model, cfg.base_url or "")
+            key = (cfg.name, cfg.model, cfg.base_url or "", cfg.protocol, cfg.api_key)
             if key not in seen:
                 seen.add(key)
                 merged.append(cfg)
@@ -201,6 +205,7 @@ class MCPServerConfig:
     url: str = ""
     headers: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
+    disabled_tools: tuple[str, ...] = ()
 
 
 _PROTOCOLS = ("anthropic", "openai", "openai-compat")
@@ -209,7 +214,13 @@ _PROTOCOLS = ("anthropic", "openai", "openai-compat")
 _ENV_VAR_PATTERN = ENV_REF_PATTERN
 
 
-def _expand_api_key(value: object, index: int, *, warn_plaintext: bool = True) -> str:
+def _expand_api_key(
+    value: object,
+    index: int,
+    *,
+    warn_plaintext: bool = True,
+    warnings_out: list[str] | None = None,
+) -> str:
     """解析 api_key 中的 ${ENV_VAR}，并拒绝未解析的变量。
 
     三个细节：
@@ -236,11 +247,13 @@ def _expand_api_key(value: object, index: int, *, warn_plaintext: bool = True) -
     if warn_plaintext and "$" not in raw:
         # 明文 key 落盘即风险：配置文件会被备份/同步，同机其他账户也可能可读。
         # 保持兼容（不报错），但明确提示迁移到环境变量引用。
-        print(
-            f"[config] warning: providers[{index}].api_key 是明文密钥，"
-            "建议改为 \"${ENV_VAR}\" 引用环境变量，避免密钥随配置文件泄露",
-            file=sys.stderr,
+        msg = (
+            f"providers[{index}].api_key 是明文密钥，"
+            "建议改为 \"${ENV_VAR}\" 引用环境变量，避免密钥随配置文件泄露"
         )
+        print(f"[config] warning: {msg}", file=sys.stderr)
+        if warnings_out is not None:
+            warnings_out.append(msg)
     expanded = os.path.expandvars(raw)
     # 明文 key 也登记：它本来就写在项目内的 config.yaml 里，只要有一次读取
     # 或一次 `run printenv` 就会外泄，登记后至少输出侧是干净的。
@@ -457,6 +470,14 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
         servers = data.setdefault("mcp_servers", {})
         if not isinstance(servers, dict):
             raise ValueError("现有 mcp_servers 段必须是键值映射")
+        existing_entry = servers.get(name)
+        if (
+            isinstance(existing_entry, dict)
+            and "disabled_tools" not in definition
+            and isinstance(existing_entry.get("disabled_tools"), list)
+            and existing_entry["disabled_tools"]
+        ):
+            definition["disabled_tools"] = list(existing_entry["disabled_tools"])
         servers[name] = definition
         # 2026-11-17 审计 P0-1：根级 .codepulse.yaml 可能被 git 跟踪，/mcp add 的
         # 明文 env/headers 一写进去 `git add .` 就推到远端。写前先把它加进本地排除，
@@ -540,6 +561,89 @@ def set_mcp_server_enabled(root: str | Path, name: str, enabled: bool, *,
             if definition.get("enabled") is False:
                 return True
             definition["enabled"] = False
+        _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    return True
+
+
+def set_mcp_tool_enabled(root: str | Path, name: str, tool_name: str, enabled: bool, *,
+                         user_config: str | Path | None = None,
+                         layer: str = "project") -> bool:
+    """Persist per-tool enable/disable state for one MCP server via ``disabled_tools``."""
+    clean_tool = str(tool_name or "").strip()
+    if not clean_tool:
+        raise ValueError("工具名称不能为空")
+    if layer == "project":
+        path = Path(root) / ".codepulse.yaml"
+    elif layer == "user":
+        path = user_config_path(user_config)
+    else:
+        raise ValueError("layer 必须是 project 或 user")
+    if not path.exists():
+        return False
+    from .mutations import file_lock
+    with file_lock(path):
+        if not path.exists():
+            return False
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
+            return False
+        definition = data["mcp_servers"].get(name)
+        if not isinstance(definition, dict):
+            return False
+        raw_disabled = definition.get("disabled_tools")
+        disabled = {
+            str(item).strip()
+            for item in (raw_disabled if isinstance(raw_disabled, list) else ())
+            if str(item).strip()
+        }
+        before = set(disabled)
+        if enabled:
+            disabled.discard(clean_tool)
+        else:
+            disabled.add(clean_tool)
+        if disabled == before:
+            return True
+        if disabled:
+            definition["disabled_tools"] = sorted(disabled)
+        else:
+            definition.pop("disabled_tools", None)
+        _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    return True
+
+
+def set_mcp_disabled_tools(root: str | Path, name: str, disabled_tools: list[str] | tuple[str, ...] | set[str], *,
+                           user_config: str | Path | None = None,
+                           layer: str = "project") -> bool:
+    """Replace the ``disabled_tools`` list for one MCP server atomically."""
+    if layer == "project":
+        path = Path(root) / ".codepulse.yaml"
+    elif layer == "user":
+        path = user_config_path(user_config)
+    else:
+        raise ValueError("layer 必须是 project 或 user")
+    if not path.exists():
+        return False
+    cleaned = sorted({str(item).strip() for item in (disabled_tools or ()) if str(item).strip()})
+    from .mutations import file_lock
+    with file_lock(path):
+        if not path.exists():
+            return False
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
+            return False
+        definition = data["mcp_servers"].get(name)
+        if not isinstance(definition, dict):
+            return False
+        if cleaned:
+            definition["disabled_tools"] = cleaned
+        else:
+            definition.pop("disabled_tools", None)
         _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return True
 
@@ -892,6 +996,10 @@ def load(path: str | Path, *, project_root: str | Path | None = None,
     return _config_from_mapping(data)
 
 
+_WARNED_UNTRUSTED_FIELDS: set[tuple[str, str]] = set()
+_WARNED_UNSET_MCP_VARS: set[tuple[str, str, str]] = set()
+
+
 def apply_config_trust(data: Any, *, path: str | Path, project_root: str | Path | None,
                        trust_path: str | Path | None = None, dropped: list[str] | None = None) -> Any:
     """Apply the project-config routing trust gate and warn about dropped fields.
@@ -912,6 +1020,10 @@ def apply_config_trust(data: Any, *, path: str | Path, project_root: str | Path 
     if dropped is not None:
         dropped.extend(dropped_fields)
     for field in dropped_fields:
+        warn_key = (os.path.normcase(str(Path(path).resolve(strict=False))), str(field))
+        if warn_key in _WARNED_UNTRUSTED_FIELDS:
+            continue
+        _WARNED_UNTRUSTED_FIELDS.add(warn_key)
         print(
             f"[config] warning: 项目配置 {Path(path)} 中的 {field} 未受信任，已忽略；"
             "请确认仓库可信后，在桌面端「设置 → 模型」中保存一次以记录信任",
@@ -947,6 +1059,7 @@ def _config_from_mapping(data: Any) -> Config:
         raise ConfigError("providers 列表不能为空")
 
     providers: list[ProviderConfig] = []
+    warnings: list[str] = []
     for i, item in enumerate(raw_list):
         if not isinstance(item, dict):
             raise ConfigError(f"providers[{i}] 应该是键值对")
@@ -996,6 +1109,22 @@ def _config_from_mapping(data: Any) -> Config:
                 raise ConfigError(f"providers[{i}].name 不能为空")
             raw_name = preset.key
 
+        # ③-b 兼容旧手写配置：`name: dashscope` 没写 `use:` 也没写 `base_url:` 时，
+        # 自动识别同名内置预设（协议需一致且有预设端点），避免静默回落到 api.openai.com，
+        # 且在重新保存时可自动规范写回 `use:`。
+        raw_base_peek = item.get("base_url")
+        has_explicit_base = raw_base_peek is not None and bool(str(raw_base_peek).strip())
+        if preset is None and not has_explicit_base:
+            inferred = resolve_provider(str(raw_name).strip())
+            if inferred is not None and inferred.protocol == protocol and inferred.base_url:
+                preset = inferred
+                warn_msg = (
+                    f"providers[{i}] 仅写了 name: {inferred.key} 而未写 use: {inferred.key}，"
+                    f"已自动匹配内置端点（{inferred.base_url}），建议改写为 use: {inferred.key}"
+                )
+                print(f"[config] warning: {warn_msg}", file=sys.stderr)
+                warnings.append(warn_msg)
+
         # ④ model：始终必填——目录不可能穷举所有中转站的模型名。
         raw_model = item.get("model")
         if raw_model is None or not str(raw_model).strip():
@@ -1016,7 +1145,9 @@ def _config_from_mapping(data: Any) -> Config:
                 raw_key = "local"  # Ollama 一类不校验 key，但 SDK 要求非空
                 key_is_placeholder = True
         try:
-            api_key = _expand_api_key(raw_key, i, warn_plaintext=not key_is_placeholder)
+            api_key = _expand_api_key(
+                raw_key, i, warn_plaintext=not key_is_placeholder, warnings_out=warnings
+            )
         except ConfigError as exc:
             if key_from_preset and preset is not None:
                 raise ConfigError(
@@ -1072,6 +1203,23 @@ def _config_from_mapping(data: Any) -> Config:
         )
         if base_url is not None and not _valid_provider_base_url(base_url):
             raise ConfigError(f"providers[{i}].base_url 必须是不含账号密码和控制字符的 http(s) 地址")
+        if protocol == "openai-compat" and preset is None and base_url is None:
+            warn_msg = (
+                f"providers[{i}]（{raw_name}）使用 openai-compat 协议但未配置 base_url，"
+                "请求将默认发往 api.openai.com；如使用第三方或中转服务请补充 base_url"
+            )
+            print(f"[config] warning: {warn_msg}", file=sys.stderr)
+            warnings.append(warn_msg)
+        requires_key = (
+            preset.api_key_required if preset is not None else not is_loopback_url(base_url or "")
+        )
+        if not key_is_placeholder and requires_key and api_key != "local" and len(api_key) < 12:
+            warn_msg = (
+                f"providers[{i}].api_key 长度仅 {len(api_key)} 字符，疑似无效或占位密钥，"
+                "请检查是否填写完整"
+            )
+            print(f"[config] warning: {warn_msg}", file=sys.stderr)
+            warnings.append(warn_msg)
 
         # ⑧ 能力：显式替换 > 目录预设 > 协议默认。
         raw_capabilities = item.get("capabilities")
@@ -1145,8 +1293,13 @@ def _config_from_mapping(data: Any) -> Config:
     features = data.get("features", {})
     if not isinstance(features, dict) or not isinstance(features.get("coordinatorMode", False), bool):
         raise ConfigError("features.coordinatorMode 必须是 true 或 false")
-    return Config(providers=providers, image_providers=list(providers),
-                  enable_subagent_background=background, coordinator_mode=features.get("coordinatorMode", False))
+    return Config(
+        providers=providers,
+        image_providers=list(providers),
+        enable_subagent_background=background,
+        coordinator_mode=features.get("coordinatorMode", False),
+        warnings=tuple(warnings),
+    )
 
 
 _MCP_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -1198,7 +1351,10 @@ def _expand_mcp_value(value: str, server: str, field: str) -> str:
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
         if name not in os.environ:
-            print(f"[mcp] warning: {server}.{field} references unset ${{{name}}}", file=sys.stderr)
+            warn_key = (str(server), str(field), str(name))
+            if warn_key not in _WARNED_UNSET_MCP_VARS:
+                _WARNED_UNSET_MCP_VARS.add(warn_key)
+                print(f"[mcp] warning: {server}.{field} references unset ${{{name}}}", file=sys.stderr)
             return ""
         # 展开出来的凭据要登记，和 `_expand_api_key` 同一口径：否则这把 key
         # 只在"配置里写的是 ${VAR}"时逃过输出侧脱敏，换个写法就漏。
@@ -1210,6 +1366,111 @@ def _expand_mcp_value(value: str, server: str, field: str) -> str:
 
 
 _MCP_LAYER_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+_LEGACY_MCP_MIGRATED_MARKER = ".legacy_account_mcp_migrated"
+_LEGACY_MCP_MIGRATION_DONE: set[Path] = set()
+
+
+def migrate_legacy_account_mcp_servers(user_config: str | Path | None = None) -> list[str]:
+    """将旧版登录账号目录（``<home>/users/*/config.yaml``）中的 ``mcp_servers`` 一次性合并回全局配置。
+
+    移除登录功能后，用户级配置路径从 ``~/.codepulse/users/<id>/config.yaml`` 退回
+    ``~/.codepulse/config.yaml``。若旧账号目录里仍存有用户添加的 MCP 服务，
+    这里按修改时间从新到旧将根目录尚未包含的条目补齐回全局 ``config.yaml``，
+    并写入迁移标记文件防止日后用户主动移除服务时又被旧文件复活。
+
+    返回本次实际迁移过来的 MCP 服务名列表。
+    """
+    target = user_config_path(user_config)
+    home = target.parent
+    users_dir = home / "users"
+    marker = home / _LEGACY_MCP_MIGRATED_MARKER
+    if not users_dir.is_dir() or marker.exists():
+        return []
+
+    try:
+        candidates = sorted(
+            (p for p in users_dir.glob("*/config.yaml") if p.is_file()),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return []
+
+    legacy_servers: dict[str, dict[str, Any]] = {}
+    for source in candidates:
+        try:
+            loaded = yaml.safe_load(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            continue
+        if not isinstance(loaded, dict):
+            continue
+        raw_servers = loaded.get("mcp_servers")
+        if not isinstance(raw_servers, dict):
+            continue
+        for name, definition in raw_servers.items():
+            key = str(name)
+            if key in legacy_servers or not isinstance(definition, dict):
+                continue
+            if definition.get("type") not in {"stdio", "http"}:
+                continue
+            legacy_servers[key] = dict(definition)
+
+    from .mutations import atomic_write, file_lock
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    migrated: list[str] = []
+    with file_lock(target):
+        if marker.exists():
+            return []
+        if legacy_servers:
+            data: dict[str, Any] = {}
+            if target.exists():
+                try:
+                    loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, yaml.YAMLError):
+                    return []
+                if loaded is not None:
+                    if not isinstance(loaded, dict):
+                        return []
+                    data = loaded
+            existing = data.get("mcp_servers")
+            if existing is None:
+                existing = {}
+                data["mcp_servers"] = existing
+            elif not isinstance(existing, dict):
+                return []
+            for name, definition in legacy_servers.items():
+                if name not in existing:
+                    existing[name] = definition
+                    migrated.append(name)
+            if migrated:
+                _guard_secret_write(target, data)
+                _atomic_write_text(target, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+                _MCP_LAYER_CACHE.pop(target, None)
+        try:
+            marker_body = "\n".join(migrated) + ("\n" if migrated else "")
+            atomic_write(marker, marker_body, mode=0o600)
+        except OSError:
+            pass
+    return migrated
+
+
+def _maybe_migrate_legacy_account_mcp(user_path: Path) -> None:
+    home = user_path.parent
+    if home in _LEGACY_MCP_MIGRATION_DONE:
+        return
+    if not (home / "users").is_dir():
+        return
+    marker = home / _LEGACY_MCP_MIGRATED_MARKER
+    if not marker.exists():
+        try:
+            migrate_legacy_account_mcp_servers(user_path)
+        except (OSError, ConfigError):
+            return
+    if marker.exists():
+        if len(_LEGACY_MCP_MIGRATION_DONE) >= 64:
+            _LEGACY_MCP_MIGRATION_DONE.clear()
+        _LEGACY_MCP_MIGRATION_DONE.add(home)
 
 
 def _read_mcp_layer(path: Path) -> dict[str, Any]:
@@ -1252,8 +1513,11 @@ def mcp_server_names(root: str | Path, *, user_config: str | Path | None = None)
     关键字这类"需要知道有哪些名字、但不需要展开配置"的轻量用途。
     """
     project_root = Path(root).resolve()
+    user_path = user_config_path(user_config)
+    if user_config is None:
+        _maybe_migrate_legacy_account_mcp(user_path)
     names: set[str] = set()
-    for layer in (_read_mcp_layer(user_config_path(user_config)),
+    for layer in (_read_mcp_layer(user_path),
                   _read_mcp_layer(project_root / ".codepulse.yaml")):
         names.update(str(name) for name in layer)
     return names
@@ -1276,11 +1540,13 @@ def _read_mcp_enabled(raw: dict[str, Any]) -> bool:
 
 
 def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
-                     include_disabled: bool = False) -> list[MCPServerConfig]:
-    """Load user/project MCP servers; invalid entries are isolated and skipped.
+                     include_disabled: bool = False,
+                     include_plugins: bool | None = None) -> list[MCPServerConfig]:
+    """Load plugin/user/project MCP servers; invalid entries are isolated and skipped.
 
-    Project entries replace user entries by server name. Values in env/headers
-    expand only ``${VAR}``; command, args and names remain literal.
+    Project entries replace user entries, which replace plugin entries by server
+    name. Values in env/headers expand only ``${VAR}``; command, args and names
+    remain literal.
 
     默认**不返回** ``enabled: false`` 的条目：连接路径（运行时、CLI、TUI、
     定时任务）都直接用这个函数取要连什么，不该各自记得再过滤一遍。管理界面
@@ -1288,7 +1554,15 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
     """
     project_root = Path(root).resolve()
     user_path = user_config_path(user_config)
-    layers = (_read_mcp_layer(user_path), _read_mcp_layer(project_root / ".codepulse.yaml"))
+    if user_config is None:
+        _maybe_migrate_legacy_account_mcp(user_path)
+    if include_plugins is None:
+        include_plugins = user_config is None
+    plugin_layers: list[dict[str, Any]] = []
+    if include_plugins:
+        from codepulse.plugins.store import PluginStore
+        plugin_layers = [servers for _pid, servers in PluginStore().enabled_mcp_layers()]
+    layers = (*plugin_layers, _read_mcp_layer(user_path), _read_mcp_layer(project_root / ".codepulse.yaml"))
     merged: dict[str, Any] = {}
     for layer in layers:
         for name, definition in layer.items():
@@ -1305,6 +1579,12 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
         enabled = _read_mcp_enabled(raw)
         if not enabled and not include_disabled:
             continue
+        raw_disabled_tools = raw.get("disabled_tools")
+        disabled_tools = tuple(sorted({
+            str(item).strip()
+            for item in (raw_disabled_tools if isinstance(raw_disabled_tools, list) else ())
+            if isinstance(item, str) and item.strip()
+        }))
         if kind == "stdio":
             command = raw.get("command")
             args = raw.get("args", [])
@@ -1321,7 +1601,10 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
             expanded_env = {k: _expand_mcp_value(v, name, "env") for k, v in env.items()}
             for k, v in expanded_env.items():
                 _register_credential_value(k, v)
-            servers.append(MCPServerConfig(name, "stdio", command=command, args=tuple(args), env=expanded_env, enabled=enabled))
+            servers.append(MCPServerConfig(
+                name, "stdio", command=command, args=tuple(args), env=expanded_env,
+                enabled=enabled, disabled_tools=disabled_tools,
+            ))
         else:
             url = raw.get("url")
             headers = raw.get("headers", {})
@@ -1334,5 +1617,8 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
             expanded_headers = {k: _expand_mcp_value(v, name, "headers") for k, v in headers.items()}
             for k, v in expanded_headers.items():
                 _register_credential_value(k, v)
-            servers.append(MCPServerConfig(name, "http", url=url, headers=expanded_headers, enabled=enabled))
+            servers.append(MCPServerConfig(
+                name, "http", url=url, headers=expanded_headers,
+                enabled=enabled, disabled_tools=disabled_tools,
+            ))
     return servers

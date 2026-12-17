@@ -15,6 +15,7 @@ from .client import MCPToolInfo
 
 _LOCK = threading.Lock()
 _MAX_ENTRIES = 256
+_DOC_CACHE: dict[str, tuple[int, int, dict[str, Any], dict[str, Any]]] = {}
 
 
 def default_catalog_path() -> Path:
@@ -34,17 +35,24 @@ def _entry_key(project_root: str, name: str, fingerprint: str) -> str:
 
 
 def _read_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
+        _DOC_CACHE.pop(str(path), None)
         return {}, {}
+    cache_key = str(path)
+    cached = _DOC_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return dict(cached[2]), dict(cached[3])
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             entries = raw.get("entries")
             cooldowns = raw.get("cooldowns")
-            return (
-                dict(entries) if isinstance(entries, dict) else {},
-                dict(cooldowns) if isinstance(cooldowns, dict) else {},
-            )
+            e_map = dict(entries) if isinstance(entries, dict) else {}
+            c_map = dict(cooldowns) if isinstance(cooldowns, dict) else {}
+            _DOC_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, e_map, c_map)
+            return dict(e_map), dict(c_map)
     except (OSError, ValueError, TypeError):
         pass
     return {}, {}
@@ -72,6 +80,7 @@ def _write_doc(path: Path, entries: dict[str, Any], cooldowns: dict[str, Any]) -
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
         os.replace(tmp_path, path)
+        _DOC_CACHE.pop(str(path), None)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)

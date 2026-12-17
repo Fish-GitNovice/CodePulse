@@ -1,11 +1,13 @@
 """Saved fullscreen/maximized geometry must not make the next launch fullscreen."""
 import pytest
+
+pytest.importorskip("codepulse_transparent_theme")
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
-from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal
-from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash
+from codepulse_transparent_theme.reveal import WallpaperReveal
+from codepulse_transparent_theme.boot_animation import VideoBootSplash
 
 
 @pytest.fixture(scope="module")

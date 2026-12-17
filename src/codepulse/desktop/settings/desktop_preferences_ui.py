@@ -2,21 +2,21 @@
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QEvent, QObject, QTimer, QSignalBlocker
-from PySide6.QtGui import QFontMetrics, QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QEvent, QObject, QRectF, QSize, QTimer, QSignalBlocker
+from PySide6.QtGui import QFontMetricsF, QIcon, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QBoxLayout, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
-    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QStyleOptionViewItem, QStyledItemDelegate,
+    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate,
     QVBoxLayout, QWidget,
 )
 
 from codepulse.capability import CAPABILITY_MODES
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_scaling import hold_typography
 from codepulse.desktop.settings.desktop_settings_widgets import (
     CenteredSettingsPage, CodeFontSizeChoice, FontSizeChoice, GlassOpacityChoice,
-    ModeCardGroup, ScrollbarWidthChoice, SegmentedChoice, SettingRow, SettingsSwitch,
-    TerminalScrollbackChoice,
+    ModeCardGroup, SegmentedChoice, SettingRow, SettingsSwitch,
 )
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
 from codepulse.desktop.theme.desktop_typography import ui_px
@@ -25,43 +25,60 @@ from codepulse.desktop.settings.desktop_tools_settings import BuiltinToolsSectio
 from codepulse.desktop.chat.desktop_permissions import PERMISSION_CHOICES
 from codepulse.font_catalog import CHAT_FONT_CHOICES
 from codepulse.preferences import (
-    Preferences, QUEUE_SEND_MODES, TERMINAL_SHELL_MODES,
+    Preferences, TERMINAL_SHELL_MODES,
 )
 from codepulse.reasoning import REASONING_LEVELS, REASONING_TITLES
-from codepulse.desktop.settings import desktop_profile_page as profile_page
 
 
 # 设置页的分类表。顺序同时是**导航顺序**与 `QStackedWidget` 序号：`build_settings`
 # 按这张表建导航项、也按同一张表建页面，行号与页面下标因此永远一致。
-# 打开设置默认落到「通用设置」，「个人资料」收在常规组末尾并支持头像胶囊直达。
+# 打开设置默认落到「通用设置」。
+#
+# 第二个字段是**导航标签**，不是页面大标题：侧栏只有 172px 宽，四个「X与Y」
+# 式的复合名（规则与记忆 / 权限与安全）排在一起会读成一堵字墙，所以这里一律
+# 收成单个概念词。页面自己的大标题仍由 `scrolling_page(...)` 传完整说法。
 CATEGORY_DEFS = (
     ("general", "通用", "settings_general"),
     ("appearance", "外观", "settings_appearance"),
-    ("shortcuts", "快捷键", "settings_shortcuts"),
-    (profile_page.NAME, profile_page.TITLE, "settings_profile"),
-    ("memory", "规则与记忆", "settings_memory"),
-    ("permissions", "权限与安全", "settings_permissions"),
-    ("workspace", "工作区", "settings_workspace"),
+    ("memory", "记忆", "settings_memory"),
+    ("permissions", "权限", "settings_permissions"),
     ("models", "模型", "settings_models"),
     ("tools", "工具", "settings_tools"),
-    ("mcp", "MCP 服务", "settings_mcp"),
+    ("mcp", "MCP", "settings_mcp"),
 )
 
 # 侧边栏视觉分组标签（索引为该组首项在 CATEGORY_DEFS 中的下标）。
+# 「基础」不叫「常规」：分组名和组内第一项「通用」撞义，读起来像重复了一行。
 NAV_GROUP_HEADERS = {
-    0: "常规",
-    4: "智能体与工作区",
-    7: "扩展与能力",
+    0: "基础",
+    2: "智能体",
+    4: "扩展",
 }
 
 # 面板宽度低于这个值，分类条从左侧竖排折成顶部横排（见 `apply_responsive_nav`）。
-# 阈值必须**低于** `desktop_settings_window.PANEL_MIN_WIDTH`（680）：常规窗口
-# 永远走左侧竖排，只有宿窗口小到面板被压窄时才切形态。
-NAV_COMPACT_WIDTH = 660
+# 常规窗口（≥550）走左侧竖排，宿窗口压窄（如 700×560 / 620×540）时自动折到顶部。
+NAV_COMPACT_WIDTH = 550
+NAV_SIDEBAR_WIDTH = 184
+NAV_ITEM_WIDTH = 156
 # 顶部横排形态：分类行高、上下内边距，以及并进同一行的搜索框宽度。
 COMPACT_ROW_HEIGHT = 32
 COMPACT_MARGIN_Y = 6
 COMPACT_SEARCH_WIDTH = 132
+# 竖排分类行的排版尺寸。行高与主侧栏的会话行同口径（32 行高、胶囊上下各内缩
+# 1px → 30 高的胶囊、相邻两行之间留 2px 的缝），两块侧栏放在一起才不会一块松
+# 一块紧。
+NAV_ROW_HEIGHT = 32
+NAV_PILL_INSET = 1
+NAV_PILL_RADIUS = 8
+# 文字左缘相对胶囊的缩进：分组标题和分类行共用同一个值，侧栏因此只有一条
+# 竖直的起始线。
+NAV_TEXT_INSET = 11
+# 分组标题的纵向节奏：标题盒本身只比字形高一点，上间距负责把上一组隔开。
+# 标题下面**不留**额外间距——分类行自己还有 9px 的顶部留白，再补一段就会让
+# 标题跟它的第一行散开，看上去像上一组的尾巴。第一组紧跟搜索框，上间距收窄。
+NAV_HEADER_HEIGHT = 14
+NAV_HEADER_FIRST_GAP = 8
+NAV_HEADER_GAP = 16
 # `setFixed*` 的反向操作：Qt 的"无上限"哨兵值（`QWIDGETSIZE_MAX` 是 C 宏，PySide 不导出）。
 UNBOUNDED = 16777215
 
@@ -158,6 +175,12 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         """
         if not getattr(root, "_preferences_ready", False):
             return
+        # 主题卡片换档要走右上角扩散过渡（与顶栏按钮同一条视觉路线）。标记必须在
+        # 提交链动任何控件状态**之前**立好——遮罩晚一步罩下，重贴卡住的那一秒里
+        # 屏幕上就是新旧两个选中态并存。非主题改动不立标记，安静落账。
+        theme_control = b._appearance_controls.get("theme")
+        if theme_control is not None and theme_control.currentData() not in (None, b._baseline.theme):
+            w._ui_theme_switch_pending = True
         callback = getattr(root, "commit_preferences", None)
         if callable(callback) and callback():
             # Controls save immediately. Retaining their already-saved preview
@@ -168,6 +191,8 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
                 wallpaper_section["refresh"]()
             dismiss_feedback()
             return True
+        # 提交没走成，动画标记不能留着：否则下一次无关的主题同步会莫名扩散一次。
+        w._ui_theme_switch_pending = False
         return False
 
     body = QHBoxLayout()
@@ -179,9 +204,9 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     # QWidget 的样式表底色要这个属性才真画：没有它，`background:@nav`
     # 会被当成透明，左侧继续露出窗底的灰。
     navigation.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-    navigation.setFixedWidth(ui_px(204))
+    navigation.setFixedWidth(ui_px(NAV_SIDEBAR_WIDTH))
     nav = QVBoxLayout(navigation)
-    nav.setContentsMargins(16, 18, 16, 16)
+    nav.setContentsMargins(14, 10, 14, 14)
     nav.setSpacing(6)
     search = QLineEdit()
     search.setObjectName("settingsSearch")
@@ -190,10 +215,12 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     nav.addWidget(search)
     categories = QListWidget()
     categories.setObjectName("settingsCategories")
+    from codepulse.desktop.theme.desktop_ui import enable_item_view_hover, mark_hover_passthrough
+    enable_item_view_hover(categories)
+    categories.setCursor(Qt.CursorShape.PointingHandCursor)
     categories.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     categories.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     categories.setHorizontalScrollMode(QListView.ScrollMode.ScrollPerPixel)
-    from PySide6.QtCore import QSize
     categories.setIconSize(QSize(0, 0))
     # 分类的身份用**名字**表达，下标只是它在导航里的位置：窗口层要跳「个人资料」
     # 时传名字，别处调整分类顺序不会把跳转指到别人身上。
@@ -202,7 +229,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     category_items = tuple((title, symbol) for _name, title, symbol in category_defs)
     for title, _symbol in category_items:
         item = QListWidgetItem(title)
-        item.setSizeHint(QSize(172, ui_px(30)))
+        item.setSizeHint(QSize(NAV_ITEM_WIDTH, ui_px(NAV_ROW_HEIGHT)))
         categories.addItem(item)
     # ── 两种导航形态 ──────────────────────────────────────────────────
     # 竖排（常规）：左侧 204px 简洁纯文字分类条（带轻量分组标题）。
@@ -210,45 +237,91 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     # 判断依据是**面板宽度**：面板尺寸已经按可视区域钳过，它窄就说明真的没地方了。
     nav_mode = {"compact": None, "search": None}
 
-    def nav_item_size(compact, title=""):
+    def header_extra(row):
+        """分组首行额外占用的高度（标题区）；其余行是 0。"""
+        if row not in NAV_GROUP_HEADERS:
+            return 0
+        gap = NAV_HEADER_FIRST_GAP if row == 0 else NAV_HEADER_GAP
+        return ui_px(gap + NAV_HEADER_HEIGHT)
+
+    def nav_item_size(compact, title="", row=0):
         if compact:
-            # 行宽 = 文字墨迹 + 样式表给的左右内边距（12+12）+ 外边距（2+2）+ 描边，
-            # 少算任何一项 delegate 就会把标题省略成「个人…」。
-            metrics = QFontMetrics(categories.font())
-            return QSize(max(ui_px(44), metrics.horizontalAdvance(title) + ui_px(32)),
+            # 行宽 = 文字墨迹 + 左右缩进（胶囊 1 + 文字 11，各两倍）+ 相邻胶囊之间
+            # 的 2px 缝，再留一点余量，delegate 才不会把标签省略成「个人…」。
+            metrics = QFontMetricsF(ui_font(13, 400))
+            return QSize(max(ui_px(44), round(metrics.horizontalAdvance(title)) + ui_px(32)),
                          ui_px(COMPACT_ROW_HEIGHT))
-        return QSize(ui_px(172), ui_px(30))
+        return QSize(ui_px(NAV_ITEM_WIDTH), ui_px(NAV_ROW_HEIGHT) + header_extra(row))
 
     class _GroupedNavDelegate(QStyledItemDelegate):
-        """在竖排侧边栏中为分组首行上方绘制轻量分组小标题，不改变列表真实项数。"""
+        """分类条整行自绘：分组小标题 + 分类胶囊。
 
-        def sizeHint(self, option_v, index):
-            base = super().sizeHint(option_v, index)
-            if not nav_mode["compact"] and index.row() in NAV_GROUP_HEADERS:
-                extra = ui_px(22 if index.row() == 0 else 28)
-                return QSize(base.width(), base.height() + extra)
-            return base
+        行的排版**不再**交给 QSS 的 `::item` 内边距。那是"上下留白不一样"的
+        根因：样式表按 `padding:5px` + `border:1px` 给 30px 的行切出 18px 的
+        文字盒，而 13px 中文字体的行盒比它高，Qt 只能把行盒挤进盒里再居中，
+        字形墨迹于是整体下坠 2~3px。这里把胶囊和墨迹都自己算：胶囊高度由
+        `NAV_ROW_HEIGHT` 定，文字用 `draw_sidebar_text` 做**墨迹**居中（顺带
+        走 ARGB 图层，深色底上没有彩色次像素毛边），上下留白因此永远等距。
+        """
+
+        def __init__(self, view):
+            super().__init__(view)
+            self._font_key = None
+            self._fonts = (None, None, None)
+
+        def _prepare_fonts(self):
+            key = typography.ui_scale()
+            if key != self._font_key:
+                # 未选中 / 选中 / 分组标题。选中只加半档字重、不换字号：字一变宽
+                # 就会让同一行的文字在点击瞬间"跳"一下。
+                self._fonts = (ui_font(13, 400), ui_font(13, 500),
+                               ui_font(10.5, 500, tracking=1.0))
+                self._font_key = key
+            return self._fonts
 
         def paint(self, painter, option_v, index):
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            item_font, strong_font, header_font = self._prepare_fonts()
+            compact = bool(nav_mode["compact"])
             row_idx = index.row()
-            if not nav_mode["compact"] and row_idx in NAV_GROUP_HEADERS:
-                top_pad = ui_px(22 if row_idx == 0 else 28)
-                header_rect = option_v.rect.adjusted(ui_px(10), ui_px(0 if row_idx == 0 else 6), -ui_px(8), 0)
-                header_rect.setHeight(ui_px(20))
-                painter.save()
-                painter.setFont(ui_font(11, 500))
+            rect = QRectF(option_v.rect)
+            if not compact and row_idx in NAV_GROUP_HEADERS:
+                gap = ui_px(NAV_HEADER_FIRST_GAP if row_idx == 0 else NAV_HEADER_GAP)
+                header_rect = QRectF(rect.left() + ui_px(NAV_TEXT_INSET), rect.top() + gap,
+                                     max(0.0, rect.width() - 2 * ui_px(NAV_TEXT_INSET)),
+                                     ui_px(NAV_HEADER_HEIGHT))
+                painter.setFont(header_font)
                 painter.setPen(theme.token_color("muted"))
-                painter.drawText(
-                    header_rect,
+                typography.draw_sidebar_text(
+                    painter, header_rect, NAV_GROUP_HEADERS[row_idx],
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                    NAV_GROUP_HEADERS[row_idx],
                 )
-                painter.restore()
-                sub = QStyleOptionViewItem(option_v)
-                sub.rect = option_v.rect.adjusted(0, top_pad, 0, 0)
-                super().paint(painter, sub, index)
-                return
-            super().paint(painter, option_v, index)
+                rect = QRectF(rect.left(), header_rect.bottom(), rect.width(),
+                              ui_px(NAV_ROW_HEIGHT))
+            inset = ui_px(NAV_PILL_INSET)
+            pill = rect.adjusted(inset, inset, -inset, -inset)
+            selected = bool(option_v.state & QStyle.StateFlag.State_Selected)
+            hovered = bool(option_v.state & QStyle.StateFlag.State_MouseOver)
+            if selected:
+                theme.paint_surface(painter, pill, ui_px(NAV_PILL_RADIUS),
+                                    fill=theme.token_color("sidebar_selected"),
+                                    border="session_selected_border")
+            elif hovered:
+                theme.paint_surface(painter, pill, ui_px(NAV_PILL_RADIUS),
+                                    fill=theme.token_color("hover"), border=None)
+            font = strong_font if selected else item_font
+            text_inset = ui_px(NAV_TEXT_INSET)
+            width = max(0, pill.width() - 2 * text_inset)
+            text = QFontMetricsF(font).elidedText(index.data() or "",
+                                                  Qt.TextElideMode.ElideRight, round(width))
+            painter.setFont(font)
+            painter.setPen(theme.token_color("ink" if selected else "ink_soft"))
+            typography.draw_sidebar_text(
+                painter, QRectF(pill.left() + text_inset, pill.top(), width, pill.height()),
+                text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            )
+            painter.restore()
 
     categories.setItemDelegate(_GroupedNavDelegate(categories))
 
@@ -257,7 +330,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         for index, (title, _symbol) in enumerate(category_items):
             item = categories.item(index)
             item.setIcon(QIcon())
-            item.setSizeHint(nav_item_size(compact, title))
+            item.setSizeHint(nav_item_size(compact, title, index))
         categories.doItemsLayout()
 
     def set_nav_compact(compact):
@@ -288,11 +361,11 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             categories.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             categories.setFixedHeight(ui_px(COMPACT_ROW_HEIGHT))
         else:
-            nav.setContentsMargins(16, 18, 16, 16)
+            nav.setContentsMargins(14, 10, 14, 14)
             nav.setSpacing(6)
             navigation.setMinimumHeight(0)
             navigation.setMaximumHeight(UNBOUNDED)
-            navigation.setFixedWidth(ui_px(204))
+            navigation.setFixedWidth(ui_px(NAV_SIDEBAR_WIDTH))
             categories.setFlow(QListView.Flow.TopToBottom)
             categories.setWrapping(False)
             categories.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -411,24 +484,17 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     pages = {}
     # 建页顺序必须与 `category_defs` 一致：`addWidget` 的先后就是 stack 序号，
     # 而 stack 序号又被当作分类下标写进 `settingsCategory` 属性。
-    general = scrolling_page(category_index["general"], "通用", "能力档位、发送方式与运行偏好")
-    appearance = scrolling_page(category_index["appearance"], "外观", "主题模式、排版字体、玻璃质感与对话展示")
-    shortcuts_page = scrolling_page(category_index["shortcuts"], "快捷键", "聊天、导航、编辑与内置浏览器键盘快捷键")
-    profile = scrolling_page(category_index[profile_page.NAME], profile_page.TITLE,
-                             profile_page.DESCRIPTION)
-    memory_page = scrolling_page(category_index["memory"], "规则与记忆", "全局自定义指令、项目规范、长期记忆与技能")
-    permissions = scrolling_page(category_index["permissions"], "权限与安全", "授权模式、放行规则、受信任目录与沙箱")
-    workspace_page = scrolling_page(category_index["workspace"], "工作区", "内置终端、撤销快照、会话导出与环境检查")
+    general = scrolling_page(category_index["general"], "通用", "能力档位、发送方式与运行环境")
+    appearance = scrolling_page(category_index["appearance"], "外观", "主题模式、字体排版、壁纸与对话展示")
+    memory_page = scrolling_page(category_index["memory"], "规则与记忆", "全局自定义指令与长期记忆")
+    permissions = scrolling_page(category_index["permissions"], "权限与安全", "授权模式、放行规则与受信任目录")
     models = scrolling_page(category_index["models"], "模型", "配置模型、推理默认档位与媒体生成服务")
     tools = scrolling_page(category_index["tools"], "工具", "管理内置扩展能力与工具开关")
     mcp_page = scrolling_page(category_index["mcp"], "MCP 服务", "管理自带、项目级与用户级 MCP 工具服务")
 
     card_categories = {
-        category_index[profile_page.NAME],
         category_index["general"],
         category_index["appearance"],
-        category_index["shortcuts"],
-        category_index["workspace"],
         category_index["memory"],
         category_index["permissions"],
         category_index["models"],
@@ -585,11 +651,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         editor.setFocus()
         return dlg.exec()
 
-    # ── 个人资料 ──────────────────────────────────────────────────────
-    # 资料由账号服务保存，不参与 Preferences 的收集或即改即存。
-    profile_page.build_profile_page(profile, w, section=section, option=option, note=note,
-                                    actions=pages[category_index[profile_page.NAME]].intro_actions)
-
     # ── 通用设置：能力模式下拉、发送分段胶囊与系统运行行为 ────────────
     chat_input = section(general, "对话与发送")
     capability = AnimatedComboBox()
@@ -602,7 +663,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     cap_row.search_text += " 能力 性能 快速 均匀 极致 fast balanced thorough"
 
     queue_send = SegmentedChoice(
-        tuple((title, value) for title, value, _desc in QUEUE_SEND_MODES),
+        (("立即发送", "immediate"), ("排队发送", "queue")),
         current.queue_send_mode,
     )
     queue_send.setObjectName("settingsQueueSendMode")
@@ -617,14 +678,8 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     send_row.search_text += " 回车 换行 shortcut enter ctrl 发送"
 
     general_switches = {}
-    reply_review_sw = SettingsSwitch()
-    reply_review_sw.setObjectName("settingsReplyReview")
-    reply_review_sw.setChecked(current.reply_review_enabled)
-    reply_review_row = option(chat_input, "回复智能审校", reply_review_sw, "自动精简末尾多余尾话")
-    reply_review_row.search_text += " 审校 精简 尾话 review"
-    general_switches["reply_review_enabled"] = reply_review_sw
 
-    sys_section = section(general, "运行与网络")
+    sys_section = section(general, "运行与环境")
     for field, name, title, description, extra_kw in (
         ("notify_on_complete", "settingsNotifyOnComplete", "后台完成提醒",
          "后台完成回复后任务栏闪烁提醒", "通知 提醒 完成"),
@@ -637,6 +692,16 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         row = option(sys_section, title, control, description)
         row.search_text += " " + extra_kw
         general_switches[field] = control
+
+    terminal_shell_combo = AnimatedComboBox()
+    terminal_shell_combo.setObjectName("settingsTerminalShell")
+    for title, value, _desc in TERMINAL_SHELL_MODES:
+        terminal_shell_combo.addItem(title, value)
+    terminal_shell_combo.setCurrentIndex(max(0, terminal_shell_combo.findData(current.terminal_shell)))
+    terminal_shell_combo.setMinimumWidth(ui_px(150))
+    term_shell_row = option(sys_section, "默认终端 Shell", terminal_shell_combo,
+                            "内置终端默认启动的 Shell")
+    term_shell_row.search_text += " 终端 shell bash cmd powershell 命令行"
 
     proxy_state = {"url": getattr(current, "proxy_url", "")}
     proxy_btn = action_button("配置", "settingsProxyConfig", lambda: _open_proxy_dialog())
@@ -703,6 +768,11 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         dlg.exec()
 
     _refresh_proxy_row()
+
+    reset_prefs_btn = action_button("恢复默认", "settingsResetPreferences",
+                                    lambda: _reset_preferences_defaults(), danger=True)
+    reset_prefs_row = option(sys_section, "恢复默认偏好", reset_prefs_btn, "重置通用、外观与终端偏好")
+    reset_prefs_row.search_text += " 重置 恢复默认 reset defaults"
     general.addStretch()
 
     # ── 外观：主题三卡片（浅色/深色/跟随系统）、排版字体与对话展示 ─────
@@ -744,55 +814,60 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
                            "右侧代码、对比与终端字体大小")
     code_size_row.search_text += " 代码 终端 字号 等宽 font code diff"
 
-    surface_section = section(appearance, "界面与滚动条")
-    glass_opacity = GlassOpacityChoice(current.glass_opacity)
-    glass_opacity.setObjectName("appearance_glass_opacity")
-    glass_row = option(surface_section, "面板玻璃不透明度", glass_opacity, "调整主界面面板的半透明遮罩浓度")
-    glass_row.search_text += " 透明 玻璃 毛玻璃 opacity"
-
-    scrollbar_width = ScrollbarWidthChoice(current.scrollbar_width)
-    scrollbar_width.setObjectName("appearance_scrollbar_width")
-    scroll_row = option(surface_section, "滚动条宽度", scrollbar_width, "调整对话区与工作区右侧滚动条宽度")
-    scroll_row.search_text += " scrollbar 宽度"
+    code_wrap_switch = SettingsSwitch()
+    code_wrap_switch.setObjectName("settingsCodeWordWrap")
+    code_wrap_switch.setChecked(current.code_word_wrap)
+    code_wrap_row = option(typography_section, "代码视图自动换行", code_wrap_switch,
+                           "关闭后长代码行支持横向滚动")
+    code_wrap_row.search_text += " 代码 换行 word wrap 编辑器 横向滚动"
+    general_switches["code_word_wrap"] = code_wrap_switch
 
     b._appearance_controls.update(
         theme=theme_cards,
         chat_font_family=font_family,
         chat_font_size=size,
         code_font_size=code_font_size,
-        glass_opacity=glass_opacity,
-        scrollbar_width=scrollbar_width,
     )
 
-    wallpaper_section = section(appearance, "壁纸与视觉效果")
+    wallpaper_section = section(appearance, "壁纸与质感")
+    glass_opacity = GlassOpacityChoice(current.glass_opacity)
+    glass_opacity.setObjectName("appearance_glass_opacity")
+    glass_row = option(wallpaper_section, "面板玻璃不透明度", glass_opacity, "调整主界面面板的半透明遮罩浓度")
+    glass_row.search_text += " 透明 玻璃 毛玻璃 opacity"
+    b._appearance_controls["glass_opacity"] = glass_opacity
+
     from codepulse.desktop.settings.desktop_wallpaper_picker import build_wallpaper_section
     root.wallpaper_section = build_wallpaper_section(
         wallpaper_section, option=option, window=w, builder=b, commit=commit,
     )
 
-    def _open_transparent_theme():
-        from codepulse.desktop.settings.desktop_plugins import open_theme_configuration
-        open_theme_configuration(w)
+    from codepulse.desktop.plugins.registry import list_visual_theme_plugins
+    from codepulse.desktop.settings.desktop_plugins import open_plugin_configuration
+    for visual_plugin in list_visual_theme_plugins():
+        plugin_key = visual_plugin.key
+        btn_name = (
+            "settingsOpenThemeConfig" if plugin_key == "transparent-theme"
+            else f"settingsOpenPluginConfig_{plugin_key}"
+        )
+        theme_plugin_btn = action_button(
+            "配置",
+            btn_name,
+            lambda _checked=False, k=plugin_key: open_plugin_configuration(w, k),
+        )
+        theme_plugin_desc = (
+            "当前已启用动态壁纸与玻璃特效" if visual_plugin.is_enabled(w)
+            else visual_plugin.description
+        )
+        row_title = "透明主题与动效" if plugin_key == "transparent-theme" else visual_plugin.title
+        theme_plugin_row = option(wallpaper_section, row_title, theme_plugin_btn, theme_plugin_desc)
+        theme_plugin_row.search_text += f" {visual_plugin.title} {visual_plugin.description} 动态壁纸 启动动画 插件"
 
-    theme_plugin_btn = action_button("配置", "settingsOpenThemeConfig", _open_transparent_theme)
-    theme_plugin_desc = ("当前已启用动态壁纸与玻璃特效" if current.wallpaper_effects_enabled
-                         else "开启动态壁纸、蓝色透明界面与启动动画")
-    theme_plugin_row = option(wallpaper_section, "透明主题与动效", theme_plugin_btn, theme_plugin_desc)
-    theme_plugin_row.search_text += " 透明主题 动态壁纸 启动动画 插件"
-
-    chat_display = section(appearance, "对话展示与滚动")
+    chat_display = section(appearance, "对话展示")
     for field, name, title, description, extra_kw in (
         ("show_usage", "settingsUsage", "Token 用量", "每轮展示 Token 用量", "token 消耗 用量"),
-        ("show_elapsed", "settingsElapsed", "响应耗时", "每轮展示响应耗时", "耗时 时间"),
         ("show_thinking", "settingsThinking", "推理过程", "展示模型思考内容", "thinking"),
         ("expand_activity_details", "settingsExpandActivity", "默认展开过程",
          "默认展开思考与工具记录", "过程 折叠 展开"),
-        ("stream_animation", "settingsStreamAnimation", "流式显示动效",
-         "关闭后直接显示内容", "打字机 动画"),
-        ("auto_scroll_chat", "settingsAutoScrollChat", "自动跟随底部",
-         "生成回复时自动滚到底部", "滚动 自动滚动 跟随"),
-        ("smooth_scroll", "settingsSmoothScroll", "平滑滚轮滚动",
-         "滚轮缓动滚动，关闭后直达", "平滑 滚动 缓动 滚轮 smooth"),
     ):
         control = SettingsSwitch()
         control.setObjectName(name)
@@ -808,7 +883,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         b._appearance.chat_font_size = size.value()
         b._appearance.code_font_size = code_font_size.value()
         b._appearance.glass_opacity = glass_opacity.value()
-        b._appearance.scrollbar_width = scrollbar_width.value()
         w._preview_appearance(b._appearance, b.appearance_changed_fields())
 
     def apply_appearance(*_):
@@ -821,225 +895,8 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     size.currentIndexChanged.connect(apply_appearance)
     code_font_size.currentIndexChanged.connect(apply_appearance)
     glass_opacity.currentIndexChanged.connect(apply_appearance)
-    scrollbar_width.currentIndexChanged.connect(apply_appearance)
 
-    # ── 快捷键：独立分组键盘快捷键速查页 ──────────────────────────────
-    from codepulse.desktop.shell.desktop_shortcuts import SECTIONS as SHORTCUT_SECTIONS
-
-    for sc_title, sc_rows in SHORTCUT_SECTIONS:
-        sc_section = section(shortcuts_page, sc_title)
-        for action_name, keys in sc_rows:
-            caps_host = QWidget()
-            caps_box = QHBoxLayout(caps_host)
-            caps_box.setContentsMargins(0, 0, 0, 0)
-            caps_box.setSpacing(6)
-            for key_str in keys:
-                cap = QLabel(key_str)
-                cap.setObjectName("settingsKeycap")
-                cap.setFont(ui_font(12, 400))
-                cap.setProperty("preserveTypography", True)
-                caps_box.addWidget(cap, 0, Qt.AlignmentFlag.AlignVCenter)
-            sc_row = option(sc_section, action_name, caps_host, "")
-            sc_row.search_text += " 快捷键 热键 keybind shortcut " + " ".join(keys).casefold()
-    shortcuts_page.addStretch()
-
-    # ── 工作区与数据：终端配置、会话存档导出、Worktree 与自检 ─────────
-    term_section = section(workspace_page, "内置终端与代码")
-    terminal_shell_combo = AnimatedComboBox()
-    terminal_shell_combo.setObjectName("settingsTerminalShell")
-    for title, value, _desc in TERMINAL_SHELL_MODES:
-        terminal_shell_combo.addItem(title, value)
-    terminal_shell_combo.setCurrentIndex(max(0, terminal_shell_combo.findData(current.terminal_shell)))
-    terminal_shell_combo.setMinimumWidth(ui_px(164))
-    term_shell_row = option(term_section, "默认终端 Shell", terminal_shell_combo,
-                            "内置终端默认启动的 Shell")
-    term_shell_row.search_text += " 终端 shell bash cmd powershell 命令行"
-
-    terminal_scrollback_choice = TerminalScrollbackChoice(current.terminal_scrollback)
-    terminal_scrollback_choice.setObjectName("settingsTerminalScrollback")
-    term_scroll_row = option(term_section, "终端历史缓冲行数", terminal_scrollback_choice,
-                             "终端保留的最大回看行数")
-    term_scroll_row.search_text += " 终端 回滚 缓冲 scrollback history 行数"
-
-    code_wrap_switch = SettingsSwitch()
-    code_wrap_switch.setObjectName("settingsCodeWordWrap")
-    code_wrap_switch.setChecked(current.code_word_wrap)
-    code_wrap_row = option(term_section, "代码视图自动换行", code_wrap_switch,
-                           "关闭后长代码行支持横向滚动")
-    code_wrap_row.search_text += " 代码 换行 word wrap 编辑器 横向滚动"
-    general_switches["code_word_wrap"] = code_wrap_switch
-
-    def _checkpoint_summary():
-        history = getattr(w, "file_history", None)
-        snaps = list(getattr(history, "snapshots", []) or []) if history is not None else []
-        return f"当前会话已记录 {len(snaps)} 个快照" if snaps else "编辑前自动保留可回滚快照"
-
-    ckpt_switch = SettingsSwitch()
-    ckpt_switch.setObjectName("settingsAutoCheckpoints")
-    ckpt_switch.setChecked(current.auto_checkpoints_enabled)
-    ckpt_row = option(term_section, "自动保存撤销快照", ckpt_switch, _checkpoint_summary())
-    ckpt_row.search_text += " 检查点 快照 回滚 checkpoint snapshot 撤销"
-    general_switches["auto_checkpoints_enabled"] = ckpt_switch
-
-    data_section = section(workspace_page, "环境与数据管理")
-
-    def _session_archive_stats():
-        try:
-            from codepulse.sessions import list_sessions
-            items = list_sessions(w.project, client="desktop")
-            total_bytes = sum(
-                (Path(s.path).stat().st_size if Path(s.path).exists() else 0)
-                for s in items
-            )
-            kb = max(1, round(total_bytes / 1024)) if total_bytes else 0
-            return items, kb
-        except Exception:
-            return [], 0
-
-    def _refresh_session_stats():
-        items, kb = _session_archive_stats()
-        export_session_btn.setEnabled(bool(items))
-        session_stats_row.findChild(QLabel, "settingDescription").setText(
-            f"当前项目 {len(items)} 个会话（约 {kb} KB）" if items else "当前项目暂无桌面会话存档"
-        )
-
-    def _export_latest_session():
-        items, _kb = _session_archive_stats()
-        if not items:
-            return
-        latest = items[0]
-        chosen, _ = QFileDialog.getSaveFileName(
-            root,
-            "导出最近会话",
-            str(Path(w.project) / f"{latest.id}.md"),
-            "Markdown (*.md)",
-        )
-        if not chosen:
-            return
-        try:
-            from codepulse.sessions import load_session
-            messages = load_session(latest.path)
-            lines = [f"# {latest.title or latest.id}", ""]
-            for msg in messages:
-                role = "用户" if msg.role == "user" else "助手"
-                text = getattr(msg, "text", lambda: "")() if callable(getattr(msg, "text", None)) else str(getattr(msg, "content", ""))
-                lines.append(f"## {role}\n\n{text.strip()}\n")
-            Path(chosen).write_text("\n".join(lines), encoding="utf-8")
-            show_feedback("保存成功 · 已导出最近会话为 Markdown", ok=True)
-        except Exception as exc:
-            show_feedback(f"导出失败：{exc}", ok=False)
-
-    export_session_btn = action_button("导出", "settingsExportSession", _export_latest_session)
-    session_stats_row = option(data_section, "会话存档与导出", export_session_btn, "当前项目暂无桌面会话存档")
-    session_stats_row.search_text += " 会话 导出 数据 清理 存储 archive export"
-    _refresh_session_stats()
-
-    def _worktree_list():
-        mgr = getattr(w, "worktree_manager", None)
-        if mgr is not None:
-            try:
-                return list(mgr.list())
-            except Exception:
-                return []
-        wt_dir = Path(w.project) / ".codepulse" / "worktrees"
-        if wt_dir.is_dir():
-            return [p for p in wt_dir.iterdir() if p.is_dir()]
-        return []
-
-    def _refresh_worktree_badge():
-        wts = _worktree_list()
-        wt_row.findChild(QLabel, "settingDescription").setText(
-            f"当前有 {len(wts)} 个活跃隔离工作树" if wts else "当前无活跃隔离工作树"
-        )
-        wt_prune_btn.setEnabled(bool(wts) and getattr(w, "worktree_manager", None) is not None)
-
-    def _prune_worktrees():
-        mgr = getattr(w, "worktree_manager", None)
-        if mgr is None:
-            return
-        import asyncio
-        from datetime import datetime
-        try:
-            removed = asyncio.run(mgr.sweep_stale(datetime.now()))
-            _refresh_worktree_badge()
-            show_feedback(f"保存成功 · 已清理 {len(removed)} 个闲置 Worktree" if removed else "暂无可清理的无改动 Worktree", ok=True)
-        except Exception as exc:
-            show_feedback(f"清理 Worktree 失败：{exc}", ok=False)
-
-    wt_prune_btn = action_button("清理闲置", "settingsWorktreePrune", _prune_worktrees)
-    wt_row = option(data_section, "隔离工作区清理", wt_prune_btn, "当前无活跃隔离工作区副本")
-    wt_row.search_text = "git worktree 隔离工作区 清理 worktree 副本 清理"
-    _refresh_worktree_badge()
-
-    doctor_report = QFrame()
-    doctor_report.setObjectName("settingsDoctorReport")
-    doctor_report_layout = QVBoxLayout(doctor_report)
-    doctor_report_layout.setContentsMargins(14, 12, 14, 12)
-    doctor_report_layout.setSpacing(4)
-    doctor_report_label = note("", 12)
-    doctor_report_label.setObjectName("settingsDoctorText")
-    doctor_report_layout.addWidget(doctor_report_label)
-    doctor_report.setVisible(False)
-
-    def _on_doctor_done(_tone: str, status_text: str, report_text: str):
-        from shiboken6 import isValid
-        if not isValid(root):
-            return
-        doctor_btn.setEnabled(True)
-        doctor_btn.setText("重新检查")
-        doctor_row.findChild(QLabel, "settingDescription").setText(f"自检结果：{status_text}")
-        if report_text:
-            doctor_report_label.setText(report_text)
-            doctor_report.setVisible(True)
-            finish_surface(doctor_report)
-
-    def _run_doctor():
-        import asyncio
-        from codepulse.desktop.chat.desktop_doctor import run_doctor_check
-        doctor_btn.setEnabled(False)
-        doctor_btn.setText("检查中…")
-
-        def _execute():
-            try:
-                model_name = (w.providers[w.provider_index].model
-                              if 0 <= getattr(w, "provider_index", -1) < len(getattr(w, "providers", [])) else "")
-                summary, _items = asyncio.run(
-                    run_doctor_check(
-                        w.project,
-                        user_config=getattr(w, "user_config_path", None),
-                        log_dir=getattr(w, "log_dir", None),
-                        active_cwd=w.project,
-                        model_name=model_name,
-                        permission_mode=getattr(w, "permission_mode", "default"),
-                        probe_mcp=False,
-                    )
-                )
-                report_text = str(summary or "").strip()
-                if report_text.startswith("CodePulse 自检报告："):
-                    report_text = report_text.split("\n", 1)[1].strip() if "\n" in report_text else report_text
-                has_warn = any(word in report_text for word in ("警告", "失败", "异常", "损坏", "不可用"))
-                _on_doctor_done(
-                    "warning" if has_warn else "positive",
-                    "存在提醒" if has_warn else "环境正常",
-                    report_text or "全部检查项均正常。",
-                )
-            except Exception as exc:
-                _on_doctor_done("warning", "检查失败", str(exc))
-
-        QTimer.singleShot(0, _execute)
-
-    doctor_btn = action_button("立即检查", "settingsRunDoctor", _run_doctor)
-    doctor_row = option(data_section, "环境健康检查", doctor_btn, "检查模型、日志与工作区状态")
-    doctor_row.search_text = "环境健康检查 doctor 检查模型 日志 工作区状态 诊断 自检 健康 数据管理"
-    data_section.addWidget(doctor_report)
-
-    reset_prefs_btn = action_button("恢复默认", "settingsResetPreferences",
-                                    lambda: _reset_preferences_defaults(), danger=True)
-    reset_prefs_row = option(data_section, "恢复默认偏好", reset_prefs_btn, "重置交互、外观与终端偏好")
-    reset_prefs_row.search_text += " 重置 恢复默认 reset defaults"
-    workspace_page.addStretch()
-
-    # ── 规则与记忆：全局自定义指令、长期记忆与项目规范 ────────────────
+    # ── 规则与记忆：全局自定义指令与长期记忆 ──────────────────────────
     style_section = section(memory_page, "全局指令")
 
     custom_inst_state = {"text": current.custom_instructions}
@@ -1129,6 +986,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         for idx, mem in enumerate(notes[:8]):
             row_card = QFrame()
             row_card.setObjectName("memoryItemRow")
+            row_card.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
             row_box = QHBoxLayout(row_card)
             row_box.setContentsMargins(12, 8, 10, 8)
             row_box.setSpacing(10)
@@ -1144,6 +1002,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             text_lbl.setProperty("preserveTypography", True)
             text_lbl.setWordWrap(True)
             theme.style_widget(text_lbl, "font-size:12px; color:@text;")
+            mark_hover_passthrough(scope_pill, text_lbl)
             del_btn = action_button(
                 "删除", f"settingsMemoryDelete_{idx}",
                 lambda _checked=False, target_note=mem: _delete_memory_note(target_note),
@@ -1168,14 +1027,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         except Exception as exc:
             show_feedback(f"删除记忆失败：{exc}", ok=False)
 
-    def _rebuild_memory_index():
-        try:
-            _memory_manager().rebuild_index()
-            _refresh_memory_badge()
-            show_feedback("保存成功 · 已重建长期记忆索引", ok=True)
-        except Exception as exc:
-            show_feedback(f"重建记忆索引失败：{exc}", ok=False)
-
     def _clear_project_memory():
         confirm_fn = getattr(w, "_confirm", None)
         if callable(confirm_fn):
@@ -1188,133 +1039,16 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         _refresh_memory_badge()
         show_feedback("保存成功 · 已清空当前项目记忆", ok=True)
 
-    memory_rebuild_btn = action_button("重建索引", "settingsMemoryRebuild", _rebuild_memory_index)
     memory_clear_btn = action_button("清空项目", "settingsMemoryClearProject", _clear_project_memory, danger=True)
-    mem_ops_host = QWidget()
-    mem_ops_box = QHBoxLayout(mem_ops_host)
-    mem_ops_box.setContentsMargins(0, 0, 0, 0)
-    mem_ops_box.setSpacing(8)
-    for item_w in (memory_rebuild_btn, memory_clear_btn):
-        mem_ops_box.addWidget(item_w, 0, Qt.AlignmentFlag.AlignVCenter)
-    mem_storage_row = option(mem_section, "已存记忆与索引", mem_ops_host, "暂无记忆笔记")
-    mem_storage_row.search_text += " 记忆 索引 清空 删除 存储 memory rebuild"
+    mem_storage_row = option(mem_section, "已存记忆", memory_clear_btn, "暂无记忆笔记")
+    mem_storage_row.search_text += " 记忆 清空 删除 存储 memory"
     mem_section.addWidget(mem_items_host)
     _refresh_memory_badge()
-
-    rules_section = section(memory_page, "项目规则与技能")
 
     def _user_data_dir():
         from codepulse.config import user_config_path
         return user_config_path(getattr(w, "user_config_path", None)).parent
 
-    def _project_rules_path():
-        root_dir = Path(w.project)
-        for candidate in (root_dir / "CODEPULSE.md", root_dir / ".codepulse" / "CODEPULSE.md"):
-            if candidate.exists():
-                return candidate
-        return None
-
-    def _load_project_rules_text():
-        found = _project_rules_path()
-        if found is None:
-            return None, ""
-        try:
-            return found, found.read_text(encoding="utf-8")
-        except Exception:
-            return found, ""
-
-    rules_edit_btn = action_button("编辑", "settingsEditProjectRules", lambda: _open_project_rules_dialog())
-    rules_row = option(
-        rules_section,
-        "项目规范",
-        rules_edit_btn,
-        "为当前项目配置协作约定（CODEPULSE.md）",
-    )
-    rules_row.search_text += " 项目规范 规则 协作 instructions codepulse.md claude.md 编辑"
-
-    def _refresh_project_rules_row():
-        found, text = _load_project_rules_text()
-        rules_edit_btn.setText("编辑" if found is not None else "创建")
-        rules_row.findChild(QLabel, "settingDescription").setText(
-            _preview_text(
-                text,
-                "已创建空规则文件" if found is not None else "当前仓库的开发与测试约定",
-                count_lines=True,
-            )
-        )
-
-    def _open_project_rules_dialog():
-        found, text = _load_project_rules_text()
-        initial = text or (
-            "# 项目协作规范（CODEPULSE.md）\n\n"
-            "- 修改代码前先核对受影响模块的现有单元测试。\n"
-        )
-
-        def _save_rules(new_text: str):
-            target = found or (Path(w.project) / "CODEPULSE.md")
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(new_text, encoding="utf-8")
-            except Exception as exc:
-                show_feedback(f"保存项目规则失败：{exc}", ok=False)
-                return False
-            _refresh_project_rules_row()
-            show_feedback("保存成功 · 已写入项目规则 CODEPULSE.md", ok=True)
-            return True
-
-        _open_markdown_editor_dialog(
-            title="编辑项目规范（CODEPULSE.md）",
-            hint="保存在当前项目的 CODEPULSE.md，启动对话时自动注入上下文",
-            initial_text=initial,
-            placeholder="- 编写当前项目的目录结构约定、禁止修改边界、构建与测试命令等。",
-            presets=(),
-            save_label="保存规则",
-            edit_object_name="settingsProjectRulesEdit",
-            save_object_name="settingsProjectRulesSave",
-            on_save=_save_rules,
-            allow_clear=False,
-        )
-
-    _refresh_project_rules_row()
-
-    def _skill_name(item):
-        meta = getattr(item, "meta", None)
-        return str(getattr(meta, "name", None) or getattr(item, "name", None) or "").strip()
-
-    def _skills_info():
-        catalog = getattr(w, "skills_catalog", None)
-        if catalog is None:
-            return 0, []
-        try:
-            items = list(catalog.list())
-            names = [name for item in items if (name := _skill_name(item))]
-            return len(items), names
-        except Exception:
-            names = [str(n) for n in getattr(catalog, "names", lambda: [])() if n]
-            return len(names), names
-
-    def _skills_desc_text(names):
-        if not names:
-            return "暂无可用本地技能"
-        return f"已加载 {len(names)} 个可用技能"
-
-    def _refresh_skills():
-        catalog = getattr(w, "skills_catalog", None)
-        if catalog is not None and hasattr(catalog, "reload"):
-            try:
-                catalog.reload(w.project)
-            except Exception as exc:
-                show_feedback(f"刷新技能失败：{exc}", ok=False)
-                return
-        n, names = _skills_info()
-        skills_row.findChild(QLabel, "settingDescription").setText(_skills_desc_text(names))
-        show_feedback(f"保存成功 · 已扫描 {n} 个可用技能", ok=True)
-
-    _n_skills, skill_names = _skills_info()
-    skills_btn = action_button("刷新", "settingsRefreshSkills", _refresh_skills)
-    skills_row = option(rules_section, "扩展技能", skills_btn,
-                        _skills_desc_text(skill_names))
-    skills_row.search_text += " 技能 skills 模板 扩展 规则 codepulse.md"
     memory_page.addStretch()
 
     # ── 权限与安全：独立分类（执行授权、确认策略与项目信任） ──────────
@@ -1372,6 +1106,20 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
                 live_perm.reload_rules()
             except Exception:
                 pass
+        runs = getattr(w, "session_runs", None)
+        run = runs.current() if runs is not None and hasattr(runs, "current") else None
+        if run is not None and getattr(run, "running", False):
+            runner = getattr(run, "runner", None)
+            run_perm = getattr(runner, "live_permission", None) if runner is not None else None
+            if run_perm is not None and run_perm is not live_perm and hasattr(run_perm, "reload_rules"):
+                loop = getattr(runner, "loop", None)
+                if loop is not None and loop.is_running() and not loop.is_closed():
+                    loop.call_soon_threadsafe(run_perm.reload_rules)
+                else:
+                    try:
+                        run_perm.reload_rules()
+                    except Exception:
+                        pass
 
     def _refresh_perm_rules():
         from codepulse.permission.persist import list_user_rules
@@ -1388,6 +1136,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         for idx, item in enumerate(entries[:20]):
             card = QFrame()
             card.setObjectName("permRuleItem")
+            card.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
             card_box = QHBoxLayout(card)
             card_box.setContentsMargins(12, 7, 10, 7)
             card_box.setSpacing(10)
@@ -1400,6 +1149,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             rule_lbl.setFont(ui_font(12, 400))
             rule_lbl.setProperty("preserveTypography", True)
             theme.style_widget(rule_lbl, "font-size:12px; color:@text;")
+            mark_hover_passthrough(pill, rule_lbl)
             rm_btn = action_button(
                 "删除", f"settingsPermRuleDelete_{idx}",
                 lambda _checked=False, r=item["rule"], e=eff: _delete_perm_rule(r, e),
@@ -1544,7 +1294,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
 
     _refresh_perm_rules()
 
-    trust_section = section(permissions, "项目信任与隔离")
+    trust_section = section(permissions, "目录与项目信任")
 
     def _refresh_project_policy():
         try:
@@ -1552,10 +1302,10 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             policies = RuleSet(w.project).policies
         except Exception:
             policies = []
-        if not policies:
-            policy_btn.setVisible(False)
-            policy_row.findChild(QLabel, "settingDescription").setText("当前项目无扩权规则")
-        else:
+        has_policies = bool(policies)
+        policy_row.setProperty("settingsConditionalHidden", not has_policies)
+        policy_row.setVisible(has_policies)
+        if has_policies:
             pending_count = sum(1 for item in policies if getattr(item, "pending", False))
             policy_btn.setVisible(True)
             policy_btn.setEnabled(True)
@@ -1570,7 +1320,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             _refresh_project_policy()
 
     policy_btn = action_button("查看配置", "settingsProjectPermissionPolicy", _open_policy_review)
-    policy_row = option(trust_section, "项目权限配置", _button_slot_host(policy_btn), "当前项目无扩权规则")
+    policy_row = option(trust_section, "项目权限配置", _button_slot_host(policy_btn), "当前项目扩权规则")
     policy_row.search_text += " 权限 配置 规则 信任"
     _refresh_project_policy()
 
@@ -1584,11 +1334,12 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             trusted = str(Path(w.project).resolve()) in trust_map
         except Exception:
             trusted = False
+        config_trust_row.setProperty("settingsConditionalHidden", not trusted)
+        config_trust_row.setVisible(trusted)
         config_trust_btn.setVisible(trusted)
         config_trust_btn.setEnabled(trusted)
-        config_trust_row.findChild(QLabel, "settingDescription").setText(
-            "已信任项目自定义端点，可随时撤销" if trusted else "默认隔离项目自定义端点"
-        )
+        if trusted:
+            config_trust_row.findChild(QLabel, "settingDescription").setText("已信任项目自定义端点，可随时撤销")
 
     def _revoke_config_trust():
         from codepulse import config_trust
@@ -1600,54 +1351,9 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         show_feedback("保存成功 · 已撤销当前项目的路由配置信任", ok=True)
 
     config_trust_btn = action_button("撤销信任", "settingsProjectConfigTrust", _revoke_config_trust)
-    config_trust_row = option(trust_section, "项目配置路由信任", _button_slot_host(config_trust_btn), "默认隔离项目自定义端点")
+    config_trust_row = option(trust_section, "项目配置路由信任", _button_slot_host(config_trust_btn), "已信任项目自定义端点")
     config_trust_row.search_text += " 路由 信任 安全 配置"
     _refresh_config_trust()
-
-    def _open_mcp_category():
-        select_category(category_index["mcp"])
-
-    def _mcp_trust_desc():
-        try:
-            from codepulse.desktop.settings.desktop_mcp import mcp_server_rows
-            project_rows = [
-                r for r in mcp_server_rows(
-                    w.project, user_config=getattr(w, "user_config_path", None),
-                    trust_path=getattr(w, "mcp_trust_path", None),
-                ) if r["origin"] == "project"
-            ]
-            if not project_rows:
-                return "当前项目无项目级 MCP 服务"
-            trusted_n = sum(1 for r in project_rows if r["trusted"])
-            pending_n = len(project_rows) - trusted_n
-            if pending_n:
-                return f"{pending_n} 项项目服务待信任"
-            return f"已信任 {trusted_n} 项项目级服务"
-        except Exception:
-            return "管理项目级 MCP 服务信任"
-
-    mcp_trust_btn = action_button("管理服务", "settingsProjectMcpTrust", _open_mcp_category)
-    mcp_trust_row = option(trust_section, "项目 MCP 服务信任", mcp_trust_btn, _mcp_trust_desc())
-    mcp_trust_row.search_text += " mcp 信任 安全 服务"
-
-    def _hooks_summary():
-        engine = getattr(w, "hook_engine", None)
-        rules_n = len(getattr(engine, "rules", []) or []) if engine is not None else 0
-        pending_n = len(getattr(w, "pending_hook_rules", []) or [])
-        if pending_n:
-            return "待确认", f"已启用 {rules_n} 条 · {pending_n} 条待 `/hooks allow`"
-        if rules_n:
-            return f"{rules_n} 条生效", "生命周期回调 Hook 已启用"
-        return "未配置", "可在 hooks.yaml 配置生命周期回调"
-
-    hk_text, hk_desc = _hooks_summary()
-    hooks_lbl = QLabel(hk_text)
-    hooks_lbl.setObjectName("settingsHooksStatus")
-    hooks_lbl.setFont(ui_font(12, 400))
-    hooks_lbl.setProperty("preserveTypography", True)
-    theme.style_widget(hooks_lbl, "font-size:12px; color:@muted; background:transparent;")
-    hooks_row = option(trust_section, "生命周期 Hooks", hooks_lbl, hk_desc)
-    hooks_row.search_text += " hooks 钩子 生命周期 事件"
 
     trusted_dirs_list_host = QWidget()
     trusted_dirs_list_host.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
@@ -1669,6 +1375,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         for idx, dpath in enumerate(dirs[:12]):
             dcard = QFrame()
             dcard.setObjectName("trustedDirItem")
+            dcard.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
             dbox = QHBoxLayout(dcard)
             dbox.setContentsMargins(12, 7, 10, 7)
             dbox.setSpacing(10)
@@ -1677,6 +1384,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             dlbl.setProperty("preserveTypography", True)
             dlbl.setWordWrap(True)
             theme.style_widget(dlbl, "font-size:12px; color:@text;")
+            mark_hover_passthrough(dlbl)
             drm = action_button(
                 "移除", f"settingsTrustedDirRemove_{idx}",
                 lambda _checked=False, target_dir=dpath: _remove_trusted_dir(target_dir),
@@ -1771,7 +1479,8 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
                                        notify=models_saved, image_path=image_path, video_path=video_path,
                                        config_path=config_path, read_config=snapshot,
                                        scope=w.model_scope,
-                                       heading_actions=pages[category_index["models"]].intro_actions)
+                                       heading_actions=pages[category_index["models"]].intro_actions,
+                                       config_warnings=getattr(getattr(w, "config", None), "warnings", ()))
                 selected = w.providers[w.provider_index] if w.providers else None
                 combo = candidate.build(selected_name=getattr(selected, 'name', None))
 
@@ -1897,8 +1606,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             permission.setCurrentIndex(max(0, permission.findData(defaults.permission_mode)))
         with QSignalBlocker(terminal_shell_combo):
             terminal_shell_combo.setCurrentIndex(max(0, terminal_shell_combo.findData(defaults.terminal_shell)))
-        with QSignalBlocker(terminal_scrollback_choice):
-            terminal_scrollback_choice.setValue(defaults.terminal_scrollback)
         custom_inst_state["text"] = defaults.custom_instructions
         _refresh_custom_inst_row()
         proxy_state["url"] = defaults.proxy_url
@@ -1920,13 +1627,11 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             code_font_size.setValue(defaults.code_font_size)
         with QSignalBlocker(glass_opacity):
             glass_opacity.setValue(defaults.glass_opacity)
-        with QSignalBlocker(scrollbar_width):
-            scrollbar_width.setValue(defaults.scrollbar_width)
         for field, ctrl in general_switches.items():
             with QSignalBlocker(ctrl):
                 ctrl.setChecked(getattr(defaults, field))
         if builtin_tools is not None:
-            builtin_tools.reset_defaults()
+            builtin_tools.stage_defaults()
         else:
             tool_states.clear()
             tool_states.update({name: name in defaults.enabled_tools for name in BUILTIN_TOOLS})
@@ -2019,6 +1724,9 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         if builtin_tools is not None:
             builtin_tools.filter_search(query, category_match=category_index['tools'] in matching_categories)
         for index, row in rows:
+            if row.property("settingsConditionalHidden"):
+                row.setVisible(False)
+                continue
             matches = not query or query in row.search_text or index in matching_categories
             row.setVisible(matches)
             if matches:
@@ -2051,13 +1759,10 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             return
         tokens = query.split()
         category_keywords = (
-            ("general", ("通用", "通用设置", "能力", "快速", "均匀", "极致", "队列", "发送", "快捷键", "回车", "审校", "提醒", "休眠", "代理", "proxy", "网络")),
-            ("appearance", ("外观", "appearance", "主题", "浅色", "深色", "跟随系统", "system", "字号", "字体", "代码", "font", "玻璃", "透明", "滚动条", "壁纸", "wallpaper", "透明主题", "用量", "耗时", "推理", "过程", "流式", "滚动", "平滑")),
-            ("shortcuts", ("快捷键", "热键", "shortcut", "keybind", "ctrl", "enter", "esc")),
-            ("workspace", ("工作区", "工作区与数据", "终端", "shell", "bash", "powershell", "cmd", "缓冲", "换行", "检查点", "快照", "撤销", "worktree", "诊断", "自检", "健康", "doctor", "导出", "会话", "数据管理", "恢复默认", "重置")),
-            ("memory", ("规则与记忆", "自定义指令", "提示词", "记忆", "memory", "索引", "规范", "项目规则", "codepulse.md", "技能", "skills", "保存规则", "删除记忆")),
-            ("permissions", ("权限与安全", "权限", "授权", "沙箱", "sandbox", "完全访问", "安全", "信任", "规则", "放行", "允许", "拦截", "allow", "deny", "白名单", "目录", "附加目录", "hooks")),
-            (profile_page.NAME, ("个人资料", "账号", "头像", "昵称", "用户名", "邮箱", "profile", "account")),
+            ("general", ("通用", "通用设置", "能力", "快速", "均匀", "极致", "队列", "排队", "发送", "快捷键", "回车", "提醒", "休眠", "终端", "shell", "bash", "powershell", "cmd", "代理", "proxy", "网络", "恢复默认", "重置")),
+            ("appearance", ("外观", "appearance", "主题", "浅色", "深色", "跟随系统", "system", "字号", "字体", "代码", "换行", "word wrap", "font", "玻璃", "透明", "壁纸", "wallpaper", "透明主题", "用量", "推理", "过程")),
+            ("memory", ("规则与记忆", "自定义指令", "提示词", "记忆", "memory", "删除记忆")),
+            ("permissions", ("权限与安全", "权限", "授权", "沙箱", "sandbox", "完全访问", "安全", "信任", "规则", "放行", "允许", "拦截", "allow", "deny", "白名单", "目录", "附加目录")),
             ("models", ("模型", "连接", "服务商", "密钥", "apikey", "api key", "接口", "添加", "编辑", "测试",
                         "推理强度", "压缩", "上下文", "compact", "图片生成", "生图", "image", "视频生成", "video", "服务接入", "comfyui", "局域网", "工作流")),
             ("mcp", ("mcp", "mcp 服务", "工具服务", "添加服务", "添加工具服务", "全部测试")),
@@ -2107,7 +1812,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     queue_send.currentIndexChanged.connect(commit)
     send_shortcut.currentIndexChanged.connect(commit)
     terminal_shell_combo.currentIndexChanged.connect(commit)
-    terminal_scrollback_choice.currentIndexChanged.connect(commit)
     permission.currentIndexChanged.connect(commit)
     for control in general_switches.values():
         control.toggled.connect(commit)
@@ -2128,7 +1832,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         queue_send_mode=queue_send.currentData(),
         send_shortcut=send_shortcut.currentData(),
         terminal_shell=terminal_shell_combo.currentData(),
-        terminal_scrollback=terminal_scrollback_choice.value(),
         proxy_url=proxy_state["url"],
         custom_instructions=custom_inst_state["text"],
         auto_compact_enabled=compact_state["enabled"],
@@ -2138,7 +1841,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         chat_font_size=size.value(),
         code_font_size=code_font_size.value(),
         glass_opacity=glass_opacity.value(),
-        scrollbar_width=scrollbar_width.value(),
         **{field: control.isChecked()
            for field, control in general_switches.items()},
         enabled_tools=tuple(name for name in BUILTIN_TOOLS if tool_states[name]),

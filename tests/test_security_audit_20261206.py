@@ -3,157 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
 import os
-import re
-import secrets
 import sys
 import urllib.request
 from zipfile import ZipFile
 
-import httpx
 import pytest
 import yaml
-
-
-# ── 1. Auth & Account Security ───────────────────────────────────────────
-
-
-def test_continue_query_param_cannot_silent_authorize_normal_login(tmp_path):
-    from codepulse.account.server import AuthServer
-
-    with AuthServer(users_path=tmp_path / "users.sqlite3", demo_accounts=False) as server:
-        server.directory.create("victim@example.com", "StrongPass_2026", username="victim")
-        with httpx.Client(base_url=server.base_url, trust_env=False) as client:
-            v1 = secrets.token_urlsafe(32)
-            s1 = client.post(
-                "/v2/plugin/auth/state",
-                json={"client_challenge": hashlib.sha256(v1.encode()).hexdigest()},
-            ).json()["data"]["state"]
-            html1 = client.get("/sso/authorize", params={"state": s1}).text
-            csrf1 = re.search(r'<script id="auth-config" type="application/json">(.*?)</script>', html1, re.S)[1]
-            cfg1 = json.loads(csrf1)
-            assert client.post(
-                "/sso/api/login",
-                json={"state": s1, "username": "victim", "password": "StrongPass_2026"},
-                headers={"X-CSRF-Token": cfg1["csrf"]},
-            ).status_code == 200
-
-            # Attacker creates a separate ticket and sends victim to ?state=<s2>&continue=1.
-            v2 = secrets.token_urlsafe(32)
-            s2 = client.post(
-                "/v2/plugin/auth/state",
-                json={"client_challenge": hashlib.sha256(v2.encode()).hexdigest()},
-            ).json()["data"]["state"]
-            html2 = client.get("/sso/authorize", params={"state": s2, "continue": "1"}).text
-            cfg2 = json.loads(re.search(r'<script id="auth-config" type="application/json">(.*?)</script>', html2, re.S)[1])
-            assert cfg2["can_continue"] is False
-            assert cfg2["status"] == "waiting"
-            assert server.state.state_of(s2).identity is None
-
-
-def test_browser_login_grants_single_use_handoff_only(tmp_path):
-    from codepulse.account.server import AuthServer
-
-    with AuthServer(users_path=tmp_path / "users.sqlite3", demo_accounts=False) as server:
-        server.directory.create("alice@example.com", "StrongPass_2026", username="alice")
-        with httpx.Client(base_url=server.base_url, trust_env=False) as client:
-            v1 = secrets.token_urlsafe(32)
-            s1 = client.post(
-                "/v2/plugin/auth/state",
-                json={"client_challenge": hashlib.sha256(v1.encode()).hexdigest()},
-            ).json()["data"]["state"]
-            html1 = client.get("/sso/authorize", params={"state": s1}).text
-            cfg1 = json.loads(re.search(r'<script id="auth-config" type="application/json">(.*?)</script>', html1, re.S)[1])
-            res = client.post(
-                "/sso/api/browser-login",
-                json={"state": s1, "username": "alice", "password": "StrongPass_2026"},
-                headers={"X-CSRF-Token": cfg1["csrf"]},
-            )
-            assert res.status_code == 200
-            assert "csrf" in res.json()["data"]
-
-            v2 = secrets.token_urlsafe(32)
-            s2 = client.post(
-                "/v2/plugin/auth/state",
-                json={"client_challenge": hashlib.sha256(v2.encode()).hexdigest()},
-            ).json()["data"]["state"]
-            html2 = client.get("/sso/authorize", params={"state": s2, "continue": "1"}).text
-            cfg2 = json.loads(re.search(r'<script id="auth-config" type="application/json">(.*?)</script>', html2, re.S)[1])
-            assert cfg2["can_continue"] is True
-
-            # Completing authorize consumes the handoff.
-            auth_res = client.post(
-                "/sso/api/authorize",
-                json={"state": s2, "identity_key": "personal"},
-                headers={"X-CSRF-Token": cfg2["csrf"]},
-            )
-            assert auth_res.status_code == 200
-
-            v3 = secrets.token_urlsafe(32)
-            s3 = client.post(
-                "/v2/plugin/auth/state",
-                json={"client_challenge": hashlib.sha256(v3.encode()).hexdigest()},
-            ).json()["data"]["state"]
-            html3 = client.get("/sso/authorize", params={"state": s3, "continue": "1"}).text
-            cfg3 = json.loads(re.search(r'<script id="auth-config" type="application/json">(.*?)</script>', html3, re.S)[1])
-            assert cfg3["can_continue"] is False
-
-
-def test_reference_server_rotates_session_cookie_and_revokes_replayed_family(tmp_path):
-    from codepulse.account.server import AuthServer
-    from codepulse.account.web_accounts import WebAuthError
-
-    with AuthServer(users_path=tmp_path / "users.sqlite3", demo_accounts=False) as server:
-        server.directory.create("bob@example.com", "StrongPass_2026", username="bob")
-        with httpx.Client(base_url=server.base_url, trust_env=False) as client:
-            v1 = secrets.token_urlsafe(32)
-            s1 = client.post(
-                "/v2/plugin/auth/state",
-                json={"client_challenge": hashlib.sha256(v1.encode()).hexdigest()},
-            ).json()["data"]["state"]
-            html1 = client.get("/sso/authorize", params={"state": s1}).text
-            old_cookie = client.cookies.get("codepulse_sso")
-            cfg1 = json.loads(re.search(r'<script id="auth-config" type="application/json">(.*?)</script>', html1, re.S)[1])
-            res = client.post(
-                "/sso/api/login",
-                json={"state": s1, "username": "bob", "password": "StrongPass_2026"},
-                headers={"X-CSRF-Token": cfg1["csrf"]},
-            )
-            assert res.status_code == 200
-            new_cookie = client.cookies.get("codepulse_sso")
-            assert new_cookie and new_cookie != old_cookie
-            assert old_cookie not in server._httpd.browser_auth._sessions
-
-            # Anti-enumeration: username vs email collision returns identical error message/field.
-            with pytest.raises(WebAuthError) as exc_user:
-                server.directory.create("other@example.com", "StrongPass_2026", username="bob")
-            with pytest.raises(WebAuthError) as exc_email:
-                server.directory.create("bob@example.com", "StrongPass_2026", username="otherbob")
-            assert str(exc_user.value) == str(exc_email.value)
-            assert exc_user.value.field == exc_email.value.field
-
-        # Refresh token replay revokes the entire token family.
-        from codepulse.account.server import Identity
-
-        ident = Identity(uid="bob", nickname="bob", email="bob@example.com")
-        pair1 = server.state.issue(ident, "127.0.0.1")
-        pair2 = server.state.rotate(pair1["refresh_token"])
-        assert pair2 is not None
-        assert server.state.grant_for(pair2["access_token"]) is not None
-        assert server.state.rotate(pair1["refresh_token"]) is None
-        assert server.state.grant_for(pair2["access_token"]) is None
-
-
-def test_auth_config_requires_https_for_non_loopback():
-    from codepulse.account.protocol import AuthConfig
-    from codepulse.account.session import SignError
-
-    AuthConfig(endpoint="http://127.0.0.1:8765").validate()
-    AuthConfig(endpoint="https://auth.example.com").validate()
-    with pytest.raises(SignError, match="HTTPS"):
-        AuthConfig(endpoint="http://auth.example.com").validate()
 
 
 # ── 2. Permissions, Blacklist, Process Guard & Trust ─────────────────────
@@ -603,7 +460,6 @@ def test_deep_adversarial_bypasses_and_guards(tmp_path, monkeypatch):
     from PySide6.QtCore import Qt, QUrl
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
     from PySide6.QtWidgets import QApplication
-    from codepulse.account.server import AuthServer
     from codepulse.automation.browser import BrowserWorker
     from codepulse.config import MCPServerConfig
     from codepulse.desktop.chat.desktop_chat import ChatMessage
@@ -745,17 +601,3 @@ def test_deep_adversarial_bypasses_and_guards(tmp_path, monkeypatch):
     assert [t.name for t in tools] == ["ok"]
     assert "\x1b" not in tools[0].description
     assert len(tools[0].description) <= MAX_TOOL_DESCRIPTION_CHARS
-
-    # 7. AuthServer enforces per-IP login failure throttling (HTTP 429).
-    with AuthServer(users_path=tmp_path / "users_rate.sqlite3", demo_accounts=False) as server:
-        server.directory.create("carol@example.com", "StrongPass_2026", username="carol")
-        with httpx.Client(base_url=server.base_url, trust_env=False) as client:
-            v = secrets.token_urlsafe(32)
-            st = client.post("/v2/plugin/auth/state", json={"client_challenge": hashlib.sha256(v.encode()).hexdigest()}).json()["data"]["state"]
-            html = client.get("/sso/authorize", params={"state": st}).text
-            csrf = json.loads(re.search(r'<script id="auth-config" type="application/json">(.*?)</script>', html, re.S)[1])["csrf"]
-            codes = []
-            for _ in range(31):
-                r = client.post("/sso/api/login", json={"state": st, "username": "carol", "password": "WrongPassword"}, headers={"X-CSRF-Token": csrf})
-                codes.append(r.status_code)
-            assert 429 in codes

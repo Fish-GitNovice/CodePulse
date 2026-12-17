@@ -325,13 +325,13 @@ def test_all_overview_rows_center_align_icons_and_text(qapp):
     brow = _OverviewBgTaskRow(tv, SimpleNamespace(cancel_supported=False, cancel=lambda _: None))
     _check_row(brow, [(brow.dot, 20), (brow.name, 25), (brow.status, 20)])
 
-    arow = _ArtifactItemRow(ArtifactItem("a/b.py", "report.docx", "a/b.py"), lambda _: None)
+    arow = _ArtifactItemRow(ArtifactItem("a/b.py", "README.md", "a/b.py"), lambda _: None)
     _check_row(arow, [(arow.icon_label, 25), (arow.name_label, 25)])
 
     prow = _PlanStepRow(PlanStepItem("清理缓存逻辑", "in_progress"))
     _check_row(prow, [(prow.indicator, 20), (prow.text_label, 25)])
 
-    titem = ToolCallItem("t1", "read", "desktop_overview_panel.py", "ok", 0.0, 120.0)
+    titem = ToolCallItem("t1", "read", "README.md", "ok", 0.0, 120.0)
     trow = _ToolCallRow(titem)
     trow.update_item(titem, has_prev=False, has_next=False, now=0.0)
     _check_row(trow, [(trow.rail, 20), (trow.name_label, 25), (trow.dur_label, 20)])

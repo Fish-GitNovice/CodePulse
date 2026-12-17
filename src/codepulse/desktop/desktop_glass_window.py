@@ -345,6 +345,8 @@ class _GlassWindowMixin:
             else:
                 picker.close_popup()
             picker.setVisible(not active)
+        if hasattr(self, "_sync_retry_notice"):
+            self._sync_retry_notice()
         self.compose_layout.invalidate()
         self._layout_stage()
 
@@ -404,17 +406,30 @@ class _GlassWindowMixin:
         else:
             self._edit_message(message)
 
+    def _clear_transient_toast(self, *prefixes: str) -> None:
+        toast = getattr(self, "status_toast", None)
+        if toast is None or not toast.isVisible():
+            return
+        current = getattr(toast, "_text", "") or ""
+        if any(current.startswith(prefix) for prefix in prefixes):
+            toast._timer.stop()
+            toast.hide()
+
     def _set_status(self, text, *, timeout_ms=0):
         self._status_timer.stop()
-        if not text:
-            text = self._usage_text()
+        raw_text = str(text or "")
+        usage = self._usage_text()
+        text = usage if not raw_text else raw_text
         self.status.setText(text)
         self.status.setToolTip(text)
         self.status.hide()
         toast = getattr(self, "status_toast", None)
-        notable = timeout_ms > 0 or any(
-            word in text for word in ("失败", "未能", "无法", "错误", "不存在", "不可用", "只读", "拒绝"))
-        if toast is not None and text and notable:
+        is_ambient = not raw_text or (bool(usage) and text == usage)
+        if is_ambient:
+            self._clear_transient_toast(
+                "命令：", "正在检查提示词策略…", "正在打开会话…", "正在读取 ", "回复已结束，正在收尾",
+            )
+        elif toast is not None and text:
             toast.show_message(text, timeout=timeout_ms or 5200)
         if text and timeout_ms > 0:
             self._status_timer.start(timeout_ms)
@@ -631,6 +646,8 @@ class _GlassWindowMixin:
         self._popped_image_keys &= set(self._attached_images)
         self.attachment_strip.setVisible(bool(self._attached_files or self._attached_images or pending_documents))
         self._style_attachment_surface()
+        if hasattr(self, "_sync_retry_notice"):
+            self._sync_retry_notice()
         self.compose_layout.invalidate()
         self._layout_stage()
         self._input_changed()
@@ -694,15 +711,6 @@ class _GlassWindowMixin:
         shutdown_event = getattr(self, "_shutdown_event", None)
         if shutdown_event is not None:
             shutdown_event.set()
-        session_events = getattr(self, "_account_session_events", None)
-        if session_events is not None:
-            session_events.close()
-        timer = getattr(self, "_login_switch_timer", None)
-        if timer is not None:
-            timer.stop()
-        login = getattr(self, "_browser_login", None)
-        if login is not None:
-            login.cancel()
         overview_ctrl = getattr(self, "overview_controller", None)
         if overview_ctrl is not None:
             overview_ctrl.shutdown()
@@ -782,6 +790,9 @@ class _GlassWindowMixin:
         plugins = getattr(self, "_plugins_page", None)
         if plugins is not None:
             plugins.timer.stop()
+        dispose_settings_cache = getattr(self, "_dispose_settings_cache", None)
+        if callable(dispose_settings_cache):
+            dispose_settings_cache()
         for dialog_attr in ("_settings_dialog", "_automation_page", "teams_dialog", "_create_project_dialog"):
             dialog = getattr(self, dialog_attr, None)
             if dialog is not None and isValid(dialog):
@@ -831,6 +842,8 @@ class _GlassWindowMixin:
         if nav_resize is not None:
             nav_resize.detach()
         self._shutdown_runtime_resources()
+        if hasattr(self, "_sync_sleep_guard"):
+            self._sync_sleep_guard(force_release=True)
         controller = getattr(self, "_appearance_controller", None)
         if controller is not None:
             controller.detach(self)

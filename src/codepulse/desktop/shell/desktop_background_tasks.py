@@ -18,7 +18,7 @@ import logging
 from pathlib import Path
 import time
 
-from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QFontMetrics, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -482,6 +482,7 @@ class BackgroundTaskRow(QWidget):
         self.setObjectName("backgroundTaskRow")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(f"后台任务：{short_title(view)}")
         set_ui_height(self, ROW_HEIGHT)
@@ -507,6 +508,8 @@ class BackgroundTaskRow(QWidget):
         self.cancel_button.setAccessibleName("取消后台任务")
         self.cancel_button.hide()
         layout.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+        mark_hover_passthrough(self.status_dot, self.name, self.status)
         self.update_view(view)
 
     def _refresh_icon(self) -> None:
@@ -552,9 +555,26 @@ class BackgroundTaskRow(QWidget):
         super().enterEvent(event)
         self.set_hover(True)
 
+    def mouseMoveEvent(self, event):
+        if self.rect().contains(event.position().toPoint()):
+            self.set_hover(True)
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         super().leaveEvent(event)
         self.set_hover(False)
+
+    def hideEvent(self, event):
+        self.set_hover(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self.set_hover(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self.set_hover(False)
+        return super().event(event)
 
     def set_hover(self, hovered: bool) -> None:
         """悬停才露出取消按钮；单独成方法，测试不必伪造 QEnterEvent。"""
@@ -578,7 +598,7 @@ class BackgroundTaskRow(QWidget):
 
 
 class _TaskPopup(WhitePopup):
-    corner_radius = 14
+    corner_radius = 12
 
     def __init__(self, capsule):
         super().__init__(capsule)
@@ -643,8 +663,8 @@ class BackgroundTaskCapsule(QWidget):
         theme.style_widget(self.panel,
             "QFrame#backgroundTaskPanel { background:transparent; border:none; }")
         panel = QVBoxLayout(self.panel)
-        panel.setContentsMargins(12, 10, 10, 10)
-        panel.setSpacing(8)
+        panel.setContentsMargins(10, 8, 8, 8)
+        panel.setSpacing(6)
         header = QHBoxLayout()
         header.setContentsMargins(2, 0, 0, 0)
         header.setSpacing(6)

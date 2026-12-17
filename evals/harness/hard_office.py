@@ -462,7 +462,6 @@ def _setup_deck(root: Path) -> None:
 def _check_deck(root: Path, text: str, tools: list[str], meta: dict) -> tuple[bool, str]:
     try:
         from pptx import Presentation
-        from pptx.util import Emu
     except ImportError:
         return False, "判分环境缺少 python-pptx"
 

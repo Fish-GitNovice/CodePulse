@@ -221,13 +221,37 @@ class Conversation:
         但调用方可以把它放在后台线程（见 desktop_conversations 的加载器），
         避免切到长会话时在 GUI 线程上重扫几十 MB 正文。
         """
-        history = self.history
-        if self._units_list != id(history) or self._units_count != len(history):
+        with self._lock:
+            history = self.history
+            if self._units_list != id(history) or self._units_count != len(history):
+                by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
+                total = 0
+                b0 = b1 = b2 = b3 = 0
+                for m in history:
+                    u, breakdown = _message_units_detailed(m)
+                    total += u
+                    b0 += breakdown[0]
+                    b1 += breakdown[1]
+                    b2 += breakdown[2]
+                    b3 += breakdown[3]
+                    by_id[id(m)] = (m, u, breakdown)
+                self._units = total
+                self._unit_by_id = by_id
+                self._units_list = id(history)
+                self._units_count = len(history)
+                self._breakdown_cache = (id(history), len(history), self.version, (b0, b1, b2, b3))
+            return self._units
+
+    def _hydrate_unit_cache(self, entries: list[tuple[int, tuple[int, int, int, int]]]) -> bool:
+        """Restore precomputed per-message unit estimates loaded from disk cache."""
+        with self._lock:
+            history = self.history
+            if len(entries) != len(history):
+                return False
             by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
             total = 0
             b0 = b1 = b2 = b3 = 0
-            for m in history:
-                u, breakdown = _message_units_detailed(m)
+            for m, (u, breakdown) in zip(history, entries):
                 total += u
                 b0 += breakdown[0]
                 b1 += breakdown[1]
@@ -239,67 +263,47 @@ class Conversation:
             self._units_list = id(history)
             self._units_count = len(history)
             self._breakdown_cache = (id(history), len(history), self.version, (b0, b1, b2, b3))
-        return self._units
-
-    def _hydrate_unit_cache(self, entries: list[tuple[int, tuple[int, int, int, int]]]) -> bool:
-        """Restore precomputed per-message unit estimates loaded from disk cache."""
-        history = self.history
-        if len(entries) != len(history):
-            return False
-        by_id: dict[int, tuple[Message, int, tuple[int, int, int, int]]] = {}
-        total = 0
-        b0 = b1 = b2 = b3 = 0
-        for m, (u, breakdown) in zip(history, entries):
-            total += u
-            b0 += breakdown[0]
-            b1 += breakdown[1]
-            b2 += breakdown[2]
-            b3 += breakdown[3]
-            by_id[id(m)] = (m, u, breakdown)
-        self._units = total
-        self._unit_by_id = by_id
-        self._units_list = id(history)
-        self._units_count = len(history)
-        self._breakdown_cache = (id(history), len(history), self.version, (b0, b1, b2, b3))
-        return True
+            return True
 
     def _export_unit_cache(self) -> list[list[int]] | None:
         """Export compact per-message unit & breakdown entries when cache matches current history."""
-        history = self.history
-        if self._units_list != id(history) or self._units_count != len(history):
-            return None
-        out: list[list[int]] = []
-        by_id = self._unit_by_id
-        for m in history:
-            entry = by_id.get(id(m))
-            if entry is None or entry[0] is not m:
+        with self._lock:
+            history = self.history
+            if self._units_list != id(history) or self._units_count != len(history):
                 return None
-            u, (b0, b1, b2, b3) = entry[1], entry[2]
-            out.append([u, b0, b1, b2, b3])
-        return out
+            out: list[list[int]] = []
+            by_id = self._unit_by_id
+            for m in history:
+                entry = by_id.get(id(m))
+                if entry is None or entry[0] is not m:
+                    return None
+                u, (b0, b1, b2, b3) = entry[1], entry[2]
+                out.append([u, b0, b1, b2, b3])
+            return out
 
     def _history_features(self) -> tuple[tuple[str, ...], bool]:
         """Cached `(tool_names_in_order, has_tool_result_images)` across current history."""
-        history = self.history
-        cached = self._feature_cache
-        if cached is not None and cached[0] == id(history) and cached[1] == len(history) and cached[2] == self.version:
-            return cached[3], cached[4]
-        names: list[str] = []
-        seen: set[str] = set()
-        has_img = False
-        for m in history:
-            for call in m.tool_uses:
-                if call.name and call.name not in seen:
-                    seen.add(call.name)
-                    names.append(call.name)
-            if not has_img and m.tool_results:
-                for res in m.tool_results:
-                    if getattr(res, "image", None) is not None:
-                        has_img = True
-                        break
-        result_names = tuple(names)
-        self._feature_cache = (id(history), len(history), self.version, result_names, has_img)
-        return result_names, has_img
+        with self._lock:
+            history = self.history
+            cached = self._feature_cache
+            if cached is not None and cached[0] == id(history) and cached[1] == len(history) and cached[2] == self.version:
+                return cached[3], cached[4]
+            names: list[str] = []
+            seen: set[str] = set()
+            has_img = False
+            for m in history:
+                for call in m.tool_uses:
+                    if call.name and call.name not in seen:
+                        seen.add(call.name)
+                        names.append(call.name)
+                if not has_img and m.tool_results:
+                    for res in m.tool_results:
+                        if getattr(res, "image", None) is not None:
+                            has_img = True
+                            break
+            result_names = tuple(names)
+            self._feature_cache = (id(history), len(history), self.version, result_names, has_img)
+            return result_names, has_img
 
     def unit_breakdown(self) -> tuple[int, int, int, int]:
         """全历史的四类估算单位 `(text, thinking, tool, attach)`，口径同 units()。
@@ -308,50 +312,52 @@ class Conversation:
         units() 扫过的历史这里只做加法，不再重复解析正文与工具参数；
         缓存缺失的消息（理论上是 Warm 期被原地换过的对象）当场按块口径补算。
         """
-        history = self.history
-        if self._units_list != id(history) or self._units_count != len(history):
-            self.units()
-        cached = self._breakdown_cache
-        if cached is not None and cached[0] == id(history) and cached[1] == len(history) and cached[2] == self.version:
-            return cached[3]
-        text = thinking = tool = attach = 0
-        for m in history:
-            entry = self._unit_by_id.get(id(m))
-            if entry is not None and entry[0] is m:
-                breakdown = entry[2]
-            else:
-                breakdown = _block_breakdown(m)
-            b_text, b_thinking, b_tool, b_attach = breakdown
-            text += b_text
-            thinking += b_thinking
-            tool += b_tool
-            attach += b_attach
-        result = (text, thinking, tool, attach)
-        self._breakdown_cache = (id(history), len(history), self.version, result)
-        return result
+        with self._lock:
+            history = self.history
+            if self._units_list != id(history) or self._units_count != len(history):
+                self.units()
+            cached = self._breakdown_cache
+            if cached is not None and cached[0] == id(history) and cached[1] == len(history) and cached[2] == self.version:
+                return cached[3]
+            text = thinking = tool = attach = 0
+            for m in history:
+                entry = self._unit_by_id.get(id(m))
+                if entry is not None and entry[0] is m:
+                    breakdown = entry[2]
+                else:
+                    breakdown = _block_breakdown(m)
+                b_text, b_thinking, b_tool, b_attach = breakdown
+                text += b_text
+                thinking += b_thinking
+                tool += b_tool
+                attach += b_attach
+            result = (text, thinking, tool, attach)
+            self._breakdown_cache = (id(history), len(history), self.version, result)
+            return result
 
     def _sum_units(self, messages: list[Message]) -> int:
         """按消息对象身份复用增量缓存，避免投影列表（大部分消息与历史共享）每轮全量重算。"""
-        self.units()
-        by_id = self._unit_by_id
-        extra = self._extra_unit_by_id
-        total = 0
-        for m in messages:
-            key = id(m)
-            entry = by_id.get(key)
-            if entry is not None and entry[0] is m:
-                total += entry[1]
-                continue
-            cached = extra.get(key)
-            if cached is not None and cached[0] is m:
-                total += cached[1]
-                continue
-            u, breakdown = _message_units_detailed(m)
-            while len(extra) >= 1024:
-                extra.pop(next(iter(extra)))
-            extra[key] = (m, u, breakdown)
-            total += u
-        return total
+        with self._lock:
+            self.units()
+            by_id = self._unit_by_id
+            extra = self._extra_unit_by_id
+            total = 0
+            for m in messages:
+                key = id(m)
+                entry = by_id.get(key)
+                if entry is not None and entry[0] is m:
+                    total += entry[1]
+                    continue
+                cached = extra.get(key)
+                if cached is not None and cached[0] is m:
+                    total += cached[1]
+                    continue
+                u, breakdown = _message_units_detailed(m)
+                while len(extra) >= 1024:
+                    extra.pop(next(iter(extra)))
+                extra[key] = (m, u, breakdown)
+                total += u
+            return total
 
     def add_assistant(
         self,

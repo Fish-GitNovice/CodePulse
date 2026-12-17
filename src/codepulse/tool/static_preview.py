@@ -9,6 +9,7 @@ import json
 import logging
 from io import BytesIO
 from os import PathLike
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import BinaryIO, Callable
 from pathlib import Path
@@ -162,9 +163,11 @@ class _PreviewRecord:
 
 
 class StaticPreviews:
+    MAX_SERVERS = 16
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._servers: dict[Path, tuple[ThreadingHTTPServer, threading.Thread]] = {}
+        self._servers: OrderedDict[Path, tuple[ThreadingHTTPServer, threading.Thread]] = OrderedDict()
         self._records: dict[str, _PreviewRecord] = {}
         self._listeners: list[Callable[[tuple[str, str]], None]] = []
 
@@ -189,16 +192,38 @@ class StaticPreviews:
             except Exception:
                 logging.getLogger(__name__).debug("静态预览监听回调失败", exc_info=True)
 
+    def _has_running_record_locked(self, root: Path) -> bool:
+        return any(rec.root == root and rec.status == running for rec in self._records.values())
+
     def start(self, entry: Path, *, scope: tuple[str, str] | None = None) -> dict[str, Any]:
+        entry = Path(entry).resolve()
         root = entry.parent
         norm_scope = scope_key(*scope) if scope and any(scope) else None
         changed_scope: tuple[str, str] | None = None
+        evicted: list[tuple[ThreadingHTTPServer, threading.Thread]] = []
         with self._lock:
             item = self._servers.get(root)
             reused = bool(item and item[1].is_alive())
-            if not reused:
-                if len(self._servers) >= 16:
-                    raise ValueError('已有 16 个静态预览目录，请先关闭不再使用的应用会话后重启')
+            if reused:
+                self._servers.move_to_end(root)
+            else:
+                if item is not None:
+                    self._servers.pop(root, None)
+                # Drop any dead server entries before checking capacity.
+                for cand_root in [k for k, (_srv, thr) in self._servers.items() if not thr.is_alive()]:
+                    self._servers.pop(cand_root, None)
+                # Evict least-recently-used idle preview servers (e.g. closed UI preview tabs)
+                # so long desktop sessions never silently fall back to scriptless file:// previews.
+                while len(self._servers) >= self.MAX_SERVERS:
+                    victim = next(
+                        (cand_root for cand_root in self._servers if not self._has_running_record_locked(cand_root)),
+                        None,
+                    )
+                    if victim is None:
+                        raise ValueError(
+                            f'已有 {self.MAX_SERVERS} 个运行中的静态预览服务，请先关闭不再使用的应用会话后重试'
+                        )
+                    evicted.append(self._servers.pop(victim))
                 server = ThreadingHTTPServer(('127.0.0.1', 0), partial(_Handler, directory=str(root)))
                 server.daemon_threads = True
                 # 端口是动态分配的，白名单只能在绑定之后算。两个名字都要：
@@ -226,6 +251,10 @@ class StaticPreviews:
                         started_at=existing.started_at if (existing and existing.status == running) else time.time(),
                     )
                     changed_scope = norm_scope
+        for old_server, old_thread in evicted:
+            old_server.shutdown()
+            old_server.server_close()
+            old_thread.join(timeout=2)
         # Never use system HTTP proxies for our own loopback health check.
         with build_opener(ProxyHandler({})).open(Request(url, method='HEAD'), timeout=3) as response:
             if response.status != 200:
@@ -325,7 +354,8 @@ class StaticPreviews:
 
     def close(self) -> None:
         with self._lock:
-            items, self._servers = list(self._servers.values()), {}
+            items = list(self._servers.values())
+            self._servers.clear()
             scopes = {rec.scope for rec in self._records.values() if rec.status == running}
             self._records.clear()
         for server, thread in items:

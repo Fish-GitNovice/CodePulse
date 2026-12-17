@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from codepulse import history as prompt_history
 from codepulse.desktop.chat.desktop_chat import ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage
 from codepulse.desktop.chat.desktop_permissions import PermissionSelector
+from codepulse.desktop.chat.desktop_stream_widgets import RetryNoticeBar
 from codepulse.desktop.shell import desktop_panels
 from codepulse.desktop.shell.desktop_shell_frames import MainPanelFrame, MainPanelShell, SessionTitle
 from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN, MAIN_PANEL_RADIUS
@@ -56,10 +57,11 @@ CAPABILITY_MODES = tuple(
 )
 
 # Share a centered reading lane, with breathing room in windowed layouts.
-# 普通对话在宽屏封顶 810（900 缩小 10%）；缩窗时按聊天区比例收窄，保持两侧留白。
+# 普通对话在宽屏封顶 810（900 缩小 10%）；缩窗时先吃两侧留白到最小侧边距，再收宽度。
 COMPOSER_WIDTH = 810
-# 普通对话占聊天区约 70.2%（原 78% 缩小 10%），缩窗时仍保留两侧留白。
-COMPOSER_CHAT_WIDTH_RATIO = .702
+# 未展开右侧面板时，输入卡与聊天车道左右边缘的最小留白（32px 同时覆盖左侧 25px 纲要条
+# 及右侧最大 16px 滚动条 + 16px 净空，确保空会话切入对话态不发生宽度跳变）。
+COMPOSER_SIDE_MARGIN = 32
 # 空会话（欢迎页）的输入卡封顶与对话态保持一致（810），保持居中。
 COMPOSER_EMPTY_WIDTH = COMPOSER_WIDTH
 # 右侧面板展开时的封顶同步缩小 10%（780 -> 702），并在可见车道里居中。
@@ -72,13 +74,14 @@ COMPOSER_COMPACT_SIDE_MARGIN = 25
 COMPOSER_BOTTOM_MARGIN = 14
 
 
-def composer_gutter(scrollbar_width, *, scroll_gap=0):
+def composer_gutter(scrollbar_width, *, scroll_gap=0, min_margin=COMPOSER_COMPACT_SIDE_MARGIN):
     """输入卡与可见车道左右边缘的留白。
 
-    欢迎页保留 25px 的紧凑留白。对话中输入卡与正文共用边界，因此还要为
-    消息列与滚动条之间的净空让位；宽滚动条下也不能把正文挤进滚动槽。
+    右侧面板展开时保留 25px 的紧凑留白；单栏对话/欢迎页保留 32px 的舒适留白。
+    对话中输入卡与正文共用边界，因此还要为消息列与滚动条之间的净空让位；
+    宽滚动条下也不能把正文挤进滚动槽。
     """
-    return max(COMPOSER_COMPACT_SIDE_MARGIN, scrollbar_width + scroll_gap)
+    return max(min_margin, scrollbar_width + scroll_gap)
 # 空会话的输入卡不再贴底：卡面中心放在舞台高度的这个比例处，
 # 与参考界面里"问候语 + 输入框"位于窗口中部的构图一致。
 EMPTY_COMPOSER_CENTER_RATIO = .55
@@ -252,6 +255,7 @@ class _GlassBuildMixin:
         self.transcript.undoRequested.connect(self._undo_turn_changes)
         self.transcript.diffRequested.connect(self._show_turn_diff)
         self.transcript.retryRequested.connect(self._retry_failed_reply)
+        self.transcript.failureStateChanged.connect(self._sync_retry_notice)
         # 会话页按这个标记去重：`_activate_page` 会给每张新建/复用的页接线。
         self.transcript.setProperty("sessionActionsConnected", True)
         self.transcript.hide()
@@ -317,6 +321,12 @@ class _GlassBuildMixin:
         self.cancel_edit_button = self.edit_notice.cancel_button
         self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer), self.edit_notice)
         self.edit_notice.hide()
+        self.retry_notice = RetryNoticeBar(parent=self.compose_group)
+        self.retry_notice.retryRequested.connect(self._retry_failed_reply)
+        self.retry_notice.dismissed.connect(self._dismiss_retry_notice)
+        self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer), self.retry_notice)
+        self.retry_notice.hide()
+        self._dismissed_retry_message = None
         compose = QVBoxLayout(self.composer)
         compose.setContentsMargins(16, 12, 14, 9)
         compose.setSpacing(7)
@@ -469,13 +479,14 @@ class _GlassBuildMixin:
         vbar = self.transcript.verticalScrollBar()
         bar_extent = vbar.overlay_extent() if hasattr(vbar, "overlay_extent") else vbar.sizeHint().width()
         scrollbar_slot = 0 if getattr(vbar, "_overlay", False) else vbar.sizeHint().width()
-        gutter = composer_gutter(bar_extent,
-                                 scroll_gap=self.transcript.SCROLL_GAP if self.showing_chat else 0)
+        right_panel_open = self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible())
+        gutter = composer_gutter(
+            bar_extent,
+            scroll_gap=self.transcript.SCROLL_GAP if self.showing_chat else 0,
+            min_margin=COMPOSER_COMPACT_SIDE_MARGIN if right_panel_open else COMPOSER_SIDE_MARGIN,
+        )
         cap = self._composer_cap()
         width = min(cap, max(1, lane - round(2 * gutter)))
-        right_panel_open = self.file_workspace.isVisible() or (overview_ctrl is not None and overview_ctrl.is_docked_visible())
-        if not right_panel_open:
-            width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
         if self.plan_badge.isHidden() == bool(self.plan_mode):
             self.plan_badge.setVisible(self.plan_mode)
         live_workspace_drag = bool(getattr(getattr(self, "workspace_splitter", None), "_live_drag", False))
@@ -495,6 +506,7 @@ class _GlassBuildMixin:
             self.pending_messages.isVisible(),
             self.attachment_strip.isVisible(),
             self.edit_notice.isVisible(),
+            self.retry_notice.isVisible(),
             input_box.height() if input_box is not None else 0,
         )
         # 拖动分隔条且输入卡宽度未变时跳过工具栏 compact 重测与 sizeHint 链作废。

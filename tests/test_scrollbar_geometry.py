@@ -143,6 +143,7 @@ def test_navigation_and_transcript_paint_the_same_thumb_width(window, qapp, appe
 
 @pytest.mark.parametrize('appearance', ['light', 'dark'])
 def test_wallpaper_sidebar_has_no_scroll_track_outline(window, qapp, appearance):
+    pytest.importorskip('codepulse_transparent_theme')
     from PySide6.QtGui import QColor, QPixmap
 
     window._apply_settings(replace(window.preferences, theme=appearance, wallpaper_effects_enabled=True),

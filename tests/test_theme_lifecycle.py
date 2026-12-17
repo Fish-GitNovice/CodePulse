@@ -6,7 +6,6 @@ import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QComboBox
 
-from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell import desktop_panels
@@ -105,8 +104,10 @@ def test_system_mode_tracks_system_and_closing_settings_keeps_it(window, monkeyp
 
 
 def test_font_change_keeps_committed_theme_and_is_persisted(window):
+    import json
+
     page = choose_theme(window, theme.DARK)
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
+    page.web_bridge.savePreferences(json.dumps({"fontSize": 18}))
     window._restore_preferences()
     assert theme.current() == theme.DARK
     assert window._appearance_preferences.theme == theme.DARK
@@ -148,13 +149,15 @@ def test_restore_preferences_does_not_persist_selector_signals(window, monkeypat
 
 
 def test_project_switch_does_not_carry_appearance_into_new_project(window, tmp_path):
+    import json
+
     other = tmp_path / "other-project"
     other.mkdir()
     path = desktop_panels.preferences_path(other)
     save_preferences(path, Preferences(theme=theme.SYSTEM, chat_font_family="Noto Sans SC",
                                        enabled_tools=("read",)))
     page = choose_theme(window, theme.DARK)
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
+    page.web_bridge.savePreferences(json.dumps({"fontSize": 18}))
     window._set_project(other, opened=True)
     QApplication.processEvents()
     assert window._settings_dialog is None
@@ -169,7 +172,8 @@ def test_project_switch_does_not_carry_appearance_into_new_project(window, tmp_p
 
 def test_save_failure_is_reported_without_pretending_to_persist(window, monkeypatch):
     """落盘失败要说出来，并且磁盘上确实没有这次改动。"""
-    from PySide6.QtWidgets import QLabel
+    import json
+
     page = choose_theme(window, theme.DARK)
     before = window.preferences_path.read_bytes()
 
@@ -177,9 +181,9 @@ def test_save_failure_is_reported_without_pretending_to_persist(window, monkeypa
         raise OSError("模拟设置存储失败")
 
     monkeypatch.setattr(desktop_panels, "save_window_preferences", fail)
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
+    ack = json.loads(page.web_bridge.savePreferencesWithAck(json.dumps({"fontSize": 18})))
     QApplication.processEvents()
+    assert ack["ok"] is False
     assert window.preferences_path.read_bytes() == before
-    feedback = page.findChild(QLabel, "settingsFeedback")
-    shown = (feedback.text() if feedback is not None else "") + window.status.text()
+    shown = str(ack.get("error", "")) + window.status.text()
     assert "保存设置失败" in shown

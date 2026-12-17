@@ -82,10 +82,13 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"(?!\[redacted\])([^&\s\"'#]{8,})"
     ), r"\1" + MASK),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"), MASK),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), MASK),
+    # 兼容完整 PEM 与截断输出（只有 BEGIN 没有 END）的私钥体，同时避免截断正则吞掉后续正常文本。
+    (re.compile(r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"), MASK),
+    (re.compile(r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n[ \t]*(?:[A-Za-z0-9+/=]{4,}(?:\.\.\.)?|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|Version:[^\r\n]*|Comment:[^\r\n]*)[ \t]*(?=\r?\n|\Z)|\r?\n[ \t]*(?=\r?\n))*"), MASK),
     # 保留 "Bearer "/"Basic " 前缀，只盖住后面的令牌：模型需要知道这里原本是个认证头。
     (re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._\-+/=]{16,})"), r"\1" + MASK),
     (re.compile(r"(?i)\b(basic\s+)([A-Za-z0-9+/=]{16,})"), r"\1" + MASK),
+    (re.compile(r"(?i)\b(authorization\s*:\s*[A-Za-z0-9._\-]+\s+)([^\s\"'\r\n]{8,})"), r"\1" + MASK),
     # URL 里的 user:password@ 同样保留结构。值段不含 `/` 与空白但**允许 `@`**：
     # 正则贪婪回溯会一路吃到路径分隔符前的最后一个 `@`，口令里带 `@` 时
     # 不会像旧版那样只掩一半、把残段留在输出里。
@@ -103,25 +106,28 @@ _ASSIGNMENT = re.compile(
     r"(?i)(?P<head>(?<![A-Za-z0-9_.])[A-Za-z0-9_.\-]*"
     r"(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret"
     r"|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|session[_-]?secret"
-    r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|passwd|pwd"
+    r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|authorization|password|passwd|pwd"
     r"|token|secret|credential)"
     r"(?![A-Za-z])\s*[:=]\s*)"
-    r"(?P<quote>[\"']?)(?P<value>[^\s\"']{8,})(?P=quote)"
+    r"(?:"
+    r"(?P<quote>[\"'])(?P<qvalue>(?:(?!(?P=quote))[^\r\n]){8,})(?P=quote)"
+    r"|(?P<value>[^\s\"']{8,})"
+    r")"
 )
 
 
 def _mask_assignment(match: re.Match[str]) -> str:
-    value = match.group("value")
+    quote = match.group("quote") or ""
+    value = match.group("qvalue") if quote else match.group("value")
     if value == MASK or value.startswith((MASK + "&", MASK + "#")):
         return match.group(0)
-    quote = match.group("quote")
     return f"{match.group('head')}{quote}{MASK}{quote}"
 
 
 _ANY_PATTERN_HINT = re.compile(
     r"sk[-_]|A(?:KIA|SIA|KID|Iza)|gh[pousr]_|github_pat_|glpat-|xox[abprs]-"
     r"|hooks\.slack\.com/services/|ya29\.|hf_|npm_|LTAI|eyJ|-----BEGIN "
-    r"|://|[?&][^&\s\"'#]{1,96}=|\b(?:bearer|basic)\s+",
+    r"|://|[?&][^&\s\"'#]{1,96}=|\b(?:bearer|basic)\s+|\bauthorization\s*:",
     re.IGNORECASE,
 )
 

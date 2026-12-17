@@ -9,7 +9,7 @@ from pathlib import Path
 from codepulse.config import (load_mcp_servers, project_mcp_server_names, user_config_path)
 from codepulse.mcp import MCPManager
 from codepulse.mcp import trust as mcp_trust
-from codepulse.mcp.catalog_cache import load_cached_tools, resolve_catalog_path
+from codepulse.mcp.catalog_cache import load_cached_tools, load_server_cooldown, resolve_catalog_path
 
 _LOG = logging.getLogger(__name__)
 from codepulse.mcp.trust import (
@@ -184,7 +184,30 @@ class DesktopMCP:
         self.manager = MCPManager(servers, cwd=self.project, catalog_path=self.catalog_path)
 
     def connection_key(self):
-        return digest([(config.name, server_fingerprint(config)) for config in self.manager.servers])
+        return digest([
+            (config.name, server_fingerprint(config), tuple(sorted(getattr(config, "disabled_tools", ()) or ())))
+            for config in self.manager.servers
+        ])
+
+    def needs_live_connect(self) -> bool:
+        """Return True when at least one enabled server lacks cached tools or needs trust confirmation."""
+        if not self.manager.servers:
+            return False
+        project_names = project_mcp_server_names(self.project)
+        trust = load_trust(self.trust_path)
+        for config in self.manager.servers:
+            fingerprint = server_fingerprint(config)
+            requires_prompt = (
+                config.name in project_names
+                and not is_bundled_server(self.project, config)
+                and (str(self.project), config.name, fingerprint) not in self.session_grants
+                and not is_trusted(trust, str(self.project), config.name, fingerprint)
+            )
+            if requires_prompt:
+                return True
+            if not load_cached_tools(self.project, config, fingerprint, path=self.catalog_path):
+                return True
+        return False
 
     def can_reuse(self, existing):
         """Recheck trust and process health before lending an existing session."""
@@ -201,9 +224,14 @@ class DesktopMCP:
                     not is_trusted(trust, str(self.project), config.name, fingerprint)):
                 return False
             client = existing.manager.clients.get(config.name)
+            wanted_disabled = tuple(sorted(getattr(config, "disabled_tools", ()) or ()))
             if client is None:
                 lazy_cfg = lazy_servers.get(config.name)
-                if lazy_cfg is not None and server_fingerprint(lazy_cfg) == fingerprint:
+                if (
+                    lazy_cfg is not None
+                    and server_fingerprint(lazy_cfg) == fingerprint
+                    and tuple(sorted(getattr(lazy_cfg, "disabled_tools", ()) or ())) == wanted_disabled
+                ):
                     healthy_count += 1
                     continue
                 # 单个服务连接失败时仍保留其余健康连接，避免每轮全部推倒重连；
@@ -211,6 +239,8 @@ class DesktopMCP:
                 if config.name not in existing.manager.errors:
                     return False
                 continue
+            if tuple(sorted(getattr(client.config, "disabled_tools", ()) or ())) != wanted_disabled:
+                return False
             if client.transport is None or not getattr(client, 'healthy', True):
                 return False
             if config.type == 'stdio':
@@ -290,3 +320,55 @@ def clear_mcp_summary(host, name: str) -> None:
 def trusted_mcp_config(config, cwd, *, trust_path=None) -> bool:
     """Return True when ``config`` is user-defined, bundled, or trusted for ``cwd``."""
     return mcp_trust.trusted_mcp_config(config, cwd, trust_path=trust_path)
+
+
+def prewarm_mcp_catalog(
+    project,
+    *,
+    trust_path=None,
+    user_config=None,
+    catalog_path=None,
+) -> list[str]:
+    """Silently discover and cache tools for trusted, uncached MCP servers in the background.
+
+    Untrusted project servers are never started here (they still require an explicit
+    interactive confirmation during a turn). Servers already present in the catalog
+    cache or inside a failure cooldown are skipped immediately.
+    """
+    import asyncio
+
+    root = Path(project).resolve()
+    servers = (
+        load_mcp_servers(root, user_config=user_config)
+        if user_config is not None
+        else load_mcp_servers(root)
+    )
+    if not servers:
+        return []
+    resolved_catalog = resolve_catalog_path(trust_path or mcp_trust.DEFAULT_TRUST_PATH, catalog_path)
+    uncached = []
+    for config in servers:
+        if not trusted_mcp_config(config, root, trust_path=trust_path):
+            continue
+        fingerprint = server_fingerprint(config)
+        if load_cached_tools(root, config, fingerprint, path=resolved_catalog):
+            continue
+        if load_server_cooldown(root, config, fingerprint, path=resolved_catalog) is not None:
+            continue
+        uncached.append(config)
+    if not uncached:
+        return []
+
+    async def _run() -> list[str]:
+        manager = MCPManager(uncached, cwd=root, catalog_path=resolved_catalog)
+        try:
+            await manager.connect_all()
+            return list(manager.clients.keys())
+        finally:
+            await manager.close()
+
+    try:
+        return asyncio.run(_run())
+    except Exception:
+        _LOG.debug("Background MCP catalog prewarm failed", exc_info=True)
+        return []

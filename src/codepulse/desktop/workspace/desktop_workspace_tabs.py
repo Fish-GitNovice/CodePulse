@@ -299,7 +299,9 @@ class _WorkspaceTabsMixin:
         输出才值得打断用户。
         """
         from codepulse.agent.contracts import ToolPhase
-        from codepulse.desktop.workspace.desktop_artifacts import artifact_path
+        from codepulse.desktop.workspace.desktop_artifacts import (
+            artifact_path, artifact_snapshot, resolve_artifact_source,
+        )
         # Agent 自己提交/切换/推送后，及时失效提交菜单与变更缓存并刷新当前视图。
         if (event.phase == ToolPhase.END and event.name in GIT_MUTATING_TOOLS
                 and event.result is not None and not event.result.is_error):
@@ -311,13 +313,15 @@ class _WorkspaceTabsMixin:
             return
         path = artifact_path(event.name, event.arguments, event.result.content,
                              event.result.is_error, self.host.project)
-        if path is not None and path.is_file():
-            if getattr(self.host, 'busy', False):
-                # 本轮还没说完：只记下最后一个成品，收尾时统一展开。运行中就把
-                # 面板顶开，读起来像「结果已经出来了」，顶栏却还在跑工具。
-                self._pending_output = path
-                return
-            self.open_file(path)
+        if path is not None:
+            target, _ = resolve_artifact_source(path, artifact_snapshot(event.result.content))
+            if target.is_file():
+                if getattr(self.host, 'busy', False):
+                    # 本轮还没说完：只记下最后一个成品，收尾时统一展开。运行中就把
+                    # 面板顶开，读起来像「结果已经出来了」，顶栏却还在跑工具。
+                    self._pending_output = target
+                    return
+                self.open_file(target)
 
     def reveal_pending_output(self):
         """本轮结束：把运行中攒下的自动展开落到实处（取最后一个成品）。"""
@@ -469,21 +473,35 @@ class _WorkspaceTabsMixin:
         self.sync_context()
 
     def _refresh_artifacts(self):
-        from codepulse.desktop.workspace.desktop_artifacts import history_artifacts
+        from codepulse.desktop.workspace.desktop_artifacts import (
+            history_artifact_records, resolve_artifact_source,
+        )
         history = self.host.conversation.history
         signature = (self._context, id(history), len(history),
                      sum(len(message.tool_results) for message in history[-2:]))
         if signature != getattr(self, '_artifact_signature', None):
             self._artifact_signature = signature
-            self._session_artifacts = history_artifacts(history, self.host.project)
+            self._session_artifact_records = history_artifact_records(history, self.host.project)
+        records = getattr(self, '_session_artifact_records', [])
+        self._session_artifacts = [resolve_artifact_source(rec.path, rec.snapshot)[0] for rec in records]
         paths = getattr(self, '_artifact_override', None)
-        self.home.set_artifacts(paths if paths is not None else getattr(self, '_session_artifacts', []))
+        self.home.set_artifacts(paths if paths is not None else self._session_artifacts)
 
     def _artifacts_maybe_changed(self, *_):
         """文件树报外部增删时，让首页产物列表重过一遍存在性；没变化就原样早退。"""
         if self._closed or self._tab_kind(self.tabs.currentIndex()) != self.TAB_HOME:
             return
-        if self.home.artifact_paths and self.home.isVisible():
+        if not self.home.isVisible():
+            return
+        if getattr(self, '_artifact_override', None) is None and getattr(self, '_session_artifact_records', None):
+            from codepulse.desktop.workspace.desktop_artifacts import resolve_artifact_source
+            self._session_artifacts = [
+                resolve_artifact_source(rec.path, rec.snapshot)[0]
+                for rec in self._session_artifact_records
+            ]
+            self.home.set_artifacts(self._session_artifacts)
+            return
+        if self.home.artifact_paths:
             self.home.set_artifacts(self.home.artifact_paths)
 
     def _display_file(self, path, *, replace_home=False):
@@ -608,7 +626,7 @@ class _WorkspaceTabsMixin:
         """查看栏只属于文件与变更页；其余页不该有「加入对话 / 预览」这些按钮。"""
         self.viewer_bar.setVisible(kind == self.TAB_FILE)
 
-    def close_tab(self, index):
+    def close_tab(self, index, *, auto_close=True):
         if not 0 <= index < len(self._tab_kinds):
             return
         kind, payload = self._tab_kinds[index]
@@ -644,7 +662,8 @@ class _WorkspaceTabsMixin:
                 if is_html_file(payload) and self._html_preview_page is not None:
                     self._html_preview_page.unload()
             self._artifact_override = None
-            self.set_open(False)
+            if auto_close:
+                self.set_open(False)
             return
         # Removing the current tab can keep its numeric index while selecting
         # a different file, so explicitly resolve the active tab again.
@@ -672,7 +691,8 @@ class _WorkspaceTabsMixin:
         self._leave_compact_explorer()
         self._place_change_list()
         self.active_path = path
-        self._project_previews[self._root] = path
+        if not self._is_session_internal_path(path, self._root):
+            self._project_previews[self._root] = path
         self._reveal_file(path)
         self._preview_stamp = stamp
         self._preview_kind = None

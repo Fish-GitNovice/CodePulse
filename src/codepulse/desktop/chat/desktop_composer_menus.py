@@ -262,8 +262,6 @@ class ComposerMenuController:
         busy = bool(host.busy)
         goal = " ".join((host.goal_text or "").split())
         goal_detail = (goal if len(goal) <= 11 else goal[:11] + "…") if goal else ""
-        skills = self.skill_count()
-        connectors = host._connector_count()
         return [
             {"icon": "file", "title": "文件", "detail": "",
              "callback": host._choose_files, "enabled": not host._input_locked},
@@ -276,13 +274,6 @@ class ComposerMenuController:
              "state": "on" if host.plan_mode else None},
             {"icon": "feedback", "title": "反馈", "detail": "",
              "callback": host._send_feedback, "enabled": not busy},
-            None,
-            {"icon": "skill", "title": "技能",
-             "detail": f"{skills} 个可用" if skills else "暂无技能",
-             "submenu": self.show_skill_menu, "enabled": bool(skills) and not busy},
-            {"icon": "connector", "title": "连接器",
-             "detail": f"{connectors} 个工具服务" if connectors else "点击添加",
-             "submenu": self.open_connector_settings},
         ]
 
     def open_connector_settings(self, anchor=None) -> None:

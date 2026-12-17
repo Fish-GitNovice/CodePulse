@@ -9,7 +9,7 @@ import re
 import time
 import weakref
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
     QColor,
@@ -238,6 +238,8 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         self._shift_handled_anchor = False
         self._last_double_click_at = 0.0
         self._last_reflow_width = None
+        self._owner_message_ref = None
+        self._cards_sig_cache = None
         self.anchorClicked.connect(lambda url: open_workspace_link(self, url))
 
     def mouseReleaseEvent(self, event):
@@ -420,6 +422,20 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 span = self._link_span_at(position - 1)
         self._set_hover_link(span)
 
+    def sync_hover_from_cursor(self):
+        """Re-sync hovered link underline and cursor when parent transcript scrolls."""
+        if self._hover_link is None:
+            return
+        vp = self.viewport()
+        local = vp.mapFromGlobal(QCursor.pos())
+        if vp.rect().contains(local):
+            self._sync_hover_link(local)
+            if self._hover_link is None:
+                vp.setCursor(Qt.CursorShape.IBeamCursor)
+        else:
+            self._set_hover_link(None)
+            vp.setCursor(Qt.CursorShape.IBeamCursor)
+
     def _paint_link_underline(self, *, painter=None):
         """指针底下那条链接的一道线：常显的下划线会被满屏路径连成横线。"""
         if self._hover_link is None:
@@ -564,10 +580,25 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 mime.setHtml(rich.toHtml())
         return mime
 
+    def _owner_message(self):
+        ref = getattr(self, "_owner_message_ref", None)
+        if ref is not None:
+            owner = ref()
+            if owner is not None and isValid(owner):
+                return owner
+            self._owner_message_ref = None
+        owner = self.parentWidget()
+        from codepulse.desktop.chat.desktop_chat import ChatMessage
+        while owner is not None and not isinstance(owner, ChatMessage):
+            owner = owner.parentWidget()
+        if owner is not None:
+            self._owner_message_ref = weakref.ref(owner)
+        return owner
+
     def _can_use_paint_cache(self, doc) -> bool:
         if getattr(self, "_disable_paint_cache", False):
             return False
-        if self.textCursor().hasSelection() or self.extraSelections() or getattr(self, "_hover_link", None) is not None:
+        if self.textCursor().hasSelection() or self.extraSelections():
             return False
         if self.verticalScrollBar().maximum() > 0 or self.horizontalScrollBar().maximum() > 0:
             return False
@@ -577,10 +608,7 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         w, h = vp.width(), vp.height()
         if w <= 0 or h <= 0 or w > 1600 or h > 4800 or (w * h) > 2_400_000:
             return False
-        owner = self.parentWidget()
-        from codepulse.desktop.chat.desktop_chat import ChatMessage
-        while owner is not None and not isinstance(owner, ChatMessage):
-            owner = owner.parentWidget()
+        owner = self._owner_message()
         if owner is not None and getattr(owner, "_generating", False):
             return False
         return True
@@ -673,21 +701,33 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         )
         font = self.font()
         font_sig = (font.family(), font.pixelSize(), font.pointSizeF(), font.weight())
+        cards = self._code_cards
+        inlines = self._inline_codes
+        cards_cache = getattr(self, "_cards_sig_cache", None)
+        if cards_cache is not None and cards_cache[0] is cards and cards_cache[1] is inlines:
+            cards_sig, inlines_sig = cards_cache[2], cards_cache[3]
+        else:
+            cards_sig = tuple(
+                (round(r.x(), 2), round(r.y(), 2), round(r.width(), 2), round(r.height(), 2))
+                for r in cards
+            ) if cards else ()
+            inlines_sig = tuple(inlines) if inlines else ()
+            self._cards_sig_cache = (cards, inlines, cards_sig, inlines_sig)
         return (
             w, h, ratio, doc.revision(), doc.textWidth(),
             self.lineWrapMode().value, self.lineWrapColumnOrWidth(),
             theme.current(), theme.animation_enabled(), font_sig,
             self.palette().color(self.palette().ColorRole.Text).rgba(),
-            tuple((round(r.x(), 2), round(r.y(), 2), round(r.width(), 2), round(r.height(), 2))
-                  for r in self._code_cards),
-            tuple(self._inline_codes),
+            cards_sig,
+            inlines_sig,
             table_sig,
         )
 
     def _cached_browser_pixmap(self) -> QPixmap | None:
         doc = self.document()
         if not self._can_use_paint_cache(doc):
-            self._paint_cache = None
+            if getattr(self, "_disable_paint_cache", False) or doc.isEmpty():
+                self._paint_cache = None
             return None
         vp = self.viewport()
         w, h = vp.width(), vp.height()
@@ -734,7 +774,10 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             dirty = event.rect()
             if not dirty.isEmpty():
                 with QPainter(self.viewport()) as painter:
+                    painter.setClipRegion(event.region())
                     painter.drawPixmap(0, 0, cached)
+                    if self._hover_link is not None:
+                        self._paint_link_underline(painter=painter)
             return
         vp = self.viewport()
         dirty = event.rect().intersected(vp.rect())
@@ -1570,8 +1613,11 @@ class ImageThumbnail(QPushButton):
     def __init__(self, pixmap):
         super().__init__()
         self._pixmap = pixmap
+        self._hovered = False
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
 
     def paintEvent(self, event):
         if self._pixmap.isNull():
@@ -1601,22 +1647,46 @@ class ImageThumbnail(QPushButton):
             painter.save()
             painter.setClipPath(path)
             painter.drawPixmap(target, self._pixmap, src)
-            if self.underMouse():
+            if self._hovered or self.underMouse():
                 painter.fillRect(target, QColor(255, 255, 255, 18) if theme.is_dark() else QColor(0, 0, 0, 14))
             painter.restore()
 
     def enterEvent(self, event):
+        self._hovered = True
         self.update()
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
+        self._hovered = False
         self.update()
         super().leaveEvent(event)
 
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
 
-# 用户消息气泡内边距：正文行高（1.65x）与 `_fit_body` 的留余在字形上下各已有约 7px
-# 视觉空隙，上下给 5px 可保持 ~12px 视觉留白（14px 字号下单行约 37px），紧凑且不显扁。
-USER_BUBBLE_MARGINS = (16, 5, 16, 5)
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self.update()
+        return super().event(event)
+
+
+# 用户消息气泡内边距：正文与气泡边框的上下视觉留白需对齐（`_fit_body` 底部留 +2px，
+# 上下给 6/5 可在 14–16px 字号下让中英文与胶囊上下边界保持对称）。
+USER_BUBBLE_MARGINS = (16, 6, 16, 5)
 
 
 class UserBubble(QWidget):

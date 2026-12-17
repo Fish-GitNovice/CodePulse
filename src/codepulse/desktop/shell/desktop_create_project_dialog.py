@@ -5,7 +5,7 @@ import re
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget,
@@ -78,6 +78,8 @@ class _FolderDropCard(QWidget):
         super().__init__(parent)
         self.setObjectName('createProjectDropCard')
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setFixedHeight(ui_px(152))
         self._hovered = False
@@ -131,6 +133,26 @@ class _FolderDropCard(QWidget):
         self._hovered = True
         self.update()
         super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
+            self._hovered = True
+            self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.update()
+        return super().event(event)
 
     def leaveEvent(self, event):
         self._hovered = False

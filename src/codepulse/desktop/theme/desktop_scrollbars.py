@@ -331,9 +331,10 @@ class RevealScrollBar(QScrollBar):
         hint = super().sizeHint()
         return hint.width() if self.orientation() == Qt.Orientation.Vertical else hint.height()
 
-    def handle_rect(self) -> QRect:
+    def handle_rect(self, *, flush=True) -> QRect:
         """把手在滚动条坐标系里的矩形（横向自算，纵向取样式给出的滑块几何）。"""
-        self._flush_pending_thumb_length()
+        if flush:
+            self._flush_pending_thumb_length()
         option = QStyleOptionSlider()
         self.initStyleOption(option)
         slider = self.style().subControlRect(
@@ -372,7 +373,7 @@ class RevealScrollBar(QScrollBar):
 
     def handle_hit_rect(self) -> QRect:
         """把手的命中区：可见把手左右各放宽 1px，细线也好压中。"""
-        rect = self.handle_rect()
+        rect = self.handle_rect(flush=False)
         if rect.isEmpty():
             return rect
         return (rect.adjusted(-1, 0, 1, 0) if self.orientation() == Qt.Orientation.Vertical else
@@ -490,7 +491,7 @@ class RevealScrollBar(QScrollBar):
         super().paintEvent(event)
         if self._reveal <= 0.01 or self.maximum() <= 0 or self.width() <= 0:
             return
-        rect = self.handle_rect()
+        rect = self.handle_rect(flush=False)
         if rect.isEmpty():
             return
         ink = QColor(theme.token_color(self.ink_token()))
@@ -754,6 +755,10 @@ class RevealPlainTextEdit(RevealScrollAreaMixin, QPlainTextEdit):
 
 
 class RevealListWidget(RevealScrollAreaMixin, QListWidget):
-    pass
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
+
+        enable_item_view_hover(self)
 
 

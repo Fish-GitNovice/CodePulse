@@ -11,7 +11,7 @@ from pathlib import Path
 from textual.widgets import Static
 
 from ..agent.agent_tool import AgentTool
-from ..agent.contracts import PlanMode, SubAgentHost
+from ..agent.contracts import PlanMode, SubAgentHost, make_hook_subagent_runner
 from ..command import AgentSummary, HookSummary, SkillSummary, TaskSummary, register_skills_as_commands, remove_skill_commands
 from ..command.builtin_hook import _describe as describe_hook_rule
 from ..command.builtin_skill import _describe as describe_skill
@@ -114,26 +114,38 @@ class _TuiExtensionsMixin:
                 )
                 if self.stream_task is not None or self.compacting or self._session_closing or self.provider is None:
                     continue  # leave messages unread until the lead can safely resume
-                messages = await asyncio.to_thread(self.team_mgr.drain_leads)
+                pending_buf = getattr(self, "_deferred_team_messages", None)
+                if pending_buf:
+                    messages = list(pending_buf)
+                    pending_buf.clear()
+                else:
+                    messages = await asyncio.to_thread(self.team_mgr.drain_leads)
                 if not messages:
+                    continue
+                if self.stream_task is not None or self.compacting or self._session_closing or self.provider is None:
+                    # 线程池拉取期间状态变忙：暂存等下一轮空闲再注入，避免破坏 user/assistant 交替结构。
+                    buf = getattr(self, "_deferred_team_messages", None)
+                    if buf is None:
+                        buf = []
+                        self._deferred_team_messages = buf
+                    buf.extend(messages)
                     continue
                 self.conversation.add_user("\n".join(messages))
                 self.query_one("#log", Transcript).write(assistant_block("[团队] 收到队员消息，Lead 正在处理。"))
                 # Completion resumes the lead without submitting or clearing user drafts.
-                if self.stream_task is None and self.provider is not None and not self._session_closing:
-                    self.turn_mode = PlanMode.PLAN if self.plan_mode else PlanMode.NORMAL
-                    self.turn_start = time.monotonic()
-                    self.turn_iteration = 0
-                    self.first_output_at = None
-                    self.turn_input_tokens = self.turn_output_tokens = 0
-                    self._tool_started_at.clear()
-                    self.query_one("#log", Transcript).begin_stream()
-                    self.cur_reply = ""
-                    self.frame_index = 0
-                    self.input_tokens = self.output_tokens = self.cache_read = self.cache_write = 0
-                    self.stream_task = asyncio.create_task(consume_stream(self))
-                    self.refresh_timer = self.set_interval(0.1, lambda: tick(self))
-                    self.refresh_streaming_view()
+                self.turn_mode = PlanMode.PLAN if self.plan_mode else PlanMode.NORMAL
+                self.turn_start = time.monotonic()
+                self.turn_iteration = 0
+                self.first_output_at = None
+                self.turn_input_tokens = self.turn_output_tokens = 0
+                self._tool_started_at.clear()
+                self.query_one("#log", Transcript).begin_stream()
+                self.cur_reply = ""
+                self.frame_index = 0
+                self.input_tokens = self.output_tokens = self.cache_read = self.cache_write = 0
+                self.stream_task = asyncio.create_task(consume_stream(self))
+                self.refresh_timer = self.set_interval(0.1, lambda: tick(self))
+                self.refresh_streaming_view()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -150,7 +162,7 @@ class _TuiExtensionsMixin:
             permission_prompt=self.permission_prompt,
             hook_engine=self.hook_engine,
             version=self.version,
-            cwd=self.cwd,
+            cwd=self.effective_cwd(),
             system_prompt=self.agent_system_prompt(),
             file_history=self.file_history,
             max_iterations=self.preferences.max_iterations,
@@ -263,6 +275,7 @@ class _TuiExtensionsMixin:
 
     async def _dispatch_hook(self, event: HookEvent, **extra) -> DispatchResult:
         """派发会话级事件；prompt 动作的文本进入下一轮 reminder 队列。"""
+        self._bind_hook_subagent_runner()
         return await self._dispatch_payload(event, self._hook_payload(event, **extra))
 
     async def _dispatch_payload(self, event: HookEvent, payload: dict) -> DispatchResult:
@@ -334,7 +347,21 @@ class _TuiExtensionsMixin:
             trust_path=self.hook_trust_path,
         )
         self.context_runtime.hook_engine = self.hook_engine
+        self._bind_hook_subagent_runner()
         return describe_hook_rule(rule)
+
+    def _bind_hook_subagent_runner(self) -> None:
+        engine = getattr(self, "hook_engine", None)
+        if engine is None or not hasattr(engine, "set_subagent_runner"):
+            return
+        engine.set_subagent_runner(make_hook_subagent_runner(
+            cwd=lambda: self.effective_cwd() if hasattr(self, "effective_cwd") else self.cwd,
+            provider_getter=lambda: getattr(self, "provider", None),
+            registry_getter=lambda: getattr(self, "registry", None),
+            system_getter=lambda: self.agent_system_prompt() if hasattr(self, "agent_system_prompt") else "",
+            permission_engine_getter=lambda: getattr(self, "permission_engine", None),
+            summary_provider_getter=lambda: getattr(self, "summary_provider", None),
+        ))
 
     def _register_skill_tool_specs(self) -> None:
         """注册各 Skill 的 tool.json 专属工具并做 allowed_tools 依赖校验。

@@ -576,3 +576,54 @@ def test_literal_provider_headers_and_mcp_credentials_are_registered_for_redacti
         assert "custom-mcp-env-secret-1234" not in masked
     finally:
         secret_guard.reset_registered()
+
+
+def test_openai_compat_without_base_url_and_short_key_emit_structured_warnings(tmp_path):
+    cfg_path = _write(
+        tmp_path,
+        "providers:\n"
+        "  - name: custom-relay\n"
+        "    protocol: openai-compat\n"
+        "    api_key: k\n"
+        "    model: test-model\n",
+    )
+    loaded = load(cfg_path)
+    assert any("未配置 base_url" in w and "api.openai.com" in w for w in loaded.warnings)
+    assert any("长度仅 1 字符" in w for w in loaded.warnings)
+    assert any("明文密钥" in w for w in loaded.warnings)
+
+
+def test_legacy_name_matching_builtin_preset_auto_heals_endpoint_and_saves_use(tmp_path):
+    from codepulse.config import provider_mapping
+
+    cfg_path = _write(
+        tmp_path,
+        "providers:\n"
+        "  - name: dashscope\n"
+        "    protocol: openai-compat\n"
+        "    api_key: sk-valid-looking-key-123456\n"
+        "    model: qwen3.6-flash\n",
+    )
+    loaded = load(cfg_path)
+    p = loaded.providers[0]
+    assert p.provider == "dashscope"
+    assert p.base_url and "dashscope" in p.base_url
+    assert any("仅写了 name: dashscope" in w for w in loaded.warnings)
+    dumped = provider_mapping(p)
+    assert dumped.get("use") == "dashscope"
+
+
+def test_all_providers_preserves_distinct_api_keys_for_same_name_model_and_url(tmp_path):
+    cfg_path = _write(
+        tmp_path,
+        "providers:\n"
+        "  - use: dashscope\n"
+        "    api_key: sk-account-one-123456\n"
+        "    model: qwen3.6-flash\n"
+        "  - use: dashscope\n"
+        "    api_key: sk-account-two-654321\n"
+        "    model: qwen3.6-flash\n",
+    )
+    loaded = load(cfg_path)
+    assert len(loaded.all_providers) == 2
+    assert {p.api_key for p in loaded.all_providers} == {"sk-account-one-123456", "sk-account-two-654321"}

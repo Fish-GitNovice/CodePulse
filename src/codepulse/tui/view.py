@@ -126,8 +126,22 @@ class _BorderedCode(_markdown.CodeBlock):
         )
 
 
+def _clean_markdown_tokens(tokens, space_sentinel: str | None, br_sentinel: str | None) -> None:
+    """Strip removable CJK sentinels and convert table ``<br>`` sentinels to newlines."""
+    for token in tokens:
+        if token.content:
+            content = token.content
+            if space_sentinel is not None and space_sentinel in content:
+                content = content.replace(space_sentinel, "")
+            if br_sentinel is not None and br_sentinel in content:
+                content = content.replace(br_sentinel, "\n")
+            token.content = content
+        if token.children:
+            _clean_markdown_tokens(token.children, space_sentinel, br_sentinel)
+
+
 class CodePulseMarkdown(Markdown):
-    """对话正文的 Markdown 渲染器：只替换标题与代码块两个元素。
+    """对话正文的 Markdown 渲染器：只替换标题与代码块两个元素，并兼容中文强调与尖括号。
 
     其余元素（列表、表格、引用、链接）沿用 Rich 默认实现 + ``MARKDOWN_THEME``
     覆盖配色，避免为了两个样式把整套渲染重写一遍。
@@ -139,6 +153,26 @@ class CodePulseMarkdown(Markdown):
         "fence": _BorderedCode,
         "code_block": _BorderedCode,
     }
+
+    def __init__(self, markup: str, *args, **kwargs) -> None:
+        super().__init__(markup, *args, **kwargs)
+        from markdown_it import MarkdownIt
+        from ..stream_markdown import (
+            ensure_table_blank_line, prepare_cjk_markdown, prepare_table_line_breaks,
+        )
+
+        prepared = ensure_table_blank_line(markup)
+        prepared, space_sentinel = prepare_cjk_markdown(prepared)
+        prepared, br_sentinel = prepare_table_line_breaks(prepared)
+        parser = (
+            MarkdownIt()
+            .enable("strikethrough")
+            .enable("table")
+            .disable(["html_inline", "html_block"])
+        )
+        self.parsed = parser.parse(prepared)
+        if space_sentinel is not None or br_sentinel is not None:
+            _clean_markdown_tokens(self.parsed, space_sentinel, br_sentinel)
 
 
 DISPLAY_LINE_MAX = 200   # 工具结果单行展示上限

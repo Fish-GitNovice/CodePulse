@@ -184,14 +184,15 @@ class AutomationService:
                         self.store.put(task_id, project, spec, task['state'])
                         raise
                 elif action == 'delete':
-                    for job_id in (task_id, task_id + ':manual'):
-                        if self.scheduler.get_job(job_id):
-                            self.scheduler.remove_job(job_id)
+                    for job in list(self.scheduler.get_jobs()):
+                        if job.id == task_id or job.id.startswith(task_id + ':'):
+                            self.scheduler.remove_job(job.id)
                     self.store.delete(task_id)
                     return {'status': 'ok', 'task_id': task_id, 'deleted': True, 'running_may_continue': True}
                 elif action == 'run_now':
-                    self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False], id=task_id + ':manual',
-                                           replace_existing=True, run_date=datetime.now(timezone.utc))
+                    self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
+                                           id=f'{task_id}:manual:run:{uuid.uuid4().hex[:8]}',
+                                           run_date=datetime.now(timezone.utc))
                 elif action == 'continue_run':
                     runs = self.store.runs(project, task_id)
                     previous = next((run for run in runs if run['id'] == arguments.get('run_id')), None) if arguments.get('run_id') else (runs[0] if runs else None)
@@ -200,8 +201,9 @@ class AutomationService:
                     from ..execution import ExecutionJournal
                     ExecutionJournal(project).restore(previous['id'])
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
-                                           kwargs={'resume_from': previous['id']}, id=task_id + ':manual',
-                                           replace_existing=True, run_date=datetime.now(timezone.utc))
+                                           kwargs={'resume_from': previous['id']},
+                                           id=f'{task_id}:manual:continue:{uuid.uuid4().hex[:8]}',
+                                           run_date=datetime.now(timezone.utc))
                 elif action == 'pause':
                     if self.scheduler.get_job(task_id):
                         self.scheduler.pause_job(task_id)

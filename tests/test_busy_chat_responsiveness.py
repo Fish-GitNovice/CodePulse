@@ -87,6 +87,9 @@ def test_tool_burst_yields_to_other_controls_and_finishes_in_order(window, qapp,
 
 @pytest.mark.parametrize('delta', [55, 120])
 def test_sidebar_move_reflows_history_at_the_final_reading_width_once(window, qapp, monkeypatch, delta):
+    # 窗口收窄到阅读列不再触顶 810px 的区间，使侧栏增宽确实压缩阅读宽度，验证仅触发一次重排。
+    window.resize(1100, 820)
+    settle(qapp)
     view, current = populate(window, qapp)
     row = view.messages[2]
     widths = []
@@ -195,7 +198,7 @@ def test_scroll_fade_reuses_mask_until_edges_or_height_change(qapp, monkeypatch)
 
 
 def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp):
-    from PySide6.QtCore import QPoint
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtWidgets import QLabel
 
     view = window.transcript
@@ -222,20 +225,28 @@ def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp
 
     overlay = samples()
     # Compare with the previous alpha-mask rendering of the same content.
+    # Solid themes mark viewport/content opaque; clear opaque flag only for the
+    # opacity-mask reference capture so window.grab() composites over canvas.
     view._top_fade.hide()
     view._bottom_fade.hide()
+    prev_vp_opaque = view.viewport().testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    prev_ct_opaque = view.content.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    view.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+    view.content.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
     view._apply_edge_fade_mask(height, True, True)
     qapp.processEvents()
     masked = samples()
+    view.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, prev_vp_opaque)
+    view.content.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, prev_ct_opaque)
     # Full-viewport QGraphicsOpacityEffect masks quantize their bottom stop
     # slightly differently across viewport heights and fractional DPI.
     for actual, expected in zip(overlay, masked):
         assert max(abs(a - b) for a, b in zip(actual.getRgb(), expected.getRgb())) <= 16
     view._solid_fade_key = None
     view._update_edge_fade()
-    top_geometry = view._top_fade.geometry()
+    top_in_vp = (view._top_fade.mapTo(view.viewport(), QPoint()), view._top_fade.size())
     bar.setValue(bar.value() + 50)
-    assert view._top_fade.geometry() == top_geometry
+    assert (view._top_fade.mapTo(view.viewport(), QPoint()), view._top_fade.size()) == top_in_vp
     assert view.viewport().graphicsEffect() is None
     bar.setValue(bar.minimum())
     assert not view._top_fade.isVisible() and view._bottom_fade.isVisible()

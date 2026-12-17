@@ -20,6 +20,7 @@ from codepulse.llm import ImageBlock
 from codepulse.mutations import win_long_path
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme.desktop_ui import HoverTrackMixin, mark_hover_passthrough
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 MAX_IMAGES = 4
@@ -377,6 +378,7 @@ class ImageAttachmentThumb(QPushButton):
         self._source = pixmap
         self._cover = QPixmap()
         self._badge_hovered = False
+        self._pressed_on_badge = False
         self._appear = None
         self.setFixedSize(THUMB_SIZE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -447,10 +449,25 @@ class ImageAttachmentThumb(QPushButton):
             self.update()
         super().leaveEvent(event)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed_on_badge = self._badge_rect().contains(event.position())
+            if self._pressed_on_badge:
+                event.accept()
+                return
+        else:
+            self._pressed_on_badge = False
+        super().mousePressEvent(event)
+
     def mouseReleaseEvent(self, event):
-        if (event.button() == Qt.MouseButton.LeftButton
-                and self._badge_rect().contains(event.position())):
-            self.remove_requested.emit()
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed_on_badge:
+            self._pressed_on_badge = False
+            if self._badge_rect().contains(event.position()):
+                self.remove_requested.emit()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._badge_rect().contains(event.position()):
+            self.setDown(False)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -832,7 +849,7 @@ class _FileMetaSubtitle(QWidget):
             )
 
 
-class _FileRemoveButton(QWidget):
+class _FileRemoveButton(HoverTrackMixin, QWidget):
     """精致的 20 × 20 圆形移除按钮：常态低存在感，悬停浮出轻柔红晕与矢量细叉。"""
 
     clicked = Signal()
@@ -843,17 +860,8 @@ class _FileRemoveButton(QWidget):
         self.setFixedSize(20, 20)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setToolTip("移除")
-
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -897,7 +905,7 @@ def _open_safe_attachment(widget, path: Path) -> None:
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
-class FileAttachmentCard(QWidget):
+class FileAttachmentCard(HoverTrackMixin, QWidget):
     """输入框与已发送消息共用的精雕文档附件卡片（44px 高）：类型徽章 + 清晰双行信息。"""
 
     remove_requested = Signal()
@@ -919,6 +927,7 @@ class FileAttachmentCard(QWidget):
         else:
             self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         if not removable:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(str(self._path))
@@ -964,6 +973,7 @@ class FileAttachmentCard(QWidget):
         self.meta_label = _FileMetaSubtitle(meta_text, pending=pending, parent=self)
         text_col.addWidget(self.meta_label)
         row.addLayout(text_col, 1)
+        mark_hover_passthrough(self.badge, self.name_label, self.meta_label)
 
         self.remove_button = None
         if removable:
@@ -999,16 +1009,6 @@ class FileAttachmentCard(QWidget):
             event.accept()
             return
         super().mouseReleaseEvent(event)
-
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
 
     def paintEvent(self, event):
         dark = theme.is_dark()
@@ -1129,7 +1129,7 @@ class _MiniFileBadge(QWidget):
                 p.drawLine(QPointF(x0 + 3.0, y0 + 11.4), QPointF(x0 + w - 5.2, y0 + 11.4))
 
 
-class SentFileChip(QWidget):
+class SentFileChip(HoverTrackMixin, QWidget):
     """Cursor / Codex 风格单行紧凑文件标签（28px 高），嵌于用户气泡顶部流式排列。"""
 
     def __init__(self, path: Path, parent=None):
@@ -1141,6 +1141,7 @@ class SentFileChip(QWidget):
         self.setFixedHeight(SENT_CHIP_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         tag, kind, grad_top, grad_bottom = _file_kind_meta(self._path)
@@ -1169,6 +1170,7 @@ class SentFileChip(QWidget):
         self.name_label.setToolTip(tip)
         self.refresh_theme()
         row.addWidget(self.name_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        mark_hover_passthrough(self.badge, self.name_label)
 
     def sizeHint(self) -> QSize:
         hint = super().sizeHint()
@@ -1193,16 +1195,6 @@ class SentFileChip(QWidget):
             event.accept()
             return
         super().mouseReleaseEvent(event)
-
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
 
     def paintEvent(self, event):
         dark = theme.is_dark()

@@ -131,12 +131,12 @@ async def consume_stream(app) -> None:
                             app.finish_tool(event.tool)
                         else:
                             app.show_tool(event.tool)
+                    # Let the generator run past its final yield so Agent._run
+                    # exits normally instead of hitting GeneratorExit on aclose().
                     if event.err:
                         terminal = event
-                        break
-                    if event.done:
+                    elif event.done:
                         terminal = event
-                        break
         # Closing the stream persists the execution journal and releases its
         # lease. Keep the UI busy until that asynchronous cleanup finishes;
         # otherwise a new submission or shutdown can race the previous turn.

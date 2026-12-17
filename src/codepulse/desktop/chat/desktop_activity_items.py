@@ -6,10 +6,10 @@ import time
 import weakref
 from shiboken6 import isValid
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QCursor, QFont, QFontMetrics, QFontMetricsF,
-    QPainter, QPen, QTextLayout, QTextOption,
+    QColor, QCursor, QFont, QFontMetrics, QFontMetricsF,
+    QPainter, QPainterPath, QPen, QTextLayout, QTextOption,
 )
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
@@ -187,8 +187,25 @@ def _row_optical_center_y(font: QFont, height: float) -> float:
     return box_top + ascent - shift + glyph_mid
 
 
+_STATUS_BADGE_PREFIXES = (
+    ('执行失败 · ', '执行失败', 'danger'),
+    ('结果不确定 · ', '结果不确定', 'warning'),
+    ('未完成 · ', '未完成', 'neutral'),
+    ('等待授权 · ', '等待授权', 'accent'),
+    ('已停止 · ', '已停止', 'neutral'),
+)
+
+
+def _split_status_badge(verb: str) -> tuple[str, str, str]:
+    """Split a known status prefix out of ``verb`` for compact pill rendering."""
+    for prefix, label, tone in _STATUS_BADGE_PREFIXES:
+        if verb.startswith(prefix):
+            return label, tone, verb[len(prefix):]
+    return '', '', verb
+
+
 class RowTitle(ContentHitButton):
-    """工具行标题：统一中性灰，文件链接和统计紧跟动作。
+    """工具行标题：动作与目标分层排版，异常状态以柔和胶囊提示。
 
     整行自绘；`setText()` 仍然写完整文案，供读屏、工具提示与测试使用。
     箭头画在文字尾部而不是行尾：行宽可能上千像素，箭头飘到最右边就和这一行
@@ -196,6 +213,8 @@ class RowTitle(ContentHitButton):
     """
 
     CHEVRON_ROOM = 16
+    BADGE_PAD_X = 6
+    BADGE_GAP = 6
     fileActivated = Signal(str)
 
     def __init__(self, parent=None):
@@ -217,29 +236,36 @@ class RowTitle(ContentHitButton):
         self.refresh_typography()
 
     def refresh_typography(self):
-        # Timeline sentences use proportional UI text; monospace belongs in
-        # the expanded command/code output, not in compact activity labels.
+        # Timeline sentences sit one quiet step below body prose: medium-weight
+        # verbs anchor the left edge while arguments stay calm and scannable.
         owner = self.parentWidget()
         from codepulse.desktop.chat.desktop_chat import ChatMessage
         while owner is not None and not isinstance(owner, ChatMessage):
             owner = owner.parentWidget()
         family = owner.font_family if owner is not None else typography.FONT_FAMILY
-        size = owner.font_size if owner is not None else typography.ui_px(BODY_SIZE)
+        base_size = owner.font_size if owner is not None else typography.ui_px(BODY_SIZE)
+        size = max(12, base_size - 1)
         typo_key = (family, size)
         if typo_key == getattr(self, "_typography_key", None):
             return
         self._typography_key = typo_key
         self.verb_font = chat_font(size, family=family)
+        self.verb_font.setWeight(QFont.Weight.Medium)
         self.verb_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
-        self.argument_font = QFont(self.verb_font)
+        self.argument_font = chat_font(size, family=family)
+        self.argument_font.setWeight(QFont.Weight.Normal)
+        self.argument_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
+        self.badge_font = chat_font(max(11, size - 1), family=family)
+        self.badge_font.setWeight(QFont.Weight.Medium)
+        self.badge_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
         self.setFont(self.verb_font)
         # Archived and cached transcripts acquire window button rules when
         # polished. Keep their native metrics aligned with the painted text.
         theme.style_widget(self,
             "QPushButton { text-align:left; padding:0; border:none; background:transparent;"
-            f" font-family:{typography.font_css(family)}; font-size:{size}px; font-weight:400; }}")
+            f" font-family:{typography.font_css(family)}; font-size:{size}px; font-weight:500; }}")
         line_height = math.ceil(_row_optical_metrics(self.verb_font)[0])
-        target_h = max(20, self.fontMetrics().height() + 2, line_height + 2)
+        target_h = max(24, self.fontMetrics().height() + 5, line_height + 5)
         if self.height() != target_h:
             self.setFixedHeight(target_h)
         parent = self.parentWidget()
@@ -305,7 +331,17 @@ class RowTitle(ContentHitButton):
     def _fit_inline_suffix(self):
         width = 16777215
         if self._inline_suffix:
-            width = QFontMetrics(self.verb_font).horizontalAdvance(self.verb) + self.CHEVRON_ROOM + self._suffix_room()
+            badge_label, _, rest_verb = _split_status_badge(self.verb)
+            badge_room = (
+                QFontMetrics(self.badge_font).horizontalAdvance(badge_label)
+                + self.BADGE_PAD_X * 2 + self.BADGE_GAP
+                if badge_label else 0
+            )
+            width = (
+                badge_room
+                + QFontMetrics(self.verb_font).horizontalAdvance(rest_verb)
+                + self.CHEVRON_ROOM + self._suffix_room()
+            )
             if self.arguments:
                 width += self._argument_gap() + QFontMetrics(self.argument_font).horizontalAdvance(self.arguments)
         self.setMaximumWidth(width)
@@ -320,21 +356,34 @@ class RowTitle(ContentHitButton):
         suffix_room = self._suffix_room()
         gap = self._argument_gap()
         key = (self.width(), self.verb, self.arguments, suffix_room, gap,
-               self.verb_font.key(), self.argument_font.key())
+               self.verb_font.key(), self.argument_font.key(), self.badge_font.key())
         cached = getattr(self, '_layout_cache', None)
         if cached is not None and cached[0] == key:
             return cached[1]
+        badge_label, badge_tone, rest_verb = _split_status_badge(self.verb)
+        avail = max(0, self.width() - self.CHEVRON_ROOM - suffix_room)
+        badge_w = 0
+        verb_x = 0
+        if badge_label:
+            badge_w = QFontMetrics(self.badge_font).horizontalAdvance(badge_label) + self.BADGE_PAD_X * 2
+            if badge_w + self.BADGE_GAP < avail:
+                verb_x = badge_w + self.BADGE_GAP
+            else:
+                badge_label, badge_tone, rest_verb, badge_w = '', '', self.verb, 0
+        verb_room = max(0, avail - verb_x)
         shown_verb = QFontMetrics(self.verb_font).elidedText(
-            self.verb, Qt.TextElideMode.ElideRight,
-            max(0, self.width() - self.CHEVRON_ROOM - suffix_room))
-        verb_width = QFontMetrics(self.verb_font).horizontalAdvance(shown_verb)
+            rest_verb, Qt.TextElideMode.ElideRight, verb_room)
+        verb_width = verb_x + QFontMetrics(self.verb_font).horizontalAdvance(shown_verb)
         left, tail, shown = verb_width + gap, verb_width, ''
         room = max(0, self.width() - left - self.CHEVRON_ROOM - suffix_room)
         if self.arguments and room > 12:
             metrics = QFontMetrics(self.argument_font)
             shown = metrics.elidedText(self.arguments, Qt.TextElideMode.ElideRight, room)
             tail = left + metrics.horizontalAdvance(shown)
-        result = (shown_verb, verb_width, left, room, shown, tail)
+        full_shown_verb = (f'{badge_label} · {shown_verb}' if badge_label and shown_verb else
+                           badge_label or shown_verb)
+        result = (full_shown_verb, verb_width, left, room, shown, tail,
+                  badge_label, badge_tone, badge_w, verb_x, shown_verb)
         self._layout_cache = (key, result)
         return result
 
@@ -342,7 +391,7 @@ class RowTitle(ContentHitButton):
         return self._cached_layout()[0]
 
     def _text_layout(self):
-        return self._cached_layout()[1:]
+        return self._cached_layout()[1:6]
 
     def interactive_rect(self):
         tail = self._text_layout()[-1] + self._suffix_room()
@@ -406,21 +455,80 @@ class RowTitle(ContentHitButton):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            verb_width, left, room, shown, tail = self._text_layout()
-            painter.setFont(self.verb_font)
-            hover = self._content_hover
-            ink = theme.token_color('activity_hover' if hover else 'activity_ink')
-            painter.setPen(ink)
-            typography.draw_text_centred(painter, QRect(0, 0, verb_width + 2, self.height()),
-                                         self._shown_verb())
+            (_, verb_width, left, room, shown, tail,
+             badge_label, badge_tone, badge_w, verb_x, shown_rest) = self._cached_layout()
+            hover = self._content_hover or self.paints_keyboard_focus()
+            center_y = _row_optical_center_y(self.verb_font, self.height())
+            if hover:
+                pill = self.interactive_rect().adjusted(-3, 2, 2, -2).intersected(self.rect())
+                if pill.width() > 4 and pill.height() > 4:
+                    fill = QColor(theme.token_color('hover'))
+                    fill.setAlpha(140 if theme.is_dark() else 160)
+                    path = QPainterPath()
+                    path.addRoundedRect(QRectF(pill), 6.0, 6.0)
+                    painter.fillPath(path, fill)
+
+            if badge_label and badge_w > 0:
+                bg_token, fg_token = {
+                    'danger': ('danger_soft', 'danger'),
+                    'warning': ('warning_soft', 'warning'),
+                    'accent': ('accent_soft', 'link'),
+                    'neutral': ('wash', 'muted'),
+                }.get(badge_tone, ('wash', 'muted'))
+                badge_h = max(16, min(self.height() - 4, math.ceil(QFontMetricsF(self.badge_font).height()) + 2))
+                badge_rect = QRectF(0.0, center_y - badge_h / 2.0, float(badge_w), float(badge_h))
+                path = QPainterPath()
+                path.addRoundedRect(badge_rect, 4.0, 4.0)
+                painter.fillPath(path, theme.token_color(bg_token))
+                painter.setFont(self.badge_font)
+                painter.setPen(theme.token_color(fg_token))
+                typography.draw_text_centred(
+                    painter,
+                    QRectF(float(self.BADGE_PAD_X), badge_rect.top(),
+                           float(badge_w - self.BADGE_PAD_X * 2 + 2), badge_rect.height()),
+                    badge_label,
+                )
+
+            verb_ink = theme.token_color('activity_hover' if hover else ('ink' if self.file_path else 'ink_soft'))
+            arg_ink = theme.token_color('activity_hover' if hover else ('ink_soft' if self.file_path else 'activity_ink'))
+            meta_ink = theme.token_color('activity_ink' if hover else 'faint')
+
+            if shown_rest:
+                painter.setFont(self.verb_font)
+                painter.setPen(verb_ink)
+                typography.draw_text_centred(
+                    painter,
+                    QRect(verb_x, 0, max(0, verb_width - verb_x + 2), self.height()),
+                    shown_rest,
+                )
             if shown:
                 painter.setFont(self.argument_font)
-                painter.setPen(ink)
-                typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
+                sep_idx = shown.find(' · ')
+                if sep_idx > 0:
+                    head_text = shown[:sep_idx]
+                    tail_text = shown[sep_idx:]
+                    fm = QFontMetrics(self.argument_font)
+                    head_w = fm.horizontalAdvance(head_text)
+                    painter.setPen(arg_ink)
+                    typography.draw_text_centred(
+                        painter, QRect(left, 0, min(room, head_w + 2), self.height()), head_text,
+                    )
+                    rem_x = left + head_w
+                    rem_w = max(0, room - head_w)
+                    if rem_w > 0:
+                        painter.setPen(meta_ink)
+                        typography.draw_text_centred(
+                            painter, QRect(rem_x, 0, rem_w, self.height()), tail_text,
+                        )
+                else:
+                    painter.setPen(arg_ink)
+                    typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
             if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
-                center_y = _row_optical_center_y(self.verb_font, self.height())
-                ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + 10, self.width()-6), center_y), size=3.2,
-                                color=ink,
+                chevron_ink = theme.token_color('activity_hover' if hover else 'faint')
+                last_char = (shown or shown_rest)[-1:] if (shown or shown_rest) else ''
+                chevron_gap = 6 if (not self._suffix_room() and last_char in '）」』】') else 10
+                ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + chevron_gap, self.width()-6), center_y), size=3.1,
+                                color=chevron_ink,
                                 direction="down" if self.opened else "right")
 
 
@@ -694,6 +802,8 @@ def pending_phrase(kept, folded) -> str:
         for _, code, status in kept_items
     ):
         return f'{total} 项未完成'
+    if all(name == 'web_search' and code in {'search_irrelevant', 'search_empty'} for name, code, _ in items):
+        return f'{total} 次检索未命中'
     if all(name == 'web_fetch' for name, _, _ in items):
         return f'{total} 个网页未读取'
     if all(name == 'run' for name, _, _ in items):
@@ -792,7 +902,7 @@ class ToolGlyph(QLabel):
         key = self._symbol, theme.token(self._icon_role), env_key[1]
         if key != self._icon_key:
             from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
-            self.setPixmap(icon_pixmap(*key, size=18))
+            self.setPixmap(icon_pixmap(*key, size=15))
             self._icon_key = key
         self._pixmap_env_key = env_key
 

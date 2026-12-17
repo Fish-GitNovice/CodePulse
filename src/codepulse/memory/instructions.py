@@ -7,6 +7,7 @@ from pathlib import Path
 from ..permission.rule import secret_file_name
 from ..prompt.budget import INSTRUCTION_BYTES, bounded_text
 from ..secret_guard import redact
+from ..userdirs import home as user_home
 
 MAX_INCLUDE_DEPTH = 5
 MAX_INSTRUCTION_BYTES = INSTRUCTION_BYTES
@@ -23,7 +24,7 @@ class InstructionSource:
 def discover_instructions(work_dir: str | Path, *, user_dir: str | Path | None = None,
                           target_path: str | Path | None = None, scoped_only: bool = False) -> list[InstructionSource]:
     root = Path(work_dir).resolve()
-    user = Path(user_dir or Path.home() / ".codepulse").resolve()
+    user = Path(user_dir or user_home()).resolve()
     sources = [] if scoped_only else [InstructionSource(root / "CODEPULSE.md", root, "project"),
                InstructionSource(root / "AGENTS.md", root, "project"),
                InstructionSource(root / ".codepulse" / "CODEPULSE.md", root, "project-local"),
@@ -71,7 +72,9 @@ def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = Non
             remaining -= len(data)
             if b"\x00" in data[:512]:
                 return f"<!-- @include 二进制文件，已跳过: {path} -->"
-            content = data.decode("utf-8-sig", errors='ignore' if truncated else 'strict')
+            import codecs
+            decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="strict")
+            content = decoder.decode(data, final=not truncated)
             if truncated:
                 content += f'\n[指令截断：{path} 超过注入预算，修改前必须分段读取完整适用规范。]'
         except (OSError, UnicodeError, ValueError, RuntimeError):
@@ -83,15 +86,21 @@ def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = Non
         fence: str | None = None
         for line in content.splitlines():
             stripped = line.strip()
-            marker = re.match(r"^(`{3,}|~{3,})", stripped)
+            marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
             if marker:
-                run = marker.group(1)
+                run, rest = marker.group(1), marker.group(2)
                 if fence is None:
-                    fence = run
-                elif run[0] == fence[0] and len(run) >= len(fence):
+                    # CommonMark 4.5：反引号开围栏的 info string 不能再包含反引号，避免把单行 ```code``` 误判成围栏。
+                    if run[0] == "`" and "`" in rest:
+                        pass
+                    else:
+                        fence = run
+                        result.append(line)
+                        continue
+                elif run[0] == fence[0] and len(run) >= len(fence) and not rest.strip():
                     fence = None
-                result.append(line)
-                continue
+                    result.append(line)
+                    continue
             match = re.fullmatch(r"@include\s+(.+)|@(\.?[./\\].+)", stripped) if fence is None else None
             if match is None:
                 result.append(line)

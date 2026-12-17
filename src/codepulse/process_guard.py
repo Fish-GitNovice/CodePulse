@@ -82,6 +82,7 @@ def protected_process_ids() -> set[int]:
 _TERMINATE = re.compile(
     r'(?:^|[;&|{}(\r\n])\s*(?:&\s*)?["\']?(?:[A-Za-z]:[^\r\n;|"\']*?[\\/])?'
     r'(taskkill(?:\.exe)?|stop-process|spps|kill|pkill|killall|tskill(?:\.exe)?)(?![\w-])', re.I)
+_DOT_KILL = re.compile(r'\.\s*kill\s*\(', re.I)
 _MESSAGE = ('已拦截可能结束 CodePulse 的进程终止命令。禁止按进程名批量结束 Python/pythonw 等进程，'
             '也禁止使用管道、变量或通配符终止进程。请先查询并核实项目服务的 PID、命令行和端口，'
             '再用 taskkill /PID <明确PID> /F 或 Stop-Process -Id <明确PID> -Force 仅结束该服务；'
@@ -100,6 +101,23 @@ def check_process_command(command: str) -> None:
         _check_process_command_source(masked)
 
 
+def _piped_sink_payloads(source: str) -> list[str]:
+    from .permission.blacklist import _TEXT_SINKS, _piped_to_executor, _segment_head, _split_unquoted
+
+    payloads: list[str] = []
+    parts = _split_unquoted(source)
+    for idx, part in enumerate(parts):
+        if _segment_head(part) in _TEXT_SINKS and _piped_to_executor(parts, idx):
+            for match in re.finditer(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'', part):
+                inner = match.group(1) if match.group(1) is not None else match.group(2)
+                if inner:
+                    payloads.append(inner)
+            body = re.sub(r'^\s*(?:[;|&]+\s*)?\S+\s*', '', part, count=1)
+            if body:
+                payloads.append(body)
+    return payloads
+
+
 def _check_process_command_source(command: str) -> None:
     from .permission.blacklist import _find_balanced_substitutions
 
@@ -111,6 +129,9 @@ def _check_process_command_source(command: str) -> None:
     for _ in range(4):
         extra = []
         for source in sources:
+            for item in _piped_sink_payloads(source):
+                if len(item) <= 100000 and item not in sources and item not in extra:
+                    extra.append(item)
             for _, _, inner in _find_balanced_substitutions(source):
                 if len(inner) <= 100000 and inner not in sources and inner not in extra:
                     extra.append(inner)
@@ -126,6 +147,8 @@ def _check_process_command_source(command: str) -> None:
         sources.extend(extra)
     protected = None
     for source in sources:
+        if _DOT_KILL.search(source):
+            raise ProcessProtectionError(_MESSAGE)
         for match in _TERMINATE.finditer(source):
             if match[0].lstrip().startswith('|'):
                 raise ProcessProtectionError(_MESSAGE)

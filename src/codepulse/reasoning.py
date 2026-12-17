@@ -654,11 +654,16 @@ def background_config(config, *, max_output_tokens=None, reset_reasoning=False):
     thinking = getattr(config, "thinking", None)
     if reasoning_active(config) and can_disable_thinking(config):
         thinking = False
-        params.pop("reasoning_effort", None)
-        extra.pop("reasoning_effort", None)
-        extra.pop("thinking", None)
-        if budget_dialect(config):
-            extra.pop("thinking_budget", None)
+        for container in (params, extra):
+            for name in ("reasoning", "reasoning_effort", "thinking", "thinking_budget", "enable_thinking"):
+                container.pop(name, None)
+            output = _mapping(container.get("output_config"))
+            output.pop("effort", None)
+            if output:
+                container["output_config"] = output
+            else:
+                container.pop("output_config", None)
+        if budget_dialect(config) or _dashscope_effort(config):
             extra["enable_thinking"] = False
     elif reasoning_active(config):
         budget = max(budget, MANDATORY_THINKING_BUDGET)

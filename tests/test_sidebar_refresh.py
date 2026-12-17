@@ -1077,10 +1077,10 @@ def test_sidebar_scroll_stops_above_account_footer(client, qapp, appearance, hei
         assert viewport.mapTo(sidebar, QPoint(0, viewport.height())).y() == footer_top
         assert bar.mapTo(sidebar, QPoint(0, bar.height())).y() == footer_top
         assert footer.mapTo(sidebar, QPoint()).y() == footer_top
-        # 胶囊上下使用相同留白，不额外预留一条阴影带。
-        chip = client.sidebar_navigation.account_chip
-        chip_y = chip.mapTo(sidebar, QPoint()).y()
-        assert chip_y - footer_top == sidebar.height() - chip_y - chip.height()
+        # 底部设置按钮上下使用相同留白，不额外预留一条阴影带。
+        btn = client.sidebar_navigation.settings_destination
+        btn_y = btn.mapTo(sidebar, QPoint()).y()
+        assert btn_y - footer_top == sidebar.height() - btn_y - btn.height()
 
 
 @pytest.mark.parametrize('appearance', ['light', 'dark'])
@@ -1444,10 +1444,8 @@ def test_expanding_recent_keeps_project_tree_and_heading_in_place(client, qapp, 
         assert settings.geometry() == settings_geometry
         chip_row = settings.parentWidget()
         margins = chip_row.layout().contentsMargins()
-        spacing = chip_row.layout().spacing()
-        chip = client.sidebar_navigation.account_chip
-        # The account chip and right-aligned settings button fill their row container.
-        assert chip.width() + spacing + settings.width() == chip_row.width() - margins.left() - margins.right()
+        # The settings button fills its footer row container.
+        assert settings.width() == chip_row.width() - margins.left() - margins.right()
         assert settings.x() + settings.width() == chip_row.width() - margins.right()
         assert recent.height() == recent.maximumHeight()
         assert recent.verticalScrollBar().maximum() == 0
@@ -1795,7 +1793,7 @@ def test_changed_project_rows_rebuild_atomically_and_keep_scroll(client, qapp):
     # Geometry and scroll position must be ready before the next paint.
     assert client.project_tree_scroll.updatesEnabled()
     assert bar.value() == 80
-    assert navigation.project_lists[client.project] is not listing
+    assert navigation.project_lists[client.project] is listing
     assert navigation.project_lists[client.project].item(0).text() == "新的标题"
     qapp.processEvents()
     assert bar.value() == 80
@@ -2005,6 +2003,36 @@ def test_a_mouse_move_over_a_row_raises_the_card_without_a_click(client, qapp):
     assert navigation.hover_card.title.text() == item.text()
 
 
+def test_reentering_the_same_row_after_leave_shows_the_hover_card_again(client, qapp):
+    """离开会话列表后再移回同一条会话，悬停预览卡必须重新弹出。"""
+    listing = client.sessions_box
+    navigation = client.sidebar_navigation
+    item = listing.item(1)
+    row = listing.visualItemRect(item)
+    centre = row.center()
+    move = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(centre),
+        QPointF(listing.viewport().mapToGlobal(centre)),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+
+    QApplication.sendEvent(listing.viewport(), move)
+    qapp.processEvents()
+    assert navigation.hover_card.isVisible()
+
+    QApplication.sendEvent(listing.viewport(), QEvent(QEvent.Type.Leave))
+    qapp.processEvents()
+    assert not navigation.hover_card.isVisible()
+
+    QApplication.sendEvent(listing.viewport(), move)
+    qapp.processEvents()
+    assert navigation.hover_card.isVisible()
+    assert navigation.hover_card.title.text() == item.text()
+
+
 # ── 侧栏项目树：项目行 + 缩进在下面的会话 ──────────────────────
 #
 # 侧栏不再是平铺的「最近会话」清单：一行一个项目，点开展开该项目下的会话。
@@ -2075,6 +2103,9 @@ def test_clicking_the_current_project_row_collapses_and_reopens_it(client, qapp)
     listing = navigation.project_lists[client.project]
     client.project_buttons[client.project].click()
     QTest.qWait(HeightDisclosure.DURATION + 40)
+    deadline = monotonic() + 1.0
+    while (client.project in navigation.expanded or listing.isVisible()) and monotonic() < deadline:
+        QTest.qWait(20)
     qapp.processEvents()
 
     assert client.project not in navigation.expanded
@@ -2083,6 +2114,9 @@ def test_clicking_the_current_project_row_collapses_and_reopens_it(client, qapp)
 
     client.project_buttons[client.project].click()
     QTest.qWait(HeightDisclosure.DURATION + 40)
+    deadline = monotonic() + 1.0
+    while (client.project not in navigation.expanded or not listing.isVisible()) and monotonic() < deadline:
+        QTest.qWait(20)
     qapp.processEvents()
 
     assert client.project in navigation.expanded
@@ -2571,3 +2605,154 @@ def test_project_list_row_disables_running_spinner_while_recent_keeps_it(client,
         assert delegate._spin_timer.isActive() is False
         assert bool(recent_item.data(navigation.RUNNING_ROLE)) is False
         assert recent_delegate._spin_timer.isActive() is False
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_project_row_action_buttons_paint_circular_hover_and_pressed_fill(qapp, mode):
+    """空间行行尾「+」「⋯」悬停与按压时绘制纯中性圆形底色，离开后立即清除。"""
+    from PySide6.QtGui import QRegion
+    from codepulse.desktop.shell.desktop_aether import ProjectRow
+
+    before = theme.current()
+    theme.set_theme(mode)
+    row = ProjectRow('植物大战僵尸', 3)
+    row.setProperty('menuAction', True)
+    row.resize(280, row.height())
+    row.underMouse = lambda: True
+
+    def snap():
+        image = QImage(row.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        with QPainter(image) as painter:
+            row.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        return image
+
+    try:
+        row_bg = theme.token_color('session_selected')
+        hover_bg = theme.token_color('sidebar_action_hover')
+        pressed_bg = theme.token_color('sidebar_action_pressed')
+        rects = row._action_rects()
+        assert set(rects) == {'new', 'more'}
+
+        for name in ('new', 'more'):
+            rect = rects[name]
+            cx = int(round(rect.center().x()))
+            top_inside = int(round(rect.top())) + 2
+            corner_x = int(rect.left())
+            corner_y = int(rect.top())
+
+            # 未悬停在具体图标上时，图标周围保持整行胶囊底色。
+            row._action_hover = ''
+            row._action_armed = ''
+            idle_img = snap()
+            assert idle_img.pixelColor(cx, top_inside) == row_bg
+
+            # 鼠标移入图标：圆内填充 sidebar_action_hover，外接正方形四角仍为行底色（真圆形）。
+            move = QMouseEvent(
+                QEvent.Type.MouseMove, rect.center(), rect.center(),
+                Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            )
+            row.mouseMoveEvent(move)
+            assert row._action_hover == name
+            hover_img = snap()
+            assert hover_img.pixelColor(cx, top_inside) == hover_bg
+            assert hover_img.pixelColor(corner_x, corner_y) == row_bg
+
+            # 按下态加深圆形底色，松开后清除按压态。
+            press = QMouseEvent(
+                QEvent.Type.MouseButtonPress, rect.center(), rect.center(),
+                Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+            )
+            row.mousePressEvent(press)
+            assert row._action_armed == name
+            assert snap().pixelColor(cx, top_inside) == pressed_bg
+
+            release = QMouseEvent(
+                QEvent.Type.MouseButtonRelease, rect.center(), rect.center(),
+                Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            )
+            row.mouseReleaseEvent(release)
+            assert row._action_armed == ''
+
+            # 移到行标题区后清除圆形底色。
+            away = QMouseEvent(
+                QEvent.Type.MouseMove, QPointF(40.0, row.height() / 2.0), QPointF(40.0, row.height() / 2.0),
+                Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            )
+            row.mouseMoveEvent(away)
+            assert row._action_hover == ''
+            assert snap().pixelColor(cx, top_inside) == row_bg
+    finally:
+        row.close()
+        row.deleteLater()
+        theme.set_theme(before)
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_session_row_more_button_paints_circular_hover_and_keeps_menu_click(qapp, mode):
+    """会话行行尾「⋯」悬停时绘制与空间行一致的圆形底色，且点击仍触发菜单信号。"""
+    from codepulse.glass.chrome import SessionList
+
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = SessionList()
+    listing.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    listing.setProperty('compactConversation', True)
+    item = QListWidgetItem('帮我优化左侧面板交互', listing)
+    delegate = navigation.ConversationDelegate(listing)
+    listing.setItemDelegate(delegate)
+    listing.resize(280, 64)
+    listing.show()
+    qapp.processEvents()
+
+    def snap(row_rect):
+        image = QImage(row_rect.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        opt = QStyleOptionViewItem()
+        opt.widget = listing
+        opt.rect = QRect(QPoint(), row_rect.size())
+        opt.state = QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_MouseOver
+        with QPainter(image) as painter:
+            delegate.paint(painter, opt, listing.indexFromItem(item))
+        return image
+
+    try:
+        row_rect = listing.visualItemRect(item)
+        btn = delegate.menu_button_rect(row_rect, listing.indexFromItem(item))
+        cx = int(round(btn.center().x() - row_rect.left()))
+        top_inside = int(round(btn.top() - row_rect.top())) + 2
+        corner_x = int(btn.left() - row_rect.left())
+        corner_y = int(btn.top() - row_rect.top())
+        row_bg = theme.token_color('session_selected')
+        hover_bg = theme.token_color('sidebar_action_hover')
+
+        # 悬停在行标题上时不画圆形底色。
+        away = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(40.0, row_rect.center().y()), QPointF(40.0, row_rect.center().y()),
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        listing.viewportEvent(away)
+        assert listing._menu_hover_row == -1
+        assert snap(row_rect).pixelColor(cx, top_inside) == row_bg
+
+        # 悬停在「⋯」上时圆内铺 sidebar_action_hover，四角保持行底色。
+        over = QMouseEvent(
+            QEvent.Type.MouseMove, btn.center(), btn.center(),
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        listing.viewportEvent(over)
+        assert listing._menu_hover_row == 0
+        hovered_img = snap(row_rect)
+        assert hovered_img.pixelColor(cx, top_inside) == hover_bg
+        assert hovered_img.pixelColor(corner_x, corner_y) == row_bg
+
+        # 点击圆形「⋯」正常发出 menuRequested 并复位按压态。
+        spy = QSignalSpy(listing.menuRequested)
+        QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton, pos=btn.center().toPoint())
+        qapp.processEvents()
+        assert spy.count() == 1
+        assert listing._menu_pressed_row == -1
+    finally:
+        listing.close()
+        listing.deleteLater()
+        theme.set_theme(before)

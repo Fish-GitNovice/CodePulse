@@ -41,6 +41,7 @@ class Snapshot:
 class FileHistory:
     def __init__(self, work_dir: str | Path, session_id: str) -> None:
         self.root = Path(work_dir).resolve()
+        self.session_id = str(session_id or "")
         self.directory = get_session_file_path(self.root, session_id).parent / "file-history"
         self._lock = threading.RLock()
         self.store = MessageStore(self.directory)
@@ -214,6 +215,23 @@ class FileHistory:
                 "检查点本轮未覆盖 %d 个文件：%s", len(skipped), ", ".join(skipped))
         if dropped:
             self.store.collect(s.message_ref for s in self.snapshots)
+            self._collect_orphan_backups()
+
+    def _collect_orphan_backups(self) -> None:
+        with self._lock:
+            referenced = {
+                value
+                for snapshot in self.snapshots
+                for value in snapshot.backups.values()
+                if value
+            }
+            referenced.update(value for value in self.tracked.values() if value)
+            try:
+                for item in self.directory.glob("*.bak"):
+                    if item.name not in referenced:
+                        item.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).debug("清理检查点孤儿备份失败", exc_info=True)
 
     def _save_message_chain(self, messages: list) -> str | None:
         """增量构建检查点消息哈希链：共享前缀跳过 `_message_to_dict` 与 SHA-256。"""
@@ -232,6 +250,38 @@ class FileHistory:
         self._chain_prefix = (list(messages), chain)
         self.store._last_chain = chain
         return parent
+
+    def prepare_edit(self, value: str) -> tuple[str, str | None, bool]:
+        """Stage file backup without mutating snapshots/tracked until publish succeeds."""
+        with path_lock(self.root), self._lock:
+            path = self._path(value)
+            name = str(path.relative_to(self.root))
+            if secret_file_name(str(path)) is not None:
+                return (name, None, True)
+            return (name, self._backup(path), False)
+
+    def commit_edit(self, prepared: tuple[str, str | None, bool]) -> None:
+        """Record a staged edit in snapshots/tracked after file modification commits."""
+        name, backup_name, is_secret = prepared
+        with path_lock(self.root), self._lock:
+            if is_secret:
+                # 凭据文件不做检查点（2026-11-17 审计 H-4）：备份是原文件全量
+                # 明文副本，落在项目内、无 ACL；撤销时不恢复它也比复制一份安全。
+                self.tracked.pop(name, None)
+                self.save()
+                return
+            # Checkpoints are created before a user turn. Files first touched later
+            # were unchanged at all earlier checkpoints, so fill their baselines.
+            for snapshot in self.snapshots:
+                snapshot.backups.setdefault(name, backup_name)
+            self.tracked[name] = backup_name
+            self.save()
+            if self.session_id:
+                from .artifacts import record_workspace_file_owner
+                try:
+                    record_workspace_file_owner(self.root, self._path(name), self.session_id)
+                except (OSError, ValueError):
+                    pass
 
     def track_edit(self, value: str) -> None:
         with path_lock(self.root), self._lock:
@@ -253,6 +303,9 @@ class FileHistory:
             snapshot.backups.setdefault(name, backup)
         self.tracked[name] = backup
         self.save()
+        if self.session_id:
+            from .artifacts import record_workspace_file_owner
+            record_workspace_file_owner(self.root, path, self.session_id)
 
     def mark_compacted(self) -> None:
         """Mark existing snapshots as pre-compaction so post-compaction edit/recall indices don't collide."""
@@ -314,12 +367,14 @@ class FileHistory:
         """
         import difflib
 
-        try:
-            snapshot = self.snapshots[index]
-        except IndexError:
-            return []
+        with self._lock:
+            try:
+                snapshot = self.snapshots[index]
+            except IndexError:
+                return []
+            backups = dict(snapshot.backups)
         changed: list[tuple[str, int, int]] = []
-        for name, backup_name in dict(snapshot.backups).items():
+        for name, backup_name in backups.items():
             before = ""
             if backup_name:
                 try:
@@ -365,8 +420,16 @@ class FileHistory:
         prepared: list[tuple[Path, bytes | None]] = []
         if restore_files:
             # Validate every path and backup before making changes.
+            from .artifacts import find_foreign_file_owner
             for name, backup_name in snapshot.backups.items():
                 path = self._path(name)
+                if self.session_id and path.exists():
+                    foreign = find_foreign_file_owner(self.root, path, self.session_id)
+                    if foreign is not None:
+                        owner = str(foreign.get("session_id") or "")
+                        raise ValueError(
+                            f"文件 {name} 已被其他会话（{owner}）修改或交付，已取消还原以避免覆盖或删除其他会话的成果"
+                        )
                 content = None
                 if backup_name is not None:
                     if not isinstance(backup_name, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", backup_name):
@@ -398,6 +461,7 @@ class FileHistory:
         self._chain_prefix = ([], [])
         self.save()
         self.store.collect(s.message_ref for s in self.snapshots)
+        self._collect_orphan_backups()
         return changes, messages
 
     def save(self) -> None:

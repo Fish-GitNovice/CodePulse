@@ -8,12 +8,11 @@ import time
 import pytest
 from PySide6.QtCore import QEvent, QSize
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import QApplication, QLabel, QListWidget, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.shell import desktop_panels
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.settings.desktop_preferences_ui import category_row
 
 
 @pytest.fixture(scope="module")
@@ -76,50 +75,6 @@ def open_settings(window):
     dialog = window._settings_dialog
     assert dialog is not None, "设置窗应当已经打开"
     return dialog
-
-
-@pytest.mark.parametrize('mode', ['light', 'dark'])
-def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mode):
-    from dataclasses import replace
-    from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, LATIN_FONT_FAMILY
-    window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
-    page = open_settings(window)
-    nav = page.findChild(QListWidget, 'settingsCategories')
-    for index in range(nav.count()):
-        nav.setCurrentRow(index)
-        if index == category_row('models'):
-            window._settings_builder._models_page._add()
-        QApplication.processEvents()
-        for widget in page.findChildren(QWidget):
-            if (not isinstance(widget, (QLabel, QPushButton)) or not widget.isVisible()
-                    or widget.property('settingsFontSample')):
-                continue
-            # 字重只有三档：正文 400、卡片/字段标题 Medium、页面标题 700。
-            # 标题按 Medium 声明，但 Windows 上的 Noto Sans SC 把 Medium 面登记成
-            # 独立字面（weight 仍是 400），所以"是 Medium"要看字面名，不能只看数字。
-            medium = {'providerCardTitle', 'settingsFieldLabel', 'settingsSectionLabel',
-                      'mediaEngineTitle', 'mediaEngineSectionTitle'}
-            font = widget.font()
-            if widget.property('settingsPageHeading'):
-                assert font.weight() == 700, (widget.objectName(), font.weight())
-            elif widget.objectName() in medium or widget.property('settingsSectionHeading'):
-                assert font.weight() == 500 or font.styleName() == 'Medium', (
-                    widget.objectName(), font.weight(), font.styleName())
-            else:
-                assert font.weight() in (400, 500), (widget.objectName(), font.weight())
-            assert font.families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
-        image = page.grab().toImage()
-        assert image.pixelColor(image.width()-round(24*image.devicePixelRatio()), 5) == theme.token_color('canvas')
-        if index == category_row('models'):
-            models = window._settings_builder._models_page
-            # 「添加模型」是页面内联面板：表单挂在设置页里，页面本体仍在。
-            assert models._overview.isVisible()
-            assert models._editor_dialog is not None
-            assert models._editor_dialog.isAncestorOf(models._editor.panel)
-            assert models._editor._catalog_hint.isHidden()
-            assert models._editor._status.isHidden()
-            assert not page.findChildren(QWidget, 'providerModelsEmpty')
-            models._close_editor()
 
 
 def make_provider_editor(parent):
@@ -299,23 +254,6 @@ def test_field_check_asset_exists():
 
 # ── 设置页内的选中态色板共用 ──────────────────────────────────
 
-def test_selection_palette_is_shared_across_white_panels(window):
-    """设置分类和服务商列表的选中 / 悬停色保持一致。"""
-    dialog = open_settings(window)
-    # `SettingsDialog.build()` 返回的就是 `SettingsPage` 本身（objectName 同名），
-    # 所以模板挂在 dialog 上，而不是某个子控件上。
-    assert dialog.objectName() == "settingsPage"
-    template = dialog.styleSheet()
-    assert template
-
-    from codepulse.desktop.settings.desktop_settings_style import palette
-    editor = make_provider_editor(dialog)
-    picker = editor.panel.styleSheet()
-    for colour in (palette()["selected"], palette()["hover"]):
-        assert colour in template, f"设置分类缺了 {colour}"
-        assert colour in picker, f"服务商列表缺了 {colour}"
-
-
 # ── 取景框衬底跟着浅色岛走 ────────────────────────────────────
 
 def test_wallpaper_canvas_letterbox_follows_the_light_island(window):
@@ -363,61 +301,17 @@ def test_wallpaper_canvas_preview_cache_is_invalidated_by_the_island(window):
         QApplication.processEvents()
 
 
-def test_settings_controls_paint_uniform_1px_borders_at_150_percent_dpi(window):
-    """150% 缩放下设置页按钮/卡片/输入框四边均应为均匀 1 物理像素描边，不再出现上下发虚或偏细。"""
-    from PySide6.QtGui import QImage
-    from PySide6.QtWidgets import QComboBox, QFrame, QLineEdit
-
-    page = open_settings(window)
-    nav = page.findChild(QListWidget, 'settingsCategories')
-    nav.setCurrentRow(category_row('models'))
-    QApplication.processEvents()
-    try:
-        edit_btn = next(b for b in page.findChildren(QPushButton) if b.objectName() == 'providerEdit')
-        card = next(f for f in page.findChildren(QFrame) if f.objectName() == 'providerCard')
-        search = page.findChild(QLineEdit, 'settingsSearch')
-        nav.setCurrentRow(category_row('general'))
-        QApplication.processEvents()
-        combo = page.findChild(QComboBox, 'settingsPermission')
-
-        for widget, border_token, fill_token in (
-            (edit_btn, 'border_strong', 'sheet'),
-            (card, 'line_strong', 'sheet'),
-            (search, 'border', 'sheet'),
-            (combo, 'line', 'sheet'),
-        ):
-            image = QImage(int(widget.width() * 1.5), int(widget.height() * 1.5),
-                           QImage.Format.Format_ARGB32_Premultiplied)
-            image.setDevicePixelRatio(1.5)
-            image.fill(theme.token_color('sheet'))
-            widget.render(image)
-            expected_border = theme.token_color(border_token)
-            expected_fill = theme.token_color(fill_token)
-            cx, cy = image.width() // 2, image.height() // 2
-            assert image.pixelColor(cx, 0) == expected_border
-            assert image.pixelColor(cx, 1) == expected_fill
-            assert image.pixelColor(cx, image.height() - 1) == expected_border
-            assert image.pixelColor(cx, image.height() - 2) == expected_fill
-            assert image.pixelColor(0, cy) == expected_border
-            assert image.pixelColor(1, cy) == expected_fill
-            assert image.pixelColor(image.width() - 1, cy) == expected_border
-            assert image.pixelColor(image.width() - 2, cy) == expected_fill
-    finally:
-        page.reject()
-        QApplication.processEvents()
-
-
 def test_provider_mode_tabs_paint_active_pill_after_switching(window):
     """切换「第三方模型提供商 / 自定义模型 API」后，两个分段按钮都应绘制相同的选中底框与描边。"""
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage
+    from codepulse.desktop.settings.desktop_provider_editor import ProviderEditorPanel
     from codepulse.desktop.settings.desktop_settings_style import palette as settings_palette
 
     page = open_settings(window)
-    nav = page.findChild(QListWidget, 'settingsCategories')
-    nav.setCurrentRow(category_row('models'))
-    window._settings_builder._models_page._add()
-    panel = window._settings_builder._models_page._editor_dialog
+    page.web_bridge._open_native_provider_editor(-1)
+    editor_dlg = page.web_bridge._provider_dialog
+    panel = editor_dlg.findChild(ProviderEditorPanel)
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and panel.graphicsEffect() is not None:
         QApplication.processEvents()
@@ -462,5 +356,6 @@ def test_provider_mode_tabs_paint_active_pill_after_switching(window):
         assert preset_idle_img.pixelColor(preset_idle_img.width() // 2, 0) == expected_idle
         assert preset_idle_img.pixelColor(preset_idle_img.width() // 2, 2) == expected_idle
     finally:
+        editor_dlg.reject()
         page.reject()
         QApplication.processEvents()

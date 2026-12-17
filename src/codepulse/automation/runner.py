@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import os
 from pathlib import Path
 import subprocess
+from typing import Any
 
 from filelock import FileLock, Timeout
 
 from ..child_env import config_search_paths, task_environment
-from .spawn import windowless_python, windows_hidden_process_kwargs
+from .spawn import windowless_python
 from ..process_runtime import kill_process_tree_sync
 from .store import Store
 from .notifications import notify
@@ -66,13 +68,29 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     # 无人值守入口没有确认框可问，但配置里写 ${VAR} 就是显式授权：
                     # 只放行这些名字，其余凭据照旧剔除。项目级与用户级两份配置都扫，
                     # 否则"key 只写在 ~/.codepulse/config.yaml"的用法会静默失败。
+                    execution_policy = spec.get('execution') if isinstance(spec.get('execution'), dict) else {}
+                    model_cfg = execution_policy.get('model_config_path')
+                    config_paths = [p for p in config_search_paths(task['project']) if p]
+                    if isinstance(model_cfg, str) and model_cfg.strip():
+                        config_paths.append(Path(model_cfg))
+                    # execute 子进程会被当前线程同步 wait() 与 kill_process_tree_sync() 回收，
+                    # 仅需独立进程组/隐藏窗口即可，不加 CREATE_BREAKAWAY_FROM_JOB（受限 Windows Job
+                    # 对象中会触发 WinError 5 导致全部定时任务启动失败）。
+                    exec_spawn_kwargs: dict[str, Any] = {}
+                    if os.name == 'nt':
+                        exec_spawn_kwargs['creationflags'] = (
+                            getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                            | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                        )
+                    else:
+                        exec_spawn_kwargs['start_new_session'] = True
                     with logfile.open('wb') as output:
                         process = subprocess.Popen(
                             [windowless_python(), '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
                              '--task-id', task_id, '--run-id', run_id] + (['--resume-from', resume_from] if resume_from else []),
                             cwd=task['project'], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                            env=task_environment(config_search_paths(task['project'])),
-                            **windows_hidden_process_kwargs(detached=True),
+                            env=task_environment(config_paths),
+                            **exec_spawn_kwargs,
                         )
                         try:
                             process.wait(timeout=spec.get('timeout_seconds', 300))
@@ -247,6 +265,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         else:
             conversation = Conversation()
             conversation.add_user('这是用户授权的定时任务。只完成下述目标；无人值守，需要人工确认时说明阻碍，不能扩大授权或创建新的定时任务。\n\n' + spec['prompt'])
+        turn_start_index = len(conversation.history)
         error = None
         outcome = 'failed'
         async for event in agent.run(conversation):
@@ -257,7 +276,12 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             if (event.tool and event.tool.result and event.tool.result.is_error
                     and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable', 'path_outside_project'}):
                 blocked.append(event.tool.name)
-        answers = [message.content for message in conversation.history if message.role == 'assistant' and message.content]
+        from ..agent.runner_helpers import is_synthetic_text
+
+        answers = [
+            message.content for message in conversation.history[turn_start_index:]
+            if message.role == 'assistant' and message.content and not is_synthetic_text(message.content)
+        ]
         text = answers[-1] if answers else '任务未产生可交付的文本结果。'
         report = agent.completion_report
         status = ('failed' if error else 'needs_attention' if blocked or outcome != 'answered'

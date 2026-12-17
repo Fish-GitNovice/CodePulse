@@ -208,6 +208,8 @@ def test_panel_fit_keeps_a_whole_row_and_a_usable_floor(qapp):
     assert panel.height() <= floor
     assert panel.scroll.height() >= panel.rows[0].height()
     assert panel.scroll.height() < panel._design_list_cap
+    panel.close()
+    QApplication.processEvents()
 
 
 def test_panel_row_splits_toggle_and_edit(qapp):
@@ -314,6 +316,8 @@ def test_panel_empty_state_still_offers_the_add_action(qapp):
     assert panel.heading.text() == "连接器"
     panel.actions[0].click()
     assert added == [True]
+    panel.close()
+    QApplication.processEvents()
 
 
 # ── 配置窗 ────────────────────────────────────────────────────────

@@ -71,7 +71,13 @@ class SingleInstance:
 
     def _lock_path(self) -> Path:
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-        return base / ".codepulse" / "desktop-instance.lock"
+        if self.name == MUTEX_NAME:
+            filename = "desktop-instance.lock"
+        else:
+            import hashlib
+            digest = hashlib.sha256(self.name.encode("utf-8")).hexdigest()[:16]
+            filename = f"desktop-instance-{digest}.lock"
+        return base / ".codepulse" / filename
 
     def _acquire_posix(self) -> bool:
         path = self._lock_path()

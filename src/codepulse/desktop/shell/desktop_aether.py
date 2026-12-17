@@ -32,15 +32,11 @@ from codepulse.desktop.shell.desktop_window_shape import paint_crisp_card
 SETTINGS_GEAR = (ASSETS / "settings-general.svg").read_text(encoding="utf-8").split("\n")[1]
 SETTINGS_TOOLS = (ASSETS / "settings-tools.svg").read_text(encoding="utf-8").split("\n")[1]
 
-# 侧栏账号区（底部胶囊）的上下留白。胶囊上方、下方都用这一个值：一边 6 一边 8
-# 时，150% 缩放下能看出胶囊往上贴、往下坠。
-FOOTER_PAD = 8
+# 侧栏底部设置栏的上下留白（保持上下对称，紧凑收边不显得厚重）。
+FOOTER_PAD = 5
 
 # Reference model mark: preserve the open center at small navigation sizes.
 SETTINGS_MODELS = (ASSETS / "settings-models.svg").read_text(encoding="utf-8").split("\n")[1]
-# 设置页「个人资料」分类的人像：与上面三枚同源——线宽 1.05 的描边，
-# 摆在一起不会有一枚比别的粗一圈。
-SETTINGS_PROFILE = (ASSETS / "settings-profile.svg").read_text(encoding="utf-8").split("\n")[1]
 SETTINGS_APPEARANCE = (ASSETS / "settings-appearance.svg").read_text(encoding="utf-8").split("\n")[1]
 SETTINGS_WORKSPACE = (ASSETS / "settings-workspace.svg").read_text(encoding="utf-8").split("\n")[1]
 SETTINGS_MEMORY = (ASSETS / "settings-memory.svg").read_text(encoding="utf-8").split("\n")[1]
@@ -52,30 +48,151 @@ SETTINGS_DIAGNOSTICS = (ASSETS / "settings-diagnostics.svg").read_text(encoding=
 _ICONS_REGISTERED = False
 
 
-def glyph(name, color, dpr=1, size=18):
+def _ensure_icons_registered():
     global _ICONS_REGISTERED
-    from codepulse.desktop.workspace.desktop_workspace import ICONS, icon
+    if _ICONS_REGISTERED:
+        return
+    from codepulse.desktop.workspace.desktop_workspace import ICONS
     # 注册只需一次：过去每次调用都重建这份七条目的 dict，侧栏每帧几十枚
     # 图标 × 视频壁纸的 30fps 重绘，纯碎的每帧浪费。
-    if not _ICONS_REGISTERED:
-        ICONS.update({
-            "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
-            "chat": '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
-            "settings_general": SETTINGS_GEAR,
-            "settings_appearance": SETTINGS_APPEARANCE,
-            "settings_workspace": SETTINGS_WORKSPACE,
-            "settings_memory": SETTINGS_MEMORY,
-            "settings_permissions": SETTINGS_PERMISSIONS,
-            "settings_models": SETTINGS_MODELS,
-            "settings_tools": SETTINGS_TOOLS,
-            "settings_mcp": SETTINGS_MCP,
-            "settings_shortcuts": SETTINGS_SHORTCUTS,
-            "settings_diagnostics": SETTINGS_DIAGNOSTICS,
-            "settings_profile": SETTINGS_PROFILE,
-            "settings": SETTINGS_GEAR,
-        })
-        _ICONS_REGISTERED = True
+    ICONS.update({
+        "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+        "chat": '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
+        "settings_general": SETTINGS_GEAR,
+        "settings_appearance": SETTINGS_APPEARANCE,
+        "settings_workspace": SETTINGS_WORKSPACE,
+        "settings_memory": SETTINGS_MEMORY,
+        "settings_permissions": SETTINGS_PERMISSIONS,
+        "settings_models": SETTINGS_MODELS,
+        "settings_tools": SETTINGS_TOOLS,
+        "settings_mcp": SETTINGS_MCP,
+        "settings_shortcuts": SETTINGS_SHORTCUTS,
+        "settings_diagnostics": SETTINGS_DIAGNOSTICS,
+        "settings": SETTINGS_GEAR,
+    })
+    _ICONS_REGISTERED = True
+
+
+def glyph(name, color, dpr=1, size=18):
+    from codepulse.desktop.workspace.desktop_workspace import icon
+    _ensure_icons_registered()
     return icon(name, color, dpr, size=size)
+
+
+def glyph_pixmap(name, color, dpr=1, size=18):
+    from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
+    _ensure_icons_registered()
+    return icon_pixmap(name, color, dpr, size=size)
+
+
+# 与侧栏其他导航项（「定时任务」「插件」、空间行、会话行）共用同一行高与胶囊圆角，
+# 避免底部「设置」底框显得比上方列表更厚重。
+FOOTER_BUTTON_HEIGHT = theme.SIDEBAR_ROW_HEIGHT
+
+
+class AccountFooter(QWidget):
+    """固定在侧栏底部的设置栏，与列表共用平铺底色。
+
+    表面与列表共用 `sidebar` 底色，不画硬分隔线（列表底端靠滚动视口自带的
+    渐隐带平滑融入底部栏）；栏的锚定见 `NavigationSidebar._place_account_footer`。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("accountFooter")
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            if getattr(self.window(), "_wallpaper_effects_active", False):
+                paint_panel_surface(self, painter, "sidebar", divider=False)
+                return
+            painter.setRenderHint(
+                QPainter.RenderHint.Antialiasing,
+                bool(window_corner_radius(self)),
+            )
+            # 表面沿窗口外形铺：左下角是窗口圆角，矩形填充会把它盖成直角。
+            painter.fillPath(window_surface_path(self), theme.token_color("sidebar"))
+
+
+class SettingsButton(KeyboardFocusMixin, QPushButton):
+    """侧栏底部的原生整行设置入口（齿轮图标 + 「设置」）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hovered = False
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        set_ui_height(self, FOOTER_BUTTON_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setObjectName("settingsButton")
+        self.setToolTip("设置 (Ctrl+,)")
+        self.setAccessibleName("设置")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
+            self._hovered = True
+            self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.update()
+        return super().event(event)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            checked = self.isChecked()
+            hovered = self._hovered or self.underMouse() or self.paints_keyboard_focus()
+            area = QRectF(self.rect()).adjusted(
+                0, theme.SIDEBAR_ROW_GAP, 0, -theme.SIDEBAR_ROW_GAP,
+            )
+            if checked or hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                token = "session_selected" if checked else "sidebar_hover"
+                painter.setBrush(theme.token_color(token))
+                painter.drawRoundedRect(
+                    theme.inside_stroke_rect(painter, area, 0.0), 7, 7,
+                )
+            icon_size = 16
+            left_pad = 11
+            ink = "ink" if (checked or hovered or self.isDown()) else "session_title"
+            icon_y = round(area.center().y() - icon_size / 2)
+            glyph("settings", theme.token(ink), self.devicePixelRatioF(), icon_size).paint(
+                painter, left_pad, icon_y, icon_size, icon_size,
+            )
+            label_font = navigation_font(13, 500)
+            painter.setFont(label_font)
+            painter.setPen(theme.token_color("session_title" if not checked else "ink"))
+            right_pad = 11
+            text_left = left_pad + icon_size + 6
+            avail = max(1, self.width() - text_left - right_pad)
+            draw_sidebar_text(
+                painter,
+                QRectF(text_left, area.top(), avail, area.height()),
+                elide("设置", label_font, avail),
+            )
 
 
 class NavigationSidebar(QFrame):
@@ -225,22 +342,28 @@ class NavigationButton(QPushButton):
                 paint_crisp_card(p, area.toRect() if self.compact else self.rect(), radius, fill=color, border=QColor(ring))
             else:
                 theme.paint_surface(p, area, radius, fill=color, border=None)
-            ink = "ink_soft"
+            active = self.isChecked() or self.underMouse() or self.hasFocus()
+            ink = "ink" if active else "session_title"
             icon_size = 16 if self.compact else 20
             glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=icon_size).paint(
                 p, 12, round(area.center().y() - icon_size / 2), icon_size, icon_size)
             p.setPen(theme.token_color(ink))
-            p.setFont(ui_font(13 if self.compact else 15, 500))
-            draw_text_centred(p, QRectF(34 if self.compact else 38, area.top(), self.width() - 90, area.height()),
-                              self.text())
+            p.setFont(navigation_font(13, 500) if self.compact else ui_font(15, 500))
+            draw_sidebar_text(
+                p,
+                QRectF(34 if self.compact else 38, area.top(), self.width() - 90, area.height()),
+                self.text(),
+            )
             trailing = self.property("trailing") or ""
-            p.setPen(theme.token_color("muted"))
-            p.setFont(ui_font(12))
-            # 行尾元信息右对齐、离右缘 12px。这里原来引用了一个不存在的 `area`，
-            # 每次重绘都抛 NameError（整枚按钮的 paintEvent 直接中断，行尾文字
-            # 从来没画出来过）。矩形按按钮自身尺寸算。
-            draw_text_centred(p, QRectF(area).adjusted(0, 0, -11 if self.compact else -12, 0), str(trailing),
-                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if trailing:
+                p.setPen(theme.token_color("muted"))
+                p.setFont(ui_font(12))
+                draw_sidebar_text(
+                    p,
+                    QRectF(area).adjusted(0, 0, -11 if self.compact else -12, 0),
+                    str(trailing),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                )
 
 
 class ProjectRow(KeyboardFocusMixin, QPushButton):
@@ -271,12 +394,11 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
     FOLDER_LEFT = 12
     TEXT_LEFT = 36
     ICON_SIZE = 16
-    # 行尾动作的命中区：比字形宽，方便点中；右边缘留 10px 呼吸位。
-    # 标题要让出的宽度由 `_action_reserve()` 按**实际有几枚动作**算——默认
-    # 工作区一枚都没有，别白留两枚的宽度。
-    ACTION_SIZE = 20
-    ACTION_RIGHT = 10
-    ACTION_GAP = 4
+    # 行尾动作的圆形命中区与悬停底：与标题行 `sideTool`（22×22）及会话行「⋯」
+    # 保持同径且「⋯」圆心对齐；标题让出的宽度由 `_action_reserve()` 按实际动作数算。
+    ACTION_SIZE = 22
+    ACTION_RIGHT = 7
+    ACTION_GAP = 3
     NEW_GLYPH = 17
     MORE_GLYPH = 15
 
@@ -314,22 +436,24 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
             return self.symbol
         return "folder_open" if self.property("expanded") else "folder_closed"
 
+    def _action_size(self) -> float:
+        return min(float(ui_px(self.ACTION_SIZE)), max(16.0, float(self.height()) - 4.0))
+
     def _action_rects(self):
         """行尾动作的命中区，按能力拼：先「⋯」占最右，再往前排「+」。
 
         没有任何能力的行返回空字典——默认工作区就是这样，它既不能新建（本身
         就是新会话的去处）也没有空间菜单，悬停时行尾必须是空的。
         """
-        top = (self.height() - self.ACTION_SIZE) / 2
+        size = self._action_size()
+        top = (self.height() - size) / 2.0
         rects = {}
-        right = self.width() - self.ACTION_RIGHT
+        right = float(self.width() - self.ACTION_RIGHT)
         if self.property("menuAction"):
-            rects["more"] = QRectF(right - self.ACTION_SIZE, top,
-                                   self.ACTION_SIZE, self.ACTION_SIZE)
-            right -= self.ACTION_SIZE + self.ACTION_GAP
+            rects["more"] = QRectF(right - size, top, size, size)
+            right -= size + self.ACTION_GAP
         if self.property("newAction"):
-            rects["new"] = QRectF(right - self.ACTION_SIZE, top,
-                                  self.ACTION_SIZE, self.ACTION_SIZE)
+            rects["new"] = QRectF(right - size, top, size, size)
         return rects
 
     def _action_reserve(self):
@@ -337,7 +461,8 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         count = len(self._action_rects())
         if not count:
             return self.ACTION_RIGHT + 4
-        return self.ACTION_RIGHT + count * self.ACTION_SIZE + (count - 1) * self.ACTION_GAP + 2
+        size = self._action_size()
+        return self.ACTION_RIGHT + count * size + (count - 1) * self.ACTION_GAP + 4
 
     def _shows_actions(self):
         """行尾动作只在鼠标悬停（或按住）时露出来。
@@ -362,6 +487,7 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         return self._hit_action(point) if self._shows_actions() else ""
 
     def enterEvent(self, event):
+        self._action_hover = self._hit_action(event.position()) if self._action_rects() else ""
         super().enterEvent(event)
         self.update()
 
@@ -369,6 +495,23 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         self._action_hover = self._action_armed = ""
         super().leaveEvent(event)
         self.update()
+
+    def hideEvent(self, event):
+        self._action_hover = self._action_armed = ""
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._action_hover or self._action_armed:
+                self._action_hover = self._action_armed = ""
+                self.update()
+        elif kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            hover = self._hover_action(event.position())
+            if hover != self._action_hover:
+                self._action_hover = hover
+                self.update()
+        return super().event(event)
 
     def mouseMoveEvent(self, event):
         hover = self._hover_action(event.position())
@@ -387,6 +530,8 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
             armed = self._hit_action(event.position())
             if armed:
                 self._action_armed = armed
+                self._action_hover = armed
+                self.update()
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -395,6 +540,8 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         if self._action_armed:
             armed, self._action_armed = self._action_armed, ""
             inside = armed == self._hit_action(event.position())
+            self._action_hover = self._hover_action(event.position())
+            self.update()
             event.accept()
             if inside:
                 if armed == "new":
@@ -404,12 +551,22 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
             return
         super().mouseReleaseEvent(event)
 
-    def _paint_action(self, painter, name, kind, size, color):
+    def _paint_action(self, painter, name, kind, size, color, *, hovered=False, pressed=False):
         rect = self._action_rects()[name]
-        mark = glyph(kind, theme.token(color), self.devicePixelRatioF(), size)
-        left = rect.left() + (rect.width() - size) / 2
-        top = rect.top() + (rect.height() - size) / 2
-        mark.paint(painter, round(left), round(top), size, size)
+        if hovered or pressed:
+            theme.paint_sidebar_action_hover(painter, rect, pressed=pressed)
+        ratio = painter.device().devicePixelRatioF() or self.devicePixelRatioF() or 1.0
+        pixmap = glyph_pixmap(kind, theme.token(color), ratio, size)
+        width = pixmap.width() / ratio
+        height = pixmap.height() / ratio
+        origin = QPointF(
+            round((rect.left() + (rect.width() - width) / 2.0) * ratio) / ratio,
+            round((rect.top() + (rect.height() - height) / 2.0) * ratio) / ratio,
+        )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        painter.drawPixmap(origin, pixmap)
+        painter.restore()
 
     def paintEvent(self, event):
         with QPainter(self) as p:
@@ -437,11 +594,18 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
             draw_sidebar_text(p, QRectF(self.TEXT_LEFT, area.top(), width, area.height()),
                               elide(self.text(), name_font, width))
             if self._shows_actions():
-                self._paint_action(p, "new", "plus", self.NEW_GLYPH,
-                                   "ink" if self._action_hover == "new" else "ink_soft")
+                if self.property("newAction"):
+                    new_hover = self._action_hover == "new"
+                    new_pressed = self._action_armed == "new" and new_hover
+                    self._paint_action(p, "new", "plus", self.NEW_GLYPH,
+                                       "ink" if (new_hover or new_pressed) else "ink_soft",
+                                       hovered=new_hover, pressed=new_pressed)
                 if self.property("menuAction"):
+                    more_hover = self._action_hover == "more"
+                    more_pressed = self._action_armed == "more" and more_hover
                     self._paint_action(p, "more", "more", self.MORE_GLYPH,
-                                       "ink" if self._action_hover == "more" else "muted")
+                                       "ink" if (more_hover or more_pressed) else "muted",
+                                       hovered=more_hover, pressed=more_pressed)
 
 
 class SidebarMoreButton(KeyboardFocusMixin, QPushButton):
@@ -681,7 +845,7 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
 class WorkspaceRow(QPushButton):
     """空间菜单的一行：文件夹图标 + 名称 +（当前空间）勾选。"""
 
-    HEIGHT = 30
+    HEIGHT = 26
 
     def __init__(self, popup, title, *, checked=False, add=False):
         super().__init__(title, popup)
@@ -692,37 +856,70 @@ class WorkspaceRow(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self._hovered = False
+
+    def _set_hovered(self, hovered: bool):
+        want = bool(hovered) and self.isEnabled()
+        if self._hovered != want:
+            self._hovered = want
+            self.update()
+
+    def enterEvent(self, event):
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._set_hovered(True)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hovered(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._set_hovered(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self._set_hovered(False)
+        return super().event(event)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
-            if self.underMouse() or self.hasFocus():
+            if self._hovered or self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(area, 15, 15)
-            left = 11
+                painter.drawRoundedRect(area, 7, 7)
+            left = 9
             if self.add:
                 painter.setPen(theme.token_color("muted"))
-                painter.setFont(ui_font(17, 500))
-                draw_text_centred(painter, QRectF(left, 0, 20, self.height()), "+",
+                painter.setFont(ui_font(15, 500))
+                draw_text_centred(painter, QRectF(left, 0, 16, self.height()), "+",
                                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-                left += 24
+                left += 21
             else:
-                glyph("folder_menu", theme.token("ink_soft"), self.devicePixelRatioF(), 18).paint(
-                    painter, left, (self.height() - 18) // 2, 18, 18)
-                left += 24
-            font = ui_font(14, 400)
+                glyph("folder_menu", theme.token("ink_soft"), self.devicePixelRatioF(), 15).paint(
+                    painter, left, (self.height() - 15) // 2, 15, 15)
+                left += 21
+            font = ui_font(13, 400)
             painter.setFont(font)
             painter.setPen(theme.token_color("ink"))
-            draw_text_centred(painter, QRectF(left, 0, self.width()-left-30, self.height()),
-                              elide(self.text(), font, max(1, self.width()-left-30)))
+            draw_text_centred(painter, QRectF(left, 0, self.width()-left-26, self.height()),
+                              elide(self.text(), font, max(1, self.width()-left-26)))
             if self.checked:
                 pen = QPen(theme.token_color("ink_soft"), 1.5)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                 painter.setPen(pen)
-                x, y = self.width()-19, self.height()/2
+                x, y = self.width()-16, self.height()/2
                 painter.drawLine(QPointF(x-4, y), QPointF(x-1, y+3))
                 painter.drawLine(QPointF(x-1, y+3), QPointF(x+5, y-4))
 
@@ -737,7 +934,7 @@ class WorkspaceRow(QPushButton):
 class WorkspacePopup(WhitePopup):
     """带即时搜索的项目菜单，当前项目只用右侧勾选表示。"""
 
-    corner_radius = 14
+    corner_radius = 12
     MAX_VISIBLE_ROWS = 8
 
     def __init__(self, picker, entries, current, on_choose, on_add):
@@ -746,24 +943,24 @@ class WorkspacePopup(WhitePopup):
         self.on_choose = on_choose
         self.on_add = on_add
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+5, POPUP_MARGIN+5, POPUP_MARGIN+5, POPUP_MARGIN+5)
+        layout.setContentsMargins(POPUP_MARGIN+4, POPUP_MARGIN+4, POPUP_MARGIN+4, POPUP_MARGIN+4)
         layout.setSpacing(0)
         self.search = QLineEdit(self)
         self.search.setObjectName("workspaceSearch")
         self.search.setPlaceholderText("搜索项目")
         self.search.setAccessibleName("搜索项目")
-        set_ui_height(self.search, 30)
-        self.search.addAction(glyph("search", theme.token("muted"), self.devicePixelRatioF(), 16),
+        set_ui_height(self.search, 26)
+        self.search.addAction(glyph("search", theme.token("muted"), self.devicePixelRatioF(), 14),
                               QLineEdit.ActionPosition.LeadingPosition)
         theme.style_widget(self.search, """
                 QLineEdit { background:transparent; color:@ink; border:none;
-                border-radius:0; padding:0 8px; font-size:14px; font-weight:400; }
+                border-radius:0; padding:0 6px; font-size:13px; font-weight:400; }
         """)
         self.search.installEventFilter(self)
         self.search.returnPressed.connect(self.choose_first_match)
         layout.addWidget(self.search)
         self._add_rule(layout)
-        layout.addSpacing(4)
+        layout.addSpacing(2)
 
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
@@ -784,23 +981,23 @@ class WorkspacePopup(WhitePopup):
             self.project_rows.append(row)
         self.empty = QLabel("未找到项目", self.list_widget)
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        set_ui_height(self.empty, 40)
-        theme.style_widget(self.empty, "color:@muted; background:transparent;")
+        set_ui_height(self.empty, 34)
+        theme.style_widget(self.empty, "color:@muted; font-size:12px; background:transparent;")
         self.list_layout.addWidget(self.empty)
-        layout.addSpacing(4)
+        layout.addSpacing(2)
         self._add_rule(layout)
-        layout.addSpacing(4)
+        layout.addSpacing(2)
         add = WorkspaceRow(self, "添加空间…", add=True)
         add.clicked.connect(self.add_space)
         layout.addWidget(add)
         self.rows.append(add)
-        self.setFixedWidth(ui_px(260))
+        self.setFixedWidth(ui_px(216))
         self.search.textChanged.connect(self.filter_projects)
         self.filter_projects("")
 
     def _add_rule(self, layout):
         inset = QHBoxLayout()
-        inset.setContentsMargins(9, 3, 9, 3)
+        inset.setContentsMargins(7, 2, 7, 2)
         rule = QFrame(self)
         rule.setFixedHeight(1)
         theme.style_widget(rule, "background:@border; border:none;")
@@ -815,7 +1012,7 @@ class WorkspacePopup(WhitePopup):
             row.setVisible(matches)
             visible += matches
         self.empty.setVisible(visible == 0)
-        self.scroll.setFixedHeight(min(visible, self.MAX_VISIBLE_ROWS) * ui_px(WorkspaceRow.HEIGHT) if visible else ui_px(40))
+        self.scroll.setFixedHeight(min(visible, self.MAX_VISIBLE_ROWS) * ui_px(WorkspaceRow.HEIGHT) if visible else ui_px(34))
         self.list_layout.invalidate()
         self.layout().invalidate()
         self.adjustSize()
@@ -857,7 +1054,10 @@ class WorkspacePopup(WhitePopup):
             self.picker.setFocus()
             return
         if event.key() in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
-            rows = [row for row in self.rows if not row.isHidden()]
+            project_rows = [row for row in self.project_rows if not row.isHidden()]
+            rows = project_rows or [row for row in self.rows if not row.isHidden()]
+            if not rows:
+                return
             current = next((index for index, row in enumerate(rows) if row.hasFocus()),
                            -1 if event.key() == Qt.Key.Key_Down else 0)
             target = (0 if event.key() == Qt.Key.Key_Home else len(rows)-1
@@ -1167,12 +1367,15 @@ class HeadingRow(QWidget):
     def __init__(self):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self._revealed = False
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
         set_ui_height(self, 26)
 
     def reveal(self, shown):
+        self._revealed = bool(shown)
         for index in range(self.layout().count()):
             widget = self.layout().itemAt(index).widget()
             if widget is not None and widget.property("hoverReveal"):
@@ -1182,9 +1385,29 @@ class HeadingRow(QWidget):
         self.reveal(True)
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if not self._revealed and self.rect().contains(event.position().toPoint()):
+            self.reveal(True)
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         self.reveal(False)
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        if self._revealed:
+            self.reveal(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._revealed:
+                self.reveal(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._revealed:
+                self.reveal(False)
+        return super().event(event)
 
 
 def build_navigation(n):
@@ -1198,8 +1421,12 @@ def build_navigation(n):
     side.setSpacing(0)
     header = QWidget()
     header_layout = QVBoxLayout(header)
-    header_layout.setContentsMargins(12, 0, 8, 0)
-    header_layout.setSpacing(4)
+    # 左侧留 7 + 胶囊 `sidebar_row_area` 水平内缩 1 = 8px（150% 缩放下 12 物理像素），
+    # 与底部设置按钮左缘及参考图间距对齐；与下方 `sections` 保持完全一致。
+    header_layout.setContentsMargins(7, 0, 8, 0)
+    # 紧凑档 `NavigationButton` 内部已由 `sidebar_row_area` 上下各内缩 `SIDEBAR_ROW_GAP`(1px)，
+    # 布局再给 2px，相邻胶囊实际视觉缝隙 = 1 + 2 + 1 = 4px（150% 缩放下 6 物理像素，对齐参考图）。
+    header_layout.setSpacing(2)
     from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
     n.sidebar_header = QWidget()
     n.sidebar_header.setObjectName('sidebarHeader')
@@ -1210,6 +1437,7 @@ def build_navigation(n):
     brand.addWidget(QLabel("CodePulse", objectName="brand"))
     brand.addStretch()
     header_layout.addWidget(n.sidebar_header)
+    header_layout.addSpacing(2)
     w.new_button.deleteLater()
     w.new_button = NavigationButton("新任务", "plus", elevated=True, compact=True)
     w.new_button.clicked.connect(n.new_chat)
@@ -1249,10 +1477,9 @@ def build_navigation(n):
     navigation_content = NavigationViewport()
     navigation_content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
     sections = QVBoxLayout(navigation_content)
-    # 左缘只留 1：参考图里选中胶囊几乎贴到侧栏左边（离窗口边 0~2 物理像素），
-    # 而内容（图标/文字）是往里缩 12 的。所以「宽出一圈」靠胶囊自己撑出去，
-    # 不是把整列往右挪——挪了内容就比参考图右 16px。
-    sections.setContentsMargins(12, 0, 8, 0)
+    # 与 `header_layout` 共用同一左右边距（7 + 胶囊内缩 1 = 8px），保证空间/最近
+    # 列表胶囊与顶部「新任务」及底部设置按钮左缘完全对齐。
+    sections.setContentsMargins(7, 0, 8, 0)
     # 分区内部（标题→它下面那一列）贴得很紧，参考图里「空间 (2)」的下一行
     # 空间行只隔一条行距；区块之间才留呼吸位，靠下面补的 addSpacing 撑开。
     sections.setSpacing(2)
@@ -1315,6 +1542,7 @@ def build_navigation(n):
     # 标题可点按折叠/展开（⌄/›），状态记进设置，重开应用保持。
     w.recent_heading = SectionHeading()
     w.recent_heading.setObjectName("recentHeading")
+    w.recent_heading.setText("最近")
     w.recent_heading.setChecked(w._settings.value("navigation/recentExpanded", True, type=bool))
     w.recent_heading.setAccessibleName("最近会话")
     theme.style_widget(w.recent_heading,
@@ -1322,7 +1550,6 @@ def build_navigation(n):
         ' font-size:11px; font-weight:500; letter-spacing:.3px; }'
         'QPushButton:hover { color:@ink; }')
     w.recent_heading.toggled.connect(w._toggle_recent_section)
-    w.recent_heading.hide()
     recent_row = HeadingRow()
     w.recent_heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     recent_row.layout().addWidget(w.recent_heading, 1)
@@ -1356,6 +1583,11 @@ def build_navigation(n):
     n.bind_listing(w.recent_box)
     sections.addWidget(w.recent_box)
     w.recent_reveal = HeightDisclosure(w.recent_box, fit_height=True)
+    w.recent_empty = QLabel("还没有最近会话", objectName="navigationEmpty")
+    w.recent_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    w.recent_empty.setWordWrap(True)
+    w.recent_empty.setVisible(w.recent_heading.isChecked())
+    sections.addWidget(w.recent_empty)
     # ── 「查看更多 / 收起」行 ─────────────────────────────────
     # 最近区超出 SidebarNavigation.RECENT_VISIBLE 条时，余下的收进这一行
     # （参考界面同款）。可见性与文案由 `sync_recent_more_row` 统一刷：
@@ -1366,43 +1598,24 @@ def build_navigation(n):
     w.recent_more.clicked.connect(n.toggle_recent_show_all)
     sections.addWidget(w.recent_more)
     sections.addStretch()
-    # ── 账号入口与设置按钮 ────────────────────────────────────
-    # 侧栏底部同一行左侧是账号胶囊（圆形头像 + 昵称/未登录），点击直接跳转到
-    # 设置中的「个人资料」页；最右侧放置齿轮设置按钮；Ctrl+, 与文件菜单入口照旧。
-    from codepulse.desktop.settings import desktop_profile_page as profile_page
-    from codepulse.desktop.shell.desktop_account import (
-        AccountChip, AccountFooter, SettingsButton,
-    )
-    account_chip = AccountChip(w.current_account())
-    account_chip.setObjectName('accountChip')
-    account_chip.clicked.connect(
-        lambda _checked=False: w.open_settings(profile_page.NAME))
-    n.account_chip = account_chip
-
+    # ── 侧栏底部设置入口 ──────────────────────────────────────
+    # 侧栏底部保持与列表同色的悬浮底栏，放置原生整行「设置」按钮；Ctrl+, 快捷键照旧。
     settings_button = SettingsButton()
     settings_button.clicked.connect(lambda _checked=False: w.open_settings())
     n.settings_destination = settings_button
-    # ── 悬浮账号栏 ────────────────────────────────────────────
-    # 参考界面（用户截图）把底部账号区做成浮在列表上的一层：列表行从栏的背后
-    # 穿过。2026-11-03 用户先定稿「把分层统一颜色」（渐变投影带在 150% 缩放下
-    # 横穿栏的中部、把颜色劈成两半），再按参考截图把表面从抬高一档的 `sheet`
-    # 换成与列表同色的 `sidebar`（AccountFooter 自绘），账号区与列表连成一块。
-    # 锚定交给 NavigationSidebar.resizeEvent。
+    w.settings_nav_button = settings_button
+    # ── 悬浮底栏 ──────────────────────────────────────────────
+    # 底栏浮在列表底缘，使用与列表同色的 `sidebar`（AccountFooter 自绘），列表底端靠
+    # 滚动视口渐隐带平滑融入，不画硬分隔线。锚定交给 NavigationSidebar.resizeEvent。
     footer = AccountFooter()
     footer_layout = QVBoxLayout(footer)
-    # 整栏一块平色，边距归零：胶囊上下的留白全部由 chip_row 的 FOOTER_PAD
-    # 给出，两边相等（2026-11-02 用户报过「底色上下留白不一样」）。
     footer_layout.setContentsMargins(0, 0, 0, 0)
     footer_layout.setSpacing(0)
     chip_row = QWidget()
     chip_layout = QHBoxLayout(chip_row)
-    # 胶囊上下留白用同一个 FOOTER_PAD：一边 6 一边 8 的话，150% 缩放下
-    # 能看出胶囊往上贴、往下坠。底色向左右扩展，头像和文字的留白由
-    # 胶囊内部控制。
     chip_layout.setContentsMargins(8, FOOTER_PAD, 8, FOOTER_PAD)
-    chip_layout.setSpacing(4)
-    chip_layout.addWidget(account_chip, 1)
-    chip_layout.addWidget(settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
+    chip_layout.setSpacing(0)
+    chip_layout.addWidget(settings_button, 1)
     footer_layout.addWidget(chip_row)
     footer.setParent(w.navigation_sidebar)
     footer.raise_()
@@ -1420,7 +1633,7 @@ def build_navigation(n):
     topbar = w.topbar.layout()
     topbar.insertWidget(topbar.indexOf(w.destination_title) + 1, w.theme_toggle)
 
-    QShortcut(QKeySequence("Ctrl+\\"), w, activated=w._toggle_sidebar)
+    w.shortcut_toggle_sidebar = QShortcut(QKeySequence("Ctrl+\\"), w, activated=w._toggle_sidebar)
     # 上次的开合状态由窗口自己恢复：没有记录时默认展开，且顺手把工具栏
     # 按钮的勾选态对齐（以前这里只 hide()，没记录时控件停在构造期的隐藏
     # 态，按钮图标会和真实状态相反）。

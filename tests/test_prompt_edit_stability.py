@@ -282,3 +282,59 @@ def test_ime_cursor_rectangle_tracks_editor_instead_of_window_origin(window, qap
     assert abs(preedit_rect.left() - preedit_expected.x()) <= 1.0
     assert abs(preedit_rect.top() - preedit_expected.y()) <= 1.0
     assert preedit_rect.left() > cursor_rect.left()
+
+
+def test_caret_stays_locked_to_native_blink_after_double_click_and_keys(editor):
+    """单击、双击或按键不能让自绘光标与 Qt 原生光标错相（否则灭半拍会露出 1px 原生细线）。"""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QGuiApplication, QMouseEvent
+
+    _, box = editor
+    box.setPlaceholderText("有什么我可以帮你的吗？")
+    box.setFocus()
+    settle()
+
+    vp = box.viewport()
+    pos = QPointF(vp.width() / 2.0, vp.height() / 2.0)
+
+    def send_double_click():
+        gpos = vp.mapToGlobal(pos)
+        for etype, buttons in (
+            (QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+            (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+            (QEvent.Type.MouseButtonDblClick, Qt.MouseButton.LeftButton),
+            (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QApplication.sendEvent(
+                vp,
+                QMouseEvent(etype, pos, gpos, Qt.MouseButton.LeftButton, buttons, Qt.KeyboardModifier.NoModifier),
+            )
+        QApplication.processEvents()
+
+    # 亮半拍中途双击并按键：两者仍须严格同相。
+    QTest.qWait(150)
+    send_double_click()
+    QTest.keyClick(box, Qt.Key.Key_Left)
+    QApplication.processEvents()
+
+    hints = QGuiApplication.styleHints()
+    flash_ms = hints.cursorFlashTime() if hints is not None else 0
+    seen_states = set()
+    clicked_during_off = False
+    deadline_steps = max(8, (flash_ms + 300) // 40) if flash_ms > 0 else 4
+    for _ in range(deadline_steps):
+        native_on = box.getPaintContext().cursorPosition >= 0
+        assert box._caret_should_show() is native_on
+        seen_states.add(native_on)
+        if not native_on and not clicked_during_off:
+            # 灭半拍双击也不能把自绘光标单独拨亮。
+            send_double_click()
+            assert box._caret_should_show() is (box.getPaintContext().cursorPosition >= 0)
+            clicked_during_off = True
+        QTest.qWait(40)
+        QApplication.processEvents()
+
+    if flash_ms > 0:
+        assert seen_states == {True, False}
+        assert clicked_during_off
+

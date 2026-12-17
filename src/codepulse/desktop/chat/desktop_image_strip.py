@@ -234,6 +234,7 @@ class ImagePreviewStrip(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 4)
         layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.toggle = ActivityDisclosure(self)
         self.toggle.leading_symbol = 'image'
         self.toggle.setProperty('persistentDisclosure', True)
@@ -259,25 +260,32 @@ class ImagePreviewStrip(QWidget):
     # ── 状态 ──
 
     def _user_toggle(self, checked):
-        self.user_toggled = True
-        self._expanded = checked
-        self.grid.setVisible(checked)
-        self._sync_thumbs()
-        self.changed.emit()
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self, anchor=self.toggle, expanding=bool(checked)):
+            self.user_toggled = True
+            self._expanded = checked
+            self.grid.setVisible(checked)
+            self._sync_thumbs()
+            self.changed.emit()
 
     def set_expanded(self, expanded, *, from_user=False):
         """展开/收起；流式采集用（不记作用户选择）。"""
         if from_user:
             self.user_toggled = True
         expanded = bool(expanded)
-        if not expanded:
-            self._show_all = False
-        self._expanded = expanded
-        # 程序化切换不得触发 toggled → _user_toggle，否则会被误记成用户选择。
-        with QSignalBlocker(self.toggle):
-            self.toggle.setChecked(expanded)
-        self.grid.setVisible(expanded)
-        self._sync_thumbs()
+        should_batch = self.isVisible() and expanded != self._expanded
+        from contextlib import nullcontext
+        from codepulse.desktop.theme import desktop_ui as ui
+        ctx = ui.disclosure_batch(self, anchor=self.toggle, expanding=expanded) if should_batch else nullcontext()
+        with ctx:
+            if not expanded:
+                self._show_all = False
+            self._expanded = expanded
+            # 程序化切换不得触发 toggled → _user_toggle，否则会被误记成用户选择。
+            with QSignalBlocker(self.toggle):
+                self.toggle.setChecked(expanded)
+            self.grid.setVisible(expanded)
+            self._sync_thumbs()
 
     def set_streaming(self, active):
         """回合收尾（active=False）自动折叠，除非用户手动切换过。"""

@@ -2,12 +2,14 @@
 from unittest.mock import Mock
 
 import pytest
+
+pytest.importorskip("codepulse_transparent_theme")
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.desktop.desktop_glass import BACKGROUND_FADE_MS, SilverDesktopApp
-from codepulse.desktop.theme.desktop_wallpaper_motion import LOOP_START_MS, WallpaperMotion
+from codepulse_transparent_theme.motion import LOOP_START_MS, WallpaperMotion
 from test_wallpaper_motion import wait_until
 
 

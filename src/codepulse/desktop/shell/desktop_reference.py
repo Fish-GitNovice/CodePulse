@@ -48,7 +48,16 @@ class ReferenceChrome:
             w.conversation_header.setVisible(not show_dest)
         if w.destination_title.isHidden() == show_dest:
             w.destination_title.setVisible(show_dest)
-        dest_text = ("插件 / 透明主题" if plugin_config else
+        plugin_title = ""
+        if plugin_config:
+            plugin_title = getattr(w._settings_dialog, "_plugin_title", "") or ""
+            if not plugin_title:
+                from codepulse.desktop.plugins.registry import get_plugin
+
+                plugin_obj = get_plugin(getattr(w._settings_dialog, "_plugin_id", ""))
+                plugin_title = getattr(plugin_obj, "title", "") if plugin_obj is not None else ""
+        dest_text = (f"插件 / {plugin_title}" if plugin_config and plugin_title else
+                     "插件" if plugin_config else
                      "设置" if embedded_settings else
                      "定时任务" if automation else "插件")
         if w.destination_title.text() != dest_text:

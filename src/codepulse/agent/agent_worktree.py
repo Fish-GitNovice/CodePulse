@@ -65,6 +65,8 @@ async def run_in_worktree(
             final_text = await sub_agent.run_to_completion(conversation, task_text, events)
     except BaseException as exc:  # noqa: BLE001 - 包括取消：都要先清理再向上抛
         failure = exc
+    if getattr(sub_agent, "_owns_execution_journal", False) and sub_agent.execution_journal is not None:
+        sub_agent.execution_journal.close()
     report = await manager.auto_cleanup(name)
     if report.kept:
         final_text = f"{final_text}\n[Worktree 保留在 {report.path}，分支 {report.branch}]".strip()

@@ -1056,3 +1056,51 @@ def test_white_popup_clamps_to_screen_when_positioned_outside(qapp, popup_owner)
     assert area.contains(popup.frameGeometry())
     popup.close()
 
+
+def test_compact_session_popup_has_snug_refined_proportions(qapp, popup_owner):
+    """侧栏紧凑右键菜单保持紧凑圆角、统一行高，且置顶/取消置顶状态宽度一致不二次放大。"""
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    previous_size = round(typography.BODY_SIZE * typography.ui_scale())
+    try:
+        typography.set_ui_font_size(16)
+        pin_menu = GlassSessionPopup(
+            popup_owner,
+            [
+                {"title": "置顶", "icon_name": "pin", "callback": lambda: None},
+                {"title": "重命名", "icon_name": "rename", "callback": lambda: None},
+                {"title": "导出", "icon_name": "export", "callback": lambda: None},
+                (None, None),
+                {"title": "删除", "icon_name": "trash", "callback": lambda: None, "danger": True},
+            ],
+            width=None,
+            compact=True,
+        )
+        unpin_menu = GlassSessionPopup(
+            popup_owner,
+            [
+                {"title": "取消置顶", "icon_name": "unpin", "callback": lambda: None},
+                {"title": "重命名", "icon_name": "rename", "callback": lambda: None},
+                {"title": "导出", "icon_name": "export", "callback": lambda: None},
+                (None, None),
+                {"title": "删除", "icon_name": "trash", "callback": lambda: None, "danger": True},
+            ],
+            width=None,
+            compact=True,
+        )
+        try:
+            assert pin_menu.corner_radius == 12
+            assert pin_menu.width() == unpin_menu.width()
+            card_w = pin_menu.width() - 2 * POPUP_MARGIN
+            card_h = pin_menu.height() - 2 * POPUP_MARGIN
+            assert card_w == typography.ui_px(116)
+            assert card_h < typography.ui_px(130)
+            assert all(row.height() == typography.ui_px(GlassSessionPopup.COMPACT_ROW_HEIGHT) for row in pin_menu.rows)
+            assert all(row.font().pixelSize() == typography.ui_px(13) for row in pin_menu.rows)
+        finally:
+            pin_menu.close()
+            unpin_menu.close()
+    finally:
+        typography.set_ui_font_size(previous_size)
+
+

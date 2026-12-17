@@ -22,6 +22,8 @@ SKILL_TIMEOUT = 30.0
 
 
 class SkillTool:
+    timeout = SKILL_TIMEOUT + 5.0
+
     def __init__(self, spec: ToolSpec) -> None:
         self.spec = spec
         self.name = spec.name

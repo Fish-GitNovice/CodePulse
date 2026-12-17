@@ -143,7 +143,6 @@ def test_open_file_preview_follows_the_real_window_theme_and_narrow_layout(windo
     row.append('读取完成。')
     row.activity.finish(elapsed_seconds=3)
     row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
     record = row.activity.records['read']
     record.toggle.click()
     card = record._card

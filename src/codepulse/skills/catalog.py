@@ -129,12 +129,19 @@ class Catalog:
         return issues
 
 
-def scan_skills(work_dir: str | Path, *, user_dir: Path | None = None) -> list[Skill]:
-    """按内置 → 用户级 → 项目级顺序扫描；单个目录解析失败跳过不阻断。"""
+def scan_skills(work_dir: str | Path, *, user_dir: Path | None = None,
+                include_plugins: bool | None = None) -> list[Skill]:
+    """按内置 → 已启用插件 → 用户级 → 项目级顺序扫描；单个目录解析失败跳过不阻断。"""
     skills: list[Skill] = []
     seen: dict[str, int] = {}
+    _load_dir_into(skills, seen, BUILTIN_DIR, SkillSource.BUILTIN)
+    if include_plugins is None:
+        include_plugins = user_dir is None
+    if include_plugins:
+        from codepulse.plugins.store import PluginStore
+        for plugin_skills_dir in PluginStore().enabled_skill_dirs():
+            _load_dir_into(skills, seen, plugin_skills_dir, SkillSource.PLUGIN)
     for root, source in (
-        (BUILTIN_DIR, SkillSource.BUILTIN),
         (user_dir if user_dir is not None else Path.home() / ".codepulse" / "skills", SkillSource.USER),
         (Path(work_dir) / ".codepulse" / "skills", SkillSource.PROJECT),
     ):

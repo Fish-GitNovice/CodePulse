@@ -1,13 +1,15 @@
 """Startup order, native handoff, decoder continuity and failure recovery."""
 import pytest
 
+pytest.importorskip("codepulse_transparent_theme")
+
 from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
-from codepulse.desktop.shell.desktop_boot_animation import EFFECTS_KEY, STYLE_KEY, create_boot_splash
-from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER, WallpaperReveal
-from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
+from codepulse_transparent_theme.boot_animation import EFFECTS_KEY, STYLE_KEY, create_boot_splash
+from codepulse_transparent_theme.reveal import REVEAL_POSTER, WallpaperReveal
+from codepulse_transparent_theme.startup_process import IndependentWallpaperReveal
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +71,7 @@ def test_decoder_failure_releases_overlay(app):
 
 
 def test_stalled_decoder_releases_overlay(app, monkeypatch):
-    import codepulse.desktop.theme.desktop_wallpaper_reveal as module
+    import codepulse_transparent_theme.reveal as module
 
     splash = WallpaperReveal()
     monkeypatch.setattr(module, "WATCHDOG_MS", 0)
@@ -173,7 +175,7 @@ def test_line_art_grows_from_empty_strokes_instead_of_fading_the_whole_image(app
 
 
 def test_interface_waits_for_color_then_fades_between_video_frames(app):
-    from codepulse.desktop.theme.desktop_wallpaper_reveal import FADE_START_MS, FADE_DURATION_MS
+    from codepulse_transparent_theme.reveal import FADE_START_MS, FADE_DURATION_MS
 
     class Clock:
         valid = False
@@ -214,7 +216,7 @@ def test_interface_waits_for_color_then_fades_between_video_frames(app):
 
 def test_reveal_rejects_color_erase_and_stale_seek_frames(app):
     from types import SimpleNamespace
-    from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_START_MS
+    from codepulse_transparent_theme.reveal import REVEAL_START_MS
 
     splash = WallpaperReveal()
     image = QImage(24, 16, QImage.Format.Format_RGB32)
@@ -239,7 +241,7 @@ def test_reveal_rejects_color_erase_and_stale_seek_frames(app):
 
 def test_build_waits_for_color_and_native_guard_survives_construction(app):
     from PySide6.QtTest import QTest
-    from codepulse.desktop.theme.desktop_wallpaper_reveal import FADE_START_MS
+    from codepulse_transparent_theme.reveal import FADE_START_MS
 
     splash = WallpaperReveal()
     window = QWidget()
@@ -306,7 +308,7 @@ def test_missing_video_launches_main_once_even_if_callback_registered_late(app, 
 
 def test_play_first_decoder_is_adopted_without_restart(app):
     from PySide6.QtTest import QTest
-    from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
+    from codepulse_transparent_theme.motion import WallpaperMotion
 
     splash = WallpaperReveal()
     windows = []
@@ -348,7 +350,7 @@ def test_play_first_decoder_is_adopted_without_restart(app):
 def test_reveal_and_live_wallpaper_share_frames_and_continue_without_seek(app, load_hidden):
     from PySide6.QtMultimedia import QMediaPlayer
     from PySide6.QtTest import QTest
-    from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
+    from codepulse_transparent_theme.motion import WallpaperMotion
 
     window = QWidget()
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -398,7 +400,7 @@ def test_reveal_and_live_wallpaper_share_frames_and_continue_without_seek(app, l
 def test_early_reveal_exit_does_not_leave_an_intro_or_running_hidden_player(app, action):
     from PySide6.QtMultimedia import QMediaPlayer
     from PySide6.QtTest import QTest
-    from codepulse.desktop.theme.desktop_wallpaper_motion import LOOP_START_MS, WallpaperMotion
+    from codepulse_transparent_theme.motion import LOOP_START_MS, WallpaperMotion
 
     window = QWidget()
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -437,7 +439,7 @@ def test_continuation_keeps_background_pixels_constant_while_ui_fades(app):
     from PySide6.QtCore import QObject, Signal
     from PySide6.QtGui import QPainter
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
-    from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperContinuation
+    from codepulse_transparent_theme.reveal import WallpaperContinuation
 
     class Background(QWidget):
         def paintEvent(self, event):

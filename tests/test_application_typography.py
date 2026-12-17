@@ -33,13 +33,12 @@ def test_size_changes_sidebar_settings_and_chat_together(window, size):
     assert message.body.font().pixelSize() == size
     assert message.footer_slot.height() >= message.time_label.fontMetrics().height()
     assert all(fmt.font().pixelSize() == size for _, fmt in text_fragments(message.body))
+    window._apply_settings(replace(window.preferences, chat_font_size=size), changed_fields={"chat_font_size"})
     window._open_settings_now()
     QApplication.processEvents()
     page = window._settings_dialog
-    # All native settings labels follow the same scale, including those built later.
-    labels = [label for label in page.findChildren(QLabel) if label.text() == "字号大小"]
-    assert labels
-    assert labels[0].font().pixelSize() >= size
+    assert page.web_bridge.build_initial_state()["fontSize"] == size
+    page.reject()
 
 
 def test_repeated_changes_do_not_accumulate_and_new_popups_match(window):
@@ -194,7 +193,7 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
         permission = PermissionPopup(window.permission_menu)
         permission.show()
         qapp.processEvents()
-        assert permission.description.font().pixelSize() == typography.ui_px(13)
+        assert permission.description.font().pixelSize() == typography.ui_px(12)
         assert permission.height() >= permission.layout().totalHeightForWidth(permission.width())
         permission.close()
 
@@ -205,8 +204,8 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
         popup.show()
         qapp.processEvents()
         label = popup._summary
-        assert label.font().pixelSize() == typography.ui_px(13)
-        assert label.height() == typography.ui_px(26)
+        assert label.font().pixelSize() == typography.ui_px(12)
+        assert label.height() == typography.ui_px(22)
         assert label.height() >= label.fontMetrics().height()
         popup.close()
         combo.deleteLater()
@@ -215,11 +214,11 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
                                    "one", lambda _: None, lambda: None)
         workspace.show()
         qapp.processEvents()
-        assert workspace.search.font().pixelSize() == size
-        assert workspace.search.height() == typography.ui_px(30)
+        assert workspace.search.font().pixelSize() == typography.ui_px(13)
+        assert workspace.search.height() == typography.ui_px(26)
         workspace.filter_projects("没有匹配")
         qapp.processEvents()
-        assert workspace.empty.height() == typography.ui_px(40)
+        assert workspace.empty.height() == typography.ui_px(34)
         assert workspace.scroll.height() >= workspace.empty.height()
         workspace.close()
 
@@ -285,7 +284,7 @@ def test_open_confirmation_reflows_after_all_child_fonts_change(window, qapp):
 def test_inline_approval_uses_current_size_and_reflows_live(window, qapp):
     import asyncio
     from types import SimpleNamespace
-    from codepulse.desktop.chat.desktop_approval import ApprovalCard, REVEAL_MS
+    from codepulse.desktop.chat.desktop_approval import ACTION_HEIGHT, ApprovalCard, DETAILS_SIZE, REVEAL_MS, TITLE_SIZE
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.resize(1440, 1000)
     window.show()
@@ -299,9 +298,9 @@ def test_inline_approval_uses_current_size_and_reflows_live(window, qapp):
     try:
         for size in (18, 13, 16, 14):
             change_size(window, size)
-            assert card.title.font().pixelSize() == typography.ui_px(16)
-            assert card.details.font().pixelSize() == typography.ui_px(13)
-            assert card.allow_button.height() == typography.ui_px(36)
+            assert card.title.font().pixelSize() == typography.ui_px(TITLE_SIZE)
+            assert card.details.font().pixelSize() == typography.ui_px(DETAILS_SIZE)
+            assert card.allow_button.height() == typography.ui_px(ACTION_HEIGHT)
             assert card.body.height() >= card.body.layout().minimumSize().height()
     finally:
         card.dispose(cancel=True)
@@ -419,27 +418,24 @@ def test_committed_size_restores_full_interface_on_reopen(window, qapp):
 
 
 def test_font_size_setting_keeps_its_proportions_and_short_description(window, qapp):
-    from codepulse.desktop.settings.desktop_settings_widgets import FONT_SIZE_CHOICES, FontSizeChoice, SettingRow
+    import json
+    from codepulse.desktop.settings.desktop_settings_widgets import FONT_SIZE_CHOICES
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.resize(1440, 1000)
     window.show()
     window._open_settings_now()
     qapp.processEvents()
     page = window._settings_dialog
-    control = page.findChild(FontSizeChoice, "appearance_chat_font_size")
-    row = next(row for row in page.findChildren(SettingRow) if row.control is control)
-    description = row.findChild(QLabel, "settingDescription")
-    assert description.text() == "统一调整界面字号"
-    assert [control.itemData(index) for index in range(control.count())] == list(FONT_SIZE_CHOICES)
+    bridge = page.web_bridge
     for size in (*FONT_SIZE_CHOICES, 14):
-        control.setValue(size)
+        ack = json.loads(bridge.savePreferencesWithAck(json.dumps({"fontSize": size})))
+        assert ack["ok"] is True
         qapp.processEvents()
         assert window.preferences.chat_font_size == size
         assert window.input.font().pixelSize() == size
         assert window.findChild(QLabel, "brand").font().pixelSize() == typography.ui_px(15)
-        assert control.width() == typography.ui_px(126)
-        assert control.height() == typography.ui_px(36)
-        assert description.fontMetrics().horizontalAdvance(description.text()) <= description.width()
+        assert bridge.build_initial_state()["fontSize"] == size
+    page.reject()
 
 
 def test_font_size_choice_clamps_out_of_range_legacy_values(window):
@@ -461,7 +457,6 @@ def test_font_size_choice_clamps_out_of_range_legacy_values(window):
 
 def test_deferred_hidden_transcript_and_workspace_sync_typography(window, qapp, monkeypatch):
     from codepulse.desktop.chat import desktop_chat
-    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -487,12 +482,13 @@ def test_deferred_hidden_transcript_and_workspace_sync_typography(window, qapp, 
             sync_calls.append((self, preferences.chat_font_size))
         return original_apply(self, preferences, fields)
 
+    import json
     monkeypatch.setattr(desktop_chat.ChatMessage, "apply_appearance", record)
-    control = window._settings_dialog.findChild(FontSizeChoice, "appearance_chat_font_size")
+    bridge = window._settings_dialog.web_bridge
     # Jump across intermediate sizes while both transcript and file_workspace are hidden.
-    control.setValue(15)
+    bridge.savePreferences(json.dumps({"fontSize": 15}))
     assert len(sync_calls) == 0, "隐藏长对话不应在切换字号那一帧同步全量重排"
-    control.setValue(18)
+    bridge.savePreferences(json.dumps({"fontSize": 18}))
     assert len(sync_calls) == 0, "二次切换仍应把隐藏对话留给切片队列"
 
     window._settings_dialog.reject()

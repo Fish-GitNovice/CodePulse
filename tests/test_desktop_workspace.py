@@ -1414,6 +1414,7 @@ def test_switching_sessions_clears_the_previous_sessions_changes(window):
 
 
 def test_workspace_has_a_visible_separator_from_the_conversation(window):
+    from PySide6.QtCore import QEvent
     from codepulse.desktop.workspace.desktop_workspace import WORKSPACE_RESIZE_GRIP
 
     workspace = window.file_workspace
@@ -1422,17 +1423,27 @@ def test_workspace_has_a_visible_separator_from_the_conversation(window):
     assert workspace.isVisible()
     assert workspace.divider.parentWidget() is workspace
     assert workspace.divider.isVisible()
+    assert workspace.divider.testAttribute(Qt.WidgetAttribute.WA_Hover)
+    assert workspace.divider.hasMouseTracking()
     assert workspace.divider.width() == WORKSPACE_RESIZE_GRIP
     assert workspace.divider.geometry().height() == workspace.height()
     assert workspace.divider.geometry().left() == 0
-    # The mouse target is wider, while the visible separator stays one physical
-    # pixel instead of painting a wide strip between the two surfaces.
-    rendered = workspace.divider.grab().toImage()
-    middle = rendered.height() // 2
-    # 静息那条线取 `border_strong`：`sidebar_border` 在纯白页面上只差 28 个灰阶，
-    # 配上两端渐隐，读起来是"线两头没了"。
-    assert rendered.pixelColor(0, middle) == theme.token_color('border_strong')
-    assert rendered.pixelColor(1, middle) != theme.token_color('border_strong')
+    # 静息态画 1 物理像素淡色分隔线，悬停态提亮、离开后恢复静息亮度，相邻 x=1 保持透明。
+    idle = workspace.divider.grab().toImage()
+    middle = idle.height() // 2
+    assert idle.pixelColor(0, middle).alpha() > 0
+    assert idle.pixelColor(1, middle).alpha() == 0
+    assert idle.pixelColor(0, middle) != idle.pixelColor(1, middle)
+    # 悬停态提亮分隔线，离开后恢复静息态。
+    QApplication.sendEvent(workspace.divider, QEvent(QEvent.Type.HoverEnter))
+    QApplication.processEvents()
+    hovered = workspace.divider.grab().toImage()
+    assert hovered.pixelColor(0, middle) != idle.pixelColor(0, middle)
+    assert hovered.pixelColor(1, middle) == idle.pixelColor(1, middle)
+    QApplication.sendEvent(workspace.divider, QEvent(QEvent.Type.HoverLeave))
+    QApplication.processEvents()
+    after_leave = workspace.divider.grab().toImage()
+    assert after_leave.pixelColor(0, middle) == idle.pixelColor(0, middle)
 
 
 def test_new_workspace_starts_with_a_new_tab_and_changes_stay_reachable(window):
@@ -1668,7 +1679,8 @@ def test_multiple_browser_tabs_keep_pages_titles_and_navigation_separate(window)
     workspace.tabs.setCurrentIndex(first_index)
     assert workspace.pages.currentWidget() is first
     assert workspace.browser_page is first
-    assert Path(first.view.url().toLocalFile()) == first_file
+    assert first.view.url().path().endswith('/first.html')
+    assert first._entry_url.toLocalFile() and Path(first._entry_url.toLocalFile()) == first_file
     # A background title update must only rename its own tab.
     second._title_changed('Updated second browser')
     assert workspace.tabs.tabText(first_index) == 'First browser'
@@ -1676,7 +1688,8 @@ def test_multiple_browser_tabs_keep_pages_titles_and_navigation_separate(window)
     workspace.tabs.tabButton(second_index, QTabBar.ButtonPosition.RightSide).click()
     assert workspace.pages.currentWidget() is first
     assert first.view.title() == 'First browser'
-    assert Path(first.view.url().toLocalFile()) == first_file
+    assert first.view.url().path().endswith('/first.html')
+    assert first._entry_url.toLocalFile() and Path(first._entry_url.toLocalFile()) == first_file
     assert workspace.open_in_browser() != first_index
     assert workspace.browser_page is not first
 

@@ -472,6 +472,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         self._save_task_tail: asyncio.Task | None = None
         # 会话事件链单独记账：退出前要给它们收尾窗口（见 _drain_hook_tasks）。
         self._hook_tasks: set[asyncio.Task] = set()
+        self._bind_hook_subagent_runner()
 
     # ── 界面组装 ──────────────────────────────────────────────
 
@@ -564,6 +565,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
             consumer.add_done_callback(self._background_tasks.discard)
         # SessionStart 在首条用户消息进入对话历史之前派发：这一步注入的 prompt
         # 会落进 reminder 队列，被第一轮请求带上。
+        self._bind_hook_subagent_runner()
         await self._dispatch_hook(HookEvent.SESSION_START)
 
     async def _confirm_modal(self, message: str) -> bool:
@@ -633,6 +635,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         underlying = getattr(self.provider, "provider", self.provider)
         self._base_max_output_tokens = getattr(underlying, "_max_output_tokens", None)
         self._apply_capability_budget()
+        self._bind_hook_subagent_runner()
         self._update_context_meter()
         self._render_capability()
         self._refresh_statusbar()
@@ -1209,6 +1212,9 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
                 # 注意 auto_compact 挂在 SessionRuntime 上，不在 Agent 的
                 # ContextManager 上——App 侧只有 context_runtime。
                 self.context_runtime.auto_compact.succeeded()
+                flush = getattr(self, "_flush_save_tasks", None)
+                if callable(flush):
+                    await flush()
                 # Replay through the same durable resume path, even for an empty checkpoint.
                 self._resume_session(self.context_runtime.session_id)
             self.query_one("#log", Transcript).write(assistant_block(f"⟲ 已回滚到检查点，恢复 {len(changed)} 个文件（{mode}）。"))

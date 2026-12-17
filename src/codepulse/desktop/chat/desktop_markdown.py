@@ -8,6 +8,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QTextEdit
 
 from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP, _standalone_bold, priority_tier
+from codepulse.desktop.chat.desktop_stream import set_prepared_markdown as set_prepared_markdown
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font, workspace_mono_font
@@ -291,7 +292,7 @@ def refresh_markdown_typography(document):
                 marker_fmt.clearProperty(QTextFormat.Property.FontSizeAdjustment)
                 marker_fmt.clearProperty(QTextFormat.Property.FontPointSize)
                 marker_fmt.setFont(marker_font)
-                marker_fmt.setForeground(theme.token_color('muted' if quote_level else typography.INK))
+                marker_fmt.setForeground(theme.token_color('muted') if quote_level else theme.color(typography.INK))
                 cursor.setBlockCharFormat(marker_fmt)
                 if not unordered:
                     style.setLeftMargin(number_gutters[identity])

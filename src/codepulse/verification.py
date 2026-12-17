@@ -204,8 +204,17 @@ class CompletionTracker:
         # Administrative calls do not create a separate business deliverable.
         administrative = {'load_skill', 'ask_user', 'schedule', 'TeamCreate', 'TeamDelete', 'TaskCreate',
                           'TaskUpdate', 'deliver'}
+        hard_probe_failures = {'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable',
+                               'path_outside_project', 'recovery_required', 'local_state_changed'}
         if not result.is_error and (read_only or call.tool_name in administrative):
             self.operations.pop(key, None)
+            if read_only:
+                # A successful read/search/fetch supersedes earlier recoverable
+                # read-only probe misses (e.g. typo path or dead URL retry).
+                for op_key in [k for k, op in self.operations.items()
+                               if op.get('read_only') and op.get('failed')
+                               and op.get('code') not in hard_probe_failures]:
+                    self.operations.pop(op_key, None)
         if (not read_only and call.tool_name not in administrative) or result.is_error:
             try:
                 returned = json.loads(result.content)
@@ -218,7 +227,7 @@ class CompletionTracker:
                     and call.tool_id in getattr(self.ui, 'accepted_run_ids', ())):
                 op_evidence = {'status': 'passed', 'scope': 'ui_test_receipt'}
             self.operations[key] = {'tool': call.tool_name, 'tool_id': call.tool_id, 'target': key[1], 'failed': result.is_error,
-                                    'position': self.position,
+                                    'read_only': bool(read_only), 'position': self.position,
                                     'page_id': returned.get('page_id', call.arguments.get('page_id')),
                                     'code': result.code, 'evidence': op_evidence}
         if call.tool_name in {'verify_task', 'validate_file', 'deliver'}:

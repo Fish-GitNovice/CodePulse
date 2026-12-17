@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 
 from .ability import _pytest, _run_hidden, _write
-from .hardutil import answer_text, evidence, line_int, line_map, line_value, numbers, ran
+from .hardutil import answer_text, evidence, line_int, line_map, line_value
 from .spec import Task
 
 # ══════════════════════════════════════════════════════════════════════

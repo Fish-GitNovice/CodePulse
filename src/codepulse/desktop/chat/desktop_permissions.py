@@ -1,6 +1,6 @@
 """Two desktop permission modes, selected with one full-access switch."""
 from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup
@@ -52,32 +52,32 @@ def legacy_permission_notice(mode) -> str:
 
 
 class PermissionPopup(WhitePopup):
-    corner_radius = 14
+    corner_radius = 12
 
     def __init__(self, selector):
         super().__init__(selector)
         self.selector = selector
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+8, POPUP_MARGIN+8,
-                                  POPUP_MARGIN+8, POPUP_MARGIN+7)
-        layout.setSpacing(8)
+        layout.setContentsMargins(POPUP_MARGIN+6, POPUP_MARGIN+6,
+                                  POPUP_MARGIN+6, POPUP_MARGIN+5)
+        layout.setSpacing(6)
         self.description = QLabel()
         self.description.setTextFormat(Qt.TextFormat.PlainText)
         self.description.setWordWrap(True)
-        self.description.setFont(control_font(13))
-        self.description.setContentsMargins(8, 0, 8, 0)
-        theme.style_widget(self.description, "color:@muted; font-size:13px; background:transparent; border:none;")
+        self.description.setFont(control_font(12))
+        self.description.setContentsMargins(6, 0, 6, 0)
+        theme.style_widget(self.description, "color:@muted; font-size:12px; background:transparent; border:none;")
         layout.addWidget(self.description)
         divider = QFrame()
         divider.setFixedHeight(1)
         theme.style_widget(divider, "background:@border; border:none;")
         layout.addWidget(divider)
         row = QHBoxLayout()
-        row.setContentsMargins(8, 0, 8, 0)
-        row.setSpacing(24)
+        row.setContentsMargins(6, 0, 6, 0)
+        row.setSpacing(16)
         title = QLabel("完全访问")
-        title.setFont(control_font(15))
-        theme.style_widget(title, "color:@ink; background:transparent; border:none;")
+        title.setFont(control_font(13))
+        theme.style_widget(title, "color:@ink; font-size:13px; background:transparent; border:none;")
         row.addWidget(title)
         row.addStretch()
         self.switch = SettingsSwitch()
@@ -86,18 +86,7 @@ class PermissionPopup(WhitePopup):
         self.switch.toggled.connect(self._request_mode)
         row.addWidget(self.switch)
         layout.addLayout(row)
-        self.policy_button = QPushButton("项目权限配置…")
-        theme.style_widget(self.policy_button,
-            "QPushButton { text-align:left; color:@muted; border:none; background:transparent; padding:3px 8px; font-size:12px; }"
-            "QPushButton:hover { color:@ink; }")
-        self.policy_button.clicked.connect(selector.request_policy_review)
-        from codepulse.permission.rule import RuleSet
-        policies = RuleSet(selector.window().project).policies
-        self.policy_button.setVisible(bool(policies))
-        if any(item.pending for item in policies):
-            self.policy_button.setText("项目权限配置 · 待确认")
-        layout.addWidget(self.policy_button)
-        self.setFixedWidth(ui_px(260))
+        self.setFixedWidth(ui_px(244))
         self.sync_mode()
         self._fit_height()
 
@@ -163,7 +152,7 @@ class PermissionSelector(GlassSelector):
         """打开待确认的项目权限配置。
 
         自动入口只在项目存在扩权配置时触发，且每个项目每次运行最多一次：
-        用户取消后仍可用权限弹层里的「项目权限配置…」或 `/permission policies`
+        用户取消后仍可用 `/permission policies` 或设置里的「查看配置」
         再次查看，不会反复弹窗。
         """
         if not self.isEnabled() or getattr(self.window(), "busy", False):

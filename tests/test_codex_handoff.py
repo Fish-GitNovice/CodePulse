@@ -304,7 +304,6 @@ def test_completed_process_is_hidden_and_late_tools_do_not_reopen_it(view):
     row.stream.flush()
     assert row.activity.process_content.isHidden()
     row.activity.summary_toggle.click()
-    row.activity.activities_toggle.click()
     assert row.activity.records['late'].isVisible()
     assert row.activity.records['late'].output == 'kept'
     assert next(iter(row.activity._thought_rows.values())).isVisible()
@@ -339,9 +338,8 @@ def test_tool_narration_is_folded_without_losing_final_answer_or_copy(view, afte
     if after_tool:
         assert row.body.isVisible()
     assert row.copy_text() == answer+('\n\n'+after_tool if after_tool else '')
-    assert row.activity.process_content.isHidden()
+    assert row.activity.process_content.isVisible()
     assert row.activity.sealed_text() == answer
-    row.activity.activities_toggle.click()
     assert row.activity._runs[0]['browser'].isVisible()
 
 
@@ -370,8 +368,7 @@ def test_history_restores_tool_narration_in_collapsed_process(view, after_tool):
         assert row.body.isVisible()
     assert row.activity.sealed_text() == answer
     assert row.copy_text().split() == (answer+' '+after_tool).split()
-    assert row.activity.process_content.isHidden()
-    row.activity.activities_toggle.click()
+    assert row.activity.process_content.isVisible()
     assert row.activity._runs[0]['browser'].isVisible()
 
 

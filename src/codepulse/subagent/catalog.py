@@ -99,7 +99,8 @@ def load_catalog(root: str | Path, *, user_dir: str | Path | None = None,
 
 
 def load_catalog_with_pending(root: str | Path, *, user_dir: str | Path | None = None,
-                              trust_path: str | Path | None = None) -> tuple[Catalog, list[Definition]]:
+                              trust_path: str | Path | None = None,
+                              include_plugins: bool | None = None) -> tuple[Catalog, list[Definition]]:
     """加载并拆分：未确认的项目级角色不进目录，与待确认清单一并返回。
 
     与 `skills/catalog.load_catalog_with_pending` 同构，区别是多一条硬规则：
@@ -112,12 +113,24 @@ def load_catalog_with_pending(root: str | Path, *, user_dir: str | Path | None =
     root_path = Path(root).resolve()
     builtin = builtin_definitions()
     catalog.add_all(builtin, Source.BUILTIN)
+    builtin_names = {definition.name.lower() for definition in builtin}
+
+    if include_plugins is None:
+        include_plugins = user_dir is None
+    if include_plugins:
+        from codepulse.plugins.store import PluginStore
+        for plugin_agents_dir in PluginStore().enabled_agent_dirs():
+            plugin_defs = [
+                d for d in _load_from_dir(plugin_agents_dir, Source.PLUGIN)
+                if d.name.lower() not in builtin_names
+            ]
+            if plugin_defs:
+                catalog.add_all(plugin_defs, Source.PLUGIN)
 
     home = Path(user_dir).expanduser() if user_dir is not None else Path.home()
     catalog.add_all(_load_from_dir(home / AGENTS_DIR, Source.USER), Source.USER)
 
     project_defs = _load_from_dir(root_path / AGENTS_DIR, Source.PROJECT)
-    builtin_names = {definition.name.lower() for definition in builtin}
     trust = agent_trust.load_trust(trust_path)
     project_root = str(root_path)
 

@@ -179,6 +179,7 @@ class _OverviewPill(QPushButton):
         self._compact = False
         self._state = "idle"  # "running" | "done" | "idle"
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         # 显式锁定微胶囊自身字号与字重，与概览行「审查 / 文件 / 终端」保持一致（13px / weight 400），
         # 并防止主窗口/舞台样式表在 Polish 时将其字体覆写为 15px。
         theme.style_widget(
@@ -203,11 +204,35 @@ class _OverviewPill(QPushButton):
         self.update()
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event) -> None:
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event) -> None:
         self._hovered = False
         self._pressed = False
         self.update()
         super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._hovered = False
+        self._pressed = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered or self._pressed:
+                self._hovered = False
+                self._pressed = False
+                self.update()
+        return super().event(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

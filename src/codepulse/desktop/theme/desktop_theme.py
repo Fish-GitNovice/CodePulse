@@ -77,13 +77,12 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'sidebar': '#fafafa',
            'sidebar_veil': '#fafafa',
            'sidebar_hover': '#f1f1f1',
-           'account_card': '#f1f1f1',
-           'account_avatar': '#0fbfa6',
-           'account_avatar_ink': '#ffffff',
            'sidebar_selected': '#ececec',
            # 侧栏会话行的"当前这条"底色：与色样一致的纯中性浅灰 #ececec，压在 #fafafa 外围上层次分明。
            'session_selected': '#ececec',
            'session_selected_border': '#dfdfdf',
+           'sidebar_action_hover': '#dcdcdc',
+           'sidebar_action_pressed': '#d2d2d2',
            'session_title': '#363636',
            'session_meta': '#8e8e8e',
            'sidebar_border': '#e3e3e3',
@@ -190,14 +189,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'sidebar': '#1b1b1c',
           'sidebar_veil': '#1b1b1c',
           'sidebar_hover': '#282828',
-          # 胶囊悬停色压在与列表同色的账号栏（sidebar #1f1f1f）上：底色更暗，
-          # #3e3e40 的灰阶差足够读出「悬停在这条上」。
-          'account_card': '#3e3e40',
-          'account_avatar': '#0fbfa6',
-          'account_avatar_ink': '#ffffff',
           'sidebar_selected': _DARK_SIDEBAR_SELECTION,
           'session_selected': _DARK_SIDEBAR_SELECTION,
           'session_selected_border': '#4c4c4e',
+          'sidebar_action_hover': '#444446',
+          'sidebar_action_pressed': '#4f4f52',
           'session_title': '#dedede',
           'session_meta': '#929292',
           'sidebar_border': '#272727',
@@ -297,110 +293,95 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
 
 _TOKEN_NAME = re.compile(r"@([a-z_]+)")
 
-# The optional animation theme is a presentation layer over the saved light /
-# dark choice. Never mutate DESIGN_TOKENS: switching it off restores that exact
-# palette, including already-created menus and historical message rows.
-_animation_theme = False
-ANIMATION_TOKENS = {
-    LIGHT: {
-        'user_bg': '#cadff5', 'page': '#e5edf7', 'page_veil': '#e5edf7',
-        'canvas': '#e8f0fa', 'canvas_veil': '#e8f0fa', 'canvas_shell': '#e5edf7',
-        'canvas_border': '#9ab6d3', 'sidebar': '#e0e9f5',
-        'sidebar_veil': '#e0e9f5', 'topbar': '#e4edf8', 'window_bar': '#dce7f5',
-        'sheet': '#e6effb', 'sheet_alt': '#dbe8f7', 'field': '#d5e4f5',
-        'wash': '#dce8f7', 'hover': '#cddff1', 'selected': '#bad8ed',
-        'session_selected': '#b5d4e9', 'session_selected_border': '#4c8aa9', 'sidebar_selected': '#b5d4e9',
-        'sidebar_hover': '#cddff1', 'account_card': '#cddff1',
-        'border': '#b3c9e0', 'border_strong': '#9ab6d3', 'divider': '#9ab6d3',
-        'sidebar_border': '#9ab6d3', 'hairline': '#9ab6d3',
-        'line': '#9ab6d3', 'line_strong': '#9ab6d3',
-        'artifact_bg': '#dce8f7', 'artifact_hover': '#cddff1', 'artifact_pressed': '#bad8ed',
-        'artifact_border': '#b3c9e0', 'artifact_border_hover': '#9ab6d3',
-        'artifact_pill_bg': '#e6effb', 'artifact_pill_hover': '#cddff1',
-        'shell_bg': '#dce8f7', 'shell_border': '#b3c9e0', 'shell_ink': '#35516d',
-        'shell_scrollbar': '#9ab6d3', 'scrollbar': '#758ca3', 'scrollbar_hover': '#586f87',
-        'code_bg': '#deebf9', 'code_border': '#a7c0db',
-        'table_bg': '#e1edfa', 'table_header': '#ccdff3',
-        'window_hover': '#cddff1', 'window_menu_hover': '#cddff1',
-        'window_menu_pressed': '#bad8ed', 'accent': '#236e98', 'accent_strong': '#195578',
-        'accent_soft': '#c5e4f3', 'focus': '#4c8aa9',
-        'ink': '#14283f', 'ink_soft': '#3c566f', 'muted': '#586f87',
-        'activity_ink': '#586f87', 'activity_hover': '#14283f', 'faint': '#758ca3',
-        'session_title': '#223b54', 'session_meta': '#607991',
-        'checked': '#236e98', 'checked_ink': '#ffffff',
-        # 动画档的输入卡是浅蓝 #e6effb：选区仍用那支实心蓝，压在浅蓝卡面上照样
-        # 一眼可辨，字随 `text_selection_ink` 翻白。
-        'text_selection': _LIGHT_TEXT_SELECTION,
-        'text_selection_ink': _LIGHT_TEXT_SELECTION_INK,
-        'code_ink': '#1c344f', 'inline_code': '#304b69', 'inline_code_accent': '#236e98',
-    },
-    DARK: {
-        'user_bg': '#294366', 'page': '#080f20', 'page_veil': '#080f20',
-        'canvas': '#0b1428', 'canvas_veil': '#0b1428', 'canvas_shell': '#080f20',
-        'canvas_border': '#476283', 'sidebar': '#0b1223',
-        'sidebar_veil': '#0b1223', 'topbar': '#0e192d', 'window_bar': '#0b1425',
-        'sheet': '#14223a', 'sheet_alt': '#192d49', 'field': '#1b304c',
-        'wash': '#14243c', 'hover': '#223b58', 'selected': '#24495e',
-        'session_selected': '#24495e', 'session_selected_border': '#67afc9', 'sidebar_selected': '#24495e',
-        'sidebar_hover': '#1a3049', 'account_card': '#223b58',
-        'border': '#476283', 'border_strong': '#476283', 'divider': '#526b8e',
-        'sidebar_border': '#526b8e', 'hairline': '#526b8e',
-        'line': '#526b8e', 'line_strong': '#526b8e',
-        'artifact_bg': '#14243c', 'artifact_hover': '#223b58', 'artifact_pressed': '#294a66',
-        'artifact_border': '#476283', 'artifact_border_hover': '#526b8e',
-        'artifact_pill_bg': '#1b304c', 'artifact_pill_hover': '#223b58',
-        'shell_bg': '#101e34', 'shell_border': '#304964', 'shell_ink': '#bbd0e8',
-        'shell_scrollbar': '#476283', 'scrollbar': '#7c94b2', 'scrollbar_hover': '#a1b5cf',
-        'code_bg': '#0d1931', 'code_border': '#385372',
-        'table_bg': '#101e35', 'table_header': '#1c3352',
-        'window_hover': '#223b58', 'window_menu_hover': '#1a3049',
-        'window_menu_pressed': '#24495e', 'accent': '#67c5df', 'accent_strong': '#409dbd',
-        'accent_soft': '#1d4057', 'accent_ink': '#07131f', 'focus': '#67afc9',
-        'ink': '#e7effa', 'ink_soft': '#c2d3e9', 'muted': '#a1b5cf',
-        'activity_ink': '#a1b5cf', 'activity_hover': '#e7effa', 'faint': '#7c94b2',
-        'session_title': '#deebfa', 'session_meta': '#8fa9c6',
-        'checked': '#67c5df', 'checked_ink': '#07131f',
-        # 动画档的输入卡是深蓝 #14223a：选区沿用深色档那支蓝，字翻白。
-        'text_selection': _DARK_TEXT_SELECTION,
-        'text_selection_ink': _DARK_TEXT_SELECTION_INK,
-        'code_ink': '#e0eafa', 'inline_code': '#c9dcf0', 'inline_code_accent': '#8dd9ee',
-    },
-}
+# Optional visual theme presentation layer (palette overlay).
+# Base DESIGN_TOKENS are never mutated: toggling an overlay off restores the
+# exact light/dark palette, including already-created menus and message rows.
 for _mode, _palette in DESIGN_TOKENS.items():
     # QSS-only aliases let old tool cards keep their exact original surface.
     _palette['glass_bg'] = _palette['shell_bg']
     _palette['glass_edge'] = _palette['shell_border']
-    ANIMATION_TOKENS[_mode]['glass_bg'] = ('rgba(16,30,53,100)' if _mode == DARK
-                                         else 'rgba(225,237,250,100)')
-    ANIMATION_TOKENS[_mode]['glass_edge'] = ANIMATION_TOKENS[_mode]['border_strong']
-_ANIMATION_PALETTES = {mode: {**DESIGN_TOKENS[mode], **overlay}
-                       for mode, overlay in ANIMATION_TOKENS.items()}
 
-# Interaction washes should reveal the wallpaper, just like the glass panels.
-# ARGB works in both QColor painters and native QSS/settings palettes. Keep
-# sidebar/session selection independent: its approved solid fill is intentional.
-_ANIMATION_WASH_ALPHA = {
-    'hover': 90, 'composer_hover': 90, 'selected': 120, 'sheet_alt': 95, 'field': 100, 'wash': 90,
-    'accent_soft': 100, 'account_card': 95,
-    'artifact_hover': 90, 'artifact_pressed': 120,
-    'window_hover': 90, 'window_menu_hover': 90, 'window_menu_pressed': 120,
-}
-for _palette in _ANIMATION_PALETTES.values():
-    for _role, _alpha in _ANIMATION_WASH_ALPHA.items():
-        _tint = QColor(_palette[_role])
-        _tint.setAlpha(_alpha)
-        _palette[_role] = _tint.name(QColor.NameFormat.HexArgb)
+_animation_theme = False
+ANIMATION_TOKENS: dict[str, dict[str, str]] = {LIGHT: {}, DARK: {}}
+_ANIMATION_PALETTES: dict[str, dict[str, str]] | None = None
+_OVERLAY_TOKEN_ALPHA: dict[str, int] = {}
+_KNOWN_OVERLAY_PALETTES: list[dict[str, str]] = []
+
+
+def _clear_color_caches() -> None:
+    _token_colors.clear()
+    _paint_colors.clear()
+    _surface_colors.clear()
+
+
+def register_palette_overlay(overlay) -> None:
+    """Register or clear the optional ThemePaletteOverlay supplied by a plugin."""
+    global _ANIMATION_PALETTES, _OVERLAY_TOKEN_ALPHA, _animation_theme
+    _clear_color_caches()
+    if overlay is None:
+        ANIMATION_TOKENS[LIGHT] = {}
+        ANIMATION_TOKENS[DARK] = {}
+        _ANIMATION_PALETTES = None
+        _OVERLAY_TOKEN_ALPHA = {}
+        if _animation_theme:
+            _animation_theme = False
+            _refresh_selection_palette()
+        return
+
+    light_tokens = dict(overlay.light)
+    dark_tokens = dict(overlay.dark)
+    light_tokens.setdefault('glass_bg', overlay.glass_bg_light)
+    dark_tokens.setdefault('glass_bg', overlay.glass_bg_dark)
+    if 'border_strong' in light_tokens:
+        light_tokens.setdefault('glass_edge', light_tokens['border_strong'])
+    if 'border_strong' in dark_tokens:
+        dark_tokens.setdefault('glass_edge', dark_tokens['border_strong'])
+    ANIMATION_TOKENS[LIGHT] = light_tokens
+    ANIMATION_TOKENS[DARK] = dark_tokens
+
+    palettes = {
+        LIGHT: {**DESIGN_TOKENS[LIGHT], **light_tokens},
+        DARK: {**DESIGN_TOKENS[DARK], **dark_tokens},
+    }
+    for _palette in palettes.values():
+        for _role, _alpha in overlay.wash_alpha.items():
+            if _role in _palette:
+                _tint = QColor(_palette[_role])
+                _tint.setAlpha(_alpha)
+                _palette[_role] = _tint.name(QColor.NameFormat.HexArgb)
+    _ANIMATION_PALETTES = palettes
+    _OVERLAY_TOKEN_ALPHA = dict(overlay.token_alpha)
+    for _palette in palettes.values():
+        if _palette not in _KNOWN_OVERLAY_PALETTES:
+            _KNOWN_OVERLAY_PALETTES.append(dict(_palette))
+    if _animation_theme:
+        _refresh_selection_palette()
+
+
+def has_palette_overlay() -> bool:
+    """Return True when a visual theme plugin has registered a palette overlay."""
+    return _ANIMATION_PALETTES is not None
+
+
+def all_palettes() -> tuple[dict[str, str], ...]:
+    """Return base and known overlay palettes (for rich-text color remapping)."""
+    return (*DESIGN_TOKENS.values(), *_KNOWN_OVERLAY_PALETTES)
 
 
 def animation_enabled() -> bool:
-    return _animation_theme
+    return bool(_animation_theme and _ANIMATION_PALETTES is not None)
 
 
 def set_animation_theme(enabled: bool) -> bool:
     """Set the app-wide optional theme, just like the existing base theme."""
     global _animation_theme
-    changed = _animation_theme != bool(enabled)
-    _animation_theme = bool(enabled)
+    requested = bool(enabled)
+    if requested and _ANIMATION_PALETTES is None:
+        from codepulse.desktop.plugins.registry import ensure_discovered
+        ensure_discovered()
+    effective = requested and (_ANIMATION_PALETTES is not None)
+    changed = _animation_theme != effective
+    _animation_theme = effective
     if changed:
         _refresh_selection_palette()
     return changed
@@ -408,7 +389,7 @@ def set_animation_theme(enabled: bool) -> bool:
 
 def tokens() -> dict[str, str]:
     """当前生效档位的语义色板（浅色 / 深色）。"""
-    palettes = _ANIMATION_PALETTES if _animation_theme else DESIGN_TOKENS
+    palettes = _ANIMATION_PALETTES if (_animation_theme and _ANIMATION_PALETTES is not None) else DESIGN_TOKENS
     return palettes[DARK if _dark else LIGHT]
 
 
@@ -424,15 +405,14 @@ _surface_colors: dict[tuple[bool, bool, bool, bool], QColor] = {}
 
 
 def token_color(name: str, fallback: str = "#000000") -> QColor:
-    key = (_animation_theme, _dark, name, fallback)
+    active = animation_enabled()
+    key = (active, _dark, name, fallback)
     cached = _token_colors.get(key)
     if cached is not None:
         return QColor(cached)
     result = QColor(token(name, fallback))
-    if _animation_theme:
-        # Header tint is drawn OVER the table body; a low alpha avoids two
-        # translucent layers accidentally adding up to an opaque header.
-        alpha = {'user_bg': 100, 'table_bg': 100, 'table_header': 55, 'code_bg': 100}.get(name)
+    if active:
+        alpha = _OVERLAY_TOKEN_ALPHA.get(name)
         if alpha is not None:
             result.setAlpha(alpha)
     _token_colors[key] = result
@@ -441,10 +421,11 @@ def token_color(name: str, fallback: str = "#000000") -> QColor:
 
 def animation_surface_color(*, hover=False, pressed=False) -> QColor:
     """The approved table tint, shared by cards, popups and the workbench."""
-    key = (_animation_theme, _dark, bool(hover), bool(pressed))
+    active = animation_enabled()
+    key = (active, _dark, bool(hover), bool(pressed))
     cached = _surface_colors.get(key)
     if cached is None:
-        cached = QColor(token('table_bg'))
+        cached = QColor(token('table_bg', token('sheet')))
         cached.setAlpha(140 if pressed else 120 if hover else 100)
         _surface_colors[key] = cached
     return QColor(cached)
@@ -512,6 +493,27 @@ def paint_sidebar_row_background(painter, rect, *, selected: bool = False):
     painter.drawRoundedRect(rect, 7, 7)
 
 
+def paint_sidebar_action_hover(painter: QPainter, rect, *, pressed: bool = False) -> None:
+    """在侧栏空间行与会话行的行尾操作图标（「+」「⋯」）下绘制纯中性圆形底色。"""
+    frame = QRectF(rect)
+    side = min(frame.width(), frame.height())
+    if side <= 0.0:
+        return
+    center = frame.center()
+    circle = QRectF(center.x() - side / 2.0, center.y() - side / 2.0, side, side)
+    if animation_enabled():
+        fill = (QColor(255, 255, 255, 42 if pressed else 28) if _dark
+                else QColor(0, 0, 0, 30 if pressed else 18))
+    else:
+        fill = token_color("sidebar_action_pressed" if pressed else "sidebar_action_hover")
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(fill)
+    painter.drawEllipse(circle)
+    painter.restore()
+
+
 # 侧栏相邻两行之间的垂直缝隙（逻辑像素）。紧凑档的会话行和空间行都从
 # 「行矩形」里内缩这么多画胶囊，两行的圆角卡之间才留得出一道看得见的缝，
 # 而不是连成一片。参考图里每一行都是各自独立的圆角卡片，行距 34、行高 32，
@@ -571,6 +573,9 @@ def _device_ratio(painter: QPainter | None) -> float:
     if painter is None:
         return 1.0
     try:
+        xform = painter.deviceTransform()
+        if not xform.isRotating() and xform.m11() > 0.1 and xform.m22() > 0.1:
+            return float(max(xform.m11(), xform.m22()))
         return float(painter.device().devicePixelRatioF()) or 1.0
     except RuntimeError:            # 画笔已 end()
         return 1.0
@@ -1575,6 +1580,7 @@ __all__ = [
     "refresh_widgets", "register_surface_refresher", "resolve", "set_theme", "settings_palette",
     "style_widget", "ThemeSlicer",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
-    "ANIMATION_TOKENS", "animation_enabled", "set_animation_theme",
+    "ANIMATION_TOKENS", "all_palettes", "animation_enabled", "has_palette_overlay",
+    "register_palette_overlay", "set_animation_theme",
     "animation_surface_color", "paint_animation_surface",
 ]

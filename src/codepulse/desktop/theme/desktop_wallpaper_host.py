@@ -162,6 +162,15 @@ def paint_background_fade(window, painter: QPainter) -> None:
             painter.restore()
 
 
+_background_shade_hook = None
+
+
+def register_background_shade_hook(hook) -> None:
+    """Register an optional shell/plugin hook that grades cached background bitmaps."""
+    global _background_shade_hook
+    _background_shade_hook = hook
+
+
 def paint_background_image(window, painter: QPainter, *, soft: bool = False) -> None:
     draw_fn = getattr(window, "_draw_clipped_background", None)
     fade_fn = getattr(window, "_paint_background_fade", None)
@@ -195,10 +204,9 @@ def paint_background_image(window, painter: QPainter, *, soft: bool = False) -> 
         # 曝光/压暗烘进缓存图：过去每一块玻璃面每次重绘都各自做一遍
         # Multiply 全幅填充（视频模式下一秒 30 帧 × 十几块面板），两头的
         # 数学完全等价——均匀的乘法与半透明填充和模糊、交叉叠化都可交换。
-        if getattr(window, "_wallpaper_effects_active", False):
-            from codepulse.desktop.theme.desktop_wallpaper_reveal import paint_wallpaper_shade
+        if getattr(window, "_wallpaper_effects_active", False) and _background_shade_hook is not None:
             with QPainter(window._background_scaled) as shade_painter:
-                paint_wallpaper_shade(shade_painter, window._background_scaled.rect())
+                _background_shade_hook(window, shade_painter, window._background_scaled.rect())
         # 软化（磨砂） backdrop：1/4 降采样再放大，比 1/2 的两趟平滑缩放
         # 省一半以上带宽，隔着半透明纱看不出来。
         if getattr(window, "_wallpaper_effects_active", False):

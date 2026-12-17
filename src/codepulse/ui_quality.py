@@ -26,6 +26,15 @@ _FIGURE = re.compile(r'插画|立绘|角色|吉祥物|卡通|矢量绘|剪影|�
                      r'\b(?:character|mascot|illustration|vector\s*art|creature|avatar)\b', re.I)
 _VECTOR_SHAPE = re.compile(r'<(?:path|circle|ellipse|polygon|polyline)\b', re.I)
 _VECTOR_FIGURE_MIN_SHAPES = 12
+_PROSE_REQUEST = re.compile(
+    r'调研报告|研究报告|分析报告|技术报告|读书笔记|文章|论文|大纲|总结|博客|演讲稿|'
+    r'\b(?:report|article|essay|paper|blog|summary|outline|documentation)\b',
+    re.I,
+)
+_CODE_DELIVERY_CUE = re.compile(
+    r'\b(?:html|css|jsx|tsx|react|vue|svelte|three\.?js|webgl|canvas|svg)\b|代码|源码',
+    re.I,
+)
 _ACTION = re.compile(r'写|做|生成|制作|创建|实现|开发|重写|设计|搭建|复刻|还原|仿写|仿制|'
                      r'\b(?:build|create|implement|design|make|rewrite|recreate|clone)\b', re.I)
 # 明确要求“复刻/还原/仿制/照原版”时自动激活参考图查证与联网检索预载。
@@ -221,6 +230,7 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
                 + compact_anchors)
     return ('【交互成品制作与验收】\n'
             '先定视觉方向、坐标层级与核心路径再直接实现，不把可逆设计选择变成问卷；简洁不等于只交演示骨架。'
+            '同一工作目录/空间可能已有其他会话留下的无关成品（尤其是 index.html）；新建独立网页/动画/游戏作品时禁止直接覆盖无关同名文件，须按当前任务主题命名独立文件（如 island-cottage.html）或建独立子目录（如 island-cottage/index.html），仅在用户明确要求修改或替换已有文件时才原地改动。'
             '按需使用 frontend'
             + ('、game-2d' if game else '')
             + ('、graphics' if graphics else '')
@@ -371,7 +381,8 @@ class UIQuality:
         if recreate:
             self.recreate = True
         # 图形类措辞本身就是网页产物：不必等用户说"网页/前端"。
-        if _ACTION.search(text) and (_TARGET.search(text) or graphics):
+        prose_only = bool(_PROSE_REQUEST.search(text)) and not graphics and not _CODE_DELIVERY_CUE.search(text)
+        if not prose_only and _ACTION.search(text) and (_TARGET.search(text) or graphics):
             self.active = True
             self.game = self.game or bool(re.search(r'游戏|飞机大战|\bgame\b', text, re.I))
             # 3D 游戏两套口径都要：玩法节奏与画面质感是两件事。

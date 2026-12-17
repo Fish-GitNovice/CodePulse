@@ -299,7 +299,7 @@ class WorkspaceChangesController:
                 'callback': self.push_commits,
             },
         ]
-        menu = GlassSessionPopup(self._ws, entries, width=204)
+        menu = GlassSessionPopup(self._ws, entries, width=None, compact=True)
         menu.setObjectName('workspaceCommitMenu')
         menu.trigger = self._ws.change_commit_button.dropdown_button
         self._ws.commit_menu_popup = menu
@@ -518,7 +518,7 @@ class WorkspaceChangesController:
                 {'title': '撤销此文件更改…', 'danger': True,
                  'callback': lambda r=row_index: self.discard_selected_change(r)},
             ]
-        menu = GlassSessionPopup(self._ws, entries, width=172, compact=True)
+        menu = GlassSessionPopup(self._ws, entries, width=None, compact=True)
         menu.setObjectName('workspaceChangeContextMenu')
         self._ws.change_context_menu_popup = menu
         anchor = self._ws.change_list.viewport().mapToGlobal(point)
@@ -614,7 +614,7 @@ class WorkspaceChangesController:
             if path.is_file():
                 self._ws.open_file(path)
             else:
-                self._ws.host._set_status('该文件已删除，仍可在变更视图查看原有内容')
+                self._ws.host._set_status('该文件已删除，仍可在变更视图查看原有内容', timeout_ms=3600)
 
     def _attach_text(self, key, content):
         host = self._ws.host
@@ -754,11 +754,13 @@ class WorkspaceChangesController:
             self._ws._change_file_dir.setVisible(show_dir)
 
     def _toggle_active_diff(self):
-        expanded = not self._ws.diff.isVisible()
-        self._ws._active_diff_expanded = expanded
-        self._ws.diff.setVisible(expanded)
-        self._ws._change_collapsed_spacer.setVisible(not expanded)
-        self._ws._change_file_chevron.set_expanded(expanded)
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self._ws.change_detail_body):
+            expanded = not self._ws.diff.isVisible()
+            self._ws._active_diff_expanded = expanded
+            self._ws.diff.setVisible(expanded)
+            self._ws._change_collapsed_spacer.setVisible(not expanded)
+            self._ws._change_file_chevron.set_expanded(expanded)
 
     def _select_change(self, index):
         selected = 0 <= index < len(self._ws.change_rows)

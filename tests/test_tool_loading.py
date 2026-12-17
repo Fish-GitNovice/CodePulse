@@ -326,7 +326,7 @@ def test_discovery_rolls_back_when_expanded_tools_exceed_context_budget(tmp_path
         call(DISCOVERY_NAME, {'names': ['web_fetch']}),
         finish(),
     ])
-    provider.context_window = 30_000
+    provider.context_window = 34_000
     provider._max_output_tokens = 8_000
     agent = Agent(
         provider, registry, tool_loading='adaptive',

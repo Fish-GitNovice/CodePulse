@@ -17,10 +17,10 @@ WINDOW_BAR_HEIGHT = 30
 WORKSPACE_HEADER_HEIGHT = 36
 # 菜单栏下拉的菜单行：左侧不放图标，缩进比右键菜单小一档。
 MENU_BAR_ITEMS = (
-    'QMenu::item { padding:7px 24px 7px 12px; border-radius:4px; }'
+    'QMenu::item { padding:4px 18px 4px 10px; border-radius:7px; }'
     'QMenu::item:selected { background:@hover; }'
     'QMenu::item:disabled { color:@faint; }'
-    'QMenu::separator { height:1px; background:@divider; margin:5px 6px; }'
+    'QMenu::separator { height:1px; background:@divider; margin:3px 6px; }'
 )
 # 菜单项（文件/编辑/视图/帮助）的左右基准留白。实际生效的左右值由
 # `WindowCommandBar._menu_item_padding` 从字体度量里算出，两者之和恒为
@@ -63,14 +63,14 @@ class WindowCommandBar(QFrame):
         self.edit_menu = self._add_menu('编辑(&E)')
         self.view_menu = self._add_menu('视图(&V)')
         self.help_menu = self._add_menu('帮助(&H)')
-        self.file_menu.addAction('新任务', window.sidebar_navigation.new_chat)
+        self.new_chat_action = self.file_menu.addAction('新任务\tCtrl+N', window.sidebar_navigation.new_chat)
         self.file_menu.addAction('打开项目文件夹…', window.change_project)
         self.file_menu.addAction('打开文件…', window.file_workspace.choose_files)
         self.file_menu.addSeparator()
         self.file_menu.addAction('导出当前会话…', lambda: window._export_current_session('markdown'))
         self.file_menu.addAction('定时任务…', window._open_automation)
         self.file_menu.addAction('插件…', window._open_plugins)
-        self.file_menu.addAction('设置', window.open_settings)
+        self.settings_action = self.file_menu.addAction('设置\tCtrl+,', window.open_settings)
         self.file_menu.addSeparator()
         self.file_menu.addAction('关闭窗口', window.close)
         self.editor = None
@@ -85,7 +85,7 @@ class WindowCommandBar(QFrame):
         self.navigation_action = self.view_menu.addAction('项目与会话栏\tCtrl+\\', window._toggle_sidebar)
         self.files_action = self.view_menu.addAction('右侧栏\tCtrl+B', window._toggle_file_workspace)
         self.view_menu.aboutToShow.connect(self.prepare_view)
-        self.help_menu.addAction('键盘快捷键\tCtrl+/', self.shortcuts)
+        self.shortcuts_action = self.help_menu.addAction('键盘快捷键\tCtrl+/', self.shortcuts)
         self.apply_palette()
 
     def _add_menu(self, title):

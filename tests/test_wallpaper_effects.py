@@ -2,13 +2,15 @@
 from dataclasses import replace
 
 import pytest
+
+pytest.importorskip("codepulse_transparent_theme")
 from PySide6.QtCore import QSettings
 from PySide6.QtGui import QColor, QPixmap
 
 from codepulse.desktop.theme.desktop_background_state import read_background_state
-from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
+from codepulse_transparent_theme.boot_animation import create_boot_splash
 from codepulse.desktop.shell.desktop_splash import SplashScreen
-from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER
+from codepulse_transparent_theme.reveal import REVEAL_POSTER
 from codepulse.preferences import Preferences, load_preferences, save_preferences
 from codepulse.desktop.settings.desktop_plugins import open_theme_configuration
 from test_desktop_redesign import app, settle, window  # noqa: F401

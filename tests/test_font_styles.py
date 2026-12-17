@@ -140,9 +140,7 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
     from codepulse.glass.controls import GlassSessionPopup
 
     message = window._start_message('assistant', '正文 **重点** 与 `inline code`')
-    window._open_settings_now()
-    page = window._settings_dialog
-    label = next(label for label in page.findChildren(QLabel) if label.text() == '字号大小')
+    nav_button = window.sidebar_navigation.settings_destination
     menu = GlassSessionPopup(window, [('打开文件夹', lambda: None)])
     try:
         for size, family, mode in [(13, 'Segoe UI', 'light'), (18, typography.FONT_FAMILY, 'dark'),
@@ -151,7 +149,7 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
             window.apply_theme(mode)
             refresh_popup_fonts(menu)
             QApplication.processEvents()
-            for widget in (window, label, menu.rows[0], window.recent_heading):
+            for widget in (window, nav_button, menu.rows[0], window.recent_heading):
                 widget.ensurePolished()
                 assert QFontInfo(widget.font()).family() == typography.LATIN_FONT_FAMILY
                 assert widget.font().families()[:2] == [typography.LATIN_FONT_FAMILY, UI_FONT_FAMILY]
@@ -165,4 +163,3 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
             assert any(fmt.fontWeight() == 700 for _, fmt in fragments)
     finally:
         menu.close()
-        page.reject()

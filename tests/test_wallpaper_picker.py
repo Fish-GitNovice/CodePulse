@@ -5,6 +5,8 @@ import os
 
 import pytest
 
+pytest.importorskip("codepulse_transparent_theme")
+
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QWidget
 

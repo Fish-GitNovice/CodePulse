@@ -16,22 +16,35 @@ from codepulse.desktop.theme.desktop_smooth_scroll import (
 class TranscriptWheelScroll(SmoothWheelScroll):
     """Short wheel easing for chat; drag, keyboard and touchpad input remain direct."""
 
-    def _frame_interval(self) -> int:
-        # When a live HTML preview is visible in the same window, cap transcript
-        # wheel ticks to ~60Hz (16-28ms) so Chromium rAF swaps can interleave
-        # cleanly instead of getting starved by 120Hz (8ms) full-viewport paints.
-        base = super()._frame_interval()
+    def _has_live_web_preview(self) -> bool:
+        cached = getattr(self, "_live_web_cache", None)
+        if cached is not None and self.timer.isActive():
+            return cached
         win = self.view.window() if hasattr(self.view, "window") else None
         ws = getattr(win, "file_workspace", None) if win is not None else None
-        preview = getattr(ws, "_html_preview_page", None) if ws is not None else None
+        if ws is None:
+            return False
+        preview = getattr(ws, "_html_preview_page", None)
         if preview is not None and preview.isVisible() and not getattr(preview, "_unloaded", True):
-            view = getattr(preview, "view", None)
-            if view is not None and getattr(view, "_scroll_raf_paused", False):
-                return base
-            ema = getattr(self, "_cycle_ema_ms", 0.0)
-            if ema > 20.0:
-                return min(28, max(16, base, round(ema)))
-            return max(16, base)
+            return True
+        for browser in getattr(ws, "_browser_pages", ()) or ():
+            if browser is not None and browser.isVisible() and getattr(browser, "view", None) is not None:
+                return True
+        return False
+
+    def _frame_interval(self) -> int:
+        # When a live HTML/browser preview is visible in the same window, cap transcript
+        # wheel ticks to ~60Hz (16ms) so Chromium rAF swaps can interleave cleanly
+        # instead of getting starved by 120Hz (8ms) paints. Track only actual
+        # tick overshoot above the scheduled interval so a single transient stall
+        # never ratchets the timer permanently to 28ms.
+        base = super()._frame_interval()
+        if self._has_live_web_preview():
+            floor = max(16, base)
+            overshoot = getattr(self, "_overshoot_ema_ms", 0.0)
+            if overshoot > 6.0:
+                return min(22, floor + round(overshoot * 0.5))
+            return floor
         return base
 
     def advance(self):
@@ -39,9 +52,11 @@ class TranscriptWheelScroll(SmoothWheelScroll):
         prev = getattr(self, "_last_tick_at", 0.0)
         if prev > 0.0 and self.timer.isActive():
             dt_ms = (now - prev) * 1000.0
+            scheduled = float(max(8, self.timer.interval()))
             if 4.0 < dt_ms < 120.0:
-                prev_ema = getattr(self, "_cycle_ema_ms", 0.0)
-                self._cycle_ema_ms = dt_ms if prev_ema <= 0.0 else (prev_ema * 0.7 + dt_ms * 0.3)
+                excess = max(0.0, dt_ms - scheduled)
+                prev_ema = getattr(self, "_overshoot_ema_ms", 0.0)
+                self._overshoot_ema_ms = prev_ema * 0.65 + excess * 0.35
         self._last_tick_at = now
         super().advance()
         if self.timer.isActive():
@@ -51,19 +66,19 @@ class TranscriptWheelScroll(SmoothWheelScroll):
 
     def stop(self):
         self._last_tick_at = 0.0
-        self._cycle_ema_ms = 0.0
+        self._overshoot_ema_ms = 0.0
+        self._live_web_cache = None
         super().stop()
 
     def _before_start(self):
+        self._live_web_cache = None
+        self._live_web_cache = self._has_live_web_preview()
         # Only upward scrolling intends to leave bottom-follow mode. Scrolling
         # downward near the bottom while streaming must not turn follow_bottom
         # off and let the next stream frame cancel the downward motion.
         if self.target < self.start:
             self.view.follow_bottom = False
             self.view._scroll_timer.stop()
-        pause_hook = getattr(self.view, "_begin_scroll_preview_hold", None)
-        if callable(pause_hook):
-            pause_hook()
 
 
 def __getattr__(name: str):

@@ -457,3 +457,23 @@ def test_environment_is_gathered_once_per_turn(monkeypatch, tmp_path):
             assert len(calls) == 1, f"gather_environment 被调用了 {len(calls)} 次，本轮应只采集一次"
 
     asyncio.run(check())
+
+
+def test_completed_tui_turn_keeps_answered_status(monkeypatch, tmp_path):
+    """正常完成的 TUI 回合不能因为提前 break 触发 GeneratorExit 而被改标为 cancelled。"""
+
+    async def check():
+        provider = ControlledProvider("done reply")
+        app = make_app(monkeypatch, provider, tmp_path)
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.query_one("#input", InputArea).load_text("hello")
+            await pilot.press("enter")
+            provider.send_reply.set()
+            provider.finish.set()
+            assert await settle(pilot, lambda: app.stream_task is None), "这一轮没有收尾"
+            last = app.conversation.history[-1]
+            assert last.role == "assistant"
+            assert last.content == "done reply"
+            assert last.turn_status == "answered"
+
+    asyncio.run(check())

@@ -11,32 +11,32 @@ import re
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s(?:/+(?:\*|\.\.)?|~(?:/\*)?|\$HOME(?:/\*)?|\$\{HOME\}(?:/\*)?)(?:\s|$|[;&|])", re.I), "拒绝递归删除根目录或用户主目录"),
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s(?:/home/[^\s/]+|/Users/[^\s/]+)(?:/\*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除用户主目录"),
-    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:\*)?(?:\s|$)", re.I), "拒绝递归删除 Windows 根目录"),
+    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:\*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除 Windows 根目录"),
     (re.compile(r"\bmkfs(?:\.[\w.-]+)?\s+", re.I), "拒绝格式化磁盘"),
     (re.compile(r"\bdd\b[^\n]*\bof\s*=\s*/dev/(?:sd|nvme|vd|xvd|mmcblk)", re.I), "拒绝向块设备写入数据"),
     (re.compile(r"\bchmod\b(?=[^\n]*(?:-[\w]*R|--recursive))[^\n]*\s777\s+(?:--\s+)?/(?:\s|$)", re.I), "拒绝将根目录权限改为 777"),
     (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", re.I), "拒绝 fork bomb"),
-    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝下载后直接执行脚本"),
+    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|&?\s*(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝下载后直接执行脚本"),
     (re.compile(r"(?:>|>>|1>|2>)\s*/dev/(?:sd|nvme|vd|xvd|mmcblk)", re.I), "拒绝重定向到块设备"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?push\b[^\n]*\s(?:-[\w]*f[\w]*|--force(?:-with-lease)?(?:=\S*)?|\+\S+)(?:\s|$)", re.I), "拒绝强制推送 Git 分支"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?reset\b[^\n]*--hard\b", re.I), "拒绝丢弃工作区修改"),
     (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*(?:[a-z]:[/\\](?:\*|\*\.\*)?|%USERPROFILE%[/\\]?)(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 根目录或主目录"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?clean\b[^\n]*\s(?:-[\w]*f[\w]*|--force)(?:\s|$)", re.I), "拒绝强制删除未跟踪文件"),
     (re.compile(r"\bRemove-Item\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:(?:USERPROFILE|HOME)[/\\]?|~(?:/[^\s]*)?|\$HOME(?:/[^\s]*)?|\$\{HOME\}(?:/[^\s]*)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除根目录或主目录"),
-    (re.compile(r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n|]*\|\s*(?:Invoke-Expression|iex)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
+    (re.compile(r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n|]*\|&?\s*(?:Invoke-Expression|iex)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
     # --- 补充覆盖：系统目录递归删除 / 当前目录删除 / 解码执行变形 ---
     # 递归删除 Unix 系统目录（/etc、/usr 等）：原有规则只护根目录与家目录。
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s/+(?:etc|usr|bin|sbin|lib|lib64|opt|boot|sys|proc|dev|srv|run|system|library)(?:/|\s|$|[;&|])", re.I), "拒绝递归删除系统目录"),
     # 递归删除 ~ 下任意子路径，与 /home/<user> 路径的保护对齐。
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s~(?:/[^\s]*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除用户主目录"),
     # 递归删除当前/上级目录（rm -rf . 、 rm -rf .. 、 rm -rf ./），但放行 ./build 这类子路径。
-    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s\.{1,2}(?:/+(?:\s|$)|\s|$)", re.I), "拒绝递归删除当前目录或上级目录"),
+    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s\.{1,2}(?:/+(?:\s|$|[;&|])|\s|$|[;&|])", re.I), "拒绝递归删除当前目录或上级目录"),
     # 递归删除 Windows 系统目录（C:\Windows、C:\Program Files、C:\Users 等）。
-    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s]*)?(?:\s|$)", re.I), "拒绝递归删除 Windows 系统目录"),
+    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除 Windows 系统目录"),
     (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 系统目录"),
     (re.compile(r"\bRemove-Item\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s[A-Za-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除 Windows 系统目录"),
     # base64 解码结果直接管道给 shell/解释器。
-    (re.compile(r"\bbase64\b[^\n|]*(?:-[a-z]*d|-[a-z]*-decode|--decode)[^\n|]*\|\s*(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9]?)\b", re.I), "拒绝解码后直接执行脚本"),
+    (re.compile(r"\bbase64\b[^\n|]*(?:-[a-z]*d|-[a-z]*-decode|--decode)[^\n|]*\|&?\s*(?:sudo\s+|env\s+)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝解码后直接执行脚本"),
     # curl/wget 之后用 && 或 ; 接 shell 执行（无管道的下载执行变形）。
     (re.compile(r"\b(?:curl|wget)\b[^\n;&|]*(?:&&|;)\s*(?:sudo\s+)?(?:sh|bash|zsh|fish|pwsh)\b", re.I), "拒绝下载后执行脚本"),
     (re.compile(r"\bchmod\b(?=[^\n]*(?:-[\w]*R|--recursive))[^\n]*\s777\s+(?:--\s+)?/+(?:etc|usr|bin|sbin|var|lib|opt|boot|sys|proc|dev)(?:/|\s|$)", re.I), "拒绝将系统目录权限改为 777"),
@@ -60,7 +60,7 @@ _EXECUTION_CONTEXTS = _WRAPPERS | {'start', 'start-process', 'saps', 'wsl', 'wsl
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def _has_substitution(quoted: str) -> bool:
+def _has_substitution(quoted: str, *, allow_backslash_escape: bool = True) -> bool:
     """Return True if a double-quoted span contains $( or unescaped backtick substitution."""
     if not quoted.startswith('"'):
         return False
@@ -68,7 +68,7 @@ def _has_substitution(quoted: str) -> bool:
     end = len(quoted) - 1
     while index < end:
         ch = quoted[index]
-        if ch == "\\" and index + 1 < end:
+        if allow_backslash_escape and ch == "\\" and index + 1 < end:
             index += 2
             continue
         if ch == "`":
@@ -157,6 +157,11 @@ def _split_unquoted(
         if char == '"' or (allow_single_quote and char == "'"):
             quote = char
             current.append(char)
+        elif command[index:index + 2] == "|&":
+            parts.append("".join(current))
+            current = ["|&"]
+            index += 2
+            continue
         elif char in ";&|\n":
             parts.append("".join(current))
             current = [char]
@@ -167,15 +172,43 @@ def _split_unquoted(
     return parts
 
 
+_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-c", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir", "--prompt"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-l", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--max-lines", "--max-args", "--max-procs", "--max-chars"}),
+}
+
+
 def _segment_head(segment: str) -> str:
-    """取该段的程序名（去目录、去包装器前缀、跳过 VAR= 赋值）。"""
+    """取该段的程序名（去目录、去包装器前缀与选项、跳过 VAR= 赋值）。"""
     tokens: list[str] = re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', segment.lstrip(";&|\n \t"))
-    for token in tokens:
-        token = token.strip('"\'')
+    wrapper = ""
+    skip_next = False
+    for raw in tokens:
+        token = raw.strip('"\'')
+        if skip_next:
+            skip_next = False
+            continue
         if _ASSIGNMENT.match(token):
             continue
-        if token.lower() in _WRAPPERS:
+        lower = token.lower()
+        if not wrapper and lower in _WRAPPERS:
+            wrapper = lower
             continue
+        if wrapper:
+            if token == "--":
+                wrapper = ""
+                continue
+            if token.startswith("-"):
+                if "=" not in token and token in _WRAPPER_VALUE_FLAGS.get(wrapper, ()):
+                    skip_next = True
+                continue
+            if lower in _WRAPPERS:
+                wrapper = lower
+                continue
+            wrapper = ""
         return token.replace('\\', '/').rsplit('/', 1)[-1].lower()
     return ""
 
@@ -206,7 +239,7 @@ def _mask_segment(part: str, *, allow_single_quote: bool, allow_backslash_escape
                 end += 1
             if closed:
                 span = part[index:end]
-                out.append(span if _has_substitution(span) else '""')
+                out.append(span if _has_substitution(span, allow_backslash_escape=allow_backslash_escape) else '""')
                 index = end
                 continue
             out.append(ch)
@@ -231,21 +264,57 @@ def _mask_segment(part: str, *, allow_single_quote: bool, allow_backslash_escape
     return "".join(out)
 
 
+_PIPE_EXEC_HEADS = frozenset({
+    "sh", "bash", "dash", "ash", "zsh", "ksh", "fish",
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    "iex", "invoke-expression", "eval", "source", ".", "xargs",
+    "python", "python3", "py", "node", "ruby", "perl", "php",
+    "awk", "gawk", "mawk", "sed", "wsl", "wsl.exe",
+})
+_VERSIONED_PYTHON_HEAD = re.compile(r"^python\d+(?:\.\d+)*(?:\.exe)?$")
+
+
+def _is_pipe_exec_head(word: str) -> bool:
+    return word in _PIPE_EXEC_HEADS or bool(_VERSIONED_PYTHON_HEAD.fullmatch(word))
+
+
+def _piped_to_executor(parts: list[str], index: int) -> bool:
+    for j in range(index + 1, len(parts)):
+        seg = parts[j]
+        if not seg.startswith("|") or seg == "|":
+            break
+        if _is_pipe_exec_head(_segment_head(seg)):
+            return True
+        # 即使包装器使用了未列举的带参选项，只要下游段包含 xargs 或常见解释器词也保守不抹除。
+        for raw in re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', seg.lstrip(";&|\n \t")):
+            if raw[:1] in {'"', "'"}:
+                continue
+            word = raw.replace('\\', '/').rsplit('/', 1)[-1].lower()
+            if _is_pipe_exec_head(word):
+                return True
+    return False
+
+
 def _mask_text_sink_arguments(
     command: str,
     *,
     allow_single_quote: bool = True,
     allow_backslash_escape: bool = True,
 ) -> str:
-    """把"纯文本命令"段里的引号实参整体抹掉，其余段原样保留。"""
-    return "".join(
-        _mask_segment(part, allow_single_quote=allow_single_quote, allow_backslash_escape=allow_backslash_escape)
-        for part in _split_unquoted(
-            command,
-            allow_single_quote=allow_single_quote,
-            allow_backslash_escape=allow_backslash_escape,
-        )
+    """把"纯文本命令"段里的引号实参整体抹掉，其余段（及管道注入解释器的段）原样保留。"""
+    parts = _split_unquoted(
+        command,
+        allow_single_quote=allow_single_quote,
+        allow_backslash_escape=allow_backslash_escape,
     )
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if _piped_to_executor(parts, idx):
+            out.append(part)
+        else:
+            out.append(_mask_segment(part, allow_single_quote=allow_single_quote,
+                                     allow_backslash_escape=allow_backslash_escape))
+    return "".join(out)
 
 
 def _mask_text_sink_variants(command: str) -> tuple[str, ...]:

@@ -3,7 +3,7 @@ import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
 from test_desktop_redesign import app, window  # noqa: F401
@@ -46,38 +46,6 @@ def combo(app):
     root.close()
     root.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-
-def test_click_applies_permission_and_reopens_on_saved_choice(window, app):
-    window._open_settings_now()
-    choice = window._settings_dialog.findChild(QComboBox, 'settingsPermission')
-    choice.setCurrentIndex(0)
-    activated = []
-    choice.activated.connect(activated.append)
-    choice.showPopup()
-    app.processEvents()
-    popup = choice._choice_popup
-    target = popup.view.visualRect(popup.view.model().index(1, 0)).center()
-    QTest.mouseClick(popup.view.viewport(), Qt.MouseButton.LeftButton, pos=target)
-    assert choice._choice_popup is None
-    assert choice.currentData() == 'bypassPermissions'
-    assert window.preferences.permission_mode == 'bypassPermissions'
-    assert activated == [1]
-    choice.showPopup()
-    app.processEvents()
-    assert choice._choice_popup.view.currentIndex().row() == 1
-    choice.hidePopup()
-
-
-def test_settings_permission_combo_closes_when_clicked_again(window, app):
-    """The remaining settings dropdown uses the same popup dismissal contract."""
-    window._open_settings_now()
-    choice = window._settings_dialog.findChild(QComboBox, 'settingsPermission')
-    choice.showPopup()
-    app.processEvents()
-    assert choice._choice_popup is not None
-    double_click(choice)
-    assert choice._choice_popup is None
 
 
 def test_keyboard_skips_disabled_rows_and_escape_does_not_commit(combo, app):
@@ -190,45 +158,6 @@ def test_long_editable_menu_scrolls_to_choice_and_stays_on_screen(combo, app):
     assert combo.currentText() == 'model-0'
     combo.setEditText('custom-model')
     assert combo.currentText() == 'custom-model'
-
-
-def test_settings_permission_combo_closes_on_second_click_through_the_window(window, app):
-    """用户报的那条路，走**真实输入路由**（QWindowSystemInterface，和系统点击同一条）。
-
-    两个细节缺一不可，否则用例会永远绿着、测不出问题：
-
-    * 两次点击都投给**承载设置的顶层窗口**——弹层抓着鼠标时 Qt 会把这次按下改投到弹层窗口，
-      于是走"收起 + 重放"那条真实路径（实测顺序：按下→hide→release→重放按下）；
-    * 两次点击之间要**等弹层的 grab 建立**。紧接着点，按下还落在主窗口上，走的是
-      `PopupToggle` 那条路，掩盖掉重放问题。
-    """
-    window._open_settings_now()
-    app.processEvents()
-    dialog = window._settings_dialog
-    choice = dialog.findChild(QComboBox, 'settingsPermission')
-    assert choice is not None and choice.isVisible()
-    host = choice.window()
-
-    def click_trigger():
-        point = choice.mapTo(host, choice.rect().center())
-        QTest.mouseClick(host.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
-
-    click_trigger()
-    app.processEvents()
-    assert choice._choice_popup is not None
-
-    QTest.qWait(600)
-    click_trigger()
-    app.processEvents()
-    assert choice._choice_popup is None
-    assert QApplication.activePopupWidget() is None
-
-    # 再点一次仍然能打开：开关只掐掉"点触发器"那一下的重放。
-    QTest.qWait(600)
-    click_trigger()
-    app.processEvents()
-    assert choice._choice_popup is not None
-    choice.hidePopup()
 
 
 # ── 可编辑下拉：搜索式定位 ─────────────────────────────────

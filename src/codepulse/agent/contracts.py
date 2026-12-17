@@ -18,6 +18,7 @@ from .headless_runtime import (
 from .pending_question import pending_choice
 from .plan import PlanDoc, PlanStore
 from .protocol import CoreAgentProtocol, HostStatusSink, TurnEventSink
+from .runner import make_hook_subagent_runner, run_hook_subagent
 from .tool_loading import ToolLoading
 from .types import (
     CANCELLED_NOTICE,
@@ -47,5 +48,7 @@ __all__ = [
     "ToolPhase",
     "TurnEventSink",
     "event_to_dict",
+    "make_hook_subagent_runner",
     "pending_choice",
+    "run_hook_subagent",
 ]

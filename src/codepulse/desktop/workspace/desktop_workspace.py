@@ -197,9 +197,9 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         self.toggle_button.toggled.connect(self.set_open)
         self.toggle_button.setToolTip("右侧栏 · Ctrl+B")
         self.toggle_button.setAccessibleName("打开右侧栏")
-        QShortcut(QKeySequence("Ctrl+B"), host, activated=self.toggle_button.click)
-        escape = QShortcut(QKeySequence("Escape"), self, activated=self._escape)
-        escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.toggle_shortcut = QShortcut(QKeySequence("Ctrl+B"), host, activated=self.toggle_button.click)
+        self.escape_shortcut = QShortcut(QKeySequence("Escape"), self, activated=self._escape)
+        self.escape_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.refresh_toggle_icon()
         host.main_stack.currentChanged.connect(self.sync_visibility)
         # Panel visibility belongs to this window, not the next application launch.
@@ -484,6 +484,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
 
     def toggle_expanded(self):
         self.host.workspace_splitter.cancel_resize()
+        self.host.workspace_splitter._live_frozen = False
         page = self.pages.currentWidget()
         begin_expand = getattr(page, 'begin_expand_transition', None)
         finish_expand = getattr(page, 'finish_expand_transition', None)
@@ -700,6 +701,68 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             if updates:
                 self.setUpdatesEnabled(True)
 
+    @staticmethod
+    def _is_session_internal_path(path: Path, root: Path | None) -> bool:
+        if root is None:
+            return False
+        try:
+            sessions_root = (Path(root).resolve() / ".codepulse" / "sessions").resolve()
+            return Path(path).resolve().is_relative_to(sessions_root)
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _is_foreign_session_path(path: Path, root: Path | None, session_id: str) -> bool:
+        if root is None:
+            return False
+        try:
+            resolved = Path(path).resolve()
+            sessions_root = (Path(root).resolve() / ".codepulse" / "sessions").resolve()
+            if not resolved.is_relative_to(sessions_root):
+                return False
+            if not session_id:
+                return True
+            from codepulse.sessions import get_session_file_path
+            own_dir = get_session_file_path(root, session_id).parent.resolve()
+            return not resolved.is_relative_to(own_dir)
+        except (OSError, ValueError):
+            return False
+
+    def close_session_paths(self, session_dir: Path | str) -> None:
+        """Close any open file preview tabs rooted inside a deleted or inactive session directory."""
+        try:
+            target_dir = Path(session_dir).resolve()
+        except (OSError, ValueError):
+            return
+        closed_any = False
+        for index in range(self.tabs.count() - 1, -1, -1):
+            tab_kind, tab_payload = self._tab_kinds[index] if index < len(self._tab_kinds) else (None, None)
+            if tab_kind != self.TAB_FILE or tab_payload is None:
+                continue
+            try:
+                inside = Path(tab_payload).resolve().is_relative_to(target_dir)
+            except (OSError, ValueError):
+                inside = False
+            if inside:
+                self.close_tab(index, auto_close=False)
+                closed_any = True
+        if self._html_preview_page is not None and self._html_preview_page.path is not None:
+            try:
+                if Path(self._html_preview_page.path).resolve().is_relative_to(target_dir):
+                    self._html_preview_page.unload()
+            except (OSError, ValueError):
+                pass
+        for key, remembered in list(self._project_previews.items()):
+            try:
+                if Path(remembered).resolve().is_relative_to(target_dir):
+                    self._project_previews.pop(key, None)
+            except (OSError, ValueError):
+                pass
+        if closed_any and self.tabs.count() == 0:
+            self._add_tab(self.TAB_HOME, None, "新标签页", "新标签页")
+            self.tabs.setCurrentIndex(0)
+            self._tab_changed(0)
+
     def sync_context(self, from_poll: bool = False, *, force: bool = False):
         if self._closed or (self.isHidden() and not force) or getattr(self, '_live_resizing', False):
             return
@@ -771,19 +834,33 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         git_root = find_git_root(root) if (context != self._context or project_changed) else None
         if context != self._context:
             self._context = context
-            # 同项目切会话时，关闭并清理上一会话打开的历史子智能体/后台详情页。
+            current_sid = controller.runtime.session_id
+            # 同项目切会话时，关闭并清理上一会话打开的历史子智能体/后台详情页以及旧会话产物快照标签。
+            closed_session_tab = False
             for index in range(self.tabs.count() - 1, -1, -1):
                 tab_kind, tab_payload = self._tab_kinds[index] if index < len(self._tab_kinds) else (None, None)
                 if tab_kind in (self.TAB_SUBAGENT, self.TAB_BACKGROUND) and isinstance(tab_payload, str) and tab_payload.startswith("hist_"):
-                    self.tabs.removeTab(index)
+                    self.tabs.blockSignals(True)
                     self._tab_kinds.pop(index)
+                    self.tabs.removeTab(index)
+                    self.tabs.blockSignals(False)
                     page_map = self._subagent_pages if tab_kind == self.TAB_SUBAGENT else self._background_pages
                     page = page_map.pop(tab_payload, None)
                     if page is not None:
                         self.pages.removeWidget(page)
                         page.deleteLater()
+                    closed_session_tab = True
+                elif tab_kind == self.TAB_FILE and tab_payload is not None and self._is_foreign_session_path(tab_payload, root, current_sid):
+                    self.close_tab(index, auto_close=False)
+                    closed_session_tab = True
+            if closed_session_tab:
+                if self.tabs.count() == 0:
+                    self._add_tab(self.TAB_HOME, None, "新标签页", "新标签页")
+                    self.tabs.setCurrentIndex(0)
+                self._tab_changed(self.tabs.currentIndex())
             self._artifact_override = None
             self._artifact_signature = None
+            self._session_artifact_records = []
             self.home.set_artifacts([])
             self._turn_changes = None
             self._turn_title = ''
@@ -817,7 +894,8 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             self.change_scope_bar.set_git_enabled(git_root is not None)
             if not (force and self.isHidden()):
                 remembered = self._project_previews.get(root)
-                if remembered is not None and remembered.is_file():
+                if (remembered is not None and remembered.is_file()
+                        and not self._is_foreign_session_path(remembered, root, controller.runtime.session_id)):
                     self._display_file(remembered)
         if force and self.isHidden():
             return
@@ -1663,6 +1741,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 self._sync_surface_opacity()
                 self.update()
             elif kind == QEvent.Type.WindowDeactivate:
+                self.divider.clear_hover()
                 self.divider._end_drag()
             return False
         if watched.property('workspaceTabClose') and kind in (

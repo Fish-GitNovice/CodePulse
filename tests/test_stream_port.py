@@ -422,9 +422,9 @@ def test_failure_card_renders_structured_surface_and_diagnostics(rows, app, mode
         assert notice.details.textFormat() == Qt.TextFormat.PlainText
         assert notice.details.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
         assert notice.details.palette().color(QPalette.ColorRole.WindowText) == theme.token_color('ink')
-        assert notice.findChildren(QAbstractButton) == [notice.retry_button, notice.diagnostic_toggle]
-        assert notice.retry_button.isVisible()
-        assert notice.retry_button.text() == '从中断处继续'
+        assert notice.findChildren(QAbstractButton) == [notice.diagnostic_toggle]
+        assert notice.retryable
+        assert notice.retry_label == '从中断处继续'
         assert notice.diagnostic_toggle.isVisible()
         assert notice.diagnostic_view.isHidden()
         notice.diagnostic_toggle.click()
@@ -437,7 +437,7 @@ def test_failure_card_renders_structured_surface_and_diagnostics(rows, app, mode
         row.show_failure({'code': 'quota', 'message': 'insufficient_quota'})
         assert row.failure_card is notice
         assert notice.details.text() == '模型额度不足，请充值或切换模型。'
-        assert notice.retry_button.isHidden()
+        assert not notice.retryable
     finally:
         theme.set_theme(previous)
 

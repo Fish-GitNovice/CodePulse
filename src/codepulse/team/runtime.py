@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 _LOG = logging.getLogger(__name__)
 
@@ -132,6 +132,7 @@ class TeamRuntime:
             ),
             team_context=TeamContext(team.name, member.name),
         )
+        agent._owns_provider = getattr(base, "_owns_provider", False)
         return agent
 
     def _conversation(self, member: Member) -> Conversation:
@@ -183,7 +184,8 @@ class TeamRuntime:
                 raise ValueError("当前目录不支持 Worktree 隔离（仅在打开 Git 仓库根目录作为项目时可用）；请省略 isolation 参数，改为给各队员分配互不冲突的文件或子目录")
             worktree = await self.agent_tool.worktree_mgr.create("agent-" + member.agent_id.removeprefix("member_"), "HEAD", manual=True)
             member.worktree_path, member.branch = worktree.path, worktree.branch
-        group.members[name] = member
+        self.manager.set_member(group, name, member)
+        agent = None
         try:
             if group.backend != "in-process":
                 from .pane import spawn_pane
@@ -194,7 +196,7 @@ class TeamRuntime:
                 member.pane_id = await spawn_pane(group, member, self.manager.work_dir)
                 member.status = "planning" if member.plan_mode_required else "running"
                 group.save()
-                return {"team": group.name, **group.snapshot()["members"][-1]}
+                return {"team": group.name, **asdict(member)}
             agent = self._make_agent(group, member)
             member.provider_name = str(getattr(agent.provider, "name", "") or member.provider_name)
             member.provider_model = str(getattr(agent.provider, "model", "") or member.provider_model)
@@ -218,13 +220,16 @@ class TeamRuntime:
                     await self.tasks.stop(member.task_id)
                 except Exception:
                     _LOG.debug("团队成员 %s 启动回滚停止任务失败", name, exc_info=True)
+            elif agent is not None and getattr(agent, "_owns_provider", False):
+                from ..runtime_services import close_provider
+                await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
             if member.pane_id:
                 try:
                     from .pane import kill_pane
                     await kill_pane(member)
                 except Exception:
                     _LOG.debug("团队成员 %s 启动回滚关闭窗格失败", name, exc_info=True)
-            group.members.pop(name, None)
+            self.manager.pop_member(group, name)
             try:
                 group.save()
             except Exception:
@@ -342,6 +347,12 @@ class TeamRuntime:
                 member.task_id = await self.tasks.launch(agent, conv, self._task_name(team, member), "处理团队邮箱中的新指令。")
             except BaseException:
                 member.plan_mode_required = prev_plan_mode
+                writer = self.writers.pop(member.agent_id, None)
+                if writer is not None:
+                    writer.close()
+                if getattr(agent, "_owns_provider", False):
+                    from ..runtime_services import close_provider
+                    await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
                 raise
             member.status = next_status
         else:
@@ -370,6 +381,9 @@ class TeamRuntime:
             bt = self.tasks.get(member.task_id)
             if bt and bt.handle:
                 await asyncio.gather(bt.handle, return_exceptions=True)
+            if bt is not None and getattr(bt.sub_agent, "_owns_provider", False):
+                from ..runtime_services import close_provider
+                await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
         else:
             from .pane import kill_pane
             await kill_pane(member)
@@ -381,7 +395,9 @@ class TeamRuntime:
         team.save()
 
     async def stop_team(self, team):
-        for member in team.members.values():
+        with self.manager._lock:
+            members = list(team.members.values())
+        for member in members:
             if member.name != "lead":
                 await self.stop_member(team, member)
 
@@ -391,7 +407,9 @@ class TeamRuntime:
         self.closing = True
         try:
             for team in self.manager.list():
-                for member in team.members.values():
+                with self.manager._lock:
+                    members = list(team.members.values())
+                for member in members:
                     if member.name != "lead":
                         if member.status == "stopped":
                             continue

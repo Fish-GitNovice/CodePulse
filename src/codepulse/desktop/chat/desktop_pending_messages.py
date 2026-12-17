@@ -63,6 +63,7 @@ class _PendingActionButton(QPushButton):
         self.setToolTip(tooltip)
         self.setAccessibleName(accessible_name)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.clicked.connect(callback)
 
     def enterEvent(self, event):
@@ -70,6 +71,12 @@ class _PendingActionButton(QPushButton):
             self._hovered = True
             self.update()
         super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         if self._hovered:
@@ -82,7 +89,12 @@ class _PendingActionButton(QPushButton):
         super().hideEvent(event)
 
     def event(self, event):
-        if event.type() in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
             self._hovered = False
             self.update()
         return super().event(event)

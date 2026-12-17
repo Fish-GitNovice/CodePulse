@@ -376,7 +376,7 @@ class Manager:
             sub_agent=agent,
             conv=conv,
             task=task_text,
-            status=Status.RUNNING,
+            status=Status.QUEUED,
             events=events,
             subagent_type=subagent_type,
             description=description,
@@ -456,32 +456,49 @@ class Manager:
             agg.cancel()
             await asyncio.gather(agg, return_exceptions=True)
         resolved_model, ctx_window = _extract_agent_meta(agent)
-        task_id = inline_bt.id if (inline_bt is not None and inline_bt.id not in self._tasks) else self._next_id()
-        bt = BackgroundTask(
-            id=task_id,
-            name=name or (inline_bt.name if inline_bt is not None else ""),
-            sub_agent=agent,
-            conv=conv,
-            task=task_text or (inline_bt.task if inline_bt is not None else ""),
-            events=events,
-            work=work,
-            subagent_type=subagent_type or (inline_bt.subagent_type if inline_bt is not None else ""),
-            description=description or (inline_bt.description if inline_bt is not None else ""),
-            model_name=model_name or (inline_bt.model_name if inline_bt is not None else "") or resolved_model,
-            context_window=(inline_bt.context_window if inline_bt is not None and inline_bt.context_window else ctx_window),
-            context_used=inline_bt.context_used if inline_bt is not None else 0,
-            session_id=session_id or (inline_bt.session_id if inline_bt is not None else "") or current_scope()[1],
-            is_inline=False,
-        )
-        if inline_bt is not None:
-            bt.start_time = inline_bt.start_time
-            bt.tool_count = inline_bt.tool_count
-            bt.last_activity = inline_bt.last_activity
-            bt.usage = Usage(inline_bt.usage.input, inline_bt.usage.output, inline_bt.usage.cache_write, inline_bt.usage.cache_read)
-        elif partial is not None:
-            bt.tool_count = partial.tool_count
-            bt.last_activity = partial.last_activity
-            bt.usage = Usage(partial.usage.input, partial.usage.output, partial.usage.cache_write, partial.usage.cache_read)
+        if inline_bt is not None and inline_bt.id not in self._tasks:
+            # 原地晋升 inline_bt，避免 run_inline 持有旧对象而 self._tasks 持有副本造成状态分裂。
+            bt = inline_bt
+            bt.name = name or bt.name
+            bt.sub_agent = agent
+            bt.conv = conv
+            bt.task = task_text or bt.task
+            bt.events = events
+            bt.work = work
+            bt.subagent_type = subagent_type or bt.subagent_type
+            bt.description = description or bt.description
+            bt.model_name = model_name or bt.model_name or resolved_model
+            bt.context_window = bt.context_window or ctx_window
+            bt.session_id = session_id or bt.session_id or current_scope()[1]
+            bt.is_inline = False
+        else:
+            task_id = self._next_id()
+            bt = BackgroundTask(
+                id=task_id,
+                name=name or (inline_bt.name if inline_bt is not None else ""),
+                sub_agent=agent,
+                conv=conv,
+                task=task_text or (inline_bt.task if inline_bt is not None else ""),
+                events=events,
+                work=work,
+                subagent_type=subagent_type or (inline_bt.subagent_type if inline_bt is not None else ""),
+                description=description or (inline_bt.description if inline_bt is not None else ""),
+                model_name=model_name or (inline_bt.model_name if inline_bt is not None else "") or resolved_model,
+                context_window=(inline_bt.context_window if inline_bt is not None and inline_bt.context_window else ctx_window),
+                context_used=inline_bt.context_used if inline_bt is not None else 0,
+                session_id=session_id or (inline_bt.session_id if inline_bt is not None else "") or current_scope()[1],
+                status=inline_bt.status if inline_bt is not None else Status.RUNNING,
+                is_inline=False,
+            )
+            if inline_bt is not None:
+                bt.start_time = inline_bt.start_time
+                bt.tool_count = inline_bt.tool_count
+                bt.last_activity = inline_bt.last_activity
+                bt.usage = Usage(inline_bt.usage.input, inline_bt.usage.output, inline_bt.usage.cache_write, inline_bt.usage.cache_read)
+            elif partial is not None:
+                bt.tool_count = partial.tool_count
+                bt.last_activity = partial.last_activity
+                bt.usage = Usage(partial.usage.input, partial.usage.output, partial.usage.cache_write, partial.usage.cache_read)
         try:
             await self._register(bt)
         except BaseException:
@@ -496,22 +513,41 @@ class Manager:
 
     async def send_message(self, name: str, message: str) -> str:
         """给一个已完成但仍存活的后台 Agent 续派任务（复用同一个 task id）。"""
-        bt = self.by_name(name)
-        if bt is None:
-            raise TaskNotFound(f"没有名为 {name} 的后台任务")
-        if bt.status is not Status.COMPLETED or not bt.finalized:
-            raise TaskBusy(f"任务 {bt.id} 当前是 {bt.status}，无法接收新消息")
-        if bt.sub_agent is None:
-            raise TaskBusy("该任务来自上次运行；请依据保存的结果新建任务，不自动重放外部操作。")
         if not message.strip():
             raise ValueError("message 不能为空")
-        if sum(not task.terminated for task in self._tasks.values()) >= self.max_pending:
-            raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
-        bt.conv.add_user(message)
-        bt.status = Status.QUEUED
-        bt.finalized = False
-        bt.end_time = 0.0
-        bt.events = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
+        async with self._lock:
+            bt = self.by_name(name)
+            handle = bt.handle if (bt is not None and bt.terminated and not bt.finalized) else None
+        if handle is not None and not handle.done():
+            await asyncio.gather(asyncio.shield(handle), return_exceptions=True)
+        async with self._lock:
+            bt = self.by_name(name)
+            if bt is None:
+                raise TaskNotFound(f"没有名为 {name} 的后台任务")
+            if bt.status is not Status.COMPLETED or not bt.finalized:
+                raise TaskBusy(f"任务 {bt.id} 当前是 {bt.status}，无法接收新消息")
+            if bt.sub_agent is None:
+                raise TaskBusy("该任务来自上次运行；请依据保存的结果新建任务，不自动重放外部操作。")
+            if sum(not task.terminated for task in self._tasks.values()) >= self.max_pending:
+                raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
+            prev_messages = bt.conv.messages()
+            prev_end_time = bt.end_time
+            prev_events = bt.events
+            bt.conv.add_user(message)
+            bt.status = Status.QUEUED
+            bt.finalized = False
+            bt.end_time = 0.0
+            bt.events = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
+        try:
+            await self._persist(bt)
+        except BaseException:
+            async with self._lock:
+                bt.conv.replace_messages(prev_messages)
+                bt.status = Status.COMPLETED
+                bt.finalized = True
+                bt.end_time = prev_end_time
+                bt.events = prev_events
+            raise
         bt.work = asyncio.create_task(self._run(bt, ""))
         self._sync_snapshot(bt)
         self._watch(bt)
@@ -571,9 +607,20 @@ class Manager:
             work = bt.sub_agent.run_to_completion(bt.conv, task, bt.events)
             return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
 
-    async def run_inline(self, agent, conv, task, events):
+    async def run_inline(
+        self,
+        agent,
+        conv,
+        task,
+        events,
+        *,
+        inline_bt: BackgroundTask | None = None,
+    ):
         """Foreground children share the same execution budget as background ones."""
         async with self._slots:
+            if inline_bt is not None and inline_bt.status is Status.QUEUED:
+                inline_bt.status = Status.RUNNING
+                self._sync_snapshot(inline_bt)
             work = agent.run_to_completion(conv, task, events)
             return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
 
@@ -584,6 +631,12 @@ class Manager:
             self._tasks.pop(task.id, None)
             if self._by_name.get(task.name) == task.id:
                 self._by_name.pop(task.name, None)
+            if getattr(task.sub_agent, "_owns_provider", False):
+                from ..runtime_services import close_provider
+                try:
+                    asyncio.get_running_loop().create_task(close_provider(task.sub_agent.provider))
+                except RuntimeError:
+                    pass
             self._remove_snapshot(task.id)
             if self.storage_dir is not None:
                 (self.storage_dir / (task.id + ".json")).unlink(missing_ok=True)
@@ -673,13 +726,16 @@ class Manager:
             await asyncio.gather(aggregator, return_exceptions=True)
             if bt.handle is not current_handle:
                 return
-            try:
-                async with self._lock:
+            if bt.status in (Status.FAILED, Status.CANCELLED) and getattr(bt.sub_agent, "_owns_provider", False):
+                from ..runtime_services import close_provider
+                await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
+            async with self._lock:
+                try:
                     await self._persist(bt)
-                    bt.finalized = True
-                    self._prune()
-            except OSError as exc:
-                print(f"[task] 无法保存后台任务状态：{exc}", file=sys.stderr)
+                except OSError as exc:
+                    print(f"[task] 无法保存后台任务状态：{exc}", file=sys.stderr)
+                bt.finalized = True
+                self._prune()
             self._sync_snapshot(bt)
             self._publish(bt.id)
 

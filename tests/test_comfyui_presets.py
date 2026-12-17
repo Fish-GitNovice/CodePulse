@@ -191,29 +191,45 @@ def test_video_tool_trims_default_and_explicit_duration(tmp_path, monkeypatch, p
 
 @pytest.mark.parametrize("media", ["image", "video"])
 def test_address_only_ui_preserves_saved_profile_and_custom_defaults(qapp, window, media):
-    from PySide6.QtWidgets import QComboBox, QLineEdit, QPushButton, QSpinBox
-    _, page = open_models_page(window)
-    card = page.video_settings if media == "video" else page.comfyui_settings
+    import json
+
     settings = kit.profile_settings(media, preset="fast")
     settings["parameters"] = {"size": "1280x768", "steps": 23}
     if media == "video":
         settings["parameters"].update(duration_seconds=8, audio="on")
-    card.set_configuration({"backend": "comfyui", "comfyui": settings})
-    # 抽屉里的输入框只有：服务地址 + 访问认证（用户名/密码）。
-    assert card.findChildren(QLineEdit) == [card.server, card.auth_user, card.auth_password]
-    # 图片卡片里带着「图片生成使用」的模型下拉；除它之外只有方式下拉。
-    assert set(card.findChildren(QComboBox)) == ({card.backend, page.image_combo}
-                                                 if media == "image" else {card.backend})
-    assert card.findChildren(QSpinBox) == []
-    # 卡片头上的「测速 / 配置 / 收起面板」是开合动作，不是表单提交；抽屉里
-    # 能提交的只有一个「连接并保存」。
-    assert [b.text() for b in card.findChildren(QPushButton)
-            if not b.isHidden() and b.objectName() in {"mediaEngineConnect", "providerPrimary"}] == ["连接并保存"]
-    assert card.save(), card.status.text()
-    saved = video.load_video_config(page._video_path) if media == "video" else load_image_config(page.config_path()).comfyui
-    assert saved == settings
-    card.set_configuration({"backend": "comfyui", "comfyui": saved})
-    assert card.configuration()["comfyui"] == saved
+        video.save_video_config(project_config_path(window.project), settings)
+    else:
+        save_image_config(project_config_path(window.project), ImageGenerationConfig(backend="comfyui", comfyui=settings))
+
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    state = bridge._build_comfyui_state()
+    if media == "video":
+        assert state["videoEnabled"] is True
+        res = json.loads(bridge.saveComfyui(json.dumps({
+            "section": "video",
+            "videoUrl": "http://127.0.0.1:8188",
+            "videoEnabled": True,
+            "videoMode": state["videoMode"],
+            "videoPreset": state["videoPreset"],
+        })))
+        assert res["ok"] is True
+        saved = video.load_video_config(project_config_path(window.project))
+    else:
+        assert state["imageEnabled"] is True
+        res = json.loads(bridge.saveComfyui(json.dumps({
+            "section": "image",
+            "imageUrl": "http://127.0.0.1:8188",
+            "imageEnabled": True,
+            "imageMode": state["imageMode"],
+            "imagePreset": state["imagePreset"],
+        })))
+        assert res["ok"] is True
+        saved = load_image_config(project_config_path(window.project)).comfyui
+    assert saved["parameters"] == settings["parameters"]
+    assert saved["workflow"] == settings["workflow"]
+    dialog.reject()
 
 
 @pytest.mark.parametrize("media", ["image", "video"])

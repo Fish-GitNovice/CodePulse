@@ -282,3 +282,104 @@ def test_close_project_releases_preview_server_for_clean_folder_removal(tmp_path
     assert previews.close_project(space) == 0
     shutil.rmtree(space)
     assert not space.exists()
+
+
+def test_static_preview_security_guards_host_mime_and_directory_fallback(frontend, tmp_path):
+    from urllib.request import Request
+    from codepulse.tool.static_preview import StartPreview, validate_preview_path
+
+    url, _ = frontend
+    base = url.rsplit('/', 1)[0]
+
+    for bad_args in ({'path': ''}, {'path': 'a.py'}, {'path': 'a.html\x00'}, {'other': 'a.html'}):
+        with pytest.raises(ValueError):
+            validate_preview_path(bad_args)
+
+    # DNS rebinding guard: unknown Host header gets 403
+    req = Request(url, headers={'Host': 'evil.example:8080'})
+    with pytest.raises(HTTPError) as host_err:
+        urlopen(req, timeout=3)
+    assert host_err.value.code == 403
+
+    # Disallowed suffix (.py) and hidden subdirectory (.secret/index.html) get 403
+    (tmp_path / 'script.py').write_text('print(1)', encoding='utf-8')
+    hidden = tmp_path / '.secret'
+    hidden.mkdir()
+    (hidden / 'index.html').write_text('<h1>secret</h1>', encoding='utf-8')
+    for rel in ('script.py', '.secret/index.html', 'does-not-exist%00.html'):
+        with pytest.raises(HTTPError) as caught:
+            urlopen(f'{base}/{rel}', timeout=3)
+        assert caught.value.code in {400, 403}
+
+    # Subdirectory with index.html serves cleanly; subdirectory without index returns 403
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    (sub / 'index.html').write_text('<h1>sub-ok</h1>', encoding='utf-8')
+    with urlopen(f'{base}/sub/', timeout=3) as resp:
+        assert resp.status == 200 and b'sub-ok' in resp.read()
+    empty_sub = tmp_path / 'empty_sub'
+    empty_sub.mkdir()
+    with pytest.raises(HTTPError) as empty_err:
+        urlopen(f'{base}/empty_sub/', timeout=3)
+    assert empty_err.value.code == 403
+
+    # StartPreview checks sandbox and existence via BaseTool.execute error codes
+    tool = StartPreview(tmp_path)
+    outside = tmp_path.parent / 'out.html'
+    outside.write_text('<h1>out</h1>', encoding='utf-8')
+    res_out = asyncio.run(tool.execute({'path': str(outside)}))
+    assert res_out.is_error and res_out.code == 'path_outside_project'
+    res_miss = asyncio.run(tool.execute({'path': 'missing.html'}))
+    assert res_miss.is_error and res_miss.code == 'invalid_arguments' and '不存在' in res_miss.content
+
+
+def test_static_preview_records_lru_eviction_and_shared_server_stop(tmp_path):
+    from codepulse.tool.static_preview import StaticPreviews
+
+    mgr = StaticPreviews()
+    mgr.MAX_SERVERS = 2
+    seen_scopes = []
+    unsub = mgr.subscribe(lambda sc: seen_scopes.append(sc))
+
+    def _boom(_sc):
+        raise RuntimeError('listener error swallowed')
+
+    mgr.subscribe(_boom)
+    try:
+        dirs = [tmp_path / f'd{i}' for i in range(3)]
+        for idx, folder in enumerate(dirs):
+            folder.mkdir()
+            (folder / 'index.html').write_text(f'<h1>{idx}</h1>', encoding='utf-8')
+
+        # Idle (no scope) servers can be evicted by LRU when limit reached
+        mgr.start(dirs[0] / 'index.html')
+        mgr.start(dirs[1] / 'index.html')
+        mgr.start(dirs[2] / 'index.html')
+        assert len(mgr._servers) == 2
+
+        # Replace with scoped running servers up to limit -> 3rd raises ValueError
+        mgr.close()
+        mgr.start(dirs[0] / 'index.html', scope=(str(tmp_path), 's1'))
+        mgr.start(dirs[1] / 'index.html', scope=(str(tmp_path), 's2'))
+        assert len(seen_scopes) == 2
+        snaps = mgr.snapshots((str(tmp_path), 's1'))
+        assert len(snaps) == 1
+        sid1 = snaps[0].terminal_id
+        assert mgr.url_of(sid1) is not None
+        assert mgr.entry_of(sid1) == (dirs[0] / 'index.html').resolve()
+
+        with pytest.raises(ValueError, match='运行中的静态预览服务'):
+            mgr.start(dirs[2] / 'index.html', scope=(str(tmp_path), 's3'))
+
+        # Stopping one of two running records on the same root keeps the server alive
+        sid_extra = f'preview:{mgr._servers[dirs[0].resolve()][0].server_port}:extra'
+        mgr.start(dirs[0] / 'index.html', scope=(str(tmp_path), 'extra'))
+        assert mgr.stop_service(sid1) == 'cancelled'
+        assert mgr.stop_service(sid1) == 'already_finished'
+        assert mgr.stop_service('missing-id') == 'not_found'
+        assert mgr.url_of(sid_extra) is not None
+        assert mgr.url_of(sid1) is None
+        assert mgr.stop_service(sid_extra) == 'cancelled'
+        unsub()
+    finally:
+        mgr.close()

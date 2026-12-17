@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QVBoxLayout
 
 from codepulse import history as prompt_history, sessions
+from codepulse.command.dispatch import parse as parse_slash_command
 from codepulse.conversation import Conversation
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.chat.desktop_attachments import (
@@ -16,8 +18,10 @@ from codepulse.desktop.chat.desktop_attachments import (
     strip_attached_files_context,
 )
 from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
+from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font
+from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
 from codepulse.glass import GlassDialog, button, label
 from codepulse.hook import Event as HookEvent
 
@@ -28,6 +32,21 @@ TEAM_STOP_TIMEOUT = 15.0
 class _GlassTurnsMixin:
     """Turn dispatch, prompt hooks gate, team orchestration view, and stop controls."""
 
+    def _is_slash_command(self, prompt: str) -> bool:
+        name, arguments, slash = parse_slash_command(prompt)
+        if not slash:
+            return False
+        registry = getattr(self, "command_registry", None)
+        if registry is not None:
+            command = registry.lookup(name or ("help" if not arguments else ""))
+            if command is not None:
+                return True
+        if "\n" in prompt or self._attached_files or self._attached_images or arguments:
+            return False
+        if prompt == "/":
+            return True
+        return bool(name) and bool(re.fullmatch(r"[A-Za-z0-9_?-]+", name))
+
     def send(self):
         prompt = self.input.toPlainText().strip()
         if self._document_imports.pending_paths():
@@ -36,8 +55,10 @@ class _GlassTurnsMixin:
         if self._input_locked:
             self._set_status("正在执行 Skill，请稍候…", timeout_ms=3200)
             return
-        if prompt.startswith("/"):
+        if self._is_slash_command(prompt):
             self.input.clear()
+            if hasattr(self.input, "reset_history_navigation"):
+                self.input.reset_history_navigation()
             self._input_changed()
             self._dispatch_command(prompt)
             return
@@ -51,40 +72,144 @@ class _GlassTurnsMixin:
         if not prompt:
             prompt = "请查看我添加的图片或文件。"
         self.input.clear()
+        if hasattr(self.input, "reset_history_navigation"):
+            self.input.reset_history_navigation()
         self._input_changed()
         if self._submit(prompt, draft=draft) is False:
             self.input.setPlainText(draft)
             self._input_changed()
 
-    def _retry_failed_reply(self, message):
+    def _last_retryable_failure_row(self):
+        transcript = getattr(self, "transcript", None)
+        if transcript is None:
+            return None
+        last_fn = getattr(transcript, "_last_history_message", None)
+        last = last_fn() if callable(last_fn) else (transcript.messages[-1] if transcript.messages else None)
+        if last is None or not hasattr(last, "failure_card"):
+            return None
+        card = last.failure_card
+        if card.isHidden() or not getattr(card, "retryable", False):
+            return None
+        return last
+
+    def _dismiss_retry_notice(self):
+        row = self._last_retryable_failure_row()
+        self._dismissed_retry_message = row
+        notice = getattr(self, "retry_notice", None)
+        if notice is not None and not notice.isHidden():
+            notice.hide()
+            if hasattr(self, "_schedule_compose_relayout"):
+                self._schedule_compose_relayout()
+
+    def _sync_retry_notice(self, reset_dismissed: bool = False):
+        notice = getattr(self, "retry_notice", None)
+        if notice is None:
+            return
+        if reset_dismissed:
+            self._dismissed_retry_message = None
+        row = self._last_retryable_failure_row()
+        blocked = (
+            self.busy
+            or self._input_locked
+            or self._editing_message is not None
+            or getattr(self, "_clarification_card", None) is not None
+            or not getattr(self, "showing_chat", True)
+        )
+        should_show = row is not None and not blocked and row is not getattr(self, "_dismissed_retry_message", None)
+        was_visible = not notice.isHidden()
+        if should_show:
+            card = row.failure_card
+            notice.set_failure(
+                summary=card.details.text(),
+                progress=card.progress_prefix,
+                has_progress=card.has_progress,
+                enabled=True,
+            )
+            if not was_visible:
+                notice.show()
+                self._layout_stage()
+            else:
+                self._schedule_compose_relayout()
+        else:
+            if row is None:
+                self._dismissed_retry_message = None
+            notice.retry_button.setEnabled(False)
+            if was_visible:
+                notice.hide()
+                self._schedule_compose_relayout()
+
+    def _retry_failed_reply(self, message=None):
+        if message is None:
+            message = self._last_retryable_failure_row()
         last_fn = getattr(self.transcript, "_last_history_message", None)
         is_last = (last_fn() is message) if callable(last_fn) else (bool(self.transcript.messages) and self.transcript.messages[-1] is message)
         if (self.busy or self._input_locked or self._editing_message is not None
+                or message is None
                 or not is_last
                 or not hasattr(message, 'failure_card')
-                or message.failure_card.retry_button.isHidden()):
+                or not getattr(message.failure_card, 'retryable', False)):
             return
         self._resume_failed_turn()
 
+    def _require_configured_provider(self, draft: str = "") -> bool:
+        if getattr(self, "providers", None):
+            return True
+        configured = getattr(getattr(self, "config", None), "providers", None)
+        if configured:
+            self._set_status("当前所有模型提供商均已停用，请在「设置 → 模型与服务」中启用至少一个提供商", timeout_ms=4500)
+        else:
+            self._set_status("尚未配置模型，请先在「设置 → 模型」中添加模型与 API Key", timeout_ms=4500)
+        if draft and not self.input.toPlainText():
+            self.input.setPlainText(draft)
+            self._input_changed()
+        open_fn = getattr(self, "open_settings", None)
+        if callable(open_fn):
+            open_fn("models")
+        return False
+
     def _resume_failed_turn(self):
+        if not self._require_configured_provider():
+            return
+        self._dismissed_retry_message = None
+        notice = getattr(self, "retry_notice", None)
+        if notice is not None:
+            notice.retry_button.setEnabled(False)
+            if not notice.isHidden():
+                notice.hide()
+                if hasattr(self, "_schedule_compose_relayout"):
+                    self._schedule_compose_relayout()
         history = self.conversation.history
         last = history[-1] if history else None
         if last is not None and last.role == 'assistant' and (last.turn_status == 'failed' or last.turn_error):
             self.conversation.replace_messages(history[:-1])
+            transcript = getattr(self, "transcript", None)
+            if transcript is not None and getattr(transcript, "messages", None):
+                tail_row = transcript.messages[-1]
+                if getattr(tail_row, "role", None) == "assistant" and hasattr(transcript, "remove_message"):
+                    transcript.remove_message(tail_row)
+            view = getattr(self, "conversation_view", None)
+            if view is not None:
+                from codepulse.desktop.chat.desktop_conversations import history_version
+                view._view_history_version = history_version(self.conversation)
         self._set_chat_mode(True)
+        view = getattr(self, "conversation_view", None)
+        if view is not None and hasattr(view, "note_user_activity"):
+            view.note_user_activity()
         self._start_message('assistant')
         self._launch_turn()
 
     def _submit(self, prompt: str, draft: str = "", *, include_attachments=True, extra_context: str = ""):
         if self.busy or not prompt:
-            return
+            return False
+        if not self._require_configured_provider(draft):
+            return False
         monitor = self._model_config_watch
         if monitor is not None:
             monitor.check_now()
-        from codepulse.desktop.chat.desktop_clarification import close_question
-        close_question(self)
         events = self._prompt_gate_events()
         if events:
+            from codepulse.desktop.chat.desktop_clarification import close_question
+            close_question(self)
             self._hold_prompt_for_gate(
                 prompt, events, draft, include_attachments=include_attachments, extra_context=extra_context,
             )
@@ -116,18 +241,42 @@ class _GlassTurnsMixin:
         if overview is not None:
             overview.on_turn_state_sync()
         if HookEvent.USER_PROMPT_SUBMIT in events:
-            self._set_status("正在检查提示词策略…")
+            self._set_status("正在检查提示词策略…", timeout_ms=10000)
         if HookEvent.SESSION_START in events:
             self._session_hooks_started = True
+        queue_mgr = getattr(self, "_pending_queue", None)
+        if not getattr(queue_mgr, "_flushing_queued", False):
+            view = getattr(self, "conversation_view", None)
+            if view is not None and hasattr(view, "note_user_activity"):
+                view.note_user_activity()
         self.session_runs.start_gate(prompt, events, draft)
 
     async def _run_prompt_gate(self, prompt: str, events: tuple[HookEvent, ...]):
+        runtime_setup = getattr(self, "_runtime_setup", None)
+        if runtime_setup is not None and hasattr(runtime_setup, "bind_hook_subagent_runner"):
+            runtime_setup.bind_hook_subagent_runner(getattr(self, "hook_engine", None))
         for event in events:
             extra = {"prompt": prompt} if event is HookEvent.USER_PROMPT_SUBMIT else {}
             result = await self._dispatch_hook(event, **extra)
             if event is HookEvent.USER_PROMPT_SUBMIT and result.blocked:
                 return result
         return None
+
+    def _restore_gate_draft(self, draft: str, held_files: dict, held_images: dict) -> None:
+        if not self.input.toPlainText():
+            if draft:
+                self.input.setPlainText(draft)
+                self._input_changed()
+            if held_files or held_images:
+                self._attached_files.update(held_files)
+                self._attached_images.update(held_images)
+                self._refresh_attachments()
+            return
+        if draft or held_files or held_images:
+            self._pending_prompt_queue.appendleft(
+                PendingMessage(draft, dict(held_files), dict(held_images), kind="held")
+            )
+            self._sync_pending_messages()
 
     def _finish_prompt_gate(self, blocked) -> None:
         pending = self._pending_prompt
@@ -136,6 +285,8 @@ class _GlassTurnsMixin:
         self.session_runs.finished()
         self._pending_prompt = None
         self.busy = False
+        if hasattr(self, "_clear_transient_toast"):
+            self._clear_transient_toast("正在检查提示词策略…")
         if hasattr(self, "_sync_sleep_guard"):
             self._sync_sleep_guard()
         if hasattr(self, "transcript"):
@@ -157,48 +308,62 @@ class _GlassTurnsMixin:
                 self._pending_prompt_queue.appendleft(staged)
                 self._sync_pending_messages()
                 self._notice(blocked.blocked_result(), error=True)
+                from codepulse.desktop.chat.desktop_clarification import pending_question, show_question
+                if (pending_question(self.conversation) is not None
+                        and getattr(self, "_clarification_card", None) is None
+                        and getattr(self, "_clarification_reopen", None) is None):
+                    show_question(self)
                 return
             files, images = self._attached_files, self._attached_images
             self._attached_files, self._attached_images = dict(staged.files), dict(staged.images)
+            started = False
             try:
-                self._begin_turn(prompt)
+                started = self._begin_turn(
+                    prompt, include_attachments=include_attachments, extra_context=extra_context,
+                )
             finally:
                 self._attached_files, self._attached_images = files, images
                 self._refresh_attachments()
+            if started is False:
+                staged.kind = 'held'
+                self._pending_prompt_queue.appendleft(staged)
+                self._sync_pending_messages()
             return
         if blocked is not None:
             self._set_status("")
-            if draft:
-                self.input.setPlainText(draft)
-                self._input_changed()
-            if held_files or held_images:
-                self._attached_files.update(held_files)
-                self._attached_images.update(held_images)
-                self._refresh_attachments()
+            self._restore_gate_draft(draft, held_files, held_images)
             self._notice(blocked.blocked_result(), error=True)
+            from codepulse.desktop.chat.desktop_clarification import pending_question, show_question
+            if (pending_question(self.conversation) is not None
+                    and getattr(self, "_clarification_card", None) is None
+                    and getattr(self, "_clarification_reopen", None) is None):
+                show_question(self)
             return
         if include_attachments and (held_files or held_images):
             files, images = self._attached_files, self._attached_images
             self._attached_files, self._attached_images = dict(held_files), dict(held_images)
+            started = False
             try:
                 started = self._begin_turn(prompt, include_attachments=True, extra_context=extra_context)
             finally:
-                if self._attached_files or self._attached_images:
-                    files.update(self._attached_files)
-                    images.update(self._attached_images)
-                self._attached_files, self._attached_images = files, images
+                if started is False:
+                    self._attached_files, self._attached_images = files, images
+                else:
+                    if self._attached_files or self._attached_images:
+                        files.update(self._attached_files)
+                        images.update(self._attached_images)
+                    self._attached_files, self._attached_images = files, images
                 self._refresh_attachments()
             if started is False:
-                if draft:
-                    self.input.setPlainText(draft)
-                    self._input_changed()
+                self._restore_gate_draft(draft, held_files, held_images)
             return
         started = self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
-        if started is False and draft:
-            self.input.setPlainText(draft)
-            self._input_changed()
+        if started is False:
+            self._restore_gate_draft(draft, held_files, held_images)
 
     def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = ""):
+        if not self._require_configured_provider():
+            return False
         if include_attachments and self._attached_images:
             resolved_images = self._resolve_images_dict(self._attached_images)
             if resolved_images is None:
@@ -206,6 +371,8 @@ class _GlassTurnsMixin:
             submitted_images = list(resolved_images.values())
         else:
             submitted_images = []
+        from codepulse.desktop.chat.desktop_clarification import close_question
+        close_question(self)
         self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, prompt)
         self.input.history = self.prompt_history
         if changed:
@@ -270,6 +437,11 @@ class _GlassTurnsMixin:
                          if previous_assistant is not None else None)
         self.session_controller.submit_user(prompt, images=submitted_images,
                                             attachment_context=self._turn_attachment_context, defer_checkpoint=True)
+        queue_mgr = getattr(self, "_pending_queue", None)
+        if not getattr(queue_mgr, "_flushing_queued", False):
+            view = getattr(self, "conversation_view", None)
+            if view is not None and hasattr(view, "note_user_activity"):
+                view.note_user_activity()
         self._set_chat_mode(True)
         sent = self.conversation.history[-1]
         transcript = self.transcript
@@ -299,6 +471,8 @@ class _GlassTurnsMixin:
         return True
 
     def _launch_turn(self, *, resuming_head=None):
+        if not self._require_configured_provider():
+            return False
         self.session_controller.prepare_turn()
         self._turn_provider_config = self._effective_provider_config(self.providers[self.provider_index])
         self.busy = True
@@ -343,6 +517,8 @@ class _GlassTurnsMixin:
         self._resume_turn_for_team(text)
 
     def _resume_turn_for_team(self, text):
+        if not self._require_configured_provider():
+            return
         self.session_id = self.session_id or self.context_runtime.session_id
         self._set_chat_mode(True)
         self.conversation.add_user(text)
@@ -377,6 +553,7 @@ class _GlassTurnsMixin:
         layout.addWidget(label("Agent Teams", font_size=20))
         layout.addWidget(label("队员由模型通过 TeamCreate / SpawnTeammate 建立；这里只做查看与停止。", "muted"))
         listing = QListWidget(dialog)
+        enable_item_view_hover(listing)
         detail = ChatPlainTextEdit(dialog)
         detail.setReadOnly(True)
         detail.setFont(text_font(14, mono=True))
@@ -503,8 +680,14 @@ class _GlassTurnsMixin:
         run = self.session_runs.current()
         if run is not None:
             run.runner.cancel()
-        elif self.loop and self.task and not self.loop.is_closed():
-            self.loop.call_soon_threadsafe(self.task.cancel)
+        else:
+            loop = self.loop
+            task = self.task
+            if loop is not None and task is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    pass
         approvals = self._approvals
         if approvals is not None:
             approvals.cancel_all()

@@ -106,7 +106,10 @@ class EditRewindController:
             return
         # “这条消息之后改了哪些文件”要在工作线程里比对（同编辑入口的探测），
         # 结果回来后先弹确认框；只有用户点确认后才停止运行中的回复并执行回退。
-        self._app._edit_probe = (message, index, target_content, target_images, "recall", self._app.conversation)
+        self._app._edit_probe = (
+            message, index, target_content, target_images, "recall",
+            self._app.conversation, dict(extract_attached_files(target_msg.attachment_context)),
+        )
         job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index))
         job.signals.completed.connect(self._edit_probe_finished, Qt.ConnectionType.QueuedConnection)
         self._app._edit_probe_job = job
@@ -142,15 +145,16 @@ class EditRewindController:
         message, index, target_content, target_images = probe[:4]
         mode = probe[4] if len(probe) > 4 else "edit"
         expected_conv = probe[5] if len(probe) > 5 else None
+        if expected_conv is not None and self._app.conversation is not expected_conv:
+            return
+        source_conv = expected_conv if expected_conv is not None else self._app.conversation
         target_files = probe[6] if len(probe) > 6 else extract_attached_files(
-            self._app.conversation.history[index].attachment_context
-            if 0 <= index < len(self._app.conversation.history) else ""
+            source_conv.history[index].attachment_context
+            if 0 <= index < len(source_conv.history) else ""
         )
         if error:
             logging.getLogger(__name__).warning("检查点比对失败：%s", error)
         snap_idx, changed_files = result if isinstance(result, tuple) else (None, [])
-        if expected_conv is not None and self._app.conversation is not expected_conv:
-            return
         if mode != "recall" and self._app.busy:
             return
         # 比对期间会话可能已被改写（压缩 / 回滚 / 另一次编辑）：对象或内容
@@ -160,6 +164,16 @@ class EditRewindController:
         current = self._app.conversation.history[index]
         if current.role != "user" or current.content != target_content:
             return
+        def _still_valid(*, require_idle: bool) -> bool:
+            if expected_conv is not None and self._app.conversation is not expected_conv:
+                return False
+            if require_idle and self._app.busy:
+                return False
+            if not 0 <= index < len(self._app.conversation.history):
+                return False
+            item = self._app.conversation.history[index]
+            return item.role == "user" and item.content == target_content
+
         if mode == "recall":
             # 撤回必须先确认：有文件差异走「确认撤回」弹窗（列明改动、可选还原），
             # 无差异也过一道简单确认，绝不静默删轮；点取消不打断正在运行的回复。
@@ -181,12 +195,16 @@ class EditRewindController:
                     return
                 # 弹窗期间仍在跑的回复可能刚改过文件：有检查点时一并还原，无改动则是空操作。
                 restore = bool(was_busy and snap_idx is not None)
+            if not _still_valid(require_idle=False):
+                return
             self._execute_confirmed_recall(message, index, target_content, snap_idx, restore)
             return
         if snap_idx is not None and changed_files:
             from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
             dialog = UndoConfirmDialog(self._app, changed_files)
             if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            if not _still_valid(require_idle=True):
                 return
             if dialog.restore_files():
                 self._rewind_to_checkpoint(snap_idx, target_content, target_images, target_files)
@@ -260,6 +278,9 @@ class EditRewindController:
                     if callable(sync_pending):
                         sync_pending()
         self._app.conversation.replace_messages(messages)
+        view = getattr(self._app, "conversation_view", None)
+        if view is not None and hasattr(view, "note_user_activity"):
+            view.note_user_activity()
         self._app._render_conversation()
         self._app._set_chat_mode(bool(messages))
         sid = self._app.session_id
@@ -308,12 +329,13 @@ class EditRewindController:
         # Historical rows may show a short preview. Edit the original message,
         # rather than the text currently laid out in its widget.
         self._app.input.setPlainText(target_content)
-        if target_files is None and 0 <= (message.history_index or -1) < len(self._app.conversation.history):
+        if target_files is None and message.history_index is not None and 0 <= message.history_index < len(self._app.conversation.history):
             target_files = extract_attached_files(self._app.conversation.history[message.history_index].attachment_context)
         self._app._attached_files = dict(target_files or {})
         self._app._attached_images = {f"history:{i}": image for i, image in enumerate(target_images)}
         self._app._refresh_attachments()
         self._app.edit_notice.show()
+        self._app._sync_retry_notice()
         self._app._layout_stage()
         self._app.input.setFocus()
         self._app.input.moveCursor(self._app.input.textCursor().MoveOperation.End)
@@ -324,6 +346,7 @@ class EditRewindController:
             return
         self._app._editing_message = None
         self._app.edit_notice.hide()
+        self._app._sync_retry_notice()
         if restore:
             self._app.input.setPlainText(self._app._edit_draft)
             if self._app._edit_attachments is not None:

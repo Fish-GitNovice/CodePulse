@@ -5,11 +5,11 @@ from contextlib import nullcontext
 import math
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QPoint, QPointF, Property, QRectF,
+    QEasingCurve, QEvent, QPoint, QPointF, Property, QRect, QRectF,
     QSize, Qt, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QCursor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF,
+    QColor, QCursor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -20,7 +20,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
 from codepulse.desktop.theme.desktop_popup import (
-    MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MAX_WIDTH, POPUP_ROW_HEIGHT, PopupToggle, WhitePopup, popup_font, popup_open,
+    POPUP_MARGIN, POPUP_MAX_WIDTH, POPUP_ROW_HEIGHT, PopupToggle, WhitePopup, popup_font, popup_open,
 )
 from codepulse.desktop.theme.desktop_tooltip import TIP_SIDE_PROPERTY
 from codepulse.desktop.theme.desktop_typography import control_font
@@ -129,9 +129,49 @@ FLAT_SELECTOR_SLACK = 3
 
 
 class LiquidPanel(QFrame):
+    _STATIC_SURFACE_NAMES = frozenset({
+        "composer", "fileAttachmentChip", "stage", "transcriptCard",
+        "workspacePanel", "sideRail", "mainPanel",
+    })
+
     def __init__(self, *, radius=25, strength=.8):
         super().__init__()
         self.radius, self.strength = radius, strength
+        self._hovered = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def _uses_hover_lens(self) -> bool:
+        return self.objectName() not in self._STATIC_SURFACE_NAMES
+
+    def enterEvent(self, event):
+        if self._uses_hover_lens():
+            self._hovered = True
+            self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hovered:
+            self._hovered = False
+            self.update()
+        elif self._uses_hover_lens():
+            self.update()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered and self._uses_hover_lens():
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self.update()
+        return super().event(event)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -152,7 +192,8 @@ class LiquidPanel(QFrame):
             # 附件芯片 / 文件夹芯片是画在白色卡上的玻璃，取色也得按浅色档来。
             lens = theme.light_surface() if self.property("lightIsland") else nullcontext()
             with lens:
-                paint_lens(painter, self.rect(), self.radius, strength=self.strength, hover=self.underMouse())
+                paint_lens(painter, self.rect(), self.radius, strength=self.strength,
+                           hover=(self._hovered or self.underMouse()))
 
     def _paint_composer(self, painter):
         """A uniform paper surface with a concentric 1-device-pixel hairline outline."""
@@ -863,7 +904,8 @@ class GlassChoiceRow(QPushButton):
         self.popup, self.index = popup, index
         self.title, self.description = title, description
         self.icon = icon
-        self.title_font = popup_font(14, 500)
+        self._hovered = False
+        self.title_font = popup_font(13, 500)
         self.selected_title_font = popup_font(14, 700)
         self.detail_font = popup_font(13)
         self.setFont(self.title_font)
@@ -872,19 +914,53 @@ class GlassChoiceRow(QPushButton):
             QRectF(0, 0, width, 1000), int(Qt.TextFlag.TextWordWrap), description)
         self.setFixedHeight(max(ui_px(48), ui_px(32) + round(bounds.height())) if description else ui_px(POPUP_ROW_HEIGHT))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setAccessibleName(title)
         self.setAccessibleDescription(description)
         self.clicked.connect(lambda: popup.choose(index))
+
+    def _set_hovered(self, hovered: bool):
+        want = bool(hovered) and self.isEnabled()
+        if self._hovered != want:
+            self._hovered = want
+            self.update()
+
+    def enterEvent(self, event):
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._set_hovered(True)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hovered(False)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._set_hovered(True)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self._set_hovered(False)
+        return super().event(event)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             selected = self.popup.selector.currentIndex() == self.index
-            if selected or self.underMouse() or self.hasFocus():
+            hovered = self._hovered or self.underMouse()
+            if selected or hovered or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("hover" if self.underMouse() or self.hasFocus() else "selected"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
+                painter.setBrush(theme.token_color("hover" if hovered or self.hasFocus() else "selected"))
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 7, 7)
             # 强调色只留给「完全访问权限」这一档（高风险提示）：选中它整行走橙色，
             # 其余档位无论是否选中一律普通黑，选中与否只靠右侧的勾选标记区分。
             selected = self.popup.selector.currentIndex() == self.index
@@ -938,22 +1014,22 @@ class GlassPopup(WhitePopup):
 
 
 class GlassChoicePopup(GlassPopup):
-    corner_radius = 14
+    corner_radius = 12
 
     def __init__(self, selector):
         super().__init__(selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.selector = selector
         detail_metrics = QFontMetricsF(popup_font(13))
         content_width = max((detail_metrics.horizontalAdvance(item[2]) for item in selector.items), default=0)
-        minimum = 260 if selector.heading == "工具权限" else 240
-        self.choice_width = min(ui_px(POPUP_MAX_WIDTH), max(ui_px(minimum), round(content_width)+2*(POPUP_MARGIN+6)+22))
-        self.setFont(control_font(15))
+        minimum = 232 if selector.heading == "工具权限" else 212
+        self.choice_width = min(ui_px(POPUP_MAX_WIDTH), max(ui_px(minimum), round(content_width)+2*(POPUP_MARGIN+4)+20))
+        self.setFont(control_font(14))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+6, POPUP_MARGIN+7, POPUP_MARGIN+6, POPUP_MARGIN+6)
-        layout.setSpacing(5)
+        layout.setContentsMargins(POPUP_MARGIN+4, POPUP_MARGIN+5, POPUP_MARGIN+4, POPUP_MARGIN+4)
+        layout.setSpacing(3)
         heading = label(selector.heading, "muted")
-        heading.setContentsMargins(10, 0, 0, 0)
-        theme.style_widget(heading, "color:@muted; font-size:13px;")
+        heading.setContentsMargins(8, 0, 0, 0)
+        theme.style_widget(heading, "color:@muted; font-size:11px; font-weight:500;")
         layout.addWidget(heading)
         self.scroll = QScrollArea()
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -963,7 +1039,7 @@ class GlassChoicePopup(GlassPopup):
         content = QWidget()
         choices = QVBoxLayout(content)
         choices.setContentsMargins(0, 0, 0, 0)
-        choices.setSpacing(3)
+        choices.setSpacing(2)
         self.rows = []
         for index, (title, _data, description, icon, _short) in enumerate(selector.items):
             row = GlassChoiceRow(self, index, title, description, icon)
@@ -971,8 +1047,8 @@ class GlassChoicePopup(GlassPopup):
             choices.addWidget(row)
         self.scroll.setWidget(content)
         content.setAutoFillBackground(False)
-        row_height = sum(row.height() for row in self.rows)+3*max(0, len(self.rows)-1)
-        self.scroll.setFixedHeight(min(330, row_height))
+        row_height = sum(row.height() for row in self.rows)+2*max(0, len(self.rows)-1)
+        self.scroll.setFixedHeight(min(300, row_height))
         layout.addWidget(self.scroll)
         self.setFixedWidth(self.choice_width)
         self.adjustSize()
@@ -1023,32 +1099,31 @@ class GlassChoicePopup(GlassPopup):
 # 没有说明列以后宽度改成**贴内容**：卡宽 = 最长标题 + 图标列 + 两侧留白，只在
 # [ADD_CARD_MIN_WIDTH, ADD_CARD_WIDTH] 之间夹一次。仍是浮层而不是输入区的延伸，
 # 长文件名（引用列表）最多撑到上限后被省略。
-ADD_CARD_WIDTH = 320
-ADD_CARD_MIN_WIDTH = 176
-ADD_ROW_HEIGHT = 34
+ADD_CARD_WIDTH = 264
+ADD_CARD_MIN_WIDTH = 148
+ADD_ROW_HEIGHT = 28
 # 行块（悬停/焦点底色）相对卡内沿的额外内缩：灰块要比卡片小一圈才读成"行"。
-ADD_ROW_INSET = 6
-ADD_ROW_RADIUS = 8
+ADD_ROW_INSET = 4
+ADD_ROW_RADIUS = 7
 # 行首图案列的列宽，以及它到标题的间距。2026-11-20 晚定稿：段首加号整列撤掉
 # ——图案自己就是"这行是什么"的标识（模板 menu-item 的 icon+gap 同款节奏），
 # 动作语义交给悬停/按下反馈，行内不再画「＋」。
-ADD_GLYPH_COLUMN = 18
-ADD_GLYPH_GAP = 10
-ADD_GLYPH_SIZE = 16
+ADD_GLYPH_COLUMN = 16
+ADD_GLYPH_GAP = 8
+ADD_GLYPH_SIZE = 14
 ADD_GLYPH_STROKE = 1.4
 # 标题右侧的留白（没有说明列了，这段就是纯留白）；有状态点/箭头再让出一格。
-ADD_TITLE_PAD = 14
-ADD_STATE_DOT = 12
+ADD_TITLE_PAD = 10
+ADD_STATE_DOT = 10
 # 行尾那枚「›」：**有下一层的行才画**（技能、连接器）。它是"点开还有东西"的唯一
 # 提示——2026-11-20 用户按参考稿定下的形态：父卡留在原地，子面板贴着它右侧展开。
-# 宽 14 / 笔画高 10 是与 34 行高、14 号字配出来的比例，再宽标题就开始缩。
-ADD_CHEVRON_WIDTH = 14
-ADD_CHEVRON_HEIGHT = 10
+ADD_CHEVRON_WIDTH = 12
+ADD_CHEVRON_HEIGHT = 8
 # 父卡与子卡之间（卡面到卡面）的缝：比行内缩大一档，两张卡才读成"两级"而不是
 # 一张被切开的宽卡。摆放算法在 `desktop_glass._submenu_origin`。
-ADD_SUBMENU_GAP = 10
+ADD_SUBMENU_GAP = 8
 # 分组线的上下留白：比行内距大一档，菜单才读成"几段"而不是"一串"。
-ADD_RULE_MARGIN = 4
+ADD_RULE_MARGIN = 3
 ADD_RULE_HEIGHT = 1 + 2 * ADD_RULE_MARGIN
 
 
@@ -1179,7 +1254,7 @@ class GlassAddRow(QPushButton):
         # 态已经掉了——不亮的话用户看不出这张面板是从哪一行长出来的。
         self.open = False
         self._lit_drawn = False
-        self.title_font = popup_font(14, 500)
+        self.title_font = popup_font(13, 500)
         # `theme.refresh_popup_fonts` 按行内 font 的 pixelSize 重算字号；detail_font
         # 留着是给刷新路径与既有测试用的同一个量（说明文字本身不再绘制）。
         self.detail_font = popup_font(13)
@@ -1189,6 +1264,8 @@ class GlassAddRow(QPushButton):
         # 卡片撑得比窗口还宽，标题就再也不会被省略。
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setAccessibleName(title)
         self.setAccessibleDescription(detail)
         self.setToolTip(detail)
@@ -1222,6 +1299,12 @@ class GlassAddRow(QPushButton):
         self._sync_parent_hover()
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if not getattr(self, "_lit_drawn", False) and self.rect().contains(event.position().toPoint()):
+            self.update()
+            self._sync_parent_hover()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
         self.update()
         self._sync_parent_hover()
@@ -1251,8 +1334,8 @@ class GlassAddRow(QPushButton):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
             enabled = self.isEnabled()
-            # 行首图案列（2026-11-20 晚）：加号撤掉，图案自己站到 11 这一列。
-            glyph_left = 11.0
+            # 行首图案列（2026-11-20 晚）：加号撤掉，图案自己站到 9 这一列。
+            glyph_left = 9.0
             self._paint_glyph(painter, QRectF(glyph_left, 0,
                                               ui_px(ADD_GLYPH_COLUMN), self.height()))
             left = glyph_left + ui_px(ADD_GLYPH_COLUMN) + ui_px(ADD_GLYPH_GAP)
@@ -1362,7 +1445,7 @@ class GlassAddPopup(GlassPopup):
     它是一张浮层，不是输入区的延伸。
     """
 
-    corner_radius = 14
+    corner_radius = 12
 
     # 卡面细亮边（模板 border-white/[0.09]）已提升为 WhitePopup 基类默认
     # （`desktop_popup.popup_card_border`），所有弹窗统一有一道轮廓线；
@@ -1390,11 +1473,12 @@ class GlassAddPopup(GlassPopup):
                 has_submenu = has_submenu or bool(entry.get("submenu"))
             else:
                 titles.append(entry[1])
-        metrics = QFontMetricsF(popup_font(14, 500))
+        metrics = QFontMetricsF(popup_font(13, 500, scaled=False))
         widest = max((metrics.horizontalAdvance(title) for title in titles), default=0.0)
-        needed = (2 * (POPUP_MARGIN + ADD_ROW_INSET) + 11 + ADD_GLYPH_COLUMN + ADD_GLYPH_GAP
-                  + widest + ADD_TITLE_PAD + (ADD_STATE_DOT if has_state else 0)
-                  + (ADD_CHEVRON_WIDTH if has_submenu else 0))
+        card_needed = (2 * ADD_ROW_INSET + 9 + ADD_GLYPH_COLUMN + ADD_GLYPH_GAP
+                       + widest + ADD_TITLE_PAD + (ADD_STATE_DOT if has_state else 0)
+                       + (ADD_CHEVRON_WIDTH if has_submenu else 0))
+        needed = 2 * POPUP_MARGIN + ui_px(math.ceil(card_needed))
         limit = ui_px(ADD_CARD_WIDTH) if width is None else min(ui_px(ADD_CARD_WIDTH), int(width))
         return int(max(min(limit, needed), min(ui_px(ADD_CARD_MIN_WIDTH), limit)))
 
@@ -1412,12 +1496,12 @@ class GlassAddPopup(GlassPopup):
         self.setFixedWidth(self._card_width(actions, width))
         layout = QVBoxLayout(self)
         inset = POPUP_MARGIN + ADD_ROW_INSET
-        layout.setContentsMargins(inset, POPUP_MARGIN + 6, inset, POPUP_MARGIN + 6)
-        layout.setSpacing(2)
+        layout.setContentsMargins(inset, POPUP_MARGIN + 4, inset, POPUP_MARGIN + 4)
+        layout.setSpacing(1)
         heading_label = label(heading, "muted")
-        heading_label.setContentsMargins(3, 0, 0, 0)
-        theme.style_widget(heading_label, "color:@muted; font-size:13px;")
-        set_ui_height(heading_label, 20)
+        heading_label.setContentsMargins(6, 0, 0, 0)
+        theme.style_widget(heading_label, "color:@muted; font-size:11px; font-weight:500;")
+        set_ui_height(heading_label, 18)
         layout.addWidget(heading_label)
         self.rows, self.rules = [], []
         for entry in actions:
@@ -1440,10 +1524,10 @@ class GlassAddPopup(GlassPopup):
             layout.addWidget(row)
             self.rows.append(row)
         items = 1 + len(self.rows) + len(self.rules)
-        self.setFixedHeight(2 * (POPUP_MARGIN + 6) + ui_px(20)
+        self.setFixedHeight(2 * (POPUP_MARGIN + 4) + ui_px(18)
                             + ui_px(ADD_ROW_HEIGHT) * len(self.rows)
                             + ui_px(ADD_RULE_HEIGHT) * len(self.rules)
-                            + 2 * max(0, items - 1))
+                            + 1 * max(0, items - 1))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1572,33 +1656,32 @@ class GlassAddPopup(GlassPopup):
 # 文字塞进一行菜单行的高度，卡宽约父卡的 1.6 倍，整卡只比父卡高一点。照这个比例
 # 定数：行高压到 38，宽压到 305，两张卡才读成同一层（"太大了"两轮反馈的终值）。
 
-SKILL_CARD_WIDTH = 305
-SKILL_CARD_MIN_WIDTH = 260
-# 列表区最高 280。它只是**设计上限**——真正能长多高由 `fit_to_height`
+SKILL_CARD_WIDTH = 264
+SKILL_CARD_MIN_WIDTH = 228
+# 列表区最高 252。它只是**设计上限**——真正能长多高由 `fit_to_height`
 # 按屏幕剩余高度决定。
-SKILL_LIST_MAX_HEIGHT = 280
-SKILL_ROW_GAP = 2
-# 两行式行：4 上留白 + 16 标题 + 1 缝 + 说明行 + 3 下留白。参考稿的行距与
-# 父卡菜单行一致，文字上下几乎没有呼吸感——紧就是它的形态。
-SKILL_ROW_HEIGHT = 38
+SKILL_LIST_MAX_HEIGHT = 252
+SKILL_ROW_GAP = 1
+# 两行式行：3 上留白 + 15 标题 + 1 缝 + 说明行 + 3 下留白。
+SKILL_ROW_HEIGHT = 35
 # 底部动作行（只有一行字 + 一枚线性图标），与「添加」卡行高同档。
-SKILL_ACTION_HEIGHT = 34
-SKILL_BADGE_SIZE = 18
-SKILL_TITLE_HEIGHT = 16
+SKILL_ACTION_HEIGHT = 28
+SKILL_BADGE_SIZE = 16
+SKILL_TITLE_HEIGHT = 15
 # 行内左右留白、徽标到文字的间距。量宽与绘制共用这一套数（见 `_text_width`）。
 # 行内只留 2：徽标左缘要与搜索框左缘对齐——参考稿那两条竖线是齐的，多缩一格
 # 就能看出"列表比搜索框往里挪了一截"。
 SKILL_ROW_PAD_X = 2
-SKILL_BADGE_GAP = 8
+SKILL_BADGE_GAP = 7
 # 列表与底部动作之间：**不画线**，用一段比行距更宽的留白分段（参考稿如此）。
-SKILL_ACTION_GAP = 8
+SKILL_ACTION_GAP = 6
 
 # 列表宽度不再给滚动条留位：纵向条在子卡里改成常隐（滚轮仍可滚），行块左右
 # 才会对称——参考稿那两侧是等宽的。
-SUB_SEARCH_HEIGHT = 32
-SUB_SEARCH_RADIUS = 8
+SUB_SEARCH_HEIGHT = 28
+SUB_SEARCH_RADIUS = 7
 SUB_SEARCH_ICON = 12
-SUB_SEARCH_ICON_INSET = 9
+SUB_SEARCH_ICON_INSET = 8
 
 # 徽标配色：饱和实心圆 + 压在上面的字。只求"相邻两项颜色不同、能一眼分开"，
 # 不做语义映射（技能类别本来也不稳定）。
@@ -1724,6 +1807,8 @@ class SkillRow(QPushButton):
         self.detail_font = popup_font(11)
         self.setFont(self.title_font)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setAccessibleName(title)
         self.setAccessibleDescription(detail)
         # 宽度由面板给：QPushButton 的 sizeHint 跟着文本走，一条长描述能把卡片
@@ -1777,6 +1862,11 @@ class SkillRow(QPushButton):
         # 时候，光标几何那时自愈。
         self.update()
         super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not getattr(self, "_lit_drawn", False) and self.rect().contains(event.position().toPoint()):
+            self.update()
+        super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         self.update()
@@ -1893,7 +1983,7 @@ class SkillPanel(GlassPopup):
     反推列表能放几行，卡片整体永不越出屏幕。
     """
 
-    corner_radius = 14
+    corner_radius = 12
     on_close = None
     on_resize = None
     _close_notified = False
@@ -1920,8 +2010,8 @@ class SkillPanel(GlassPopup):
         # 纵向滚动条常隐（滚轮/键盘照样滚），行块才会左右对称。
         self._content_width = requested - 2 * inset
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(inset, POPUP_MARGIN + 10, inset, POPUP_MARGIN + 10)
-        layout.setSpacing(ui_px(6))
+        layout.setContentsMargins(inset, POPUP_MARGIN + 6, inset, POPUP_MARGIN + 6)
+        layout.setSpacing(ui_px(4))
         # 标题**不上屏**：参考稿的第一行就是搜索框。控件留着只是为了
         # `_sync_heading` 有个地方写「已激活 N」——它是无障碍与测试读的状态，
         # 屏幕上由行尾那枚勾回显。
@@ -2150,20 +2240,20 @@ class SkillPanel(GlassPopup):
 #
 # 行只有一行文字：外部服务的启动命令往往很长，塞进卡里只能截成
 # 「npx -y @modelcontext…」，读不出是哪个服务。完整命令留在 tooltip 里。
-CONNECTOR_CARD_WIDTH = 305
-CONNECTOR_CARD_MIN_WIDTH = 260
+CONNECTOR_CARD_WIDTH = 264
+CONNECTOR_CARD_MIN_WIDTH = 228
 # 设计上限，真正的高度由 `fit_to_height` 按屏幕剩余高度定（见 SKILL_LIST_MAX_HEIGHT）。
-# 最多展示 5 行连接器（5 * 38 + 4 * 2 = 198），超出后在列表内滚动，避免连接器过多时弹窗拉得过长。
-CONNECTOR_LIST_MAX_HEIGHT = 198
-CONNECTOR_ROW_GAP = 2
-CONNECTOR_ROW_HEIGHT = 38
-CONNECTOR_BADGE_SIZE = 18
+# 最多展示 5 行连接器（5 * 32 + 4 * 1 = 164），超出后在列表内滚动，避免连接器过多时弹窗拉得过长。
+CONNECTOR_LIST_MAX_HEIGHT = 164
+CONNECTOR_ROW_GAP = 1
+CONNECTOR_ROW_HEIGHT = 32
+CONNECTOR_BADGE_SIZE = 16
 # 行尾开关：iOS 比例（宽 ≈ 1.7 × 高）的胶囊轨 + 白钮，尺寸固定——以前那枚
 # 「已启用 / 启用」文字胶囊的宽度跟着字走，中英混排时行尾参差不齐。
-CONNECTOR_SWITCH_WIDTH = 34
-CONNECTOR_SWITCH_HEIGHT = 20
-# 右缘内缩与左侧徽标对称（徽标也压在 10px 上）。
-CONNECTOR_SWITCH_INSET = 10
+CONNECTOR_SWITCH_WIDTH = 30
+CONNECTOR_SWITCH_HEIGHT = 18
+# 右缘内缩与左侧徽标对称（徽标也压在 8px 上）。
+CONNECTOR_SWITCH_INSET = 8
 
 # 状态的文字口径：只进 tooltip / 无障碍描述，屏幕上画的是开关本身。
 _CONNECTOR_STATE_TEXT = {True: "已启用", False: "已停用"}
@@ -2327,7 +2417,7 @@ class ConnectorPanel(GlassPopup):
     会停在"已启用"上。调用方按返回值调 `set_enabled` 回填真实状态。
     """
 
-    corner_radius = 14
+    corner_radius = 12
     on_close = None
     on_resize = None
     _close_notified = False
@@ -2351,8 +2441,8 @@ class ConnectorPanel(GlassPopup):
         # 与技能卡同一套：纵向条常隐，行块左右对称，标题不上屏。
         self._content_width = requested - 2 * inset
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(inset, POPUP_MARGIN + 10, inset, POPUP_MARGIN + 10)
-        layout.setSpacing(ui_px(6))
+        layout.setContentsMargins(inset, POPUP_MARGIN + 6, inset, POPUP_MARGIN + 6)
+        layout.setSpacing(ui_px(4))
 
         self._heading_base = heading
         self.heading = label(heading, "muted")
@@ -2554,19 +2644,59 @@ class ConnectorPanel(GlassPopup):
         super().keyPressEvent(event)
 
 
+_SESSION_MENU_ICONS: dict[str, str] = {
+    "pin": (
+        '<path d="M12 17v5"/>'
+        '<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>'
+    ),
+    "unpin": (
+        '<path d="M12 17v5"/>'
+        '<path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/>'
+        '<path d="m2 2 20 20"/>'
+        '<path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/>'
+    ),
+    "rename": (
+        '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/>'
+        '<path d="m15 5 4 4"/>'
+    ),
+    "export": (
+        '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>'
+        '<polyline points="17 8 12 3 7 8"/>'
+        '<line x1="12" y1="3" x2="12" y2="15"/>'
+    ),
+    "trash": (
+        '<path d="M3 6h18"/>'
+        '<path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>'
+        '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>'
+        '<line x1="10" y1="11" x2="10" y2="17"/>'
+        '<line x1="14" y1="11" x2="14" y2="17"/>'
+    ),
+    "folder": (
+        '<path d="M3.25 7.5A2.25 2.25 0 0 1 5.5 5.25h3.35a1.8 1.8 0 0 1 1.44.72l.82 1.08'
+        'h7.39a2.25 2.25 0 0 1 2.25 2.25V17.5a2.25 2.25 0 0 1-2.25 2.25h-13'
+        'A2.25 2.25 0 0 1 3.25 17.5Z" fill="currentColor" fill-opacity=".08"/>'
+        '<path d="M3.5 9.6h17"/>'
+    ),
+    "remove": (
+        '<path d="M18 6 6 18"/>'
+        '<path d="m6 6 12 12"/>'
+    ),
+}
+
+
 class _SessionMenuRule(QWidget):
     """会话/文件菜单分组细线：绘制 1 物理像素分隔线，避免多段 spacer 拉开过大空隙。"""
 
     def __init__(self, parent=None, *, compact: bool = False):
         super().__init__(parent)
         self._compact = compact
-        set_ui_height(self, 9 if compact else 11)
+        set_ui_height(self, 7 if compact else 11)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def paintEvent(self, event):
         from codepulse.desktop.theme.desktop_ui import draw_hairline
 
-        inset = ui_px(4) if self._compact else 0
+        inset = ui_px(6) if self._compact else ui_px(4)
         with QPainter(self) as painter:
             draw_hairline(
                 painter,
@@ -2578,57 +2708,180 @@ class _SessionMenuRule(QWidget):
 
 
 class MenuRow(QPushButton):
-    """菜单行：勾选态在右侧自绘对勾；支持可选副标题双行布局。
+    """事件驱动自绘菜单行：统一绘制悬停胶囊、主题感知矢量图标、居中文本与对勾。
 
-    `QPushButton` 只有一个左图标，勾不能走 `setIcon`（会顶掉左边那个类型图标），
-    所以背景和文字交给 QSS 画，勾与双行副标题在这一层补。
+    不依赖 QSS `:hover`：Windows 150% DPI 与 `Qt::Popup` 下 QSS `:hover` 易因
+    Enter 丢失或分数像素边界错位而无响应；这里由显式 `_hovered` 与父弹层的
+    `_sync_hover_at` 共同驱动重绘，并支持 `icon_name`（随主题与悬停变色）及
+    外部传入的 `QIcon`。
     """
 
-    def __init__(self, text="", parent=None, *, subtitle="", compact: bool = False):
+    def __init__(self, text="", parent=None, *, subtitle="", compact: bool = False,
+                 icon_name: str = ""):
         self._title = str(text)
         self._subtitle = str(subtitle or "")
         self._compact = bool(compact)
-        super().__init__("" if self._subtitle else self._title, parent)
+        self._icon_name = str(icon_name or "")
+        self._hovered = False
+        super().__init__(self._title, parent)
         self.setProperty("keyboardFocus", False)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
 
     def text(self):
-        return self._title if self._subtitle else super().text()
+        return self._title
 
     def setText(self, text):
         self._title = str(text)
-        super().setText("" if self._subtitle else self._title)
+        super().setText(self._title)
         self.update()
 
     def set_subtitle(self, subtitle):
         self._subtitle = str(subtitle or "")
-        super().setText("" if self._subtitle else self._title)
         self.update()
 
-    def enterEvent(self, event):
+    def set_icon_name(self, icon_name: str):
+        self._icon_name = str(icon_name or "")
+        self.update()
+
+    def has_visual_icon(self) -> bool:
+        return bool(self._icon_name and self._icon_name in _SESSION_MENU_ICONS) or not self.icon().isNull()
+
+    def set_hovered(self, hovered: bool):
+        want = bool(hovered) and self.isEnabled()
+        if self._hovered != want:
+            self._hovered = want
+            self.update()
+
+    def _notify_parent_hover(self, entering: bool):
         parent = self.parentWidget()
-        clear = getattr(parent, "_clear_keyboard_focus", None)
-        if callable(clear):
-            clear()
+        if parent is None:
+            return
+        if entering:
+            clear = getattr(parent, "_clear_keyboard_focus", None)
+            if callable(clear):
+                clear()
+            setter = getattr(parent, "_set_hovered_row", None)
+            if callable(setter):
+                setter(self if self.isEnabled() else None)
+                return
+            self.set_hovered(True)
+        else:
+            setter = getattr(parent, "_on_row_left", None)
+            if callable(setter):
+                setter(self)
+                return
+            self.set_hovered(False)
+
+    def enterEvent(self, event):
+        self._notify_parent_hover(True)
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if self.rect().contains(event.position().toPoint()):
+            self._notify_parent_hover(True)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._notify_parent_hover(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._notify_parent_hover(True)
+        elif kind == QEvent.Type.HoverLeave:
+            self._notify_parent_hover(False)
+        elif kind == QEvent.Type.WindowDeactivate or (kind == QEvent.Type.EnabledChange and not self.isEnabled()):
+            self.set_hovered(False)
+        return super().event(event)
+
     def paintEvent(self, event):
-        super().paintEvent(event)
+        from codepulse.desktop.theme import svg_icon
+
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            enabled = self.isEnabled()
+            danger = bool(self.property("danger"))
+            kb_focus = bool(self.property("keyboardFocus")) and self.hasFocus()
+            active = enabled and (self._hovered or kb_focus or self.isDown())
+            pressed = enabled and self.isDown()
+            dark = theme.is_dark()
+
+            pill = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+            radius = float(ui_px(7 if self._compact else 8))
+            if active:
+                if danger:
+                    fill = QColor(theme.token_color("danger_soft"))
+                    if pressed:
+                        fill.setAlpha(min(255, int(fill.alpha() * 1.35) + 12))
+                    border = QColor(theme.token_color("danger_ink"))
+                    border.setAlpha(42 if dark else 26)
+                else:
+                    if pressed:
+                        fill = QColor(255, 255, 255, 30) if dark else QColor(theme.token_color("selected"))
+                    else:
+                        fill = QColor(255, 255, 255, 20) if dark else QColor(theme.token_color("hover"))
+                    border = QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 6)
+                theme.paint_surface(painter, pill, radius, fill=fill, border=border)
+
+            parent = self.parentWidget()
+            has_icon_col = bool(
+                parent is not None
+                and getattr(parent, "_has_icon_column", None) is not None
+                and parent._has_icon_column()
+            )
+            pad_x = float(ui_px(8 if self._compact else 11))
+            icon_sz = ui_px(14 if self._compact else 16)
+            icon_gap = float(ui_px(7 if self._compact else 9))
+
+            if self.has_visual_icon():
+                ix = round(pad_x)
+                iy = round((self.height() - icon_sz) / 2.0)
+                if self._icon_name and self._icon_name in _SESSION_MENU_ICONS:
+                    if not enabled:
+                        icon_color = theme.token("faint")
+                    elif danger:
+                        icon_color = theme.token("danger_ink")
+                    elif active:
+                        icon_color = theme.token("ink")
+                    else:
+                        icon_color = theme.token("muted")
+                    pm = svg_icon.svg_pixmap(
+                        _SESSION_MENU_ICONS[self._icon_name],
+                        icon_color,
+                        dpr=self.devicePixelRatioF(),
+                        width=icon_sz,
+                        height=icon_sz,
+                    )
+                    painter.drawPixmap(ix, iy, pm)
+                else:
+                    mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
+                    self.icon().paint(painter, QRect(ix, iy, icon_sz, icon_sz), Qt.AlignmentFlag.AlignCenter, mode)
+
+            left = pad_x + (float(icon_sz) + icon_gap if has_icon_col else 0.0)
+            right_pad = float(ui_px(22 if self._compact else 26)) if self.isCheckable() else float(ui_px(6 if self._compact else 11))
+            width = max(1.0, float(self.width()) - left - right_pad)
+
+            if not enabled:
+                title_color = theme.token_color("faint")
+            elif danger:
+                title_color = theme.token_color("danger_ink")
+            else:
+                title_color = theme.token_color("ink")
+
+            painter.setFont(self.font())
+            painter.setPen(title_color)
+            title_elided = QFontMetricsF(self.font()).elidedText(
+                self._title, Qt.TextElideMode.ElideRight, width
+            )
             if self._subtitle:
-                enabled = self.isEnabled()
-                title_color = theme.token_color(
-                    "danger_ink" if enabled and self.property("danger") else ("ink" if enabled else "faint")
-                )
                 sub_color = theme.token_color("muted" if enabled else "faint")
-                painter.setFont(self.font())
-                painter.setPen(title_color)
-                left = 12.0
-                width = max(0.0, self.width() - 24.0)
-                title_elided = QFontMetricsF(self.font()).elidedText(
-                    self._title, Qt.TextElideMode.ElideRight, max(1.0, width)
-                )
                 typography.draw_text_centred(
                     painter,
                     QRectF(left, float(ui_px(4)), width, float(ui_px(19))),
@@ -2638,21 +2891,28 @@ class MenuRow(QPushButton):
                 painter.setFont(sub_font)
                 painter.setPen(sub_color)
                 sub_elided = QFontMetricsF(sub_font).elidedText(
-                    self._subtitle, Qt.TextElideMode.ElideRight, max(1.0, width)
+                    self._subtitle, Qt.TextElideMode.ElideRight, width
                 )
                 typography.draw_text_centred(
                     painter,
                     QRectF(left, float(ui_px(22)), width, float(ui_px(16))),
                     sub_elided,
                 )
+            else:
+                typography.draw_text_centred(
+                    painter,
+                    QRectF(left, 0.0, width, float(self.height())),
+                    title_elided,
+                )
+
             if not self.isChecked():
                 return
-            pen = QPen(theme.token_color('ink_soft'), 1.8 if self._compact else 1.7)
+            pen = QPen(theme.token_color("ink" if active else "ink_soft"), 1.8 if self._compact else 1.7)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
             right = self.width() - (ui_px(9) if self._compact else 13)
-            middle = self.height() / 2
+            middle = self.height() / 2.0
             path = QPainterPath()
             path.moveTo(right - 9.5, middle + .4)
             path.lineTo(right - 6.4, middle + 3.5)
@@ -2666,15 +2926,17 @@ class GlassSessionPopup(GlassAddPopup):
     # 明显缩进白卡内沿，白边读起来像画框，文字上下仍各有 7px 余量不至于挤。
     # 紧凑模式（compact=True）则对齐「自定义显示项」卡片：12px 圆角、5/6px 边缘留白、
     # 26px 行高、6px 行圆角与 1px 行距。
-    ROW_HEIGHT = 28
-    INSET = 10
+    ROW_HEIGHT = 32
+    COMPACT_ROW_HEIGHT = 25
+    INSET = 8
+    COMPACT_INSET = 4
 
     @staticmethod
     def _fit_width(actions, *, compact: bool) -> int:
         row_size = 13 if compact else 14
-        row_metrics = QFontMetricsF(popup_font(row_size, 500))
-        info_metrics = QFontMetricsF(popup_font(12 if compact else 13, 400))
-        sub_metrics = QFontMetricsF(popup_font(11, 400))
+        row_metrics = QFontMetricsF(popup_font(row_size, 500, scaled=False))
+        info_metrics = QFontMetricsF(popup_font(12 if compact else 13, 400, scaled=False))
+        sub_metrics = QFontMetricsF(popup_font(11, 400, scaled=False))
         widest = 0.0
         has_icon = False
         has_check = False
@@ -2689,30 +2951,33 @@ class GlassSessionPopup(GlassAddPopup):
                     if sub:
                         row_w = max(row_w, sub_metrics.horizontalAdvance(sub))
                     widest = max(widest, row_w)
-                    has_icon = has_icon or (entry.get('icon') is not None)
+                    has_icon = has_icon or (entry.get('icon') is not None) or bool(entry.get('icon_name'))
                     has_check = has_check or (entry.get('checked') is not None)
             else:
                 title, _ = entry
                 if title is not None:
                     widest = max(widest, row_metrics.horizontalAdvance(str(title)))
-        h_inset = 5 if compact else GlassSessionPopup.INSET
-        row_pad = 8 if compact else 12
-        icon_extra = (21 if compact else 24) if has_icon else 0
-        check_extra = (22 if compact else 24) if has_check else 10
+        h_inset = GlassSessionPopup.COMPACT_INSET if compact else GlassSessionPopup.INSET
+        row_pad = 8 if compact else 11
+        icon_extra = (21 if compact else 25) if has_icon else 0
+        check_extra = (22 if compact else 26) if has_check else 10
         needed = 2 * h_inset + 2 * row_pad + icon_extra + widest + check_extra
-        floor, ceil_w = (164, 216) if compact else (176, 248)
+        floor, ceil_w = (116, 216) if compact else (176, 248)
         return int(max(floor, min(ceil_w, math.ceil(needed))))
 
     def __init__(self, owner, actions, width: int | None = 216, *, compact: bool = False):
         """`actions` 每项三种写法：
 
         * `(标题, 回调)`——最常用，`(None, None)` 是分隔线；
-        * 字典——`title` + 可选 `callback` / `icon` / `enabled` / `checked` / `info`，
+        * 字典——`title` + 可选 `callback` / `icon` / `icon_name` / `enabled` / `checked` / `info`，
           文件预览那种"带图标、有禁用项、有勾选态、还有一行只读信息"的菜单用；
         * 两种可以混着写。
         """
         GlassPopup.__init__(self, owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self._compact = compact
+        self._hovered_row: MenuRow | None = None
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         if compact:
             self.corner_radius = 12
         if width is None:
@@ -2721,10 +2986,10 @@ class GlassSessionPopup(GlassAddPopup):
         else:
             self.setFixedWidth(ui_px(width))
         layout = QVBoxLayout(self)
-        h_inset = POPUP_MARGIN + (ui_px(5) if compact else self.INSET)
-        v_inset = POPUP_MARGIN + (ui_px(6) if compact else self.INSET)
+        h_inset = POPUP_MARGIN + ui_px(self.COMPACT_INSET if compact else self.INSET)
+        v_inset = POPUP_MARGIN + ui_px(self.COMPACT_INSET if compact else self.INSET)
         layout.setContentsMargins(h_inset, v_inset, h_inset, v_inset)
-        layout.setSpacing(1 if compact else 3)
+        layout.setSpacing(1 if compact else 2)
         self.rows = []
         for entry in actions:
             if isinstance(entry, dict):
@@ -2737,6 +3002,9 @@ class GlassSessionPopup(GlassAddPopup):
             self._add_row(layout, title, callback)
         self.adjustSize()
 
+    def _has_icon_column(self) -> bool:
+        return any(row.has_visual_icon() for row in self.rows)
+
     def _add_rule(self, layout):
         """分组细线：用单行自绘 1 物理像素 hairline，保持紧凑分组节奏。"""
         layout.addWidget(_SessionMenuRule(self, compact=self._compact))
@@ -2746,7 +3014,7 @@ class GlassSessionPopup(GlassAddPopup):
             info = label(entry['title'], 'muted')
             if self._compact:
                 set_ui_height(info, 20)
-                info.setContentsMargins(ui_px(8), 0, ui_px(8), 0)
+                info.setContentsMargins(ui_px(9), 0, ui_px(9), 0)
                 info.setFont(control_font(12))
                 theme.style_widget(info, "color:@muted; font-size:12px; font-weight:400;")
             else:
@@ -2756,36 +3024,28 @@ class GlassSessionPopup(GlassAddPopup):
             layout.addWidget(info)
             return
         self._add_row(layout, entry['title'], entry.get('callback'), icon=entry.get('icon'),
+                      icon_name=entry.get('icon_name', ''),
                       enabled=entry.get('enabled', True), checked=entry.get('checked'),
                       danger=entry.get('danger', False), subtitle=entry.get('subtitle', ''))
 
-    def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None,
+    def _add_row(self, layout, title, callback, icon=None, icon_name="", enabled=True, checked=None,
                  danger=False, subtitle=""):
         compact = getattr(self, "_compact", False) and not subtitle
-        row = MenuRow(title, self, subtitle=subtitle, compact=compact)
-        set_ui_height(row, 42 if subtitle else (26 if compact else self.ROW_HEIGHT))
+        row = MenuRow(title, self, subtitle=subtitle, compact=compact, icon_name=icon_name)
+        set_ui_height(row, (40 if getattr(self, "_compact", False) else 44) if subtitle else (self.COMPACT_ROW_HEIGHT if compact else self.ROW_HEIGHT))
         row.setFont(control_font(13 if compact else 14))
         row.setCursor(Qt.CursorShape.PointingHandCursor)
-        # 鼠标打开菜单时不给首行挂默认焦点灰底，仅在悬停或键盘导航时高亮。
-        # 删除/移除这类不可逆动作统一红字，悬停底色同步换成淡红。
-        style = MENU_ROW_STYLE.replace(
-            "QPushButton:hover, QPushButton:focus",
-            'QPushButton:hover, QPushButton[keyboardFocus="true"]:focus',
+        # 自绘外观，但保留透明样式与字号声明以便 TypographyController 跟随缩放。
+        font_px = 13 if compact else 14
+        style = (
+            f"QPushButton {{ background: transparent; border: none; padding: 0; font-size:{font_px}px; font-weight:500; }}\n"
         )
-        if compact:
-            style = (
-                style.replace("padding: 0 12px;", "padding: 0 8px;")
-                + "QPushButton { font-size:13px; border-radius:6px; }\n"
-            )
         if danger:
             row.setProperty("danger", True)
-            style += ('QPushButton { color: @danger_ink; }\n'
-                      'QPushButton:hover, QPushButton[keyboardFocus="true"]:focus { background: @danger_soft; }\n'
-                      'QPushButton:disabled { color: @faint; }\n')
         theme.style_widget(row, style)
         if icon is not None:
             row.setIcon(icon)
-            row.setIconSize(QSize(15, 15) if compact else QSize(16, 16))
+            row.setIconSize(QSize(14, 14) if compact else QSize(16, 16))
         if checked is not None:
             row.setCheckable(True)
             row.setChecked(bool(checked))
@@ -2796,14 +3056,88 @@ class GlassSessionPopup(GlassAddPopup):
         self.rows.append(row)
         return row
 
+    def _row_at_local(self, pos: QPoint) -> MenuRow | None:
+        """按局部坐标定位当前应点亮的可用菜单行，兼容 150% DPI 分数边界。"""
+        for row in self.rows:
+            if not row.isVisible() or not row.isEnabled():
+                continue
+            if row.geometry().contains(pos):
+                return row
+        # 150% PassThrough 下边缘 1px 可能因物理像素舍入落到父容器上：
+        # 只要仍在行水平范围内且紧贴某可用行上下 1px，就归属到该行。
+        for row in self.rows:
+            if not row.isVisible() or not row.isEnabled():
+                continue
+            g = row.geometry()
+            if g.left() <= pos.x() <= g.right() and (g.top() - 1) <= pos.y() <= (g.bottom() + 1):
+                return row
+        return None
+
+    def _set_hovered_row(self, row: MenuRow | None) -> None:
+        if row is not None and (not row.isVisible() or not row.isEnabled()):
+            row = None
+        if row is not None:
+            self._clear_keyboard_focus()
+        if self._hovered_row is not row:
+            prev = self._hovered_row
+            self._hovered_row = row
+            if prev is not None:
+                prev.set_hovered(False)
+            if row is not None:
+                row.set_hovered(True)
+        want_cursor = Qt.CursorShape.PointingHandCursor if row is not None else Qt.CursorShape.ArrowCursor
+        if self.cursor().shape() != want_cursor:
+            self.setCursor(want_cursor)
+
+    def _on_row_left(self, row: MenuRow) -> None:
+        local = self.mapFromGlobal(QCursor.pos())
+        if self.rect().contains(local):
+            target = self._row_at_local(local)
+            if target is not None:
+                self._set_hovered_row(target)
+                return
+        if self._hovered_row is row:
+            self._set_hovered_row(None)
+
+    def _sync_hover_at(self, local_pos: QPoint) -> None:
+        self._set_hovered_row(self._row_at_local(local_pos))
+
+    def mouseMoveEvent(self, event):
+        self._sync_hover_at(event.position().toPoint())
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            row = self._row_at_local(event.position().toPoint())
+            if row is not None and row.isEnabled():
+                row.click()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hovered_row(None)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hovered_row(None)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._sync_hover_at(event.position().toPoint())
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self._set_hovered_row(None)
+        return super().event(event)
+
     def _sync_keyboard_focus(self):
         active = bool(getattr(self, "keyboard_focus", False))
         for row in self.rows:
             want = active and row.hasFocus()
             if bool(row.property("keyboardFocus")) != want:
                 row.setProperty("keyboardFocus", want)
-                row.style().unpolish(row)
-                row.style().polish(row)
+                row.update()
 
     def _clear_keyboard_focus(self):
         if getattr(self, "keyboard_focus", False):
@@ -2811,11 +3145,14 @@ class GlassSessionPopup(GlassAddPopup):
             self._sync_keyboard_focus()
 
     def showEvent(self, event):
+        self._set_hovered_row(None)
         super().showEvent(event)
         self._sync_keyboard_focus()
 
     def keyPressEvent(self, event):
         super().keyPressEvent(event)
+        if getattr(self, "keyboard_focus", False):
+            self._set_hovered_row(None)
         self._sync_keyboard_focus()
 
     def closeEvent(self, event):
@@ -2918,12 +3255,6 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         design_height = FLAT_PILL_HEIGHT if flat else (32 if self.compact else 30)
         self.setProperty("_typographyControlHeight", design_height)
         self.setFixedHeight(typography.ui_px(design_height))
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.DynamicPropertyChange and bytes(event.propertyName()) == b"composerFlat":
-            self._sync_selector_height()
-            self.updateGeometry()
 
     def set_compact(self, compact):
         """Change presentation without changing selection or popup behavior."""
@@ -3102,6 +3433,13 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             self.showPopup()
         else:
             super().keyPressEvent(event)
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DynamicPropertyChange and bytes(event.propertyName()) == b"composerFlat":
+            self._sync_selector_height()
+            self.updateGeometry()
+        return handled
 
     def changeEvent(self, event):
         if not self.isEnabled() and self.popup is not None:

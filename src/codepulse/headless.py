@@ -14,6 +14,7 @@ from typing import Any, Callable, Literal, Sequence, cast
 
 from . import __version__, sessions
 from .agent import Agent, AgentOptions, AgentRuntime, CoreSessionService, Event, PlanMode
+from .agent.runner import make_hook_subagent_runner
 from .agent.agent_tool import SubAgentHost
 from .config import ConfigError, ProviderConfig, load_effective
 from .conversation import Conversation
@@ -280,6 +281,21 @@ async def run_headless_async(
                 blocked_tools.append(tool_name)
             return "deny"
 
+        system = build_system_prompt(
+            instructions=load_instructions(cwd),
+            memory=MemoryManager(cwd).build_system_reminder(),
+            skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
+        )
+        if hook_engine is not None and hasattr(hook_engine, "set_subagent_runner"):
+            hook_engine.set_subagent_runner(make_hook_subagent_runner(
+                cwd=cwd,
+                provider=provider,
+                registry=registry,
+                system_prompt=system,
+                permission_engine=engine,
+                summary_provider=summary_provider,
+            ))
+
         conversation: Conversation
         session_id = ""
         hook_binding: HookBinding | None = None
@@ -312,12 +328,6 @@ async def run_headless_async(
                 )
         else:
             conversation = Conversation()
-
-        system = build_system_prompt(
-            instructions=load_instructions(cwd),
-            memory=MemoryManager(cwd).build_system_reminder(),
-            skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
-        )
 
         def _subagent_provider_factory(requested_model: str) -> Any:
             if not requested_model:
@@ -381,16 +391,20 @@ async def run_headless_async(
             )
             conversation.add_user(options.prompt, images=image_blocks or None)
 
+        prior_usage = tuple(conversation.usage)
         tool_calls: list[dict[str, Any]] = []
         outcome = ""
+        stop_reason = ""
         error = ""
         input_tokens = 0
         output_tokens = 0
+        cache_read = 0
+        cache_write = 0
         stream_jsonl = options.output_format == "jsonl"
         timed_out = False
 
         async def consume_events() -> None:
-            nonlocal outcome, error, input_tokens, output_tokens
+            nonlocal outcome, stop_reason, error, input_tokens, output_tokens, cache_read, cache_write
             if controller is not None:
                 stream: Any = controller.run(agent, mode=mode)
             else:
@@ -400,9 +414,11 @@ async def run_headless_async(
                 async for event in stream:
                     if not isinstance(event, Event):
                         continue
-                    if event.input_tokens or event.output_tokens:
+                    if event.input_tokens or event.output_tokens or event.cache_read or event.cache_write:
                         input_tokens += event.input_tokens
                         output_tokens += event.output_tokens
+                        cache_read += event.cache_read
+                        cache_write += event.cache_write
                     if event.text and stream_jsonl:
                         _emit_jsonl({"type": "text", "text": event.text})
                     if event.tool is not None:
@@ -431,6 +447,8 @@ async def run_headless_async(
                             _emit_jsonl({"type": "error", "message": error})
                     if event.outcome:
                         outcome = event.outcome
+                    if event.stop_reason:
+                        stop_reason = event.stop_reason
 
         task = asyncio.create_task(consume_events())
         timer = None
@@ -444,6 +462,9 @@ async def run_headless_async(
         try:
             await task
         except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             if not timed_out:
                 raise
         finally:
@@ -453,12 +474,22 @@ async def run_headless_async(
         if timed_out:
             outcome = "timeout"
             error = f"执行超时（超过 {options.timeout:g} 秒）"
-        answers = [m.content for m in conversation.history[turn_start_index:] if m.role == "assistant" and m.content]
+        from .agent.runner_helpers import is_synthetic_text
+
+        answers = [
+            m.content for m in conversation.history[turn_start_index:]
+            if m.role == "assistant" and m.content and not is_synthetic_text(m.content)
+        ]
         answer = answers[-1] if answers else ""
         if blocked_tools and answer.strip() == "模型没有返回可显示的文本。":
             answer = ""
         if controller is not None:
-            controller.save_stats(usage=(input_tokens, output_tokens, 0, 0))
+            controller.save_stats(usage=(
+                prior_usage[0] + input_tokens,
+                prior_usage[1] + output_tokens,
+                prior_usage[2] + cache_read,
+                prior_usage[3] + cache_write,
+            ))
             if hook_binding is not None:
                 await hook_binding.dispatch(
                     HookEvent.SESSION_END,
@@ -467,9 +498,11 @@ async def run_headless_async(
 
         if timed_out:
             status, exit_code = "timeout", 124
-        elif error or outcome in {"error", "failed", "max_iterations", "turn_deadline", "no_progress", "cancelled", "interrupted"}:
-            status, exit_code = "failed", 1
-        elif blocked_tools and not answer:
+        elif error or outcome in {
+            "error", "failed", "max_iterations", "turn_deadline", "no_progress", "cancelled", "interrupted",
+        } or stop_reason in {"max_iterations", "turn_deadline", "no_progress", "cancelled", "unknown_tools", "error"}:
+            status, exit_code = ("blocked", 1) if outcome == "blocked" else ("failed", 1)
+        elif outcome in {"blocked", "needs_input"} or (blocked_tools and not answer):
             status, exit_code = "blocked", 1
         else:
             status, exit_code = "completed", 0
@@ -510,6 +543,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
     if parsed_raw.daemon:
         from .agent.headless_runtime import main as daemon_main
+
+        unsupported: list[str] = []
+        if parsed_raw.prompt is not None or parsed_raw.prompt_flag is not None:
+            unsupported.append("prompt/-p")
+        if parsed_raw.timeout is not None:
+            unsupported.append("--timeout")
+        if parsed_raw.json or parsed_raw.output_format != "text":
+            unsupported.append("--json/--output-format")
+        if parsed_raw.resume:
+            unsupported.append("--resume")
+        if parsed_raw.no_mcp:
+            unsupported.append("--no-mcp")
+        if parsed_raw.no_session:
+            unsupported.append("--no-session")
+        if parsed_raw.images:
+            unsupported.append("--image")
+        if unsupported:
+            print(
+                f"[codepulse run] --daemon 模式不支持以下参数：{', '.join(unsupported)}",
+                file=sys.stderr,
+            )
+            return 2
 
         daemon_args = ["--cwd", parsed_raw.cwd, "--permission-mode", parsed_raw.permission_mode]
         if parsed_raw.model:

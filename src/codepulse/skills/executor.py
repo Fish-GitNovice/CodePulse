@@ -38,7 +38,7 @@ class Executor:
         catalog: Catalog,
         active: ActiveSkills,
         registry,
-        config: ProviderConfig,
+        config: ProviderConfig | None,
         system_builder: Callable[[], str],
         *,
         permission_engine=None,
@@ -158,7 +158,13 @@ class Executor:
             # 失败也要回流一条 assistant 消息，主对话不能卡死。
             await ui.append_assistant_message(final_text or f"[skill {skill.meta.name} failed: 子 Agent 没有返回文本]")
         except asyncio.CancelledError:
-            await ui.append_assistant_message(f"[skill {skill.meta.name} failed: 已取消]")
+            try:
+                await ui.append_assistant_message(f"[skill {skill.meta.name} failed: 已取消]")
+            except asyncio.CancelledError:
+                pass
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
         except Exception as exc:
             await ui.append_assistant_message(f"[skill {skill.meta.name} failed: {exc}]")
         finally:
@@ -175,6 +181,13 @@ class Executor:
             ui.unlock_input()
 
     def _provider_for(self, skill: Skill) -> Provider:
+        if self.config is None:
+            if self._provider_factory is new_provider:
+                raise ValueError("尚未配置模型，请先在设置中添加模型与 API Key。")
+            try:
+                return self._provider_factory(self.config)
+            except (AttributeError, TypeError) as exc:
+                raise ValueError("尚未配置模型，请先在设置中添加模型与 API Key。") from exc
         if not skill.meta.model:
             return self._provider_factory(self.config)
         return self._provider_factory(replace(self.config, model=skill.meta.model))

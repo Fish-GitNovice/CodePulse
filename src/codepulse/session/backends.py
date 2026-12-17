@@ -52,6 +52,15 @@ class ProjectBackend:
     async def close(self) -> None:
         self.tasks.cancel_all()
         await asyncio.gather(self.tasks.wait_all(), self.runtime.close(), return_exceptions=True)
+        # 关闭已 COMPLETED 保留任务上由子 Agent 自建的 provider 连接池，避免项目关闭后连接泄漏。
+        from ..runtime_services import close_provider
+        owned_providers = [
+            task.sub_agent.provider
+            for task in self.tasks.list()
+            if task.sub_agent is not None and getattr(task.sub_agent, "_owns_provider", False)
+        ]
+        if owned_providers:
+            await asyncio.gather(*(close_provider(p) for p in owned_providers), return_exceptions=True)
         await asyncio.gather(*(resource.close() for resource in self._resources), return_exceptions=True)
         self._resources.clear()
         await self.connections.close()

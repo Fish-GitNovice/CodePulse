@@ -12,7 +12,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from .ability import _pytest, _run_hidden, _write
-from .hardutil import ran
 from .spec import Task
 
 # ══ 1. TTL + LRU 缓存 ════════════════════════════════════════════════

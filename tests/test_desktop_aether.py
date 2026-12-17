@@ -1,13 +1,11 @@
 """End-to-end contracts specific to the supplied Aether layout."""
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QListWidget
 import pytest
 
 from test_desktop_redesign import app, window, settle  # noqa: F401
 from test_desktop_redesign import settle
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session, get_session_file_path
@@ -24,24 +22,24 @@ def test_artifact_opening_is_managed_internally(window):
 
 
 def test_font_search_opens_the_compact_conversation_size_setting(window):
-    from PySide6.QtWidgets import QLineEdit, QComboBox
-    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice, SettingRow
+    import json
+    from theme_actions import choose_theme
+
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(QLineEdit, "settingsSearch").setText("字体")
-    settle(window)
-    assert page.findChild(QListWidget, "settingsCategories").currentRow() == category_row("general")
-    rows = [row for row in page.findChildren(SettingRow) if row.isVisible()]
-    assert len(rows) == 1 and isinstance(rows[0].control, FontSizeChoice)
-    assert rows[0].title.text() == '字号大小'
-    page.findChild(QLineEdit, "settingsSearch").clear()
-    from theme_actions import choose_theme
-    assert page.findChild(QComboBox, "settingsTheme") is None
+    bridge = page.web_bridge
+    assert window._settings_builder.show_named_category("appearance") is True
+    state = bridge.build_initial_state()
+    assert state["fontSize"] == window.preferences.chat_font_size
+    ack = json.loads(bridge.savePreferencesWithAck(json.dumps({"fontSize": 17})))
+    assert ack["ok"] is True
+    assert window.preferences.chat_font_size == 17
     for mode in (theme.DARK, theme.LIGHT):
         choose_theme(window, mode)
         settle(window)
-        assert rows[0].control.isVisible()
-        assert rows[0].control.palette().color(rows[0].control.foregroundRole()).name() == theme.token("ink")
+        assert page.isVisible()
+        assert bridge.build_initial_state()["theme"] == mode
+    page.reject()
 
 
 def test_sidebar_click_surface_is_the_neutral_session_grey(window):

@@ -5,6 +5,10 @@
 """
 
 
+from __future__ import annotations
+
+import math
+
 class LLMError(Exception):
     """LLM 调用错误的基类。"""
 
@@ -77,6 +81,10 @@ def looks_like_prompt_too_long(detail: object) -> bool:
     return "context" in text and any(term in text for term in ("length", "window", "token"))
 
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+
 # 瞬时上游故障的状态码：网关/上游 5xx、Anthropic 的 529 overloading，以及
 # 408（请求超时）/ 409（并发冲突）——后两个是 OpenAI 与 Anthropic 官方 SDK
 # 都视为可重试的，漏掉就会出现"中转站超时一次整轮就失败"。
@@ -86,12 +94,39 @@ TRANSIENT_STATUS: frozenset[int] = frozenset({408, 409, 500, 502, 503, 504, 529}
 
 
 def parse_retry_after(error: object) -> float | None:
-    """Extract numeric ``retry-after`` seconds from an HTTP SDK error, or None."""
+    """Extract retry delay in seconds from ``retry-after-ms`` or ``retry-after`` headers.
+
+    Follows RFC 9110 + Anthropic/OpenAI SDK convention:
+    1. ``retry-after-ms`` (milliseconds -> seconds)
+    2. numeric ``retry-after`` (seconds)
+    3. HTTP-date ``retry-after`` (delta from current UTC time, clamped >= 0)
+    """
     try:
         headers = getattr(getattr(error, "response", None), "headers", None)
         if headers is None:
             return None
+        ms_value = headers.get("retry-after-ms")
+        if ms_value is not None:
+            try:
+                seconds = float(ms_value) / 1000.0
+                if math.isfinite(seconds) and seconds >= 0:
+                    return seconds
+            except (TypeError, ValueError, OverflowError):
+                pass
         value = headers.get("retry-after")
-        return float(value) if value is not None else None
-    except (AttributeError, KeyError, TypeError, ValueError):
+        if value is None:
+            return None
+        try:
+            seconds = float(value)
+            if math.isfinite(seconds):
+                return max(0.0, seconds)
+            return None
+        except ValueError:
+            parsed = parsedate_to_datetime(str(value).strip())
+            if parsed is None:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None

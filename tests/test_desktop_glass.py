@@ -108,7 +108,6 @@ def test_quota_failure_keeps_output_and_process_after_reopening(window, qapp, tm
     assert row.activity.summary_toggle.always_show_chevron
     if partial:
         row.activity.summary_toggle.click()
-        row.activity.activities_toggle.click()
     assert row.activity.isVisible() and row.activity.process_content.isVisible()
     assert '已检查项目' in row.activity.sealed_text()
     assert row.activity.records['read-config'].state == 'end'
@@ -137,7 +136,6 @@ def test_quota_failure_keeps_output_and_process_after_reopening(window, qapp, tm
         assert 'Free quota' not in restored.copy_text()
         if partial:
             restored.activity.summary_toggle.click()
-            restored.activity.activities_toggle.click()
             qapp.processEvents()
         assert restored.activity.isVisible() and restored.activity.process_content.isVisible()
         assert '已检查项目' in restored.activity.sealed_text()
@@ -405,6 +403,32 @@ def test_recent_section_collapses_and_persists(window):
     window.recent_heading.setChecked(True)
     assert window.recent_box.isVisible()
     assert window._settings.value("navigation/recentExpanded", True, type=bool) is True
+
+
+def test_recent_section_stays_visible_with_empty_hint_when_no_sessions(window):
+    """没有会话时「最近」标题与空态提示仍保留显示，可随折叠开关收起并在有会话后隐藏提示。"""
+    window._refresh_sessions()
+    assert window.recent_heading.isVisible()
+    assert window.recent_heading.text() == "最近"
+    assert window.recent_empty.isVisible()
+    assert not window.recent_box.isVisible()
+
+    window.recent_heading.setChecked(False)
+    assert not window.recent_empty.isVisible()
+    assert not window.recent_box.isVisible()
+
+    window.recent_heading.setChecked(True)
+    assert window.recent_empty.isVisible()
+
+    conversation = Conversation()
+    conversation.add_user("第一条")
+    conversation.add_assistant("收到")
+    save_session(str(window.project), "recent-appear", conversation, title="首条最近")
+    window._refresh_sessions()
+    assert window.recent_heading.isVisible()
+    assert "最近 (1)" in window.recent_heading.text()
+    assert not window.recent_empty.isVisible()
+    assert window.recent_box.isVisible()
 
 
 def test_spaces_section_collapses_and_reveals_add_on_hover(window):
@@ -1163,8 +1187,8 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     full apply 里生效，所以绕过页面直改必须先关页，否则会被草稿盖掉。
     """
     from dataclasses import replace
+    import json
     from codepulse.preferences import load_preferences
-    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     user = window._start_message("user", "测试文字")
     assistant = window._start_message("assistant", "**加粗**和 `代码`")
     window._apply_settings(replace(window.preferences, glass_opacity=60,
@@ -1172,7 +1196,7 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     QApplication.processEvents()
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(16)
+    page.web_bridge.savePreferences(json.dumps({"fontSize": 16}))
     QApplication.processEvents()
     assert window.preferences.glass_opacity == 60
     assert user.body.font().pixelSize() == 16
@@ -1182,16 +1206,15 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     assert stored.glass_opacity == 60
     assert stored.chat_font_size == 16
     page.reject()
-    # 滚动条宽度已不在页面上：关页后经 `_apply_settings` 直改。
+    # 滚动条宽度经 `_apply_settings` 直改后，重开设置页只改字号，隐藏/独立字段必须原样存活。
     window._apply_settings(replace(window.preferences, scrollbar_width=16))
     QApplication.processEvents()
     stored = load_preferences(window.preferences_path, 2)
     assert stored.scrollbar_width == 16
     assert "width:16px" in window.transcript.verticalScrollBar().styleSheet()
-    # 重新开页再改字号：页面快照携带 sb=16，提交后隐藏值必须原样存活。
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
+    page.web_bridge.savePreferences(json.dumps({"fontSize": 18}))
     page.accept()
     stored = load_preferences(window.preferences_path, 2)
     assert stored.chat_font_size == 18
@@ -1316,7 +1339,8 @@ def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
     QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     assert [row.title for row in window._add_menu.rows] == [
-        "文件", "目标", "计划", "反馈", "技能", "连接器"]
+        "文件", "目标", "计划", "反馈"]
+    assert len(window._add_menu.rules) == 1
     # 点「文件」直接进文件选择流程，不再经过「添加文件/打开文件夹」那层子菜单。
     window._add_menu.rows[0].click()
     QApplication.processEvents()
@@ -1492,8 +1516,11 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
     before = window.composer.mapTo(window.stage, QPoint(0, 0))
     width_before = window.composer.width()
     lane = window.stage.width()
-    expected_before = min(desktop_glass.COMPOSER_EMPTY_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
-                          lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+    scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
+    gutter_before = desktop_glass.composer_gutter(
+        scrollbar, min_margin=desktop_glass.COMPOSER_SIDE_MARGIN,
+    )
+    expected_before = min(desktop_glass.COMPOSER_EMPTY_WIDTH, lane - 2 * gutter_before)
     assert abs(before.x() - (lane - width_before) / 2) <= 1, "空会话输入框必须居中"
     assert width_before == expected_before
 
@@ -1503,9 +1530,12 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
     QApplication.processEvents()
     after = window.composer.mapTo(window.stage, QPoint(0, 0))
     lane = window.stage.width()
-    expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
-                   lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
-    assert window.composer.width() == expected, "对话态按聊天区比例收窄，宽屏封顶"
+    gutter_after = desktop_glass.composer_gutter(
+        scrollbar, scroll_gap=window.transcript.SCROLL_GAP,
+        min_margin=desktop_glass.COMPOSER_SIDE_MARGIN,
+    )
+    expected = min(desktop_glass.COMPOSER_WIDTH, lane - 2 * gutter_after)
+    assert window.composer.width() == expected, "对话态先吃留白再收窄，宽屏封顶"
     assert window.composer.width() == width_before, "开始对话前后输入框宽度应保持一致"
     assert abs(after.x() - (lane - expected) / 2) <= 1, "对话态输入框必须居中"
     assert after.y() > before.y()
@@ -1513,11 +1543,16 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
 def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appearance):
-    """缩窗时输入卡按参考比例收窄，宽屏封顶，并始终居中。"""
+    """缩窗时输入卡先吃留白到最小侧边距再收窄，宽屏封顶，并始终居中。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     window._set_chat_mode(True)
     QApplication.processEvents()
+    scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
+    gutter = desktop_glass.composer_gutter(
+        scrollbar, scroll_gap=window.transcript.SCROLL_GAP,
+        min_margin=desktop_glass.COMPOSER_SIDE_MARGIN,
+    )
     widths = []
     for size in [(1045, 625), (1280, 820), (1706, 1020), (1920, 1080), (2560, 1440)]:
         window.resize(*size)
@@ -1526,14 +1561,15 @@ def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appe
         QApplication.processEvents()
         widths.append(window.composer.width())
         lane = window.stage.width()
-        expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
-                       lane - 2 * desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+        expected = min(desktop_glass.COMPOSER_WIDTH, lane - 2 * gutter)
         assert abs(window.composer.width() - expected) <= 1, f"{size}: 车道 {lane} 宽度不符"
         assert window.composer.width() < window.stage.width()
         # 严格居中：宽度封顶后多出来的空间平分到两侧。
         left = window.compose_group.x()
         assert abs(left - (lane - left - window.composer.width())) <= 1
+        assert min(left, lane - left - window.composer.width()) >= gutter - 1
     assert widths == sorted(widths), "窗口变宽时输入卡不许变窄"
+    assert widths[0] < desktop_glass.COMPOSER_WIDTH, "窄窗口应触发先吃留白后的收窄"
     assert widths[-3:] == [desktop_glass.COMPOSER_WIDTH]*3
 
 
@@ -1545,6 +1581,7 @@ def test_empty_session_keeps_the_old_composer_width_and_centering(window):
     assert window.showing_chat is False
     window.resize(1636, 960)
     _fix_workspace_width(window)
+    scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
     for opened in (False, True):
         window.file_workspace.set_open(opened)
         QApplication.processEvents()
@@ -1558,19 +1595,24 @@ def test_empty_session_keeps_the_old_composer_width_and_centering(window):
         right = lane - left - width
         assert abs(left - right) <= 1, f"面板={opened}: 空会话必须居中（左 {left} / 右 {right}）"
         if opened:
-            expected = min(desktop_glass.COMPOSER_PANEL_WIDTH, lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+            gutter = desktop_glass.composer_gutter(scrollbar, min_margin=desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+            expected = min(desktop_glass.COMPOSER_PANEL_WIDTH, lane - 2 * gutter)
         else:
-            expected = min(desktop_glass.COMPOSER_EMPTY_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO),
-                           lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+            gutter = desktop_glass.composer_gutter(scrollbar, min_margin=desktop_glass.COMPOSER_SIDE_MARGIN)
+            expected = min(desktop_glass.COMPOSER_EMPTY_WIDTH, lane - 2 * gutter)
         assert abs(width - expected) <= 1, f"面板={opened}: 宽度 {width} ≠ {expected}"
     window.file_workspace.set_open(False)
-    # 发出第一条消息进入对话态后，封顶切到 900。
+    # 发出第一条消息进入对话态后，宽度与居中规则保持一致。
     window._set_chat_mode(True)
     QApplication.processEvents()
     window._layout_stage()
     QApplication.processEvents()
     lane = window.stage.width()
-    assert window.compose_group.width() == min(desktop_glass.COMPOSER_WIDTH, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO), lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+    chat_gutter = desktop_glass.composer_gutter(
+        scrollbar, scroll_gap=window.transcript.SCROLL_GAP,
+        min_margin=desktop_glass.COMPOSER_SIDE_MARGIN,
+    )
+    assert window.compose_group.width() == min(desktop_glass.COMPOSER_WIDTH, lane - 2 * chat_gutter)
     # 对话态面板关着时仍居中。
     left = window.compose_group.x()
     assert abs(left - (lane - left - window.compose_group.width())) <= 1
@@ -1636,7 +1678,11 @@ def test_opening_the_workspace_narrows_the_composer_but_keeps_it_centered(window
     window._set_chat_mode(True)
     _fix_workspace_width(window)
     scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
-    gutter = desktop_glass.composer_gutter(scrollbar, scroll_gap=window.transcript.SCROLL_GAP)
+    compact_gutter = desktop_glass.composer_gutter(scrollbar, scroll_gap=window.transcript.SCROLL_GAP)
+    single_gutter = desktop_glass.composer_gutter(
+        scrollbar, scroll_gap=window.transcript.SCROLL_GAP,
+        min_margin=desktop_glass.COMPOSER_SIDE_MARGIN,
+    )
     widths = {}
     for sidebar in (True, False):
         if window.navigation_sidebar.isHidden() == sidebar:
@@ -1654,17 +1700,18 @@ def test_opening_the_workspace_narrows_the_composer_but_keeps_it_centered(window
             left = window.compose_group.x()
             right = lane - left - window.compose_group.width()
             cap = desktop_glass.COMPOSER_PANEL_WIDTH if opened else desktop_glass.COMPOSER_WIDTH
+            gutter = compact_gutter if opened else single_gutter
             assert abs(left - right) <= 1, f"侧栏={sidebar} 面板={opened}: 左 {left} / 右 {right} 不居中"
             assert min(left, right) >= gutter - 1, f"侧栏={sidebar} 面板={opened}: 留白侵入 gutter"
-            expected = min(cap, lane - 2*gutter) if opened else min(cap, round(lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO), lane - 2*gutter)
+            expected = min(cap, lane - 2 * gutter)
             assert window.compose_group.width() == expected
             widths[(sidebar, opened)] = (window.compose_group.width(), lane)
     # 车道够宽时，面板展开必须看得见地收窄；挤到触底后两者都等于 车道-2*gutter。
     closed_width, closed_lane = widths[(True, False)]
     open_width, open_lane = widths[(True, True)]
-    if min(round(closed_lane * desktop_glass.COMPOSER_CHAT_WIDTH_RATIO), closed_lane - 2*gutter) >= desktop_glass.COMPOSER_WIDTH:
+    if closed_lane - 2 * single_gutter >= desktop_glass.COMPOSER_WIDTH:
         assert closed_width == desktop_glass.COMPOSER_WIDTH
-        assert open_width == min(desktop_glass.COMPOSER_PANEL_WIDTH, open_lane - 2*gutter)
+        assert open_width == min(desktop_glass.COMPOSER_PANEL_WIDTH, open_lane - 2 * compact_gutter)
         assert open_width < closed_width, "面板展开后卡片必须比收起时窄"
     window.file_workspace.set_open(False)
 
@@ -2054,7 +2101,6 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     assert answer.time_label.isVisible() and answer.copy_button.revealed
     assert answer.footer_slot.y() >= answer.body.geometry().bottom()
     assert not hasattr(answer, "pin_button")
-    activity.activities_toggle.click()
     assert activity.process_content.isVisible()
     assert "1次操作" in activity.summary_toggle.accessibleDescription()
     window._render_conversation()
@@ -3489,11 +3535,9 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert activity.summary_toggle.isVisible()
     assert window.transcript.current.body.isVisible()
     activity.summary_toggle.click()
-    assert activity.activities_toggle.isVisible()
+    assert activity.activities_toggle.isHidden()
     assert activity.activities_toggle.text().startswith("已")
-    # 摘要行不带用时：计时口径只剩顶部「已处理」和收尾行「用时」。
-    assert "用时" not in activity.activities_toggle.toolTip()
-    assert activity.process_content.isHidden()
+    assert activity.process_content.isVisible()
     assert activity.records["read"].state == "end"
     assert "<script>literal text</script>" in activity.records["read"].content.toPlainText()
     shell = activity.records["shell"]
@@ -3504,8 +3548,6 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert "echo UI_TOOL_CHECK_OK" in shell.toggle.text()
     assert "我会读取文件" in activity.sealed_text()
     assert "文件读取和命令执行完成" in window.transcript.current.body.toPlainText()
-    activity.activities_toggle.click()
-    assert activity.process_content.isVisible()
     # 过程区展开不会顺手把某条工具记录也展开：每条记录保留自己的开合状态。
     assert not shell.toggle.isChecked()
     shell.toggle.click()
@@ -3519,19 +3561,19 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert len(restored) == 1
     assert restored[0].summary_toggle.isVisible()
     assert window.transcript.messages[-1].body.isVisible()
-    # 页面驻留后开合状态原样带回：保存时过程区是展开的（activities 点开过），
-    # 回来还是展开的，不必再点一下。
-    assert restored[0].activities_toggle.isVisible()
+    # 页面驻留后开合状态原样带回：保存时过程区是展开的，回来还是展开的。
+    assert restored[0].activities_toggle.isHidden()
     assert restored[0].process_content.isVisible()
     assert restored[0].records["shell"].state == "end"
     assert "UI_TOOL_CHECK_OK" in restored[0].records["shell"].content.toPlainText()
     assert "文件读取和命令执行完成" in window.transcript.messages[-1].body.toPlainText()
-    # 折叠入口在恢复后的页面上依然双向可用（收起隐藏整个面板，含活动列表）。
+    # 折叠入口在恢复后的页面上依然双向可用。
     restored[0].summary_toggle.click()
     assert not restored[0].process_content.isVisible()
     assert not restored[0].activities_toggle.isVisible()
     restored[0].summary_toggle.click()
-    assert restored[0].activities_toggle.isVisible()
+    assert restored[0].process_content.isVisible()
+    assert restored[0].activities_toggle.isHidden()
 
 
 def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
@@ -4879,11 +4921,10 @@ def test_add_rows_lead_with_a_glyph_not_a_plus(window, monkeypatch):
     dpr = image.devicePixelRatio() or 1.0
     for row in menu.rows:
         geo = row.geometry()
-        # 行左缘前 2px 到标题起点前 1px（跨度 26：行左缘 +0..+24，标题在 +25），
-        # 无字无图案；x 跟着行几何走——投影环加宽后卡面内沿不再落在固定 x 上，
-        # 写死会把环里的影子渐变扫进来。grab 带 DPR，先换算成设备像素再取。
-        strip = image.copy(round((geo.left() - 2) * dpr), round(geo.top() * dpr),
-                           round(26 * dpr), round(geo.height() * dpr))
+        # 行左缘到标题起点前 1px（glyph_left=9, ADD_GLYPH_COLUMN=16, ADD_GLYPH_GAP=8 → 标题在 +33），
+        # 无字无图案；从 geo.left() 起扫避开紧凑卡（ADD_ROW_INSET=4）圆角外框的抗锯齿边。
+        strip = image.copy(round(geo.left() * dpr), round(geo.top() * dpr),
+                           round(28 * dpr), round(geo.height() * dpr))
         base = strip.pixelColor(0, strip.height() // 2)
         for y in range(strip.height()):
             for x in range(strip.width()):
@@ -4932,6 +4973,25 @@ def test_add_menu_opens_without_highlighting_the_first_row(window):
     QApplication.processEvents()
 
 
+def _open_cascade_add_popup(window):
+    """用带技能/连接器二级项的动作表打开「添加」卡，供级联弹层机制单测复用。"""
+    skills = len(window._skill_catalog())
+    connectors = window._connector_count()
+    actions = [
+        *window._add_menu_actions(),
+        None,
+        {"icon": "skill", "title": "技能",
+         "detail": f"{skills} 个可用" if skills else "暂无技能",
+         "submenu": window._show_skill_menu, "enabled": bool(skills) and not window.busy},
+        {"icon": "connector", "title": "连接器",
+         "detail": f"{connectors} 个工具服务" if connectors else "点击添加",
+         "submenu": window._open_connector_settings},
+    ]
+    window._open_add_popup(actions)
+    QApplication.processEvents()
+    return window._add_menu
+
+
 def test_cascade_survives_a_click_on_the_parent_menu(window, monkeypatch):
     """子卡抓着 grab 时点父卡行：菜单必须留着；同一行是收起、别的行是换层。
 
@@ -4949,9 +5009,7 @@ def test_cascade_survives_a_click_on_the_parent_menu(window, monkeypatch):
         source_dir = "."
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
-    window._open_add_popup(window._add_menu_actions())
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     edge = menu._card_border()
     assert isinstance(edge, QColor) and edge.alpha() > 0, "卡面细亮边丢了"
     connector = next(item for item in menu.rows if item.title == "连接器")
@@ -5077,9 +5135,7 @@ def test_add_menu_opens_the_skill_panel_beside_the_row(window, monkeypatch):
         source_dir = "."
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     row = next(item for item in menu.rows if item.title == "技能")
     assert row.submenu is True, "有下一层的行要画箭头"
 
@@ -5124,9 +5180,8 @@ def _open_skill_panel(window, monkeypatch, count=3):
             self.source_dir = "."
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill(i) for i in range(count)])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    row = next(item for item in window._add_menu.rows if item.title == "技能")
+    menu = _open_cascade_add_popup(window)
+    row = next(item for item in menu.rows if item.title == "技能")
     row.click()
     QApplication.processEvents()
     return window._add_panel, row
@@ -5210,9 +5265,7 @@ def test_a_menu_near_the_window_bottom_shortens_the_card_instead_of_lifting_it(w
     # 列表要够长：只有内容超过设计上限时，"按整屏定高"与"按剩下多少定高"才分得开
     # ——前者只能往上飘，后者只是列表变短。
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill(i) for i in range(24)])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     row = next(item for item in menu.rows if item.title == "技能")
     # 边界是**主窗口客户区**（浮层不许飘到桌面上），不是整屏。
     bounds = window.geometry()
@@ -5246,9 +5299,7 @@ def test_switching_submenu_rows_keeps_the_menu_and_moves_the_highlight(window, m
         source_dir = "."
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     skill_row = next(item for item in menu.rows if item.title == "技能")
     connector_row = next(item for item in menu.rows if item.title == "连接器")
 
@@ -5275,9 +5326,7 @@ def test_clicking_the_open_submenu_row_again_collapses_the_panel(window):
     """
     from codepulse.glass.controls import ConnectorPanel
 
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     connector_row = next(item for item in menu.rows if item.title == "连接器")
 
     connector_row.click()
@@ -5307,9 +5356,7 @@ def test_a_real_click_on_the_open_row_collapses_without_killing_the_menu(window)
     """
     from codepulse.glass.controls import ConnectorPanel
 
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     connector_row = next(item for item in menu.rows if item.title == "连接器")
 
     connector_row.click()
@@ -5342,9 +5389,7 @@ def test_switching_submenus_repaints_the_previous_row_to_rest(window, monkeypatc
 
     from codepulse.glass.controls import ConnectorPanel
 
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     skill_row = next(item for item in menu.rows if item.title == "技能")
     connector_row = next(item for item in menu.rows if item.title == "连接器")
 
@@ -5392,9 +5437,7 @@ def test_submenu_clears_stale_hover_on_sibling_when_pointer_moves_to_panel(windo
         source_dir = "."
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    menu = window._add_menu
+    menu = _open_cascade_add_popup(window)
     skill_row = next(item for item in menu.rows if item.title == "技能")
     connector_row = next(item for item in menu.rows if item.title == "连接器")
 
@@ -5439,8 +5482,7 @@ def test_closing_the_skill_panel_also_closes_the_menu(window, monkeypatch):
         source_dir = "."
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
+    _open_cascade_add_popup(window)
     next(item for item in window._add_menu.rows if item.title == "技能").click()
     QApplication.processEvents()
     panel = window._add_panel
@@ -5461,8 +5503,7 @@ def test_escape_in_the_skill_panel_closes_both_cards(window, monkeypatch):
         source_dir = "."
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
+    _open_cascade_add_popup(window)
     next(item for item in window._add_menu.rows if item.title == "技能").click()
     QApplication.processEvents()
     panel = window._add_panel
@@ -5488,8 +5529,7 @@ def test_skill_panel_activates_an_installed_skill(window, monkeypatch, tmp_path)
         prompt_body = "先读代码再改。"
 
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
+    _open_cascade_add_popup(window)
     skill_row = next(row for row in window._add_menu.rows if row.title == "技能")
     assert skill_row.isEnabled()
     skill_row.click()
@@ -5525,8 +5565,7 @@ def test_skill_panel_keeps_running_so_several_skills_can_be_turned_on(window, mo
     skills = {name: FakeSkill(name) for name in ("alpha", "beta")}
     monkeypatch.setattr(window, "_skill_catalog", lambda: list(skills.values()))
 
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
+    _open_cascade_add_popup(window)
     next(row for row in window._add_menu.rows if row.title == "技能").click()
     QApplication.processEvents()
     panel = window._add_panel
@@ -5609,24 +5648,15 @@ def test_skill_panel_search_filters_and_shrinks(window, monkeypatch):
     QApplication.processEvents()
 
 
-def test_add_menu_reports_the_connector_count(window, monkeypatch):
-    """连接器行的说明要读真实配置：没有服务时说清楚"点进来添加"。"""
-    monkeypatch.setattr(window, "_connector_count", lambda: 3)
+def test_add_menu_omits_skills_and_connectors(window):
+    """「添加」菜单只保留文件与目标/计划/反馈，不再展示技能与连接器入口。"""
     QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    rows = {row.title: row for row in window._add_menu.rows}
-    assert rows["连接器"].detail == "3 个工具服务"
-    window._add_menu.close()
-    QApplication.processEvents()
-
-    monkeypatch.setattr(window, "_connector_count", lambda: 0)
-    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    rows = {row.title: row for row in window._add_menu.rows}
-    # 2026-11-17 起连接器不再跳「设置 · 工具」：入口自己就是管理卡，
-    # 说明文字不能再把人往设置页引。
-    assert "添加" in rows["连接器"].detail
-    assert "设置" not in rows["连接器"].detail
+    titles = [row.title for row in window._add_menu.rows]
+    assert titles == ["文件", "目标", "计划", "反馈"]
+    assert "技能" not in titles
+    assert "连接器" not in titles
+    assert len(window._add_menu.rules) == 1
     window._add_menu.close()
     QApplication.processEvents()
 
@@ -5724,3 +5754,101 @@ def test_startup_restore_to_default_workspace_never_expands_it(qapp, tmp_path, m
         client.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         qapp.processEvents()
+
+
+def test_hovering_sidebar_session_and_buttons_works_while_add_menu_is_open(window, qapp, tmp_path):
+    """点击输入框「＋」打开弹层期间，鼠标移到左侧会话行或其他部件仍应亮底框。"""
+    from codepulse.desktop.shell.desktop_aether import NavigationButton
+
+    conv = Conversation()
+    conv.add_user("测试会话悬停")
+    conv.add_assistant("收到")
+    save_session(str(window.project), "hover-during-popup", conv)
+    window._refresh_sessions()
+    qapp.processEvents()
+
+    recent = window.recent_box
+    item = next(
+        recent.item(i)
+        for i in range(recent.count())
+        if recent.item(i).data(Qt.ItemDataRole.UserRole) == "hover-during-popup"
+    )
+    row_rect = recent.visualItemRect(item)
+    scroll_vp = window.navigation_scroll.viewport()
+    window.navigation_scroll.verticalScrollBar().setValue(
+        max(0, recent.mapTo(window.navigation_scroll.widget(), row_rect.center()).y() - scroll_vp.height() // 2)
+    )
+    qapp.processEvents()
+
+    vp = recent.viewport()
+    rest_row = vp.grab(row_rect).toImage()
+    session_win_pt = vp.mapTo(window, row_rect.center())
+
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    menu = window._add_menu
+    assert menu is not None and menu.isVisible()
+
+    # 1. 悬停左侧会话行：应立即显示悬停底框并更新悬停状态。
+    QTest.mouseMove(window.windowHandle(), session_win_pt)
+    qapp.processEvents()
+    assert vp.underMouse()
+    assert recent._hovered_item is item
+    assert vp.grab(row_rect).toImage() != rest_row
+
+    # 2. 移到侧栏其他按钮：会话行退回静止态，按钮亮起底框。
+    window.navigation_scroll.verticalScrollBar().setValue(0)
+    qapp.processEvents()
+    nav_btn = window.navigation_sidebar.findChild(NavigationButton)
+    assert nav_btn is not None
+    rest_nav = nav_btn.grab().toImage()
+    QTest.mouseMove(window.windowHandle(), nav_btn.mapTo(window, nav_btn.rect().center()))
+    qapp.processEvents()
+    assert not vp.underMouse()
+    assert nav_btn.underMouse()
+    assert nav_btn.grab().toImage() != rest_nav
+
+    # 3. 移回「＋」菜单卡面内：侧栏按钮退回静止态。
+    menu_pt = menu.mapToGlobal(menu.rect().center())
+    QTest.mouseMove(window.windowHandle(), window.mapFromGlobal(menu_pt))
+    qapp.processEvents()
+    assert not nav_btn.underMouse()
+
+    # 4. 展开二级子卡时移到侧栏同样有效，关闭后不残留悬停态。
+    menu.close()
+    qapp.processEvents()
+    menu = _open_cascade_add_popup(window)
+    connector_row = next(r for r in menu.rows if r.title == "连接器")
+    connector_row.click()
+    qapp.processEvents()
+    assert window._add_panel is not None and window._add_panel.isVisible()
+
+    window.navigation_scroll.verticalScrollBar().setValue(
+        max(0, recent.mapTo(window.navigation_scroll.widget(), row_rect.center()).y() - scroll_vp.height() // 2)
+    )
+    qapp.processEvents()
+    panel = window._add_panel
+    vp_win_pt = vp.mapTo(window, row_rect.center())
+    vp_global = window.mapToGlobal(vp_win_pt)
+    if panel.geometry().contains(vp_global):
+        # 窄屏/offscreen(800x800) 下二级子卡向左翻转覆盖了会话行：确认不穿透，并验证未遮挡的侧栏按钮悬停仍有效。
+        QTest.mouseMove(window.windowHandle(), vp_win_pt)
+        qapp.processEvents()
+        assert not vp.underMouse()
+        window.navigation_scroll.verticalScrollBar().setValue(0)
+        qapp.processEvents()
+        QTest.mouseMove(window.windowHandle(), nav_btn.mapTo(window, nav_btn.rect().center()))
+        qapp.processEvents()
+        assert nav_btn.underMouse()
+        assert nav_btn.grab().toImage() != rest_nav
+    else:
+        QTest.mouseMove(window.windowHandle(), vp_win_pt)
+        qapp.processEvents()
+        assert vp.underMouse()
+        assert vp.grab(row_rect).toImage() != rest_row
+
+    menu.close()
+    qapp.processEvents()
+    assert not vp.underMouse()
+    assert not nav_btn.underMouse()
+

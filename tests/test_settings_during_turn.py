@@ -3,14 +3,12 @@ import time
 
 from PySide6.QtGui import QShortcut
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, QSpinBox
+from PySide6.QtWidgets import QApplication
 import pytest
 
 from codepulse.agent import Agent, Event
-from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.config import load, project_config_path
 from codepulse.desktop.desktop_events import Finished, ModelEvent
-from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from codepulse.permission import PermissionEngine
 from codepulse.tool import new_default_registry
 from test_desktop_model_settings import qapp, window  # noqa: F401
@@ -86,9 +84,7 @@ def test_reply_completion_keeps_settings_open_and_preserves_editor_focus(window,
     window.open_settings()
     QApplication.processEvents()
     dialog = window._settings_dialog
-    search = dialog.findChild(QLineEdit, "settingsSearch")
-    search.setText("模型")
-    search.setFocus()
+    assert dialog is not None and dialog.isVisible()
     focus_calls = []
     monkeypatch.setattr(window.input, "setFocus", lambda *_: focus_calls.append("chat-input"))
     window.messages.put(ModelEvent(Event(text="完成。")))
@@ -98,7 +94,6 @@ def test_reply_completion_keeps_settings_open_and_preserves_editor_focus(window,
     assert not window.busy and not focus_calls
     assert window._settings_dialog is dialog and dialog.isVisible()
     assert window.main_stack.currentWidget() is window.chat_panel
-    assert search.text() == "模型"
     dialog.reject()
 
 
@@ -117,6 +112,8 @@ def test_prompt_gate_or_background_continuation_does_not_replace_settings(window
 
 
 def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(window, monkeypatch):
+    import json
+
     start_turn(window, monkeypatch)
     selected = window.providers[window.provider_index]
     class Provider:
@@ -130,17 +127,26 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     window.open_settings()
     QApplication.processEvents()
     dialog = window._settings_dialog
-    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
-    page = window._settings_builder._models_page
-    page._edit(0)
-    page._editor._api_key.setText("next-turn-key")
-    # 模型连接沿用现有表单的显式保存；其它通用设置仍然即时保存。
-    page._editor_dialog._save_button.click()
-    mode = dialog.findChild(QComboBox, "settingsPermission")
-    mode.setCurrentIndex(mode.findData("bypassPermissions"))
-    assert dialog.findChild(QSpinBox, "settingsMaxIterations") is None
-    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('tools'))
-    dialog.findChild(SettingsSwitch, "settingsTool_run").setChecked(True)
+    bridge = dialog.web_bridge
+    groups = bridge._build_provider_groups()
+    first = groups[0]
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": 0,
+        "providerKey": first.get("providerKey", ""),
+        "providerId": first.get("id", ""),
+        "displayName": first["name"],
+        "url": first["url"],
+        "protocol": first["protocol"],
+        "apiKey": "next-turn-key",
+        "models": [{"id": m} for m in first["models"]],
+    })))
+    assert res["ok"] is True
+    enabled_tools = sorted(set(window.enabled_tools) | {"run"})
+    ack = json.loads(bridge.savePreferencesWithAck(json.dumps({
+        "perm": "bypassPermissions",
+        "enabledTools": enabled_tools,
+    })))
+    assert ack["ok"] is True
     assert load(project_config_path(window.project)).providers[0].api_key == "next-turn-key"
     assert window.providers[0].api_key == "next-turn-key"
     assert window.permission_mode == "bypassPermissions" and window.max_iterations == 200

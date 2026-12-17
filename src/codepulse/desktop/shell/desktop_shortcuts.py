@@ -5,13 +5,16 @@
 """
 from __future__ import annotations
 
+import json
 import re
+from typing import Any
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QKeySequence, QPainter, QPalette
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow, popup_card_border
@@ -20,40 +23,199 @@ from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, font_css
 from codepulse.glass.dialog import GlassDialog
 
-# (分组标题, ((动作, (组合键, …)), …))：一个动作可以有多套组合键，右侧按顺序排成胶囊。
-SECTIONS = (
-    ("聊天", (
-        ("发送消息", ("Enter",)),
-        ("插入换行", ("Shift+Enter",)),
-        ("调取上一条输入", ("↑",)),
-        ("调取下一条输入", ("↓",)),
-        ("补全斜杠命令", ("Tab",)),
-        ("附加剪贴板图片", ("Ctrl+V",)),
-    )),
-    ("导航", (
-        ("打开键盘快捷键", ("Ctrl+/",)),
-        ("打开设置", ("Ctrl+,",)),
-        ("显示 / 收起项目栏", ("Ctrl+\\",)),
-        ("显示 / 收起右侧栏", ("Ctrl+B",)),
-        ("在右侧栏中查找", ("Ctrl+F",)),
-        ("选择最近项目", ("Ctrl+Alt+Shift+O",)),
-        ("退出查找 / 收起右侧栏", ("Esc",)),
-    )),
-    ("编辑", (
-        ("撤销", ("Ctrl+Z",)),
-        ("重做", ("Ctrl+Y",)),
-        ("剪切", ("Ctrl+X",)),
-        ("复制", ("Ctrl+C",)),
-        ("粘贴", ("Ctrl+V",)),
-        ("全选", ("Ctrl+A",)),
-    )),
-    ("内置浏览器", (
-        ("聚焦地址栏", ("Ctrl+L",)),
-        ("后退", ("Alt+←",)),
-        ("前进", ("Alt+→",)),
-        ("刷新页面", ("Ctrl+R",)),
-    )),
+SHORTCUTS_SETTINGS_KEY = "shortcuts/custom_json"
+
+# 桌面上真实接线的可自定义快捷键清单（单一事实源，供设置页、主窗运行时与速查表共用）。
+CUSTOMIZABLE_SHORTCUTS: tuple[dict[str, Any], ...] = (
+    {"group": "常用与导航", "id": "newChat", "label": "新建对话", "keys": ["Ctrl", "N"]},
+    {"group": "常用与导航", "id": "openPrefs", "label": "打开偏好设置", "keys": ["Ctrl", ","]},
+    {"group": "常用与导航", "id": "searchPrefs", "label": "查找 / 搜索设置", "keys": ["Ctrl", "F"]},
+    {"group": "常用与导航", "id": "openShortcuts", "label": "打开键盘快捷键", "keys": ["Ctrl", "/"]},
+    {"group": "常用与导航", "id": "stopGen", "label": "中断生成 / 退出查找", "keys": ["Esc"]},
+    {"group": "常用与导航", "id": "toggleLeftSide", "label": "显示 / 收起项目栏", "keys": ["Ctrl", "\\"]},
+    {"group": "常用与导航", "id": "toggleSide", "label": "显示 / 收起右侧栏", "keys": ["Ctrl", "B"]},
+    {"group": "常用与导航", "id": "selectProject", "label": "选择最近项目", "keys": ["Ctrl", "Alt", "Shift", "O"]},
 )
+
+
+def shortcut_sequence_str(keys: list[str] | tuple[str, ...]) -> str:
+    """Convert JS/UI key tokens into a Qt QKeySequence string."""
+    parts = [str(k).strip() for k in (keys or ()) if str(k).strip()]
+    return "+".join(parts)
+
+
+def load_custom_shortcuts(settings) -> list[dict[str, Any]]:
+    """Load saved custom shortcuts merged onto CUSTOMIZABLE_SHORTCUTS."""
+    saved: list[dict[str, Any]] = []
+    if settings is not None:
+        try:
+            raw = settings.value(SHORTCUTS_SETTINGS_KEY, "")
+            if isinstance(raw, str) and raw.strip():
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    saved = [item for item in parsed if isinstance(item, dict)]
+        except Exception:
+            saved = []
+    by_id = {str(item.get("id") or ""): item for item in saved if item.get("id")}
+    result: list[dict[str, Any]] = []
+    for default in CUSTOMIZABLE_SHORTCUTS:
+        match = by_id.get(default["id"])
+        keys = match.get("keys") if isinstance(match, dict) else None
+        valid_keys = (
+            [str(k).strip() for k in keys if str(k).strip()]
+            if isinstance(keys, list) and keys
+            else list(default["keys"])
+        )
+        result.append({
+            "group": default["group"],
+            "id": default["id"],
+            "label": default["label"],
+            "keys": valid_keys,
+        })
+    return result
+
+
+def save_custom_shortcuts(settings, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate and persist customizable shortcuts into QSettings."""
+    by_id = {
+        str(item.get("id") or ""): item
+        for item in (items or ())
+        if isinstance(item, dict) and item.get("id")
+    }
+    normalized: list[dict[str, Any]] = []
+    for default in CUSTOMIZABLE_SHORTCUTS:
+        match = by_id.get(default["id"])
+        keys = match.get("keys") if isinstance(match, dict) else None
+        valid_keys = (
+            [str(k).strip() for k in keys if str(k).strip()]
+            if isinstance(keys, list) and keys
+            else list(default["keys"])
+        )
+        normalized.append({
+            "group": default["group"],
+            "id": default["id"],
+            "label": default["label"],
+            "keys": valid_keys,
+        })
+    if settings is not None:
+        settings.setValue(SHORTCUTS_SETTINGS_KEY, json.dumps(normalized, ensure_ascii=False))
+        settings.sync()
+    return normalized
+
+
+def shortcut_map(settings) -> dict[str, str]:
+    """Return mapping ``shortcut_id -> QKeySequence string``."""
+    return {item["id"]: shortcut_sequence_str(item["keys"]) for item in load_custom_shortcuts(settings)}
+
+
+def apply_window_shortcuts(window) -> dict[str, str]:
+    """Apply saved custom shortcuts to live desktop QShortcut instances, menus, and tooltips."""
+    mapping = shortcut_map(getattr(window, "_settings", None))
+
+    def _rebind(shortcut_obj, seq: str) -> None:
+        if shortcut_obj is not None and isValid(shortcut_obj) and seq:
+            shortcut_obj.setKey(QKeySequence(seq))
+
+    _rebind(getattr(window, "shortcut_new_chat", None), mapping["newChat"])
+    _rebind(getattr(window, "shortcut_open_settings", None), mapping["openPrefs"])
+    _rebind(getattr(window, "shortcut_help", None), mapping["openShortcuts"])
+    _rebind(getattr(window, "shortcut_toggle_sidebar", None), mapping["toggleLeftSide"])
+    _rebind(getattr(window, "shortcut_stop_gen", None), mapping["stopGen"])
+    sync_stop = getattr(window, "_sync_stop_shortcut_enabled", None)
+    if callable(sync_stop):
+        sync_stop()
+
+    nav = getattr(window, "sidebar_navigation", None)
+    if nav is not None:
+        _rebind(getattr(nav, "project_shortcut", None), mapping["selectProject"])
+
+    ws = getattr(window, "file_workspace", None)
+    if ws is not None and isValid(ws):
+        _rebind(getattr(ws, "toggle_shortcut", None), mapping["toggleSide"])
+        _rebind(getattr(ws, "escape_shortcut", None), mapping["stopGen"])
+        toggle_btn = getattr(ws, "toggle_button", None)
+        if toggle_btn is not None and isValid(toggle_btn):
+            toggle_btn.setToolTip(f"右侧栏 · {mapping['toggleSide']}")
+        code_pane = getattr(ws, "code_pane", None)
+        if code_pane is not None and isValid(code_pane):
+            _rebind(getattr(code_pane, "find_shortcut", None), mapping["searchPrefs"])
+        code_find = getattr(ws, "code_find", None)
+        if code_find is not None and isValid(code_find):
+            _rebind(getattr(code_find, "shortcut", None), mapping["searchPrefs"])
+        for pane_attr in ("files_pane", "explorer", "tree_pane"):
+            pane = getattr(ws, pane_attr, None)
+            if pane is not None and isValid(pane):
+                _rebind(getattr(pane, "find_shortcut", None), mapping["searchPrefs"])
+
+    settings_dlg = getattr(window, "_settings_dialog", None)
+    if settings_dlg is not None and isValid(settings_dlg):
+        _rebind(getattr(settings_dlg, "_close_shortcut", None), mapping["openPrefs"])
+
+    cached = getattr(window, "_settings_cache", None)
+    if cached and cached[0] is not None and isValid(cached[0]):
+        _rebind(getattr(cached[0], "_close_shortcut", None), mapping["openPrefs"])
+
+    nav_settings_btn = getattr(window, "settings_nav_button", None)
+    if nav_settings_btn is not None and isValid(nav_settings_btn):
+        nav_settings_btn.setToolTip(f"设置 ({mapping['openPrefs']})")
+
+    bar = getattr(window, "window_bar", None)
+    if bar is not None and isValid(bar):
+        if getattr(bar, "new_chat_action", None) is not None:
+            bar.new_chat_action.setText(f"新任务\t{mapping['newChat']}")
+        if getattr(bar, "settings_action", None) is not None:
+            bar.settings_action.setText(f"设置\t{mapping['openPrefs']}")
+        if getattr(bar, "navigation_action", None) is not None:
+            bar.navigation_action.setText(f"项目与会话栏\t{mapping['toggleLeftSide']}")
+        if getattr(bar, "files_action", None) is not None:
+            bar.files_action.setText(f"右侧栏\t{mapping['toggleSide']}")
+        if getattr(bar, "shortcuts_action", None) is not None:
+            bar.shortcuts_action.setText(f"键盘快捷键\t{mapping['openShortcuts']}")
+
+    return mapping
+
+
+def sections_for_settings(settings) -> tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...]:
+    """Build ShortcutsDialog sections reflecting live custom bindings."""
+    m = shortcut_map(settings)
+    return (
+        ("聊天", (
+            ("发送消息", ("Enter",)),
+            ("插入换行", ("Shift+Enter",)),
+            ("调取上一条输入", ("↑",)),
+            ("调取下一条输入", ("↓",)),
+            ("补全斜杠命令", ("Tab",)),
+            ("附加剪贴板图片", ("Ctrl+V",)),
+        )),
+        ("导航", (
+            ("新建对话", (m["newChat"],)),
+            ("打开键盘快捷键", (m["openShortcuts"],)),
+            ("打开设置", (m["openPrefs"],)),
+            ("显示 / 收起项目栏", (m["toggleLeftSide"],)),
+            ("显示 / 收起右侧栏", (m["toggleSide"],)),
+            ("在右侧栏中查找", (m["searchPrefs"],)),
+            ("选择最近项目", (m["selectProject"],)),
+            ("中断生成 / 退出查找", (m["stopGen"],)),
+        )),
+        ("编辑", (
+            ("撤销", ("Ctrl+Z",)),
+            ("重做", ("Ctrl+Y",)),
+            ("剪切", ("Ctrl+X",)),
+            ("复制", ("Ctrl+C",)),
+            ("粘贴", ("Ctrl+V",)),
+            ("全选", ("Ctrl+A",)),
+        )),
+        ("内置浏览器", (
+            ("聚焦地址栏", ("Ctrl+L",)),
+            ("后退", ("Alt+←",)),
+            ("前进", ("Alt+→",)),
+            ("刷新页面", ("Ctrl+R",)),
+        )),
+    )
+
+
+# (分组标题, ((动作, (组合键, …)), …))：保留默认静态视图常量供旧调用兼容。
+SECTIONS = sections_for_settings(None)
 
 # 搜索忽略大小写与组合键的分隔符：输入 "ctrl b" 也能命中 "Ctrl+B"。
 _SEPARATORS = re.compile(r"[\s+＋]")
@@ -235,7 +397,8 @@ class ShortcutsDialog(GlassDialog):
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setSpacing(0)
         self.sections = []
-        for title, entries in SECTIONS:
+        parent_settings = getattr(self.parent(), "_settings", None)
+        for title, entries in sections_for_settings(parent_settings):
             section = ShortcutSection(title, entries, self.content)
             self.sections.append(section)
             rows.addWidget(section)

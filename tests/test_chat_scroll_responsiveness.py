@@ -214,6 +214,7 @@ def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_b
     window._settings.setValue('background_image', str(path))
     assert apply_saved_background(window)
     if animated:
+        pytest.importorskip('codepulse_transparent_theme')
         window._apply_settings(replace(window.preferences, wallpaper_effects_enabled=True),
                                changed_fields={'wallpaper_effects_enabled'}, announce=False)
         # Compare the two compositors against one fixed frame. A playing video
@@ -382,3 +383,177 @@ def test_fractional_dpi_viewport_ground_covers_every_edge_pixel(window, qapp):
     y1 = round((origin.y() + vp.height()) * ratio) - 1
     assert all(image.pixelColor(x1, y).alpha() == 255 for y in range(y0, y1 + 1))
     assert all(image.pixelColor(x, y1).alpha() == 255 for x in range(x0, x1 + 1))
+
+
+def test_hover_link_reuses_browser_paint_cache_without_rerasterizing(window, qapp, monkeypatch):
+    """Hovering a link while scrolling must overlay the underline on cached pixels, not wipe _paint_cache."""
+    view = window.transcript
+    msg = view.start_message('assistant', '点击链接 [文档](https://example.com/doc) 继续查看。\n\n' + '正文段落。\n\n' * 6)
+    msg.stream.finish()
+    settle(qapp)
+
+    browser = msg.body
+    first_pixmap = browser._cached_browser_pixmap()
+    assert first_pixmap is not None
+
+    paint_layers = Mock(wraps=browser._paint_layers_onto)
+    monkeypatch.setattr(browser, '_paint_layers_onto', paint_layers)
+
+    # Locate the link fragment and simulate hovering over it.
+    doc = browser.document()
+    block = doc.begin()
+    link_pos = None
+    while block.isValid() and link_pos is None:
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid() and frag.charFormat().isAnchor():
+                link_pos = frag.position()
+                break
+            it += 1
+        block = block.next()
+    assert link_pos is not None
+    span = browser._link_span_at(link_pos)
+    assert span is not None
+
+    browser._set_hover_link(span)
+    assert browser._hover_link is not None
+    assert browser._cached_browser_pixmap() is first_pixmap
+    browser.viewport().repaint()
+    qapp.processEvents()
+    paint_layers.assert_not_called()
+
+    browser._set_hover_link(None)
+    assert browser._cached_browser_pixmap() is first_pixmap
+
+
+def test_scroll_step_quantum_aligns_fractional_dpi_and_lands_exact_target():
+    """Intermediate wheel frames quantize to physical pixels on fractional DPI while landing exact target."""
+    from types import SimpleNamespace
+    from codepulse.desktop.theme.desktop_smooth_scroll import _scroll_step_quantum
+
+    assert _scroll_step_quantum(SimpleNamespace(devicePixelRatioF=lambda: 1.0)) == 1
+    assert _scroll_step_quantum(SimpleNamespace(devicePixelRatioF=lambda: 2.0)) == 1
+    assert _scroll_step_quantum(SimpleNamespace(devicePixelRatioF=lambda: 1.5)) == 2
+    assert _scroll_step_quantum(SimpleNamespace(devicePixelRatioF=lambda: 1.25)) == 4
+    assert _scroll_step_quantum(SimpleNamespace(devicePixelRatioF=lambda: 1.75)) == 4
+
+
+def test_transcript_wheel_interval_recovers_after_transient_stall(window, qapp, monkeypatch):
+    """A single slow tick with a live web preview must not ratchet the wheel timer permanently."""
+    view = window.transcript
+    wheel = view._wheel_scroll
+    monkeypatch.setattr(wheel, '_has_live_web_preview', lambda: True)
+    # Simulate a transient 12ms overshoot above the 16ms schedule, then healthy frames.
+    wheel._overshoot_ema_ms = 12.0
+    backed_off = wheel._frame_interval()
+    assert 16 <= backed_off <= 22
+
+    # Subsequent on-time frames decay overshoot smoothly back to the 16ms floor.
+    for _ in range(10):
+        wheel._overshoot_ema_ms *= 0.65
+    assert wheel._frame_interval() == 16
+
+
+def test_solid_theme_scroll_keeps_edge_fades_visible_and_preserves_scroll_blit(window, qapp):
+    """Solid themes keep edge fades visible during scrollbar drag and wheel scroll while preserving scroll-blit."""
+    from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    view = window.transcript
+    with view.restore_batch():
+        for i in range(12):
+            view.start_message('user', f'问题 {i}')
+            a = view.start_message('assistant', '长正文内容。\n\n' * 6)
+            a.stream.finish()
+    settle(qapp)
+    view._scroll_timer.stop()
+    bar = view.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    settle(qapp)
+
+    vp = view.viewport()
+    assert view._opaque_content is True
+    assert view.content.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) is True
+    assert view._top_fade.parentWidget() is view.content
+    assert view._bottom_fade.parentWidget() is view.content
+    assert view._top_fade.isVisible() is True
+    assert view._bottom_fade.isVisible() is True
+
+    # Dismiss any transient theme-change toast so it doesn't overlap the viewport during blit check.
+    toast = getattr(window, 'status_toast', None)
+    if toast is not None:
+        toast.hide()
+        qapp.processEvents()
+
+    # Pressing and holding the scrollbar thumb must NOT hide either edge fade.
+    bar.setSliderDown(True)
+    bar.sliderPressed.emit()
+    qapp.processEvents()
+    assert view._top_fade.isVisible() is True
+    assert view._bottom_fade.isVisible() is True
+
+    # Dragging the scrollbar must keep both fades pinned to the viewport edges
+    # and still use Qt's backing-store scroll-blit (repainting only edge strips).
+    painted_heights = []
+
+    class PaintSpy(QObject):
+        def eventFilter(self, watched, event):
+            if watched is view.content and event.type() == QEvent.Type.Paint:
+                painted_heights.append(sum(rect.height() for rect in event.region()))
+            return False
+
+    spy = PaintSpy()
+    view.content.installEventFilter(spy)
+    try:
+        # Warm one paint pass, then measure steady-state drag steps.
+        bar.setValue(bar.value() + 24)
+        qapp.processEvents()
+        painted_heights.clear()
+
+        for delta in (24, -24):
+            painted_heights.clear()
+            bar.setValue(bar.value() + delta)
+            qapp.processEvents()
+            assert view._top_fade.isVisible() is True
+            assert view._bottom_fade.isVisible() is True
+            assert view._top_fade.mapTo(vp, QPoint()) == QPoint(0, 0)
+            assert view._bottom_fade.mapTo(vp, QPoint()) == QPoint(0, vp.height() - view._bottom_fade.height())
+            assert painted_heights and max(painted_heights) < vp.height() // 2
+    finally:
+        view.content.removeEventFilter(spy)
+        bar.setSliderDown(False)
+        bar.sliderReleased.emit()
+        qapp.processEvents()
+
+    # Wheel scrolling must also keep both edge fades continuously visible.
+    center = QPointF(vp.rect().center())
+    ev = QWheelEvent(
+        center, QPointF(vp.mapToGlobal(center.toPoint())),
+        QPoint(0, 0), QPoint(0, 120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    QApplication.sendEvent(vp, ev)
+    assert view._top_fade.isVisible() is True
+    assert view._bottom_fade.isVisible() is True
+
+    QTest.qWait(220)
+    qapp.processEvents()
+    assert view._top_fade.isVisible() is True
+    assert view._bottom_fade.isVisible() is True
+    assert view._top_fade.mapTo(vp, QPoint()) == QPoint(0, 0)
+    assert view._bottom_fade.mapTo(vp, QPoint()) == QPoint(0, vp.height() - view._bottom_fade.height())
+
+    # Boundary visibility stays accurate.
+    bar.setValue(bar.minimum())
+    qapp.processEvents()
+    assert view._top_fade.isVisible() is False
+    assert view._bottom_fade.isVisible() is True
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    assert view._top_fade.isVisible() is True
+    assert view._bottom_fade.isVisible() is False
+

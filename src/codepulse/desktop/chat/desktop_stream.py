@@ -12,12 +12,48 @@ from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtGui import QTextDocument, QTextFormat
 
 from codepulse.stream_contract import initialState, reduce
-from codepulse.stream_markdown import fence_tail, stable_cut, UTF8Stream
+from codepulse.stream_markdown import (
+    UTF8Stream, _is_nested_fence_closer, _match_nested_fence_opener, ensure_table_blank_line,
+    fence_tail, has_link_reference_definition, prepare_cjk_markdown, prepare_table_line_breaks,
+    stable_cut,
+)
 from codepulse.stream.adapt import adapt
 from codepulse.render.batcher import FrameBatcher
 from codepulse.render.typewriter import advance
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, chat_line_height, list_indent_width
 from codepulse.desktop.desktop_tools import tool_display, tool_summary
+
+
+def set_prepared_markdown(document: QTextDocument, source: str, features=None) -> None:
+    """Import Markdown with CJK delimiter compatibility and ``<br>`` table line breaks."""
+    if features is None:
+        features = (
+            QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+            | QTextDocument.MarkdownFeature.MarkdownNoHTML
+        )
+    prepared = ensure_table_blank_line(source)
+    prepared, space_sentinel = prepare_cjk_markdown(prepared)
+    prepared, br_sentinel = prepare_table_line_breaks(prepared)
+    document.setMarkdown(prepared, features)
+    if space_sentinel is None and br_sentinel is None:
+        return
+    cursor = QTextCursor(document)
+    cursor.beginEditBlock()
+    try:
+        if space_sentinel is not None:
+            found = document.find(space_sentinel)
+            while not found.isNull():
+                pos = found.selectionStart()
+                found.removeSelectedText()
+                found = document.find(space_sentinel, pos)
+        if br_sentinel is not None:
+            found = document.find(br_sentinel)
+            while not found.isNull():
+                pos = found.selectionStart()
+                found.insertText('\u2028')
+                found = document.find(br_sentinel, pos + 1)
+    finally:
+        cursor.endEditBlock()
 
 
 class StreamAdapter:
@@ -144,6 +180,7 @@ class MarkdownStream:
         self.code = None
         self.tail_position = 0
         self.parses = 0
+        self._ref_done_source = None
 
     def reset_document(self):
         if self.start_pos == 0:
@@ -160,6 +197,17 @@ class MarkdownStream:
         self.tail = ''
         self.code = None
         self.tail_position = self.start_pos
+        self._ref_done_source = None
+        for attr in ('_code_ranges_scan', '_code_ranges_cache'):
+            mapping = getattr(self.row, attr, None)
+            if isinstance(mapping, dict):
+                mapping.clear()
+        for attr in (
+            '_inline_code_prefix_scan', '_framed_prefix_cache', '_inline_scan',
+            '_inline_codes_cache', '_card_cache', '_framed_blocks_cache',
+        ):
+            if hasattr(self.row, attr):
+                setattr(self.row, attr, None)
 
     def _cursor(self):
         return QTextCursor(self.row.body.document())
@@ -206,6 +254,26 @@ class MarkdownStream:
 
     def render(self, source, *, done=False, live=False):
         row = self.row
+        if done and has_link_reference_definition(source):
+            if self._ref_done_source == source:
+                return False
+            if self.frozen or self.tail or self.code is not None:
+                self.reset_document()
+            cursor = self._remove_tail()
+            if source:
+                self._separate(cursor)
+                self.tail_position = cursor.position()
+                self._rich(cursor, source)
+            self.end = cursor.position()
+            self.frozen = len(source)
+            self.tail = ''
+            self.code = None
+            self._ref_done_source = source
+            row._md_pending = False
+            row._md_start = 0
+            row._md_end = row.body.document().characterCount() - 1
+            return False
+        self._ref_done_source = None
         cut = self.frozen+stable_cut(source[self.frozen:])
         froze = cut > self.frozen
         if froze:
@@ -332,23 +400,19 @@ class ReasoningMarkdown:
 
     @staticmethod
     def _with_hard_breaks(text):
-        from codepulse.stream_markdown import _STYLE_FENCE, _fence_closer
-
         out = []
-        fence_marker = None
+        fence = None
         for line in text.split('\n'):
-            if fence_marker is not None:
+            if fence is not None:
                 out.append(line)
-                if _fence_closer(fence_marker[0], len(fence_marker)).fullmatch(line):
-                    fence_marker = None
+                if _is_nested_fence_closer(line, fence[0], fence[1]):
+                    fence = None
                 continue
-            opener = _STYLE_FENCE.match(line)
-            if opener is not None:
-                marker = opener.group(1)
-                if marker[0] == '~' or '`' not in line[opener.end():]:
-                    fence_marker = marker
-                    out.append(line)
-                    continue
+            opened = _match_nested_fence_opener(line)
+            if opened is not None:
+                fence = (opened[0], opened[1])
+                out.append(line)
+                continue
             out.append(line.rstrip() + '  ' if line.strip() else line)
         return '\n'.join(out)
 
@@ -365,8 +429,7 @@ class ReasoningMarkdown:
         document = QTextDocument()
         document.setDefaultFont(self.font)
         document.setIndentWidth(list_indent_width(self.font_size))
-        document.setMarkdown(source, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
-                             | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+        set_prepared_markdown(document, source)
         cursor = QTextCursor(document)
         cursor.select(QTextCursor.SelectionType.Document)
         style = QTextCharFormat()

@@ -10,9 +10,12 @@ from codepulse.tool_catalog import (
     _first_failure_line,
     code_reason,
     failure_reason,
+    shorten_display_path,
+    summarize_shell_command,
     tool_activity_title,
     tool_display,
     tool_label,
+    tool_row_summary,
     tool_summary,
 )
 from codepulse.toolnames import canonical_tool_name
@@ -68,9 +71,12 @@ __all__ = [
     "code_reason",
     "failure_reason",
     "quiet_tool_activity",
+    "shorten_display_path",
+    "summarize_shell_command",
     "tool_activity_title",
     "tool_display",
     "tool_icon",
     "tool_label",
+    "tool_row_summary",
     "tool_summary",
 ]

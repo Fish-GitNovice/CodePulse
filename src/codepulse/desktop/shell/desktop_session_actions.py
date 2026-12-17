@@ -21,7 +21,7 @@ def dismiss_topbar_menu(window) -> None:
 
 def show_topbar_menu(window, anchor, actions) -> None:
     """Open a glass action menu anchored cleanly under a top-bar button."""
-    menu = GlassSessionPopup(window, actions)
+    menu = GlassSessionPopup(window, actions, width=None, compact=True)
     window._topbar_popup = menu
     menu.trigger = anchor
     window._topbar_anchor = anchor

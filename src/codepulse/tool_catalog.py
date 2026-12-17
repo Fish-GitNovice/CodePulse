@@ -7,6 +7,8 @@ dependency on GUI packages or ``codepulse.desktop``.
 from __future__ import annotations
 
 import json
+import re
+from urllib.parse import urlparse
 
 from codepulse.git_specs import GIT_TITLES, GIT_TOOL_NAMES
 from codepulse.toolnames import canonical_tool_name
@@ -112,6 +114,139 @@ def tool_summary(arguments: dict) -> str:
     return " ".join(str(value)[:500].split())
 
 
+_ABS_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_QUOTED_PATH_RE = re.compile(
+    r"""(?:Path|open|readFileSync|writeFileSync|statSync|existsSync)\s*\(\s*r?['"]([^'"]{1,260})['"]"""
+)
+_QUOTED_FILE_RE = re.compile(
+    r"""r?['"]([^'"]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|txt|yaml|yml|toml|sh|bat|ps1|csv|svg|png|jpg))['"]""",
+    re.IGNORECASE,
+)
+_IMPORT_CHECK_RE = re.compile(r"""\bimport\s+([A-Za-z_][A-Za-z0-9_.]*)""")
+_URL_RE = re.compile(r"""https?://[^\s'"`]+""")
+_CURL_OUT_RE = re.compile(r"""(?:^|\s)(?:-o|--output)\s+['"]?([^\s'"]+)['"]?""")
+_PYTHON_INLINE_RE = re.compile(r"""^\s*(?:py(?:thon(?:\d+(?:\.\d+)?)?)?(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-c\s+(.+)$""", re.DOTALL)
+_NODE_INLINE_RE = re.compile(r"""^\s*node(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-e\s+(.+)$""", re.DOTALL)
+_CURL_CMD_RE = re.compile(r"""^\s*curl(?:\.exe)?\b""", re.IGNORECASE)
+
+
+def shorten_display_path(raw_path: str, *, keep_parts: int = 2) -> str:
+    """Shorten absolute paths for compact timeline rows while preserving readability."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    is_abs = text.startswith(("/", "\\\\")) or bool(_ABS_WIN_PATH_RE.match(text))
+    if not is_abs:
+        return text
+    parts = [part for part in text.replace("\\", "/").split("/") if part and not part.endswith(":")]
+    if not parts:
+        return text
+    if len(parts) <= keep_parts:
+        return "/".join(parts)
+    return "/".join(parts[-keep_parts:])
+
+
+def _extract_inline_script_target(body: str) -> str:
+    match = _QUOTED_PATH_RE.search(body) or _QUOTED_FILE_RE.search(body)
+    if match:
+        candidate = match.group(1).strip()
+        if candidate:
+            return shorten_display_path(candidate, keep_parts=1)
+    return ""
+
+
+def summarize_shell_command(command: str) -> str:
+    """Turn verbose inline shell/script invocations into concise human-readable summaries."""
+    compact = " ".join(str(command or "").split())
+    if not compact:
+        return ""
+
+    # Inline Python one-liners (e.g. `python -c "from pathlib import Path; ..."`).
+    py_match = _PYTHON_INLINE_RE.match(compact)
+    if py_match:
+        body = py_match.group(1)
+        target = _extract_inline_script_target(body)
+        lowered = body.lower()
+        if target:
+            if any(tok in lowered for tok in ("write_text", "write_bytes", "'w'", '"w"', "replace(")):
+                return f"更新 {target} · python"
+            if any(tok in lowered for tok in ("read_text", "read_bytes", "readlines", "open(")):
+                return f"检查 {target} · python"
+            return f"处理 {target} · python"
+        imp = _IMPORT_CHECK_RE.search(body)
+        if imp and len(compact) <= 120:
+            mod = imp.group(1).split(".")[0]
+            if mod not in {"sys", "os", "re", "json", "pathlib"}:
+                return f"检查 {mod} 环境 · python"
+        if len(compact) > 48:
+            return "运行内联脚本 · python"
+
+    # Inline Node one-liners (e.g. `node -e "const fs=require('fs'); ..."`).
+    node_match = _NODE_INLINE_RE.match(compact)
+    if node_match:
+        body = node_match.group(1)
+        target = _extract_inline_script_target(body)
+        lowered = body.lower()
+        if target:
+            if "writefilesync" in lowered or "writefile(" in lowered:
+                return f"更新 {target} · node"
+            return f"检查 {target} · node"
+        if len(compact) > 48:
+            return "运行内联脚本 · node"
+
+    # Verbose curl probes/downloads.
+    if _CURL_CMD_RE.match(compact) and len(compact) > 42:
+        url_match = _URL_RE.search(compact)
+        if url_match:
+            parsed = urlparse(url_match.group(0))
+            host = parsed.netloc or url_match.group(0)
+            path_head = "/".join(seg for seg in parsed.path.split("/")[:2] if seg)
+            endpoint = f"{host}/{path_head}" if path_head else host
+            out_match = _CURL_OUT_RE.search(compact)
+            out_target = out_match.group(1) if out_match else ""
+            if out_target and out_target.upper() not in {"NUL", "/DEV/NULL", "-"}:
+                short_out = shorten_display_path(out_target, keep_parts=1)
+                return f"下载 {short_out} · {host}"
+            return f"检查 {endpoint} · curl"
+
+    return compact
+
+
+def tool_row_summary(name: str, arguments: dict) -> tuple[str, str]:
+    """Return ``(display_summary, hover_detail)`` tailored for compact timeline rows."""
+    if not arguments:
+        return "", ""
+    canonical = canonical_tool_name(name)
+    if canonical == "run":
+        raw_cmd = " ".join(str(arguments.get("command") or "")[:500].split())
+        desc = " ".join(str(arguments.get("description") or "").split())
+        if desc:
+            return desc, (f"$ {raw_cmd}" if raw_cmd else "")
+        summarized = summarize_shell_command(raw_cmd)
+        hover = f"$ {raw_cmd}" if summarized and summarized != raw_cmd else ""
+        return summarized, hover
+
+    if canonical in {"search", "find"}:
+        pattern = " ".join(str(arguments.get("pattern") or arguments.get("query") or "").split())
+        raw_path = str(arguments.get("path") or arguments.get("file_path") or "").strip()
+        short_path = shorten_display_path(raw_path, keep_parts=2) if raw_path else ""
+        hover = raw_path if short_path and short_path != raw_path else ""
+        if pattern and short_path:
+            return f"{pattern} · {short_path}", hover
+        if pattern:
+            return pattern, hover
+        if short_path:
+            return short_path, hover
+
+    if canonical in {"validate_file", "read_image", "read_document_image"}:
+        raw_path = str(arguments.get("path") or arguments.get("file_path") or "").strip()
+        short_path = shorten_display_path(raw_path, keep_parts=1) if raw_path else ""
+        if short_path:
+            return short_path, (raw_path if short_path != raw_path else "")
+
+    return tool_summary(arguments), ""
+
+
 def _format_mcp_tool_label(name: str) -> str:
     """Turn verbose ``mcp__server__action`` IDs into compact ``server/action`` labels."""
     if not name.startswith("mcp__"):
@@ -150,6 +285,8 @@ def _first_failure_line(text: str, limit: int = 60) -> str:
 
 
 _CODE_REASONS = {
+    "search_irrelevant": "未命中相关资料",
+    "search_empty": "暂无匹配结果",
     "user_steering_interrupted": "按你的补充中止",
     "user_steering_pending": "补充到达前未执行",
 }
@@ -169,12 +306,18 @@ def failure_reason(output: str) -> str:
             if not text:
                 return ""
             try:
-                value, _ = json.JSONDecoder().raw_decode(text)
+                value, end = json.JSONDecoder().raw_decode(text)
+                if not isinstance(value, (dict, str)) and text[end:].strip():
+                    raise ValueError("leading json scalar followed by plain text")
             except (ValueError, RecursionError):
                 if "[hook" in text:
                     return "运行前检查未通过，本次工具未执行。"
                 if "Traceback" in text or "AttributeError:" in text:
                     return "工具执行时发生内部错误，本次操作未完成。"
+                if "不符合工具 schema" in text or "additionalProperties" in text or "schema validation" in text.lower():
+                    if "required" in text.lower() or "缺少" in text:
+                        return "缺少必填参数"
+                    return "参数格式有误"
                 return _first_failure_line(text)
         if isinstance(value, str):
             continue
@@ -240,8 +383,11 @@ __all__ = [
     "UNKNOWN_TOOL",
     "code_reason",
     "failure_reason",
+    "shorten_display_path",
+    "summarize_shell_command",
     "tool_activity_title",
     "tool_display",
     "tool_label",
+    "tool_row_summary",
     "tool_summary",
 ]

@@ -1,10 +1,11 @@
-"""Account lifecycle, settings dialog, permissions, and slash-command mixin for :class:`SilverDesktopApp`."""
+"""Settings dialog, permissions, and slash-command mixin for :class:`SilverDesktopApp`."""
 from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEventLoop, QTimer, Qt
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from codepulse import history as prompt_history
 from codepulse.desktop.chat.desktop_commands import completion_candidates, run_command
@@ -21,147 +22,7 @@ from codepulse.memory.manager import MemoryManager
 
 
 class _GlassAccountMixin:
-    """Account session switching, preferences dialog, permission sync, and slash commands."""
-
-    def account_store(self):
-        return self._account_store
-
-    def current_account(self):
-        if getattr(self, "_account_reauth_required", False):
-            return None
-        store = self._account_store
-        return store.current() if store is not None else None
-
-    def sign_in(self):
-        store = self._account_store
-        if store is None:
-            self._set_status("当前没有账号层，无法登录", timeout_ms=2600)
-            return
-        from codepulse.desktop.settings.desktop_login import BrowserLogin
-
-        login = self._browser_login
-        if login is None:
-            login = BrowserLogin(store, self)
-            login.status.connect(lambda text: self._set_status(text, timeout_ms=5200))
-            login.failed.connect(lambda text: self._set_status(text, timeout_ms=8000))
-            login.changed.connect(self._sync_browser_login)
-            login.succeeded.connect(self._finish_browser_login)
-            self._browser_login = login
-        login.start()
-
-    def _sync_browser_login(self):
-        login = self._browser_login
-        self.sidebar_navigation.account_chip.set_login_pending(login is not None and login.running)
-
-    def _on_account_session_changed(self, session):
-        self._account_reauth_required = False
-        self.sidebar_navigation.account_chip.set_state(session.account if session is not None else None)
-
-    def _on_account_session_expired(self):
-        self._account_reauth_required = True
-        self._pending_login_account = None
-        timer = self._login_switch_timer
-        if timer is not None:
-            timer.stop()
-        popup = self.sidebar_navigation.account_chip.popup
-        if popup is not None:
-            popup.close()
-        self.sidebar_navigation.account_chip.set_state(None)
-        self._set_status("登录状态已过期，请从账号菜单重新登录。", timeout_ms=8000)
-
-    def _finish_browser_login(self, account):
-        self._account_reauth_required = False
-        self._pending_login_account = account
-        if self._login_switch_is_safe():
-            self._apply_pending_login()
-            return
-        self.sidebar_navigation.account_chip.set_state(account)
-        self._set_status("登录成功，当前任务结束后会自动切换账号。", timeout_ms=8000)
-        timer = self._login_switch_timer
-        if timer is None:
-            timer = QTimer(self)
-            timer.setInterval(750)
-            timer.timeout.connect(self._apply_pending_login)
-            self._login_switch_timer = timer
-        timer.start()
-
-    def _login_switch_is_safe(self):
-        from codepulse.background import background_hub
-        return (not self.busy and not any(run.running for run in self.session_runs.runs.values())
-                and not background_hub().has_active_tasks()
-                and not any(backend.background_active() for backend in self._project_backends.values()))
-
-    def _apply_pending_login(self):
-        account = getattr(self, "_pending_login_account", None)
-        if account is None or not self._login_switch_is_safe():
-            return
-        timer = self._login_switch_timer
-        if timer is not None:
-            timer.stop()
-        self._pending_login_account = None
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
-        self._relaunch(account)
-
-    def switch_account(self, target):
-        store = self._account_store
-        if store is None or target is None:
-            self._set_status("当前没有账号层，无法切换账号", timeout_ms=2600)
-            return
-        from codepulse.account import AuthError, describe_error
-
-        try:
-            session = store.auth.switch_account(target)
-        except AuthError as exc:
-            self._set_status(describe_error(exc), timeout_ms=3600)
-            return
-        self._relaunch(session.account)
-
-    def sign_out(self):
-        from codepulse.account import deactivate
-        store = self._account_store
-        if store is None:
-            self._set_status("当前没有账号层，无法退出登录", timeout_ms=2600)
-            return
-        self._pending_login_account = None
-        timer = self._login_switch_timer
-        if timer is not None:
-            timer.stop()
-        store.sign_out()
-        deactivate(store.root)
-        self._relaunch(None)
-
-    def _relaunch(self, account):
-        from codepulse.account import activate, deactivate, seed_guest_config
-        from codepulse.desktop import PROJECT_ROOT, desktop_glass
-
-        store = self._account_store
-        if store is None:
-            self._set_status("当前没有账号层，无法切换账号", timeout_ms=2600)
-            return
-        app = QApplication.instance()
-        previous = app.quitOnLastWindowClosed()
-        app.setQuitOnLastWindowClosed(False)
-        try:
-            self.close()
-            if account is None:
-                deactivate(store.root)
-                seed_guest_config(store.root)
-            else:
-                activate(account, root=store.root)
-            window = desktop_glass.SilverDesktopApp(
-                getattr(desktop_glass, "PROJECT_ROOT", PROJECT_ROOT),
-                start_on_home=True,
-                account_store=store,
-            )
-            window.show()
-            persistence_error = store.auth.persistence_error
-            if persistence_error:
-                window._set_status(persistence_error, timeout_ms=10000)
-        finally:
-            app.setQuitOnLastWindowClosed(previous)
-        self.deleteLater()
+    """Preferences dialog, permission sync, and slash commands."""
 
     def open_settings(self, category=None):
         if category is not None:
@@ -206,6 +67,138 @@ class _GlassAccountMixin:
             from codepulse.desktop.automation.desktop_automation import close_automation
             close_automation(self)
 
+    def _dispose_settings_cache(self):
+        """真正销毁被缓存复用的设置窗（应用退出或替换缓存时）。"""
+        cached = getattr(self, "_settings_cache", None)
+        self._settings_cache = None
+        if not cached:
+            return
+        dialog, _builder = cached
+        if dialog is None or not isValid(dialog):
+            return
+        dispose = getattr(dialog, "_web_dispose", None)
+        if callable(dispose):
+            try:
+                dispose()
+            except RuntimeError:
+                pass
+        try:
+            dialog.close()
+            dialog.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _take_settings_cache(self):
+        """取出隐藏的设置窗供下一次打开复用；失效或已损坏时返回 None。"""
+        cached = getattr(self, "_settings_cache", None)
+        self._settings_cache = None
+        if not cached:
+            return None
+        dialog, builder = cached
+        if dialog is None or builder is None or not isValid(dialog):
+            return None
+        if getattr(dialog, "_plugin_id", None):
+            return None
+        return dialog, builder
+
+    def warm_settings_page(self):
+        """启动后闲时预建设置窗（保持隐藏），把首次点击「设置」的冷启动成本提前付掉。"""
+        if getattr(self, "_closing", False) or self._settings_dialog is not None:
+            return False
+        if getattr(self, "_settings_cache", None) is not None:
+            return False
+        if getattr(self, "_pending_plugin_config", None):
+            return False
+        from codepulse.desktop.settings.desktop_settings_web import web_settings_available
+
+        if not web_settings_available():
+            return False
+        try:
+            builder = desktop_panels.SettingsDialog(self)
+            dialog = builder.build()
+        except Exception:
+            return False
+        if not callable(getattr(dialog, "_web_dispose", None)):
+            # 原生（非 WebEngine）设置页不参与缓存，保持原有生命周期。
+            try:
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
+            return False
+        self._settings_cache = (dialog, builder)
+        # 离屏预挂载 WebEngine 表面（WA_DontShowOnScreen 下 show() 会把 Chromium
+        # 合成器/表面一次性建好），随后在 pageReady 时再做一次短时离屏首帧渲染提交，
+        # 让真实首开时 HTML 与内置字体已光栅化在表面里，不再出现 200ms 空白闪现。
+        # showEvent 有离屏守卫：预热不会把背板盖到宿主上。
+        try:
+            dialog.prepare_for_show()
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            dialog.show()
+            QApplication.processEvents()
+            dialog.hide()
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+        except Exception:
+            pass
+        bridge = getattr(dialog, "web_bridge", None)
+        if bridge is not None and hasattr(bridge, "pageReady"):
+            def _paint_prewarmed_first_frame():
+                # 仅在窗口仍静静躺在缓存里（尚未被用户打开）时补一次离屏首帧光栅化。
+                cached = getattr(self, "_settings_cache", None)
+                if not cached or cached[0] is not dialog or not isValid(dialog):
+                    return
+                if self._settings_dialog is dialog or getattr(self, "_closing", False):
+                    return
+                try:
+                    dialog.prepare_for_show()
+                    dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                    dialog.show()
+                except Exception:
+                    return
+
+                from PySide6.QtCore import QRect
+                import time as _time
+
+                deadline = _time.monotonic() + 0.8
+                poll = QTimer(dialog)
+                poll.setInterval(40)
+
+                def _poll_offscreen_paint():
+                    if not isValid(dialog):
+                        poll.stop()
+                        return
+                    # 若用户在离屏光栅化窗口期内已点开设置，停止轮询、绝不隐藏活动窗口。
+                    if self._settings_dialog is dialog:
+                        poll.stop()
+                        return
+                    painted = False
+                    try:
+                        cx = max(0, dialog.width() // 2 - 2)
+                        cy = max(0, dialog.height() // 2 - 2)
+                        sample = dialog.grab(QRect(cx, cy, 4, 4)).toImage()
+                        if not sample.isNull():
+                            painted = sample.pixelColor(sample.width() // 2, sample.height() // 2).alpha() >= 200
+                    except RuntimeError:
+                        poll.stop()
+                        return
+                    if not painted and _time.monotonic() < deadline:
+                        return
+                    poll.stop()
+                    try:
+                        dialog._prewarm_painted = bool(painted)
+                        dialog.hide()
+                        dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+                    except Exception:
+                        pass
+
+                poll.timeout.connect(_poll_offscreen_paint)
+                poll.start()
+
+            try:
+                bridge.pageReady.connect(_paint_prewarmed_first_frame, Qt.ConnectionType.SingleShotConnection)
+            except (RuntimeError, TypeError):
+                pass
+        return True
+
     def _open_settings_now(self):
         if self._closing or self._settings_dialog is not None:
             return
@@ -215,18 +208,52 @@ class _GlassAccountMixin:
             self._close_auxiliary_pages()
         self._sync_appearance()
         settings_project = self.project
-        try:
-            builder = desktop_panels.SettingsDialog(self)
-            if plugin_id == "transparent-theme":
-                from codepulse.desktop.settings.desktop_transparent_plugin import build_transparent_page
-                dialog = build_transparent_page(builder)
-            else:
-                dialog = builder.build()
-        except Exception as exc:
-            self._appearance_controller.finish(self)
-            self._pending_settings_category = None
-            self._set_status(f"打开设置失败：{type(exc).__name__}: {exc}")
-            return
+        dialog = None
+        builder = None
+        reused = False
+        needs_settle = False
+        if not plugin_id:
+            cached = self._take_settings_cache()
+            if cached is not None:
+                cached_dialog, cached_builder = cached
+                try:
+                    cached_builder.reset_for_reopen()
+                    bridge = getattr(cached_dialog, "web_bridge", None)
+                    if bridge is not None:
+                        bridge.prepare_reopen()
+                        needs_settle = bridge.sync_full_state("general")
+                    dialog, builder, reused = cached_dialog, cached_builder, True
+                except Exception:
+                    self._settings_cache = (cached_dialog, cached_builder)
+                    self._dispose_settings_cache()
+        if dialog is None:
+            try:
+                builder = desktop_panels.SettingsDialog(self)
+                if plugin_id:
+                    from codepulse.desktop.plugins.registry import get_plugin
+
+                    plugin = get_plugin(plugin_id)
+                    if plugin is None:
+                        self._appearance_controller.finish(self)
+                        self._pending_settings_category = None
+                        self._set_status(f"未安装插件：{plugin_id}")
+                        return
+                    dialog = plugin.build_config_page(builder)
+                    if dialog is None:
+                        self._appearance_controller.finish(self)
+                        self._pending_settings_category = None
+                        return
+                    if not getattr(dialog, "_plugin_id", None):
+                        dialog._plugin_id = plugin.key
+                    if not getattr(dialog, "_plugin_title", None):
+                        dialog._plugin_title = plugin.title
+                else:
+                    dialog = builder.build()
+            except Exception as exc:
+                self._appearance_controller.finish(self)
+                self._pending_settings_category = None
+                self._set_status(f"打开设置失败：{type(exc).__name__}: {exc}")
+                return
         self._settings_dialog = dialog
         self._settings_builder = builder
         pending = getattr(self, "_pending_settings_category", None)
@@ -239,6 +266,12 @@ class _GlassAccountMixin:
             self.main_stack.addWidget(dialog)
             self.main_stack.setCurrentWidget(dialog)
 
+        def _save_error_message(fallback: str) -> str:
+            text = self.status.text().strip()
+            if not text or text.startswith("本次会话用量"):
+                return fallback
+            return text
+
         def commit_preferences():
             if self.project != settings_project:
                 dialog.show_save_error("当前项目已改变，请重新打开设置。")
@@ -247,16 +280,16 @@ class _GlassAccountMixin:
             fields = builder.result_changed_fields()
             models_changed = builder.providers_changed()
             if models_changed and self._persist_provider_changes(builder) is None:
-                dialog.show_save_error(self.status.text())
+                dialog.show_save_error(_save_error_message("保存模型配置失败，请检查填写内容。"))
                 return False
             if models_changed:
                 fields = set(fields) | {"provider_index"}
             if not self._apply_settings(preferences, changed_fields=fields, announce=False):
-                dialog.show_save_error(self.status.text())
+                dialog.show_save_error(_save_error_message("保存设置失败，请检查工作区权限。"))
                 return False
             if builder.background_changed():
                 if not self._apply_background_selection(builder.result_background()):
-                    dialog.show_save_error(self.status.text())
+                    dialog.show_save_error(_save_error_message("应用背景图片失败。"))
                     return False
                 self._apply_background_layout(*builder.result_background_layout())
             elif builder.background_layout_changed():
@@ -278,7 +311,26 @@ class _GlassAccountMixin:
                 self.main_stack.setCurrentWidget(self.chat_panel)
                 self.main_stack.removeWidget(dialog)
                 QTimer.singleShot(0, self, self._layout_stage)
-            dialog.deleteLater()
+            reusable = (not embedded and not plugin_id
+                        and callable(getattr(dialog, "_web_dispose", None))
+                        and not getattr(self, "_closing", False))
+            if reusable:
+                # 关窗只隐藏：页面、Chromium 渲染进程与已加载字体都留在缓存里，
+                # 下次点「设置」直接 show() 并推送最新状态，不再重建整页。
+                bridge = getattr(dialog, "web_bridge", None)
+                suspend = getattr(bridge, "suspend", None)
+                if callable(suspend):
+                    suspend()
+                self._dispose_settings_cache()
+                self._settings_cache = (dialog, builder)
+            else:
+                dispose = getattr(dialog, "_web_dispose", None)
+                if callable(dispose):
+                    try:
+                        dispose()
+                    except RuntimeError:
+                        pass
+                dialog.deleteLater()
             self._appearance_controller.finish(self)
             self.reference_chrome.sync()
             if plugin_id and getattr(self, "_plugin_return", True):
@@ -286,12 +338,60 @@ class _GlassAccountMixin:
                                  if self._settings_dialog is None and self._plugin_return else None)
 
         self._plugin_return = bool(plugin_id)
+        previous_finished = getattr(dialog, "_settings_finished_handler", None)
+        if previous_finished is not None:
+            try:
+                dialog.finished.disconnect(previous_finished)
+            except (RuntimeError, TypeError):
+                pass
+            dialog._settings_finished_handler = None
         dialog.finished.connect(finished)
+        dialog._settings_finished_handler = finished
         self.reference_chrome.sync()
+        if reused and dialog.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+            # 若预热的首帧离屏光栅化尚在进行，先 hide 再清属性，确保 Qt 切换到真实上屏窗口。
+            if dialog.isVisible():
+                dialog.hide()
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+        if reused and needs_settle:
+            # 状态与上次不同，隐藏页要异步整页套用：等 JS 回执（≤80ms 兜底）
+            # 再上屏，避免窗口先显示旧内容、随后整页 swap 的闪烁。
+            self._wait_for_reopen_settle(dialog, dialog.web_bridge)
+        prepare = getattr(dialog, "prepare_for_show", None)
+        if callable(prepare):
+            prepare()
         dialog.show()
         dialog.raise_()
         if dialog.isWindow():
             dialog.activateWindow()
+        if reused:
+            view = getattr(dialog, "web_view", None)
+            if view is not None and isValid(view):
+                QTimer.singleShot(0, view, view.setFocus)
+
+    def _wait_for_reopen_settle(self, dialog, bridge):
+        """等隐藏的 Web 页把重开状态应用完再继续上屏；ack 丢失时 80ms 兜底放行。"""
+        if bridge is None or not getattr(bridge, "_js_ready", False):
+            return
+        if not isValid(dialog):
+            return
+        loop = QEventLoop()
+
+        def _settled():
+            if loop.isRunning():
+                loop.quit()
+
+        try:
+            bridge.reopenSettled.connect(_settled)
+        except (RuntimeError, TypeError):
+            return
+        QTimer.singleShot(80, loop.quit)
+        # 只放行 socket/定时器等内部事件，不响应用户输入，避免等待窗口里误触。
+        loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        try:
+            bridge.reopenSettled.disconnect(_settled)
+        except (RuntimeError, TypeError):
+            pass
 
     def _apply_settings(self, preferences, *, changed_fields=None, announce=True):
         if self.providers and (changed_fields is None or "provider_index" in changed_fields):
@@ -349,6 +449,8 @@ class _GlassAccountMixin:
     def _dispatch_command(self, text: str):
         from codepulse.desktop import desktop_glass
 
+        if hasattr(self.input, "reset_history_navigation"):
+            self.input.reset_history_navigation()
         self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, text)
         self.input.history = self.prompt_history
         if changed:

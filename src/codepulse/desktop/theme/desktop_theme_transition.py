@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 from shiboken6 import isValid
 
 from codepulse.desktop.theme.desktop_backdrop import is_lightweight_mode
-from codepulse.desktop.theme.desktop_window_geometry import snap_frame
+from codepulse.desktop.theme.desktop_window_geometry import MAIN_PANEL_RADIUS, snap_frame
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.svg_icon import svg_pixmap
 
@@ -84,6 +84,75 @@ def live_media_rects(window):
         if rect.isValid() and not rect.isEmpty():
             rects.append(rect)
     return rects
+
+
+def _rounded_rect_region(rect: QRect, radius: int) -> QRegion:
+    """构造圆角矩形的整数像素 QRegion，用于从媒体洞中保留外框圆角与描边。"""
+    if not rect.isValid() or rect.isEmpty():
+        return QRegion()
+    r = min(max(0, int(radius)), rect.width() // 2, rect.height() // 2)
+    if r <= 0:
+        return QRegion(rect)
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    d = r * 2
+    region = QRegion(x + r, y, w - d, h)
+    region += QRegion(x, y + r, w, h - d)
+    region += QRegion(x, y, d, d, QRegion.RegionType.Ellipse)
+    region += QRegion(x + w - d, y, d, d, QRegion.RegionType.Ellipse)
+    region += QRegion(x, y + h - d, d, d, QRegion.RegionType.Ellipse)
+    region += QRegion(x + w - d, y + h - d, d, d, QRegion.RegionType.Ellipse)
+    return region
+
+
+def _overlay_frame_chrome_region(window) -> QRegion:
+    """返回浮在内容区之上的圆角/描边装饰层（MainPanelFrame / WindowBorder）区域。
+
+    HTML 预览或内嵌浏览器紧贴主卡片的右边与底边（展开态还贴左边），直接按视图
+    外接矩形在遮罩上挖洞会把 `MainPanelFrame` 的 1px 描边和右下 12px 圆角一起
+    露出来——点击切主题瞬间、扩散圆还没扫到前，右下角与右/底边就会抢先翻成新主题
+    色，呈现右侧面板边缘镂空/白边缺口。把这些外框区从媒体洞里扣掉，它们就继续由
+    旧帧盖着，直到揭示圆真正扫过时再同步翻色。
+    """
+    chrome = QRegion()
+    if window is None or not isValid(window):
+        return chrome
+    # 2 逻辑像素覆盖 100%–200% DPI 下的 1 物理像素直边描边与圆角抗锯齿边缘。
+    inset = 2
+    frame = getattr(window, 'main_panel_frame', None)
+    if frame is not None and isValid(frame) and frame.isVisible():
+        try:
+            bounds = QRect(frame.mapTo(window, QPoint(0, 0)), frame.size()).intersected(window.rect())
+        except RuntimeError:
+            bounds = QRect()
+        if bounds.isValid() and not bounds.isEmpty():
+            inner = bounds.adjusted(inset, inset, -inset, -inset)
+            chrome += QRegion(bounds) - _rounded_rect_region(inner, max(0, math.ceil(MAIN_PANEL_RADIUS) - inset))
+    border = getattr(window, '_window_border', None)
+    if border is not None and isValid(border) and border.isVisible():
+        try:
+            bounds = QRect(border.mapTo(window, QPoint(0, 0)), border.size()).intersected(window.rect())
+        except RuntimeError:
+            bounds = QRect()
+        if bounds.isValid() and not bounds.isEmpty():
+            corner_fn = getattr(window, '_window_corner_radius', None)
+            win_radius = math.ceil(corner_fn()) if callable(corner_fn) else 0
+            inner = bounds.adjusted(inset, inset, -inset, -inset)
+            chrome += QRegion(bounds) - _rounded_rect_region(inner, max(0, win_radius - inset))
+    return chrome
+
+
+def _media_hole_region(window, media_rects) -> QRegion:
+    """将实时画面矩形合成遮罩洞，并扣掉压在其上的主卡片/窗口外框圆角与描边。"""
+    hole = QRegion()
+    for rect in media_rects:
+        if rect.isValid() and not rect.isEmpty():
+            hole += QRegion(rect)
+    if hole.isEmpty() or window is None:
+        return hole
+    chrome = _overlay_frame_chrome_region(window)
+    if not chrome.isEmpty():
+        hole -= chrome
+    return hole
 
 
 def _has_running_sidebar_spinner(window):
@@ -177,6 +246,146 @@ class ThemeToggleButton(QPushButton):
                 painter.drawPixmap(origin, pixmap)
 
 
+class _DialogThemeReveal(QWidget):
+    """与主窗 ThemeReveal 共享同一半径的透明同步遮罩，盖在可见 Web 设置浮窗之上。
+
+    在主题切换前截取设置浮窗旧帧，待 Web 页同步切完新主题并提交新帧后，
+    随主窗 `ThemeReveal.set_radius(r)` 按完全相同的圆心与半径实时抠出圆形透明区，
+    露出底层已切换完成的新主题 WebEngine 画面——消除双进程动画时钟差、Chromium
+    View Transition 抓帧阻塞以及浮窗瞬切撕裂。
+    """
+
+    def __init__(self, host_window, dialog, snapshot: QPixmap, origin_in_host: QPointF):
+        super().__init__(
+            dialog,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput,
+        )
+        self.setObjectName('dialogThemeReveal')
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._dialog = dialog
+        self.snapshot = snapshot
+        self.radius = 0.0
+        self._finished = False
+        self._fully_revealed = False
+        self._target_dark = False
+        self._sample_rect = QRect(max(12, dialog.width() - 72), 14, 8, 8).intersected(dialog.rect())
+        self._old_sample_luma = self._pixmap_luma(snapshot, self._sample_rect)
+        self.setGeometry(dialog.geometry())
+        host_origin_global = host_window.mapToGlobal(QPoint(0, 0))
+        local_offset = dialog.mapFromGlobal(host_origin_global)
+        self.origin = QPointF(local_offset.x() + origin_in_host.x(), local_offset.y() + origin_in_host.y())
+        rect = self.rect()
+        self.max_radius = max(
+            math.hypot(corner.x() - self.origin.x(), corner.y() - self.origin.y())
+            for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight())
+        ) + 2.0
+        dialog.installEventFilter(self)
+
+    @staticmethod
+    def _pixmap_luma(pixmap: QPixmap, rect: QRect) -> float | None:
+        if pixmap.isNull() or not rect.isValid() or rect.isEmpty():
+            return None
+        img = pixmap.toImage()
+        dpr = pixmap.devicePixelRatioF() or 1.0
+        cx = min(max(0, int(round((rect.x() + rect.width() / 2) * dpr))), img.width() - 1)
+        cy = min(max(0, int(round((rect.y() + rect.height() / 2) * dpr))), img.height() - 1)
+        color = img.pixelColor(cx, cy)
+        if color.alpha() < 16:
+            return None
+        return 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
+
+    def surface_ready_for_theme(self, target_dark: bool) -> bool:
+        """探测底层 QWebEngineView 是否已把新主题像素提交到 Qt 表面。"""
+        if self._finished or self._dialog is None or not isValid(self._dialog):
+            return True
+        if not self._sample_rect.isValid() or self._sample_rect.isEmpty():
+            return True
+        try:
+            probe = self._dialog.grab(self._sample_rect)
+        except RuntimeError:
+            return True
+        luma = self._pixmap_luma(probe, QRect(0, 0, self._sample_rect.width(), self._sample_rect.height()))
+        if luma is None:
+            return True
+        if self._old_sample_luma is not None and abs(luma - self._old_sample_luma) >= 48.0:
+            return True
+        return (luma < 96.0) if target_dark else (luma > 160.0)
+
+    def set_radius(self, radius: float):
+        if self._finished:
+            return
+        self.radius = float(radius)
+        if self.radius >= self.max_radius:
+            if not self._fully_revealed:
+                self._fully_revealed = True
+                self.hide()
+            return
+        if self._fully_revealed:
+            self._fully_revealed = False
+            self.show()
+        self.update()
+
+    def paintEvent(self, event):
+        if self._finished or self._fully_revealed or self.snapshot.isNull():
+            return
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if self.radius > 0:
+                area = QPainterPath()
+                area.setFillRule(Qt.FillRule.OddEvenFill)
+                area.addRect(QRectF(self.rect()))
+                circle = QPainterPath()
+                circle.addEllipse(self.origin, self.radius, self.radius)
+                area.addPath(circle)
+                painter.setClipPath(area)
+            painter.drawPixmap(0, 0, self.snapshot)
+
+    def eventFilter(self, watched, event):
+        if watched is self._dialog and event.type() in {
+            QEvent.Type.Move,
+            QEvent.Type.Resize,
+            QEvent.Type.Hide,
+            QEvent.Type.Close,
+        }:
+            self.finish()
+        return False
+
+    def finish(self):
+        if self._finished:
+            return
+        self._finished = True
+        if self._dialog is not None and isValid(self._dialog):
+            try:
+                self._dialog.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        self.hide()
+        self.snapshot = QPixmap()
+        self.deleteLater()
+
+
+def _create_dialog_theme_reveal(window, origin_in_host: QPointF):
+    """存在可见 Web 设置浮窗时抓取其旧帧并创建与主窗同心同步的透明遮罩。"""
+    bridge = _active_web_reveal_bridge(window)
+    if bridge is None:
+        return None
+    dialog = getattr(bridge, '_dialog', None)
+    if dialog is None or not isValid(dialog) or not dialog.isVisible():
+        return None
+    try:
+        snap = dialog.grab()
+    except RuntimeError:
+        return None
+    if snap.isNull() or snap.width() <= 0 or snap.height() <= 0:
+        return None
+    return _DialogThemeReveal(window, dialog, snap, origin_in_host)
+
+
 class ThemeReveal(QWidget):
     """Reveal a cached idle frame or the live UI through an expanding circle."""
     DURATION_MS = 560
@@ -197,6 +406,7 @@ class ThemeReveal(QWidget):
         self.target_snapshot = QPixmap()
         # 视频 / 网页预览所在的矩形：遮罩在这里留空，画面照常自己刷新。
         self.media_rects = tuple(media_rects)
+        self._media_hole = QRegion()
         self.origin = QPointF(origin)
         self.radius = 0.
         self.covered = QRegion()
@@ -210,10 +420,11 @@ class ThemeReveal(QWidget):
         self._outside_path = None
         self._last_radius_tick = 0.0
         self._finished = False
+        self._started = False
+        self._sync_ready = False
+        self._dialog_reveal = _create_dialog_theme_reveal(window, self.origin)
         self.setGeometry(window.rect())
-        self.max_radius = max(math.hypot(corner.x() - self.origin.x(), corner.y() - self.origin.y())
-                              for corner in (self.rect().topLeft(), self.rect().topRight(),
-                                             self.rect().bottomLeft(), self.rect().bottomRight())) + 2
+        self.max_radius = _reveal_max_radius(window, self.rect(), self.origin)
         self.animation = QVariantAnimation(self)
         self.animation.setDuration(self.DURATION_MS)
         self.animation.setStartValue(0.)
@@ -221,6 +432,16 @@ class ThemeReveal(QWidget):
         self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.animation.valueChanged.connect(self.set_radius)
         self.animation.finished.connect(self.finish)
+        self._defer_timer = QTimer(self)
+        self._defer_timer.setSingleShot(True)
+        # 嵌入式设置浮窗只需提交新主题 DOM 并等 Chromium 呈现首帧（约 30–80ms），
+        # 350ms 兜底既确保底层 WebEngine 已完成翻色，又防止异常时主窗久等。
+        self._defer_timer.setInterval(350)
+        self._defer_timer.timeout.connect(self._force_begin_animation)
+        self._surface_poll_timer = QTimer(self)
+        self._surface_poll_timer.setInterval(16)
+        self._surface_poll_timer.timeout.connect(self._poll_dialog_surface)
+        self._surface_wait_deadline = 0.0
         self._indicator_timer = QTimer(self)
         self._indicator_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._indicator_timer.setInterval(16)
@@ -229,8 +450,13 @@ class ThemeReveal(QWidget):
         # 被遮住的控件要陪跑十几帧整窗重刷，这正是"切主题卡一下"的大头）。
         # 洞里的画面、揭示圆扫到的地方照常画。
         QApplication.instance().installEventFilter(self)
+        self._refresh_media_hole()
         self._refresh_indicator_targets()
         self._apply_mask()
+
+    def _refresh_media_hole(self):
+        window = self.parentWidget() or self._host
+        self._media_hole = _media_hole_region(window, self.media_rects)
 
     def _circle_region(self):
         """揭示圆的硬边区域；比软圆大 1px，给抗锯齿边缘留足混色的地盘。"""
@@ -242,8 +468,8 @@ class ThemeReveal(QWidget):
     def _regions(self):
         """返回（旧帧盖住的区域，露给实时树的区域）。"""
         covered = QRegion(self.rect())
-        for rect in self.media_rects:
-            covered -= QRegion(rect)
+        if not self._media_hole.isEmpty():
+            covered -= self._media_hole
         circle = self._circle_region() if self.live and self.radius > 0 else QRegion()
         covered -= circle
         return covered, QRegion(self.rect()) - covered
@@ -304,7 +530,7 @@ class ThemeReveal(QWidget):
                 if area.isEmpty() or QRegion(area).subtracted(self.exposed).isEmpty():
                     self._deferred_widgets.discard(child)
 
-    def start(self):
+    def start(self, *, defer_animation: bool = False):
         # 面板/窗口在重贴期间重排，遮罩可能已经被 `finish()` 收掉（Resize）。
         # 那时再 start 等于唤一个正在 deleteLater 的控件：什么都不做。
         if self._finished:
@@ -318,6 +544,7 @@ class ThemeReveal(QWidget):
             window = self.parentWidget()
             if window is not None:
                 self.media_rects = tuple(live_media_rects(window))
+            self._refresh_media_hole()
             self._refresh_opaque_children()
             self._refresh_indicator_targets()
         if not self.live:
@@ -333,7 +560,65 @@ class ThemeReveal(QWidget):
         if self.live and turn_animating(self.parentWidget()) and not self.covered.isEmpty():
             if not self._indicator_timer.isActive():
                 self._indicator_timer.start()
-        self.animation.start()
+        self._started = True
+        if defer_animation and not self._sync_ready:
+            self._defer_timer.start()
+        else:
+            self.begin_animation()
+
+    def _start_animation_now(self):
+        if self._finished:
+            return
+        if self._defer_timer.isActive():
+            self._defer_timer.stop()
+        if self._surface_poll_timer.isActive():
+            self._surface_poll_timer.stop()
+        if self.animation.state() == QVariantAnimation.State.Stopped:
+            self.animation.start()
+
+    def _force_begin_animation(self):
+        if self._finished:
+            return
+        self._sync_ready = True
+        if not self._started:
+            return
+        self._start_animation_now()
+
+    def _poll_dialog_surface(self):
+        if self._finished or not self._started:
+            self._surface_poll_timer.stop()
+            return
+        dialog_reveal = self._dialog_reveal
+        if (
+            dialog_reveal is None
+            or dialog_reveal._finished
+            or time.monotonic() >= self._surface_wait_deadline
+            or dialog_reveal.surface_ready_for_theme(theme.is_dark())
+        ):
+            self._start_animation_now()
+
+    def begin_animation(self):
+        """释放同步等待并启动揭示动画（幂等；已结束或已启动则跳过）。"""
+        if self._finished:
+            return
+        self._sync_ready = True
+        if not self._started:
+            return
+        if self._defer_timer.isActive():
+            self._defer_timer.stop()
+        if self.animation.state() != QVariantAnimation.State.Stopped:
+            return
+        dialog_reveal = self._dialog_reveal
+        if (
+            dialog_reveal is not None
+            and not dialog_reveal._finished
+            and not dialog_reveal.surface_ready_for_theme(theme.is_dark())
+        ):
+            if not self._surface_poll_timer.isActive():
+                self._surface_wait_deadline = time.monotonic() + 0.16
+                self._surface_poll_timer.start()
+            return
+        self._start_animation_now()
 
     def use_live_target(self):
         # Keep the old frame outside the circle while newly revealed widgets
@@ -346,6 +631,7 @@ class ThemeReveal(QWidget):
         # 它们——现算一遍，否则转圈会被旧帧冻到揭示圆扫到为止。
         if window is not None:
             self.media_rects = tuple(live_media_rects(window))
+        self._refresh_media_hole()
         self._refresh_opaque_children()
         self._refresh_indicator_targets()
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
@@ -361,6 +647,8 @@ class ThemeReveal(QWidget):
         prev_circle = None if self.live else (self._circle_region() if self.radius > 0 else QRegion())
         self.radius = float(radius)
         self._last_radius_tick = time.monotonic()
+        if self._dialog_reveal is not None:
+            self._dialog_reveal.set_radius(self.radius)
         self._apply_mask()
         self._expose_delta(previously_covered)
         if not self.covered.isEmpty():
@@ -587,22 +875,17 @@ class ThemeReveal(QWidget):
                 painter.restore()
 
     def _outside_clip_path(self, circle, dpr):
-        key = (self.radius, self.media_rects, self.size(), dpr)
+        # 媒体洞已经由 `setMask(covered)` 在设备像素网格上精确抠除；这里不再对
+        # 媒体洞做抗锯齿路径裁剪，避免小数 DPI（125%/150%/225%）下与
+        # `CompositionMode_Source` 叠加把洞边缘覆写成 alpha<255 的半透明镂空缝。
+        key = (self.radius, self.size(), dpr)
         if self._outside_key != key or self._outside_path is None:
             area = QPainterPath()
             outer = snap_frame(QRectF(self.rect()), dpr)
-            if not self.media_rects:
-                area.setFillRule(Qt.FillRule.OddEvenFill)
-                area.addRect(outer)
-                area.addPath(circle)
-                self._outside_path = area
-            else:
-                area.addRect(outer)
-                for rect in self.media_rects:
-                    hole = QPainterPath()
-                    hole.addRect(QRectF(rect))
-                    area = area.subtracted(hole)
-                self._outside_path = area.subtracted(circle)
+            area.setFillRule(Qt.FillRule.OddEvenFill)
+            area.addRect(outer)
+            area.addPath(circle)
+            self._outside_path = area
             self._outside_key = key
         return self._outside_path
 
@@ -618,7 +901,7 @@ class ThemeReveal(QWidget):
             # 与底层二次叠色导致四角突然变粗、多露一圈。
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
             dirty = event.rect()
-            if self.live:
+            if self.live and self.radius > 0:
                 rad = math.ceil(self.radius) + 2
                 cx = round(self.origin.x())
                 cy = round(self.origin.y())
@@ -627,7 +910,6 @@ class ThemeReveal(QWidget):
                     dirty == self.rect()
                     or dirty.isEmpty()
                     or dirty.intersects(circle_box)
-                    or any(dirty.intersects(rect) for rect in self.media_rects)
                 )
                 if needs_clip:
                     painter.setClipPath(self._outside_clip_path(circle, dpr))
@@ -685,9 +967,19 @@ class ThemeReveal(QWidget):
             return False
         if not isinstance(watched, QWidget) or watched is self or watched.isWindow():
             return False
+        # 只拦**宿主窗口自己**的控件。浮在遮罩上方的独立顶层窗口（浮动设置页、
+        # 各类弹窗）不在遮罩底下，它们的重绘被吃掉只会留下旧帧残影——比如主题
+        # 卡片"两张同时选中"卡在屏幕上一整秒，正是旧帧没被放行重画。
         # 别用 watched.window()：桌面端有控件挂 `self.window = <宿主>` 属性把
-        # QWidget.window() 遮蔽掉（见 glass.dialog.belongs_to 的注释）。
-        if not self._host.isAncestorOf(watched):
+        # QWidget.window() 遮蔽掉（见 glass.dialog.belongs_to 的注释），沿
+        # parentWidget 链走到最近的顶层窗口再比较。
+        top = watched
+        while not top.isWindow():
+            parent = top.parentWidget()
+            if parent is None:
+                break
+            top = parent
+        if top.isWindow() and top is not self._host:
             return False
         if kind == QEvent.Type.Paint:
             # 揭示环的窗口级补画走的就是这条：绘制区域只是环的一小片，按
@@ -715,7 +1007,12 @@ class ThemeReveal(QWidget):
         if self._finished:
             return
         self._finished = True
+        self._defer_timer.stop()
+        self._surface_poll_timer.stop()
         self._indicator_timer.stop()
+        if self._dialog_reveal is not None:
+            self._dialog_reveal.finish()
+            self._dialog_reveal = None
         self._opaque_children.clear()
         self._deferred_widgets.clear()
         self._cached_labels = ()
@@ -736,15 +1033,21 @@ class ThemeReveal(QWidget):
         self.deleteLater()
 
 
-def toggle_theme(window):
+def begin_theme_reveal(window, *, origin=None):
+    """切主题前的公共入口：抓旧帧、罩上揭示遮罩，返回遮罩（或 None）。
+
+    右上角按钮、设置页主题卡片、系统配色联动——任何一条路要换主题都该走
+    这里，否则重贴的那几百毫秒里用户看到的是冻结的半新半旧画面。遮罩必须在
+    **任何控件状态改变之前**罩下：选中态这类小重绘总是先于大重贴上屏，
+    不先罩住就会出现"两张卡片同时选中"的中间态。
+    """
     if getattr(window, '_theme_reveal', None) is not None:
-        return False
-    target = theme.LIGHT if theme.is_dark() else theme.DARK
-    window._dismiss_topbar_menu()
-    if is_lightweight_mode(window):
-        saved = window._apply_settings(replace(window.preferences, theme=target),
-                                       changed_fields={'theme'}, announce=False)
-        return bool(saved)
+        return None
+    if not window.isVisible():
+        return None
+    snapshot = window.grab()
+    if snapshot.isNull():
+        return None
     # Active turns reveal the live tree so streaming and progress keep painting.
     # 一轮进行中，流光圆环（`PhaseBar`）和顶部忙线（`TopBar`）自己就是会动的
     # 画面：它们和播放中的视频一样算"活着"，重贴也必须切片（见下）。
@@ -759,20 +1062,90 @@ def toggle_theme(window):
     # 切片不会让半新半旧的状态露出来。
     workspace = getattr(window, 'file_workspace', None)
     panel_open = workspace is not None and workspace.isVisible()
-    snapshot = window.grab() if window.isVisible() else None
-    reveal = None
-    if snapshot is not None and not snapshot.isNull():
+    if origin is None:
         origin = window.rect().topRight()
-        reveal = ThemeReveal(window, snapshot, origin, live=live, media_rects=media)
-        window._theme_reveal = reveal
-        reveal.show()
-        reveal.raise_()
+    reveal = ThemeReveal(window, snapshot, origin, live=live, media_rects=media)
+    window._theme_reveal = reveal
+    # 有实时画面（视频/网页）或对话正在进行（流光圆环、顶部忙线）时，把整树
+    # 重贴切成小片（见 `apply_theme(smooth=...)`）：否则一次 150–200ms 的独占
+    # 会把定时器和视频帧全部堵在事件队列里，画面先冻住再跳一格。
+    # 半新半旧的中间态由上面的旧帧遮罩盖着，用户看不到。
+    window._theme_smooth_restyle = bool(media) or panel_open or bool(running)
+    reveal.show()
+    reveal.raise_()
+    if reveal._dialog_reveal is not None:
+        reveal._dialog_reveal.show()
+        reveal._dialog_reveal.raise_()
+    return reveal
+
+
+def _reveal_max_radius(window, rect: QRect, origin: QPointF) -> float:
+    """计算覆盖主窗口与可见 Web 设置浮窗四角的统一结束半径，保证双窗扩散速率完全一致。"""
+    radius = max(
+        math.hypot(corner.x() - origin.x(), corner.y() - origin.y())
+        for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight())
+    ) + 2.0
+    bridge = _active_web_reveal_bridge(window)
+    if bridge is not None:
+        view = getattr(bridge, '_web_view', None)
+        if view is not None and isValid(view) and view.isVisible():
+            try:
+                vr = view.rect()
+                web_corners = (vr.topLeft(), vr.topRight(), vr.bottomLeft(), vr.bottomRight())
+                web_max = max(
+                    math.hypot(pt.x() - origin.x(), pt.y() - origin.y())
+                    for pt in (window.mapFromGlobal(view.mapToGlobal(c)) for c in web_corners)
+                ) + 4.0
+                if web_max > radius:
+                    radius = web_max
+            except RuntimeError:
+                pass
+    return radius
+
+
+def _active_web_reveal_bridge(window):
+    """存在可见且已就绪的 Web 设置浮窗时返回其桥接对象，用于同步启动扩散圆。"""
+    builder = getattr(window, '_settings_builder', None)
+    bridge = getattr(builder, '_web_bridge', None) if builder is not None else None
+    if bridge is None or not getattr(bridge, '_alive', False) or not getattr(bridge, '_js_ready', False):
+        return None
+    dialog = getattr(bridge, '_dialog', None)
+    view = getattr(bridge, '_web_view', None)
+    if dialog is None or view is None or not isValid(dialog) or not isValid(view):
+        return None
+    if not dialog.isVisible() or not view.isVisible():
+        return None
+    return bridge
+
+
+def complete_theme_reveal(window, reveal, *, ok=True):
+    """重贴收尾：成功则让揭示圆扫开新帧，失败/短路就把遮罩直接收掉。
+
+    `reveal` 为 None 说明这次切换没装遮罩（遮罩已在别的路线上，或窗口不可见），
+    那就只把切片标记放掉，不碰 `window._theme_reveal`——它属于先来的那趟切换。
+    """
+    window._theme_smooth_restyle = False
+    if reveal is None:
+        return
+    if not ok or getattr(window, '_theme_reveal', None) is not reveal:
+        reveal.finish()
+        return
+    # 重贴期间窗口若重排过，遮罩已经在 `finish()` 里收掉了（它监听 Resize）。
+    # 这时别再唤它：`start()` 自己会识别已结束的遮罩。
+    reveal.start(defer_animation=_active_web_reveal_bridge(window) is not None)
+
+
+def toggle_theme(window):
+    if getattr(window, '_theme_reveal', None) is not None:
+        return False
+    target = theme.LIGHT if theme.is_dark() else theme.DARK
+    window._dismiss_topbar_menu()
+    if is_lightweight_mode(window):
+        saved = window._apply_settings(replace(window.preferences, theme=target),
+                                       changed_fields={'theme'}, announce=False)
+        return bool(saved)
+    reveal = begin_theme_reveal(window)
     try:
-        # 有实时画面（视频/网页）或对话正在进行（流光圆环、顶部忙线）时，把整树
-        # 重贴切成小片（见 `apply_theme(smooth=...)`）：否则一次 150–200ms 的独占
-        # 会把定时器和视频帧全部堵在事件队列里，画面先冻住再跳一格。
-        # 半新半旧的中间态由上面的旧帧遮罩盖着，用户看不到。
-        window._theme_smooth_restyle = bool(media) or panel_open or bool(running)
         saved = window._apply_settings(replace(window.preferences, theme=target),
                                        changed_fields={'theme'}, announce=False)
     except Exception:
@@ -785,8 +1158,5 @@ def toggle_theme(window):
         if reveal is not None:
             reveal.finish()
         return False
-    # 重贴期间窗口若重排过，遮罩已经在 `finish()` 里收掉了（它监听 Resize）。
-    # 这时别再唤它：`start()` 自己会识别已结束的遮罩。
-    if reveal is not None and getattr(window, '_theme_reveal', None) is reveal:
-        reveal.start()
+    complete_theme_reveal(window, reveal)
     return True

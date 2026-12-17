@@ -43,6 +43,7 @@ class LazyMCPTool:
     """Proxy tool populated from cached MCP metadata; spawns server on first real call."""
 
     requires_permission = True
+    timeout = 65.0
 
     def __init__(self, manager: MCPManager, config: MCPServerConfig, info: MCPToolInfo) -> None:
         self._manager = manager
@@ -94,6 +95,8 @@ class MCPManager:
         self.lazy_servers: dict[str, MCPServerConfig] = {}
         self.tools: list[MCPTool | LazyMCPTool] = []
         self._connect_locks: dict[str, asyncio.Lock] = {}
+        self._lock_owners: dict[str, asyncio.Task[Any] | None] = {}
+        self._disconnect_gen: dict[str, int] = {}
 
     def _cooldown_key(self, config: MCPServerConfig) -> tuple[str, str, str]:
         root = str(Path(self.cwd).resolve()) if self.cwd is not None else ""
@@ -149,7 +152,8 @@ class MCPManager:
         self.errors.pop(config.name, None)
         self.lazy_servers[config.name] = config
         self.tools = [tool for tool in self.tools if _tool_server_name(tool) != config.name]
-        proxies = [LazyMCPTool(self, config, info) for info in infos]
+        disabled = set(getattr(config, "disabled_tools", ()) or ())
+        proxies = [LazyMCPTool(self, config, info) for info in infos if info.name not in disabled]
         self.tools.extend(proxies)
         self.tools.sort(key=lambda tool: tool.name)
         return proxies
@@ -159,14 +163,27 @@ class MCPManager:
 
         供启动时的 connect_all、延迟激活与运行时的 /mcp add 共用。
         """
+        current = asyncio.current_task()
+        if self._lock_owners.get(config.name) is current and current is not None:
+            return await self._connect_one_unlocked(config, force=force)
+        gen_before = self._disconnect_gen.get(config.name, 0)
+        lock = self._connect_locks.setdefault(config.name, asyncio.Lock())
+        async with lock:
+            if self._disconnect_gen.get(config.name, 0) != gen_before:
+                return []
+            self._lock_owners[config.name] = current
+            try:
+                return await self._connect_one_unlocked(config, force=force)
+            finally:
+                self._lock_owners.pop(config.name, None)
+
+    async def _connect_one_unlocked(self, config: MCPServerConfig, *, force: bool = False) -> list[MCPTool]:
         if not force:
             cooled = self._active_cooldown(config)
             if cooled is not None:
                 self.errors[config.name] = cooled
                 return []
         previous = self.clients.pop(config.name, None)
-        self.lazy_servers.pop(config.name, None)
-        self.tools = [tool for tool in self.tools if _tool_server_name(tool) != config.name]
         if previous is not None:
             try:
                 await asyncio.wait_for(previous.close(), 5)
@@ -179,13 +196,16 @@ class MCPManager:
             await client.close()
             raise
         except Exception as exc:
-            reason = f"{type(exc).__name__}: {exc}"
+            detail = str(exc).strip()
+            reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
             self.errors[config.name] = reason
             self._record_failure(config, reason)
-            print(f"[mcp] warning: skip server {config.name}: {exc}", file=sys.stderr)
+            print(f"[mcp] warning: skip server {config.name}: {detail or type(exc).__name__}", file=sys.stderr)
             await client.close()
             return []
         self._clear_cooldown(config)
+        self.lazy_servers.pop(config.name, None)
+        self.tools = [tool for tool in self.tools if _tool_server_name(tool) != config.name]
         self.clients[config.name] = client
         self.errors.pop(config.name, None)
         if self.cwd is not None:
@@ -196,7 +216,8 @@ class MCPManager:
                 client.tools,
                 path=self.catalog_path,
             )
-        tools = [MCPTool(client, info, manager=self) for info in client.tools]
+        disabled = set(getattr(config, "disabled_tools", ()) or ())
+        tools = [MCPTool(client, info, manager=self) for info in client.tools if info.name not in disabled]
         self.tools.extend(tools)
         self.tools.sort(key=lambda tool: tool.name)
         return tools
@@ -214,7 +235,11 @@ class MCPManager:
             config = next((item for item in self.servers if item.name == name), None) or self.lazy_servers.get(name)
             if config is None:
                 return None
-            await self.connect_one(config, force=force)
+            self._lock_owners[name] = asyncio.current_task()
+            try:
+                await self.connect_one(config, force=force)
+            finally:
+                self._lock_owners.pop(name, None)
             return self.clients.get(name)
 
     async def warm_server(self, name: str) -> None:
@@ -245,27 +270,30 @@ class MCPManager:
 
     async def disconnect(self, name: str) -> None:
         """断开单个 server 并把它注册的工具移出管理器（调用方负责摘除 registry）。"""
-        client = self.clients.pop(name, None)
-        self.lazy_servers.pop(name, None)
-        self.tools = [tool for tool in self.tools if _tool_server_name(tool) != name]
-        if client is None:
-            return
-        # Removing a server is itself a background task. App shutdown cancels
-        # those tasks after the client has left this map, so retain ownership
-        # of cleanup and join it before propagating cancellation.
-        closing = asyncio.create_task(client.close())
-        try:
-            await asyncio.wait_for(asyncio.shield(closing), 5)
-        except asyncio.CancelledError:
+        self._disconnect_gen[name] = self._disconnect_gen.get(name, 0) + 1
+        lock = self._connect_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            client = self.clients.pop(name, None)
+            self.lazy_servers.pop(name, None)
+            self.tools = [tool for tool in self.tools if _tool_server_name(tool) != name]
+            if client is None:
+                return
+            # Removing a server is itself a background task. App shutdown cancels
+            # those tasks after the client has left this map, so retain ownership
+            # of cleanup and join it before propagating cancellation.
+            closing = asyncio.create_task(client.close())
             try:
-                await asyncio.wait_for(closing, 5)
+                await asyncio.wait_for(asyncio.shield(closing), 5)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.wait_for(closing, 5)
+                except asyncio.TimeoutError:
+                    print(f"[mcp] warning: timed out while closing server {name}", file=sys.stderr)
+                raise
             except asyncio.TimeoutError:
+                closing.cancel()
+                await asyncio.gather(closing, return_exceptions=True)
                 print(f"[mcp] warning: timed out while closing server {name}", file=sys.stderr)
-            raise
-        except asyncio.TimeoutError:
-            closing.cancel()
-            await asyncio.gather(closing, return_exceptions=True)
-            print(f"[mcp] warning: timed out while closing server {name}", file=sys.stderr)
 
     async def close(self) -> None:
         self.lazy_servers.clear()

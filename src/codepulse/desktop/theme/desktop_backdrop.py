@@ -29,22 +29,35 @@ def parse_bool_flag(raw: Any) -> bool | None:
 
 def is_lightweight_mode(host: Any = None, settings: Any = None) -> bool:
     """Return True when the heavy visual shell (video wallpaper, reveal, acrylic) is bypassed."""
+    use_host_settings = False
     if host is not None:
         explicit = getattr(host, "_lightweight_shell", None)
         if isinstance(explicit, bool):
             return explicit
         if settings is None:
             settings = getattr(host, "_settings", None)
-    env_flag = parse_bool_flag(os.getenv(LIGHTWEIGHT_SHELL_ENV))
-    if env_flag is not None:
-        return env_flag
+            use_host_settings = settings is not None
+    env_raw = os.environ.get(LIGHTWEIGHT_SHELL_ENV)
+    if env_raw is not None:
+        env_flag = parse_bool_flag(env_raw)
+        if env_flag is not None:
+            return env_flag
     if settings is not None:
+        if use_host_settings:
+            cached = getattr(host, "_lightweight_settings_cache", None)
+            if cached is not None and cached[0] == id(settings):
+                return cached[1]
         try:
             stored = parse_bool_flag(settings.value(LIGHTWEIGHT_SHELL_KEY, None))
         except (AttributeError, RuntimeError):
             stored = None
-        if stored is not None:
-            return stored
+        result = bool(stored) if stored is not None else False
+        if use_host_settings:
+            try:
+                host._lightweight_settings_cache = (id(settings), result)
+            except (AttributeError, RuntimeError):
+                pass
+        return result
     return False
 
 

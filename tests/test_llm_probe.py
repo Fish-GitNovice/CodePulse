@@ -198,3 +198,46 @@ def test_http_status_is_translated_into_an_actionable_hint(install, status, expe
     # 404 不该被说成密钥问题：那会把用户带去重填 Key。
     if status == 404:
         assert "API Key" not in message
+
+
+def test_mandatory_reasoning_model_uses_generous_probe_budget_and_accepts_incomplete(install):
+    """强制思考模型探测不能用 32 token 饿死思考，且撞上 ResponseIncompleteError 应判为已连通。"""
+    from codepulse.llm.errors import ResponseIncompleteError
+
+    install["provider"] = FakeProvider(error=ResponseIncompleteError("Chat Completions 响应不完整：length"))
+    ok, message = probe_provider(make_config(protocol="openai", model="gpt-6.1-sol"))
+    assert ok is True
+    assert "连接正常" in message
+    assert install["cfg"].max_output_tokens >= 512
+
+
+def test_openai_compat_auth_error_attributes_actual_endpoint_host():
+    """兼容端点 401 必须点名实际请求端点，未配 base_url 时明确提醒默认请求了 OpenAI。"""
+    import httpx
+    import openai as _openai
+    from codepulse.llm import Message, Request
+    from codepulse.llm.openai_compat_provider import OpenAICompatProvider
+
+    def _run_with(base_url):
+        p = OpenAICompatProvider(make_config(base_url=base_url))
+
+        async def _boom(**_kwargs):
+            req = httpx.Request("POST", (base_url or "https://api.openai.com/v1") + "/chat/completions")
+            resp = httpx.Response(401, request=req)
+            raise _openai.AuthenticationError("Incorrect API key", response=resp, body=None)
+
+        p._client.chat.completions.create = _boom
+        async def _consume():
+            async for _ in p.stream(Request(messages=[Message(role="user", content="hi")])):
+                pass
+        with pytest.raises(AuthenticationError) as exc_info:
+            asyncio.run(_consume())
+        return str(exc_info.value)
+
+    relay_msg = _run_with("https://relay.custom.test/v1")
+    assert "relay.custom.test" in relay_msg
+    assert "OpenAI 认证失败" not in relay_msg
+
+    default_msg = _run_with(None)
+    assert "api.openai.com" in default_msg
+    assert "base_url" in default_msg

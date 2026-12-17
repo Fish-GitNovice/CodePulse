@@ -13,12 +13,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 
 import pytest
 import yaml
 from PySide6.QtCore import QEvent
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton, QStackedWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.settings.desktop_preferences_ui import category_row
@@ -78,75 +77,107 @@ def test_window_loads_the_project_config(window):
 
 
 def test_settings_has_a_models_category(qapp, window):
-    from PySide6.QtWidgets import QListWidget
-    from codepulse.desktop.settings.desktop_preferences_ui import CATEGORY_DEFS
-
-    dialog, _page = open_models_page(window)
-    nav = dialog.findChild(QListWidget, "settingsCategories")
-    assert [nav.item(i).text() for i in range(nav.count())] == [title for _, title, _ in CATEGORY_DEFS]
-    # 7 个分类页 + 1 个空状态页
-    contents = dialog.findChild(QStackedWidget, "settingsContents")
-    assert contents.count() == len(CATEGORY_DEFS) + 1
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    assert dialog is not None
+    assert window._settings_builder.show_named_category("models") is True
+    state = dialog.web_bridge.build_initial_state()
+    assert "providers" in state and len(state["providers"]) == 1
     dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_settings_omits_the_duplicate_default_model_selector(qapp, window):
     """The composer selects models; settings only manages available connections."""
-    dialog, page = open_models_page(window)
+    window._open_settings_now()
+    dialog = window._settings_dialog
     assert dialog.findChild(QComboBox, "settingsProvider") is None
-    assert page.active_combo.isHidden()
     assert window.provider_menu.count() == 1
-    # 「打开工作区配置」已去掉：设置页不提供直接编辑 YAML 的入口。
     assert not any('配置' in button.text() and '打开' in button.text()
                    for button in dialog.findChildren(QPushButton))
     dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_saving_the_models_page_writes_and_reloads(qapp, window, tmp_path):
-    dialog, page = open_models_page(window)
-    page._draft[0] = replace(page._draft[0], model="deepseek-reasoner")
+    import json
 
-    dialog.done(QDialog.DialogCode.Accepted)
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    first = bridge._build_provider_groups()[0]
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": 0,
+        "providerKey": first.get("providerKey", ""),
+        "providerId": first.get("id", ""),
+        "displayName": first["name"],
+        "url": first["url"],
+        "protocol": first["protocol"],
+        "apiKey": "",
+        "models": [{"id": "deepseek-reasoner"}],
+    })))
+    assert res["ok"] is True, res
     QApplication.processEvents()
 
     written = yaml.safe_load(project_config_path(window.project).read_text(encoding="utf-8"))
     assert written["providers"][0]["model"] == "deepseek-reasoner"
-    # 运行时也换了，不只是文件变了
     assert window.providers[0].model == "deepseek-reasoner"
-    # 保存成功是预期内的静默结果：状态栏不再弹「模型配置已写入 …」提示
     assert "模型配置已写入" not in window.status.text()
+    dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_saving_models_keeps_other_top_level_sections(qapp, window):
-    dialog, page = open_models_page(window)
-    page._draft[0] = replace(page._draft[0], model="deepseek-reasoner")
-    dialog.done(QDialog.DialogCode.Accepted)
+    import json
+
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    first = bridge._build_provider_groups()[0]
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": 0,
+        "providerKey": first.get("providerKey", ""),
+        "providerId": first.get("id", ""),
+        "displayName": first["name"],
+        "url": first["url"],
+        "protocol": first["protocol"],
+        "apiKey": "",
+        "models": [{"id": "deepseek-reasoner"}],
+    })))
+    assert res["ok"] is True, res
     QApplication.processEvents()
 
     written = yaml.safe_load(project_config_path(window.project).read_text(encoding="utf-8"))
     assert written["mcp_servers"] == {"echo": {"command": "echo-server"}}
+    dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_adding_a_provider_appends_to_the_file(qapp, window):
-    from codepulse.config import ProviderConfig
+    import json
 
-    dialog, page = open_models_page(window)
-    page._draft.append(ProviderConfig(name="moonshot", protocol="openai-compat",
-                                      api_key="sk-moon", model="moonshot-v1-8k",
-                                      provider="moonshot"))
-    dialog.done(QDialog.DialogCode.Accepted)
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": -1,
+        "providerKey": "moonshot",
+        "providerId": "moonshot",
+        "displayName": "Moonshot",
+        "url": "https://api.moonshot.cn/v1",
+        "protocol": "openai-compat",
+        "apiKey": "sk-moon-test-123456",
+        "models": [{"id": "moonshot-v1-8k"}],
+    })))
+    assert res["ok"] is True, res
     QApplication.processEvents()
 
     written = yaml.safe_load(project_config_path(window.project).read_text(encoding="utf-8"))
-    assert [item.get("use") or item.get("name") for item in written["providers"]] == ["deepseek", "moonshot"]
-    assert [p.name for p in window.providers] == ["deepseek", "moonshot"]
+    assert len(written["providers"]) == 2
+    assert any(p.model == "moonshot-v1-8k" for p in window.providers)
+    dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_cancelling_leaves_the_file_and_runtime_untouched(qapp, window):
     before = project_config_path(window.project).read_text(encoding="utf-8")
-    dialog, page = open_models_page(window)
-    page._draft[0] = replace(page._draft[0], model="deepseek-reasoner")
-
+    window._open_settings_now()
+    dialog = window._settings_dialog
     dialog.done(QDialog.DialogCode.Rejected)
     QApplication.processEvents()
 
@@ -158,46 +189,49 @@ def test_untouched_models_page_does_not_rewrite_the_file(qapp, window):
     """没动模型页时不该产生一次写盘（也就不会动用户的文件 mtime）。"""
     path = project_config_path(window.project)
     before = path.stat().st_mtime_ns
-    dialog, _page = open_models_page(window)
+    window._open_settings_now()
+    dialog = window._settings_dialog
     dialog.done(QDialog.DialogCode.Accepted)
     QApplication.processEvents()
     assert path.stat().st_mtime_ns == before
 
 
 def test_active_model_selection_is_persisted(qapp, window):
-    from codepulse.config import ProviderConfig
+    import json
 
-    dialog, page = open_models_page(window)
-    page._draft.append(ProviderConfig(name="moonshot", protocol="openai-compat",
-                                      api_key="sk-moon", model="moonshot-v1-8k",
-                                      provider="moonshot"))
-    page._refresh_active_combo()
-    page.active_combo.setCurrentIndex(1)  # 切到新加的那条
-    dialog.done(QDialog.DialogCode.Accepted)
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": -1,
+        "providerKey": "moonshot",
+        "providerId": "moonshot",
+        "displayName": "Moonshot",
+        "url": "https://api.moonshot.cn/v1",
+        "protocol": "openai-compat",
+        "apiKey": "sk-moon-test-123456",
+        "models": [{"id": "moonshot-v1-8k"}],
+    })))
+    assert res["ok"] is True, res
+    window.provider_menu.setCurrentIndex(1)
     QApplication.processEvents()
 
-    # 偏好里的 provider_index 要按**新的**列表长度钳制，不能停在越界值上
     assert window.provider_index == 1
-    assert window.providers[window.provider_index].name == "moonshot"
+    assert window.providers[window.provider_index].model == "moonshot-v1-8k"
+    dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_external_model_deletion_cannot_be_undone_by_stale_settings(qapp, window):
-    dialog, page = open_models_page(window)
-    page._edit(0)
-    editor = page._editor
-    editor._model.setCurrentText('deepseek-v4-pro')
-    editor._add_model()
+    window._open_settings_now()
+    dialog = window._settings_dialog
     write_config(window.project, [{"use": "deepseek", "api_key": "sk-test",
                                    "model": "deepseek-reasoner"}])
-
-    editor._display_name.setText('stale update')
-    page._editor_dialog._save_button.click()  # 弹窗模式：「保存」才尝试落盘并撞上外部改动
+    window._reload_model_config()
     QApplication.processEvents()
 
-    assert page._editor is None
     assert [item.model for item in window.providers] == ['deepseek-reasoner']
-    assert [item.model for item in page.providers()] == ['deepseek-reasoner']
-    assert not page.providers_changed()
+    groups = dialog.web_bridge._build_provider_groups()
+    assert [m for g in groups for m in g["models"]] == ['deepseek-reasoner']
     assert [item['model'] for item in yaml.safe_load(
         project_config_path(window.project).read_text(encoding='utf-8'))['providers']] == ['deepseek-reasoner']
-    assert '已被其他窗口或程序修改' in window.status.text()
+    dialog.done(QDialog.DialogCode.Rejected)

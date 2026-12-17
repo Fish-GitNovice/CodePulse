@@ -157,3 +157,49 @@ def test_cancel_edit_button_centres_ink_symmetrically(qapp, monkeypatch):
     top_pad = ink_rows[0]
     bot_pad = image.height() - 1 - ink_rows[-1]
     assert abs(top_pad - bot_pad) <= 1, (top_pad, bot_pad)
+
+
+def test_latin_descenders_share_baseline_and_centre_cap_body(qapp):
+    """含下伸部（g/j/p/q/y）的拉丁文本不能被整体抬高，且与无下伸部文本共基线。"""
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_ui import ui_font
+
+    font = ui_font(12.5, 500, tracking=0)
+    assert typography._shift_for_text(font, "DeepSeek-V4.1-Flash-1017") == typography._shift_for_text(
+        font, "Claude-Sonnet-4"
+    )
+    assert typography._shift_for_text(font, "High") == typography._shift_for_text(font, "Max")
+
+    # 实绘含下伸部的单行文本，量不含下伸部的首字母 `H` 墨迹上下留白应对称。
+    dpr = 2.0
+    width, height = 120.0, 28.0
+    image = QImage(round(width * dpr), round(height * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(Qt.GlobalColor.transparent)
+    with QPainter(image) as painter:
+        painter.setPen(QColor(255, 255, 255))
+        typography.draw_text_centred(
+            painter,
+            QRectF(0, 0, width, height),
+            "High",
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            font=font,
+        )
+    # 扫描首个字形 `H` 的列区间（避开 `g` 的下伸部）
+    h_cols = []
+    for x in range(image.width()):
+        if any(image.pixelColor(x, y).alpha() > 48 for y in range(image.height())):
+            h_cols.append(x)
+        elif h_cols:
+            break
+    assert h_cols
+    cap_rows = [
+        y for y in range(image.height())
+        if any(image.pixelColor(x, y).alpha() > 48 for x in h_cols)
+    ]
+    assert cap_rows
+    top_pad = cap_rows[0]
+    bot_pad = image.height() - 1 - cap_rows[-1]
+    assert abs(top_pad - bot_pad) <= 1, (top_pad, bot_pad)

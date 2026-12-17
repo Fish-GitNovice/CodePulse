@@ -397,7 +397,6 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
     import asyncio
     import json
     import re
-    import shutil
     from codepulse.git_runtime import GitError, GitRepository
     from codepulse.permission.sandbox import PathSandbox
     from codepulse.sessions import get_session_file_path
@@ -439,6 +438,11 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
 
     if not session_id:
         raise ValueError('当前会话没有可恢复的检查点')
+    import hashlib
+    from codepulse.artifacts import find_foreign_file_owner
+    from codepulse.mutations import atomic_write_bytes, file_lock
+    from codepulse.tool.base import MAX_EDIT_BYTES
+
     directory = get_session_file_path(project, session_id).parent / 'file-history'
     checkpoint = directory / 'checkpoints.json'
     if not checkpoint.exists():
@@ -446,18 +450,36 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
     data = json.loads(checkpoint.read_text(encoding='utf-8'))
     snapshots = data.get('snapshots', [])
     backups = snapshots[0].get('backups', {}) if snapshots else data.get('tracked', {})
-    if not isinstance(backups, dict) or norm not in backups:
+    backup_found = False
+    backup = None
+    if isinstance(backups, dict):
+        if norm in backups:
+            backup_found, backup = True, backups[norm]
+        else:
+            for key, value in backups.items():
+                if isinstance(key, str) and key.replace('\\', '/').lstrip('/') == norm:
+                    backup_found, backup = True, value
+                    break
+    if not backup_found:
         raise ValueError(f'{norm} 没有可恢复的会话检查点')
-    backup = backups[norm]
-    if backup is None:
-        if target.is_file() or target.is_symlink():
-            target.unlink()
-        return f'已删除会话中新建的 {norm}'
-    if not isinstance(backup, str) or not re.fullmatch(r'[0-9a-f]{64}\.bak', backup):
-        raise ValueError('检查点备份文件无效')
-    source = directory / backup
-    if not source.is_file():
-        raise ValueError('检查点备份文件已丢失')
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
+    with file_lock(target):
+        if target.exists():
+            foreign = find_foreign_file_owner(root, target, session_id)
+            if foreign is not None:
+                owner = str(foreign.get('session_id') or '')
+                raise ValueError(f'{norm} 已被其他会话（{owner}）修改或交付，已阻止撤销以避免误删新内容')
+        if backup is None:
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+            return f'已删除会话中新建的 {norm}'
+        if not isinstance(backup, str) or not re.fullmatch(r'[0-9a-f]{64}\.bak', backup):
+            raise ValueError('检查点备份文件无效')
+        source = (directory / backup).resolve()
+        if not source.is_relative_to(directory.resolve()) or not source.is_file():
+            raise ValueError('检查点备份文件已丢失')
+        with source.open('rb') as handle:
+            content = handle.read(MAX_EDIT_BYTES + 1)
+        if len(content) > MAX_EDIT_BYTES or hashlib.sha256(content).hexdigest() + '.bak' != backup:
+            raise ValueError('检查点备份文件校验失败')
+        atomic_write_bytes(target, content)
     return f'已将 {norm} 恢复到会话初始状态'

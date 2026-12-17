@@ -87,9 +87,9 @@ def test_tool_text_appends_without_reset_and_falls_back(app, monkeypatch):
     assert len(resets) == 3
 
 
-def test_registry_and_account_imports_leave_heavy_dependencies_unloaded():
+def test_registry_imports_leave_heavy_dependencies_unloaded():
     result = subprocess.run([sys.executable, '-c',
-        "import sys; import codepulse.account; "
+        "import sys; "
         "from codepulse.tool import new_default_registry; new_default_registry(); "
         "assert 'httpx' not in sys.modules; assert 'PIL.Image' not in sys.modules"],
         capture_output=True, text=True)

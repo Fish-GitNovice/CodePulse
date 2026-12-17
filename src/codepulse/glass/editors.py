@@ -4,8 +4,8 @@ from __future__ import annotations
 import time
 import weakref
 
-from PySide6.QtCore import QEventLoop, QMimeData, QRectF, Qt
-from PySide6.QtGui import QFontMetricsF, QKeySequence, QPainter
+from PySide6.QtCore import QEvent, QEventLoop, QMimeData, QRectF, Qt
+from PySide6.QtGui import QColor, QFontMetricsF, QKeySequence, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -26,18 +26,77 @@ class TextContextRow(QPushButton):
     def __init__(self, title, shortcut, parent):
         super().__init__(parent)
         self.title, self.shortcut = title, shortcut
+        self._hovered = False
         self.setAccessibleName(title)
         typography.set_ui_height(self, 25)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_hovered(self, hovered: bool):
+        want = bool(hovered) and self.isEnabled()
+        if self._hovered != want:
+            self._hovered = want
+            self.update()
+
+    def _notify_parent_hover(self, entering: bool):
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        if entering:
+            setter = getattr(parent, "_set_hovered_row", None)
+            if callable(setter):
+                setter(self if self.isEnabled() else None)
+                return
+            self.set_hovered(True)
+        else:
+            setter = getattr(parent, "_on_row_left", None)
+            if callable(setter):
+                setter(self)
+                return
+            self.set_hovered(False)
+
+    def enterEvent(self, event):
+        self._notify_parent_hover(True)
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.rect().contains(event.position().toPoint()):
+            self._notify_parent_hover(True)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._notify_parent_hover(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._notify_parent_hover(True)
+        elif kind == QEvent.Type.HoverLeave:
+            self._notify_parent_hover(False)
+        elif kind == QEvent.Type.WindowDeactivate or (kind == QEvent.Type.EnabledChange and not self.isEnabled()):
+            self.set_hovered(False)
+        return super().event(event)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if self.isEnabled() and (self.underMouse() or self.hasFocus()):
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 0.0), 6, 6)
-            inset = typography.ui_px(9)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            active = self.isEnabled() and (self._hovered or self.hasFocus() or self.isDown())
+            if active:
+                dark = theme.is_dark()
+                if self.isDown():
+                    fill = QColor(255, 255, 255, 30) if dark else QColor(theme.token_color("selected"))
+                else:
+                    fill = QColor(255, 255, 255, 20) if dark else QColor(theme.token_color("hover"))
+                border = QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 6)
+                theme.paint_surface(painter, QRectF(self.rect()), float(typography.ui_px(7)), fill=fill, border=border)
+            inset = typography.ui_px(8)
             painter.setFont(typography.text_font(13))
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
             typography.draw_text_centred(painter, QRectF(inset, 0, self.width() - inset * 2, self.height()), self.title)
@@ -55,35 +114,40 @@ class TextContextRow(QPushButton):
 class TextContextPopup(WhitePopup):
     """A compact, readable context menu on the translucent desktop surface."""
 
-    corner_radius = 11
+    corner_radius = 12
 
     def __init__(self, owner, actions):
         super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         # 右键菜单不是下拉按钮：避免被 WhitePopup 当作 trigger 而在点击正文收起时吞掉按下并清焦点。
         self.trigger = None
-        title_fm = QFontMetricsF(typography.text_font(13))
+        self._hovered_row: TextContextRow | None = None
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        title_fm = QFontMetricsF(typography.text_font(13, scaled=False))
         short_fm = QFontMetricsF(ui.mono_font(10.5, 500))
+        scale = typography.ui_scale() or 1.0
         row_widths = [
             title_fm.horizontalAdvance(title)
-            + ((typography.ui_px(18) + short_fm.horizontalAdvance(shortcut)) if shortcut else 0.0)
-            + typography.ui_px(18)
+            + ((16.0 + short_fm.horizontalAdvance(shortcut) / scale) if shortcut else 0.0)
+            + 16.0
             for title, shortcut, _cb, _en in actions
         ]
-        pad = POPUP_MARGIN + typography.ui_px(5)
-        content_w = max(row_widths, default=0.0) + pad * 2
-        self.setFixedWidth(min(typography.ui_px(210), max(typography.ui_px(164), round(content_w))))
+        pad = POPUP_MARGIN + typography.ui_px(4)
+        card_w = max(row_widths, default=0.0) + 8.0
+        self.setFixedWidth(POPUP_MARGIN * 2 + min(typography.ui_px(176), max(typography.ui_px(116), typography.ui_px(round(card_w)))))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(pad, pad, pad, pad)
-        layout.setSpacing(2)
+        layout.setSpacing(1)
         self.rows = []
         for title, shortcut, callback, enabled in actions:
             if self.rows and title in {"剪切", "全选"}:
-                layout.addSpacing(2)
+                layout.addSpacing(1)
                 rule = QFrame(self)
                 rule.setFixedHeight(1)
+                rule.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                 theme.style_widget(rule, "background:@divider; border:none;")
                 layout.addWidget(rule)
-                layout.addSpacing(2)
+                layout.addSpacing(1)
             row = TextContextRow(title, shortcut, self)
             row.setEnabled(enabled)
             row.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
@@ -91,6 +155,74 @@ class TextContextPopup(WhitePopup):
             layout.addWidget(row)
             self.rows.append(row)
         self.adjustSize()
+
+    def _row_at_local(self, pos):
+        for row in self.rows:
+            if not row.isVisible() or not row.isEnabled():
+                continue
+            if row.geometry().contains(pos):
+                return row
+        for row in self.rows:
+            if not row.isVisible() or not row.isEnabled():
+                continue
+            g = row.geometry()
+            if g.left() <= pos.x() <= g.right() and (g.top() - 1) <= pos.y() <= (g.bottom() + 1):
+                return row
+        return None
+
+    def _set_hovered_row(self, row):
+        if row is not None and (not row.isVisible() or not row.isEnabled()):
+            row = None
+        if self._hovered_row is not row:
+            prev = self._hovered_row
+            self._hovered_row = row
+            if prev is not None:
+                prev.set_hovered(False)
+            if row is not None:
+                row.set_hovered(True)
+        want_cursor = Qt.CursorShape.PointingHandCursor if row is not None else Qt.CursorShape.ArrowCursor
+        if self.cursor().shape() != want_cursor:
+            self.setCursor(want_cursor)
+
+    def _on_row_left(self, row):
+        from PySide6.QtGui import QCursor
+        local = self.mapFromGlobal(QCursor.pos())
+        if self.rect().contains(local):
+            target = self._row_at_local(local)
+            if target is not None:
+                self._set_hovered_row(target)
+                return
+        if self._hovered_row is row:
+            self._set_hovered_row(None)
+
+    def mouseMoveEvent(self, event):
+        self._set_hovered_row(self._row_at_local(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            row = self._row_at_local(event.position().toPoint())
+            if row is not None and row.isEnabled():
+                row.click()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hovered_row(None)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_hovered_row(None)
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            self._set_hovered_row(self._row_at_local(event.position().toPoint()))
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            self._set_hovered_row(None)
+        return super().event(event)
 
     def _choose(self, action):
         self.close()

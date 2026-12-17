@@ -677,18 +677,47 @@ _IMAGE_CONTENT_TYPES = ("image/png", "image/jpeg", "image/jpg", "image/webp", "i
 
 async def fetch_public_resource(url: str) -> tuple[str, bytes, str, str]:
     """Fetch a public text webpage or direct image resource through SSRF-pinned HTTP."""
+    import httpx
+    from ..public_http import proxy_url_for
+
     url = _http_url(url)
     for _ in range(5):
-        host, address = await _public_target(url)
-        client, pooled = _get_pinned_client(host, address)
+        proxy_fallback: str | None = None
         try:
-            async with client.stream("GET", url) as response:
+            host, address = await _public_target(url)
+        except OSError:
+            proxy_fallback = proxy_url_for(url)
+            if not proxy_fallback:
+                raise
+            host = address = ""
+        except WebError as exc:
+            if "未能解析出任何地址" in str(exc):
+                proxy_fallback = proxy_url_for(url)
+            if not proxy_fallback:
+                raise
+            host = address = ""
+
+        if proxy_fallback:
+            client = httpx.AsyncClient(
+                proxy=proxy_fallback,
+                trust_env=False,
+                timeout=12,
+                follow_redirects=False,
+                headers={"User-Agent": USER_AGENT},
+            )
+            pooled = False
+        else:
+            client, pooled = _get_pinned_client(host, address)
+
+        async def _read_with(
+            active_client: httpx.AsyncClient,
+        ) -> tuple[str, None] | tuple[None, tuple[str, bytes, str, str]]:
+            async with active_client.stream("GET", url) as response:
                 if response.is_redirect:
                     location = response.headers.get("location")
                     if not location:
                         raise WebError("网页返回了无目标的重定向")
-                    url = _http_url(urljoin(url, location))
-                    continue
+                    return (_http_url(urljoin(url, location)), None)
                 if not response.is_success:
                     raise WebError(f"网页返回 HTTP {response.status_code}；可能需要登录或限制自动读取")
                 content_type = response.headers.get("content-type", "").lower()
@@ -698,10 +727,33 @@ async def fetch_public_resource(url: str) -> tuple[str, bytes, str, str]:
                     raise WebError("该链接不是可读取的文本网页或支持的图片（PNG/JPEG/WebP/GIF）")
                 raw = await _bounded_body(response, MAX_IMAGE_BYTES if is_image else MAX_RESPONSE_BYTES)
                 encoding = response.charset_encoding or "utf-8"
-                return url, raw, content_type, encoding
+                return (None, (url, raw, content_type, encoding))
+
+        try:
+            try:
+                redirect_url, result = await _read_with(client)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if proxy_fallback:
+                    raise
+                fallback = proxy_url_for(url)
+                if not fallback:
+                    raise
+                async with httpx.AsyncClient(
+                    proxy=fallback,
+                    trust_env=False,
+                    timeout=12,
+                    follow_redirects=False,
+                    headers={"User-Agent": USER_AGENT},
+                ) as proxy_client:
+                    redirect_url, result = await _read_with(proxy_client)
         finally:
             if not pooled:
                 await client.aclose()
+        if redirect_url is not None:
+            url = redirect_url
+            continue
+        assert result is not None
+        return result
     raise WebError("网页重定向次数过多")
 
 

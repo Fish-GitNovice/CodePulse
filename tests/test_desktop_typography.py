@@ -188,7 +188,8 @@ def test_desktop_styles_only_request_real_native_weights(qapp):
                 if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
-                unsupported.extend((path.name, value) for value in re.findall(r'font-weight\s*:\s*(\d+)', node.value)
+                # 排除 WebEngine HTML/CSS 的 @font-face 字重范围声明（如 font-weight: 100 900），仅拦截 Qt 单值字重
+                unsupported.extend((path.name, value) for value in re.findall(r'font-weight\s*:\s*(\d+)\b(?!\s+\d)', node.value)
                                    if int(value) not in weights)
     assert not unsupported, f'CSS weights can resolve to thin variable faces: {unsupported}'
 
@@ -233,17 +234,18 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
     title.set_row('read', 'C:/项目/说明.md')
     try:
         for size in (13, 14, 16, 18, 14):
+            expected_size = max(12, size - 1)
             apply_font_size(title, size)
             new_title = RowTitle()
             try:
                 for row in (title, new_title):
                     row.ensurePolished()
                     qapp.processEvents()
-                    assert row.verb_font.pixelSize() == size
-                    assert row.argument_font.pixelSize() == size
-                    assert row.font().pixelSize() == size
-                    assert row.verb_font.weight() == typography.font_weight()
-                    assert row.argument_font.weight() == typography.font_weight()
+                    assert row.verb_font.pixelSize() == expected_size
+                    assert row.argument_font.pixelSize() == expected_size
+                    assert row.font().pixelSize() == expected_size
+                    assert row.verb_font.weight() == QFont.Weight.Medium
+                    assert row.argument_font.weight() == QFont.Weight.Normal
                     assert row.height() >= row.fontMetrics().height() + 2
             finally:
                 new_title.deleteLater()
@@ -264,6 +266,7 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
     message.append('- `RiskGuard-面试学习指南.md`')
     title = RowTitle()
     title.set_row('read', 'C:/项目/RiskGuard-面试学习指南.md')
+    expected_tool_size = max(12, size - 1)
     try:
         fragment = message.body.document().find('RiskGuard').charFormat()
         assert fragment.fontFixedPitch()
@@ -271,8 +274,8 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
         assert body_font.families()[0] == CODE_FONT_FAMILY
         for tool_font in (title.verb_font, title.argument_font):
             assert not tool_font.fixedPitch()
-            assert QFontInfo(tool_font).family() == QFontInfo(typography.text_font(size, scaled=False)).family()
-            assert tool_font.pixelSize() == size
+            assert QFontInfo(tool_font).family() == QFontInfo(typography.text_font(expected_tool_size, scaled=False)).family()
+            assert tool_font.pixelSize() == expected_tool_size
             assert body_font.pixelSize() == size
             assert body_font.weight() == typography.font_weight()
             assert tool_font.styleStrategy() == body_font.styleStrategy()
@@ -304,12 +307,17 @@ def test_activity_titles_follow_their_message_body_font(qapp, family):
             message.apply_appearance(Preferences(chat_font_size=size, chat_font_family=chosen))
             qapp.processEvents()
             body_font = message.body.document().find('function').charFormat().font()
+            expected_size = max(12, size - 1)
+            assert record.toggle.verb_font.weight() == QFont.Weight.Medium
+            assert record.toggle.argument_font.weight() == QFont.Weight.Normal
             for title_font in (record.toggle.verb_font, record.toggle.argument_font):
+                expected_font = typography.text_font(expected_size, family=chosen, scaled=False)
+                expected_font.setWeight(title_font.weight())
                 assert title_font.families() == body_font.families()
-                assert title_font.pixelSize() == body_font.pixelSize() == size
-                assert title_font.weight() == body_font.weight()
+                assert title_font.pixelSize() == expected_size
+                assert body_font.pixelSize() == size
                 assert QFontMetricsF(title_font).horizontalAdvance('function calling LangGraph Agent') == pytest.approx(
-                    QFontMetricsF(body_font).horizontalAdvance('function calling LangGraph Agent'))
+                    QFontMetricsF(expected_font).horizontalAdvance('function calling LangGraph Agent'))
     finally:
         message.deleteLater()
 

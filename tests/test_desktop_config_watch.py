@@ -1,5 +1,4 @@
 """Real config edits must update an open desktop without disturbing its turn."""
-from dataclasses import replace
 import time
 from unittest.mock import Mock
 
@@ -10,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
 from codepulse.desktop import desktop_glass
-from codepulse.config import config_version, project_config_path
+from codepulse.config import project_config_path
 from codepulse.desktop.chat.desktop_model_selection import model_key
 
 
@@ -208,32 +207,52 @@ def test_editing_selected_connection_keeps_it_selected_and_remembered(client):
 
 @pytest.mark.parametrize('draft', [False, True])
 def test_open_settings_refreshes_clean_pages_but_preserves_model_drafts(client, draft):
-    from test_desktop_model_settings import open_models_page
-    _, page = open_models_page(client)
-    if draft:
-        page._draft[0] = replace(page._draft[0], model='unsaved-draft')
+    client._open_settings_now()
+    QApplication.processEvents()
+    bridge = client._settings_dialog.web_bridge
     path = project_config_path(client.project)
     write(path, [row(context_window=200_000)])
     wait_for(lambda: client.context_window == 200_000)
-    if draft:
-        assert page._draft[0].model == 'unsaved-draft'
-        assert page.source_version() != config_version(path)
-    else:
-        assert page._draft[0].context_window == 200_000
-        assert page.source_version() == config_version(path)
+    groups = bridge._build_provider_groups()
+    assert groups and groups[0]["modelDetails"][0]["contextWindow"] == "200000"
     client._settings_dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_internal_settings_save_does_not_trigger_a_second_reload(client, monkeypatch):
-    from test_desktop_model_settings import open_models_page
-    _, page = open_models_page(client)
-    page._draft[0] = replace(page._draft[0], context_window=200_000)
-    reload = Mock(wraps=client._reload_model_config)
-    monkeypatch.setattr(client, '_reload_model_config', reload)
-    assert client._settings_dialog.commit_preferences()
+    import json
+
+    client._open_settings_now()
+    QApplication.processEvents()
+    bridge = client._settings_dialog.web_bridge
+    first = bridge._build_provider_groups()[0]
+    reload_calls = []
+    original_reload = client._reload_model_config
+
+    def tracked_reload(*args, **kwargs):
+        reload_calls.append(True)
+        return original_reload(*args, **kwargs)
+
+    monkeypatch.setattr(client, '_reload_model_config', tracked_reload)
+    res = json.loads(bridge.saveProviderFull(json.dumps({
+        'index': 0,
+        'providerKey': first.get('providerKey', ''),
+        'providerId': first.get('id', ''),
+        'displayName': first['name'],
+        'url': first['url'] or 'https://example.test/v1',
+        'protocol': first['protocol'],
+        'apiKey': '',
+        'models': [{
+            'id': first['models'][0],
+            'contextWindow': '200000',
+            'contextWindowModified': True,
+        }],
+    })))
+    assert res['ok'] is True
     assert client.context_window == 200_000
+    after_save_count = len(reload_calls)
     QTest.qWait(300)
-    reload.assert_not_called()
+    assert len(reload_calls) == after_save_count
+    client._settings_dialog.done(QDialog.DialogCode.Rejected)
 
 
 def test_closing_stops_config_reload(client):
