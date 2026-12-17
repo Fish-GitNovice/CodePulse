@@ -8,10 +8,20 @@
 """
 from __future__ import annotations
 
-from pathlib import Path
+from dataclasses import dataclass
+import hashlib
 import json
+import os
+from pathlib import Path
+import time
+from typing import Any
 
+from .mutations import atomic_write, atomic_write_bytes, path_lock, win_long_path
+from .permission.rule import secret_file_name
 from .toolnames import canonical_tool_name
+
+MAX_ARTIFACT_SNAPSHOT_BYTES = 16 * 1024 * 1024
+_DELIVERABLES_INDEX_VERSION = 1
 
 # 媒体生成工具的输出就是用户要的东西，不需要再显式声明。
 IMPLICIT_ARTIFACT_TOOLS = frozenset({
@@ -21,6 +31,541 @@ IMPLICIT_ARTIFACT_TOOLS = frozenset({
     'mcp__comfyui__generate_video',
 })
 ARTIFACT_TOOLS = frozenset({'deliver'}) | IMPLICIT_ARTIFACT_TOOLS
+
+
+@dataclass(frozen=True)
+class ArtifactSnapshot:
+    """Immutable session-local copy captured when a deliverable is registered."""
+    path: Path
+    sha256: str
+    size: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'path': str(self.path),
+            'sha256': self.sha256,
+            'size': self.size,
+        }
+
+
+@dataclass(frozen=True)
+class ArtifactRecord:
+    """Declared deliverable path, verification label, optional snapshot, and summary."""
+    path: Path
+    note: str = ''
+    snapshot: ArtifactSnapshot | None = None
+    summary: str = ''
+
+
+def file_sha256(path: Path, *, max_bytes: int = MAX_ARTIFACT_SNAPSHOT_BYTES) -> tuple[str, int] | None:
+    """Return ``(sha256_hex, size)`` for a regular file within ``max_bytes``."""
+    try:
+        target = win_long_path(path)
+        st = target.stat()
+        if st.st_size > max_bytes:
+            return None
+        digest = hashlib.sha256()
+        total = 0
+        with target.open('rb') as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                digest.update(chunk)
+        return digest.hexdigest(), total
+    except OSError:
+        return None
+
+
+def capture_artifact_snapshot(path: Path, session_dir: Path) -> ArtifactSnapshot | None:
+    """Save a content-addressed copy of ``path`` under ``session_dir/artifacts``."""
+    try:
+        resolved = path.resolve()
+        if secret_file_name(str(resolved)) is not None:
+            return None
+        io_src = win_long_path(resolved)
+        if not io_src.is_file():
+            return None
+        st = io_src.stat()
+        if st.st_size > MAX_ARTIFACT_SNAPSHOT_BYTES:
+            return None
+        with io_src.open('rb') as handle:
+            data = handle.read(MAX_ARTIFACT_SNAPSHOT_BYTES + 1)
+        if len(data) > MAX_ARTIFACT_SNAPSHOT_BYTES:
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        artifacts_root = (Path(session_dir) / 'artifacts').resolve()
+        target = (artifacts_root / digest[:16] / resolved.name).resolve()
+        if not target.is_relative_to(artifacts_root):
+            return None
+        io_dst = win_long_path(target)
+        existing = file_sha256(target) if io_dst.is_file() else None
+        if existing is None or existing != (digest, len(data)):
+            atomic_write_bytes(target, data, durable=False)
+        return ArtifactSnapshot(path=target, sha256=digest, size=len(data))
+    except (OSError, ValueError):
+        return None
+
+
+def artifact_snapshot(content: Any) -> ArtifactSnapshot | None:
+    """Extract optional snapshot metadata from a tool result payload."""
+    try:
+        data = json.loads(content)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(data, dict) and 'content' in data and isinstance(data['content'], str):
+        try:
+            inner = json.loads(data['content'])
+            if isinstance(inner, dict):
+                data = inner
+        except (TypeError, ValueError):
+            pass
+    if not isinstance(data, dict):
+        return None
+    raw = data.get('snapshot')
+    if not isinstance(raw, dict):
+        return None
+    raw_path = raw.get('path')
+    digest = raw.get('sha256')
+    size = raw.get('size')
+    if (not isinstance(raw_path, str) or not raw_path.strip()
+            or not isinstance(digest, str) or len(digest) != 64
+            or not isinstance(size, int) or isinstance(size, bool) or size < 0):
+        return None
+    try:
+        int(digest, 16)
+        snap_path = Path(raw_path).expanduser().resolve()
+    except (OSError, ValueError):
+        return None
+    return ArtifactSnapshot(path=snap_path, sha256=digest.lower(), size=size)
+
+
+def resolve_artifact_source(path: Path, snapshot: ArtifactSnapshot | None) -> tuple[Path, bool]:
+    """Return ``(effective_path, is_snapshot)``.
+
+    Uses the original live path when its content still matches the delivered
+    snapshot (so relative assets and live edits continue to work). Falls back
+    to the immutable session snapshot if the disk path was overwritten by
+    another session/task or removed.
+    """
+    if snapshot is None:
+        return path, False
+    try:
+        io_live = win_long_path(path)
+        if io_live.is_file() and io_live.stat().st_size == snapshot.size:
+            current = file_sha256(path)
+            if current is not None and current[0] == snapshot.sha256:
+                return path, False
+    except OSError:
+        pass
+    try:
+        if win_long_path(snapshot.path).is_file():
+            return snapshot.path, True
+    except OSError:
+        pass
+    return path, False
+
+
+def _deliverables_index_path(root: Path) -> Path:
+    return Path(root).resolve() / '.codepulse' / 'deliverables.json'
+
+
+def _deliverables_key(root: Path, path: Path) -> tuple[str, str] | None:
+    try:
+        resolved_root = Path(root).resolve()
+        resolved_path = Path(path).resolve()
+        if not resolved_path.is_relative_to(resolved_root):
+            return None
+        rel = resolved_path.relative_to(resolved_root)
+        if not rel.parts or rel.parts[0] == '.codepulse':
+            return None
+        posix = rel.as_posix()
+        return os.path.normcase(posix), posix
+    except (OSError, ValueError):
+        return None
+
+
+def _read_deliverables_index(index_path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(win_long_path(index_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    files = raw.get('files')
+    if not isinstance(files, dict):
+        return {}
+    return {str(k): v for k, v in files.items() if isinstance(v, dict)}
+
+
+def record_workspace_deliverable(root: Path, path: Path, session_id: str, *, sha256: str = '') -> None:
+    """Record which session owns a delivered file in ``root`` so other sessions do not silently overwrite it."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return
+    key_pair = _deliverables_key(root, path)
+    if key_pair is None:
+        return
+    key, rel_posix = key_pair
+    index_path = _deliverables_index_path(root)
+    try:
+        with path_lock(index_path):
+            files = _read_deliverables_index(index_path)
+            files[key] = {
+                'path': rel_posix,
+                'session_id': sid,
+                'sha256': str(sha256 or ''),
+                'updated_at': time.time(),
+            }
+            payload = json.dumps(
+                {'version': _DELIVERABLES_INDEX_VERSION, 'files': files},
+                ensure_ascii=False,
+                indent=2,
+            )
+            atomic_write(index_path, payload, durable=False)
+    except OSError:
+        pass
+
+
+def find_foreign_deliverable(root: Path, path: Path, session_id: str) -> dict[str, Any] | None:
+    """Return owner metadata if ``path`` was delivered by a different session in ``root``."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return None
+    key_pair = _deliverables_key(root, path)
+    if key_pair is None:
+        return None
+    key, _rel_posix = key_pair
+    index_path = _deliverables_index_path(root)
+    try:
+        with path_lock(index_path):
+            entry = _read_deliverables_index(index_path).get(key)
+    except OSError:
+        return None
+    if not isinstance(entry, dict):
+        return None
+    owner = str(entry.get('session_id') or '').strip()
+    if not owner or owner == sid:
+        return None
+    return entry
+
+
+def release_session_deliverables(root: Path, session_id: str) -> int:
+    """Remove deliverable ownership entries belonging to a deleted session."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return 0
+    index_path = _deliverables_index_path(root)
+    if not win_long_path(index_path).is_file():
+        return 0
+    try:
+        with path_lock(index_path):
+            files = _read_deliverables_index(index_path)
+            removed = 0
+            kept: dict[str, dict[str, Any]] = {}
+            for key, entry in files.items():
+                if str(entry.get('session_id') or '').strip() == sid:
+                    removed += 1
+                else:
+                    kept[key] = entry
+            if removed:
+                payload = json.dumps(
+                    {'version': _DELIVERABLES_INDEX_VERSION, 'files': kept},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                atomic_write(index_path, payload, durable=False)
+            return removed
+    except OSError:
+        return 0
+
+
+def _file_owners_index_path(root: Path) -> Path:
+    return Path(root).resolve() / '.codepulse' / 'file_owners.json'
+
+
+def record_workspace_file_owner(root: Path, path: Path, session_id: str) -> None:
+    """Track which session last modified a workspace file so another session's rewind cannot clobber it."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return
+    key_pair = _deliverables_key(root, path)
+    if key_pair is None:
+        return
+    key, rel_posix = key_pair
+    index_path = _file_owners_index_path(root)
+    try:
+        with path_lock(index_path):
+            files = _read_deliverables_index(index_path)
+            existing = files.get(key)
+            if isinstance(existing, dict) and str(existing.get('session_id') or '').strip() == sid:
+                return
+            files[key] = {
+                'path': rel_posix,
+                'session_id': sid,
+                'updated_at': time.time(),
+            }
+            payload = json.dumps(
+                {'version': _DELIVERABLES_INDEX_VERSION, 'files': files},
+                ensure_ascii=False,
+                indent=2,
+            )
+            atomic_write(index_path, payload, durable=False)
+    except OSError:
+        pass
+
+
+def find_foreign_file_owner(root: Path, path: Path, session_id: str) -> dict[str, Any] | None:
+    """Return foreign session metadata if another session later modified or delivered ``path``."""
+    foreign_deliverable = find_foreign_deliverable(root, path, session_id)
+    if foreign_deliverable is not None:
+        return foreign_deliverable
+    sid = str(session_id or '').strip()
+    if not sid:
+        return None
+    key_pair = _deliverables_key(root, path)
+    if key_pair is None:
+        return None
+    key, _rel_posix = key_pair
+    index_path = _file_owners_index_path(root)
+    if not win_long_path(index_path).is_file():
+        return None
+    try:
+        with path_lock(index_path):
+            entry = _read_deliverables_index(index_path).get(key)
+    except OSError:
+        return None
+    if not isinstance(entry, dict):
+        return None
+    owner = str(entry.get('session_id') or '').strip()
+    if not owner or owner == sid:
+        return None
+    return entry
+
+
+STANDALONE_DELIVERABLE_SUFFIXES = frozenset({
+    '.html', '.htm', '.svg', '.docx', '.xlsx', '.xlsm', '.pptx', '.pdf',
+})
+
+_OVERWRITE_INTENT_HINTS = (
+    '覆盖', '替换', '重写', '重构', '修改', '改动', '改一下', '改一改', '优化',
+    '升级', '更新', '修复', '继续', '接着', '完善', '调整', '迭代',
+    '原有', '原来', '已有', '现有', '之前', '上一个', '刚才', '这个文件', '这个页面',
+    'overwrite', 'replace', 'rewrite', 'modify', 'update', 'fix', 'edit',
+    'existing', 'previous', 'current file', 'current page',
+)
+
+_MAX_RUN_GUARD_TOTAL_BYTES = 32 * 1024 * 1024
+
+
+def user_requested_file_replacement(conversation: Any, path: Path) -> bool | None:
+    """Return True if user messages in ``conversation`` indicate modifying/replacing ``path``.
+
+    Returns ``None`` when there are no visible user text messages (e.g. direct tool tests).
+    """
+    history = getattr(conversation, 'history', None) if conversation is not None else None
+    if not history:
+        return None
+    user_texts = [
+        str(getattr(msg, 'content', '') or '')
+        for msg in history
+        if getattr(msg, 'role', None) == 'user'
+        and not getattr(msg, 'tool_results', None)
+        and str(getattr(msg, 'content', '') or '').strip()
+    ]
+    if not user_texts:
+        return None
+    combined = '\n'.join(user_texts).lower()
+    name_lower = path.name.lower()
+    if name_lower and name_lower in combined:
+        return True
+    stem_lower = path.stem.lower()
+    if (stem_lower
+            and stem_lower not in {'index', 'main', 'app', 'demo', 'test', 'page', 'report'}
+            and stem_lower in combined):
+        return True
+    return any(hint in combined for hint in _OVERWRITE_INTENT_HINTS)
+
+
+def has_other_workspace_sessions(root: Path, session_id: str) -> bool:
+    """Return True if ``root/.codepulse/sessions`` already contains another session."""
+    sid = str(session_id or '').strip()
+    sessions_root = Path(root).resolve() / '.codepulse' / 'sessions'
+    if not win_long_path(sessions_root).is_dir():
+        return False
+    try:
+        for child in sessions_root.iterdir():
+            if not child.is_dir():
+                continue
+            if child.name == 'desktop':
+                for desk_child in child.iterdir():
+                    if desk_child.is_dir() and desk_child.name != sid:
+                        return True
+            elif child.name != sid:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def find_preexisting_space_deliverable(
+    root: Path,
+    path: Path,
+    session_id: str,
+    *,
+    current_session_tracked: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Detect foreign-owned or pre-existing standalone deliverables in multi-session workspaces.
+
+    Covers three cases without interfering with ordinary multi-session code edits:
+    1. Any file explicitly delivered by another session in ``deliverables.json``.
+    2. Standalone deliverable files (``.html/.htm/.svg/.docx/.xlsx/.pptx/.pdf``) written
+       by another session in ``file_owners.json``.
+    3. Pre-existing standalone deliverable files in a workspace that already has earlier
+       sessions and was not created/tracked in the current session.
+    """
+    foreign_deliverable = find_foreign_deliverable(root, path, session_id)
+    if foreign_deliverable is not None:
+        return foreign_deliverable
+    sid = str(session_id or '').strip()
+    if not sid:
+        return None
+    if path.suffix.lower() not in STANDALONE_DELIVERABLE_SUFFIXES:
+        return None
+    foreign_owner = find_foreign_file_owner(root, path, session_id)
+    if foreign_owner is not None:
+        return foreign_owner
+    key_pair = _deliverables_key(root, path)
+    if key_pair is None:
+        return None
+    key, rel_posix = key_pair
+    tracked = current_session_tracked or set()
+    if key in tracked:
+        return None
+    if has_other_workspace_sessions(root, sid):
+        return {'path': rel_posix, 'session_id': '历史会话'}
+    return None
+
+
+def snapshot_protected_deliverables(
+    root: Path | str,
+    session_id: str,
+    conversation: Any,
+    *,
+    current_session_tracked: set[str] | None = None,
+) -> dict[Path, tuple[int, int, str, bytes]]:
+    """Capture pre-command bytes of foreign/pre-existing deliverables in ``root``.
+
+    Used around shell ``run`` commands so even scripts/redirections cannot silently
+    overwrite another session's deliverable when the user did not ask to replace it.
+    """
+    sid = str(session_id or '').strip()
+    if not sid:
+        return {}
+    resolved_root = Path(root).resolve()
+    tracked = current_session_tracked or set()
+    candidates: dict[Path, None] = {}
+
+    # 1. All foreign-owned entries in deliverables.json
+    deliv_index = _deliverables_index_path(resolved_root)
+    if win_long_path(deliv_index).is_file():
+        try:
+            with path_lock(deliv_index):
+                entries = _read_deliverables_index(deliv_index)
+        except OSError:
+            entries = {}
+        for entry in entries.values():
+            owner = str(entry.get('session_id') or '').strip()
+            rel = str(entry.get('path') or '').strip()
+            if not owner or owner == sid or not rel:
+                continue
+            cand = (resolved_root / rel).resolve()
+            if cand.is_relative_to(resolved_root):
+                candidates[cand] = None
+
+    # 2. Foreign-owned standalone deliverables in file_owners.json
+    owners_index = _file_owners_index_path(resolved_root)
+    if win_long_path(owners_index).is_file():
+        try:
+            with path_lock(owners_index):
+                entries = _read_deliverables_index(owners_index)
+        except OSError:
+            entries = {}
+        for entry in entries.values():
+            owner = str(entry.get('session_id') or '').strip()
+            rel = str(entry.get('path') or '').strip()
+            if not owner or owner == sid or not rel:
+                continue
+            cand = (resolved_root / rel).resolve()
+            if cand.is_relative_to(resolved_root) and cand.suffix.lower() in STANDALONE_DELIVERABLE_SUFFIXES:
+                candidates[cand] = None
+
+    # 3. Pre-existing root-level standalone deliverables in multi-session workspaces
+    if has_other_workspace_sessions(resolved_root, sid):
+        try:
+            for item in win_long_path(resolved_root).iterdir():
+                if not item.is_file():
+                    continue
+                if item.suffix.lower() not in STANDALONE_DELIVERABLE_SUFFIXES:
+                    continue
+                cand = item.resolve()
+                key_pair = _deliverables_key(resolved_root, cand)
+                if key_pair is not None and key_pair[0] not in tracked:
+                    candidates[cand] = None
+        except OSError:
+            pass
+
+    guarded: dict[Path, tuple[int, int, str, bytes]] = {}
+    total_bytes = 0
+    for cand in candidates:
+        try:
+            if secret_file_name(str(cand)) is not None:
+                continue
+            if user_requested_file_replacement(conversation, cand) is True:
+                continue
+            io_cand = win_long_path(cand)
+            if not io_cand.is_file():
+                continue
+            st = io_cand.stat()
+            if st.st_size > MAX_ARTIFACT_SNAPSHOT_BYTES or total_bytes + st.st_size > _MAX_RUN_GUARD_TOTAL_BYTES:
+                continue
+            data = io_cand.read_bytes()
+            if len(data) > MAX_ARTIFACT_SNAPSHOT_BYTES or total_bytes + len(data) > _MAX_RUN_GUARD_TOTAL_BYTES:
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            guarded[cand] = (st.st_mtime_ns, len(data), digest, data)
+            total_bytes += len(data)
+        except OSError:
+            continue
+    return guarded
+
+
+def restore_violated_deliverables(guarded: dict[Path, tuple[int, int, str, bytes]]) -> list[str]:
+    """Verify guarded deliverables after a shell command; restore any modified or deleted file."""
+    if not guarded:
+        return []
+    from .mutations import file_lock
+
+    violated: list[str] = []
+    for path, (orig_mtime_ns, orig_size, orig_sha256, orig_bytes) in guarded.items():
+        try:
+            io_path = win_long_path(path)
+            if io_path.is_file():
+                st = io_path.stat()
+                if st.st_mtime_ns == orig_mtime_ns and st.st_size == orig_size:
+                    continue
+                current = file_sha256(path)
+                if current is not None and current[0] == orig_sha256:
+                    continue
+            with file_lock(path):
+                atomic_write_bytes(path, orig_bytes, durable=False)
+            violated.append(path.name)
+        except OSError:
+            continue
+    return violated
 
 
 def artifact_path(name, arguments, content, is_error, root):
@@ -58,6 +603,46 @@ def artifact_path(name, arguments, content, is_error, root):
         return (path if path.is_absolute() else Path(root) / path).resolve()
     except (OSError, ValueError):
         return None
+
+
+def _clean_summary_text(value: Any, *, max_len: int = 120) -> str:
+    if not isinstance(value, str):
+        return ''
+    text = ' '.join(value.split()).strip()
+    if not text:
+        return ''
+    if len(text) > max_len:
+        return text[:max_len - 1].rstrip() + '…'
+    return text
+
+
+def artifact_summary(name: str, arguments: Any, content: Any) -> str:
+    """Extract a concise human-readable introduction for a delivered artifact."""
+    canonical = canonical_tool_name(name)
+    if canonical not in ARTIFACT_TOOLS:
+        return ''
+    try:
+        data = json.loads(content)
+    except (TypeError, ValueError):
+        data = None
+    if isinstance(data, dict) and 'content' in data and isinstance(data['content'], str):
+        try:
+            inner = json.loads(data['content'])
+            if isinstance(inner, dict):
+                data = inner
+        except (TypeError, ValueError):
+            pass
+    if isinstance(data, dict):
+        summary = _clean_summary_text(data.get('summary'))
+        if summary:
+            return summary
+    args = arguments if isinstance(arguments, dict) else {}
+    summary = _clean_summary_text(args.get('summary'))
+    if summary:
+        return summary
+    if canonical in IMPLICIT_ARTIFACT_TOOLS:
+        return _clean_summary_text(args.get('prompt'), max_len=72)
+    return ''
 
 
 def verification_note(content):
@@ -136,13 +721,10 @@ def validation_updates(name, arguments, content, root):
         return []
 
 
-def history_artifact_entries(history, root):
-    """按出现顺序返回 ``(路径, 标注)``；同一路径只留最后一次。
-
-    定时任务要把标注一起存下来（后台进程没有界面，重开时只能靠存下的数据
-    还原卡片），工作台只要路径。
-    """
-    calls, entries = {}, {}
+def history_artifact_records(history, root) -> list[ArtifactRecord]:
+    """按出现顺序返回 ``ArtifactRecord(路径, 标注, 快照)``；同一路径只留最后一次。"""
+    calls: dict[str, Any] = {}
+    entries: dict[Path, ArtifactRecord] = {}
     artifact_names = ARTIFACT_TOOLS | {'validate_file', 'verify_task'}
     resolved_root = None
     for message in history:
@@ -169,14 +751,35 @@ def history_artifact_entries(history, root):
             updates = validation_updates(call.name, call.input, content, resolved_root)
             for path, note in updates:
                 if path in entries:
-                    entries[path] = note
+                    prev = entries[path]
+                    entries[path] = ArtifactRecord(
+                        path=prev.path, note=note, snapshot=prev.snapshot, summary=prev.summary,
+                    )
             if updates:
                 continue
             path = artifact_path(call.name, call.input, content, failed, resolved_root)
             if path is not None:
-                entries[path] = verification_note(content)
-    return list(entries.items())
+                snap = artifact_snapshot(content)
+                summary = artifact_summary(call.name, call.input, content)
+                prev = entries.get(path)
+                if snap is None and prev is not None:
+                    snap = prev.snapshot
+                if not summary and prev is not None:
+                    summary = prev.summary
+                entries[path] = ArtifactRecord(
+                    path=path, note=verification_note(content), snapshot=snap, summary=summary,
+                )
+    return list(entries.values())
+
+
+def history_artifact_entries(history, root):
+    """按出现顺序返回 ``(路径, 标注)``；同一路径只留最后一次。
+
+    定时任务要把标注一起存下来（后台进程没有界面，重开时只能靠存下的数据
+    还原卡片），工作台只要路径。
+    """
+    return [(record.path, record.note) for record in history_artifact_records(history, root)]
 
 
 def history_artifacts(history, root):
-    return [path for path, _note in history_artifact_entries(history, root)]
+    return [record.path for record in history_artifact_records(history, root)]

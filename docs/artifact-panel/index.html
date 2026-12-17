@@ -1,0 +1,1620 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CodePulse · 成果交付面板组件</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  /* ═══════════════════════════════════════════════════════════════════════
+     1. Design Tokens — 四阶哑光材质体系（支持 dark / light / glass 主题）
+        在项目根节点或容器上设置 data-theme="dark" | "light" | "glass" 即可切换
+     ═══════════════════════════════════════════════════════════════════════ */
+  :root,
+  [data-theme="dark"] {
+    --ap-canvas: #0b0b0d;
+    --ap-panel-bg:
+      radial-gradient(110% 85% at 0% 0%, rgba(255, 255, 255, 0.036) 0%, transparent 56%),
+      #141417;
+    --ap-panel-border: rgba(255, 255, 255, 0.085);
+    --ap-panel-inner-rim: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+    --ap-panel-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.45),
+      0 20px 44px -18px rgba(0, 0, 0, 0.78);
+
+    --ap-well-bg: #0f0f12;
+    --ap-well-border: rgba(255, 255, 255, 0.048);
+    --ap-well-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+
+    --ap-row-hover-bg: rgba(255, 255, 255, 0.058);
+    --ap-row-hover-ring: inset 0 0 0 1px rgba(255, 255, 255, 0.065);
+    --ap-row-hover-shadow: none;
+
+    --ap-hairline: rgba(255, 255, 255, 0.065);
+    --ap-pill-bg: rgba(255, 255, 255, 0.06);
+    --ap-code-bg: #1a1a1f;
+    --ap-thumb-ring: rgba(255, 255, 255, 0.14);
+    --ap-doc-paper-bg: #1d1d23;
+    --ap-doc-paper-border: rgba(255, 255, 255, 0.11);
+    --ap-doc-paper-shadow: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.35));
+    --ap-sheen-color: rgba(255, 255, 255, 0.085);
+    --ap-sheen-well: rgba(255, 255, 255, 0.04);
+    --ap-sheen-border: rgba(255, 255, 255, 0.24);
+
+    --ap-ink: #eeeef2;
+    --ap-ink-hover: #ffffff;
+    --ap-ink-soft: #b2b2bc;
+    --ap-muted: #7e7e8a;
+    --ap-faint: #555560;
+    --ap-positive: #34d399;
+
+    --ap-popup-bg: rgba(22, 22, 26, 0.96);
+    --ap-popup-border: rgba(255, 255, 255, 0.12);
+    --ap-popup-shadow: 0 18px 44px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.3);
+    --ap-backdrop-filter: none;
+
+    --ap-panel-w: 488px;
+    --ap-panel-h: 158px;
+    --ap-font-ui: "Inter", "PingFang SC", "SF Pro Text", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    --ap-font-mono: "JetBrains Mono", "SF Mono", "Cascadia Code", monospace;
+  }
+
+  [data-theme="light"] {
+    --ap-canvas: #ffffff;
+    --ap-panel-bg:
+      radial-gradient(120% 90% at 0% 0%, rgba(255, 255, 255, 0.75) 0%, transparent 62%),
+      #f6f6f8;
+    --ap-panel-border: rgba(0, 0, 0, 0.085);
+    --ap-panel-inner-rim: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --ap-panel-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.04),
+      0 10px 26px -14px rgba(0, 0, 0, 0.12);
+
+    --ap-well-bg: #ffffff;
+    --ap-well-border: rgba(0, 0, 0, 0.062);
+    --ap-well-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+
+    --ap-row-hover-bg: #f3f3f6;
+    --ap-row-hover-ring: inset 0 0 0 1px rgba(0, 0, 0, 0.062);
+    --ap-row-hover-shadow: none;
+
+    --ap-hairline: rgba(0, 0, 0, 0.075);
+    --ap-pill-bg: rgba(0, 0, 0, 0.055);
+    --ap-code-bg: #f3f3f6;
+    --ap-thumb-ring: rgba(0, 0, 0, 0.08);
+    --ap-doc-paper-bg: #fafafa;
+    --ap-doc-paper-border: rgba(0, 0, 0, 0.11);
+    --ap-doc-paper-shadow: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.06));
+    --ap-sheen-color: rgba(255, 255, 255, 0.78);
+    --ap-sheen-well: rgba(15, 23, 42, 0.035);
+    --ap-sheen-border: rgba(0, 0, 0, 0.18);
+
+    --ap-ink: #1f1f23;
+    --ap-ink-hover: #111114;
+    --ap-ink-soft: #4e4e56;
+    --ap-muted: #6e6e77;
+    --ap-faint: #9a9aa3;
+    --ap-positive: #16a34a;
+
+    --ap-popup-bg: rgba(255, 255, 255, 0.97);
+    --ap-popup-border: rgba(0, 0, 0, 0.09);
+    --ap-popup-shadow: 0 16px 36px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.05);
+    --ap-backdrop-filter: none;
+  }
+
+  [data-theme="glass"] {
+    --ap-canvas: #090c15;
+    --ap-panel-bg:
+      radial-gradient(110% 85% at 0% 0%, rgba(255, 255, 255, 0.085) 0%, transparent 56%),
+      rgba(20, 24, 38, 0.58);
+    --ap-panel-border: rgba(255, 255, 255, 0.15);
+    --ap-panel-inner-rim: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    --ap-panel-shadow:
+      0 2px 6px rgba(0, 0, 0, 0.28),
+      0 22px 48px -18px rgba(0, 0, 0, 0.6);
+
+    --ap-well-bg: rgba(8, 11, 20, 0.38);
+    --ap-well-border: rgba(255, 255, 255, 0.085);
+    --ap-well-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.26);
+
+    --ap-row-hover-bg: rgba(255, 255, 255, 0.095);
+    --ap-row-hover-ring: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+    --ap-row-hover-shadow: none;
+
+    --ap-hairline: rgba(255, 255, 255, 0.1);
+    --ap-pill-bg: rgba(255, 255, 255, 0.08);
+    --ap-code-bg: rgba(255, 255, 255, 0.075);
+    --ap-thumb-ring: rgba(255, 255, 255, 0.22);
+    --ap-doc-paper-bg: rgba(255, 255, 255, 0.11);
+    --ap-doc-paper-border: rgba(255, 255, 255, 0.18);
+    --ap-doc-paper-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.28));
+    --ap-sheen-color: rgba(255, 255, 255, 0.12);
+    --ap-sheen-well: rgba(255, 255, 255, 0.05);
+    --ap-sheen-border: rgba(255, 255, 255, 0.30);
+
+    --ap-ink: #f5f7fc;
+    --ap-ink-hover: #ffffff;
+    --ap-ink-soft: #c9d0df;
+    --ap-muted: #939db2;
+    --ap-faint: #6c778f;
+    --ap-positive: #34d399;
+
+    --ap-popup-bg: rgba(18, 22, 34, 0.88);
+    --ap-popup-border: rgba(255, 255, 255, 0.18);
+    --ap-popup-shadow: 0 20px 48px rgba(0, 0, 0, 0.52);
+    --ap-backdrop-filter: blur(24px) saturate(160%);
+  }
+
+  /* 基础页面容器（独立打开时居中展示；嵌入项目时可去掉 body 样式） */
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    min-height: 100vh;
+    background: var(--ap-canvas);
+    color: var(--ap-ink);
+    font-family: var(--ap-font-ui);
+    -webkit-font-smoothing: antialiased;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     2. Artifact Panel 核心样式（固定 488×158px 同心圆角几何）
+     ═══════════════════════════════════════════════════════════════════════ */
+  .artifact-panel-slot {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+  }
+
+  .artifact-panel {
+    position: relative;
+    width: 100%;
+    max-width: var(--ap-panel-w);
+    height: var(--ap-panel-h);
+    border-radius: 16px;
+    background: var(--ap-panel-bg);
+    border: 1px solid var(--ap-panel-border);
+    box-shadow: var(--ap-panel-inner-rim), var(--ap-panel-shadow);
+    backdrop-filter: var(--ap-backdrop-filter);
+    -webkit-backdrop-filter: var(--ap-backdrop-filter);
+    font-family: var(--ap-font-ui);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition:
+      height 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+      background 0.2s ease,
+      border-color 0.2s ease,
+      box-shadow 0.22s ease;
+  }
+
+  /* 指针追踪微弱环境光 */
+  .artifact-panel::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: radial-gradient(
+      260px circle at var(--mx, 50%) var(--my, 0%),
+      var(--ap-sheen-color),
+      transparent 72%
+    );
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.28s ease;
+    z-index: 0;
+  }
+
+  /* 指针追踪边缘辉光（仅沿外框 1px 描边显现） */
+  .artifact-panel::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    background: radial-gradient(
+      220px circle at var(--mx, 50%) var(--my, 0%),
+      var(--ap-sheen-border),
+      transparent 75%
+    );
+    -webkit-mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.28s ease;
+    z-index: 3;
+  }
+
+  .artifact-panel:hover::before,
+  .artifact-panel:hover::after {
+    opacity: 1;
+  }
+
+  .artifact-panel.collapsed {
+    height: 48px;
+  }
+
+  .artifact-panel.collapsed:hover {
+    border-color: var(--ap-popup-border);
+  }
+
+  /* ── 顶部会话信息区 ──────────────────────────────────────────────────── */
+  .ap-head {
+    position: relative;
+    z-index: 1;
+    padding: 13px 12px 10px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+    cursor: pointer;
+    user-select: none;
+    transition: padding 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artifact-panel.collapsed .ap-head {
+    padding: 11px 12px 11px 16px;
+  }
+
+  .ap-brief {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ap-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .ap-title {
+    font-size: 13.5px;
+    font-weight: 500;
+    line-height: 19px;
+    letter-spacing: -0.01em;
+    color: var(--ap-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ap-collapsed-pill {
+    font-size: 11px;
+    color: var(--ap-faint);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    opacity: 0;
+    max-width: 0;
+    overflow: hidden;
+    transform: translateX(-4px);
+    transition:
+      opacity 0.2s ease,
+      transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+      max-width 0.22s ease;
+  }
+
+  .artifact-panel.collapsed .ap-collapsed-pill {
+    opacity: 1;
+    max-width: 140px;
+    transform: translateX(0);
+  }
+
+  .ap-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    line-height: 16px;
+    height: 16px;
+    color: var(--ap-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    opacity: 1;
+    transition:
+      height 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.16s ease,
+      margin 0.24s ease;
+  }
+
+  .artifact-panel.collapsed .ap-meta-row {
+    height: 0;
+    opacity: 0;
+    margin-top: -2px;
+    pointer-events: none;
+  }
+
+  .ap-dot {
+    color: var(--ap-faint);
+    opacity: 0.6;
+    user-select: none;
+  }
+
+  .ap-space-link {
+    border: 0;
+    background: transparent;
+    color: var(--ap-muted);
+    font-family: inherit;
+    font-size: inherit;
+    line-height: inherit;
+    padding: 0 4px;
+    margin-left: -4px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .ap-space-link:hover {
+    background: var(--ap-pill-bg);
+    color: var(--ap-ink);
+  }
+
+  .ap-space-link.copied {
+    color: var(--ap-positive);
+  }
+
+  .ap-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .ap-all-link {
+    border: 0;
+    background: transparent;
+    color: var(--ap-muted);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 400;
+    padding: 4px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .ap-all-link:hover {
+    background: var(--ap-pill-bg);
+    color: var(--ap-ink);
+  }
+
+  .ap-all-link.hidden,
+  .artifact-panel.collapsed .ap-all-link,
+  .artifact-panel.collapsed .ap-folder-btn {
+    display: none;
+  }
+
+  .ap-icon-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    border: 0;
+    background: transparent;
+    color: var(--ap-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+    transition: background 0.14s ease, color 0.14s ease, transform 0.12s ease;
+  }
+
+  .ap-icon-btn:hover {
+    background: var(--ap-pill-bg);
+    color: var(--ap-ink);
+  }
+
+  .ap-icon-btn:active {
+    transform: scale(0.92);
+  }
+
+  .ap-icon-btn.xs {
+    width: 22px;
+    height: 22px;
+    border-radius: 5.5px;
+  }
+
+  .ap-icon-btn.confirmed {
+    color: var(--ap-positive);
+  }
+
+  .ap-chevron-svg {
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artifact-panel.collapsed .ap-chevron-svg {
+    transform: rotate(-90deg);
+  }
+
+  /* ── 内嵌托盘与双列无框文件区（同心圆角 R16 → 6px → R10 → 5px → R6） ─── */
+  .ap-well {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 0 6px 6px;
+    padding: 5px;
+    border-radius: 10px;
+    background: var(--ap-well-bg);
+    border: 1px solid var(--ap-well-border);
+    box-shadow: var(--ap-well-shadow);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    overflow: hidden;
+    opacity: 1;
+    transform: translateY(0);
+    transition:
+      opacity 0.2s ease,
+      transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* 仅 1~2 个文件时平滑垂直居中，消除下方空洞感 */
+  .ap-well.is-sparse {
+    justify-content: center;
+  }
+
+  .ap-well::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: radial-gradient(
+      220px circle at var(--wx, 50%) var(--wy, 0%),
+      var(--ap-sheen-well),
+      transparent 75%
+    );
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.28s ease;
+    z-index: 0;
+  }
+
+  .artifact-panel:hover .ap-well::before {
+    opacity: 1;
+  }
+
+  .artifact-panel.collapsed .ap-well {
+    opacity: 0;
+    transform: translateY(-4px);
+    pointer-events: none;
+  }
+
+  .ap-file-grid {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 8px;
+    align-content: start;
+  }
+
+  .ap-file-grid.is-single .ap-file-row {
+    grid-column: 1 / -1;
+  }
+
+  @keyframes apRowReveal {
+    from {
+      opacity: 0;
+      transform: translateY(3px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  .ap-file-row {
+    height: 36px;
+    padding: 0 7px 0 5px;
+    border-radius: 6px;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    user-select: none;
+    outline: none;
+    min-width: 0;
+    animation: apRowReveal 0.22s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    transition:
+      background 0.15s ease,
+      box-shadow 0.15s ease,
+      transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-file-row:hover,
+  .ap-file-row:focus-visible,
+  .ap-file-row.menu-open {
+    background: var(--ap-row-hover-bg);
+    box-shadow: var(--ap-row-hover-ring), var(--ap-row-hover-shadow);
+  }
+
+  .ap-file-row:active {
+    transform: scale(0.988);
+  }
+
+  .ap-row-thumb {
+    width: 24px;
+    height: 24px;
+    border-radius: 5.5px;
+    flex-shrink: 0;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ap-row-thumb.is-doc {
+    overflow: visible;
+    filter: var(--ap-doc-paper-shadow);
+  }
+
+  .ap-row-thumb.is-image {
+    box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.24);
+  }
+
+  .ap-row-thumb.is-image::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px var(--ap-thumb-ring);
+    pointer-events: none;
+  }
+
+  .ap-row-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-file-row:hover .ap-row-thumb.is-image img {
+    transform: scale(1.07);
+  }
+
+  .ap-row-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 400;
+    color: var(--ap-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    letter-spacing: -0.005em;
+    transition: color 0.14s ease;
+  }
+
+  .ap-row-sub {
+    font-size: 11.5px;
+    color: var(--ap-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-left: 8px;
+    flex: 0 1 180px;
+  }
+
+  .ap-file-row:hover .ap-row-name {
+    color: var(--ap-ink-hover);
+  }
+
+  /* 固定右侧槽位：文件大小与操作按钮原地平滑切换，零重叠 */
+  .ap-row-tail {
+    position: relative;
+    width: 46px;
+    height: 22px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .ap-row-size {
+    font-size: 11px;
+    color: var(--ap-faint);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    transform: translateX(0);
+    transition: opacity 0.14s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-row-actions {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 1px;
+    opacity: 0;
+    transform: translateX(4px);
+    pointer-events: none;
+    transition: opacity 0.14s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-file-row:hover .ap-row-size,
+  .ap-file-row:focus-within .ap-row-size,
+  .ap-file-row.menu-open .ap-row-size {
+    opacity: 0;
+    transform: translateX(-3px);
+  }
+
+  .ap-file-row:hover .ap-row-actions,
+  .ap-file-row:focus-within .ap-row-actions,
+  .ap-file-row.menu-open .ap-row-actions {
+    opacity: 1;
+    transform: translateX(0);
+    pointer-events: auto;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     3. 右键菜单、预览弹窗与轻提示
+     ═══════════════════════════════════════════════════════════════════════ */
+  .ap-glass-menu {
+    position: fixed;
+    z-index: 1000;
+    min-width: 152px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--ap-popup-bg);
+    border: 1px solid var(--ap-popup-border);
+    box-shadow: var(--ap-popup-shadow);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+    pointer-events: none;
+    transition: opacity 0.12s ease, transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-glass-menu.open {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+  }
+
+  .ap-glass-menu-item {
+    width: 100%;
+    height: 30px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ap-ink);
+    font-family: var(--ap-font-ui);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.1s ease;
+  }
+
+  .ap-glass-menu-item:hover {
+    background: var(--ap-pill-bg);
+  }
+
+  .ap-glass-menu-item svg {
+    width: 13.5px;
+    height: 13.5px;
+    color: var(--ap-muted);
+    flex-shrink: 0;
+  }
+
+  .ap-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1100;
+    background: rgba(6, 7, 11, 0.66);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.16s ease;
+  }
+
+  .ap-modal-backdrop.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .ap-preview-dialog {
+    width: 100%;
+    max-width: 620px;
+    max-height: 82vh;
+    border-radius: 15px;
+    background: var(--ap-popup-bg);
+    border: 1px solid var(--ap-popup-border);
+    box-shadow: var(--ap-popup-shadow);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transform: translateY(6px) scale(0.985);
+    transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-modal-backdrop.open .ap-preview-dialog {
+    transform: translateY(0) scale(1);
+  }
+
+  .ap-preview-head {
+    height: 46px;
+    padding: 0 12px 0 18px;
+    border-bottom: 1px solid var(--ap-hairline);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .ap-preview-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ap-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ap-preview-sub {
+    font-size: 11.5px;
+    color: var(--ap-muted);
+    white-space: nowrap;
+  }
+
+  .ap-head-spacer {
+    flex: 1 1 auto;
+  }
+
+  .ap-preview-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-right: 4px;
+  }
+
+  .ap-rail-btn {
+    border: 0;
+    background: transparent;
+    color: var(--ap-muted);
+    font-family: var(--ap-font-ui);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 3px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.13s ease, color 0.13s ease;
+  }
+
+  .ap-rail-btn:hover {
+    background: var(--ap-pill-bg);
+    color: var(--ap-ink);
+  }
+
+  .ap-preview-body {
+    flex: 1 1 auto;
+    overflow: auto;
+    padding: 18px;
+  }
+
+  .ap-lightbox-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .ap-lightbox-stage img {
+    max-width: 100%;
+    max-height: 54vh;
+    border-radius: 10px;
+    box-shadow: 0 0 0 1px var(--ap-thumb-ring), 0 16px 36px rgba(0, 0, 0, 0.35);
+    cursor: zoom-in;
+    transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-lightbox-stage img.zoomed {
+    cursor: zoom-out;
+  }
+
+  .ap-lightbox-caption {
+    font-family: var(--ap-font-mono);
+    font-size: 11.5px;
+    color: var(--ap-muted);
+    word-break: break-all;
+    text-align: center;
+  }
+
+  .ap-code-preview {
+    font-family: var(--ap-font-mono);
+    font-size: 12px;
+    line-height: 1.65;
+    color: var(--ap-ink-soft);
+    background: var(--ap-code-bg);
+    border: 1px solid var(--ap-hairline);
+    border-radius: 9px;
+    padding: 14px 16px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .ap-drawer-well {
+    padding: 8px;
+    border-radius: 11px;
+    background: var(--ap-well-bg);
+    border: 1px solid var(--ap-well-border);
+  }
+
+  .ap-drawer-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 12px;
+  }
+
+  .ap-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    z-index: 1200;
+    transform: translate(-50%, 10px);
+    opacity: 0;
+    pointer-events: none;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--ap-ink);
+    color: var(--ap-canvas);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+    transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ap-toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+
+  /* 移动端自适应 */
+  @media (max-width: 540px) {
+    .artifact-panel {
+      height: auto;
+    }
+    .artifact-panel.collapsed {
+      height: 48px;
+    }
+    .ap-file-grid,
+    .ap-drawer-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>
+</head>
+<body>
+
+<!-- 面板挂载容器：直接嵌入你对话消息流末尾即可 -->
+<div class="artifact-panel-slot" id="artifactPanelMount"></div>
+
+<script>
+(() => {
+  /* ═══════════════════════════════════════════════════════════════════════
+     ArtifactPanel 独立组件类（可直接复制到你的 Agent 前端项目中）
+     ═══════════════════════════════════════════════════════════════════════ */
+  const ICONS = {
+    copy: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+    check: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`,
+    more: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="6" cy="12" r="1.45"/><circle cx="12" cy="12" r="1.45"/><circle cx="18" cy="12" r="1.45"/></svg>`,
+    folder: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16.5V7.5A2.5 2.5 0 0 1 5.5 5h3.5l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/></svg>`,
+    chevron: `<svg class="ap-chevron-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`,
+    image: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9" r="1.3" fill="currentColor" stroke="none"/><path d="m3.5 16.5 4.5-4 3.5 3 3.5-4.8 5.5 7"/></svg>`,
+    file: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>`,
+    close: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+  };
+
+  function makeDocumentIcon(ext) {
+    const e = (ext || '').toLowerCase();
+    const map = {
+      '.html': { accent: '#f97316', label: 'HTML' },
+      '.htm':  { accent: '#f97316', label: 'HTML' },
+      '.md':   { accent: '#0ea5e9', label: 'MD' },
+      '.pdf':  { accent: '#f43f5e', label: 'PDF' },
+      '.xlsx': { accent: '#22c55e', label: 'XLS' },
+      '.csv':  { accent: '#22c55e', label: 'CSV' },
+      '.py':   { accent: '#3b82f6', label: 'PY' },
+      '.js':   { accent: '#eab308', label: 'JS' },
+      '.ts':   { accent: '#3b82f6', label: 'TS' },
+      '.json': { accent: '#eab308', label: 'JSON' },
+    };
+    const meta = map[e] || { accent: '#94a3b8', label: 'FILE' };
+
+    return `
+      <div class="ap-row-thumb is-doc" aria-hidden="true">
+        <svg width="20" height="22" viewBox="0 0 24 26" fill="none">
+          <path d="M4.5 1.5H14.5L20.5 7.5V22.5C20.5 23.6 19.6 24.5 18.5 24.5H4.5C3.4 24.5 2.5 23.6 2.5 22.5V3.5C2.5 2.4 3.4 1.5 4.5 1.5Z"
+            fill="var(--ap-doc-paper-bg)" stroke="var(--ap-doc-paper-border)" stroke-width="1.15"/>
+          <path d="M14.5 1.7V6.3C14.5 7 15 7.5 15.7 7.5H20.3"
+            fill="var(--ap-pill-bg)" stroke="var(--ap-doc-paper-border)" stroke-width="1.1" stroke-linejoin="round"/>
+          <rect x="4.5" y="13.8" width="14" height="7.4" rx="2.3" fill="${meta.accent}" fill-opacity="0.16"/>
+          <text x="11.5" y="19.2" text-anchor="middle" fill="${meta.accent}" font-size="5.5" font-weight="600" font-family="Inter, sans-serif" letter-spacing="0.25">${meta.label}</text>
+          <path d="M6 7.4H11.2M6 10.2H13.6" stroke="var(--ap-faint)" stroke-opacity="0.52" stroke-width="1.2" stroke-linecap="round"/>
+        </svg>
+      </div>
+    `;
+  }
+
+  function formatCompactBytes(bytes = 0) {
+    if (bytes < 1000) return `${bytes} B`;
+    if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)}M`;
+    return `${Math.round(bytes / 1000)}K`;
+  }
+
+  function formatFullBytes(bytes = 0) {
+    if (bytes < 1000) return `${bytes} B`;
+    return bytes >= 1_000_000
+      ? `${(bytes / 1_000_000).toFixed(1)} MB`
+      : `${(bytes / 1000).toFixed(1)} KB`;
+  }
+
+  function copyToClipboard(text) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  class ArtifactPanel {
+    /**
+     * @param {HTMLElement} mountEl 挂载节点
+     * @param {Object} options 可选回调：onOpenFolder, onOpenFile, maxInline
+     */
+    constructor(mountEl, options = {}) {
+      this.mountEl = mountEl;
+      this.maxInline = options.maxInline || 4;
+      this.onOpenFolder = options.onOpenFolder || null;
+      this.onOpenFile = options.onOpenFile || null;
+
+      this.data = null;
+      this.activeRow = null;
+      this.activeLightboxItem = null;
+      this.zoom = 1;
+      this.toastTimer = null;
+
+      this._initOverlays();
+      this._renderShell();
+      this._bindGlobalEvents();
+    }
+
+    /** 更新面板数据并重新渲染 */
+    setData(payload) {
+      this.data = {
+        title: payload.title || '交付成果',
+        duration: payload.duration || '',
+        steps: payload.steps || '',
+        space: payload.space || '',
+        spaceFull: payload.spaceFull || payload.space || '',
+        items: Array.isArray(payload.items) ? payload.items : [],
+      };
+      this.setCollapsed(false);
+      this._renderContent();
+    }
+
+    setCollapsed(collapsed) {
+      this.panelEl.classList.toggle('collapsed', Boolean(collapsed));
+      this.toggleBtnEl.title = collapsed ? '展开面板' : '收起面板';
+      this.toggleBtnEl.setAttribute('aria-expanded', String(!collapsed));
+    }
+
+    showToast(msg) {
+      this.toastEl.textContent = msg;
+      this.toastEl.classList.add('show');
+      clearTimeout(this.toastTimer);
+      this.toastTimer = setTimeout(() => this.toastEl.classList.remove('show'), 1800);
+    }
+
+    _initOverlays() {
+      // 菜单
+      this.menuEl = document.createElement('div');
+      this.menuEl.className = 'ap-glass-menu';
+      this.menuEl.setAttribute('role', 'menu');
+      document.body.appendChild(this.menuEl);
+
+      // 预览弹窗
+      this.modalBackdrop = document.createElement('div');
+      this.modalBackdrop.className = 'ap-modal-backdrop';
+      this.modalBackdrop.setAttribute('aria-hidden', 'true');
+      this.modalBackdrop.innerHTML = `
+        <div class="ap-preview-dialog" role="dialog" aria-modal="true">
+          <div class="ap-preview-head">
+            <span class="ap-preview-title"></span>
+            <span class="ap-preview-sub"></span>
+            <div class="ap-head-spacer"></div>
+            <div class="ap-preview-actions"></div>
+            <button class="ap-icon-btn ap-modal-close" title="关闭 (Esc)" aria-label="关闭">${ICONS.close}</button>
+          </div>
+          <div class="ap-preview-body"></div>
+        </div>
+      `;
+      document.body.appendChild(this.modalBackdrop);
+
+      this.modalTitle = this.modalBackdrop.querySelector('.ap-preview-title');
+      this.modalSub = this.modalBackdrop.querySelector('.ap-preview-sub');
+      this.modalActions = this.modalBackdrop.querySelector('.ap-preview-actions');
+      this.modalBody = this.modalBackdrop.querySelector('.ap-preview-body');
+
+      this.modalBackdrop.querySelector('.ap-modal-close').addEventListener('click', () => this.closeModal());
+      this.modalBackdrop.addEventListener('click', (e) => {
+        if (e.target === this.modalBackdrop) this.closeModal();
+      });
+
+      // Toast
+      this.toastEl = document.createElement('div');
+      this.toastEl.className = 'ap-toast';
+      this.toastEl.setAttribute('role', 'status');
+      this.toastEl.setAttribute('aria-live', 'polite');
+      document.body.appendChild(this.toastEl);
+    }
+
+    _renderShell() {
+      this.mountEl.innerHTML = `
+        <section class="artifact-panel" aria-label="成果交付面板">
+          <div class="ap-head">
+            <div class="ap-brief">
+              <div class="ap-title-row">
+                <h2 class="ap-title"></h2>
+                <span class="ap-collapsed-pill"></span>
+              </div>
+              <div class="ap-meta-row"></div>
+            </div>
+            <div class="ap-controls">
+              <button class="ap-all-link hidden" type="button"></button>
+              <button class="ap-icon-btn ap-folder-btn" type="button" title="打开所在目录" aria-label="打开所在目录">${ICONS.folder}</button>
+              <button class="ap-icon-btn ap-toggle-btn" type="button" title="收起面板" aria-label="收起或展开面板">${ICONS.chevron}</button>
+            </div>
+          </div>
+          <div class="ap-well">
+            <div class="ap-file-grid"></div>
+          </div>
+        </section>
+      `;
+
+      this.panelEl = this.mountEl.querySelector('.artifact-panel');
+      this.headEl = this.mountEl.querySelector('.ap-head');
+      this.titleEl = this.mountEl.querySelector('.ap-title');
+      this.collapsedPillEl = this.mountEl.querySelector('.ap-collapsed-pill');
+      this.metaRowEl = this.mountEl.querySelector('.ap-meta-row');
+      this.allBtnEl = this.mountEl.querySelector('.ap-all-link');
+      this.folderBtnEl = this.mountEl.querySelector('.ap-folder-btn');
+      this.toggleBtnEl = this.mountEl.querySelector('.ap-toggle-btn');
+      this.wellEl = this.mountEl.querySelector('.ap-well');
+      this.fileGridEl = this.mountEl.querySelector('.ap-file-grid');
+
+      // 指针微光追踪
+      this.panelEl.addEventListener('pointermove', (e) => {
+        const rect = this.panelEl.getBoundingClientRect();
+        this.panelEl.style.setProperty('--mx', `${(e.clientX - rect.left).toFixed(1)}px`);
+        this.panelEl.style.setProperty('--my', `${(e.clientY - rect.top).toFixed(1)}px`);
+        const wRect = this.wellEl.getBoundingClientRect();
+        this.wellEl.style.setProperty('--wx', `${(e.clientX - wRect.left).toFixed(1)}px`);
+        this.wellEl.style.setProperty('--wy', `${(e.clientY - wRect.top).toFixed(1)}px`);
+      }, { passive: true });
+
+      this.headEl.addEventListener('click', (e) => {
+        if (e.target.closest('.ap-space-link') || e.target.closest('.ap-controls')) return;
+        this.setCollapsed(!this.panelEl.classList.contains('collapsed'));
+      });
+
+      this.toggleBtnEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setCollapsed(!this.panelEl.classList.contains('collapsed'));
+      });
+
+      this.folderBtnEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!this.data) return;
+        if (this.onOpenFolder) {
+          this.onOpenFolder(this.data.spaceFull, null);
+        } else {
+          this.showToast(`已打开目录：${this.data.space || this.data.spaceFull}`);
+        }
+      });
+
+      this.allBtnEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.openAllModal();
+      });
+    }
+
+    _bindGlobalEvents() {
+      document.addEventListener('click', (e) => {
+        if (!this.menuEl.contains(e.target)) this.closeMenu();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          this.closeMenu();
+          this.closeModal();
+          return;
+        }
+        if (this.modalBackdrop.classList.contains('open') && this.activeLightboxItem) {
+          if (e.key === 'ArrowLeft') this._stepLightbox(-1);
+          else if (e.key === 'ArrowRight') this._stepLightbox(1);
+        }
+      });
+    }
+
+    _renderContent() {
+      const { title, duration, steps, space, spaceFull, items } = this.data;
+      const totalBytes = items.reduce((sum, i) => sum + (i.bytes || 0), 0);
+
+      this.titleEl.textContent = title;
+      this.collapsedPillEl.textContent = `${items.length} 项 · ${formatFullBytes(totalBytes)}`;
+
+      // 动态拼装会话信息行（缺省字段自动省略）
+      this.metaRowEl.innerHTML = '';
+      const metaNodes = [];
+      if (duration) {
+        const span = document.createElement('span');
+        span.textContent = duration.startsWith('用时') ? duration : `用时 ${duration}`;
+        metaNodes.push(span);
+      }
+      if (steps) {
+        const span = document.createElement('span');
+        span.textContent = steps;
+        metaNodes.push(span);
+      }
+      if (space) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ap-space-link';
+        btn.title = '点击复制工作区路径';
+        btn.textContent = space;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyToClipboard(spaceFull);
+          btn.classList.add('copied');
+          this.showToast(`已复制工作区：${space}`);
+          setTimeout(() => btn.classList.remove('copied'), 900);
+        });
+        metaNodes.push(btn);
+      }
+
+      metaNodes.forEach((node, idx) => {
+        if (idx > 0) {
+          const dot = document.createElement('span');
+          dot.className = 'ap-dot';
+          dot.setAttribute('aria-hidden', 'true');
+          dot.textContent = '·';
+          this.metaRowEl.appendChild(dot);
+        }
+        this.metaRowEl.appendChild(node);
+      });
+
+      if (items.length > this.maxInline) {
+        this.allBtnEl.textContent = `全部 ${items.length} 项 ›`;
+        this.allBtnEl.classList.remove('hidden');
+      } else {
+        this.allBtnEl.classList.add('hidden');
+      }
+
+      const visibleItems = items.slice(0, this.maxInline);
+      const isSingle = visibleItems.length === 1;
+      this.wellEl.classList.toggle('is-sparse', visibleItems.length <= 2);
+      this.fileGridEl.classList.toggle('is-single', isSingle);
+
+      this.fileGridEl.innerHTML = '';
+      visibleItems.forEach((item, idx) => {
+        this.fileGridEl.appendChild(this._createFileRow(item, idx, isSingle));
+      });
+    }
+
+    _createFileRow(item, index = 0, isSingle = false) {
+      const row = document.createElement('div');
+      row.className = 'ap-file-row';
+      row.style.animationDelay = `${Math.min(index, 5) * 28}ms`;
+      row.tabIndex = 0;
+      row.title = `${item.name} · ${formatFullBytes(item.bytes)}\n${item.path || ''}`;
+
+      const leadingHtml = item.kind === 'image' && item.src
+        ? `<div class="ap-row-thumb is-image"><img src="${item.src}" alt="${item.name}" /></div>`
+        : makeDocumentIcon(item.ext);
+      const subText = isSingle ? (item.summary || `${(item.ext || 'file').replace('.', '').toUpperCase()} 文件`) : '';
+      const subHtml = subText ? `<span class="ap-row-sub">${subText}</span>` : '';
+
+      row.innerHTML = `
+        ${leadingHtml}
+        <span class="ap-row-name">${item.name}${subHtml}</span>
+        <div class="ap-row-tail">
+          <span class="ap-row-size">${formatCompactBytes(item.bytes)}</span>
+          <div class="ap-row-actions">
+            <button class="ap-icon-btn xs act-copy" type="button" title="复制路径" aria-label="复制路径">${ICONS.copy}</button>
+            <button class="ap-icon-btn xs act-more" type="button" title="更多操作" aria-label="更多操作">${ICONS.more}</button>
+          </div>
+        </div>
+      `;
+
+      const openItem = () => {
+        if (this.onOpenFile) {
+          this.onOpenFile(item);
+          return;
+        }
+        if (item.kind === 'image' && item.src) this.openLightbox(item);
+        else this.openFilePreview(item);
+      };
+
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('.ap-row-actions')) return;
+        openItem();
+      });
+
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openItem();
+        }
+      });
+
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        this.openMenu(item, { left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY }, row, false);
+      });
+
+      const copyBtn = row.querySelector('.act-copy');
+      copyBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        copyToClipboard(item.path || item.name);
+        copyBtn.classList.add('confirmed');
+        copyBtn.innerHTML = ICONS.check;
+        this.showToast(`已复制路径：${item.name}`);
+        setTimeout(() => {
+          copyBtn.classList.remove('confirmed');
+          copyBtn.innerHTML = ICONS.copy;
+        }, 1200);
+      });
+
+      const moreBtn = row.querySelector('.act-more');
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (this.activeRow === row && this.menuEl.classList.contains('open')) {
+          this.closeMenu();
+          return;
+        }
+        this.openMenu(item, moreBtn.getBoundingClientRect(), row, true);
+      });
+
+      return row;
+    }
+
+    closeMenu() {
+      this.menuEl.classList.remove('open');
+      if (this.activeRow) {
+        this.activeRow.classList.remove('menu-open');
+        this.activeRow = null;
+      }
+    }
+
+    openMenu(item, rect, rowEl, alignEnd = true) {
+      this.closeMenu();
+      this.activeRow = rowEl;
+      if (rowEl) rowEl.classList.add('menu-open');
+
+      const actions = [
+        item.kind === 'image'
+          ? { label: '查看大图', icon: ICONS.image, run: () => this.openLightbox(item) }
+          : { label: '预览内容', icon: ICONS.file, run: () => this.openFilePreview(item) },
+        {
+          label: '复制文件路径',
+          icon: ICONS.copy,
+          run: () => {
+            copyToClipboard(item.path || item.name);
+            this.showToast(`已复制路径：${item.name}`);
+          },
+        },
+        {
+          label: '打开所在目录',
+          icon: ICONS.folder,
+          run: () => {
+            if (this.onOpenFolder) this.onOpenFolder(this.data.spaceFull, item);
+            else this.showToast(`已定位目录：${this.data.space || this.data.spaceFull}`);
+          },
+        },
+      ];
+
+      this.menuEl.innerHTML = '';
+      for (const act of actions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ap-glass-menu-item';
+        btn.setAttribute('role', 'menuitem');
+        btn.innerHTML = `${act.icon}<span>${act.label}</span>`;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.closeMenu();
+          act.run();
+        });
+        this.menuEl.appendChild(btn);
+      }
+
+      this.menuEl.style.left = '0px';
+      this.menuEl.style.top = '0px';
+      this.menuEl.classList.add('open');
+
+      const mw = this.menuEl.offsetWidth;
+      const mh = this.menuEl.offsetHeight;
+      const pad = 8;
+      let x = alignEnd ? rect.right - mw : rect.left;
+      let y = rect.bottom + 5;
+      if (x + mw > window.innerWidth - pad) x = window.innerWidth - mw - pad;
+      if (x < pad) x = pad;
+      if (y + mh > window.innerHeight - pad) y = rect.top - mh - 5;
+      if (y < pad) y = pad;
+
+      this.menuEl.style.left = `${Math.round(x)}px`;
+      this.menuEl.style.top = `${Math.round(y)}px`;
+    }
+
+    closeModal() {
+      this.modalBackdrop.classList.remove('open');
+      this.modalBackdrop.setAttribute('aria-hidden', 'true');
+      this.activeLightboxItem = null;
+    }
+
+    _stepLightbox(delta) {
+      if (!this.data || !this.activeLightboxItem) return;
+      const imgs = this.data.items.filter((i) => i.kind === 'image' && i.src);
+      if (imgs.length < 2) return;
+      const idx = imgs.findIndex((i) => i.path === this.activeLightboxItem.path);
+      const next = imgs[(idx + delta + imgs.length) % imgs.length];
+      if (next) this.openLightbox(next);
+    }
+
+    openLightbox(item) {
+      this.zoom = 1;
+      this.activeLightboxItem = item;
+      const imgs = this.data ? this.data.items.filter((i) => i.kind === 'image' && i.src) : [];
+      const imgIdx = imgs.findIndex((i) => i.path === item.path);
+
+      this.modalTitle.textContent = item.name;
+      this.modalSub.textContent = [
+        imgs.length > 1 ? `${imgIdx + 1}/${imgs.length}` : '',
+        item.dim,
+        formatFullBytes(item.bytes),
+      ].filter(Boolean).join(' · ');
+      this.modalActions.innerHTML = '';
+
+      if (imgs.length > 1) {
+        const prevBtn = document.createElement('button');
+        prevBtn.type = 'button';
+        prevBtn.className = 'ap-rail-btn';
+        prevBtn.textContent = '‹ 上一张';
+        prevBtn.onclick = () => this._stepLightbox(-1);
+
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'ap-rail-btn';
+        nextBtn.textContent = '下一张 ›';
+        nextBtn.onclick = () => this._stepLightbox(1);
+        this.modalActions.append(prevBtn, nextBtn);
+      }
+
+      const zOut = document.createElement('button');
+      zOut.type = 'button';
+      zOut.className = 'ap-rail-btn';
+      zOut.textContent = '缩小';
+
+      const zReset = document.createElement('button');
+      zReset.type = 'button';
+      zReset.className = 'ap-rail-btn';
+      zReset.textContent = '100%';
+
+      const zIn = document.createElement('button');
+      zIn.type = 'button';
+      zIn.className = 'ap-rail-btn';
+      zIn.textContent = '放大';
+      this.modalActions.append(zOut, zReset, zIn);
+
+      this.modalBody.innerHTML = `
+        <div class="ap-lightbox-stage">
+          <img class="ap-lb-img" src="${item.src}" alt="${item.name}" title="双击快速缩放" />
+          <div class="ap-lightbox-caption">${item.path || item.name}</div>
+        </div>
+      `;
+      const imgEl = this.modalBody.querySelector('.ap-lb-img');
+      const applyZoom = () => {
+        imgEl.style.transform = `scale(${this.zoom})`;
+        imgEl.classList.toggle('zoomed', this.zoom > 1);
+        zReset.textContent = `${Math.round(this.zoom * 100)}%`;
+      };
+      zOut.onclick = () => { this.zoom = Math.max(0.5, this.zoom - 0.25); applyZoom(); };
+      zIn.onclick = () => { this.zoom = Math.min(2.25, this.zoom + 0.25); applyZoom(); };
+      zReset.onclick = () => { this.zoom = 1; applyZoom(); };
+      imgEl.ondblclick = () => { this.zoom = this.zoom > 1 ? 1 : 1.5; applyZoom(); };
+
+      this.modalBackdrop.classList.add('open');
+      this.modalBackdrop.setAttribute('aria-hidden', 'false');
+    }
+
+    openFilePreview(item) {
+      this.activeLightboxItem = null;
+      this.modalTitle.textContent = item.name;
+      this.modalSub.textContent = formatFullBytes(item.bytes);
+      this.modalActions.innerHTML = '';
+
+      const copyContentBtn = document.createElement('button');
+      copyContentBtn.type = 'button';
+      copyContentBtn.className = 'ap-rail-btn';
+      copyContentBtn.textContent = '复制内容';
+      copyContentBtn.onclick = () => {
+        copyToClipboard(item.preview || item.path || '');
+        this.showToast(`已复制内容：${item.name}`);
+      };
+
+      const copyPathBtn = document.createElement('button');
+      copyPathBtn.type = 'button';
+      copyPathBtn.className = 'ap-rail-btn';
+      copyPathBtn.textContent = '复制路径';
+      copyPathBtn.onclick = () => {
+        copyToClipboard(item.path || item.name);
+        this.showToast(`已复制路径：${item.name}`);
+      };
+      this.modalActions.append(copyContentBtn, copyPathBtn);
+
+      this.modalBody.innerHTML = `<pre class="ap-code-preview"></pre>`;
+      this.modalBody.querySelector('.ap-code-preview').textContent = item.preview || `// ${item.path || item.name}`;
+      this.modalBackdrop.classList.add('open');
+      this.modalBackdrop.setAttribute('aria-hidden', 'false');
+    }
+
+    openAllModal() {
+      if (!this.data) return;
+      this.activeLightboxItem = null;
+      this.modalTitle.textContent = this.data.title;
+      this.modalSub.textContent = `全部 ${this.data.items.length} 项产出`;
+      this.modalActions.innerHTML = '';
+      this.modalBody.innerHTML = `<div class="ap-drawer-well"><div class="ap-drawer-grid"></div></div>`;
+      const grid = this.modalBody.querySelector('.ap-drawer-grid');
+      this.data.items.forEach((item, idx) => {
+        grid.appendChild(this._createFileRow(item, idx));
+      });
+      this.modalBackdrop.classList.add('open');
+      this.modalBackdrop.setAttribute('aria-hidden', 'false');
+    }
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     以下为示例初始化数据（集成到你的项目时替换为真实 Agent 会话输出即可）
+     ═══════════════════════════════════════════════════════════════════════ */
+  function createDemoThumb(mode) {
+    const c = document.createElement('canvas');
+    c.width = 480;
+    c.height = 320;
+    const ctx = c.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 0, 320);
+    if (mode === 'day') {
+      g.addColorStop(0, '#56ccf2');
+      g.addColorStop(0.6, '#b8ecff');
+      g.addColorStop(0.61, '#1fa2d6');
+      g.addColorStop(1, '#0b6599');
+    } else {
+      g.addColorStop(0, '#0a0f24');
+      g.addColorStop(0.6, '#1e2754');
+      g.addColorStop(0.61, '#122042');
+      g.addColorStop(1, '#070e21');
+    }
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 480, 320);
+
+    ctx.fillStyle = mode === 'day' ? '#5fd18e' : '#1b3847';
+    ctx.beginPath();
+    ctx.ellipse(230, 204, 110, 40, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = mode === 'day' ? '#fff7e6' : '#363b54';
+    ctx.fillRect(198, 146, 70, 46);
+    ctx.fillStyle = mode === 'day' ? '#f3726c' : '#9a3e4d';
+    ctx.beginPath();
+    ctx.moveTo(182, 152);
+    ctx.lineTo(233, 110);
+    ctx.lineTo(284, 152);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = mode === 'day' ? '#ffd166' : '#fef08a';
+    ctx.fillRect(223, 163, 20, 18);
+    return c.toDataURL('image/png');
+  }
+
+  const panel = new ArtifactPanel(document.getElementById('artifactPanelMount'), {
+    maxInline: 4,
+    // 接入 Electron / Tauri 桌面端时，可取消下面注释绑定系统原生能力：
+    // onOpenFolder: (dirPath, item) => window.electronAPI.showItemInFolder(item ? item.path : dirPath),
+    // onOpenFile: (item) => window.electronAPI.openPath(item.path),
+  });
+
+  panel.setData({
+    title: '小清新 3D 孤岛小屋',
+    duration: '23m 39s',
+    steps: '18 步',
+    space: 'spaces/kk',
+    spaceFull: 'C:\\Users\\admin\\.codepulse\\spaces\\kk',
+    items: [
+      {
+        kind: 'file',
+        name: 'index.html',
+        ext: '.html',
+        bytes: 850700,
+        path: 'C:\\Users\\admin\\.codepulse\\spaces\\kk\\index.html',
+        preview: `<!DOCTYPE html>\n<html lang="zh-CN">\n  <head><title>3D 孤岛小屋 · Three.js r160</title></head>\n  <body><canvas id="scene"></canvas></body>\n</html>`,
+      },
+      {
+        kind: 'image',
+        name: 'daylight_view.png',
+        ext: '.png',
+        dim: '1280×800',
+        bytes: 284100,
+        path: 'C:\\Users\\admin\\.codepulse\\spaces\\kk\\captures\\daylight_view.png',
+        src: createDemoThumb('day'),
+      },
+      {
+        kind: 'image',
+        name: 'starry_night.png',
+        ext: '.png',
+        dim: '1280×800',
+        bytes: 249600,
+        path: 'C:\\Users\\admin\\.codepulse\\spaces\\kk\\captures\\starry_night.png',
+        src: createDemoThumb('night'),
+      },
+      {
+        kind: 'file',
+        name: 'verify_notes.md',
+        ext: '.md',
+        bytes: 18400,
+        path: 'C:\\Users\\admin\\.codepulse\\spaces\\kk\\verify_notes.md',
+        preview: `# 真机验收记录\n\n- 桌面 1280×800 与竖屏 390×844 均无横向裁切\n- CDN 与离线副本双通道加载正常`,
+      },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
