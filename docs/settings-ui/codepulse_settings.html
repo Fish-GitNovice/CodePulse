@@ -1,0 +1,1762 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CodePulse · 偏好设置</title>
+<style>
+/* ============================================================
+   CodePulse 桌面端 · 设置面板 1:1 复刻
+   - 布局尺寸 / 控件规格：src/codepulse/desktop/settings/*
+   - 配色 token：desktop/theme/desktop_theme.py DESIGN_TOKENS
+   - 偏好初值：本机 ~/.codepulse/desktop.ini 与 config.yaml 真实数据
+   - 面板按 1.25 界面缩放渲染（对齐 ui_px 缩放后的真机观感）
+   ============================================================ */
+
+/* 项目内置字体（相对仓库根目录；文件被移动时自动回退系统字体） */
+@font-face{
+  font-family:'Resource Han Rounded CN';
+  src:url('../../src/codepulse/assets/fonts/ResourceHanRoundedCN-Medium.ttf') format('truetype');
+  font-weight:400 500;
+  font-display:swap;
+}
+@font-face{
+  font-family:'Resource Han Rounded CN';
+  src:url('../../src/codepulse/assets/fonts/ResourceHanRoundedCN-Bold.ttf') format('truetype');
+  font-weight:600 800;
+  font-display:swap;
+}
+
+:root{
+  --font-ui:'Resource Han Rounded CN','Inter','Microsoft YaHei UI','Microsoft YaHei','PingFang SC','Segoe UI',sans-serif;
+  --zoom:1.25; /* 真机显示缩放（ui_scale） */
+}
+/* ── 浅色 DESIGN_TOKENS['light'] ─────────────────────────── */
+:root[data-theme="light"]{
+  --canvas:#fafafa; --sheet:#ffffff; --wash:#f7f7f7;
+  --hover:#efefef; --sidebar-selected:#ececec; --session-selected-border:#dfdfdf;
+  --ink:#363636; --ink-soft:#545454; --muted:#707070; --faint:#969696;
+  --line:#e6e6e6; --line-strong:#d6d6d6; --hairline:#e8e8e8; --divider:#e8e8e8;
+  --window-frame:#c8c8c8;
+  --danger-ink:#e5484d; --danger-soft:#fdeeef; --danger-solid:#c83f4c;
+  --positive:#228059; --positive-soft:#e8f5ee;
+  --warning:#b45309; --warning-soft:#fdf3e2;
+  --accent:#2563eb; --accent-soft:#e8f0fe;
+  --switch-on:#22c55e; --switch-off:#d2d2d2; --checked:#1a1a1a; --checked-ink:#ffffff;
+  --card:#f7f7f7; --seg-on:#ffffff;
+  --scrollbar:#cccccc;
+  --desk-bg:linear-gradient(135deg,#37406b 0%,#232a44 42%,#4a3a63 78%,#2c2340 100%);
+  --backdrop:rgba(15,15,20,.42);
+  --popup-shadow:0 14px 44px rgba(0,0,0,.16),0 3px 10px rgba(0,0,0,.08);
+  --panel-shadow:0 28px 80px rgba(0,0,0,.30),0 6px 22px rgba(0,0,0,.14);
+  color-scheme:light;
+}
+/* ── 深色 DESIGN_TOKENS['dark']（按真机截图校准的观感层次） ── */
+:root[data-theme="dark"]{
+  --canvas:#141518; --sheet:#191a1d; --wash:#1e1f23;
+  --hover:#242529; --sidebar-selected:#313236; --session-selected-border:#45464b;
+  --ink:#f2f2f3; --ink-soft:#b8b9bc; --muted:#9b9ca0; --faint:#77787c;
+  --line:#2b2c31; --line-strong:#3a3b40; --hairline:#232428; --divider:#26272b;
+  --window-frame:#3c3d42;
+  --danger-ink:#f87171; --danger-soft:#38252b; --danger-solid:#b23a48;
+  --positive:#65bd92; --positive-soft:#1c332a;
+  --warning:#d6b475; --warning-soft:#332d22;
+  --accent:#4d6bfe; --accent-soft:#232842;
+  --switch-on:#34c759; --switch-off:#333438; --checked:#777779; --checked-ink:#ffffff;
+  --card:#1e1f23; --seg-on:#2e2f34;
+  --scrollbar:#77777b;
+  --desk-bg:linear-gradient(135deg,#1d2438 0%,#12131f 42%,#2a1f3d 78%,#171223 100%);
+  --backdrop:rgba(0,0,0,.5);
+  --popup-shadow:0 14px 44px rgba(0,0,0,.5),0 3px 10px rgba(0,0,0,.34);
+  --panel-shadow:0 28px 90px rgba(0,0,0,.55),0 6px 22px rgba(0,0,0,.4);
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font-family:var(--font-ui);
+  background:var(--desk-bg);
+  overflow:hidden;
+  -webkit-font-smoothing:antialiased;
+  user-select:none;
+}
+button{font-family:inherit;border:none;background:none;cursor:pointer;color:inherit}
+input,textarea{font-family:inherit}
+
+/* ── 桌面底与浮层 ─────────────────────────────────────────── */
+#desk{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+#backdrop{position:fixed;inset:0;background:var(--backdrop);backdrop-filter:blur(2px)}
+#reopen{
+  position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:50;
+  display:none;align-items:center;gap:8px;
+  padding:10px 18px;border-radius:12px;
+  background:var(--sheet);color:var(--ink);font-size:13px;font-weight:500;
+  border:1px solid var(--window-frame);box-shadow:var(--panel-shadow);cursor:pointer;
+}
+#reopen:hover{background:var(--hover)}
+#reopen.show{display:flex}
+#reopen .dot{width:8px;height:8px;border-radius:50%;background:var(--switch-on)}
+
+/* ── 设置窗（FloatingSettingsWindow：70% × 78%，880 × 640 上限） ──
+   zoom = 真机 ui 缩放；尺寸常量已按 1/zoom 预除，视觉与源码 ui_px 一致 */
+#panel{
+  position:relative;z-index:2;
+  width:min(704px,56vw);max-width:704px;height:min(512px,62.4vh);
+  min-width:432px;min-height:336px;
+  border-radius:12px;border:1px solid var(--window-frame);
+  background:transparent;
+  box-shadow:var(--panel-shadow);
+  display:flex;flex-direction:column;overflow:hidden;
+  zoom:var(--zoom);
+}
+#panel.glass{background:var(--sheet)}
+/* 玻璃质感层：不透明度随「面板玻璃不透明度」变化 */
+#panel-bg{
+  position:absolute;inset:0;z-index:-1;
+  background:var(--sheet);
+  backdrop-filter:blur(28px) saturate(1.35);
+  -webkit-backdrop-filter:blur(28px) saturate(1.35);
+}
+
+/* ── 标题栏（SettingsTitleBar：32px，拖拽 + 关闭） ────────── */
+#titlebar{
+  height:32px;flex:0 0 32px;display:flex;align-items:center;
+  padding:0 10px 0 16px;cursor:grab;
+}
+#titlebar:active{cursor:grabbing}
+#titlebar .tb-title{
+  flex:1;font-size:12px;color:var(--faint);letter-spacing:.2px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+#btnClose{
+  width:26px;height:26px;flex:0 0 26px;border-radius:7px;
+  font-size:16px;line-height:1;color:var(--muted);
+  display:flex;align-items:center;justify-content:center;
+}
+#btnClose:hover{background:var(--danger-solid);color:#fff}
+
+/* ── 主体：左侧分类条 + 内容栈 ───────────────────────────── */
+#body{flex:1;display:flex;min-height:0}
+
+/* 分类条（NAV_SIDEBAR_WIDTH = 184） */
+#sidebar{
+  width:184px;flex:0 0 184px;background:var(--canvas);
+  border-right:1px solid var(--hairline);
+  padding:10px 14px 14px;display:flex;flex-direction:column;gap:6px;min-height:0;
+}
+#searchWrap{position:relative;flex:0 0 auto}
+#search{
+  width:100%;height:34px;border-radius:10px;border:1px solid var(--line);
+  background:var(--sheet);color:var(--ink);font-size:13px;padding:0 26px 0 11px;outline:none;
+}
+#search::placeholder{color:var(--faint)}
+#search:focus{border-color:var(--line-strong)}
+#searchClear{
+  position:absolute;right:5px;top:50%;transform:translateY(-50%);
+  width:22px;height:22px;border-radius:6px;color:var(--faint);font-size:14px;
+  display:none;align-items:center;justify-content:center;
+}
+#searchClear:hover{background:var(--hover);color:var(--ink)}
+#searchClear.show{display:flex}
+#navlist{flex:1;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;min-height:0}
+#navlist::-webkit-scrollbar{display:none}
+.nav-header{
+  height:14px;line-height:14px;padding:0 11px;
+  font-size:10.5px;font-weight:500;letter-spacing:1px;color:var(--muted);
+  margin-top:16px;
+}
+.nav-header.first{margin-top:8px}
+.nav-item{
+  display:flex;align-items:center;height:32px;margin:2px 1px;padding:0 11px;
+  border-radius:8px;font-size:13px;color:var(--ink-soft);
+  border:1px solid transparent;white-space:nowrap;
+}
+.nav-item:hover{background:var(--hover)}
+.nav-item.on{
+  background:var(--sidebar-selected);border-color:var(--session-selected-border);
+  color:var(--ink);font-weight:500;
+}
+
+/* ── 内容栈 ──────────────────────────────────────────────── */
+#stack{flex:1;min-width:0;position:relative;background:var(--sheet)}
+.page{
+  position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;display:none;
+  scrollbar-width:thin;scrollbar-color:var(--scrollbar) transparent;
+}
+.page.on{display:block}
+.page-canvas{max-width:580px;margin:0 auto;padding:12px 32px 24px;display:flex;flex-direction:column;gap:18px}
+.page-intro{display:flex;align-items:flex-start;gap:12px}
+.page-copy{flex:1;display:flex;flex-direction:column;gap:6px}
+.page-title{font-size:21px;font-weight:700;color:var(--ink);line-height:1.3}
+.page-desc{font-size:12px;color:var(--muted);line-height:1.5}
+.page-actions{display:flex;gap:8px;align-items:flex-start;padding-top:2px}
+
+/* 分组：标题在外、卡片在内（preferenceSection） */
+.sec{display:flex;flex-direction:column;gap:8px}
+.sec-h{font-size:13px;font-weight:500;color:var(--muted);margin:2px 0 0 4px}
+.sec-card{
+  background:var(--card);border-radius:12px;padding:4px 20px;
+  display:flex;flex-direction:column;
+}
+
+/* 设置行（SettingRow） */
+.row{
+  display:flex;align-items:center;gap:16px;padding:11px 0;min-height:44px;
+}
+.row + .row{border-top:1px solid var(--divider)}
+.row-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.row-title{font-size:14px;color:var(--ink);line-height:1.45}
+.row-desc{font-size:12px;color:var(--muted);line-height:1.5}
+.row-ctl{flex:0 0 auto;display:flex;align-items:center;gap:10px}
+
+/* ── iOS 开关（SettingsSwitch：40×20 轨 + 白钮） ─────────── */
+.switch{
+  position:relative;width:42px;height:26px;flex:0 0 42px;border-radius:10px;
+}
+.switch::before{
+  content:"";position:absolute;left:1px;top:3px;width:40px;height:20px;border-radius:10px;
+  background:var(--switch-off);transition:background .18s;
+}
+.switch::after{
+  content:"";position:absolute;left:4px;top:6px;width:14px;height:14px;border-radius:50%;
+  background:#fff;transition:transform .18s ease;
+  box-shadow:0 1px 3px rgba(0,0,0,.25);
+}
+.switch.on::before{background:var(--switch-on)}
+.switch.on::after{transform:translateX(20px)}
+/* 分组部分启用（CapabilitySwitch 中间态） */
+.switch.partial::before{background:var(--line-strong)}
+.switch.partial::after{left:14px;background:var(--ink);box-shadow:none}
+.switch:disabled{cursor:default;opacity:.45}
+
+/* ── 分段选择（SegmentedChoice） ─────────────────────────── */
+.seg{
+  display:inline-flex;gap:2px;padding:2px;border-radius:9px;
+  background:var(--hover);border:1px solid var(--line);
+}
+.seg button{
+  height:24px;padding:0 12px;border-radius:7px;font-size:12.5px;color:var(--muted);
+  white-space:nowrap;transition:background .12s,color .12s;
+}
+.seg button:hover{color:var(--ink)}
+.seg button.on{background:var(--seg-on);color:var(--ink);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.12)}
+
+/* ── 下拉框（AnimatedComboBox / UnitChoice） ─────────────── */
+.combo{
+  display:inline-flex;align-items:center;gap:6px;height:30px;
+  min-width:120px;padding:0 8px 0 12px;border-radius:9px;
+  border:1px solid var(--line);background:var(--sheet);
+  font-size:13px;color:var(--ink);text-align:left;
+}
+.combo:hover{border-color:var(--line-strong);background:var(--hover)}
+.combo .combo-label{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.combo svg{flex:0 0 10px;color:var(--muted)}
+.combo-popup{
+  position:fixed;z-index:500;min-width:120px;max-height:264px;overflow-y:auto;
+  background:var(--sheet);border:1px solid var(--line);border-radius:10px;
+  box-shadow:var(--popup-shadow);padding:4px;display:none;
+}
+.combo-popup.show{display:block}
+.combo-popup .opt{
+  display:flex;align-items:center;gap:8px;height:30px;padding:0 10px;border-radius:7px;
+  font-size:13px;color:var(--ink);white-space:nowrap;
+}
+.combo-popup .opt:hover{background:var(--hover)}
+.combo-popup .opt.sel{color:var(--ink);font-weight:500}
+.combo-popup .opt .ck{margin-left:auto;font-size:12px;color:var(--accent);visibility:hidden}
+.combo-popup .opt.sel .ck{visibility:visible}
+
+/* ── 动作按钮（action_button） ───────────────────────────── */
+.abtn{
+  height:32px;padding:0 13px;border-radius:9px;font-size:13px;
+  color:var(--ink);background:var(--sheet);border:1px solid var(--line);
+}
+.abtn:hover{background:var(--hover);border-color:var(--line-strong)}
+.abtn:disabled{opacity:.45;cursor:default}
+.abtn:disabled:hover{background:var(--sheet);border-color:var(--line)}
+.abtn.danger{color:var(--danger-ink)}
+.abtn.danger:hover{background:var(--danger-soft);border-color:transparent}
+.abtn.danger:disabled:hover{background:var(--sheet);border-color:var(--line)}
+.abtn.sm{height:28px;font-size:12px;padding:0 10px}
+.qbtn{height:28px;padding:0 10px;border-radius:8px;font-size:12px;color:var(--muted);background:transparent}
+.qbtn:hover{color:var(--danger-ink)}
+.abtn.primary{
+  background:var(--checked);color:var(--checked-ink);border-color:transparent;font-weight:500;
+}
+.abtn.primary:hover{background:var(--checked);filter:brightness(1.08)}
+
+/* ── 主题卡片（ModeCardGroup） ───────────────────────────── */
+.theme-cards{display:flex;gap:10px}
+.tcard{
+  flex:1;border-radius:12px;border:1px solid var(--line);background:var(--card);
+  padding:12px 12px 11px;display:flex;flex-direction:column;gap:8px;text-align:left;
+  transition:border-color .12s,background .12s;
+}
+.tcard:hover{background:var(--hover)}
+.tcard.on{border-color:var(--checked);background:var(--sheet)}
+.tcard .swatch{
+  height:34px;border-radius:7px;border:1px solid var(--line);
+  position:relative;overflow:hidden;
+}
+.tcard[data-v="light"] .swatch{background:linear-gradient(180deg,#ffffff 0 58%,#f0f0f0 58% 100%)}
+.tcard[data-v="dark"] .swatch{background:linear-gradient(180deg,#141414 0 58%,#232325 58% 100%)}
+.tcard[data-v="system"] .swatch{
+  background:linear-gradient(105deg,#ffffff 0 49.5%,#141414 50.5% 100%);
+}
+.tcard .swatch i{
+  position:absolute;top:7px;left:8px;right:40%;height:4px;border-radius:2px;background:#d6d6d6;
+}
+.tcard[data-v="dark"] .swatch i,.tcard[data-v="system"] .swatch i.r{left:auto;right:8px;background:#3a3a3d}
+.tcard .t-title{font-size:13px;font-weight:500;color:var(--ink)}
+.tcard .t-sub{font-size:11px;color:var(--muted)}
+
+/* ── 记忆 / 规则 / 目录 行卡片 ───────────────────────────── */
+.item-card{
+  display:flex;align-items:center;gap:10px;
+  background:var(--card);border-radius:10px;padding:8px 10px 8px 12px;
+  transition:background .12s;
+}
+.item-card:hover{background:var(--hover)}
+.pill{
+  flex:0 0 auto;font-size:11px;font-weight:500;border-radius:99px;padding:2px 9px;
+  background:var(--hover);color:var(--ink-soft);
+}
+.pill.allow{background:var(--positive-soft);color:var(--positive)}
+.pill.deny{background:var(--danger-soft);color:var(--danger-ink)}
+.pill.warn{background:var(--warning-soft);color:var(--warning)}
+.pill.proto{font-weight:400;border-radius:6px;padding:1px 7px;font-size:11px}
+.item-text{flex:1;min-width:0;font-size:12px;color:var(--ink-soft);line-height:1.5;word-break:break-all}
+
+/* ── 模型提供商卡片 ──────────────────────────────────────── */
+.provider-card{
+  display:flex;align-items:center;gap:10px;height:64px;padding:0 18px;
+  background:var(--card);border-radius:14px;
+}
+.provider-card:hover{background:var(--hover)}
+.provider-card .p-name{font-size:13px;font-weight:500;color:var(--ink)}
+.provider-card .dot{width:8px;height:8px;border-radius:50%;background:var(--switch-on);flex:0 0 8px}
+.provider-card .dot.off{background:var(--faint)}
+.count-pill{
+  font-size:11px;color:var(--muted);background:var(--hover);
+  border-radius:99px;padding:2px 9px;flex:0 0 auto;
+}
+.provider-add{
+  height:52px;border-radius:14px;border:1px solid var(--line);
+  width:100%;text-align:center;font-size:13px;color:var(--muted);
+  transition:background .12s,color .12s,border-color .12s;
+}
+.provider-add:hover{background:var(--hover);color:var(--ink);border-color:var(--line-strong)}
+.hr{height:1px;background:var(--divider);margin:2px 0}
+.foot-note{font-size:12px;color:var(--muted);margin:0 4px 2px;line-height:1.6}
+
+/* ── MCP 服务行（McpServerRow） ──────────────────────────── */
+.mcp-row{padding:10px 0;cursor:pointer;flex-wrap:wrap}
+.mcp-row .row-title{cursor:pointer}
+.mcp-summary{display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0}
+.mcp-summary .line{
+  flex:1;min-width:0;font-size:12px;color:var(--muted);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.mcp-head-ctl{display:flex;align-items:center;gap:10px}
+.badge{
+  flex:0 0 auto;font-size:11px;font-weight:500;border-radius:99px;padding:3px 10px;
+  background:var(--hover);color:var(--ink-soft);white-space:nowrap;
+}
+.badge.ok{background:var(--positive-soft);color:var(--positive)}
+.badge.off{background:var(--hover);color:var(--faint)}
+.badge.warn{background:var(--warning-soft);color:var(--warning)}
+.badge.danger{background:var(--danger-soft);color:var(--danger-ink)}
+.chevron{
+  width:16px;height:16px;flex:0 0 16px;display:flex;align-items:center;justify-content:center;
+  color:var(--muted);transition:transform .15s;
+}
+.mcp-row.open .chevron{transform:rotate(90deg)}
+.mcp-detail{
+  display:none;flex:1 1 100%;background:var(--wash);border-radius:10px;
+  padding:12px 14px;
+}
+.mcp-row.open .mcp-detail{display:block}
+.mcp-meta{display:grid;grid-template-columns:64px 1fr;gap:6px 14px}
+.mcp-meta .k{font-size:12px;color:var(--muted);white-space:nowrap}
+.mcp-meta .v{font-size:12px;color:var(--ink-soft);word-break:break-all;user-select:text;line-height:1.5}
+.mcp-detail .divider{height:1px;background:var(--divider);margin:10px 0}
+.mcp-actions{display:flex;justify-content:flex-end;gap:8px}
+.mcp-probe{font-size:12px;color:var(--muted);margin-top:8px;display:none;user-select:text;line-height:1.5}
+.mcp-probe.ok{color:var(--ink-soft)}
+.mcp-probe.fail{color:var(--danger-ink)}
+.mcp-more{
+  width:100%;height:32px;margin-top:8px;border-radius:9px;font-size:12px;color:var(--muted);
+  border:1px dashed var(--line);
+}
+.mcp-more:hover{background:var(--hover);color:var(--ink)}
+
+/* ── MCP 行内添加表单（McpAddForm） ──────────────────────── */
+.mcp-add-form{
+  display:none;background:var(--wash);border-radius:12px;padding:14px;
+  flex-direction:column;gap:10px;
+}
+.mcp-add-form.show{display:flex}
+.mcp-add-form .fld{display:flex;flex-direction:column;gap:4px}
+.mcp-add-form .fld label{font-size:13px;color:var(--ink-soft)}
+.mcp-add-form input[type=text]{
+  height:34px;border-radius:9px;border:1px solid var(--line);background:var(--sheet);
+  color:var(--ink);font-size:13px;padding:0 12px;outline:none;
+}
+.mcp-add-form input[type=text]:focus{border-color:var(--line-strong)}
+.mcp-add-form textarea{
+  height:64px;border-radius:9px;border:1px solid var(--line);background:var(--sheet);
+  color:var(--ink);font-size:13px;padding:8px 12px;outline:none;resize:none;
+  font-family:'Google Sans Code','Cascadia Mono',Consolas,monospace;
+}
+.mcp-add-form textarea:focus{border-color:var(--line-strong)}
+.mcp-add-err{font-size:12px;color:var(--danger-ink);display:none}
+.mcp-add-err.show{display:block}
+.mcp-add-foot{display:flex;justify-content:flex-end}
+
+/* ── 高级设置折叠 ────────────────────────────────────────── */
+#toolsAdvanced{display:none;flex-direction:column;gap:18px;padding-top:4px}
+#toolsAdvanced.open{display:flex}
+.adv-summary{font-size:12px;color:var(--muted);margin-left:4px}
+
+/* ── 反馈页脚（preferencesFooter） ───────────────────────── */
+#footer{
+  flex:0 0 auto;border-top:1px solid var(--hairline);
+  padding:10px 24px;display:none;align-items:center;
+}
+#footer.show{display:flex}
+#feedback{font-size:12px;line-height:1.5}
+#feedback.ok{color:var(--positive)}
+#feedback.fail{color:var(--danger-ink)}
+
+/* ── 搜索空态 ────────────────────────────────────────────── */
+.empty-page{
+  position:absolute;inset:0;display:none;flex-direction:column;align-items:center;
+  justify-content:center;gap:14px;background:var(--sheet);z-index:5;
+}
+.empty-page.show{display:flex}
+.empty-page .hint{font-size:14px;color:var(--muted)}
+
+/* ── 底边渐隐（ScrollEdgeFade） ──────────────────────────── */
+.page-fade{
+  position:absolute;left:0;right:0;bottom:0;height:30px;pointer-events:none;
+  background:linear-gradient(180deg,transparent,var(--sheet));
+  opacity:0;transition:opacity .15s;
+}
+.page-fade.show{opacity:1}
+
+/* ── 弹窗（FormDialog） ──────────────────────────────────── */
+#dlgLayer{
+  position:fixed;inset:0;z-index:600;display:none;
+  align-items:center;justify-content:center;background:var(--backdrop);
+}
+#dlgLayer.show{display:flex}
+.dlg{
+  background:var(--sheet);border:1px solid var(--window-frame);border-radius:14px;
+  box-shadow:var(--panel-shadow);padding:20px 22px 18px;
+  display:flex;flex-direction:column;gap:6px;
+}
+.dlg-title{font-size:15px;font-weight:700;color:var(--ink)}
+.dlg-hint{font-size:12px;color:var(--muted);margin-bottom:8px}
+.dlg-label{font-size:12px;color:var(--muted);margin:8px 0 6px}
+.dlg input[type=text],.dlg input[type=password]{
+  height:38px;border-radius:9px;border:1px solid var(--line);background:var(--wash);
+  color:var(--ink);font-size:13px;padding:0 14px;outline:none;width:100%;
+}
+.dlg input:focus{border-color:var(--line-strong)}
+.dlg textarea{
+  height:200px;border-radius:10px;border:1px solid var(--line);background:var(--wash);
+  color:var(--ink);font-size:13px;padding:12px 14px;outline:none;width:100%;resize:none;
+  line-height:1.6;user-select:text;
+}
+.dlg textarea:focus{border-color:var(--line-strong)}
+.dlg textarea::placeholder,.dlg input::placeholder{color:var(--faint)}
+.dlg-row{display:flex;gap:12px}
+.dlg-row>div{flex:1}
+.dlg-err{font-size:12px;color:var(--danger-ink);margin-top:6px;display:none}
+.dlg-err.show{display:block}
+.dlg-footer{display:flex;align-items:center;gap:8px;margin-top:14px}
+.dlg-footer .stretch{flex:1}
+
+/* ── 滚动条 ──────────────────────────────────────────────── */
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:var(--scrollbar);border-radius:5px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:var(--muted);border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ── 窄窗形态：分类条折到顶部（NAV_COMPACT_WIDTH = 550） ── */
+#panel.compact #body{flex-direction:column}
+#panel.compact #sidebar{
+  width:auto;flex:0 0 auto;height:46px;flex-direction:row;align-items:center;
+  gap:8px;padding:6px 10px;border-right:none;border-bottom:1px solid var(--hairline);
+}
+#panel.compact #searchWrap{width:132px;flex:0 0 132px}
+#panel.compact #search{height:30px}
+#panel.compact #navlist{
+  display:flex;flex-direction:row;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;
+}
+#panel.compact .nav-header{display:none}
+#panel.compact .nav-item{flex:0 0 auto;height:32px}
+</style>
+</head>
+<body>
+<div id="desk">
+  <div id="backdrop"></div>
+  <div id="panel" class="glass">
+    <div id="panel-bg"></div>
+    <div id="titlebar">
+      <span class="tb-title" id="tbTitle"></span>
+      <button id="btnClose" title="关闭 · Esc" aria-label="关闭设置">×</button>
+    </div>
+    <div id="body">
+      <div id="sidebar">
+        <div id="searchWrap">
+          <input id="search" type="text" placeholder="查找选项" autocomplete="off">
+          <button id="searchClear" aria-label="清空搜索">×</button>
+        </div>
+        <div id="navlist"></div>
+      </div>
+      <div id="stack"></div>
+    </div>
+    <div id="footer"><span id="feedback"></span></div>
+    <div class="empty-page" id="emptyPage">
+      <div class="hint">没有匹配的选项。试试“字体”“权限”“MCP”或工具名称。</div>
+      <button class="abtn" id="clearFilter">清空筛选</button>
+    </div>
+  </div>
+  <button id="reopen"><span class="dot"></span>重新打开设置（Ctrl+,）</button>
+</div>
+<div id="dlgLayer"></div>
+
+<script>
+"use strict";
+/* ==========================================================
+   状态 —— 初值 = 本机真实数据
+   偏好：~/.codepulse/desktop.ini（theme=dark、chat_font_size=15、
+         permission_mode=bypassPermissions、enabled_tools=10 项基础工具）
+   模型：~/.codepulse/config.yaml providers / image_generation / video_generation
+   MCP ：~/.codepulse/config.yaml mcp_servers + 项目 .codepulse.yaml
+         （fetch/weather 命中 BUNDLED_SERVERS → 自带服务；指纹为真实 sha256）
+   ========================================================== */
+const S = {
+  theme:"dark",
+  capability:"balanced", queue:"immediate", sendKey:"enter",
+  notify:true, nosleep:false, shell:"auto", proxy:"",
+  font:"Resource Han Rounded CN", fontSize:15, codeSize:13, wrap:true, glass:40,
+  usage:true, thinking:true, expand:false,
+  customInst:"",
+  autoMem:true,
+  memNotes:[],                                   // 真机：暂无记忆笔记
+  perm:"bypassPermissions",                      // 真机：完全访问
+  confirmFull:true, sandbox:true,
+  rules:[
+    {effect:"allow", tool:"run", pattern:"pytest *"},
+    {effect:"allow", tool:"run", pattern:"git status"},
+    {effect:"deny",  tool:"run", pattern:"rm -rf *"},
+  ],
+  policyCount:2,
+  trustDirs:["D:/workspace/shared-libs"],
+  providers:[
+    {name:"百炼 / DeepSeek V4.1 Flash", models:["deepseek-v4.1-flash-1017"], status:"ok"},
+  ],
+  reasoning:"", compact:true,
+  caps:{git:false, web:true, browser:false, image:false, video:false, schedule:false},
+  tools:{
+    git_status:false,git_diff:false,git_log:false,git_stage:false,git_unstage:false,git_commit:false,
+    git_branches:false,git_branch:false,git_switch:false,git_remotes:false,git_remote:false,
+    git_fetch:false,git_pull:false,git_push:false,git_init:false,git_clone:false,
+    read:true,read_image:true,read_document_image:false,find:true,search:true,write:true,edit:true,
+    run:true,terminal_screenshot:false,start_preview:false,validate_file:false,review_ui:false,
+    verify_task:false,task_executions:false,continue_task:false,
+    web_search:true,web_fetch:true,get_weather:true,browser:false,browser_snapshot:false,
+    generate_image:false,generate_video:false,
+    schedule:false,schedule_list:false,
+  },
+  // 真实 MCP 服务（fingerprint = codepulse.mcp.trust.server_fingerprint 的 sha256）
+  mcp:[
+    {origin:"bundled", name:"fetch", enabled:true, trusted:true,
+     fp:"c94defa87b10306fb8c42fb28884ba079576998388724b5bf9e64d36f5e609ca",
+     type:"stdio", cmd:".venv/Scripts/python.exe -m mcp_server_fetch",
+     brief:"python.exe -m mcp_server_fetch"},
+    {origin:"bundled", name:"weather", enabled:true, trusted:true,
+     fp:"7d45773cf73d0baad207f944d75e34bc20ba9535c5d8e8b9fb9170165642e3a1",
+     type:"stdio", cmd:".venv/Scripts/python.exe mcp_servers/weather_server.py",
+     brief:"python.exe mcp_servers/weather_server.py"},
+    {origin:"user", name:"context7", enabled:true, trusted:true,
+     fp:"310db8c821749bab0da442eba41fdc336dcc9cc55d7d8c71cd8786e80ce8c684",
+     type:"stdio", cmd:"npx -y @upstash/context7-mcp@4.7.3",
+     brief:"npx -y @upstash/context7-mcp@4.7.3"},
+    {origin:"user", name:"ddg", enabled:false, trusted:true,
+     fp:"b3aa9992941dbf4b206307201a9fd94e6e700f14a5b4fbc7c56a15863cb9e1ad",
+     type:"stdio",
+     cmd:"C:\\Users\\admin\\Desktop\\CodePulse\\.venv\\Scripts\\uvx.exe --with duckduckgo-mcp-server[browser] duckduckgo-mcp-server --search-backend curl --fetch-backend auto",
+     brief:"uvx.exe --with duckduckgo-mcp-server[browser] duckduckgo-mcp-server --search-backend curl --fetch-backend auto"},
+    {origin:"user", name:"figma", enabled:true, trusted:true,
+     fp:"9cba35963a25b7fa908bce15264a8a4ba33547a208e5f38fba8d31846b8e4c99",
+     type:"stdio", cmd:"C:\\Users\\admin\\AppData\\Roaming\\npm\\figma-developer-mcp.cmd --stdio",
+     brief:"figma-developer-mcp.cmd --stdio"},
+    {origin:"user", name:"github", enabled:false, trusted:true,
+     fp:"0516c7c3b56f07fc20c2300bada03397c519094f0f9a695160be69692c7719fd",
+     type:"http", cmd:"https://api.githubcopilot.com/mcp/",
+     brief:"api.githubcopilot.com/mcp/"},
+    {origin:"user", name:"notion", enabled:true, trusted:true,
+     fp:"7537d01d47a9f71ef665a4e2eb41f13363e4384986dfbc9af1a24dbb5611ec5b",
+     type:"stdio", cmd:"npx -y @notionhq/notion-mcp-server",
+     brief:"npx -y @notionhq/notion-mcp-server"},
+    {origin:"user", name:"rea", enabled:true, trusted:true,
+     fp:"e04d0738bd714fef5b660f3cada9b2a8c3fa9d115c20d966fa303c29a6ed45f7",
+     type:"stdio", cmd:"cmd.exe /d /c npx -y rea-agents@6.5.0 mcp",
+     brief:"npx -y rea-agents@6.5.0 mcp"},
+    {origin:"user", name:"tavily", enabled:true, trusted:true,
+     fp:"ad7e8b443430e831c3c56fa431d9ff6243e3501269deb81cbd5fe261c6f2084d",
+     type:"http", cmd:"https://mcp.tavily.com/mcp/?tavilyApiKey=tvly-31SeyJ-kPWU4JhXsfNfUYxS7FvFSCaBQWExSrp08BBH3QtjZO",
+     brief:"mcp.tavily.com/mcp/?tavilyApiKey=tvly-31SeyJ-kPWU4JhXsfNfUYxS7FvFSCaBQWExSrp08BBH3QtjZO"},
+  ],
+  mcpFilter:"enabled",     // >4 条且混有停用 → 默认聚焦「已启用」
+  mcpMore:new Set(),       // 已展开「更多」的分组
+  comfyui:{image:true, video:true, url:"comfyui-pc.tail40c156.ts.net", workflow:"minimax_h3_fl2va"},
+};
+
+const CAPS_META = [
+  ["git","Git 版本管理","差异、提交、分支与远端同步",
+    ["git_status","git_diff","git_log","git_stage","git_unstage","git_commit","git_branches","git_branch","git_switch","git_remotes","git_remote","git_fetch","git_pull","git_push","git_init","git_clone"]],
+  ["web","联网搜索","搜索网页与查询天气",["web_search","web_fetch","get_weather"]],
+  ["browser","浏览器操作","打开网页与交互操作",["browser","browser_snapshot"]],
+  ["image","图片生成","使用图片模型或 ComfyUI 生成图片",["generate_image"]],
+  ["video","视频生成","使用 ComfyUI 工作流生成视频",["generate_video"]],
+  ["schedule","定时任务","创建和管理定时任务",["schedule","schedule_list"]],
+];
+const TOOL_DESC = {
+  read:"读取文本与 PDF/Word/Excel", read_image:"读取本地图片",
+  read_document_image:"按页查看渲染后的文档图像", review_ui:"用视觉模型审查网页截图",
+  validate_file:"校验文档、表格、图片与文本文件", generate_image:"生成图片",
+  generate_video:"通过 ComfyUI 生成视频", find:"查找文件", search:"搜索文件内容",
+  write:"创建与写入文件", edit:"修改部分文件内容", run:"执行命令与脚本",
+  terminal_screenshot:"终端执行命令并截图", start_preview:"启动本地静态网页预览",
+  web_search:"搜索互联网信息", web_fetch:"读取网页内容", get_weather:"查询天气与预报",
+  browser:"打开并操作网页", browser_snapshot:"读取浏览器页面状态",
+  schedule:"创建与管理定时任务", schedule_list:"查看定时任务和结果",
+  verify_task:"检查任务交付成果", task_executions:"查看任务执行记录", continue_task:"继续中断的任务",
+  git_status:"查看 Git 状态", git_diff:"查看 Git 差异", git_log:"查看提交历史",
+  git_stage:"暂存文件", git_unstage:"取消暂存", git_commit:"提交暂存更改",
+  git_branches:"列出 Git 分支", git_branch:"管理 Git 分支", git_switch:"切换 Git 分支",
+  git_remotes:"查看 Git 远端", git_remote:"管理 Git 远端", git_fetch:"获取远端更新",
+  git_pull:"快进拉取", git_push:"推送 Git 分支", git_init:"初始化 Git 仓库", git_clone:"克隆 Git 仓库",
+};
+const TOOL_GROUPS = [
+  ["Git 版本管理",["git_status","git_diff","git_log","git_stage","git_unstage","git_commit","git_branches","git_branch","git_switch","git_remotes","git_remote","git_fetch","git_pull","git_push","git_init","git_clone"]],
+  ["文件与文档",["read","read_image","read_document_image","find","search","write","edit"]],
+  ["执行与验收",["run","terminal_screenshot","start_preview","validate_file","review_ui","verify_task","task_executions","continue_task"]],
+  ["联网与浏览器",["web_search","web_fetch","get_weather","browser","browser_snapshot"]],
+  ["媒体生成",["generate_image","generate_video"]],
+  ["定时任务",["schedule","schedule_list"]],
+];
+
+const CATEGORIES = [
+  {id:"general",    nav:"通用", title:"通用",       desc:"能力档位、发送方式与运行环境"},
+  {id:"appearance", nav:"外观", title:"外观",       desc:"主题模式、字体排版、壁纸与对话展示"},
+  {id:"memory",     nav:"记忆", title:"规则与记忆", desc:"全局自定义指令与长期记忆"},
+  {id:"permissions",nav:"权限", title:"权限与安全", desc:"授权模式、放行规则与受信任目录"},
+  {id:"models",     nav:"模型", title:"模型",       desc:"配置模型、推理默认档位与媒体生成服务"},
+  {id:"tools",      nav:"工具", title:"工具",       desc:"管理内置扩展能力与工具开关"},
+  {id:"mcp",        nav:"MCP",  title:"MCP 服务",   desc:"管理自带、项目级与用户级 MCP 工具服务"},
+];
+const NAV_GROUPS = {0:"基础", 2:"智能体", 4:"扩展"};
+const FONT_CHOICES = ["Resource Han Rounded CN","Noto Sans SC","Microsoft YaHei UI","PingFang SC Medium","PingFang SC","Segoe UI"];
+const SHELL_CHOICES = [["自动检测","auto"],["Git Bash","git_bash"],["PowerShell","powershell"],["命令提示符 (CMD)","cmd"]];
+const PERM_CHOICES = [["默认","default"],["完全访问","bypassPermissions"]];
+const REASONING_CHOICES = [["跟随模型默认",""],["Low","low"],["High","high"],["Max","max"]];
+const MCP_ORIGIN_LABELS = {bundled:"自带服务", project:"项目级服务", user:"用户级服务"};
+
+/* ==========================================================
+   小工具
+   ========================================================== */
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+const CHEV = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const CHEV16 = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M4 2.5L8 6L4 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function sw(id, on, extra="", disabled=false){
+  return `<button class="switch${on?" on":""}${extra}" id="${id}" role="switch" aria-checked="${on}"${disabled?" disabled":""}></button>`;
+}
+function seg(id, opts, val, kw=""){
+  const btns = opts.map(([t,v])=>`<button data-v="${v}" class="${v===val?"on":""}">${t}</button>`).join("");
+  return `<div class="seg" id="${id}" data-kw="${esc(kw)}">${btns}</div>`;
+}
+function combo(id, opts, val, {w=120, unit="", kw=""}={}){
+  window.__COMBO = window.__COMBO || {};
+  window.__COMBO[id] = {opts, val, unit};
+  const cur = opts.find(o=>o[1]===val);
+  return `<button class="combo" id="${id}" data-kw="${esc(kw)}" style="min-width:${w}px" aria-haspopup="listbox">
+    <span class="combo-label">${esc(cur?cur[0]+unit:"")}</span>${CHEV}</button>`;
+}
+function btn(text, act, cls="", title="", disabled=false){
+  return `<button class="abtn ${cls}" data-act="${act}" ${disabled?"disabled":""} ${title?`title="${title}"`:""}>${text}</button>`;
+}
+function row({t, d="", c="", kw="", id="", hidden=false}){
+  return `<div class="row"${id?` id="${id}"`:""}${hidden?' style="display:none"':""} data-search="${esc((t+" "+d+" "+kw).toLowerCase())}">
+    <div class="row-copy"><div class="row-title">${t}</div>${d?`<div class="row-desc" data-desc>${d}</div>`:""}</div>
+    <div class="row-ctl">${c}</div></div>`;
+}
+function section(title, rowsHtml, box=true){
+  if(!box) return `<div class="sec"><div class="sec-h">${title}</div>${rowsHtml}</div>`;
+  return `<div class="sec"><div class="sec-h">${title}</div><div class="sec-card">${rowsHtml}</div></div>`;
+}
+
+/* ==========================================================
+   反馈页脚
+   ========================================================== */
+let feedbackTimer = null;
+function showFeedback(msg, ok=null){
+  const f = $("#feedback"), ft = $("#footer");
+  let isOk = ok;
+  if(isOk === null){
+    isOk = msg.startsWith("保存成功") || (!msg.startsWith("保存失败") &&
+      ["连接成功","已添加","已保存","成功","已删除","已移除"].some(w=>msg.includes(w)));
+    if(!msg.startsWith("保存") && !isOk) msg = "保存失败 · " + msg;
+  }
+  f.textContent = msg;
+  f.className = isOk ? "ok" : "fail";
+  ft.classList.add("show");
+  clearTimeout(feedbackTimer);
+  feedbackTimer = setTimeout(()=>ft.classList.remove("show"), 8000);
+}
+
+/* ==========================================================
+   页面构建
+   ========================================================== */
+function pageShell(cat, introActions="", inner=""){
+  return `<div class="page" data-cat="${cat.id}">
+    <div class="page-canvas">
+      <div class="page-intro">
+        <div class="page-copy">
+          <div class="page-title">${cat.title}</div>
+          <div class="page-desc">${cat.desc}</div>
+        </div>
+        <div class="page-actions">${introActions}</div>
+      </div>
+      ${inner}
+    </div>
+    <div class="page-fade"></div>
+  </div>`;
+}
+
+function buildGeneral(){
+  let h = "";
+  h += section("对话与发送",
+    row({t:"默认能力模式", d:"控制回答详略与篇幅预算（所有模型适用）",
+      c:combo("capCombo",[["快速","fast"],["均匀","balanced"],["极致","thorough"]],S.capability,{w:164,kw:"能力 性能 快速 均匀 极致 fast balanced thorough"}),
+      kw:"能力 性能 快速 均匀 极致"})
+    + row({t:"后续消息", d:"忙碌时立即引导或排队发送",
+      c:seg("queueSeg",[["立即发送","immediate"],["排队发送","queue"]],S.queue,"队列 排队 发送"),
+      kw:"队列 排队 发送"})
+    + row({t:"发送快捷键", d:"选择输入框发送按键",
+      c:seg("sendSeg",[["Enter","enter"],["Ctrl+Enter","ctrl_enter"]],S.sendKey,"回车 换行 shortcut enter ctrl 发送"),
+      kw:"回车 换行 快捷键 发送"})
+  );
+  h += section("运行与环境",
+    row({t:"后台完成提醒", d:"后台完成回复后任务栏闪烁提醒", c:sw("swNotify",S.notify), kw:"通知 提醒 完成"})
+    + row({t:"长任务防休眠", d:"任务运行期间阻止电脑自动睡眠", c:sw("swNoSleep",S.nosleep), kw:"休眠 唤醒 睡眠 sleep"})
+    + row({t:"默认终端 Shell", d:"内置终端默认启动的 Shell",
+      c:combo("shellCombo",SHELL_CHOICES,S.shell,{w:150,kw:"终端 shell bash cmd powershell 命令行"}),
+      kw:"终端 shell bash cmd powershell"})
+    + row({t:"网络代理", d:S.proxy?`当前代理：${esc(S.proxy)}`:"跟随系统环境变量",
+      c:btn(S.proxy?"修改":"配置","proxyConfig"), id:"proxyRow", kw:"代理 proxy http socks 网络"})
+    + row({t:"恢复默认偏好", d:"重置通用、外观与终端偏好",
+      c:btn("恢复默认","resetPrefs","danger"), kw:"重置 恢复默认 reset"})
+  );
+  return pageShell(CATEGORIES[0],"",h);
+}
+
+function buildAppearance(){
+  let h = "";
+  const cards = [
+    ["light","浅色","清透明亮工作区"],
+    ["dark","深色","静谧沉浸深邃区"],
+    ["system","跟随系统","随系统深浅色切换"],
+  ].map(([v,t,sub])=>`<button class="tcard${S.theme===v?" on":""}" data-v="${v}" data-kw="主题 外观 ${t} light dark system">
+      <span class="swatch"><i></i><i class="r"></i></span>
+      <span class="t-title">${t}</span><span class="t-sub">${sub}</span></button>`).join("");
+  h += section("主题外观", `<div class="theme-cards">${cards}</div>`, false);
+  h += section("字体与排版",
+    row({t:"正文字体", d:"对话消息与输入框使用的文字字体",
+      c:combo("fontCombo",FONT_CHOICES.map(f=>[f,f]),S.font,{w:180,kw:"字体 font family"}), kw:"字体 font"})
+    + row({t:"字号大小", d:"统一调整界面与正文字号",
+      c:combo("sizeCombo",Array.from({length:6},(_,i)=>[String(13+i),13+i]),S.fontSize,{w:96,unit:" px",kw:"字体 font size 字号"}), kw:"字号 字体"})
+    + row({t:"代码与终端字号", d:"右侧代码、对比与终端字体大小",
+      c:combo("codeSizeCombo",Array.from({length:8},(_,i)=>[String(11+i),11+i]),S.codeSize,{w:96,unit:" px",kw:"代码 终端 字号 等宽"}), kw:"代码 终端 字号"})
+    + row({t:"代码视图自动换行", d:"关闭后长代码行支持横向滚动", c:sw("swWrap",S.wrap), kw:"代码 换行 word wrap 横向滚动"})
+  );
+  h += section("壁纸与质感",
+    row({t:"面板玻璃不透明度", d:"调整主界面面板的半透明遮罩浓度",
+      c:combo("glassCombo",Array.from({length:13},(_,i)=>[String(20+i*5),20+i*5]),S.glass,{w:96,unit:" %",kw:"透明 玻璃 毛玻璃 opacity"}), kw:"玻璃 透明 壁纸"})
+    + row({t:"透明主题与动效", d:"为窗口叠加动态壁纸与玻璃质感特效",
+      c:btn("配置","themePluginConfig"), kw:"透明主题 动态壁纸 启动动画 插件"})
+  );
+  h += section("对话展示",
+    row({t:"Token 用量", d:"每轮展示 Token 用量", c:sw("swUsage",S.usage), kw:"token 消耗 用量"})
+    + row({t:"推理过程", d:"展示模型思考内容", c:sw("swThinking",S.thinking), kw:"thinking 思考"})
+    + row({t:"默认展开过程", d:"默认展开思考与工具记录", c:sw("swExpand",S.expand), kw:"过程 折叠 展开"})
+  );
+  return pageShell(CATEGORIES[1],"",h);
+}
+
+function buildMemory(){
+  let h = "";
+  const instText = S.customInst.trim();
+  const preview = instText
+    ? (()=>{ const lines=instText.split("\n").map(s=>s.trim()).filter(Boolean);
+        let first=(lines[0]||"").replace(/^#-•\s*/,"").trim()||lines[0]||"";
+        if(first.length>34) first=first.slice(0,33)+"…";
+        return `已生效（${lines.length} 行）：${esc(first)}`; })()
+    : "所有项目通用的回答约束";
+  h += section("全局指令",
+    row({t:"全局自定义指令", d:preview, c:btn(instText?"编辑":"添加","editCustomInst"), id:"instRow",
+      kw:"全局 自定义指令 提示词 system prompt"})
+  );
+  const pN = S.memNotes.filter(n=>n.scope==="project").length;
+  const uN = S.memNotes.length - pN;
+  const items = S.memNotes.slice(0,8).map((n,i)=>
+    `<div class="item-card"><span class="pill">${n.scope==="project"?"项目":"全局"}</span>
+     <span class="item-text">${esc(n.title)}${n.desc?" — "+esc(n.desc):""}</span>
+     <button class="qbtn" data-act="memDel" data-i="${i}">删除</button></div>`).join("");
+  h += section("长期记忆",
+    row({t:"自动提取长期记忆", d:"自动从对话沉淀偏好与经验", c:sw("swAutoMem",S.autoMem), kw:"记忆 memory 自动提取"})
+    + row({t:"已存记忆", d:(pN||uN)?`项目 ${pN} 条 · 全局 ${uN} 条`:"暂无记忆笔记",
+      c:btn("清空项目","memClear","danger","",!pN), id:"memRow", kw:"记忆 清空 删除 存储"})
+    + (S.memNotes.length?`<div style="display:flex;flex-direction:column;gap:6px;padding-bottom:8px">${items}</div>`:"")
+  );
+  return pageShell(CATEGORIES[2],"",h);
+}
+
+function buildPermissions(){
+  let h = "";
+  h += section("执行授权",
+    row({t:"默认权限", d:"文件修改与命令授权方式",
+      c:combo("permCombo",PERM_CHOICES,S.perm,{w:164,kw:"操作授权 权限 安全 完全访问"}), kw:"权限 授权 安全"})
+    + row({t:"切换完全访问时确认", d:"开启「完全访问」前弹窗确认", c:sw("swConfirmFull",S.confirmFull), kw:"安全 确认 完全访问"})
+    + row({t:"系统命令沙箱", d:"隔离命令权限与系统资源范围", c:sw("swSandbox",S.sandbox), kw:"沙箱 sandbox 隔离"})
+  );
+  const ruleCards = S.rules.slice(0,20).map((r,i)=>
+    `<div class="item-card"><span class="pill ${r.effect==="allow"?"allow":"deny"}">${r.effect==="allow"?"ALLOW":"DENY"}</span>
+     <span class="item-text">${esc(r.tool)}：${esc(r.pattern)}</span>
+     <button class="qbtn" data-act="ruleDel" data-i="${i}">删除</button></div>`).join("");
+  h += section("命令与工具放行规则",
+    row({t:"命令放行与拦截规则", d:S.rules.length?`已配置 ${S.rules.length} 条个人放行与拦截规则`:"按命令模式自动允许或拦截",
+      c:btn("添加","ruleAdd"), id:"ruleRow", kw:"允许 拦截 白名单 黑名单 allow deny 放行 规则"})
+    + (S.rules.length?`<div style="display:flex;flex-direction:column;gap:6px;padding-bottom:8px">${ruleCards}</div>`:"")
+  );
+  const dirCards = S.trustDirs.slice(0,12).map((d,i)=>
+    `<div class="item-card"><span class="item-text">${esc(d)}</span>
+     <button class="qbtn" data-act="dirDel" data-i="${i}">移除</button></div>`).join("");
+  h += section("目录与项目信任",
+    row({t:"项目权限配置", d:`已加载 ${S.policyCount} 份扩权规则`, c:btn("查看配置","policyReview"), kw:"权限 配置 规则 信任"})
+    + row({t:"受信任附加目录", d:S.trustDirs.length?`已授权 ${S.trustDirs.length} 个项目外目录`:"暂无项目外授权目录",
+      c:btn("添加","dirAdd"), id:"dirRow", kw:"目录 白名单 附加目录 受信任"})
+    + (S.trustDirs.length?`<div style="display:flex;flex-direction:column;gap:6px;padding-bottom:8px">${dirCards}</div>`:"")
+  );
+  return pageShell(CATEGORIES[3],"",h);
+}
+
+function buildModels(){
+  let h = "";
+  const cards = S.providers.map((p,i)=>`
+    <div class="provider-card">
+      <span class="dot ${p.status==="ok"?"":"off"}"></span>
+      <span class="p-name">${esc(p.name)}</span>
+      <span class="count-pill">${p.models.length} 个模型</span>
+      <button class="qbtn" data-act="providerEdit" data-i="${i}" style="color:var(--ink-soft)">编辑</button>
+      <button class="qbtn" data-act="providerDel" data-i="${i}">删除</button>
+    </div>`).join("");
+  h += `<div class="sec"><div class="sec-h">模型服务</div>
+    <div style="display:flex;flex-direction:column;gap:14px">
+      ${S.providers.length?cards:`<div class="foot-note">尚未配置模型提供商，点击下方「添加模型提供商」开始接入。</div>`}
+      <button class="provider-add" data-act="providerAdd">＋ 添加模型提供商</button>
+    </div></div>`;
+  h += `<div class="hr"></div>`;
+  h += section("多模态生成引擎",
+    row({t:"图片生成", d:S.comfyui.image?`已接入 ComfyUI · ${S.comfyui.url}`:"使用模型服务商内置生图",
+      c:btn("配置","mediaImage"), kw:"生图 image comfyui"})
+    + row({t:"视频生成", d:S.comfyui.video?`已接入 ComfyUI 工作流 · ${S.comfyui.workflow}`:"尚未配置 ComfyUI 工作流",
+      c:btn("配置","mediaVideo"), kw:"视频 video comfyui 工作流"})
+  );
+  h += section("推理与上下文配置",
+    row({t:"默认推理强度", d:"仅推理模型适用，控制内部思考深度",
+      c:combo("reasonCombo",REASONING_CHOICES,S.reasoning,{w:164,kw:"推理 思考 reasoning effort"}), kw:"推理 思考 强度"})
+    + row({t:"长对话自动压缩上下文", d:"接近上下文上限时自动归纳摘要", c:sw("swCompact",S.compact), kw:"上下文 压缩 摘要 compact"})
+  );
+  return pageShell(CATEGORIES[4],"",h);
+}
+
+function buildTools(){
+  let h = "";
+  const capRows = CAPS_META.map(([key,title,desc])=>
+    row({t:title, d:desc, c:sw("cap_"+key, capState(key)==="on", capState(key)==="partial"?" partial":""), id:"capRow_"+key,
+      kw:title+" "+desc})
+  ).join("");
+  h += section("扩展能力", capRows
+    + `<div class="foot-note" style="padding:2px 0 8px">基础文件工具由 Agent 按需调用并遵循当前权限。</div>`);
+  const groups = TOOL_GROUPS.map(([title,names])=>{
+    const rowsHtml = names.map(n=>
+      row({t:TOOL_DESC[n]||n, d:"", c:sw("tool_"+n,!!S.tools[n]), kw:"高级设置 内置工具 "+n+" "+(TOOL_DESC[n]||"")})
+    ).join("");
+    return `<div class="sec"><div class="sec-h">${title}</div><div class="sec-card">${rowsHtml}</div></div>`;
+  }).join("");
+  h += section("高级设置",
+    row({t:"内置工具", d:"逐项管理内置工具开关或恢复默认配置",
+      c:`<span style="display:inline-flex;gap:8px">${btn("恢复默认","toolsReset")}${btn("展开","toolsAdvanced","","展开内置工具列表")}</span>`,
+      kw:"内置工具 高级 恢复默认"})
+  );
+  h += `<div id="toolsAdvanced"><div class="adv-summary" id="toolsSummary"></div>${groups}</div>`;
+  return pageShell(CATEGORIES[5],"",h);
+}
+
+function capState(key){
+  const meta = CAPS_META.find(m=>m[0]===key);
+  const vals = meta[3].map(n=>!!S.tools[n]);
+  if(vals.every(Boolean)) return "on";
+  if(vals.some(Boolean)) return "partial";
+  return "off";
+}
+
+/* ── MCP 服务页（对齐 desktop_mcp_settings.py 当前实现） ── */
+function mcpRowVisible(m){
+  if(S.mcpFilter==="enabled") return !!m.enabled;
+  if(S.mcpFilter==="disabled") return !m.enabled;
+  return true;
+}
+function mcpGroupVisible(origin){
+  const members = S.mcp.filter(m=>m.origin===origin);
+  if(!members.length) return false;
+  if(S.mcpFilter==="enabled") return members.some(m=>m.enabled);
+  if(S.mcpFilter==="disabled") return members.some(m=>!m.enabled);
+  return true;
+}
+function mcpBadgeHtml(m){
+  if(!m.enabled) return `<span class="badge off">已停用</span>`;
+  if(m.probe) return m.probe.ok ? `<span class="badge ok">已连接</span>` : `<span class="badge danger">连接失败</span>`;
+  return m.origin==="bundled" ? `<span class="badge ok">应用自带</span>` : `<span class="badge ok">全局可用</span>`;
+}
+function mcpRowHtml(m){
+  const idx = S.mcp.indexOf(m);
+  const originSummary = m.origin==="user" ? "用户级服务 · 对所有项目生效"
+    : m.origin==="bundled" ? "自带服务 · 随应用更新自动维护"
+    : "项目级服务 · 仅当前项目生效";
+  const epKey = m.type==="http" ? "远程地址" : "启动命令";
+  const trustState = m.trusted ? "已确认" : (m.origin==="user"||m.origin==="bundled" ? "无需确认" : "未确认");
+  const shownFp = m.fp ? m.fp.slice(0,8)+"…" : "—";
+  const members = S.mcp.filter(x=>x.origin===m.origin).sort((a,b)=>a.name<b.name?-1:1);
+  const collapsed = members.length>4 && !S.mcpMore.has(m.origin);
+  const pos = members.indexOf(m);
+  const hiddenByMore = collapsed && pos >= 4;
+  return `<div class="row mcp-row" data-mcp="${idx}" data-search="${esc(("mcp 服务 工具服务 "+m.name+" "+(m.brief||"")+" "+MCP_ORIGIN_LABELS[m.origin]).toLowerCase())}" style="display:${(mcpRowVisible(m)&&!hiddenByMore)?"":"none"}">
+    <div class="row-copy">
+      <div class="row-title">${esc(m.name)}</div>
+      <div class="mcp-summary"><span class="pill proto">${m.type.toUpperCase()}</span><span class="line" title="${esc(m.cmd)}">${esc(m.brief||m.cmd)}</span></div>
+    </div>
+    <div class="row-ctl mcp-head-ctl">
+      ${mcpBadgeHtml(m)}
+      ${sw("mcpSw_"+idx, m.enabled)}
+      <span class="chevron">${CHEV16}</span>
+    </div>
+    <div class="mcp-detail">
+      <div class="mcp-meta">
+        <span class="k">来源</span><span class="v">${originSummary}</span>
+        <span class="k">${epKey}</span><span class="v">${esc(m.cmd)}</span>
+        <span class="k">信任指纹</span><span class="v" title="${esc(m.fp||"")}">${shownFp} · ${trustState}</span>
+      </div>
+      <div class="divider"></div>
+      <div class="mcp-actions">
+        ${m.enabled?btn("测试连接","mcpTest","sm"):""}
+        ${btn(m.enabled?"停用":"启用","mcpToggle","sm")}
+        <button class="abtn sm danger" data-act="mcpRemove">移除</button>
+      </div>
+      <div class="mcp-probe" data-probe></div>
+    </div>
+  </div>`;
+}
+function buildMcp(){
+  const total = S.mcp.length;
+  const en = S.mcp.filter(m=>m.enabled).length;
+  let h = "";
+  h += section("服务管理", `
+    <div style="display:flex;align-items:center;gap:8px;padding:6px 0 8px">
+      <div class="seg" id="mcpTabs" style="padding:3px;gap:2px">
+        ${[["all",`全部 ${total}`],["enabled",`已启用 ${en}`],["disabled",`已停用 ${total-en}`]].map(([mode,label])=>
+          `<button data-mcpfilter="${mode}" class="${S.mcpFilter===mode?"on":""}">${label}</button>`).join("")}
+      </div>
+      <span style="flex:1"></span>
+      ${btn("全部测试","mcpTestAll","", "", en===0)}
+      ${btn("添加服务","mcpAddToggle")}
+    </div>
+    <div class="mcp-add-form" id="mcpAddForm">
+      <div class="fld"><label>服务名称</label><input type="text" id="mcpAddName" placeholder="名称（字母、数字、下划线或短横线）"></div>
+      <div class="fld"><label>连接方式</label>${combo("mcpAddKind",[["stdio（本地命令）","stdio"],["http（远程地址）","http"]],"stdio",{w:180})}</div>
+      <div class="fld"><label id="mcpAddEpLabel">启动命令</label><input type="text" id="mcpAddEndpoint" placeholder="启动命令，如：npx -y some-mcp-server"></div>
+      <div class="fld"><label id="mcpAddKvLabel">环境变量（可选）</label><textarea id="mcpAddKv" placeholder="环境变量（每行 KEY=VALUE，可留空）"></textarea></div>
+      <div class="mcp-add-err" id="mcpAddErr"></div>
+      <div class="mcp-add-foot">${btn("保存并启用","mcpAddSave","primary")}</div>
+    </div>`);
+  for(const [origin,label] of [["bundled","自带服务"],["project","项目级服务"],["user","用户级服务"]]){
+    const members = S.mcp.filter(m=>m.origin===origin).sort((a,b)=>a.name<b.name?-1:1);
+    if(!members.length) continue;
+    const collapsed = members.length>4 && !S.mcpMore.has(origin);
+    const visibleCount = collapsed ? 4 : members.length;
+    h += `<div class="sec mcp-group" data-origin="${origin}" style="display:${mcpGroupVisible(origin)?"":"none"}">
+      <div class="sec-h">MCP 服务 · ${label}（${members.length}）</div>
+      <div class="sec-card">${members.map(m=>mcpRowHtml(m)).join("")}
+        ${members.length>4?`<button class="mcp-more" data-mcpmore="${origin}">${collapsed?"展开更多":"收起"}</button>`:""}
+      </div></div>`;
+  }
+  return pageShell(CATEGORIES[6],"",h);
+}
+function refreshMcpCounts(){
+  const total = S.mcp.length, en = S.mcp.filter(m=>m.enabled).length;
+  const tabs = $("#mcpTabs");
+  if(!tabs) return;
+  const labels = {all:`全部 ${total}`, enabled:`已启用 ${en}`, disabled:`已停用 ${total-en}`};
+  tabs.querySelectorAll("[data-mcpfilter]").forEach(b=>{
+    b.textContent = labels[b.dataset.mcpfilter];
+    b.classList.toggle("on", S.mcpFilter===b.dataset.mcpfilter);
+  });
+}
+
+/* ==========================================================
+   渲染
+   ========================================================== */
+let currentCat = 0;
+function render(){
+  const stack = $("#stack");
+  stack.innerHTML =
+    buildGeneral()+buildAppearance()+buildMemory()+buildPermissions()+
+    buildModels()+buildTools()+buildMcp();
+  syncNav();
+  showCategory(currentCat, true);
+  updateToolsSummary();
+  window.__COMBO = window.__COMBO || {};
+}
+function syncNav(){
+  const nav = $("#navlist");
+  nav.innerHTML = CATEGORIES.map((c,i)=>
+    (NAV_GROUPS[i]?`<div class="nav-header${i===0?" first":""}">${NAV_GROUPS[i]}</div>`:"")+
+    `<div class="nav-item" data-i="${i}">${c.nav}</div>`).join("");
+}
+function showCategory(i, keepScroll=false){
+  currentCat = i;
+  document.querySelectorAll(".nav-item").forEach(n=>n.classList.toggle("on", +n.dataset.i===i));
+  document.querySelectorAll(".page").forEach(p=>p.classList.toggle("on", p.dataset.cat===CATEGORIES[i].id));
+  const page = document.querySelector(`.page[data-cat="${CATEGORIES[i].id}"]`);
+  if(page && !keepScroll) page.scrollTop = 0;
+  syncFade(page);
+  closeComboPopup();
+}
+function syncFade(page){
+  if(!page) return;
+  const fade = page.querySelector(".page-fade");
+  if(fade) fade.classList.toggle("show", page.scrollHeight > page.clientHeight + 2 && page.scrollTop + page.clientHeight < page.scrollHeight - 2);
+}
+document.addEventListener("scroll", e=>{
+  const page = e.target.closest?.(".page");
+  if(page) syncFade(page);
+}, true);
+
+/* ==========================================================
+   组合框下拉
+   ========================================================== */
+let popupEl = null, popupFor = null;
+function closeComboPopup(){
+  if(popupEl){ popupEl.remove(); popupEl = null; popupFor = null; }
+}
+document.addEventListener("click", e=>{
+  const comboBtn = e.target.closest(".combo");
+  if(comboBtn){ openComboPopup(comboBtn); e.stopPropagation(); return; }
+  if(popupEl && !popupEl.contains(e.target)) closeComboPopup();
+});
+function openComboPopup(btnEl){
+  if(popupFor === btnEl.id){ closeComboPopup(); return; }
+  closeComboPopup();
+  const reg = window.__COMBO[btnEl.id];
+  if(!reg) return;
+  popupEl = document.createElement("div");
+  popupEl.className = "combo-popup";
+  popupEl.innerHTML = reg.opts.map(([t,v])=>
+    `<div class="opt${v===reg.val?" sel":""}" data-v="${v}">${esc(t)}<span class="ck">✓</span></div>`).join("");
+  document.body.appendChild(popupEl);
+  const r = btnEl.getBoundingClientRect();
+  popupEl.style.left = Math.min(r.left, innerWidth - popupEl.offsetWidth - 8) + "px";
+  popupEl.style.top = Math.min(r.bottom + 6, innerHeight - popupEl.offsetHeight - 8) + "px";
+  popupFor = btnEl.id;
+  popupEl.addEventListener("click", e=>{
+    const opt = e.target.closest(".opt");
+    if(!opt) return;
+    reg.val = opt.dataset.v;
+    reg.val = isNaN(+reg.val) ? reg.val : +reg.val;
+    btnEl.querySelector(".combo-label").textContent = reg.opts.find(o=>o[1]===reg.val)[0] + reg.unit;
+    onComboChange(btnEl.id, reg.val);
+    closeComboPopup();
+    e.stopPropagation();
+  });
+}
+function onComboChange(id, val){
+  switch(id){
+    case "capCombo": S.capability=val; break;
+    case "shellCombo": S.shell=val; break;
+    case "fontCombo": S.font=val; applyFont(); break;
+    case "sizeCombo": S.fontSize=val; break;
+    case "codeSizeCombo": S.codeSize=val; break;
+    case "glassCombo": S.glass=val; applyGlass(); break;
+    case "permCombo": S.perm=val; break;
+    case "reasonCombo": S.reasoning=val; break;
+    case "mcpAddKind": syncMcpAddKind(val); break;
+    case "igPreset": break;
+    case "cvFlow": break;
+  }
+  persist();
+}
+function persist(){ /* 即改即存：控件一变就地落盘 */ }
+function applyFont(){
+  const map = {"Resource Han Rounded CN":null,"Noto Sans SC":"'Noto Sans SC'","Microsoft YaHei UI":"'Microsoft YaHei UI'","PingFang SC Medium":"'PingFang SC'","PingFang SC":"'PingFang SC'","Segoe UI":"'Segoe UI'"};
+  const f = map[S.font];
+  if(f) document.documentElement.style.setProperty("--font-ui", `${f},${getComputedStyle(document.documentElement).getPropertyValue("--font-ui")}`);
+  else document.documentElement.style.removeProperty("--font-ui");
+}
+function applyGlass(){
+  const p = $("#panel-bg");
+  p.style.opacity = String(Math.min(1, 0.55 + (S.glass/100)*0.45));
+}
+function syncMcpAddKind(val){
+  const http = val==="http";
+  const ep = $("#mcpAddEpLabel"), kv = $("#mcpAddKvLabel"), input = $("#mcpAddEndpoint"), ta = $("#mcpAddKv");
+  if(!ep) return;
+  ep.textContent = http ? "远程地址" : "启动命令";
+  input.placeholder = http ? "远程地址，如：https://example.com/mcp" : "启动命令，如：npx -y some-mcp-server";
+  kv.textContent = http ? "请求头（可选）" : "环境变量（可选）";
+  ta.placeholder = http ? "请求头（每行 KEY=VALUE，可留空）" : "环境变量（每行 KEY=VALUE，可留空）";
+}
+
+/* ==========================================================
+   开关 / 分段 / 主题卡 / 高级设置
+   ========================================================== */
+document.addEventListener("click", e=>{
+  const swEl = e.target.closest(".switch");
+  if(swEl){
+    e.stopPropagation();
+    const id = swEl.id;
+    if(id.startsWith("cap_")){ toggleCap(id.slice(4)); return; }
+    if(id.startsWith("tool_")){
+      const name = id.slice(5);
+      S.tools[name] = !S.tools[name];
+      setSwitch(swEl, S.tools[name]);
+      refreshCapSwitches(); updateToolsSummary();
+      persist(); return;
+    }
+    if(id.startsWith("mcpSw_")){
+      const m = S.mcp[+id.slice(6)];
+      m.enabled = !m.enabled;
+      m.probe = null;
+      const rowEl = swEl.closest(".mcp-row");
+      if(rowEl) rowEl.style.display = mcpRowVisible(m)?"":"none";
+      refreshMcpRowChrome(m); refreshMcpCounts(); syncMcpGroupVisibility();
+      persist(); return;
+    }
+    const map = {
+      swNotify:"notify", swNoSleep:"nosleep", swWrap:"wrap", swUsage:"usage",
+      swThinking:"thinking", swExpand:"expand", swAutoMem:"autoMem",
+      swConfirmFull:"confirmFull", swSandbox:"sandbox", swCompact:"compact",
+    };
+    if(map[id]){ S[map[id]] = !S[map[id]]; setSwitch(swEl, S[map[id]]); persist(); }
+    return;
+  }
+  const segBtn = e.target.closest(".seg button");
+  if(segBtn && !segBtn.closest("#mcpTabs")){
+    const segEl = segBtn.closest(".seg");
+    segEl.querySelectorAll("button").forEach(b=>b.classList.toggle("on", b===segBtn));
+    if(segEl.id==="queueSeg") S.queue = segBtn.dataset.v;
+    if(segEl.id==="sendSeg") S.sendKey = segBtn.dataset.v;
+    persist();
+    return;
+  }
+  const tab = e.target.closest("[data-mcpfilter]");
+  if(tab){
+    S.mcpFilter = tab.dataset.mcpfilter;
+    document.querySelectorAll("[data-mcpfilter]").forEach(b=>b.classList.toggle("on", b===tab));
+    syncMcpRowsVisibility(); syncMcpGroupVisibility();
+    return;
+  }
+  const moreBtn = e.target.closest("[data-mcpmore]");
+  if(moreBtn){
+    const origin = moreBtn.dataset.mcpmore;
+    if(S.mcpMore.has(origin)) S.mcpMore.delete(origin); else S.mcpMore.add(origin);
+    render();
+    return;
+  }
+  const mcpRow = e.target.closest(".mcp-row");
+  if(mcpRow && !e.target.closest(".switch") && !e.target.closest("button") && !e.target.closest(".mcp-detail")){
+    mcpRow.classList.toggle("open");
+    return;
+  }
+  const tcard = e.target.closest(".tcard");
+  if(tcard){
+    S.theme = tcard.dataset.v;
+    document.querySelectorAll(".tcard").forEach(c=>c.classList.toggle("on", c===tcard));
+    applyTheme();
+    showFeedback("保存成功 · 主题已切换", true);
+    persist();
+    return;
+  }
+});
+function setSwitch(el, on){
+  el.classList.toggle("on", !!on);
+  el.setAttribute("aria-checked", String(!!on));
+}
+function toggleCap(key){
+  const meta = CAPS_META.find(m=>m[0]===key);
+  const st = capState(key);
+  const next = st === "off";   // 中间态/选中 → 关闭；未选 → 全开
+  meta[3].forEach(n=>S.tools[n]=next);
+  render();
+}
+function refreshCapSwitches(){
+  CAPS_META.forEach(([key])=>{
+    const el = document.getElementById("cap_"+key);
+    if(!el) return;
+    const st = capState(key);
+    el.classList.remove("partial");
+    setSwitch(el, st==="on");
+    if(st==="partial") el.classList.add("partial");
+  });
+}
+function updateToolsSummary(){
+  const box = $("#toolsSummary");
+  if(!box) return;
+  const on = Object.values(S.tools).filter(Boolean).length, total = Object.keys(S.tools).length;
+  box.textContent = `已启用 ${on} / ${total} 个内置工具`;
+}
+document.addEventListener("click", e=>{
+  if(e.target.closest('[data-act="toolsAdvanced"]')){
+    const box = $("#toolsAdvanced");
+    const open = box.classList.toggle("open");
+    e.target.closest('[data-act="toolsAdvanced"]').textContent = open ? "收起" : "展开";
+  }
+  if(e.target.closest('[data-act="toolsReset"]')){
+    const defaults = new Set(["read","read_image","review_ui","read_document_image","validate_file","generate_image","generate_video","write","edit","run","find","search","web_search","web_fetch","get_weather","browser","browser_snapshot","schedule","schedule_list","verify_task","task_executions","continue_task","terminal_screenshot","git_status","git_diff","git_log","git_stage","git_unstage","git_commit","git_branches","git_branch","git_switch","git_remotes","git_remote","git_fetch","git_pull","git_push","git_init","git_clone"]);
+    Object.keys(S.tools).forEach(n=>S.tools[n]=defaults.has(n));
+    render();
+    showFeedback("保存成功 · 内置工具已恢复默认配置", true);
+  }
+});
+
+/* ==========================================================
+   MCP 行为
+   ========================================================== */
+function refreshMcpRowChrome(m){
+  const rowEl = document.querySelector(`.mcp-row[data-mcp="${S.mcp.indexOf(m)}"]`);
+  if(!rowEl) return;
+  const ctl = rowEl.querySelector(".mcp-head-ctl");
+  const old = ctl.querySelector(".badge");
+  if(old) old.outerHTML = mcpBadgeHtml(m);
+  const swEl = rowEl.querySelector(".switch");
+  setSwitch(swEl, m.enabled);
+  const actBtn = rowEl.querySelector('[data-act="mcpToggle"]');
+  if(actBtn) actBtn.textContent = m.enabled?"停用":"启用";
+  const testBtn = rowEl.querySelector('[data-act="mcpTest"]');
+  if(testBtn) testBtn.style.display = m.enabled?"":"none";
+}
+function syncMcpRowsVisibility(){
+  document.querySelectorAll(".mcp-row").forEach(r=>{
+    const m = S.mcp[+r.dataset.mcp];
+    r.style.display = mcpRowVisible(m)?"":"none";
+  });
+}
+function syncMcpGroupVisibility(){
+  document.querySelectorAll(".mcp-group").forEach(g=>{
+    g.style.display = mcpGroupVisible(g.dataset.origin)?"":"none";
+  });
+  document.querySelectorAll("[data-mcpmore]").forEach(b=>{
+    const origin = b.dataset.mcpmore;
+    b.textContent = S.mcpMore.has(origin)?"收起":"展开更多";
+  });
+}
+function mcpAddToggle(){
+  const form = $("#mcpAddForm"), btnEl = document.querySelector('[data-act="mcpAddToggle"]');
+  const show = form.classList.toggle("show");
+  btnEl.textContent = show?"收起":"添加服务";
+  if(show) $("#mcpAddName").focus();
+}
+function mcpAddSave(){
+  const name = $("#mcpAddName").value.trim();
+  const err = $("#mcpAddErr");
+  const kind = window.__COMBO["mcpAddKind"]?.val || "stdio";
+  const endpoint = $("#mcpAddEndpoint").value.trim();
+  const fail = msg=>{ err.textContent = msg; err.classList.add("show"); };
+  if(!name) return fail("请先填写服务名称");
+  if(S.mcp.some(m=>m.name===name)) return fail(`${name} 已在配置中；如需更换请先在对应条目里移除。`);
+  if(!endpoint) return fail(kind==="http"?"请填写远程地址":"请填写启动命令");
+  err.classList.remove("show");
+  const brief = kind==="http"
+    ? endpoint.split("://")[1] || endpoint
+    : endpoint.split(/\s+/).map(p=>p.split(/[\\/]/).pop()).slice(0,4).join(" ");
+  S.mcp.push({origin:"user", name, enabled:true, trusted:true,
+    fp:"", type:kind, cmd:endpoint, brief});
+  render();
+  showFeedback("保存成功 · 已添加到全局配置，所有项目下一条消息生效", true);
+}
+
+/* ==========================================================
+   动作按钮
+   ========================================================== */
+const ACT = {
+  proxyConfig(){
+    openDialog({
+      title:"网络代理", hint:"留空则跟随系统环境变量", width:400,
+      body:`<div class="dlg-label">代理地址</div>
+        <input type="text" id="proxyInput" placeholder="http://127.0.0.1:7890" value="${esc(S.proxy)}">`,
+      footer:[
+        {label:"清空", cls:"danger", onClick(){ $("#proxyInput").value=""; }},
+        {stretch:true},
+        {label:"取消", cls:"ghost", close:true},
+        {label:"保存", cls:"primary", onClick(d){
+          S.proxy = $("#proxyInput").value.trim().slice(0,512);
+          const r = $("#proxyRow");
+          if(r){
+            r.querySelector("[data-desc]").textContent = S.proxy?`当前代理：${S.proxy}`:"跟随系统环境变量";
+            r.querySelector("[data-act=proxyConfig]").textContent = S.proxy?"修改":"配置";
+          }
+          showFeedback(S.proxy?"保存成功 · 已启用自定义网络代理":"保存成功 · 已恢复系统环境变量代理", true);
+          d.close();
+        }},
+      ],
+    });
+    setTimeout(()=>$("#proxyInput")?.focus(), 30);
+  },
+  resetPrefs(){
+    openConfirm("恢复默认偏好","将通用、外观、工作区与终端、自动记忆偏好恢复为默认值（保留模型配置、账号和 MCP 服务）。","恢复默认",()=>{
+      Object.assign(S,{
+        capability:"balanced",queue:"immediate",sendKey:"enter",notify:true,nosleep:false,shell:"auto",proxy:"",
+        font:"Resource Han Rounded CN",fontSize:14,codeSize:13,wrap:true,glass:40,
+        usage:true,thinking:true,expand:false,customInst:"",autoMem:true,
+        perm:"default",confirmFull:true,sandbox:true,reasoning:"",compact:true,theme:"light",
+      });
+      render(); applyTheme(); applyGlass();
+      showFeedback("保存成功 · 已恢复默认偏好设置", true);
+    });
+  },
+  editCustomInst(){
+    openDialog({
+      title:"编辑全局自定义指令", hint:"跨所有本地项目在对话开始时自动注入（最多 4000 字符）", width:500,
+      body:`<textarea id="instInput" placeholder="例如：- 始终使用简洁直接的中文回答。&#10;- 修改逻辑前先核对并运行对应测试文件。">${esc(S.customInst)}</textarea>`,
+      footer:[
+        {label:"清空", cls:"danger", onClick(){ $("#instInput").value=""; }},
+        {stretch:true},
+        {label:"取消", cls:"ghost", close:true},
+        {label:"保存指令", cls:"primary", onClick(d){
+          S.customInst = $("#instInput").value.trim().slice(0,4000);
+          refreshInstRow();
+          showFeedback("保存成功 · 已更新全局自定义指令", true);
+          d.close();
+        }},
+      ],
+    });
+    setTimeout(()=>$("#instInput")?.focus(), 30);
+  },
+  memClear(){
+    const pN = S.memNotes.filter(n=>n.scope==="project").length;
+    if(!pN) return;
+    openConfirm("清空项目记忆","将删除当前项目 .codepulse/memory 下的全部记忆笔记，此操作不可撤销。","清空",()=>{
+      S.memNotes = S.memNotes.filter(n=>n.scope!=="project");
+      render();
+      showFeedback("保存成功 · 已清空当前项目记忆", true);
+    });
+  },
+  ruleAdd(){ ruleDialog(); },
+  policyReview(){ showFeedback("已打开项目扩权规则审查", true); },
+  dirAdd(){
+    prompt2("选择受信任附加目录","D:/workspace","添加目录", v=>{
+      S.trustDirs.push(v); render();
+      showFeedback("保存成功 · 已授权附加工作目录", true);
+    });
+  },
+  providerAdd(){ providerDialog(null); },
+  mediaImage(){
+    openDialog({
+      title:"图片生成 · ComfyUI", hint:"当前使用 ComfyUI 出图工作流", width:460,
+      body:`<div class="dlg-label">服务地址</div>
+        <input type="text" id="igUrl" value="https://${S.comfyui.url}/">
+        <div class="dlg-label">画质档位</div>
+        ${combo("igPreset",[["best（最佳画质）","best"],["fast（快速出图）","fast"],["balanced（均衡）","balanced"]],"best",{w:200})}`,
+      footer:[{stretch:true},{label:"取消", cls:"ghost", close:true},
+        {label:"保存", cls:"primary", onClick(d){
+          const u = $("#igUrl").value.trim().replace(/^https?:\/\//,"").replace(/\/$/,"");
+          if(u) S.comfyui.url = u.split("/")[0];
+          S.comfyui.image = true; render();
+          showFeedback("保存成功 · 图片生成已接入 ComfyUI", true);
+          d.close();
+        }}],
+    });
+    window.__COMBO["igPreset"] = {opts:[["best（最佳画质）","best"],["fast（快速出图）","fast"],["balanced（均衡）","balanced"]], val:"best", unit:""};
+  },
+  mediaVideo(){
+    openDialog({
+      title:"视频生成 · ComfyUI", hint:"接入 ComfyUI 服务并选择视频工作流", width:460,
+      body:`<div class="dlg-label">服务地址</div>
+        <input type="text" id="cvUrl" value="https://${S.comfyui.url}/">
+        <div class="dlg-label">视频工作流</div>
+        ${combo("cvFlow",[["minimax_h3_fl2va（当前）","minimax_h3_fl2va"],["svd-txt2video","svd"],["wan-i2v","wan"]],"minimax_h3_fl2va",{w:220})}`,
+      footer:[{stretch:true},{label:"取消", cls:"ghost", close:true},
+        {label:"保存", cls:"primary", onClick(d){
+          const u = $("#cvUrl").value.trim().replace(/^https?:\/\//,"").replace(/\/$/,"");
+          if(u) S.comfyui.url = u.split("/")[0];
+          S.comfyui.video = true;
+          S.comfyui.workflow = window.__COMBO["cvFlow"]?.val || S.comfyui.workflow;
+          render();
+          showFeedback("保存成功 · 已接入 ComfyUI 视频生成", true);
+          d.close();
+        }}],
+    });
+    window.__COMBO["cvFlow"] = {opts:[["minimax_h3_fl2va（当前）","minimax_h3_fl2va"],["svd-txt2video","svd"],["wan-i2v","wan"]], val:S.comfyui.workflow, unit:""};
+  },
+  themePluginConfig(){ showFeedback("保存成功 · 透明主题与动效配置已更新", true); },
+  mcpTestAll(){
+    const targets = S.mcp.filter(m=>m.enabled);
+    if(!targets.length){ showFeedback("暂无可测试的已启用 MCP 服务"); return; }
+    targets.forEach(m=>{ m.probe = null; });
+    showFeedback(`正在测试 ${targets.length} 个已启用的 MCP 服务…`, true);
+    let i = 0;
+    const step = ()=>{
+      if(i >= targets.length){ showFeedback(`全部测试完成 · ${targets.length} 个服务连接正常`, true); return; }
+      const m = targets[i++];
+      m.probe = {ok:true};
+      refreshMcpRowChrome(m);
+      const rowEl = document.querySelector(`.mcp-row[data-mcp="${S.mcp.indexOf(m)}"]`);
+      const note = rowEl?.querySelector("[data-probe]");
+      if(rowEl.classList.contains("open") && note){
+        note.textContent = "连接正常，工具清单已刷新"; note.className = "mcp-probe ok"; note.style.display="block";
+      }
+      setTimeout(step, 350);
+    };
+    setTimeout(step, 200);
+  },
+  mcpAddToggle(){ mcpAddToggle(); },
+  mcpAddSave(){ mcpAddSave(); },
+};
+document.addEventListener("click", e=>{
+  const b = e.target.closest("[data-act]");
+  if(!b) return;
+  const act = b.dataset.act;
+  if(act==="mcpTest"){
+    const m = S.mcp[+b.closest(".mcp-row").dataset.mcp];
+    const note = b.closest(".mcp-detail").querySelector("[data-probe]");
+    b.textContent = "测试中…"; b.disabled = true;
+    if(note){ note.textContent = "正在测试连接…"; note.className="mcp-probe"; note.style.display="block"; }
+    setTimeout(()=>{
+      b.textContent = "测试连接"; b.disabled = false;
+      m.probe = {ok:true};
+      refreshMcpRowChrome(m);
+      if(note){ note.textContent = "连接正常，工具清单已刷新"; note.className="mcp-probe ok"; }
+      showFeedback(`连接成功 · ${m.name}`, true);
+    }, 800);
+    return;
+  }
+  if(act==="mcpToggle"){
+    const m = S.mcp[+b.closest(".mcp-row").dataset.mcp];
+    m.enabled = !m.enabled; m.probe = null;
+    const rowEl = b.closest(".mcp-row");
+    rowEl.style.display = mcpRowVisible(m)?"":"none";
+    refreshMcpRowChrome(m); refreshMcpCounts(); syncMcpGroupVisibility();
+    return;
+  }
+  if(act==="mcpRemove"){
+    if(b.dataset.armed){
+      const m = S.mcp[+b.closest(".mcp-row").dataset.mcp];
+      S.mcp.splice(S.mcp.indexOf(m),1);
+      render(); refreshMcpCounts();
+      showFeedback(`已移除 MCP 服务：${m.name}`, true);
+    }else{
+      b.dataset.armed = "1"; b.textContent = "确认移除";
+      setTimeout(()=>{ if(b.isConnected){ delete b.dataset.armed; b.textContent = "移除"; } }, 5000);
+    }
+    return;
+  }
+  if(act==="providerEdit"){ providerDialog(S.providers[+b.dataset.i]); return; }
+  if(act==="providerDel"){
+    const p = S.providers[+b.dataset.i];
+    openConfirm("删除模型提供商",`将删除「${p.name}」的连接配置与模型清单。`,"删除",()=>{
+      S.providers.splice(S.providers.indexOf(p),1); render();
+      showFeedback(`已删除模型提供商：${p.name}`, true);
+    });
+    return;
+  }
+  if(act==="ruleDel" || act==="dirDel"){ 
+    const i = +b.dataset.i;
+    if(act==="ruleDel"){ const r = S.rules[i]; S.rules.splice(i,1); render(); showFeedback(`已删除规则：${r.tool} ${r.pattern}`, true); }
+    else { S.trustDirs.splice(i,1); render(); showFeedback("已移除授权目录", true); }
+    return;
+  }
+  const fn = ACT[act];
+  if(fn) fn(b);
+});
+
+/* ==========================================================
+   弹窗
+   ========================================================== */
+function openDialog({title, hint="", body="", width=420, footer=[]}){
+  const dlgLayer = $("#dlgLayer");
+  const footHtml = footer.map(f=>{
+    if(f.stretch) return `<span class="stretch"></span>`;
+    return `<button class="abtn ${f.cls||""}" data-fbtn>${f.label}</button>`;
+  }).join("");
+  dlgLayer.innerHTML = `<div class="dlg" style="width:${width}px">
+    <div class="dlg-title">${title}</div>
+    ${hint?`<div class="dlg-hint">${hint}</div>`:""}
+    ${body}
+    <div class="dlg-err" id="dlgErr"></div>
+    <div class="dlg-footer">${footHtml}</div>
+  </div>`;
+  dlgLayer.classList.add("show");
+  const btns = dlgLayer.querySelectorAll("[data-fbtn]");
+  let bi = 0;
+  footer.forEach(f=>{
+    if(f.stretch) return;
+    const el = btns[bi++];
+    el.addEventListener("click", ()=>{
+      if(f.close){ dlg().close(); return; }
+      f.onClick(dlg());
+    });
+  });
+  dlgLayer.onclick = e=>{ if(e.target===dlgLayer) dlg().close(); };
+}
+function dlg(){
+  return { close(){ $("#dlgLayer").classList.remove("show"); $("#dlgLayer").innerHTML=""; },
+    err(msg){ const e=$("#dlgErr"); e.textContent=msg; e.classList.add("show"); } };
+}
+function openConfirm(title, message, label, onOk){
+  openDialog({
+    title, width:420,
+    body:`<div style="font-size:13px;color:var(--ink-soft);line-height:1.7;margin-top:2px">${message}</div>`,
+    footer:[{stretch:true},{label:"取消", cls:"ghost", close:true},
+      {label, cls:"danger", onClick(d){ onOk(); d.close(); }}],
+  });
+}
+function prompt2(title, placeholder, label, onOk){
+  openDialog({
+    title, width:460,
+    body:`<div class="dlg-label">目录路径</div><input type="text" id="p2Input" placeholder="${esc(placeholder)}">`,
+    footer:[{stretch:true},{label:"取消", cls:"ghost", close:true},
+      {label, cls:"primary", onClick(d){
+        const v = $("#p2Input").value.trim();
+        if(!v){ d.err("请填写目录路径"); return; }
+        onOk(v); d.close();
+      }}],
+  });
+  setTimeout(()=>$("#p2Input")?.focus(), 30);
+}
+function refreshInstRow(){
+  const r = $("#instRow");
+  if(!r) return;
+  const t = S.customInst.trim();
+  r.querySelector("[data-act=editCustomInst]").textContent = t?"编辑":"添加";
+  const d = r.querySelector("[data-desc]");
+  if(t){
+    const lines = t.split("\n").map(s=>s.trim()).filter(Boolean);
+    let first=(lines[0]||"").replace(/^#-•\s*/,"").trim()||lines[0]||"";
+    if(first.length>34) first=first.slice(0,33)+"…";
+    d.textContent = `已生效（${lines.length} 行）：${first}`;
+  } else d.textContent = "所有项目通用的回答约束";
+}
+function ruleDialog(){
+  openDialog({
+    title:"添加放行规则", hint:"按命令或路径模式自动允许或拦截", width:420,
+    body:`
+      <div class="dlg-row">
+        <div><div class="dlg-label">执行动作</div>${seg("ruleEff",[["允许","allow"],["拦截","deny"]],"allow")}</div>
+        <div><div class="dlg-label">适用工具</div>
+          <button class="combo" id="ruleTool" style="min-width:150px;height:36px"><span class="combo-label">命令行 run</span>${CHEV}</button>
+        </div>
+      </div>
+      <div class="dlg-label" style="margin-top:12px">匹配模式（可选，留空匹配全部）</div>
+      <input type="text" id="rulePattern" placeholder="pytest * 或 git status">`,
+    footer:[{stretch:true},{label:"取消", cls:"ghost", close:true},
+      {label:"添加规则", cls:"primary", onClick(d){
+        const eff = $("#ruleEff .on").dataset.v;
+        const tool = window.__COMBO["ruleTool"] ? window.__COMBO["ruleTool"].val : "run";
+        const pat = $("#rulePattern").value.trim() || "*";
+        S.rules.push({effect:eff, tool, pattern:pat});
+        render();
+        showFeedback("保存成功 · 已更新命令与工具放行规则", true);
+        d.close();
+      }}],
+  });
+  window.__COMBO["ruleTool"] = {opts:[["命令行 run","run"],["文件编辑 edit","edit"],["文件写入 write","write"],["文件读取 read","read"],["网页抓取 web_fetch","web_fetch"]], val:"run", unit:""};
+  $("#ruleTool").addEventListener("click", e=>{ e.stopPropagation(); openComboPopup($("#ruleTool")); });
+  setTimeout(()=>$("#rulePattern")?.focus(), 30);
+}
+function providerDialog(existing){
+  const isEdit = !!existing;
+  const p = existing || {};
+  const idx = existing ? S.providers.indexOf(existing) : -1;
+  openDialog({
+    title:isEdit?"编辑模型提供商":"添加模型提供商", hint:"配置接口地址与模型清单，保存后立即可用", width:500,
+    body:`
+      <div class="dlg-label">名称</div>
+      <input type="text" id="pName" placeholder="例如：DeepSeek 官方" value="${isEdit?esc(p.name):""}">
+      <div class="dlg-label">接口地址（Base URL）</div>
+      <input type="text" id="pUrl" placeholder="https://api.deepseek.com/v1" value="${isEdit?esc(p.url||""):''}">
+      <div class="dlg-label">API Key</div>
+      <input type="password" id="pKey" placeholder="sk-...">
+      <div class="dlg-label">模型清单（每行一个）</div>
+      <textarea id="pModels" style="height:120px" placeholder="deepseek-chat&#10;deepseek-reasoner">${isEdit?esc(p.models.join("\n")):""}</textarea>`,
+    footer:[
+      {label:"测试", cls:"", onClick(d){
+        let n = d.querySelector("#dlgFootNote");
+        if(!n){ n=document.createElement("span"); n.id="dlgFootNote"; d.querySelector(".dlg-footer").prepend(n); }
+        n.textContent = "连接成功 · 接口可达"; n.style.cssText="font-size:12px;color:var(--positive)";
+      }},
+      {stretch:true},
+      {label:"取消", cls:"ghost", close:true},
+      {label:isEdit?"保存":"添加", cls:"primary", onClick(d){
+        const name = $("#pName").value.trim();
+        const models = $("#pModels").value.split("\n").map(s=>s.trim()).filter(Boolean);
+        if(!name){ d.err("请填写提供商名称"); return; }
+        if(!models.length){ d.err("请至少填写一个模型"); return; }
+        if(isEdit){
+          p.name=name; p.models=models; p.url=$("#pUrl").value.trim();
+          showFeedback("保存成功 · 已更新模型提供商", true);
+        }else{
+          S.providers.push({name, models, url:$("#pUrl").value.trim(), status:"ok"});
+          showFeedback("保存成功 · 已添加模型提供商", true);
+        }
+        render(); d.close();
+      }},
+    ],
+  });
+  setTimeout(()=>$("#pName")?.focus(), 30);
+}
+
+/* ==========================================================
+   搜索过滤
+   ========================================================== */
+const searchInput = $("#search");
+searchInput.addEventListener("input", ()=>doSearch(searchInput.value));
+$("#searchClear").addEventListener("click", ()=>{ searchInput.value=""; doSearch(""); searchInput.focus(); });
+$("#clearFilter").addEventListener("click", ()=>{ searchInput.value=""; doSearch(""); searchInput.focus(); });
+function doSearch(raw){
+  const q = raw.trim().toLowerCase();
+  $("#searchClear").classList.toggle("show", !!q);
+  const tokens = q ? q.split(/\s+/) : [];
+  const foundCats = new Set();
+  document.querySelectorAll(".page").forEach(page=>{
+    const catIdx = CATEGORIES.findIndex(c=>c.id===page.dataset.cat);
+    let anyVisible = false;
+    page.querySelectorAll(".row").forEach(r=>{
+      const hay = (r.dataset.search||"") + " " + CATEGORIES[catIdx].title.toLowerCase();
+      const match = !q || tokens.every(t=>hay.includes(t)) || (q && hay.includes(q));
+      if(!r.classList.contains("mcp-row")) r.style.display = match ? "" : "none";
+      if(match) anyVisible = true;
+    });
+    page.querySelectorAll(".sec").forEach(sec=>{
+      const headEl = sec.querySelector(".sec-h");
+      const headHit = !q || (headEl && tokens.every(t=>headEl.textContent.toLowerCase().includes(q)));
+      const hasRow = [...sec.querySelectorAll(".row")].some(r=>r.style.display!=="none");
+      const cards = sec.querySelector(".theme-cards");
+      const cardHit = cards && [...cards.children].some(c=>q && (c.dataset.kw||"").toLowerCase().includes(q));
+      sec.style.display = (!q || headHit || cardHit || hasRow) ? "" : "none";
+    });
+    const heading = page.querySelector(".page-title").textContent.toLowerCase();
+    if(q && (tokens.every(t=>heading.includes(t)) || tokens.every(t=>page.querySelector(".page-desc").textContent.toLowerCase().includes(t)))) foundCats.add(catIdx);
+    if(q && anyVisible) foundCats.add(catIdx);
+  });
+  if(!q){
+    $("#emptyPage").classList.remove("show");
+    showCategory(currentCat, true);
+    return;
+  }
+  if(foundCats.size){
+    const first = Math.min(...foundCats);
+    if(!foundCats.has(currentCat)) showCategory(first);
+    $("#emptyPage").classList.remove("show");
+  }else{
+    document.querySelectorAll(".page").forEach(p=>p.classList.remove("on"));
+    $("#emptyPage").classList.add("show");
+  }
+}
+
+/* ==========================================================
+   主题 / 窗口行为
+   ========================================================== */
+const mq = matchMedia("(prefers-color-scheme: dark)");
+mq.addEventListener("change", ()=>{ if(S.theme==="system") applyTheme(); });
+function applyTheme(){
+  const t = S.theme==="system" ? (mq.matches?"dark":"light") : S.theme;
+  document.documentElement.dataset.theme = t;
+}
+function updatePanelSize(){
+  const panel = $("#panel");
+  const z = parseFloat(getComputedStyle(panel).zoom)||1;
+  const w = panel.getBoundingClientRect().width / z;
+  panel.classList.toggle("compact", w < 440);
+}
+new ResizeObserver(updatePanelSize).observe($("#panel"));
+
+/* 标题栏拖拽（SettingsTitleBar） */
+(function(){
+  const tb = $("#titlebar"), panel = $("#panel");
+  let drag = null;
+  tb.addEventListener("pointerdown", e=>{
+    if(e.target.closest("#btnClose")) return;
+    drag = {x:e.clientX, y:e.clientY, r:panel.getBoundingClientRect()};
+    tb.setPointerCapture(e.pointerId);
+  });
+  tb.addEventListener("pointermove", e=>{
+    if(!drag) return;
+    let nx = drag.r.left + e.clientX - drag.x;
+    let ny = drag.r.top + e.clientY - drag.y;
+    nx = Math.max(8, Math.min(innerWidth - drag.r.width - 8, nx));
+    ny = Math.max(8, Math.min(innerHeight - drag.r.height - 8, ny));
+    panel.style.position = "fixed";
+    panel.style.left = nx + "px";
+    panel.style.top = ny + "px";
+    panel.style.transform = "none";
+  });
+  tb.addEventListener("pointerup", ()=>drag = null);
+})();
+
+/* 关闭 / 重开 / Esc / Ctrl+, */
+function closePanel(){
+  $("#panel").style.display = "none";
+  $("#backdrop").style.display = "none";
+  $("#reopen").classList.add("show");
+}
+function openPanel(){
+  $("#panel").style.display = "";
+  $("#backdrop").style.display = "";
+  $("#reopen").classList.remove("show");
+}
+$("#btnClose").addEventListener("click", closePanel);
+$("#reopen").addEventListener("click", openPanel);
+document.addEventListener("keydown", e=>{
+  if(e.key==="Escape"){
+    // 有弹窗时先关弹窗，再轮到设置窗本身
+    if($("#dlgLayer").classList.contains("show")) dlg().close();
+    else closePanel();
+  }
+  if(e.key==="," && (e.ctrlKey||e.metaKey)){ e.preventDefault(); openPanel(); }
+  if(e.key==="f" && (e.ctrlKey||e.metaKey)){ e.preventDefault(); openPanel(); searchInput.focus(); searchInput.select(); }
+});
+
+/* 导航点击 */
+$("#navlist").addEventListener("click", e=>{
+  const item = e.target.closest(".nav-item");
+  if(item){ showCategory(+item.dataset.i); }
+});
+
+/* ==========================================================
+   启动
+   ========================================================== */
+applyTheme();
+applyGlass();
+render();
+updatePanelSize();
+document.title = "CodePulse · 偏好设置";
+</script>
+</body>
+</html>
