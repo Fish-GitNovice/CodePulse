@@ -23,7 +23,6 @@ dependencies = [
     "openai>=1.60",
     "pyyaml>=6",
     "httpx>=0.28,<1",
-    "cryptography>=43",
     "mcp>=1.30,<2",
     "mcp-server-fetch>=2026.8.18",
     # ReDoS 修复（CVE-2026-126190，后代组合选择器多项式复杂度）。这条是传递
@@ -85,12 +84,12 @@ packages = ["src/codepulse"]
 [tool.hatch.build.targets.sdist]
 # Ship reproducible sources, never local recordings, sessions or database files.
 include = [
-    "/src", "/tests", "/scripts", "/services", "/deploy",
+    "/src", "/tests", "/scripts",
     "/mcp_servers", "/docs", "/.github", "/README.md", "/CODEPULSE.md",
     "/pyproject.toml", "/uv.lock", "/start_codepulse*.bat",
     "/evals/*.py", "/evals/*.md", "/evals/*.json", "/evals/*.yaml",
 ]
-exclude = ["**/__pycache__", "**/*.pyc", "**/.codepulse", "**/.pytest_cache", "**/*.sqlite3"]
+exclude = ["**/__pycache__", "**/*.pyc", "**/.codepulse", "**/.pytest_cache", "**/*.sqlite3", "**/.env"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

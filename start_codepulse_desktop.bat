@@ -9,4 +9,9 @@ rem page is changing and mis-splits multi-byte lines -- with Chinese comments
 rem here a chopped-off fragment got executed as a command on every launch.
 chcp 65001 >nul
 cd /d "%~dp0"
+if not exist "%~dp0.venv\Scripts\pythonw.exe" (
+    echo [CodePulse] Missing .venv\Scripts\pythonw.exe. Run: uv sync
+    pause
+    exit /b 1
+)
 start "CodePulse" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0scripts\launch_desktop.py"

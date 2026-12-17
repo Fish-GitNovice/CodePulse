@@ -19,25 +19,51 @@
 * **console=False**：窗口程序，双击不弹黑框。
 """
 from pathlib import Path
+import os
+import sys
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).resolve()             # packaging/
 PROJECT = ROOT.parent                        # 项目根目录
 SRC = PROJECT / "src"
-ASSETS = SRC / "codepulse" / "assets"
+PKG = SRC / "codepulse"
+ASSETS = PKG / "assets"
+APP_VERSION = os.environ.get("CODEPULSE_VERSION", "0.1.0").strip() or "0.1.0"
 
+# 必须显式收齐全部非 .py 运行时资源：collect_submodules 只会收集 Python 模块。
 datas = [
     (str(ASSETS), "codepulse/assets"),
+    (str(PKG / "prompt" / "text"), "codepulse/prompt/text"),
+    (str(PKG / "skills" / "builtin"), "codepulse/skills/builtin"),
+    (str(PKG / "subagent" / "builtin"), "codepulse/subagent/builtin"),
+    (str(PKG / "desktop" / "settings" / "settings_panel.html"), "codepulse/desktop/settings"),
 ]
 
 # codepulse/tool/__init__.py 用 importlib.import_module 懒加载工具模块，
 # 静态分析看不到这些导入，必须显式收集，否则运行时 ModuleNotFoundError。
 hiddenimports = collect_submodules("codepulse")
 
+# 可选桌面插件打包开关：默认纯净版（=0）不包含约 24.5 MB 的透明主题媒体资产；
+# 设 CODEPULSE_BUNDLE_TRANSPARENT_THEME=1 可将透明主题插件连同 dist-info 元数据一并打入。
+BUNDLE_TRANSPARENT_THEME = os.environ.get("CODEPULSE_BUNDLE_TRANSPARENT_THEME", "0").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+TRANSPARENT_PLUGIN_SRC = PROJECT / "plugins" / "transparent-theme" / "src"
+TRANSPARENT_PLUGIN_PKG = TRANSPARENT_PLUGIN_SRC / "codepulse_transparent_theme"
+_pathex = [str(SRC)]
+if BUNDLE_TRANSPARENT_THEME and TRANSPARENT_PLUGIN_PKG.is_dir():
+    _pathex.append(str(TRANSPARENT_PLUGIN_SRC))
+    datas.append((str(TRANSPARENT_PLUGIN_PKG / "assets"), "codepulse_transparent_theme/assets"))
+    try:
+        datas.extend(copy_metadata("codepulse-plugin-transparent-theme"))
+    except Exception:
+        pass
+    hiddenimports.extend(collect_submodules("codepulse_transparent_theme"))
+
 a = Analysis(
     [str(PROJECT / "scripts" / "launch_desktop.py")],
-    pathex=[str(SRC)],
+    pathex=_pathex,
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,
@@ -50,6 +76,12 @@ a = Analysis(
     optimize=0,
 )
 pyz = PYZ(a.pure)
+
+if sys.platform == "darwin":
+    _icns = PROJECT / "build" / "codepulse.icns"
+    _icon_path = str(_icns) if _icns.is_file() else None
+else:
+    _icon_path = str(ASSETS / "codepulse.ico")
 
 exe = EXE(
     pyz,
@@ -67,7 +99,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(ASSETS / "codepulse.ico"),
+    icon=_icon_path,
 )
 
 coll = COLLECT(
@@ -79,3 +111,17 @@ coll = COLLECT(
     upx_exclude=[],
     name="CodePulse",
 )
+
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="CodePulse.app",
+        icon=_icon_path,
+        bundle_identifier="io.codepulse.desktop",
+        info_plist={
+            "CFBundleDisplayName": "CodePulse",
+            "CFBundleShortVersionString": APP_VERSION,
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "13.0",
+        },
+    )

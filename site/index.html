@@ -1,0 +1,4507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#050507">
+<link rel="icon" type="image/svg+xml" href="assets/brand-mark.svg">
+<link rel="alternate icon" href="assets/favicon.ico">
+<script>document.documentElement.classList.add('js-reveal');</script>
+<title>CodePulse — 本地运行的通用 AI Agent 工作台</title>
+<meta name="description" content="CodePulse 是面向深度研究、文档处理、数据分析与软件工程的本机 AI Agent 工作台。提供 PySide6 桌面端与 Textual 终端，配备三层确定性权限引擎与每轮检查点回滚。">
+<meta property="og:type" content="website">
+<meta property="og:title" content="CodePulse — 本地运行的通用 AI Agent 工作台">
+<meta property="og:description" content="面向深度研究、文档处理、数据分析与软件工程的本机 AI Agent 工作台：PySide6 桌面端 + Textual 终端，三层确定性权限引擎，每轮检查点可回滚。">
+<meta property="og:image" content="assets/codepulse-agent-engineering-poster.png">
+<meta property="og:image:width" content="2064">
+<meta property="og:image:height" content="1280">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="CodePulse — 本地运行的通用 AI Agent 工作台">
+<meta name="twitter:description" content="面向深度研究、文档处理、数据分析与软件工程的本机 AI Agent 工作台。">
+<meta name="twitter:image" content="assets/codepulse-agent-engineering-poster.png">
+
+<!-- Non-blocking Editorial Typography -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;450;500;560;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+<style>
+  /* ==========================================================================
+     CodePulse — Dark Architectural Flagship (Obsidian × Platinum × Leica)
+     100% Pure Obsidian Dark Mode · De-cardified Hairlines · Zero-Overflow Grid
+     ========================================================================== */
+  :root {
+    color-scheme: dark;
+    --bg: #050507;
+    --bg-zone: #09090d;
+    --bg-code: #0d0d12;
+
+    --ink: #f3f1eb;
+    --ink-2: #cfccc3;
+    --muted: #8e8b82;
+    --dim: #636058;
+
+    --line: rgba(243, 241, 235, 0.08);
+    --line-2: rgba(243, 241, 235, 0.16);
+    --line-3: rgba(243, 241, 235, 0.28);
+    --hair-grad: linear-gradient(90deg, transparent, rgba(243, 241, 235, 0.07) 18%, rgba(243, 241, 235, 0.13) 50%, rgba(243, 241, 235, 0.07) 82%, transparent);
+
+    /* Single Restrained Optical Emerald Signal */
+    --sage: #6ec295;
+    --sage-bright: #a6dfc0;
+    --sage-bg: rgba(110, 194, 149, 0.09);
+    --sage-line: rgba(110, 194, 149, 0.34);
+
+    --maxw: 1180px;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-soft: cubic-bezier(0.22, 0.9, 0.25, 1);
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --serif: "Instrument Serif", Georgia, "Songti SC", serif;
+    --mono: "JetBrains Mono", "SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 84px;
+    background: var(--bg);
+    scrollbar-width: thin;
+    scrollbar-color: rgba(243, 241, 235, 0.14) transparent;
+  }
+
+  ::-webkit-scrollbar { width: 7px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: rgba(243, 241, 235, 0.14); border-radius: 999px; border: 2px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(243, 241, 235, 0.24); }
+  ::selection { background: rgba(110, 194, 149, 0.22); color: #ffffff; }
+
+  body {
+    position: relative;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.74;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    overflow-x: hidden;
+  }
+
+  /* Ultra-fine studio film grain below content */
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    opacity: 0.025;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+
+  /* ==========================================================================
+     Single-Source Architectural Lighting
+     ========================================================================== */
+  .bg-key {
+    position: absolute;
+    left: 0; right: 0; top: 0;
+    height: 90vh;
+    z-index: 0;
+    pointer-events: none;
+    background: linear-gradient(180deg,
+      rgba(252, 251, 248, 0.12) 0%,
+      rgba(224, 230, 242, 0.055) 18%,
+      rgba(198, 208, 228, 0.018) 42%,
+      transparent 74%);
+    -webkit-mask-image: radial-gradient(56% 100% at 50% 0%, #000 12%, rgba(0, 0, 0, 0.44) 50%, transparent 88%);
+            mask-image: radial-gradient(56% 100% at 50% 0%, #000 12%, rgba(0, 0, 0, 0.44) 50%, transparent 88%);
+  }
+
+  .bg-key::before {
+    content: "";
+    position: absolute;
+    left: 16%; right: 16%; top: 0;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(252, 251, 248, 0.34) 50%, transparent);
+  }
+
+  .grid-plane {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 112vh;
+    z-index: 0;
+    pointer-events: none;
+    overflow: hidden;
+    -webkit-mask-image: radial-gradient(64% 76% at 50% 0%, #000 0%, rgba(0, 0, 0, 0.5) 36%, transparent 82%);
+            mask-image: radial-gradient(64% 76% at 50% 0%, #000 0%, rgba(0, 0, 0, 0.5) 36%, transparent 82%);
+  }
+
+  .grid-plane i {
+    position: absolute;
+    inset: -140px;
+    background-image:
+      linear-gradient(rgba(243, 241, 235, 0.048) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(243, 241, 235, 0.048) 1px, transparent 1px),
+      linear-gradient(rgba(243, 241, 235, 0.018) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(243, 241, 235, 0.018) 1px, transparent 1px);
+    background-size: 320px 320px, 320px 320px, 80px 80px, 80px 80px;
+  }
+
+  .scroll-line {
+    position: fixed;
+    top: 0; left: 0;
+    width: 100%; height: 1.5px;
+    z-index: 95;
+    pointer-events: none;
+    transform-origin: 0 50%;
+    transform: scaleX(0);
+    background: linear-gradient(90deg, rgba(110, 194, 149, 0.2), var(--sage) 76%, var(--ink));
+  }
+
+  a { color: inherit; text-decoration: none; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  a:focus-visible, button:focus-visible { outline: 1.5px solid var(--ink); outline-offset: 3px; }
+
+  .skip-link {
+    position: fixed; left: 16px; top: 12px; z-index: 120;
+    padding: 7px 14px; border-radius: 999px;
+    background: var(--ink); color: var(--bg);
+    font-size: 12px; font-weight: 500;
+    opacity: 0; pointer-events: none; clip-path: inset(50%);
+  }
+  .skip-link:focus-visible { opacity: 1; pointer-events: auto; clip-path: none; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.85em;
+    padding: 1.5px 6px;
+    border-radius: 4px;
+    background: rgba(243, 241, 235, 0.048);
+    border: 1px solid var(--line);
+    color: var(--ink-2);
+  }
+
+  .wrap {
+    width: 100%;
+    max-width: var(--maxw);
+    margin: 0 auto;
+    padding: 0 40px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .serif-accent {
+    font-family: var(--serif);
+    font-style: italic;
+    font-weight: 400;
+    letter-spacing: 0.015em;
+  }
+
+  /* ==========================================================================
+     Compact Sculpted Platinum Pills (NO full-width white block buttons)
+     ========================================================================== */
+  .btn-platinum {
+    position: relative;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: fit-content;
+    padding: 11px 24px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, #fcfbf8 0%, #e2dfd7 100%);
+    color: #050507;
+    font-size: 13.5px;
+    font-weight: 560;
+    letter-spacing: -0.01em;
+    border: 1px solid rgba(255, 255, 255, 0.6);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      0 8px 24px -10px rgba(243, 241, 235, 0.28);
+    transition: transform 0.28s var(--ease), box-shadow 0.28s var(--ease), filter 0.25s var(--ease);
+    white-space: nowrap;
+  }
+
+  .btn-platinum::after {
+    content: "";
+    position: absolute;
+    top: 0; bottom: 0; left: -65%;
+    width: 42%;
+    background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.78), transparent);
+    transform: skewX(-18deg);
+    transition: left 0.75s var(--ease);
+  }
+
+  .btn-platinum:hover {
+    transform: translateY(-1.5px);
+    filter: brightness(1.03);
+    box-shadow:
+      inset 0 1px 0 #ffffff,
+      0 14px 34px -10px rgba(243, 241, 235, 0.38);
+  }
+  .btn-platinum:hover::after { left: 125%; }
+
+  .btn-platinum.sm {
+    padding: 6.5px 16px;
+    font-size: 12.5px;
+  }
+
+  .btn-outline {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: fit-content;
+    padding: 11px 22px;
+    border-radius: 999px;
+    border: 1px solid var(--line-2);
+    background: rgba(243, 241, 235, 0.025);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    color: var(--ink-2);
+    font-size: 13.5px;
+    font-weight: 450;
+    transition: border-color 0.24s var(--ease), background 0.24s var(--ease), color 0.24s var(--ease), transform 0.24s var(--ease);
+    white-space: nowrap;
+  }
+  .btn-outline:hover {
+    border-color: var(--line-3);
+    background: rgba(243, 241, 235, 0.06);
+    color: var(--ink);
+    transform: translateY(-1.5px);
+  }
+
+  /* ==========================================================================
+     Navigation Bar (Ultra-slim full-width architectural glass, 60px)
+     ========================================================================== */
+  header {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    height: 60px;
+    z-index: 80;
+    transition: background 0.35s var(--ease), backdrop-filter 0.35s var(--ease);
+  }
+
+  header::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 1px;
+    background: var(--hair-grad);
+    opacity: 0;
+    transition: opacity 0.35s var(--ease);
+    pointer-events: none;
+  }
+
+  header.scrolled {
+    background: rgba(5, 5, 7, 0.78);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+  }
+  header.scrolled::after { opacity: 1; }
+
+  .nav {
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14.5px;
+    font-weight: 520;
+    letter-spacing: -0.012em;
+    color: var(--ink);
+  }
+
+  .brand-mark {
+    width: 24px; height: 24px;
+    display: grid; place-items: center;
+    border-radius: 6px;
+    border: 1px solid var(--line-2);
+    background: rgba(243, 241, 235, 0.04);
+  }
+
+  .brand-ver {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--dim);
+    padding-left: 8px;
+    border-left: 1px solid var(--line);
+  }
+
+  .nav-right {
+    display: flex;
+    align-items: center;
+    gap: 28px;
+  }
+
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 26px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .nav-links a {
+    position: relative;
+    padding: 4px 0;
+    transition: color 0.2s var(--ease);
+  }
+  .nav-links a:hover,
+  .nav-links a.is-active { color: var(--ink); }
+  .nav-links a.is-active::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; bottom: -1px;
+    height: 1px;
+    background: var(--sage);
+  }
+
+  /* ==========================================================================
+     Act 1: Hero & Widescreen Real-Machine Stage
+     ========================================================================== */
+  .hero {
+    position: relative;
+    padding: 136px 0 100px;
+    text-align: center;
+  }
+
+  .release-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 15px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(243, 241, 235, 0.02);
+    font-size: 12px;
+    color: var(--ink-2);
+    margin-bottom: 28px;
+    transition: border-color 0.25s var(--ease), background 0.25s var(--ease);
+  }
+  .release-pill:hover {
+    border-color: var(--line-2);
+    background: rgba(243, 241, 235, 0.045);
+  }
+  .pulse-dot {
+    width: 5.5px; height: 5.5px;
+    border-radius: 50%;
+    background: var(--sage);
+    animation: pulse-dot 2.2s ease-out infinite;
+  }
+  @keyframes pulse-dot {
+    0%   { box-shadow: 0 0 0 0 rgba(110, 194, 149, 0.55); }
+    100% { box-shadow: 0 0 0 7px rgba(110, 194, 149, 0); }
+  }
+  .release-ver {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--sage-bright);
+  }
+  .release-sep {
+    width: 1px; height: 10px;
+    background: var(--line-2);
+  }
+
+  h1 {
+    font-size: clamp(38px, 5.2vw, 68px);
+    line-height: 1.1;
+    letter-spacing: -0.03em;
+    font-weight: 540;
+    margin-bottom: 22px;
+    background: linear-gradient(180deg, #ffffff 0%, #f3f1eb 52%, #a8a59c 114%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    text-wrap: balance;
+  }
+
+  .hero-sub {
+    max-width: 620px;
+    margin: 0 auto 36px;
+    font-size: 15.5px;
+    line-height: 1.86;
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+
+  .hero-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+  }
+
+  /* Inline One-Click Copy Command Pill */
+  .cmd-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    max-width: min(100%, 420px);
+    padding: 10px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line-2);
+    background: rgba(13, 13, 18, 0.85);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-2);
+    transition: border-color 0.22s var(--ease), background 0.22s var(--ease), color 0.22s var(--ease);
+  }
+  .cmd-pill:hover {
+    border-color: var(--line-3);
+    background: rgba(18, 19, 25, 0.96);
+    color: var(--ink);
+  }
+  .cmd-pill .pr { color: var(--sage); user-select: none; flex-shrink: 0; }
+  .cmd-pill code {
+    flex: 1 1 0%;
+    min-width: 0;
+    padding: 0; border: 0; background: none;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: inherit; color: inherit;
+  }
+  .cmd-pill .cp {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    color: var(--dim);
+    padding-left: 9px;
+    border-left: 1px solid var(--line);
+    transition: color 0.2s var(--ease);
+  }
+  .cmd-pill:hover .cp { color: var(--ink); }
+
+  .hero-all-link {
+    font-size: 13px;
+    color: var(--muted);
+    padding: 8px 10px;
+    transition: color 0.2s var(--ease);
+    white-space: nowrap;
+  }
+  .hero-all-link:hover { color: var(--ink); }
+
+  .hero-meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+    letter-spacing: 0.03em;
+  }
+
+  /* Widescreen Frameless-Glass Hero Stage (max-width: 1120px) */
+  .stage-wrap {
+    position: relative;
+    max-width: 1120px;
+    margin: 64px auto 0;
+  }
+
+  /* Ambilight: the live video bleeds its own colour into the room */
+  .stage-ambient {
+    position: absolute;
+    left: 4%; right: 4%; top: 6%; bottom: 14%;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 1.2s var(--ease-soft);
+  }
+  .stage-ambient.on { opacity: 0.62; }
+  .stage-ambient canvas {
+    width: 100%; height: 100%;
+    display: block;
+    filter: blur(70px) saturate(1.6);
+    transform: scale(1.12);
+  }
+  .stage-ambient::after {
+    content: "";
+    position: absolute;
+    left: 10%; right: 10%; bottom: -16%;
+    height: 30%;
+    background: radial-gradient(50% 50% at 50% 50%, rgba(110, 194, 149, 0.18), transparent 70%);
+    filter: blur(30px);
+  }
+
+  /* Scroll-driven 3D landing: the screen lies back, then stands up as you scroll */
+  .stage-tilt {
+    position: relative;
+    z-index: 1;
+    transform-origin: 50% 0%;
+    transform: perspective(2200px) rotateX(var(--tilt, 0deg)) scale(var(--tscale, 1));
+    will-change: transform;
+  }
+
+  /* Virtual camera rig — the recording is 2064px wide, so zooming in reveals
+     real pixels instead of upscaling. JS drives --cam-* per frame. */
+  .cam {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    transform-origin: 0 0;
+    transform: translate3d(var(--cam-tx, 0%), var(--cam-ty, 0%), 0) scale(var(--cam-z, 1));
+    will-change: transform;
+    backface-visibility: hidden;
+  }
+  .cam > video { position: absolute; inset: 0; }
+
+  .cam-spot {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    opacity: var(--spot, 0);
+    background:
+      radial-gradient(ellipse 46% 52% at var(--sx, 50%) var(--sy, 50%),
+        transparent 0%, transparent 38%, rgba(4, 4, 6, 0.42) 78%, rgba(4, 4, 6, 0.62) 100%);
+  }
+  .cam-vignette {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 -90px 90px -60px rgba(0, 0, 0, 0.6);
+  }
+
+  /* Lower-third caption, like a keynote chyron */
+  .stage-caption {
+    position: absolute;
+    left: 18px; bottom: 26px;
+    z-index: 5;
+    max-width: min(62%, 520px);
+    display: flex;
+    align-items: stretch;
+    gap: 14px;
+    padding: 12px 18px 12px 14px;
+    border-radius: 12px;
+    text-align: left;
+    background: linear-gradient(180deg, rgba(18, 19, 24, 0.78), rgba(10, 10, 14, 0.86));
+    border: 1px solid rgba(243, 241, 235, 0.12);
+    box-shadow: 0 18px 44px -18px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(14px) saturate(160%);
+    -webkit-backdrop-filter: blur(14px) saturate(160%);
+    pointer-events: none;
+    transition: opacity 0.4s var(--ease), transform 0.5s var(--ease);
+  }
+  .stage-screen.fallback-active .stage-caption,
+  .stage-screen.fallback-active .cam-spot { opacity: 0; }
+  .cap-idx {
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    min-width: 34px;
+    padding: 0 2px;
+    border-right: 1px solid rgba(243, 241, 235, 0.1);
+    padding-right: 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--sage-bright);
+    letter-spacing: 0.04em;
+  }
+  .cap-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .cap-body strong {
+    font-size: 14px;
+    font-weight: 560;
+    color: #fff;
+    letter-spacing: -0.01em;
+    line-height: 1.4;
+  }
+  .cap-body span {
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--ink-2);
+    opacity: 0.82;
+  }
+  .cap-idx, .cap-body strong, .cap-body span { transition: opacity 0.28s var(--ease), transform 0.42s var(--ease), filter 0.3s var(--ease); }
+  .stage-caption.swap .cap-idx,
+  .stage-caption.swap .cap-body strong,
+  .stage-caption.swap .cap-body span { opacity: 0; transform: translateY(6px); filter: blur(3px); transition-duration: 0.18s; }
+  .stage-caption.swap .cap-body span { transform: translateY(9px); }
+
+  /* Generic thin progress for showcase screens */
+  .screen-progress {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 2px;
+    z-index: 6;
+    background: rgba(243, 241, 235, 0.08);
+    pointer-events: none;
+  }
+  .screen-progress i {
+    display: block;
+    height: 100%;
+    transform-origin: 0 50%;
+    transform: scaleX(var(--p, 0));
+    background: linear-gradient(90deg, var(--sage), var(--sage-bright));
+  }
+
+  .museum-bezel {
+    position: relative;
+    padding: 7px;
+    border-radius: 16px;
+    background: linear-gradient(180deg, rgba(243, 241, 235, 0.035), rgba(243, 241, 235, 0.008));
+    border: 1px solid var(--line);
+    box-shadow: 0 42px 104px -38px rgba(0, 0, 0, 0.96);
+  }
+
+  /* Subtle corner architectural ticks */
+  .museum-bezel::before,
+  .museum-bezel::after {
+    content: "";
+    position: absolute;
+    width: 10px; height: 10px;
+    pointer-events: none;
+    opacity: 0.36;
+  }
+  .museum-bezel::before {
+    top: -1px; left: -1px;
+    border-top: 1px solid var(--ink);
+    border-left: 1px solid var(--ink);
+    border-top-left-radius: 16px;
+  }
+  .museum-bezel::after {
+    top: -1px; right: -1px;
+    border-top: 1px solid var(--ink);
+    border-right: 1px solid var(--ink);
+    border-top-right-radius: 16px;
+  }
+
+  /* Pointer-tracking 1px metallic border sheen */
+  .lit-frame {
+    position: relative;
+    border-radius: 11px;
+    padding: 1px;
+    background:
+      radial-gradient(620px 620px at var(--mx, 50%) var(--my, -900px),
+        rgba(252, 251, 248, 0.36), rgba(255, 255, 255, 0) 100%),
+      radial-gradient(56% 100% at 50% 0%, rgba(252, 251, 248, 0.22), transparent 62%),
+      linear-gradient(180deg, rgba(243, 241, 235, 0.14), rgba(243, 241, 235, 0.04) 48%, rgba(243, 241, 235, 0.08));
+    box-shadow:
+      0 0 0 1px rgba(0, 0, 0, 0.8),
+      0 26px 64px -34px rgba(110, 194, 149, 0.12);
+  }
+
+  .stage-screen {
+    position: relative;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #08090c;
+    aspect-ratio: 2064 / 1280;
+  }
+
+  .stage-screen video {
+    position: absolute;
+    inset: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+    display: block;
+    z-index: 2;
+    cursor: pointer;
+    transition: opacity 0.35s var(--ease);
+  }
+  .stage-screen.fallback-active video { opacity: 0; pointer-events: none; }
+
+  /* 2px Interactive Progress Filament */
+  .stage-progress {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 14px;
+    z-index: 6;
+    cursor: pointer;
+    display: flex;
+    align-items: flex-end;
+    background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.38));
+  }
+  .stage-progress-track {
+    width: 100%; height: 2px;
+    background: rgba(243, 241, 235, 0.12);
+    transition: height 0.2s var(--ease);
+  }
+  .stage-progress:hover .stage-progress-track { height: 4px; }
+  .stage-progress-fill {
+    width: 100%; height: 100%;
+    transform-origin: 0 50%;
+    transform: scaleX(0);
+    background: linear-gradient(90deg, var(--sage), var(--sage-bright) 72%, #ffffff);
+  }
+
+  /* Smart 3-Column Obsidian Desktop Fallback */
+  .desk-sim {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    background: #08090c;
+    text-align: left;
+    font-size: 12px;
+    color: var(--ink-2);
+    opacity: 0;
+    transition: opacity 0.35s var(--ease);
+    cursor: pointer;
+  }
+  .stage-screen.fallback-active .desk-sim { opacity: 1; z-index: 3; }
+
+  .desk-bar {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    background: #0b0c10;
+    border-bottom: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .desk-dots { display: flex; gap: 6px; }
+  .desk-dots i { width: 8px; height: 8px; border-radius: 50%; background: rgba(243, 241, 235, 0.14); }
+  .desk-status {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 10px; color: var(--ink-2);
+  }
+  .desk-status i { width: 5px; height: 5px; border-radius: 50%; background: var(--sage); }
+
+  .desk-body {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 204px minmax(0, 1fr) 316px;
+  }
+
+  .desk-left {
+    border-right: 1px solid var(--line);
+    background: #07080b;
+    padding: 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    overflow: hidden;
+  }
+  .desk-lbl {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    color: var(--dim);
+    margin-bottom: 8px;
+  }
+  .desk-tree { list-style: none; display: flex; flex-direction: column; gap: 3px; font-family: var(--mono); font-size: 11px; }
+  .desk-tree li {
+    padding: 4.5px 8px;
+    border-radius: 5px;
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+  }
+  .desk-tree li.active { background: rgba(243, 241, 235, 0.055); color: var(--ink); }
+  .desk-tree li .tag { color: var(--sage); font-size: 10px; }
+
+  .desk-mid {
+    padding: 18px 22px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 14px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .desk-prompt {
+    padding: 10px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-zone);
+    color: var(--ink);
+    font-size: 12px;
+  }
+  .desk-prompt b { font-family: var(--mono); font-size: 10px; color: var(--muted); margin-right: 8px; font-weight: 500; }
+
+  .desk-logs {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow: hidden;
+  }
+  .desk-log {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 7px 0;
+    border-bottom: 1px solid rgba(243, 241, 235, 0.045);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-2);
+  }
+  .desk-log .ok { color: var(--sage); }
+  .desk-log .fn { color: var(--ink); font-weight: 500; }
+  .desk-log .tm { margin-left: auto; color: var(--dim); font-size: 10px; }
+
+  .desk-gate {
+    border-radius: 8px;
+    border: 1px solid var(--line-2);
+    background: #0b0c10;
+    padding: 14px 16px;
+  }
+  .desk-gate.is-await { border-color: var(--sage-line); }
+  .desk-gate-top {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .desk-gate-tag { display: inline-flex; align-items: center; gap: 6px; color: var(--sage-bright); }
+  .desk-gate-tag::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--sage); }
+  .desk-gate-desc { font-family: var(--mono); font-size: 11.5px; color: var(--ink); margin-bottom: 11px; }
+  .desk-gate-btns { display: flex; gap: 8px; font-family: var(--mono); font-size: 10.5px; }
+  .desk-gbtn { padding: 4px 11px; border-radius: 5px; border: 1px solid var(--line-2); color: var(--ink-2); }
+  .desk-gbtn.pri { background: var(--ink); color: var(--bg); border-color: var(--ink); font-weight: 560; }
+
+  .desk-right {
+    border-left: 1px solid var(--line);
+    background: #07080b;
+    padding: 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    overflow: hidden;
+  }
+  .desk-diff-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 9px;
+    border-bottom: 1px solid var(--line);
+    color: var(--ink);
+  }
+  .desk-cp {
+    font-size: 9.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--sage-line);
+    background: var(--sage-bg);
+    color: var(--sage-bright);
+  }
+  .desk-diff-lines { display: flex; flex-direction: column; gap: 3px; line-height: 1.65; }
+  .desk-diff-lines .add { color: var(--sage-bright); background: rgba(110, 194, 149, 0.09); padding: 1px 6px; border-radius: 3px; }
+  .desk-diff-lines .del { color: #9c7d81; background: rgba(243, 241, 235, 0.025); padding: 1px 6px; border-radius: 3px; text-decoration: line-through; }
+  .desk-diff-lines .ctx { color: var(--muted); padding: 1px 6px; }
+
+  /* Stage Control Strip */
+  .stage-controls {
+    position: relative;
+    z-index: 1;
+    margin-top: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  .stage-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .stage-title {
+    font-weight: 500;
+    color: var(--ink-2);
+    font-size: 13px;
+  }
+  .live-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(110, 194, 149, 0.28);
+    background: rgba(110, 194, 149, 0.07);
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: var(--sage-bright);
+  }
+  .live-chip i {
+    width: 5px; height: 5px; border-radius: 50%;
+    background: #ff5f57;
+    box-shadow: 0 0 8px rgba(255, 95, 87, 0.8);
+    animation: rec-blink 1.6s steps(2, jump-none) infinite;
+  }
+  @keyframes rec-blink { 50% { opacity: 0.25; } }
+
+  /* Chapter rail: each chapter owns a filament that fills as it plays */
+  .stage-steps {
+    position: relative;
+    z-index: 1;
+    margin-top: 18px;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stage-step {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 12px 2px 4px;
+    text-align: left;
+    color: var(--dim);
+    transition: color 0.3s var(--ease);
+  }
+  .stage-step::before,
+  .stage-step::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; top: 0;
+    height: 2px;
+    border-radius: 2px;
+  }
+  .stage-step::before { background: rgba(243, 241, 235, 0.1); }
+  .stage-step::after {
+    transform-origin: 0 50%;
+    transform: scaleX(var(--seg, 0));
+    background: linear-gradient(90deg, var(--sage), var(--sage-bright));
+    box-shadow: 0 0 10px rgba(110, 194, 149, 0.45);
+  }
+  .stage-step.is-done::after { background: rgba(243, 241, 235, 0.42); box-shadow: none; }
+  .stage-step em { font-style: normal; }
+  .stage-step b {
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 400;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    transition: color 0.3s var(--ease);
+  }
+  .stage-step span {
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .stage-step:hover { color: var(--ink-2); }
+  .stage-step.is-done { color: var(--muted); }
+  .stage-step.is-current { color: var(--ink); }
+  .stage-step.is-current b { color: var(--sage); }
+
+  .cam-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--ink-2);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    transition: border-color 0.2s var(--ease), color 0.2s var(--ease), background 0.2s var(--ease);
+  }
+  .cam-toggle:hover { border-color: var(--line-2); color: var(--ink); }
+  .cam-toggle svg { opacity: 0.8; }
+  .cam-toggle[aria-pressed="true"] { border-color: var(--sage-line); background: var(--sage-bg); color: var(--sage-bright); }
+  .cam-zoom { min-width: 44px; text-align: right; color: var(--muted); }
+  .stage-tilt[data-view="atelier"] ~ .stage-controls .cam-zoom { visibility: hidden; }
+
+  .view-switch {
+    display: inline-flex;
+    padding: 2.5px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(243, 241, 235, 0.02);
+    font-family: var(--sans);
+  }
+  .view-switch button {
+    padding: 3.5px 12px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    color: var(--muted);
+    transition: background 0.25s var(--ease), color 0.25s var(--ease);
+  }
+  .view-switch button[aria-pressed="true"] { background: rgba(243, 241, 235, 0.11); color: var(--ink); }
+
+  /* ==========================================================================
+     Atelier — the recording as an art-directed exhibit
+     ========================================================================== */
+  .stage-tilt { display: grid; }
+  .stage-tilt > .atelier,
+  .stage-tilt > .museum-bezel {
+    grid-area: 1 / 1;
+    transition: opacity 0.6s var(--ease), transform 0.8s var(--ease), filter 0.6s var(--ease);
+  }
+  .stage-tilt[data-view="atelier"] > .museum-bezel,
+  .stage-tilt[data-view="full"] > .atelier {
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(0.97);
+    filter: blur(6px);
+  }
+
+  .atelier {
+    position: relative;
+    aspect-ratio: 1120 / 700;
+    border-radius: 26px;
+    overflow: hidden;
+    isolation: isolate;
+    text-align: left;
+    background:
+      radial-gradient(120% 90% at 50% 0%, #0e1014 0%, #08090c 55%, #050507 100%);
+    border: 1px solid rgba(243, 241, 235, 0.09);
+    box-shadow:
+      0 60px 120px -50px rgba(0, 0, 0, 0.95),
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      inset 0 0 0 1px rgba(0, 0, 0, 0.5);
+  }
+  .atelier::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    pointer-events: none;
+    border-radius: inherit;
+    background: radial-gradient(130% 100% at 50% 40%, transparent 62%, rgba(0, 0, 0, 0.55) 100%);
+  }
+
+  .at-bg { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
+  .at-blob {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(70px);
+    mix-blend-mode: screen;
+    animation: at-drift 18s ease-in-out infinite alternate;
+  }
+  .at-blob.a { width: 52%; aspect-ratio: 1; left: 30%; top: -18%; background: radial-gradient(circle, rgba(110, 194, 149, 0.30), transparent 68%); }
+  .at-blob.b { width: 46%; aspect-ratio: 1; left: 58%; top: 40%; background: radial-gradient(circle, rgba(140, 162, 228, 0.20), transparent 68%); animation-duration: 23s; animation-delay: -6s; }
+  .at-blob.c { width: 40%; aspect-ratio: 1; left: -10%; top: 46%; background: radial-gradient(circle, rgba(232, 196, 148, 0.13), transparent 68%); animation-duration: 27s; animation-delay: -11s; }
+  @keyframes at-drift {
+    0%   { transform: translate3d(0, 0, 0) scale(1); }
+    50%  { transform: translate3d(4%, 5%, 0) scale(1.08); }
+    100% { transform: translate3d(-5%, -3%, 0) scale(0.96); }
+  }
+  .at-grid {
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgba(243, 241, 235, 0.085) 1px, transparent 1.3px);
+    background-size: 22px 22px;
+    -webkit-mask-image: radial-gradient(70% 70% at 50% 45%, #000 10%, transparent 80%);
+            mask-image: radial-gradient(70% 70% at 50% 45%, #000 10%, transparent 80%);
+  }
+  .at-rings {
+    position: absolute;
+    left: 49%; top: 50%;
+    width: 86%;
+    aspect-ratio: 1;
+    transform: translate(-50%, -50%);
+    overflow: visible;
+  }
+  .at-rings circle { stroke: rgba(243, 241, 235, 0.07); stroke-width: 0.8; }
+  .at-rings .dash { stroke: rgba(110, 194, 149, 0.22); stroke-dasharray: 2 7; }
+  .at-rings .dot { fill: var(--sage-bright); stroke: none; filter: drop-shadow(0 0 6px var(--sage)); }
+  .at-rings { animation: at-spin 80s linear infinite; }
+  @keyframes at-spin { to { transform: translate(-50%, -50%) rotate(360deg); } }
+  .at-beam {
+    position: absolute;
+    top: -40%; bottom: -40%;
+    left: -30%;
+    width: 22%;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.045), transparent);
+    transform: rotate(18deg);
+    animation: at-beam 11s var(--ease-soft) infinite;
+  }
+  @keyframes at-beam { 0%, 20% { left: -30%; } 70%, 100% { left: 120%; } }
+  .at-pulse {
+    position: absolute;
+    left: 0; right: 0; bottom: 9%;
+    width: 100%; height: 14%;
+  }
+  .at-pulse path {
+    fill: none;
+    stroke: rgba(110, 194, 149, 0.28);
+    stroke-width: 1.2;
+    stroke-dasharray: 1400;
+    stroke-dashoffset: 1400;
+    animation: at-trace 6s var(--ease-soft) infinite;
+    vector-effect: non-scaling-stroke;
+  }
+  @keyframes at-trace { 0% { stroke-dashoffset: 1400; opacity: 1; } 60% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+
+  .at-corner {
+    position: absolute;
+    z-index: 21;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.22em;
+    color: rgba(243, 241, 235, 0.38);
+    pointer-events: none;
+  }
+  .at-corner b { color: var(--sage); font-weight: 400; }
+  .at-corner.tl { left: 4.5%; top: 5%; }
+  .at-corner.br { right: 3.6%; bottom: 4.6%; letter-spacing: 0.16em; }
+
+  /* Editorial chapter typography */
+  .at-type {
+    position: absolute;
+    z-index: 4;
+    left: 4.5%; top: 13%;
+    width: 25%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .at-kicker {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.26em;
+    color: var(--sage-bright);
+  }
+  .at-kicker em { font-style: normal; color: var(--dim); }
+  .at-num {
+    font-family: var(--serif);
+    font-style: italic;
+    font-size: clamp(80px, 11vw, 140px);
+    line-height: 0.92;
+    letter-spacing: -0.04em;
+    margin: 2px 0 8px -6px;
+    background: linear-gradient(170deg, #ffffff 8%, rgba(243, 241, 235, 0.55) 46%, rgba(110, 194, 149, 0.12) 92%);
+    -webkit-background-clip: text;
+            background-clip: text;
+    color: transparent;
+  }
+  .at-type strong {
+    font-size: clamp(16px, 1.75vw, 21px);
+    line-height: 1.35;
+    font-weight: 560;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    text-wrap: balance;
+  }
+  .at-type p {
+    font-size: 12.5px;
+    line-height: 1.7;
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+  .at-type > * { transition: opacity 0.32s var(--ease), transform 0.5s var(--ease), filter 0.32s var(--ease); }
+  .at-type.swap > :not(.at-kicker) { opacity: 0; transform: translateY(10px); filter: blur(6px); transition-duration: 0.2s; }
+  .at-type.swap .at-num { transform: translateY(-8px) scale(0.96); }
+
+  /* Floating exhibit panels */
+  .at-layer {
+    position: absolute;
+    z-index: 5;
+    perspective: 1400px;
+    transform: translate3d(calc(var(--px, 0) * var(--d) * -1px), calc(var(--py, 0) * var(--d) * -1px), 0);
+    transition: transform 0.9s var(--ease);
+  }
+  .l-chat { left: 31%; top: 9%; width: 36%; }
+  .l-code { left: 61.5%; top: 18%; width: 35%; z-index: 6; }
+  .l-pop  { left: 4.5%; top: 62%; width: 42%; z-index: 8; }
+
+  .at-card {
+    position: relative;
+    margin: 0;
+    padding: 6px;
+    border-radius: 15px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.015));
+    border: 1px solid rgba(243, 241, 235, 0.11);
+    box-shadow:
+      0 46px 90px -34px rgba(0, 0, 0, 0.95),
+      0 0 0 1px rgba(0, 0, 0, 0.55),
+      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    animation: at-float 9s ease-in-out infinite;
+    transition: rotate 0.7s var(--ease), scale 0.7s var(--ease);
+  }
+  .at-chat { animation-delay: -2s; rotate: y 5deg; }
+  .at-code { animation-delay: -5s; animation-duration: 11s; rotate: y -13deg; transform-origin: 0% 50%; }
+  .at-layer:hover .at-card { rotate: y 0deg; scale: 1.02; }
+  @keyframes at-float { 0%, 100% { translate: 0 0; } 50% { translate: 0 -9px; } }
+
+  .at-card figcaption {
+    position: absolute;
+    left: 6px; top: -22px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.14em;
+    color: rgba(243, 241, 235, 0.5);
+    white-space: nowrap;
+  }
+  .at-card figcaption b { color: var(--sage); font-weight: 400; margin-right: 6px; }
+  .at-canvas {
+    position: relative;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #0b0b0e;
+  }
+  .at-canvas canvas { display: block; width: 100%; height: 100%; }
+  .at-canvas::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    background: linear-gradient(160deg, rgba(255, 255, 255, 0.05), transparent 34%);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+  }
+
+  /* Where the focus card was lifted from */
+  .at-lift {
+    position: absolute;
+    z-index: 2;
+    border-radius: 8px;
+    border: 1px dashed rgba(166, 223, 192, 0.7);
+    background: rgba(110, 194, 149, 0.07);
+    box-shadow: 0 0 0 4px rgba(110, 194, 149, 0.08), 0 0 30px rgba(110, 194, 149, 0.25);
+    opacity: 0;
+    transform: scale(1.04);
+    transition: opacity 0.4s var(--ease), transform 0.6s var(--ease), left 0.5s var(--ease), top 0.5s var(--ease), width 0.5s var(--ease), height 0.5s var(--ease);
+  }
+  .at-lift.show { opacity: 1; transform: none; }
+
+  /* The magnified focus card */
+  .l-pop {
+    opacity: 0;
+    translate: 0 18px;
+    scale: 0.94;
+    filter: blur(8px);
+    transition: transform 0.9s var(--ease), opacity 0.35s var(--ease), translate 0.6s var(--ease), scale 0.6s var(--ease), filter 0.4s var(--ease);
+  }
+  .l-pop.show { opacity: 1; translate: 0 0; scale: 1; filter: none; }
+  .at-focus {
+    animation-duration: 7s;
+    border-color: rgba(166, 223, 192, 0.38);
+    box-shadow:
+      0 50px 100px -30px rgba(0, 0, 0, 0.95),
+      0 0 0 1px rgba(0, 0, 0, 0.55),
+      0 0 60px -10px rgba(110, 194, 149, 0.35),
+      inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+  .at-focus figcaption { color: var(--sage-bright); }
+
+  /* Status chips */
+  .at-chip {
+    position: absolute;
+    z-index: 9;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 13px 6px 10px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-2);
+    background: rgba(14, 15, 19, 0.72);
+    border: 1px solid rgba(243, 241, 235, 0.12);
+    box-shadow: 0 14px 30px -14px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    white-space: nowrap;
+    transition: opacity 0.3s var(--ease), translate 0.5s var(--ease), filter 0.3s var(--ease);
+    animation: at-float 8s ease-in-out infinite;
+  }
+  .at-chip i { width: 6px; height: 6px; border-radius: 50%; background: var(--sage); box-shadow: 0 0 10px var(--sage); }
+  .at-chip.warn i { background: #f0b45a; box-shadow: 0 0 10px #f0b45a; animation: rec-blink 1.2s steps(2, jump-none) infinite; }
+  .at-chip.c1 { left: 64%; top: 8.4%; animation-delay: -3s; }
+  .at-chip.c2 { right: 4%; top: 80.5%; animation-delay: -6s; }
+  .at-chip.swap { opacity: 0; translate: 0 8px; filter: blur(4px); }
+
+  .at-progress { z-index: 22; height: 2px; }
+
+  .stage-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .flow-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--ink-2);
+    transition: border-color 0.2s var(--ease), color 0.2s var(--ease);
+  }
+  .flow-toggle:hover { border-color: var(--line-2); color: var(--ink); }
+  .flow-toggle i { width: 5px; height: 5px; border-radius: 50%; background: var(--sage); }
+  .flow-toggle.paused i { background: var(--dim); }
+
+  /* ==========================================================================
+     Act 2: Architectural Metrics Ledger (Open 4-Column Hairline Band)
+     ========================================================================== */
+  .metrics-band {
+    position: relative;
+  }
+  .metrics-band::before,
+  .metrics-band::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0;
+    height: 1px;
+    background: var(--hair-grad);
+    pointer-events: none;
+  }
+  .metrics-band::before { top: 0; }
+  .metrics-band::after { bottom: 0; }
+
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .metric-cell {
+    min-width: 0;
+    padding: 44px 28px 44px 0;
+  }
+  .metric-cell + .metric-cell {
+    padding-left: 28px;
+    border-left: 1px solid var(--line);
+  }
+  .metric-idx {
+    display: block;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.16em;
+    color: var(--dim);
+    margin-bottom: 12px;
+  }
+  .metric-val {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 450;
+    letter-spacing: -0.03em;
+    color: var(--ink);
+    margin-bottom: 8px;
+    white-space: nowrap;
+  }
+  .metric-label {
+    font-size: 12.5px;
+    line-height: 1.7;
+    color: var(--muted);
+  }
+
+  /* ==========================================================================
+     Section Rhythm & Headings
+     ========================================================================== */
+  .sec-band {
+    position: relative;
+    padding: 110px 0;
+  }
+  .sec-band::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 1px;
+    background: var(--hair-grad);
+    pointer-events: none;
+  }
+
+  .sec-head {
+    margin-bottom: 44px;
+  }
+  .sec-head.center {
+    text-align: center;
+    max-width: 720px;
+    margin: 0 auto 48px;
+  }
+
+  .sec-head h2 {
+    margin-top: 12px;
+    font-size: clamp(28px, 3.4vw, 42px);
+    line-height: 1.18;
+    letter-spacing: -0.03em;
+    font-weight: 520;
+    background: linear-gradient(180deg, #ffffff 15%, #b5b2aa 115%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    text-wrap: balance;
+  }
+  .sec-head p {
+    margin-top: 14px;
+    font-size: 14.5px;
+    line-height: 1.82;
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+
+  /* ==========================================================================
+     Act 3: 3-in-1 Interactive Architecture Theater
+     ========================================================================== */
+  .arch-tabs-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 32px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 44px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .arch-tabs-wrap::-webkit-scrollbar { display: none; }
+
+  .arch-tab {
+    position: relative;
+    padding: 0 0 16px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--muted);
+    white-space: nowrap;
+    transition: color 0.25s var(--ease);
+  }
+  .arch-tab b {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--dim);
+    margin-right: 8px;
+  }
+  .arch-tab:hover { color: var(--ink-2); }
+  .arch-tab.active { color: var(--ink); }
+  .arch-tab.active b { color: var(--sage); }
+
+  .arch-tab-line {
+    position: absolute;
+    bottom: -1px;
+    left: var(--tx, 0px);
+    width: var(--tw, 0px);
+    height: 1.5px;
+    background: linear-gradient(90deg, var(--sage), var(--ink));
+    transition: left 0.4s var(--ease), width 0.4s var(--ease);
+    pointer-events: none;
+  }
+
+  .arch-panel {
+    display: none;
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.28fr);
+    gap: 56px;
+    align-items: center;
+  }
+  .arch-panel.active {
+    display: grid;
+    animation: fade-up 0.45s var(--ease);
+  }
+  @keyframes fade-up {
+    from { opacity: 0; transform: translateY(8px); }
+    to   { opacity: 1; transform: none; }
+  }
+
+  .arch-copy { min-width: 0; }
+  .arch-copy h3 {
+    font-size: clamp(22px, 2.3vw, 28px);
+    line-height: 1.28;
+    letter-spacing: -0.024em;
+    font-weight: 520;
+    color: var(--ink);
+    margin-bottom: 14px;
+  }
+  .arch-copy > p {
+    font-size: 14.5px;
+    line-height: 1.82;
+    color: var(--muted);
+    margin-bottom: 28px;
+  }
+
+  .arch-points {
+    border-top: 1px solid var(--line);
+  }
+  .arch-point {
+    padding: 15px 0;
+    border-bottom: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: 116px minmax(0, 1fr);
+    gap: 14px;
+    align-items: baseline;
+  }
+  .arch-point strong {
+    font-size: 13px;
+    font-weight: 520;
+    color: var(--ink);
+  }
+  .arch-point span {
+    font-size: 13px;
+    line-height: 1.7;
+    color: var(--muted);
+  }
+
+  .arch-media { min-width: 0; }
+
+  .dual-bar {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 12px;
+  }
+  .seg-switch {
+    display: inline-flex;
+    padding: 2.5px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(243, 241, 235, 0.02);
+  }
+  .seg-switch button {
+    padding: 4px 13px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    color: var(--muted);
+    transition: all 0.22s var(--ease);
+  }
+  .seg-switch button.active {
+    background: rgba(243, 241, 235, 0.11);
+    color: var(--ink);
+  }
+
+  .arch-screen {
+    position: relative;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #08090c;
+    aspect-ratio: 1792 / 1120;
+  }
+
+  .arch-screen video {
+    position: absolute;
+    inset: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+    display: block;
+    z-index: 2;
+    transition: opacity 0.3s var(--ease);
+  }
+  .arch-screen.fallback-active video { opacity: 0; pointer-events: none; }
+
+  .arch-fallback {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    padding: 26px 28px;
+    background: radial-gradient(70% 50% at 50% 0%, rgba(243, 241, 235, 0.03), transparent 70%), #08090c;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 18px;
+    opacity: 0;
+    transition: opacity 0.3s var(--ease);
+  }
+  .arch-screen.fallback-active .arch-fallback { opacity: 1; z-index: 3; }
+
+  .arch-caption {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .arch-caption span:first-child {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .arch-caption span:first-child::before {
+    content: "";
+    width: 5px; height: 5px;
+    border-radius: 50%;
+    background: var(--sage);
+    flex-shrink: 0;
+  }
+  .arch-caption .tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  /* Tab 1 Fallback: 3-Layer Permission Gate */
+  .gate-layers {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .gate-layer { padding: 14px 12px 14px 0; min-width: 0; }
+  .gate-layer + .gate-layer { padding-left: 14px; border-left: 1px solid var(--line); }
+  .gate-layer span { display: block; font-family: var(--mono); font-size: 9.5px; color: var(--sage); margin-bottom: 4px; }
+  .gate-layer strong { display: block; font-size: 12.5px; font-weight: 500; color: var(--ink); }
+  .gate-layer small { font-family: var(--mono); font-size: 10px; color: var(--dim); }
+
+  .gate-card {
+    border: 1px solid var(--line-2);
+    border-radius: 8px;
+    background: #0b0c10;
+    padding: 18px 20px;
+  }
+  .gate-card-top {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-bottom: 10px;
+  }
+  .gate-card-top b { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); font-weight: 500; }
+  .gate-card-top b::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--sage); }
+
+  .gate-cmd {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: #07080b;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink);
+    margin-bottom: 14px;
+  }
+  .gate-cmd em { font-style: normal; color: var(--sage-bright); font-size: 11px; }
+
+  .gate-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .gate-btn {
+    padding: 6.5px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line-2);
+    font-size: 12px;
+    color: var(--ink-2);
+    transition: all 0.2s var(--ease);
+  }
+  .gate-btn:hover { border-color: var(--line-3); color: var(--ink); }
+  .gate-btn.pri {
+    background: linear-gradient(180deg, #fcfbf8, #e2dfd7);
+    color: #050507;
+    border-color: transparent;
+    font-weight: 560;
+  }
+
+  .gate-res {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 14px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .gate-res.show { display: flex; }
+  .gate-res.ok { background: var(--sage-bg); border: 1px solid var(--sage-line); color: var(--sage-bright); }
+  .gate-res.deny { background: rgba(243, 241, 235, 0.04); border: 1px solid var(--line-2); color: var(--ink-2); }
+  .gate-reset { font-size: 11px; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+
+  /* Tab 2 Fallback: /rewind Timeline & Live Diff */
+  .rw-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .rw-diff {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.75;
+  }
+  .rw-diff .add { color: var(--sage-bright); background: rgba(110, 194, 149, 0.09); padding: 2px 8px; border-radius: 3px; }
+  .rw-diff .del { color: #9c7d81; background: rgba(243, 241, 235, 0.025); padding: 2px 8px; border-radius: 3px; text-decoration: line-through; }
+  .rw-diff .ctx { color: var(--muted); padding: 2px 8px; }
+
+  .rw-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .rw-pills { display: flex; gap: 6px; }
+  .rw-pill {
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    transition: all 0.2s var(--ease);
+  }
+  .rw-pill.active { border-color: var(--sage-line); background: var(--sage-bg); color: var(--ink); }
+
+  /* Tab 3: Circular Reveal Fallback & Authentic Textual TUI */
+  .reveal-sim {
+    position: relative;
+    flex: 1;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    overflow: hidden;
+    background: #0a0b0f;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 18px 20px;
+  }
+  .reveal-sim.is-light {
+    background: #eceae4;
+    color: #16161a;
+  }
+  .reveal-sim.is-light .reveal-muted { color: #5b5953; }
+
+  .tui-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    padding: 24px 26px;
+    background: #08090c;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .tui-overlay.hidden { display: none; }
+  .arch-screen:has(.tui-overlay:not(.hidden)) .screen-progress { display: none; }
+  .tui-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+    font-size: 11px;
+  }
+  .tui-head b { color: var(--ink); font-weight: 500; }
+  .tui-mode { color: var(--sage-bright); font-size: 10.5px; }
+  .tui-list { display: flex; flex-direction: column; gap: 10px; margin: auto 0; }
+  .tui-row {
+    display: grid;
+    grid-template-columns: 18px 80px minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: center;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(243, 241, 235, 0.04);
+  }
+  .tui-row .ok { color: var(--sage); }
+  .tui-row .spin {
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(243, 241, 235, 0.16);
+    border-top-color: var(--sage-bright);
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .tui-row .nm { color: var(--ink); }
+  .tui-row .pt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tui-row .tm { font-size: 10.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .tui-foot {
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--dim);
+  }
+  .tui-cursor {
+    display: inline-block;
+    width: 6px; height: 11px;
+    background: var(--sage);
+    vertical-align: -1px;
+    margin-left: 5px;
+    animation: blink 1.1s steps(2, start) infinite;
+  }
+  @keyframes blink { to { visibility: hidden; } }
+
+  /* ==========================================================================
+     Act 4: Model Sovereignty Blueprint (Pure Monochrome Obsidian & Titanium)
+     ========================================================================== */
+  .proto-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 28px;
+  }
+  .proto-col {
+    min-width: 0;
+    padding: 18px 22px 18px 0;
+  }
+  .proto-col + .proto-col {
+    padding-left: 22px;
+    border-left: 1px solid var(--line);
+  }
+  .proto-col code {
+    font-size: 11.5px;
+    color: var(--ink);
+    margin-right: 8px;
+  }
+  .proto-col span {
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  .eco-filters {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .eco-filter {
+    padding: 5px 13px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--muted);
+    transition: all 0.2s var(--ease);
+  }
+  .eco-filter:hover { border-color: var(--line-2); color: var(--ink-2); }
+  .eco-filter.active {
+    border-color: var(--line-3);
+    background: rgba(243, 241, 235, 0.06);
+    color: var(--ink);
+  }
+
+  .eco-blueprint {
+    border: 1px solid var(--line);
+    background: var(--bg-zone);
+  }
+
+  .provider-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .pv-cell {
+    position: relative;
+    min-width: 0;
+    padding: 18px 20px;
+    text-align: left;
+    border-right: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    transition: background 0.22s var(--ease);
+  }
+  .pv-cell.hidden { display: none; }
+  .pv-cell::before {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; top: 0;
+    height: 1.5px;
+    background: var(--sage);
+    opacity: 0;
+    transition: opacity 0.22s var(--ease);
+  }
+  .pv-cell:hover { background: rgba(243, 241, 235, 0.025); }
+  .pv-cell.active { background: rgba(243, 241, 235, 0.045); }
+  .pv-cell.active::before { opacity: 1; }
+
+  .pv-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .pv-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+  .pv-cell.active .pv-name { color: var(--ink); }
+  .pv-dot {
+    width: 4.5px; height: 4.5px;
+    border-radius: 50%;
+    background: var(--sage);
+    opacity: 0;
+    transition: opacity 0.2s var(--ease);
+  }
+  .pv-cell.active .pv-dot { opacity: 1; }
+
+  .pv-proto {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--dim);
+    flex-shrink: 0;
+  }
+  .pv-cell.active .pv-proto { color: var(--sage-bright); }
+
+  .pv-sub {
+    display: block;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Integrated Horizontal Blueprint Panel */
+  .eco-detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    background: var(--bg-code);
+  }
+
+  .eco-info {
+    min-width: 0;
+    padding: 28px 30px;
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 20px;
+  }
+
+  .eco-info-head h3 {
+    font-size: 18px;
+    font-weight: 520;
+    color: var(--ink);
+    margin-bottom: 6px;
+  }
+  .eco-info-head p {
+    font-size: 13px;
+    line-height: 1.72;
+    color: var(--muted);
+  }
+
+  .eco-caps {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 14px;
+  }
+  .eco-caps span {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2.5px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--ink-2);
+  }
+
+  .eco-meta-rows {
+    border-top: 1px solid var(--line);
+  }
+  .eco-meta-row {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: 12px;
+    padding: 9px 0;
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+  }
+  .eco-meta-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  .eco-meta-row span { color: var(--dim); }
+  .eco-meta-row strong {
+    font-family: var(--mono);
+    font-weight: 400;
+    color: var(--ink-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .eco-code-pane {
+    min-width: 0;
+    padding: 22px 26px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .eco-code-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .eco-code-file {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+  }
+  .eco-code-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .quiet-btn {
+    padding: 3.5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    transition: all 0.2s var(--ease);
+  }
+  .quiet-btn:hover { border-color: var(--line-2); color: var(--ink); }
+  .quiet-btn.is-copied { border-color: var(--sage-line); color: var(--sage-bright); }
+
+  .eco-code-pane pre {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.9;
+    color: var(--ink-2);
+    overflow-x: auto;
+    min-height: 136px;
+    counter-reset: yline;
+  }
+  .eco-code-pane pre code { padding: 0; border: 0; background: none; font-size: inherit; color: inherit; display: block; }
+  .yline {
+    display: block;
+    position: relative;
+    padding-left: 30px;
+    counter-increment: yline;
+  }
+  .yline::before {
+    content: counter(yline);
+    position: absolute;
+    left: 0; width: 18px;
+    text-align: right;
+    color: rgba(243, 241, 235, 0.18);
+    font-size: 10.5px;
+    user-select: none;
+  }
+  .c-k { color: var(--ink); }
+  .c-s { color: var(--sage-bright); }
+  .c-c { color: var(--dim); }
+
+  .eco-footnote {
+    margin-top: 18px;
+    font-size: 12px;
+    color: var(--dim);
+    text-align: center;
+  }
+
+  /* ==========================================================================
+     Act 5: Equal-Width 3-Column Architectural Download Pavilions
+     ========================================================================== */
+  .dl-pavilion {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    width: 100%;
+  }
+
+  .dl-col {
+    position: relative;
+    min-width: 0;
+    overflow: hidden;
+    padding: 40px 32px 36px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 28px;
+  }
+  .dl-col:first-child { padding-left: 0; }
+  .dl-col:last-child { padding-right: 0; }
+  .dl-col + .dl-col { border-left: 1px solid var(--line); }
+
+  .dl-col.is-current::before {
+    content: "";
+    position: absolute;
+    top: -1px; left: 0; right: 0;
+    height: 1.5px;
+    background: linear-gradient(90deg, var(--sage), rgba(243, 241, 235, 0.45), transparent);
+  }
+
+  .dl-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 18px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.06em;
+    color: var(--dim);
+  }
+  .dl-meta svg { color: var(--ink-2); flex-shrink: 0; }
+
+  .os-active-tag {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--sage-bright);
+  }
+  .os-active-tag::before {
+    content: "";
+    width: 5px; height: 5px;
+    border-radius: 50%;
+    background: var(--sage);
+  }
+  .dl-col.is-current .os-active-tag { display: inline-flex; }
+
+  .dl-col h3 {
+    font-size: 20px;
+    font-weight: 520;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    margin-bottom: 10px;
+  }
+  .dl-col p {
+    font-size: 13px;
+    line-height: 1.74;
+    color: var(--muted);
+    min-height: 68px;
+  }
+  .dl-cta-wrap { margin-top: 22px; }
+
+  /* Zero-Overflow Inline CLI Zone */
+  .dl-cli {
+    min-width: 0;
+    width: 100%;
+    padding-top: 20px;
+    border-top: 1px solid var(--line);
+  }
+  .dl-inline-tabs {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .dl-inline-tab {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+    padding-bottom: 3px;
+    border-bottom: 1px solid transparent;
+    transition: color 0.2s var(--ease), border-color 0.2s var(--ease);
+  }
+  .dl-inline-tab:hover { color: var(--ink-2); }
+  .dl-inline-tab.active {
+    color: var(--ink);
+    border-bottom-color: var(--sage);
+  }
+
+  .dl-cmd-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    padding: 9px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--bg-code);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-2);
+    text-align: left;
+    transition: border-color 0.2s var(--ease), color 0.2s var(--ease);
+  }
+  .dl-cmd-bar:hover { border-color: var(--line-2); color: var(--ink); }
+  .dl-cmd-bar.is-copied { border-color: var(--sage-line); }
+  .dl-cmd-bar code {
+    flex: 1 1 0%;
+    min-width: 0;
+    display: block;
+    padding: 0; border: 0; background: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    color: inherit;
+  }
+  .dl-cmd-bar .cp-txt {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    color: var(--dim);
+    transition: color 0.2s var(--ease);
+  }
+  .dl-cmd-bar:hover .cp-txt { color: var(--ink); }
+  .dl-cmd-bar.is-copied .cp-txt { color: var(--sage-bright); }
+
+  /* 4-Column Architectural CLI Strip */
+  .cli-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-bottom: 1px solid var(--line);
+  }
+  .cli-item {
+    min-width: 0;
+    padding: 20px 22px 20px 0;
+    text-align: left;
+  }
+  .cli-item + .cli-item {
+    padding-left: 22px;
+    border-left: 1px solid var(--line);
+  }
+  .cli-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+  }
+  .cli-item code { font-size: 12px; color: var(--ink); }
+  .cli-item .copy-ind {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    opacity: 0;
+    transition: opacity 0.2s var(--ease), color 0.2s var(--ease);
+  }
+  .cli-item:hover .copy-ind { opacity: 1; color: var(--ink-2); }
+  .cli-item.is-copied .copy-ind { opacity: 1; color: var(--sage-bright); }
+  .cli-item span { display: block; font-size: 12px; color: var(--muted); }
+
+  /* Quiet Expandable Engineering Verification Row */
+  .verify-details {
+    border-bottom: 1px solid var(--line);
+  }
+  .verify-details summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 18px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    font-size: 12.5px;
+    color: var(--muted);
+    transition: color 0.2s var(--ease);
+  }
+  .verify-details summary::-webkit-details-marker { display: none; }
+  .verify-details summary:hover { color: var(--ink-2); }
+  .verify-toggle-lbl {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--sage-bright);
+    flex-shrink: 0;
+  }
+  .verify-details[open] .verify-toggle-lbl .plus { display: none; }
+  .verify-details:not([open]) .verify-toggle-lbl .minus { display: none; }
+
+  .verify-body {
+    padding: 20px 0 28px;
+    border-top: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 28px;
+  }
+  .verify-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .verify-col strong {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink);
+    margin-bottom: 5px;
+  }
+  .verify-col p {
+    font-size: 12px;
+    line-height: 1.68;
+    color: var(--muted);
+  }
+  .verify-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+  /* ==========================================================================
+     Closing Band & Architectural Footer
+     ========================================================================== */
+  .finale {
+    position: relative;
+    padding: 118px 0 108px;
+    text-align: center;
+    overflow: hidden;
+  }
+  .finale::before {
+    content: "";
+    position: absolute;
+    left: 50%; bottom: -210px;
+    width: 880px; height: 390px;
+    margin-left: -440px;
+    background:
+      radial-gradient(closest-side, rgba(243, 241, 235, 0.06), transparent 72%),
+      radial-gradient(340px 160px at 50% 42%, rgba(110, 194, 149, 0.08), transparent 72%);
+    pointer-events: none;
+  }
+  .finale .kicker { margin-bottom: 14px; color: var(--sage-bright); }
+  .finale h2 {
+    font-size: clamp(30px, 4.2vw, 50px);
+    line-height: 1.14;
+    letter-spacing: -0.032em;
+    font-weight: 520;
+    margin-bottom: 16px;
+    background: linear-gradient(180deg, #ffffff 15%, #b5b2aa 115%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .finale p {
+    font-size: 15px;
+    color: var(--muted);
+    margin-bottom: 34px;
+  }
+
+  footer {
+    position: relative;
+    padding: 58px 0 40px;
+    font-size: 12.5px;
+    color: var(--dim);
+  }
+  footer::before {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; top: 0;
+    height: 1px;
+    background: var(--hair-grad);
+  }
+
+  .footer-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
+    gap: 36px;
+    padding-bottom: 42px;
+  }
+  .footer-brand p {
+    margin-top: 12px;
+    font-size: 12.5px;
+    line-height: 1.8;
+    color: var(--muted);
+    max-width: 290px;
+  }
+  .footer-col h4 {
+    font-size: 11.5px;
+    font-weight: 520;
+    color: var(--ink-2);
+    margin-bottom: 14px;
+    letter-spacing: 0.04em;
+  }
+  .footer-col ul { list-style: none; display: flex; flex-direction: column; gap: 9px; }
+  .footer-col a { color: var(--muted); transition: color 0.2s var(--ease); }
+  .footer-col a:hover { color: var(--ink); }
+
+  .footer-bottom {
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+  }
+  .footer-bottom a { color: var(--muted); transition: color 0.2s var(--ease); }
+  .footer-bottom a:hover { color: var(--ink); }
+
+  /* Global Frosted Obsidian Toast */
+  .toast {
+    position: fixed;
+    left: 50%; bottom: 26px;
+    z-index: 120;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 18px;
+    border-radius: 999px;
+    border: 1px solid var(--line-2);
+    background: rgba(13, 13, 18, 0.92);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 18px 40px -10px rgba(0, 0, 0, 0.85);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink);
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(-50%, 12px);
+    transition: opacity 0.22s var(--ease), transform 0.25s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .toast i { width: 5.5px; height: 5.5px; border-radius: 50%; background: var(--sage); }
+
+  /* Scroll Reveal */
+  html.js-reveal .rise {
+    opacity: 0;
+    transform: translateY(14px);
+    transition: opacity 0.85s var(--ease-soft), transform 0.95s var(--ease);
+  }
+  html.js-reveal .rise.in { opacity: 1; transform: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .pulse-dot, .tui-row .spin, .tui-cursor, .live-chip i { animation: none; }
+    .stage-tilt { transform: none !important; }
+    .at-blob, .at-rings, .at-beam, .at-pulse path, .at-card, .at-chip { animation: none !important; }
+    .btn-platinum::after { display: none; }
+    html.js-reveal .rise { opacity: 1 !important; transform: none !important; transition: none !important; }
+  }
+
+  /* ==========================================================================
+     Responsive Breakpoints (1024px & 640px)
+     ========================================================================== */
+  @media (max-width: 1024px) {
+    .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metric-cell:nth-child(odd) { padding-left: 0; border-left: 0; }
+    .metric-cell:nth-child(n+3) { border-top: 1px solid var(--line); }
+    .arch-panel.active { grid-template-columns: minmax(0, 1fr); gap: 36px; }
+    .proto-strip { grid-template-columns: minmax(0, 1fr); }
+    .proto-col, .proto-col + .proto-col { padding: 14px 0; border-left: 0; border-top: 1px solid var(--line); }
+    .proto-col:first-child { border-top: 0; }
+    .eco-detail { grid-template-columns: minmax(0, 1fr); }
+    .eco-info { border-right: 0; border-bottom: 1px solid var(--line); }
+    .dl-pavilion { grid-template-columns: minmax(0, 1fr); }
+    .dl-col { padding: 32px 0; }
+    .dl-col + .dl-col { border-left: 0; border-top: 1px solid var(--line); }
+    .dl-col p { min-height: 0; }
+    .cli-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cli-item:nth-child(odd) { padding-left: 0; border-left: 0; }
+    .cli-item:nth-child(n+3) { border-top: 1px solid var(--line); }
+    .verify-body { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+    .footer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .desk-body { grid-template-columns: minmax(0, 1fr) 240px; }
+    .desk-left { display: none; }
+  }
+
+  @media (max-width: 640px) {
+    .wrap { padding: 0 22px; }
+    .nav-links, .brand-ver { display: none; }
+    .hero { padding: 112px 0 72px; }
+    .sec-band { padding: 76px 0; }
+    .finale { padding: 84px 0; }
+    .provider-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metrics-grid, .cli-strip, .footer-grid, .gate-layers { grid-template-columns: minmax(0, 1fr); }
+    .metric-cell, .metric-cell + .metric-cell,
+    .cli-item, .cli-item + .cli-item { padding: 22px 0; border-left: 0; border-top: 1px solid var(--line); }
+    .metric-cell:first-child, .cli-item:first-child { border-top: 0; }
+    .gate-layer + .gate-layer { padding-left: 0; border-left: 0; border-top: 1px solid var(--line); }
+    .arch-point { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .desk-body { grid-template-columns: minmax(0, 1fr); }
+    .desk-right { display: none; }
+    .stage-steps { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+    .stage-step span, .stage-step em { display: none; }
+    .stage-caption { left: 8px; right: auto; bottom: 10px; max-width: calc(100% - 16px); padding: 5px 10px 5px 8px; gap: 8px; border-radius: 8px; }
+    .cap-idx { min-width: 0; padding-right: 8px; font-size: 10px; }
+    .cap-body span { display: none; }
+    .cap-body strong { font-size: 11.5px; }
+    .cam-zoom { display: none; }
+    .arch-screen.fallback-active { aspect-ratio: auto; min-height: 330px; }
+    .tui-row { grid-template-columns: 16px 68px minmax(0, 1fr); font-size: 11px; }
+    .tui-row .tm { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="bg-key" aria-hidden="true"></div>
+<div class="grid-plane" aria-hidden="true"><i></i></div>
+<div class="scroll-line" id="scroll-line" aria-hidden="true"></div>
+<a class="skip-link" href="#top">跳至正文</a>
+
+<!-- ==========================================================================
+     Navigation Bar
+     ========================================================================== -->
+<header id="hdr">
+  <div class="wrap nav">
+    <a class="brand" href="#top">
+      <span class="brand-mark" aria-hidden="true">
+        <img src="assets/brand-mark.svg" width="16" height="16" alt="" style="display:block;"
+             onerror="this.onerror=null;this.src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 fill=%22none%22%3E%3Cpath d=%22M4.5 12h3.5l2.2-5.5 3.6 11 2-5.5h3.7%22 stroke=%22%23f3f1eb%22 stroke-width=%221.6%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E%3Ccircle cx=%2219.5%22 cy=%2212%22 r=%221.7%22 fill=%22%236ec295%22/%3E%3C/svg%3E';">
+      </span>
+      <span>CodePulse</span>
+      <span class="brand-ver">v0.1.0</span>
+    </a>
+
+    <div class="nav-right">
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#architecture">架构与治理</a>
+        <a href="#ecosystem">模型主权</a>
+        <a href="#downloads">下载部署</a>
+        <a href="https://github.com/Fish-GitNovice/CodePulse" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <a class="btn-platinum sm" href="#downloads">下载客户端</a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- ========================================================================
+       Act 1: Hero & Widescreen Real-Machine Stage
+       ======================================================================== -->
+  <section class="hero">
+    <div class="wrap">
+      <a class="release-pill rise" href="https://github.com/Fish-GitNovice/CodePulse/blob/master/CHANGELOG.md" target="_blank" rel="noopener">
+        <i class="pulse-dot" aria-hidden="true"></i>
+        <span class="release-ver">v0.1.0</span>
+        <i class="release-sep" aria-hidden="true"></i>
+        <span>Windows / macOS 独立安装包与跨平台 CLI (pip / uv) 现已发布 →</span>
+      </a>
+
+      <h1 class="rise">本地运行的通用智能体工作台</h1>
+
+      <p class="hero-sub rise">
+        面向深度研究、文档工程、数据分析与软件开发。原生解析多模态文档、精准重构多文件仓库，每一步都在三层权限引擎与逐轮检查点保护下完成。
+      </p>
+
+      <div class="hero-actions rise">
+        <a class="btn-platinum" id="hero-primary-btn" href="https://github.com/Fish-GitNovice/CodePulse/releases/latest" target="_blank" rel="noopener">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2.5v8.5m0 0 3.2-3.2M8 11 4.8 7.8M2.5 13.5h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="hero-primary-label">下载 Windows 桌面端</span>
+        </a>
+
+        <button class="cmd-pill" type="button"
+                data-copy="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git"
+                data-toast="已复制 uv 全局安装命令">
+          <span class="pr">$</span>
+          <code>uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git</code>
+          <span class="cp">复制</span>
+        </button>
+
+        <a class="hero-all-link" href="#downloads">全部平台 ↓</a>
+      </div>
+
+      <p class="hero-meta rise">
+        Windows 10/11 · macOS 13+ Apple Silicon · Linux (Python 3.12+) · 无需强制登录云端账号
+      </p>
+
+      <!-- Widescreen Frameless-Glass Hero Stage -->
+      <div class="stage-wrap rise" id="stage-wrap">
+        <div class="stage-ambient" id="stage-ambient" aria-hidden="true"><canvas width="64" height="40"></canvas></div>
+        <div class="stage-tilt" id="stage-tilt" data-view="atelier">
+
+        <!-- Atelier: the recording, sliced live into floating exhibit panels -->
+        <div class="atelier" id="atelier" role="img" aria-label="CodePulse 实机录屏艺术构图：对话推理流、实时文件与关键时刻特写">
+          <div class="at-bg" aria-hidden="true">
+            <i class="at-blob a"></i><i class="at-blob b"></i><i class="at-blob c"></i>
+            <div class="at-grid"></div>
+            <svg class="at-rings" viewBox="0 0 600 600" fill="none">
+              <circle cx="300" cy="300" r="150"/>
+              <circle cx="300" cy="300" r="215" class="dash"/>
+              <circle cx="300" cy="300" r="290"/>
+              <circle cx="300" cy="10" r="3" class="dot"/>
+            </svg>
+            <div class="at-beam"></div>
+            <svg class="at-pulse" viewBox="0 0 1120 120" preserveAspectRatio="none">
+              <path d="M0 70 H360 L392 70 L410 22 L436 108 L456 48 L470 70 H1120"/>
+            </svg>
+          </div>
+
+          <div class="at-corner tl" aria-hidden="true">CODEPULSE <b>/</b> LIVE ATELIER</div>
+          <div class="at-corner br" aria-hidden="true">REAL CAPTURE · 60 FPS · 2064×1280</div>
+
+          <div class="at-type" id="at-type">
+            <span class="at-kicker">CHAPTER <em>/ 05</em></span>
+            <span class="at-num" id="at-num">01</span>
+            <strong id="at-title">打开本地工作区</strong>
+            <p id="at-sub">右栏直接审阅 gateway_engine.py：同步串行、没有背压</p>
+          </div>
+
+          <div class="at-layer l-chat" style="--d:8">
+            <figure class="at-card at-chat">
+              <figcaption><b>FIG.A</b> 推理流 · Conversation</figcaption>
+              <div class="at-canvas"><canvas data-crop=".2,.035,.58,.885"></canvas><i class="at-lift" id="at-lift"></i></div>
+            </figure>
+          </div>
+
+          <div class="at-layer l-code" style="--d:18">
+            <figure class="at-card at-code">
+              <figcaption><b>FIG.B</b> 实时文件 · Editor</figcaption>
+              <div class="at-canvas"><canvas data-crop=".6,.035,.995,.70"></canvas></div>
+            </figure>
+          </div>
+
+          <div class="at-layer l-pop" id="at-pop" style="--d:30">
+            <figure class="at-card at-focus">
+              <figcaption><b>FOCUS</b> <span id="at-pop-label">下达任务</span></figcaption>
+              <div class="at-canvas"><canvas id="at-pop-canvas"></canvas></div>
+            </figure>
+          </div>
+
+          <div class="at-chip c1" id="at-chip-a"><i></i><span>本地工作区 · StreamFlow</span></div>
+          <div class="at-chip c2" id="at-chip-b"><i></i><span>DeepSeek-R1 · 默认权限</span></div>
+
+          <div class="screen-progress at-progress" id="at-progress" aria-hidden="true"><i></i></div>
+        </div>
+
+        <div class="museum-bezel">
+          <div class="lit-frame" data-lit>
+            <div class="stage-screen" id="stage-screen">
+              <div class="cam" id="hero-cam">
+                <video id="demo-video" autoplay loop muted playsinline preload="auto" poster="assets/codepulse-agent-engineering-poster.png"
+                       aria-label="CodePulse StreamFlow 异步网关重构与并发验证实机交互视频">
+                  <source src="assets/codepulse-agent-engineering-v4.mp4?v=enc3" type="video/mp4">
+                  <source src="assets/codepulse-agent-engineering-v4.webm?v=enc3" type="video/webm">
+                </video>
+              </div>
+              <div class="cam-spot" aria-hidden="true"></div>
+              <div class="cam-vignette" aria-hidden="true"></div>
+
+              <div class="stage-caption" id="stage-caption" aria-live="polite">
+                <span class="cap-idx" id="cap-idx">01</span>
+                <div class="cap-body">
+                  <strong id="cap-title">打开本地工作区</strong>
+                  <span id="cap-sub">右栏直接审阅 gateway_engine.py：同步串行、没有背压</span>
+                </div>
+              </div>
+
+              <!-- Smart Preview Fallback (auto-hides when real video loads) -->
+              <div class="desk-sim" id="desk-sim" aria-hidden="true">
+                <div class="desk-bar">
+                  <div class="desk-dots"><i></i><i></i><i></i></div>
+                  <span>CodePulse — ~/workspace/streamflow-gateway</span>
+                  <span class="desk-status"><i></i>LOCAL · 3-LAYER GATE</span>
+                </div>
+                <div class="desk-body">
+                  <aside class="desk-left">
+                    <div>
+                      <div class="desk-lbl">Workspace</div>
+                      <ul class="desk-tree">
+                        <li class="active"><span>src/gateway.py</span><span class="tag">M</span></li>
+                        <li><span>src/router.py</span><span class="tag">A</span></li>
+                        <li><span>src/pool.py</span><span class="tag">A</span></li>
+                        <li><span>tests/test_load.py</span></li>
+                        <li><span>CODEPULSE.md</span></li>
+                      </ul>
+                    </div>
+                    <div>
+                      <div class="desk-lbl">Sessions</div>
+                      <ul class="desk-tree">
+                        <li class="active"><span>#04 异步网关重构</span></li>
+                        <li><span>#03 并发压测分析</span></li>
+                      </ul>
+                    </div>
+                  </aside>
+
+                  <div class="desk-mid">
+                    <div class="desk-prompt">
+                      <b>TASK</b>重构 StreamFlow 异步网关，拆分连接池与路由模块，确保并发压测零回归。
+                    </div>
+                    <div class="desk-logs" id="sim-logs"></div>
+                    <div class="desk-gate" id="sim-gate">
+                      <div class="desk-gate-top">
+                        <span class="desk-gate-tag" id="sim-gate-tag">WRITE-APPROVAL · 等待本机授权</span>
+                        <span id="sim-gate-scope">Scope: src/</span>
+                      </div>
+                      <div class="desk-gate-desc" id="sim-gate-desc">edit src/gateway.py (-48 +19) · create src/router.py (+64)</div>
+                      <div class="desk-gate-btns">
+                        <span class="desk-gbtn pri">批准本轮写入</span>
+                        <span class="desk-gbtn">仅本次</span>
+                        <span class="desk-gbtn">拒绝</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <aside class="desk-right">
+                    <div class="desk-diff-head">
+                      <span id="sim-diff-title">Diff · src/gateway.py</span>
+                      <span class="desk-cp" id="sim-cp">/rewind #03</span>
+                    </div>
+                    <div class="desk-diff-lines" id="sim-diff-lines"></div>
+                  </aside>
+                </div>
+              </div>
+
+              <div class="stage-progress" id="stage-progress" role="slider" aria-label="视频播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="stage-progress-track">
+                  <div class="stage-progress-fill" id="stage-progress-fill"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        </div>
+
+        <div class="stage-controls">
+          <div class="stage-left">
+            <span class="live-chip"><i aria-hidden="true"></i>REAL CAPTURE</span>
+            <span class="stage-title">StreamFlow 多模块工程重构实录</span>
+          </div>
+          <div class="stage-right">
+            <span class="cam-zoom" id="cam-zoom" aria-hidden="true">×1.00</span>
+            <div class="view-switch" role="group" aria-label="展示方式">
+              <button type="button" data-view="atelier" aria-pressed="true">艺术构图</button>
+              <button type="button" data-view="full" aria-pressed="false">全屏实录</button>
+            </div>
+            <span id="video-time">0:00 / 0:11</span>
+            <button class="flow-toggle" type="button" id="flow-play-btn" aria-pressed="true">
+              <i aria-hidden="true"></i>
+              <span>实时播放中</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="stage-steps" id="stage-steps" aria-label="演示章节跳转">
+          <button class="stage-step is-current" type="button" data-t="0"><b>01<em> · 0:00</em></b><span>下达任务</span></button>
+          <button class="stage-step" type="button" data-t="4.8"><b>02<em> · 0:04</em></b><span>只读调查</span></button>
+          <button class="stage-step" type="button" data-t="6.0"><b>03<em> · 0:06</em></b><span>写前审批</span></button>
+          <button class="stage-step" type="button" data-t="7.3"><b>04<em> · 0:07</em></b><span>拆分模块</span></button>
+          <button class="stage-step" type="button" data-t="8.2"><b>05<em> · 0:08</em></b><span>回归验证</span></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================================================================
+       Act 2: Architectural Metrics Ledger
+       ======================================================================== -->
+  <section class="metrics-band" aria-label="核心架构指标">
+    <div class="wrap">
+      <div class="metrics-grid rise">
+        <div class="metric-cell">
+          <span class="metric-idx">01 / GOVERNANCE</span>
+          <div class="metric-val">3-Layer</div>
+          <div class="metric-label">固定顺序三层权限过滤，本轮任务范围层永远优先于权限档位</div>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-idx">02 / ENGINEERING</span>
+          <div class="metric-val">16+ Git</div>
+          <div class="metric-label">内置结构化 Git 工具、<code>repo_map</code> 符号导航与 Worktree 隔离</div>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-idx">03 / RECOVERY</span>
+          <div class="metric-val">/rewind</div>
+          <div class="metric-label">文件修改前自动建立 <code>FileHistory</code> 检查点，支持对话与代码无损回退</div>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-idx">04 / PROVIDERS</span>
+          <div class="metric-val">12+ 预设</div>
+          <div class="metric-label">内置国内外主流云端、Coding Plan 套餐与全离线本地端点目录</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================================================================
+       Act 3: 3-in-1 Interactive Architecture Theater
+       ======================================================================== -->
+  <section class="sec-band" id="architecture">
+    <span id="governance" style="position:absolute;top:-24px;"></span>
+    <span id="workbench" style="position:absolute;top:-24px;"></span>
+    <span id="runtime" style="position:absolute;top:-24px;"></span>
+
+    <div class="wrap">
+      <div class="sec-head rise">
+        <span class="kicker">SYSTEM ARCHITECTURE · <span class="serif-accent" style="text-transform:none;letter-spacing:.02em;font-size:14px;color:var(--ink-2);">built for sovereignty</span></span>
+        <h2>清晰、可控、可回滚的本机工程底盘</h2>
+      </div>
+
+      <div class="arch-tabs-wrap rise" id="arch-tabs" role="tablist" aria-label="核心架构切换">
+        <button class="arch-tab active" type="button" role="tab" aria-selected="true" data-arch-tab="0"><b>01</b>三层权限治理</button>
+        <button class="arch-tab" type="button" role="tab" aria-selected="false" data-arch-tab="1"><b>02</b>三栏工作台与回滚</button>
+        <button class="arch-tab" type="button" role="tab" aria-selected="false" data-arch-tab="2"><b>03</b>双端同核与扩展生态</button>
+        <span class="arch-tab-line" id="arch-tab-line" aria-hidden="true"></span>
+      </div>
+
+      <!-- Tab 1: Deterministic Governance -->
+      <div class="arch-panel active rise" data-arch-panel="0" role="tabpanel">
+        <div class="arch-copy">
+          <h3>三层权限引擎与写前审批</h3>
+          <p>每一次工具调用都必须依次经过「显式规则层」「本轮任务范围层」与「权限档位层」。只读调查自动放行；凡涉及磁盘写入、文件覆写或系统命令，均弹出原生确认卡片。</p>
+          <div class="arch-points">
+            <div class="arch-point">
+              <strong>规则层优先裁决</strong>
+              <span>任意层级的 <code>deny</code> 优先于 <code>allow</code>，仓库附带的项目规则变更需经确认生效。</span>
+            </div>
+            <div class="arch-point">
+              <strong>任务范围锁定</strong>
+              <span>整理文档时即使切至完全访问，范围层依然阻断跨意图触及无关源码目录。</span>
+            </div>
+            <div class="arch-point">
+              <strong>真实账号边界</strong>
+              <span>非系统级虚拟沙箱，获准命令直接以当前操作系统登录账号权限运行，清晰无黑盒。</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="arch-media">
+          <div class="lit-frame" data-lit>
+            <div class="arch-screen" data-arch-screen>
+              <div class="cam" data-cam="[[0,.5,.5,1],[0.15,.5,.5,1],[0.75,.42,.27,1.6],[1.05,.42,.28,1.6],[1.55,.6,.75,1.6],[4.2,.6,.75,1.6],[4.8,.6,.24,1.55],[5.9,.6,.24,1.55],[6.6,.5,.5,1]]">
+                <video autoplay loop muted playsinline preload="metadata" aria-label="CodePulse 原生写前审批卡片实拍视频">
+                  <source src="assets/spot-approval-v6.mp4?v=enc3" type="video/mp4">
+                  <source src="assets/spot-approval-v6.webm?v=enc3" type="video/webm">
+                </video>
+              </div>
+              <div class="cam-spot" aria-hidden="true"></div>
+              <div class="screen-progress" aria-hidden="true"><i></i></div>
+              <div class="arch-fallback">
+                <div class="gate-layers">
+                  <div class="gate-layer">
+                    <span>LAYER 01</span>
+                    <strong>显式规则层</strong>
+                    <small>PASS · deny &gt; allow</small>
+                  </div>
+                  <div class="gate-layer">
+                    <span>LAYER 02</span>
+                    <strong>任务范围锁定</strong>
+                    <small>LOCKED: src/gateway/</small>
+                  </div>
+                  <div class="gate-layer">
+                    <span>LAYER 03</span>
+                    <strong>权限档位层</strong>
+                    <small id="gate-l3-lbl">AWAIT APPROVAL</small>
+                  </div>
+                </div>
+                <div class="gate-card">
+                  <div class="gate-card-top">
+                    <b>原生写前审批卡片</b>
+                    <span>OS User: local</span>
+                  </div>
+                  <div class="gate-cmd">
+                    <span>edit_file · src/gateway/router.py</span>
+                    <em>+28  -14</em>
+                  </div>
+                  <div class="gate-actions" id="gate-actions">
+                    <button class="gate-btn pri" type="button" data-gate-act="once">批准本次</button>
+                    <button class="gate-btn" type="button" data-gate-act="deny">拒绝</button>
+                  </div>
+                  <div class="gate-res" id="gate-res">
+                    <span id="gate-res-msg"></span>
+                    <button class="gate-reset" type="button" id="gate-reset">重置演示</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="arch-caption">
+            <span>实机审批卡片：等待授权确认后再执行磁盘写入，全过程因果可溯</span>
+            <span class="tag">默认权限模式</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Three-Column Workbench & /rewind -->
+      <div class="arch-panel" data-arch-panel="1" role="tabpanel">
+        <div class="arch-copy">
+          <h3>三栏工作台、文档管线与逐轮回滚</h3>
+          <p>工作区可以是任意本地目录，不要求必须是 Git 仓库。左侧管理工作空间与会话草稿，中间专注推理流，右侧按需展开文件树、多模态文档渲染及精确 Diff。</p>
+          <div class="arch-points">
+            <div class="arch-point">
+              <strong>多模态文档管线</strong>
+              <span>原生解析 PDF、Word、Excel，支持 RapidOCR 本地扫描识别与 <code>validate_file</code> 校验。</span>
+            </div>
+            <div class="arch-point">
+              <strong>九段式上下文压缩</strong>
+              <span>工具输出超 64,000 字符自动落盘再返回预览，长程会话接近上限时自动归档摘要。</span>
+            </div>
+            <div class="arch-point">
+              <strong>实时 Diff 与快照</strong>
+              <span><code>Ctrl+B</code> 切换右侧文件树、文档渲染与变更 Diff，<code>FileHistory</code> 支持 <code>/rewind</code> 无损还原。</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="arch-media">
+          <div class="lit-frame" data-lit>
+            <div class="arch-screen" data-arch-screen>
+              <div class="cam" data-cam="[[0,.5,.5,1],[0.1,.5,.5,1],[0.7,.8,.27,1.5],[1.2,.8,.27,1.5],[1.7,.86,.4,1.85],[3.8,.86,.42,1.85],[4.5,.5,.5,1]]">
+                <video autoplay loop muted playsinline preload="metadata" aria-label="CodePulse 三栏工作台文件浏览与实时 Diff 对比视频">
+                  <source src="assets/spot-workbench-v3.mp4?v=enc3" type="video/mp4">
+                  <source src="assets/spot-workbench-v3.webm?v=enc3" type="video/webm">
+                </video>
+              </div>
+              <div class="cam-spot" aria-hidden="true"></div>
+              <div class="screen-progress" aria-hidden="true"><i></i></div>
+              <div class="arch-fallback">
+                <div class="rw-head">
+                  <span id="rw-file-lbl" style="color:var(--ink);">src/gateway/router.py</span>
+                  <span id="rw-snap-lbl" style="color:var(--sage-bright);">SNAPSHOT T-1 · READY</span>
+                </div>
+                <div class="rw-diff" id="rw-diff"></div>
+                <div class="rw-foot">
+                  <div class="rw-pills" role="group" aria-label="检查点时间轴">
+                    <button class="rw-pill" type="button" data-rw="0">T-2 基线</button>
+                    <button class="rw-pill active" type="button" data-rw="1">T-1 拆分路由</button>
+                    <button class="rw-pill" type="button" data-rw="2">T0 并发限流</button>
+                  </div>
+                  <button class="quiet-btn" type="button" id="rw-apply">执行 /rewind</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="arch-caption">
+            <span>右侧三栏面板：本会话多文件变更 Diff 与工作区树无缝切换</span>
+            <span class="tag">Ctrl+B 切换面板</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Dual Client & Open Extensions -->
+      <div class="arch-panel" data-arch-panel="2" role="tabpanel">
+        <div class="arch-copy">
+          <h3>双端同核、后台调度与开放扩展</h3>
+          <p>PySide6 桌面客户端与 Textual 终端 TUI 共用同一套工具运行时、模型配置与 <code>CODEPULSE.md</code> 分层记忆，同时将各自会话存档按客户端分域存放，互不干扰。</p>
+          <div class="arch-points">
+            <div class="arch-point">
+              <strong>PySide6 与 Textual</strong>
+              <span>全键盘终端单行原地刷新工具时间线，<code>Shift+Tab</code> 循环四档权限，<code>Ctrl+G</code> 调节输出深度。</span>
+            </div>
+            <div class="arch-point">
+              <strong>后台网页与 Cron</strong>
+              <span>内置 Playwright 浏览器控制与 APScheduler 定时任务，关窗后仍可后台运行并推送通知。</span>
+            </div>
+            <div class="arch-point">
+              <strong>MCP · Skill · Hook</strong>
+              <span>支持 <code>stdio</code> 与 Streamable HTTP MCP、11 类生命周期 Hook、子 Agent 协同及本地 ComfyUI 多模态扩展。</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="arch-media">
+          <div class="dual-bar">
+            <div class="seg-switch" role="tablist" aria-label="双端视图切换">
+              <button class="active" type="button" role="tab" aria-selected="true" data-dual="desktop">桌面端主题过渡</button>
+              <button type="button" role="tab" aria-selected="false" data-dual="tui">Textual 终端 TUI</button>
+            </div>
+          </div>
+
+          <div class="lit-frame" data-lit>
+            <div class="arch-screen" data-arch-screen>
+              <div class="cam" data-cam="[[0,.5,.5,1],[0.2,.5,.5,1],[0.9,.8,.36,1.5],[2.3,.8,.38,1.5],[2.9,.5,.5,1],[4.0,.5,.5,1],[4.6,.38,.3,1.45],[5.6,.38,.3,1.45],[6.1,.5,.5,1]]">
+                <video id="dual-desktop-vid" autoplay loop muted playsinline preload="metadata" aria-label="CodePulse 桌面端深色与浅色主题圆形扩散过渡实拍视频">
+                  <source src="assets/spot-dual-v3.mp4?v=enc3" type="video/mp4">
+                  <source src="assets/spot-dual-v3.webm?v=enc3" type="video/webm">
+                </video>
+              </div>
+              <div class="cam-spot" aria-hidden="true"></div>
+              <div class="screen-progress" aria-hidden="true"><i></i></div>
+              <div class="arch-fallback">
+                <div class="reveal-sim" id="reveal-sim">
+                  <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:11px;">
+                    <span>PySide6 Desktop · Glassmorphic Theme</span>
+                    <button class="quiet-btn" type="button" id="reveal-toggle">模拟深浅扩散过渡</button>
+                  </div>
+                  <div style="font-size:13px;line-height:1.7;" class="reveal-muted">
+                    桌面端支持深色 / 浅色毛玻璃主题圆形扩散无缝切换，内置 Playwright 浏览器、APScheduler Cron 定时调度与 ComfyUI 本地多模态管线。
+                  </div>
+                  <div style="font-family:var(--mono);font-size:10.5px;display:flex;justify-content:space-between;" class="reveal-muted">
+                    <span>CODEPULSE.md 分层记忆</span>
+                    <span>Session Isolated</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Authentic Textual Terminal TUI -->
+              <div class="tui-overlay hidden" id="dual-tui-box">
+                <div class="tui-head">
+                  <span><b>codepulse</b> · Textual Terminal Workbench</span>
+                  <span class="tui-mode">acceptEdits · Shift+Tab</span>
+                </div>
+                <div class="tui-list">
+                  <div class="tui-row">
+                    <span class="ok">✓</span>
+                    <span class="nm">repo_map</span>
+                    <span class="pt">src/codepulse/permission/ — 索引 24 个符号</span>
+                    <span class="tm">0.4s</span>
+                  </div>
+                  <div class="tui-row">
+                    <span class="ok">✓</span>
+                    <span class="nm">read</span>
+                    <span class="pt">src/permission_gate.py</span>
+                    <span class="tm">0.2s</span>
+                  </div>
+                  <div class="tui-row">
+                    <span class="spin" aria-hidden="true"></span>
+                    <span class="nm">edit</span>
+                    <span class="pt">src/permission_gate.py (+4 -2)</span>
+                    <span class="tm" id="tui-dur">1.1s</span>
+                  </div>
+                  <div class="tui-row">
+                    <span class="ok">✓</span>
+                    <span class="nm">pytest</span>
+                    <span class="pt">tests/test_gate.py — 12 passed</span>
+                    <span class="tm">1.9s</span>
+                  </div>
+                </div>
+                <div class="tui-foot">
+                  <span>Ctrl+P 粘贴截图 · /rewind 回退 · /doctor 诊断<i class="tui-cursor" aria-hidden="true"></i></span>
+                  <span>Session isolated</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="arch-caption" id="dual-caption">
+            <span>桌面端支持深色 / 浅色毛玻璃主题圆形扩散无缝切换，即改即存</span>
+            <span class="tag">PySide6 &amp; Textual</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================================================================
+       Act 4: Model Sovereignty Blueprint
+       ======================================================================== -->
+  <section class="sec-band" id="ecosystem">
+    <div class="wrap">
+      <div class="sec-head center rise">
+        <span class="kicker">MODEL SOVEREIGNTY</span>
+        <h2>自带模型密钥，或运行在全离线私有端点</h2>
+        <p>内置 <code>provider_catalog.py</code> 厂商目录预设，自动补齐协议、端点地址、环境变量与上下文参数。在 <code>.codepulse/config.yaml</code> 中写入两行配置，或直接在桌面端设置页一键测试连通性。</p>
+      </div>
+
+      <!-- Slim 3-Column Protocol Strip -->
+      <div class="proto-strip rise">
+        <div class="proto-col"><code>anthropic</code><span>原生协议（Prompt Cache · Thinking · Vision）</span></div>
+        <div class="proto-col"><code>openai</code><span>原生 Responses 协议（GPT-4.1 · 思考摘要）</span></div>
+        <div class="proto-col"><code>openai-compat</code><span>统一兼容层（国内直连 · 套餐网关 · 本机免密钥）</span></div>
+      </div>
+
+      <!-- Category Filters -->
+      <div class="eco-filters rise" id="eco-filters" role="group" aria-label="模型分类筛选">
+        <button class="eco-filter active" type="button" data-cat="all">全部 12</button>
+        <button class="eco-filter" type="button" data-cat="cn">国内直连</button>
+        <button class="eco-filter" type="button" data-cat="global">海外原生</button>
+        <button class="eco-filter" type="button" data-cat="gw">网关与套餐</button>
+        <button class="eco-filter" type="button" data-cat="local">本地离线</button>
+      </div>
+
+      <!-- Monochrome 4×3 Provider Grid + Integrated Horizontal Blueprint Panel -->
+      <div class="eco-blueprint rise">
+        <div class="provider-grid" id="provider-grid" role="tablist" aria-label="选择模型服务商">
+          <button class="pv-cell active" type="button" role="tab" aria-selected="true" data-cat="cn" data-preset="deepseek">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>DeepSeek</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">V4.1-Flash · V4-Pro</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="cn" data-preset="dashscope">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>通义千问</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">Qwen3.6 / 3.7-Flash</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="cn" data-preset="moonshot">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>Kimi</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">K2.7-Code</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="cn" data-preset="zhipu">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>智谱清言</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">GLM 开放平台</span>
+          </button>
+
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="global" data-preset="anthropic">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>Anthropic</span><span class="pv-proto">anthropic</span></div>
+            <span class="pv-sub">Claude Sonnet / Opus</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="global" data-preset="openai">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>OpenAI</span><span class="pv-proto">openai</span></div>
+            <span class="pv-sub">GPT-4.1 · GPT-4o</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="global" data-preset="gemini">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>Google Gemini</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">官方兼容端点</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="gw" data-preset="openrouter">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>OpenRouter</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">多模型统一网关</span>
+          </button>
+
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="gw" data-preset="siliconflow">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>硅基流动</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">SiliconFlow</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="gw" data-preset="glm-coding">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>Coding Plan</span><span class="pv-proto">compat</span></div>
+            <span class="pv-sub">智谱 · Kimi · 腾讯云</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="local" data-preset="ollama">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>Ollama</span><span class="pv-proto">local</span></div>
+            <span class="pv-sub">本机离线推理</span>
+          </button>
+          <button class="pv-cell" type="button" role="tab" aria-selected="false" data-cat="local" data-preset="selfhosted">
+            <div class="pv-top"><span class="pv-name"><i class="pv-dot"></i>自托管端点</span><span class="pv-proto">offline</span></div>
+            <span class="pv-sub">vLLM · SGLang · LM Studio</span>
+          </button>
+        </div>
+
+        <div class="eco-detail" role="tabpanel" aria-live="polite">
+          <div class="eco-info">
+            <div class="eco-info-head">
+              <h3 id="eco-title">DeepSeek</h3>
+              <p id="eco-desc">内置 DeepSeek 预设，自动补齐接口地址与 DEEPSEEK_API_KEY，默认开启思考与识图。</p>
+              <div class="eco-caps" id="eco-caps"></div>
+            </div>
+            <div class="eco-meta-rows">
+              <div class="eco-meta-row"><span>协议与端点</span><strong id="eco-proto">openai-compat · api.deepseek.com</strong></div>
+              <div class="eco-meta-row"><span>密钥来源</span><strong id="eco-key">${DEEPSEEK_API_KEY}</strong></div>
+              <div class="eco-meta-row"><span>上下文与网络</span><strong id="eco-net">1M ctx · 云端直连</strong></div>
+            </div>
+          </div>
+
+          <div class="eco-code-pane">
+            <div class="eco-code-top">
+              <span class="eco-code-file">.codepulse/config.yaml</span>
+              <div class="eco-code-tools">
+                <div class="seg-switch" role="group" aria-label="配置模式切换">
+                  <button class="active" type="button" data-eco-mode="short">两行预设 use:</button>
+                  <button type="button" data-eco-mode="full">完整参数</button>
+                </div>
+                <button class="quiet-btn" type="button" id="eco-copy">复制</button>
+              </div>
+            </div>
+            <pre><code id="eco-yaml"></code></pre>
+          </div>
+        </div>
+      </div>
+
+      <p class="eco-footnote rise">
+        同时内置 MiniMax 与腾讯云 TokenHub / Token Plan 预设；自定义中转站可在桌面端设置页一键测试连通性或按完整参数接入。
+      </p>
+    </div>
+  </section>
+
+  <!-- ========================================================================
+       Act 5: Equal-Width 3-Column Architectural Download Pavilions
+       ======================================================================== -->
+  <section class="sec-band" id="downloads">
+    <div class="wrap">
+      <div class="sec-head center rise">
+        <span class="kicker">DOWNLOADS · v0.1.0</span>
+        <h2>全平台本机部署</h2>
+        <p>所有核心组件均在本地运行，无需注册云端账号；提供独立桌面安装包与 Python 3.12+ 跨平台 CLI。</p>
+      </div>
+
+      <!-- Strictly Equal 3-Column Open Pavilions -->
+      <div class="dl-pavilion rise">
+        <!-- Column 1: Windows -->
+        <div class="dl-col" data-os-col="windows">
+          <div>
+            <div class="dl-meta">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M1.5 2.75 7.2 2v5.3H1.5V2.75Zm6.6-.88L14.5 1v6.3H8.1V1.87ZM1.5 8.5h5.7v5.3l-5.7-.75V8.5Zm6.6 0h6.4v6.5l-6.4-.87V8.5Z"/>
+              </svg>
+              <span>WIN 10/11 X64 · ~400 MB</span>
+              <span class="os-active-tag">当前系统</span>
+            </div>
+            <h3>Windows 桌面端</h3>
+            <p>PyInstaller 独立安装包，内置 PySide6 与 WebEngine，免配置 Python。默认装至 <code>%LocalAppData%\Programs\CodePulse</code>，不修改全局 PATH。</p>
+            <div class="dl-cta-wrap">
+              <a class="btn-platinum" href="https://github.com/Fish-GitNovice/CodePulse/releases/latest" target="_blank" rel="noopener">
+                下载 CodePulse-Setup.exe
+              </a>
+            </div>
+          </div>
+
+          <div class="dl-cli">
+            <div class="dl-inline-tabs" data-cli-group="win">
+              <button class="dl-inline-tab active" type="button" data-cmd="pip install git+https://github.com/Fish-GitNovice/CodePulse.git">pip</button>
+              <button class="dl-inline-tab" type="button" data-cmd="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">uv</button>
+              <button class="dl-inline-tab" type="button" data-cmd="git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv venv --python 3.12 && uv pip install -e . --python .venv/Scripts/python.exe">源码</button>
+              <button class="dl-inline-tab" type="button" data-cmd='pip install "codepulse[full] @ git+https://github.com/Fish-GitNovice/CodePulse.git"'>完整扩展</button>
+            </div>
+            <button class="dl-cmd-bar" type="button" data-cmd-target="win"
+                    data-copy="pip install git+https://github.com/Fish-GitNovice/CodePulse.git"
+                    data-toast="已复制 Windows 安装命令">
+              <code>pip install git+https://github.com/Fish-GitNovice/CodePulse.git</code>
+              <span class="cp-txt">复制</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Column 2: macOS -->
+        <div class="dl-col" data-os-col="macos">
+          <div>
+            <div class="dl-meta">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M11.6 8.4c0-1.5 1.2-2.2 1.3-2.3-.7-1-1.8-1.2-2.2-1.2-.9-.1-1.8.6-2.3.6-.5 0-1.2-.5-2-.5-1 0-2 .6-2.5 1.5-1.1 1.9-.3 4.6.8 6.1.5.7 1.1 1.5 1.9 1.5.8 0 1.1-.5 2-.5.9 0 1.2.5 2 .5.8 0 1.4-.7 1.9-1.5.6-.9.8-1.7.9-1.8 0 0-1.8-.7-1.8-2.9ZM10 3.7c.4-.5.7-1.2.6-1.9-.6 0-1.4.4-1.8.9-.4.4-.7 1.2-.6 1.9.7.1 1.4-.3 1.8-.9Z"/>
+              </svg>
+              <span>MACOS 13+ · APPLE SILICON</span>
+              <span class="os-active-tag">当前系统</span>
+            </div>
+            <h3>macOS 桌面端</h3>
+            <p>独立 <code>CodePulse.app</code> 镜像，免 Python 拖入「应用程序」即用。Intel Mac 可通过下方 Homebrew / <code>uv</code> 完整运行桌面端与终端。</p>
+            <div class="dl-cta-wrap">
+              <a class="btn-platinum" href="https://github.com/Fish-GitNovice/CodePulse/releases/latest" target="_blank" rel="noopener">
+                下载 macOS-arm64.dmg
+              </a>
+            </div>
+          </div>
+
+          <div class="dl-cli">
+            <div class="dl-inline-tabs" data-cli-group="mac">
+              <button class="dl-inline-tab active" type="button" data-cmd="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">uv</button>
+              <button class="dl-inline-tab" type="button" data-cmd="brew install python@3.12 uv && uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">Homebrew</button>
+              <button class="dl-inline-tab" type="button" data-cmd="python3 -m pip install git+https://github.com/Fish-GitNovice/CodePulse.git">pip</button>
+              <button class="dl-inline-tab" type="button" data-cmd='git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv venv --python 3.12 && uv pip install -e ".[full]"'>源码</button>
+            </div>
+            <button class="dl-cmd-bar" type="button" data-cmd-target="mac"
+                    data-copy="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git"
+                    data-toast="已复制 macOS 安装命令">
+              <code>uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git</code>
+              <span class="cp-txt">复制</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Column 3: Linux & Headless -->
+        <div class="dl-col" data-os-col="linux">
+          <div>
+            <div class="dl-meta">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 4.5 6.5 8l-4 3.5M8 11.5h5.5"/>
+              </svg>
+              <span>X86_64 / ARM64 · PYTHON 3.12+</span>
+              <span class="os-active-tag">当前系统</span>
+            </div>
+            <h3>Linux 与无头环境</h3>
+            <p>支持主流发行版。终端 TUI 可直接在纯 SSH 环境运行，支持 <code>codepulse run</code> 与定时守护；桌面端需 Qt / PySide6 图形环境。</p>
+            <div class="dl-cta-wrap">
+              <button class="btn-outline" id="linux-primary-btn" type="button"
+                      data-copy="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git"
+                      data-toast="已复制 Linux uv 安装命令">
+                复制 uv 安装命令
+              </button>
+            </div>
+          </div>
+
+          <div class="dl-cli">
+            <div class="dl-inline-tabs" data-cli-group="linux">
+              <button class="dl-inline-tab active" type="button" data-cmd="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">uv 工具</button>
+              <button class="dl-inline-tab" type="button" data-cmd='git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv venv --python 3.12 && uv pip install -e ".[full]"'>源码与完整扩展</button>
+            </div>
+            <button class="dl-cmd-bar" type="button" data-cmd-target="linux"
+                    data-copy="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git"
+                    data-toast="已复制 Linux 安装命令">
+              <code>uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git</code>
+              <span class="cp-txt">复制</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4-Column Architectural CLI Strip -->
+      <div class="cli-strip rise" aria-label="常用启动命令（点击可复制）">
+        <button class="cli-item" type="button" data-copy="codepulse" data-toast="已复制：codepulse">
+          <div class="cli-item-top"><code>codepulse</code><span class="copy-ind">COPY</span></div>
+          <span>启动 Textual 终端 TUI 工作台</span>
+        </button>
+        <button class="cli-item" type="button" data-copy="codepulse desktop" data-toast="已复制：codepulse desktop">
+          <div class="cli-item-top"><code>codepulse desktop</code><span class="copy-ind">COPY</span></div>
+          <span>启动 PySide6 毛玻璃桌面端</span>
+        </button>
+        <button class="cli-item" type="button" data-copy="codepulse doctor" data-toast="已复制：codepulse doctor">
+          <div class="cli-item-top"><code>codepulse doctor</code><span class="copy-ind">COPY</span></div>
+          <span>一键诊断环境、模型与 MCP 状态</span>
+        </button>
+        <button class="cli-item" type="button" data-copy="codepulse automation" data-toast="已复制：codepulse automation">
+          <div class="cli-item-top"><code>codepulse automation</code><span class="copy-ind">COPY</span></div>
+          <span>运行浏览器与 Cron 定时任务服务</span>
+        </button>
+      </div>
+
+      <!-- Quiet Expandable Engineering Verification Row -->
+      <details class="verify-details rise">
+        <summary>
+          <span>完整性校验（<code>SHA256SUMS.txt</code>）· 首次启动放行（SmartScreen / Gatekeeper）· 多平台兼容说明</span>
+          <span class="verify-toggle-lbl"><span class="plus">展开明细 +</span><span class="minus">收起明细 −</span></span>
+        </summary>
+        <div class="verify-body">
+          <div class="verify-col">
+            <div>
+              <strong>Windows 校验与 SmartScreen</strong>
+              <p>开源构建未配置商业签名证书，Windows 提示时点击「更多信息 → 仍要运行」。下载后可在 PowerShell 核验 SHA-256。</p>
+            </div>
+            <div class="verify-actions">
+              <button class="quiet-btn" type="button" data-copy="Get-FileHash .\CodePulse-Setup.exe -Algorithm SHA256" data-toast="已复制 Windows SHA-256 校验命令">复制 Get-FileHash</button>
+            </div>
+          </div>
+
+          <div class="verify-col">
+            <div>
+              <strong>macOS 校验与 Gatekeeper</strong>
+              <p>若遇 Gatekeeper 拦截，右键「打开」或在终端执行 <code>xattr -cr /Applications/CodePulse.app</code> 放行。</p>
+            </div>
+            <div class="verify-actions">
+              <button class="quiet-btn" type="button" data-copy="shasum -a 256 ~/Downloads/CodePulse-macOS-arm64.dmg" data-toast="已复制 macOS SHA-256 校验命令">复制 shasum</button>
+              <button class="quiet-btn" type="button" data-copy="xattr -cr /Applications/CodePulse.app" data-toast="已复制 Gatekeeper 放行命令">复制 xattr 放行</button>
+            </div>
+          </div>
+
+          <div class="verify-col">
+            <div>
+              <strong>Linux 校验与多平台兼容</strong>
+              <p>每个版本均随 GitHub Release 公布 <code>SHA256SUMS.txt</code>；macOS Intel、Apple Silicon 与 Linux 均支持 Python 3.12+ 完整运行。</p>
+            </div>
+            <div class="verify-actions">
+              <button class="quiet-btn" type="button" data-copy="sha256sum <下载的安装包>" data-toast="已复制 Linux sha256sum 命令">复制 sha256sum</button>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <!-- ========================================================================
+       Closing Band
+       ======================================================================== -->
+  <section class="finale">
+    <div class="wrap">
+      <span class="kicker rise">LOCAL-FIRST · <span class="serif-accent" style="text-transform:none;letter-spacing:.02em;font-size:15px;">crafted for precision</span></span>
+      <h2 class="rise">准备好在你的本机运行了吗</h2>
+      <p class="rise">清晰、可控、可回滚 —— 让 AI Agent 真正进入你的日常工程与研究工作流。</p>
+      <div class="hero-actions rise">
+        <a class="btn-platinum" href="https://github.com/Fish-GitNovice/CodePulse/releases/latest" target="_blank" rel="noopener">立即下载 CodePulse v0.1.0</a>
+        <a class="btn-outline" href="https://github.com/Fish-GitNovice/CodePulse/blob/master/README.md" target="_blank" rel="noopener">阅读完整项目文档</a>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<!-- ==========================================================================
+     Architectural Footer
+     ========================================================================== -->
+<footer>
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <span class="brand-mark" aria-hidden="true">
+            <img src="assets/brand-mark.svg" width="15" height="15" alt="" style="display:block;"
+                 onerror="this.onerror=null;this.src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 fill=%22none%22%3E%3Cpath d=%22M4.5 12h3.5l2.2-5.5 3.6 11 2-5.5h3.7%22 stroke=%22%23f3f1eb%22 stroke-width=%221.6%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E%3Ccircle cx=%2219.5%22 cy=%2212%22 r=%221.7%22 fill=%22%236ec295%22/%3E%3C/svg%3E';">
+          </span>
+          <span>CodePulse</span>
+        </a>
+        <p>面向研究、文档处理、数据分析与软件开发的本地 AI Agent 工作台。无云端强制绑定，一切在可控边界内发生。</p>
+      </div>
+
+      <div class="footer-col">
+        <h4>产品</h4>
+        <ul>
+          <li><a href="#downloads">桌面客户端下载</a></li>
+          <li><a href="#runtime">Terminal TUI 终端</a></li>
+          <li><a href="#ecosystem">模型与兼容协议</a></li>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/blob/master/CHANGELOG.md" target="_blank" rel="noopener">更新日志</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h4>架构与安全</h4>
+        <ul>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/blob/master/docs/security-baseline.md" target="_blank" rel="noopener">安全基线与能力边界</a></li>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/blob/master/docs/permission-modes.md" target="_blank" rel="noopener">四档权限模式</a></li>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/blob/master/docs/usage.md" target="_blank" rel="noopener">使用手册与快捷键</a></li>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/blob/master/docs/automation.md" target="_blank" rel="noopener">浏览器与定时调度</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h4>开源社区</h4>
+        <ul>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse" target="_blank" rel="noopener">GitHub 仓库</a></li>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/releases" target="_blank" rel="noopener">版本发布 Releases</a></li>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/issues" target="_blank" rel="noopener">问题反馈 Issues</a></li>
+          <li><a href="https://github.com/Fish-GitNovice/CodePulse/blob/master/LICENSE" target="_blank" rel="noopener">MIT 许可证</a></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer-bottom">
+      <span>© 2026 CodePulse · MIT License</span>
+      <a href="#top">返回顶部 ↑</a>
+    </div>
+  </div>
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <i aria-hidden="true"></i>
+  <span id="toast-msg">已复制到剪贴板</span>
+</div>
+
+<script>
+(() => {
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+
+  /* ---------------- Global Toast & iFrame-Safe Clipboard ---------------- */
+  const toastEl = document.getElementById('toast');
+  const toastMsg = document.getElementById('toast-msg');
+  let toastTimer = null;
+
+  const showToast = (msg) => {
+    if (!toastEl || !toastMsg) return;
+    toastMsg.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2000);
+  };
+
+  const copyText = async (text) => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) return true;
+    } catch {}
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  /* ---------------- Navbar Scroll & Top Filament ---------------- */
+  const hdr = document.getElementById('hdr');
+  const scrollLine = document.getElementById('scroll-line');
+  const navLinks = [...document.querySelectorAll('.nav-links a[href^="#"]')];
+  const navSecs = navLinks.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+
+  let scrollTick = false;
+  const syncScroll = () => {
+    scrollTick = false;
+    const y = window.scrollY;
+    hdr.classList.toggle('scrolled', y > 16);
+    const max = document.documentElement.scrollHeight - document.documentElement.clientHeight;
+    if (scrollLine) scrollLine.style.transform = `scaleX(${max > 0 ? Math.min(1, y / max) : 0})`;
+    let cur = null;
+    navSecs.forEach(s => { if (s.getBoundingClientRect().top < window.innerHeight * 0.4) cur = s; });
+    navLinks.forEach(a => a.classList.toggle('is-active', !!cur && a.getAttribute('href') === '#' + cur.id));
+  };
+  window.addEventListener('scroll', () => {
+    if (!scrollTick) { scrollTick = true; requestAnimationFrame(syncScroll); }
+  }, { passive: true });
+  syncScroll();
+
+  /* ---------------- Scroll Reveal ---------------- */
+  const riseItems = [...document.querySelectorAll('.rise')];
+  if ('IntersectionObserver' in window && !reduce) {
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((e) => {
+        if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+      });
+    }, { threshold: 0.02, rootMargin: '0px 0px 30px 0px' });
+    riseItems.forEach((el) => io.observe(el));
+  } else {
+    riseItems.forEach((el) => el.classList.add('in'));
+  }
+
+  /* ---------------- Pointer-Tracking 1px Metallic Border Sheen ---------------- */
+  const litFrames = [...document.querySelectorAll('[data-lit]')];
+  if (litFrames.length && finePointer && !reduce) {
+    let pending = false;
+    const apply = () => {
+      pending = false;
+      litFrames.forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.bottom < -120 || r.top > window.innerHeight + 120) return;
+        if (typeof el._px !== 'number') return;
+        el.style.setProperty('--mx', (el._px - r.left).toFixed(0) + 'px');
+        el.style.setProperty('--my', (el._py - r.top).toFixed(0) + 'px');
+      });
+    };
+    const schedule = () => { if (!pending) { pending = true; requestAnimationFrame(apply); } };
+    window.addEventListener('pointermove', (e) => {
+      litFrames.forEach((el) => { el._px = e.clientX; el._py = e.clientY; });
+      schedule();
+    }, { passive: true });
+    window.addEventListener('scroll', schedule, { passive: true });
+  }
+
+  /* ---------------- OS Auto-Detection ---------------- */
+  const ua = (navigator.userAgent || '').toLowerCase();
+  let detectedOs = 'windows';
+  if (/macintosh|mac os x/.test(ua)) detectedOs = 'macos';
+  else if (/linux/.test(ua) && !/android/.test(ua)) detectedOs = 'linux';
+
+  const heroPrimaryBtn = document.getElementById('hero-primary-btn');
+  const heroPrimaryLabel = document.getElementById('hero-primary-label');
+  const linuxPrimaryBtn = document.getElementById('linux-primary-btn');
+
+  if (detectedOs === 'macos' && heroPrimaryLabel) {
+    heroPrimaryLabel.textContent = '下载 macOS 桌面端';
+  } else if (detectedOs === 'linux') {
+    if (heroPrimaryBtn) { heroPrimaryBtn.setAttribute('href', '#downloads'); heroPrimaryBtn.removeAttribute('target'); }
+    if (heroPrimaryLabel) heroPrimaryLabel.textContent = 'Linux 快速安装';
+    if (linuxPrimaryBtn) linuxPrimaryBtn.className = 'btn-platinum';
+  }
+
+  document.querySelector(`[data-os-col="${detectedOs}"]`)?.classList.add('is-current');
+
+  /* ---------------- Universal Copy Trigger ---------------- */
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const txt = btn.dataset.copy;
+      if (!txt) return;
+      await copyText(txt);
+      showToast(btn.dataset.toast || '已复制到剪贴板');
+      btn.classList.add('is-copied');
+      setTimeout(() => btn.classList.remove('is-copied'), 1500);
+    });
+  });
+
+  /* ---------------- Act 1: Hero Stage Video + Smart Fallback ---------------- */
+  const stageScreen = document.getElementById('stage-screen');
+  const video = document.getElementById('demo-video');
+  const playBtn = document.getElementById('flow-play-btn');
+  const progressBar = document.getElementById('stage-progress');
+  const progressFill = document.getElementById('stage-progress-fill');
+  const timeEl = document.getElementById('video-time');
+  const stepBtns = [...document.querySelectorAll('#stage-steps .stage-step')];
+  const stepTimes = stepBtns.map(b => parseFloat(b.dataset.t || '0'));
+
+  const simLogs = document.getElementById('sim-logs');
+  const simGate = document.getElementById('sim-gate');
+  const simGateTag = document.getElementById('sim-gate-tag');
+  const simGateScope = document.getElementById('sim-gate-scope');
+  const simGateDesc = document.getElementById('sim-gate-desc');
+  const simDiffTitle = document.getElementById('sim-diff-title');
+  const simCp = document.getElementById('sim-cp');
+  const simDiffLines = document.getElementById('sim-diff-lines');
+
+  const SIM_CHAPTERS = [
+    {
+      await: false,
+      logs: [
+        { ok: true, fn: 'repo_map', txt: 'src/ — 索引 18 个异步符号与依赖图', tm: '0.3s' },
+        { ok: true, fn: 'read', txt: 'src/gateway.py (lines 1-142)', tm: '0.1s' }
+      ],
+      tag: 'READ-ONLY · 规则层自动放行', scope: 'Scope: src/',
+      desc: '只读检索阶段：定位连接池阻塞与路由耦合点',
+      diffTitle: 'Symbol Map · src/gateway.py', cp: '/rewind #01',
+      diff: [
+        '<div class="ctx">class StreamGateway:</div>',
+        '<div class="ctx">  async def dispatch(self, req):</div>',
+        '<div class="ctx">    # 路由匹配与连接池强耦合</div>',
+        '<div class="ctx">    conn = await self._acquire()</div>'
+      ]
+    },
+    {
+      await: false,
+      logs: [
+        { ok: true, fn: 'repo_map', txt: 'src/ — 索引 18 个异步符号与依赖图', tm: '0.3s' },
+        { ok: true, fn: 'pytest', txt: 'tests/test_load.py --benchmark', tm: '1.8s' }
+      ],
+      tag: 'BASELINE · 基线压测已记录', scope: 'Scope: tests/',
+      desc: 'p99=142ms · throughput=1,840 req/s · 0 errors',
+      diffTitle: 'Benchmark · Baseline', cp: '/rewind #02',
+      diff: [
+        '<div class="ctx">tests/test_load.py::test_concurrency</div>',
+        '<div class="add">+ workers=64  p50=38ms  p99=142ms</div>',
+        '<div class="ctx">  memory_peak: 84.2 MB</div>',
+        '<div class="ctx">  checkpoint #02 saved</div>'
+      ]
+    },
+    {
+      await: true,
+      logs: [
+        { ok: true, fn: 'pytest', txt: '基线压测完成 (p99=142ms)', tm: '1.8s' },
+        { ok: false, fn: 'edit', txt: '请求写入 src/gateway.py 与 src/router.py', tm: 'pending' }
+      ],
+      tag: 'WRITE-APPROVAL · 等待本机授权', scope: 'Scope: src/',
+      desc: 'edit src/gateway.py (-48 +19) · create src/router.py (+64)',
+      diffTitle: 'Pending Diff · src/gateway.py', cp: '/rewind #03',
+      diff: [
+        '<div class="del">- conn = await self._acquire_inline()</div>',
+        '<div class="del">- route = self._match_table(req.path)</div>',
+        '<div class="add">+ route = self.router.resolve(req.path)</div>',
+        '<div class="add">+ async with self.pool.lease() as conn:</div>'
+      ]
+    },
+    {
+      await: false,
+      logs: [
+        { ok: true, fn: 'snapshot', txt: 'FileHistory 检查点 #03 已建立', tm: '0.1s' },
+        { ok: true, fn: 'edit', txt: '拆分 src/router.py 与 src/pool.py', tm: '0.6s' }
+      ],
+      tag: 'EXECUTING · 已获本轮写入授权', scope: 'Scope: src/',
+      desc: '已写入 3 个文件，随时可通过 /rewind 还原至检查点 #03',
+      diffTitle: 'Live Diff · src/router.py', cp: '/rewind #03',
+      diff: [
+        '<div class="add">+ class AsyncRouter:</div>',
+        '<div class="add">+   def resolve(self, path: str):</div>',
+        '<div class="add">+     return self._trie.match(path)</div>',
+        '<div class="ctx">  # 0 lint warnings</div>'
+      ]
+    },
+    {
+      await: false,
+      logs: [
+        { ok: true, fn: 'edit', txt: '拆分 src/router.py 与 src/pool.py', tm: '0.6s' },
+        { ok: true, fn: 'pytest', txt: 'tests/test_load.py — 24 passed (p99=61ms)', tm: '1.4s' }
+      ],
+      tag: 'VERIFIED · 回归验证全部通过', scope: 'Checkpoint #04',
+      desc: 'p99 延迟下降 57% (142ms → 61ms)，全部并发测试通过',
+      diffTitle: 'Regression · Passed', cp: '/rewind #04',
+      diff: [
+        '<div class="add">+ 24 passed in 1.42s</div>',
+        '<div class="add">+ p99: 142ms -> 61ms (-57.0%)</div>',
+        '<div class="ctx">  git diff --stat: 3 files changed</div>',
+        '<div class="ctx">  ready for review</div>'
+      ]
+    }
+  ];
+
+  const fmtTime = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+
+  /* Keynote-style lower-third captions, keyed to the real recording */
+  const CAPTIONS = [
+    { t: 0,   i: '01', title: '打开本地工作区',         sub: '右栏直接审阅 gateway_engine.py：同步串行、没有背压' },
+    { t: 1.4, i: '01', title: '用一句话下达重构任务',     sub: '有界异步背压 · 拆分重试策略 · 跑通 test_gateway.py' },
+    { t: 4.8, i: '02', title: '只读调查，自动放行',       sub: 'repo_map 索引符号 → 读取源码 → 运行基线测试' },
+    { t: 6.0, i: '03', title: '写入之前，必须由你批准',   sub: '原生审批卡片列明改动范围与理由，拒绝即零写入' },
+    { t: 7.3, i: '04', title: '获准后拆分模块',           sub: '新建 retry_policy.py、改写网关，每一步都先建检查点' },
+    { t: 8.2, i: '05', title: '回归验证全部通过',           sub: 'asyncio.Queue 有界背压 + Semaphore 并发上限' },
+    { t: 9.4, i: '05', title: '逐文件复核每一处变更',       sub: '切到 retry_policy.py：指数退避 + 有界抖动，可随时 /rewind' }
+  ];
+  const capEl = document.getElementById('stage-caption');
+  const capIdx = document.getElementById('cap-idx');
+  const capTitle = document.getElementById('cap-title');
+  const capSub = document.getElementById('cap-sub');
+  const atType = document.getElementById('at-type');
+  const atNum = document.getElementById('at-num');
+  const atTitle = document.getElementById('at-title');
+  const atSub = document.getElementById('at-sub');
+  let capCur = 0;
+  let capTimer = null;
+  const setCaption = (i) => {
+    if (i === capCur || !capEl) return;
+    capCur = i;
+    const c = CAPTIONS[i];
+    clearTimeout(capTimer);
+    capEl.classList.add('swap');
+    capTimer = setTimeout(() => {
+      capIdx.textContent = c.i;
+      capTitle.textContent = c.title;
+      capSub.textContent = c.sub;
+      requestAnimationFrame(() => capEl.classList.remove('swap'));
+      if (atType) {
+        atNum.textContent = c.i;
+        atTitle.textContent = c.title;
+        atSub.textContent = c.sub;
+        requestAnimationFrame(() => atType.classList.remove('swap'));
+      }
+    }, reduce ? 0 : 190);
+    atType?.classList.add('swap');
+  };
+  const DEMO_DUR = 11.0;
+  let fbActive = false;
+  let fbTime = 0;
+  let fbPlaying = !reduce;
+  let fbLastTs = 0;
+  let fbIdx = -1;
+
+  const setPlayUI = (playing) => {
+    if (!playBtn) return;
+    playBtn.classList.toggle('paused', !playing);
+    playBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
+    playBtn.querySelector('span').textContent = playing ? '实时播放中' : '已暂停';
+  };
+
+  const renderSim = (idx) => {
+    if (idx === fbIdx) return;
+    fbIdx = idx;
+    const ch = SIM_CHAPTERS[idx] || SIM_CHAPTERS[0];
+    if (simLogs) {
+      simLogs.innerHTML = ch.logs.map(l =>
+        `<div class="desk-log"><span class="${l.ok ? 'ok' : ''}">${l.ok ? '✓' : '○'}</span><span class="fn">${l.fn}</span><span>${l.txt}</span><span class="tm">${l.tm}</span></div>`
+      ).join('');
+    }
+    if (simGate) simGate.classList.toggle('is-await', ch.await);
+    if (simGateTag) simGateTag.textContent = ch.tag;
+    if (simGateScope) simGateScope.textContent = ch.scope;
+    if (simGateDesc) simGateDesc.textContent = ch.desc;
+    if (simDiffTitle) simDiffTitle.textContent = ch.diffTitle;
+    if (simCp) simCp.textContent = ch.cp;
+    if (simDiffLines) simDiffLines.innerHTML = ch.diff.join('');
+    stepBtns.forEach((b, i) => b.classList.toggle('is-current', i === idx));
+  };
+
+  const syncTimeline = (t, dur) => {
+    const ratio = Math.min(1, Math.max(0, t / dur));
+    if (progressFill) progressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+    if (progressBar) progressBar.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    if (timeEl) timeEl.textContent = `${fmtTime(t)} / ${fmtTime(dur)}`;
+    let idx = 0;
+    for (let i = 0; i < stepTimes.length; i++) if (t + 0.08 >= stepTimes[i]) idx = i;
+    if (fbActive) renderSim(idx);
+    else stepBtns.forEach((b, i) => b.classList.toggle('is-current', i === idx));
+    stepBtns.forEach((b, i) => {
+      const s = stepTimes[i], e = i + 1 < stepTimes.length ? stepTimes[i + 1] : dur;
+      const seg = Math.min(1, Math.max(0, (t - s) / Math.max(0.01, e - s)));
+      b.style.setProperty('--seg', seg.toFixed(4));
+      b.classList.toggle('is-done', i < idx);
+    });
+    let ci = 0;
+    for (let i = 0; i < CAPTIONS.length; i++) if (t + 0.05 >= CAPTIONS[i].t) ci = i;
+    setCaption(ci);
+    if (typeof atelierSync === 'function') atelierSync(t, dur, idx);
+  };
+
+  const fbTick = (ts) => {
+    if (!fbActive) return;
+    if (fbPlaying) {
+      if (fbLastTs) fbTime = (fbTime + (ts - fbLastTs) / 1000) % DEMO_DUR;
+      fbLastTs = ts;
+      syncTimeline(fbTime, DEMO_DUR);
+      requestAnimationFrame(fbTick);
+    } else {
+      fbLastTs = 0;
+    }
+  };
+
+  const enableHeroFallback = () => {
+    if (fbActive) return;
+    fbActive = true;
+    stageScreen.classList.add('fallback-active');
+    if (typeof setView === 'function') setView('full');
+    syncTimeline(fbTime, DEMO_DUR);
+    setPlayUI(fbPlaying);
+    if (fbPlaying) requestAnimationFrame(fbTick);
+  };
+
+  if (video) {
+    let errCount = 0;
+    const sources = video.querySelectorAll('source');
+    sources.forEach(s => s.addEventListener('error', () => { if (++errCount >= sources.length) enableHeroFallback(); }));
+    video.addEventListener('error', enableHeroFallback);
+    video.addEventListener('loadeddata', () => {
+      fbActive = false;
+      stageScreen.classList.remove('fallback-active');
+    });
+    setTimeout(() => { if (video.readyState === 0 && video.networkState === 3) enableHeroFallback(); }, 750);
+
+    let vidRaf = null;
+    const pumpVid = () => {
+      if (fbActive || video.paused) { vidRaf = null; return; }
+      const d = (video.duration && isFinite(video.duration)) ? video.duration : DEMO_DUR;
+      syncTimeline(video.currentTime || 0, d);
+      vidRaf = requestAnimationFrame(pumpVid);
+    };
+    video.addEventListener('timeupdate', () => {
+      if (fbActive) return;
+      const d = (video.duration && isFinite(video.duration)) ? video.duration : DEMO_DUR;
+      syncTimeline(video.currentTime || 0, d);
+    });
+    video.addEventListener('play', () => { setPlayUI(true); if (!reduce && !vidRaf) vidRaf = requestAnimationFrame(pumpVid); });
+    video.addEventListener('pause', () => setPlayUI(false));
+    video.addEventListener('click', () => playBtn && playBtn.click());
+    if (!reduce) { video.muted = true; video.play().catch(() => {}); } else setPlayUI(false);
+  }
+
+  document.getElementById('desk-sim')?.addEventListener('click', () => playBtn && playBtn.click());
+
+  stepBtns.forEach((b) => {
+    b.addEventListener('click', () => {
+      const target = parseFloat(b.dataset.t || '0');
+      if (fbActive) {
+        fbTime = target;
+        syncTimeline(fbTime, DEMO_DUR);
+      } else if (video) {
+        video.currentTime = target;
+      }
+    });
+  });
+
+  if (progressBar) {
+    progressBar.addEventListener('click', (e) => {
+      const r = progressBar.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+      if (fbActive) {
+        fbTime = ratio * DEMO_DUR;
+        syncTimeline(fbTime, DEMO_DUR);
+      } else if (video) {
+        const d = (video.duration && isFinite(video.duration)) ? video.duration : DEMO_DUR;
+        video.currentTime = ratio * d;
+      }
+    });
+  }
+
+  playBtn?.addEventListener('click', () => {
+    if (fbActive) {
+      fbPlaying = !fbPlaying;
+      setPlayUI(fbPlaying);
+      if (fbPlaying) { fbLastTs = 0; requestAnimationFrame(fbTick); }
+    } else if (video) {
+      if (video.paused) { video.muted = true; video.play().catch(() => {}); }
+      else video.pause();
+    }
+  });
+
+  /* ---------------- Atelier: live-sliced exhibit composition ---------------- */
+  const stageTiltEl = document.getElementById('stage-tilt');
+  const atelier = document.getElementById('atelier');
+  const atPop = document.getElementById('at-pop');
+  const atPopCanvas = document.getElementById('at-pop-canvas');
+  const atPopLabel = document.getElementById('at-pop-label');
+  const atLift = document.getElementById('at-lift');
+  const atProgress = document.getElementById('at-progress');
+  const atChipA = document.getElementById('at-chip-a');
+  const atChipB = document.getElementById('at-chip-b');
+  const viewBtns = [...document.querySelectorAll('.view-switch [data-view]')];
+
+  /* crop = [x0, y0, x1, y1] in normalised frame coordinates */
+  const CHAT_CROP = [.2, .035, .58, .885];
+  const POPS = [
+    { t0: 1.5,  t1: 4.65,  label: '下达任务 · 输入框特写', crop: [.2, .505, .58, .665] },
+    { t0: 5.0,  t1: 5.95,  label: '只读调查 · 工具时间线', crop: [.2, .27, .52, .47] },
+    { t0: 6.0,  t1: 7.28,  label: '写前审批 · 原生确认卡片', crop: [.2, .665, .58, .86] },
+    { t0: 7.45, t1: 8.25,  label: '获准执行 · 编辑进行中', crop: [.2, .31, .52, .52] },
+    { t0: 9.4,  t1: 10.85, label: '交付摘要 · 测试全部通过', crop: [.2, .24, .59, .44] }
+  ];
+  const CHIPS = [
+    [['', '本地工作区 · StreamFlow'], ['', 'DeepSeek-R1 · 默认权限']],
+    [['', '✓ repo_map · 索引符号'], ['', '✓ unittest · 基线记录']],
+    [['warn', '等待你的授权'], ['warn', 'WRITE · gateway_engine.py']],
+    [['', '✎ retry_policy.py · 新建'], ['', 'Checkpoint #03 已建立']],
+    [['', '✓ 并发与重试用例全部通过'], ['', '/rewind 随时可回退']]
+  ];
+
+  let view = (window.innerWidth < 760) ? 'full' : 'atelier';
+  const setView = (v) => {
+    view = v;
+    if (stageTiltEl) stageTiltEl.dataset.view = v;
+    viewBtns.forEach((b) => b.setAttribute('aria-pressed', b.dataset.view === v ? 'true' : 'false'));
+    atDirty = true;
+  };
+  viewBtns.forEach((b) => b.addEventListener('click', () => { if (!fbActive || b.dataset.view === 'full') setView(b.dataset.view); }));
+
+  const slices = [];
+  let atDirty = true;
+  const fitSlice = (s) => {
+    const box = s.c.parentElement;
+    const [x0, y0, x1, y1] = s.crop;
+    const vw = video?.videoWidth || 2064, vh = video?.videoHeight || 1280;
+    box.style.aspectRatio = `${((x1 - x0) * vw).toFixed(1)} / ${((y1 - y0) * vh).toFixed(1)}`;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.round(Math.min(box.clientWidth * dpr, (x1 - x0) * vw));
+    const h = Math.round(w * ((y1 - y0) * vh) / ((x1 - x0) * vw));
+    if (w > 0 && (s.c.width !== w || s.c.height !== h)) { s.c.width = w; s.c.height = h; }
+  };
+  const drawSlice = (s) => {
+    if (!video || !s.crop || video.readyState < 2 || !video.videoWidth) return;
+    const [x0, y0, x1, y1] = s.crop;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    try {
+      s.ctx.drawImage(video, x0 * vw, y0 * vh, (x1 - x0) * vw, (y1 - y0) * vh, 0, 0, s.c.width, s.c.height);
+    } catch { /* not decodable yet */ }
+  };
+  if (atelier) {
+    atelier.querySelectorAll('canvas[data-crop]').forEach((c) => {
+      slices.push({ c, ctx: c.getContext('2d', { alpha: false }), crop: c.dataset.crop.split(',').map(Number) });
+    });
+  }
+  const popSlice = atPopCanvas ? { c: atPopCanvas, ctx: atPopCanvas.getContext('2d', { alpha: false }), crop: POPS[0].crop } : null;
+  const refit = () => { slices.forEach(fitSlice); if (popSlice) fitSlice(popSlice); atDirty = true; };
+  refit();
+  window.addEventListener('resize', refit);
+  video?.addEventListener('loadedmetadata', refit);
+  if (document.fonts) document.fonts.ready.then(refit);
+
+  let popCur = -1;
+  let popTimer = null;
+  const placeLift = (crop) => {
+    if (!atLift) return;
+    const [cx0, cy0, cx1, cy1] = CHAT_CROP;
+    const [x0, y0, x1, y1] = crop;
+    atLift.style.left = ((x0 - cx0) / (cx1 - cx0) * 100).toFixed(2) + '%';
+    atLift.style.top = ((y0 - cy0) / (cy1 - cy0) * 100).toFixed(2) + '%';
+    atLift.style.width = ((x1 - x0) / (cx1 - cx0) * 100).toFixed(2) + '%';
+    atLift.style.height = ((y1 - y0) / (cy1 - cy0) * 100).toFixed(2) + '%';
+  };
+  const setPop = (i) => {
+    if (i === popCur || !atPop || !popSlice) return;
+    popCur = i;
+    clearTimeout(popTimer);
+    atPop.classList.remove('show');
+    atLift?.classList.remove('show');
+    if (i < 0) return;
+    popTimer = setTimeout(() => {
+      const p = POPS[i];
+      popSlice.crop = p.crop;
+      atPopLabel.textContent = p.label;
+      fitSlice(popSlice);
+      drawSlice(popSlice);
+      placeLift(p.crop);
+      atPop.classList.add('show');
+      atLift?.classList.add('show');
+    }, reduce ? 0 : 280);
+  };
+
+  let chipCur = -1;
+  let chipTimer = null;
+  const setChips = (i) => {
+    if (i === chipCur || !atChipA) return;
+    chipCur = i;
+    const set = CHIPS[i] || CHIPS[0];
+    [atChipA, atChipB].forEach((el) => el.classList.add('swap'));
+    clearTimeout(chipTimer);
+    chipTimer = setTimeout(() => {
+      [atChipA, atChipB].forEach((el, k) => {
+        el.classList.toggle('warn', set[k][0] === 'warn');
+        el.querySelector('span').textContent = set[k][1];
+        el.classList.remove('swap');
+      });
+    }, reduce ? 0 : 220);
+  };
+
+  var atelierSync = (t, dur, chapterIdx) => {
+    if (atProgress) atProgress.style.setProperty('--p', Math.min(1, t / dur).toFixed(4));
+    let pi = -1;
+    for (let i = 0; i < POPS.length; i++) if (t >= POPS[i].t0 && t < POPS[i].t1) pi = i;
+    setPop(pi);
+    setChips(chapterIdx);
+  };
+
+  /* Paint loop — only while the atelier is on screen and the frame changed */
+  let atVisible = true;
+  if (atelier && 'IntersectionObserver' in window) {
+    new IntersectionObserver((es) => { atVisible = es[0].isIntersecting; }, { threshold: 0 }).observe(atelier);
+  }
+  let atLastT = -1;
+  const atLoop = () => {
+    if (view === 'atelier' && atVisible && video && video.readyState >= 2) {
+      const t = video.currentTime;
+      if (t !== atLastT || atDirty) {
+        atLastT = t;
+        atDirty = false;
+        slices.forEach(drawSlice);
+        if (popCur >= 0) drawSlice(popSlice);
+      }
+    }
+    requestAnimationFrame(atLoop);
+  };
+  if (atelier) requestAnimationFrame(atLoop);
+
+  /* Pointer parallax across depth layers */
+  if (atelier && finePointer && !reduce) {
+    atelier.addEventListener('pointermove', (e) => {
+      const r = atelier.getBoundingClientRect();
+      atelier.style.setProperty('--px', (((e.clientX - r.left) / r.width) * 2 - 1).toFixed(3));
+      atelier.style.setProperty('--py', (((e.clientY - r.top) / r.height) * 2 - 1).toFixed(3));
+    });
+    atelier.addEventListener('pointerleave', () => {
+      atelier.style.setProperty('--px', '0');
+      atelier.style.setProperty('--py', '0');
+    });
+  }
+  atelier?.addEventListener('click', () => playBtn && playBtn.click());
+  setView(view);
+
+  /* ---------------- Act 3: 3-in-1 Architecture Theater ---------------- */
+  const archTabsWrap = document.getElementById('arch-tabs');
+  const archTabs = [...document.querySelectorAll('[data-arch-tab]')];
+  const archPanels = [...document.querySelectorAll('[data-arch-panel]')];
+
+  const placeArchLine = () => {
+    const active = archTabsWrap?.querySelector('.arch-tab.active');
+    if (!active || !archTabsWrap) return;
+    archTabsWrap.style.setProperty('--tx', active.offsetLeft + 'px');
+    archTabsWrap.style.setProperty('--tw', active.offsetWidth + 'px');
+  };
+
+  const selectArchTab = (idx) => {
+    archTabs.forEach((t, i) => {
+      const on = i === idx;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    archPanels.forEach((p, i) => {
+      const on = i === idx;
+      p.classList.toggle('active', on);
+      const v = p.querySelector('video');
+      if (v) {
+        if (on && !reduce && !p.querySelector('[data-arch-screen]')?.classList.contains('fallback-active')) {
+          v.muted = true; v.play().catch(() => {});
+        } else {
+          v.pause();
+        }
+      }
+    });
+    placeArchLine();
+  };
+
+  archTabs.forEach((t, i) => t.addEventListener('click', () => selectArchTab(i)));
+  window.addEventListener('resize', placeArchLine);
+  if (document.fonts) document.fonts.ready.then(placeArchLine);
+  placeArchLine();
+
+  const syncArchHash = () => {
+    const h = window.location.hash;
+    if (h === '#governance') selectArchTab(0);
+    else if (h === '#workbench') selectArchTab(1);
+    else if (h === '#runtime') selectArchTab(2);
+  };
+  window.addEventListener('hashchange', syncArchHash);
+  syncArchHash();
+
+  /* Video fallback detection for the 3 theater screens */
+  document.querySelectorAll('[data-arch-screen]').forEach((scr) => {
+    const v = scr.querySelector('video');
+    if (!v) return;
+    let errs = 0;
+    const srcs = v.querySelectorAll('source');
+    const triggerFb = () => scr.classList.add('fallback-active');
+    srcs.forEach(s => s.addEventListener('error', () => { if (++errs >= srcs.length) triggerFb(); }));
+    v.addEventListener('error', triggerFb);
+    v.addEventListener('loadeddata', () => scr.classList.remove('fallback-active'));
+    setTimeout(() => { if (v.readyState === 0 && v.networkState === 3) triggerFb(); }, 750);
+  });
+
+  /* ---------------- Director Camera Rig ----------------
+     Recordings are captured at ~2K, but shown at ~1K. Instead of showing a tiny
+     full desktop, a virtual camera glides to wherever the action is, using the
+     spare resolution so text stays crisp. Keyframes: [time, focusX, focusY, zoom]. */
+  const HERO_CAM = [
+    [0, .5, .5, 1], [0.35, .5, .5, 1],
+    [1.1, .79, .3, 1.45], [1.4, .79, .3, 1.45],      // 源码：同步串行实现
+    [2.0, .39, .56, 1.9], [4.45, .39, .56, 1.9],     // 输入框：逐字下达任务
+    [5.1, .36, .26, 1.75], [5.85, .36, .3, 1.75],    // 工具时间线：只读调查
+    [6.35, .39, .76, 1.9], [7.15, .39, .76, 1.9],    // 写前审批卡片
+    [7.65, .35, .38, 1.65], [8.2, .35, .4, 1.65],    // 编辑执行
+    [8.6, .36, .47, 1.55], [9.15, .36, .42, 1.55],   // 完成摘要
+    [9.55, .75, .25, 1.6], [9.95, .75, .25, 1.6],    // 文件树
+    [10.3, .8, .32, 1.45], [10.55, .8, .32, 1.45],   // retry_policy.py
+    [11.0, .5, .5, 1]
+  ];
+  const easeCam = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const sampleCam = (keys, t) => {
+    if (t <= keys[0][0]) return keys[0];
+    for (let i = 0; i < keys.length - 1; i++) {
+      const a = keys[i], b = keys[i + 1];
+      if (t < b[0]) {
+        const u = easeCam((t - a[0]) / Math.max(0.001, b[0] - a[0]));
+        return [t, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, a[3] + (b[3] - a[3]) * u];
+      }
+    }
+    return keys[keys.length - 1];
+  };
+
+  const camToggle = document.getElementById('cam-toggle');
+  const camZoomEl = document.getElementById('cam-zoom');
+  let camOn = !reduce;
+  const IDLE = [0, .5, .5, 1];
+  const rigs = [];
+  const addRig = (camEl, keys) => {
+    const screen = camEl.parentElement;
+    const rig = {
+      el: camEl, screen, keys,
+      video: camEl.querySelector('video'),
+      prog: screen.querySelector('.screen-progress'),
+      s: { x: .5, y: .5, z: 1 },
+      visible: false, last: ''
+    };
+    rigs.push(rig);
+    return rig;
+  };
+  const heroCamEl = document.getElementById('hero-cam');
+  const heroRig = heroCamEl ? addRig(heroCamEl, HERO_CAM) : null;
+  document.querySelectorAll('.cam[data-cam]').forEach((el) => {
+    try { addRig(el, JSON.parse(el.dataset.cam.replace(/([\[,])\s*\./g, '$10.'))); } catch {}
+  });
+
+  if ('IntersectionObserver' in window) {
+    const camIo = new IntersectionObserver((entries) => {
+      entries.forEach((e) => {
+        const r = rigs.find((x) => x.screen === e.target);
+        if (r) r.visible = e.isIntersecting;
+      });
+    }, { threshold: 0 });
+    rigs.forEach((r) => camIo.observe(r.screen));
+  } else {
+    rigs.forEach((r) => { r.visible = true; });
+  }
+
+  const applyRig = (r, k) => {
+    const v = r.video;
+    const t = v ? (v.currentTime || 0) : 0;
+    const fb = r.screen.classList.contains('fallback-active');
+    const target = camOn && !fb ? sampleCam(r.keys, t) : IDLE;
+    const s = r.s;
+    s.x += (target[1] - s.x) * k;
+    s.y += (target[2] - s.y) * k;
+    s.z += (target[3] - s.z) * k;
+    const tx = clamp(0.5 - s.x * s.z, 1 - s.z, 0);
+    const ty = clamp(0.5 - s.y * s.z, 1 - s.z, 0);
+    const key = `${tx.toFixed(4)}|${ty.toFixed(4)}|${s.z.toFixed(4)}`;
+    if (key !== r.last) {
+      r.last = key;
+      const st = r.screen.style;
+      st.setProperty('--cam-tx', (tx * 100).toFixed(3) + '%');
+      st.setProperty('--cam-ty', (ty * 100).toFixed(3) + '%');
+      st.setProperty('--cam-z', s.z.toFixed(4));
+      st.setProperty('--sx', ((tx + s.x * s.z) * 100).toFixed(2) + '%');
+      st.setProperty('--sy', ((ty + s.y * s.z) * 100).toFixed(2) + '%');
+      st.setProperty('--spot', clamp((s.z - 1.05) / 0.75, 0, 1).toFixed(3));
+      if (r === heroRig && camZoomEl) camZoomEl.textContent = '×' + s.z.toFixed(2);
+    }
+    if (r.prog && v && v.duration && isFinite(v.duration)) {
+      r.prog.style.setProperty('--p', (t / v.duration).toFixed(4));
+    }
+  };
+
+  let camLast = 0;
+  const camLoop = (now) => {
+    const dt = camLast ? Math.min(0.1, (now - camLast) / 1000) : 0.016;
+    camLast = now;
+    const k = 1 - Math.exp(-dt * 6.5);
+    for (const r of rigs) if (r.visible && !(r === heroRig && view !== 'full')) applyRig(r, k);
+    requestAnimationFrame(camLoop);
+  };
+  if (rigs.length) requestAnimationFrame(camLoop);
+
+  const setCamUI = () => {
+    if (!camToggle) return;
+    camToggle.setAttribute('aria-pressed', camOn ? 'true' : 'false');
+    camToggle.querySelector('span').textContent = camOn ? '导演运镜' : '原始全景';
+  };
+  setCamUI();
+  camToggle?.addEventListener('click', () => { camOn = !camOn; setCamUI(); });
+
+  /* ---------------- Ambilight: sample the hero video into a blurred halo ---------------- */
+  const ambient = document.getElementById('stage-ambient');
+  const ambCanvas = ambient?.querySelector('canvas');
+  const ambCtx = ambCanvas?.getContext('2d', { alpha: false });
+  if (ambCtx && video && !reduce) {
+    let ambLast = 0;
+    const ambTick = (now) => {
+      if (heroRig?.visible && !fbActive && video.readyState >= 2 && now - ambLast > 110) {
+        ambLast = now;
+        try {
+          ambCtx.drawImage(video, 0, 0, ambCanvas.width, ambCanvas.height);
+          ambient.classList.add('on');
+        } catch { /* cross-origin or not ready */ }
+      }
+      requestAnimationFrame(ambTick);
+    };
+    requestAnimationFrame(ambTick);
+  }
+
+  /* ---------------- Scroll-driven 3D landing of the hero screen ---------------- */
+  const stageTilt = document.getElementById('stage-tilt');
+  if (stageTilt && !reduce) {
+    let tiltTick = false;
+    const syncTilt = () => {
+      tiltTick = false;
+      const vh = window.innerHeight;
+      const r = stageTilt.getBoundingClientRect();
+      const p = clamp((vh - r.top) / (vh * 0.8), 0, 1);
+      const e = 1 - Math.pow(1 - p, 2.2);
+      stageTilt.style.setProperty('--tilt', (18 * (1 - e)).toFixed(2) + 'deg');
+      stageTilt.style.setProperty('--tscale', (0.9 + 0.1 * e).toFixed(4));
+    };
+    window.addEventListener('scroll', () => { if (!tiltTick) { tiltTick = true; requestAnimationFrame(syncTilt); } }, { passive: true });
+    window.addEventListener('resize', syncTilt);
+    syncTilt();
+  }
+
+  /* Tab 1 Interactive Approval */
+  const gateActions = document.getElementById('gate-actions');
+  const gateRes = document.getElementById('gate-res');
+  const gateResMsg = document.getElementById('gate-res-msg');
+  const gateL3 = document.getElementById('gate-l3-lbl');
+
+  document.querySelectorAll('[data-gate-act]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const act = btn.dataset.gateAct;
+      if (gateActions) gateActions.style.display = 'none';
+      if (gateRes && gateResMsg) {
+        if (act === 'deny') {
+          gateRes.className = 'gate-res show deny';
+          gateResMsg.textContent = '✕ 已拒绝写入 · 零磁盘改动';
+          if (gateL3) gateL3.textContent = 'BLOCKED';
+        } else {
+          gateRes.className = 'gate-res show ok';
+          gateResMsg.textContent = '✓ 已批准本次写入 · FileHistory 检查点 #04 已建立';
+          if (gateL3) gateL3.textContent = 'APPROVED';
+        }
+      }
+    });
+  });
+
+  document.getElementById('gate-reset')?.addEventListener('click', () => {
+    if (gateActions) gateActions.style.display = 'flex';
+    if (gateRes) gateRes.className = 'gate-res';
+    if (gateL3) gateL3.textContent = 'AWAIT APPROVAL';
+  });
+
+  /* Tab 2 Interactive /rewind Timeline */
+  const rwDiff = document.getElementById('rw-diff');
+  const rwFileLbl = document.getElementById('rw-file-lbl');
+  const rwSnapLbl = document.getElementById('rw-snap-lbl');
+  const rwPills = [...document.querySelectorAll('[data-rw]')];
+  let curRw = 1;
+
+  const RW_DATA = [
+    {
+      file: 'src/gateway.py', lbl: 'SNAPSHOT T-2 · 初始基线',
+      lines: [
+        '<div class="ctx">class StreamGateway:</div>',
+        '<div class="ctx">  async def handle(self, req):</div>',
+        '<div class="ctx">    conn = await self._acquire_inline()</div>',
+        '<div class="ctx">    return await self._forward(conn, req)</div>'
+      ]
+    },
+    {
+      file: 'src/gateway/router.py', lbl: 'SNAPSHOT T-1 · 拆分路由 (+18 -6)',
+      lines: [
+        '<div class="del">- conn = await self._acquire_inline()</div>',
+        '<div class="del">- route = self._match_table(req.path)</div>',
+        '<div class="add">+ route = self.router.resolve(req.path)</div>',
+        '<div class="add">+ async with self.pool.lease() as conn:</div>'
+      ]
+    },
+    {
+      file: 'src/gateway/limiter.py', lbl: 'SNAPSHOT T0 · 并发限流 (+24 -2)',
+      lines: [
+        '<div class="add">+ class TokenBucketLimiter:</div>',
+        '<div class="add">+   async def acquire(self, key: str) -> bool:</div>',
+        '<div class="add">+     return await self._bucket.consume(key)</div>',
+        '<div class="ctx">  # pytest tests/test_load.py -> 24 passed</div>'
+      ]
+    }
+  ];
+
+  const renderRw = (idx) => {
+    curRw = idx;
+    const d = RW_DATA[idx] || RW_DATA[1];
+    if (rwFileLbl) rwFileLbl.textContent = d.file;
+    if (rwSnapLbl) rwSnapLbl.textContent = d.lbl;
+    if (rwDiff) rwDiff.innerHTML = d.lines.join('');
+    rwPills.forEach((p, i) => p.classList.toggle('active', i === idx));
+  };
+  rwPills.forEach((p, i) => p.addEventListener('click', () => renderRw(i)));
+  renderRw(1);
+
+  document.getElementById('rw-apply')?.addEventListener('click', () => {
+    const names = ['T-2 初始基线', 'T-1 拆分路由', 'T0 并发限流'];
+    showToast(`已执行 /rewind · 文件与对话已无损还原至 ${names[curRw]}`);
+  });
+
+  /* Tab 3 Dual Client Switch & Fallback Theme Preview */
+  const dualBtns = [...document.querySelectorAll('[data-dual]')];
+  const dualTui = document.getElementById('dual-tui-box');
+  const dualCap = document.getElementById('dual-caption');
+  dualBtns.forEach((b) => {
+    b.addEventListener('click', () => {
+      const isTui = b.dataset.dual === 'tui';
+      dualBtns.forEach(x => {
+        const on = x === b;
+        x.classList.toggle('active', on);
+        x.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      if (dualTui) dualTui.classList.toggle('hidden', !isTui);
+      if (dualCap) {
+        dualCap.firstElementChild.textContent = isTui
+          ? 'Textual 终端 TUI：单行原地刷新执行状态与耗时，失败自动折叠'
+          : '桌面端支持深色 / 浅色毛玻璃主题圆形扩散无缝切换，即改即存';
+      }
+    });
+  });
+
+  document.getElementById('reveal-toggle')?.addEventListener('click', () => {
+    document.getElementById('reveal-sim')?.classList.toggle('is-light');
+  });
+
+  const tuiDur = document.getElementById('tui-dur');
+  if (tuiDur && !reduce) {
+    let t = 11;
+    setInterval(() => {
+      if (dualTui && dualTui.classList.contains('hidden')) return;
+      t = t >= 24 ? 8 : t + 1;
+      tuiDur.textContent = (t / 10).toFixed(1) + 's';
+    }, 850);
+  }
+
+  /* ---------------- Act 4: Model Sovereignty Blueprint ---------------- */
+  const CATALOG = {
+    deepseek:    { title: 'DeepSeek', desc: '内置 DeepSeek 预设，自动补齐接口地址与 DEEPSEEK_API_KEY，默认开启思考与识图。', protocol: 'openai-compat', baseUrl: 'https://api.deepseek.com', host: 'api.deepseek.com', env: 'DEEPSEEK_API_KEY', model: 'deepseek-flash', caps: ['Tool Use', 'Thinking', 'Vision', 'JSON Mode'], net: '1M ctx · 云端直连' },
+    dashscope:   { title: '通义千问', desc: '阿里云百炼兼容端点，内置 Qwen3.6 / 3.7-Flash，已校准混合思考与识图能力位。', protocol: 'openai-compat', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', host: 'dashscope.aliyuncs.com', env: 'DASHSCOPE_API_KEY', model: 'qwen3.6-flash', caps: ['Tool Use', 'Thinking', 'Vision'], net: '目录预设 · 云端直连' },
+    moonshot:    { title: 'Kimi (Moonshot)', desc: '同时识别官方直连与 kimi-coding 端点，支持 Kimi-K2.7-Code 本地截图识图。', protocol: 'openai-compat', baseUrl: 'https://api.moonshot.cn/v1', host: 'api.moonshot.cn', env: 'MOONSHOT_API_KEY', model: 'kimi-k2.7-code', caps: ['Tool Use', 'Vision', 'Streaming'], net: '目录预设 · 云端直连' },
+    zhipu:       { title: '智谱清言', desc: '智谱开放平台标准兼容接入；若购有包月套餐，可直接改用 glm-coding 预设。', protocol: 'openai-compat', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', host: 'open.bigmodel.cn', env: 'ZHIPUAI_API_KEY', model: 'glm-4.6', caps: ['Tool Use', 'Streaming'], net: '按需填型号 · 云端直连' },
+    anthropic:   { title: 'Anthropic', desc: '原生 Anthropic SDK 协议，支持 Prompt Cache、工具调用、Thinking 与视觉输入。', protocol: 'anthropic', baseUrl: '', host: 'SDK 默认端点', env: 'ANTHROPIC_API_KEY', model: 'claude-sonnet-4-5', caps: ['Tool Use', 'Thinking', 'Vision', 'Prompt Cache'], net: '200K ctx · 云端直连' },
+    openai:      { title: 'OpenAI', desc: '原生 OpenAI Responses API 协议，覆盖 GPT-4.1 与 GPT-4o，支持思考摘要。', protocol: 'openai', baseUrl: '', host: 'SDK 默认端点', env: 'OPENAI_API_KEY', model: 'gpt-4.1', caps: ['Tool Use', 'Thinking', 'Vision'], net: '1M ctx · 云端直连' },
+    gemini:      { title: 'Google Gemini', desc: '通过 Google 官方 OpenAI 兼容端点接入 Gemini 系列，预设已声明识图与思考能力。', protocol: 'openai-compat', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/', host: 'generativelanguage.googleapis.com', env: 'GEMINI_API_KEY', model: 'gemini-2.5-pro', caps: ['Tool Use', 'Thinking', 'Vision'], net: '兼容预设 · 云端 API' },
+    openrouter:  { title: 'OpenRouter', desc: '一个密钥路由多家主流模型，适合横向对比代码重构与文档总结效果。', protocol: 'openai-compat', baseUrl: 'https://openrouter.ai/api/v1', host: 'openrouter.ai', env: 'OPENROUTER_API_KEY', model: 'anthropic/claude-sonnet-4.5', caps: ['Tool Use', 'Streaming'], net: '多模型聚合网关' },
+    siliconflow: { title: '硅基流动', desc: '国内算力聚合推理平台，统一兼容协议托管主流开源大模型。', protocol: 'openai-compat', baseUrl: 'https://api.siliconflow.cn/v1', host: 'api.siliconflow.cn', env: 'SILICONFLOW_API_KEY', model: 'deepseek-ai/DeepSeek-V3', caps: ['Tool Use', 'Streaming'], net: '国内聚合网关' },
+    'glm-coding':{ title: 'Coding Plan 套餐', desc: '内置智谱（glm-coding）、Kimi（kimi-coding）与腾讯云（tencent-coding）专属包月端点。', protocol: 'openai-compat', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', host: 'coding/paas/v4', env: 'ZHIPUAI_API_KEY', model: 'glm-4.6', caps: ['Tool Use', 'Thinking'], net: '200K / 131K out · 套餐端点' },
+    ollama:      { title: 'Ollama', desc: '本机私有推理默认预设（localhost:11434/v1），无需 API Key，数据完全不出本机。', protocol: 'openai-compat', baseUrl: 'http://localhost:11434/v1', host: 'localhost:11434', env: '', model: 'qwen2.5-coder:32b', caps: ['Tool Use', '无需密钥'], net: '完全离线 · 本机回环' },
+    selfhosted:  { title: '自托管端点', desc: '面向 vLLM、SGLang、LM Studio 与 llama.cpp server，支持在设置页手动勾选能力位。', protocol: 'openai-compat', baseUrl: 'http://localhost:8000/v1', host: 'localhost:8000', env: '', model: 'Qwen2.5-Coder-32B', caps: ['Tool Use', '手动能力位', '无需密钥'], net: '内网 / 完全离线' }
+  };
+
+  const pvCells = [...document.querySelectorAll('.pv-cell[data-preset]')];
+  const ecoFilters = [...document.querySelectorAll('#eco-filters .eco-filter')];
+  const ecoModeBtns = [...document.querySelectorAll('[data-eco-mode]')];
+  const ecoTitle = document.getElementById('eco-title');
+  const ecoDesc = document.getElementById('eco-desc');
+  const ecoCaps = document.getElementById('eco-caps');
+  const ecoProto = document.getElementById('eco-proto');
+  const ecoKey = document.getElementById('eco-key');
+  const ecoNet = document.getElementById('eco-net');
+  const ecoYaml = document.getElementById('eco-yaml');
+  const ecoCopy = document.getElementById('eco-copy');
+
+  const esc = (s) => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  let curPreset = 'deepseek';
+  let curEcoMode = 'short';
+  let plainYaml = '';
+
+  const renderYaml = () => {
+    const spec = CATALOG[curPreset];
+    if (!spec || !ecoYaml) return;
+    const lines = [];
+    if (curEcoMode === 'short') {
+      lines.push([`# 自动补齐 ${spec.protocol}、端点与鉴权`, `<span class="c-c"># 自动补齐 ${esc(spec.protocol)}、端点与鉴权</span>`]);
+      lines.push(['providers:', '<span class="c-k">providers</span>:']);
+      lines.push([`  - use: ${curPreset}`, `  - <span class="c-k">use</span>: <span class="c-s">${esc(curPreset)}</span>`]);
+      lines.push([`    model: ${spec.model}`, `    <span class="c-k">model</span>: ${esc(spec.model)}`]);
+    } else {
+      lines.push(['providers:', '<span class="c-k">providers</span>:']);
+      lines.push([`  - name: ${curPreset}`, `  - <span class="c-k">name</span>: ${esc(curPreset)}`]);
+      lines.push([`    protocol: ${spec.protocol}`, `    <span class="c-k">protocol</span>: <span class="c-s">${esc(spec.protocol)}</span>`]);
+      if (spec.baseUrl) lines.push([`    base_url: ${spec.baseUrl}`, `    <span class="c-k">base_url</span>: <span class="c-s">${esc(spec.baseUrl)}</span>`]);
+      else lines.push(['    # 官方 SDK 默认端点，无需手填 base_url', '    <span class="c-c"># 官方 SDK 默认端点，无需手填 base_url</span>']);
+      if (spec.env) lines.push([`    api_key: \${${spec.env}}`, `    <span class="c-k">api_key</span>: \${${esc(spec.env)}}`]);
+      else lines.push(['    # 本地端点 api_key_required=false，无需填写密钥', '    <span class="c-c"># 本地端点 api_key_required=false，无需填写密钥</span>']);
+      lines.push([`    model: ${spec.model}`, `    <span class="c-k">model</span>: ${esc(spec.model)}`]);
+    }
+    plainYaml = lines.map(l => l[0]).join('\n');
+    ecoYaml.innerHTML = lines.map(l => `<span class="yline">${l[1]}</span>`).join('');
+  };
+
+  const selectEco = (key) => {
+    const spec = CATALOG[key];
+    if (!spec) return;
+    curPreset = key;
+    pvCells.forEach((c) => {
+      const on = c.dataset.preset === key;
+      c.classList.toggle('active', on);
+      c.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (ecoTitle) ecoTitle.textContent = spec.title;
+    if (ecoDesc) ecoDesc.textContent = spec.desc;
+    if (ecoCaps) ecoCaps.innerHTML = spec.caps.map(c => `<span>${esc(c)}</span>`).join('');
+    if (ecoProto) ecoProto.textContent = `${spec.protocol} · ${spec.host}`;
+    if (ecoKey) ecoKey.textContent = spec.env ? `\${${spec.env}}` : '免密钥 (本地占位)';
+    if (ecoNet) ecoNet.textContent = spec.net;
+    renderYaml();
+  };
+
+  pvCells.forEach(c => c.addEventListener('click', () => selectEco(c.dataset.preset)));
+
+  ecoFilters.forEach(f => {
+    f.addEventListener('click', () => {
+      const cat = f.dataset.cat;
+      ecoFilters.forEach(x => x.classList.toggle('active', x === f));
+      let firstVisible = null;
+      pvCells.forEach(c => {
+        const show = cat === 'all' || c.dataset.cat === cat;
+        c.classList.toggle('hidden', !show);
+        if (show && !firstVisible) firstVisible = c;
+      });
+      const activeCell = pvCells.find(c => c.dataset.preset === curPreset);
+      if (activeCell && activeCell.classList.contains('hidden') && firstVisible) {
+        selectEco(firstVisible.dataset.preset);
+      }
+    });
+  });
+
+  ecoModeBtns.forEach(b => {
+    b.addEventListener('click', () => {
+      curEcoMode = b.dataset.ecoMode;
+      ecoModeBtns.forEach(x => x.classList.toggle('active', x === b));
+      renderYaml();
+    });
+  });
+
+  ecoCopy?.addEventListener('click', async () => {
+    await copyText(plainYaml);
+    showToast('已复制 .codepulse/config.yaml 配置');
+    ecoCopy.classList.add('is-copied');
+    ecoCopy.textContent = '已复制';
+    setTimeout(() => { ecoCopy.classList.remove('is-copied'); ecoCopy.textContent = '复制'; }, 1500);
+  });
+
+  selectEco('deepseek');
+
+  /* ---------------- Act 5: Download Pavilion Inline CLI Tabs ---------------- */
+  document.querySelectorAll('[data-cli-group]').forEach((group) => {
+    const targetName = group.dataset.cliGroup;
+    const cmdBtn = document.querySelector(`[data-cmd-target="${targetName}"]`);
+    const tabs = [...group.querySelectorAll('.dl-inline-tab')];
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        tabs.forEach(t => t.classList.toggle('active', t === tab));
+        const cmd = tab.dataset.cmd || '';
+        if (cmdBtn) {
+          cmdBtn.dataset.copy = cmd;
+          const code = cmdBtn.querySelector('code');
+          if (code) code.textContent = cmd;
+        }
+      });
+    });
+  });
+
+  /* ---------------- Keyboard Navigation for Tablists ---------------- */
+  document.querySelectorAll('[role="tablist"]').forEach((list) => {
+    list.addEventListener('keydown', (e) => {
+      const tabs = [...list.querySelectorAll('[role="tab"]:not(.hidden)')];
+      const idx = tabs.indexOf(document.activeElement);
+      if (idx < 0) return;
+      let next = null;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = tabs[(idx + 1) % tabs.length];
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = tabs[(idx - 1 + tabs.length) % tabs.length];
+      else if (e.key === 'Home') next = tabs[0];
+      else if (e.key === 'End') next = tabs[tabs.length - 1];
+      if (!next) return;
+      e.preventDefault();
+      next.focus();
+      next.click();
+    });
+  });
+})();
+</script>
+</body>
+</html>

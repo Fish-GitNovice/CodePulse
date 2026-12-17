@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - 强化 Windows 嵌套 Job Object 进程树/UI 隔离沙箱（`5e5cf10`、`978e3cc`），并拆分桌面端组合根 `desktop_glass.py` 与六大职责子包。
 
 ### Fixed
+- 修复设置浮窗与主窗主题不同步（浅色主窗 + 深色设置窗）：嵌入式设置页不再等待 Chromium View Transition 抓旧帧快照（实测阻塞 0.2~1.7s、偶发不回调），改为同步提交新主题并立即放行主窗揭示动画，同时忽略 Chromium 自身 `prefers-color-scheme` 变化，深浅档只跟随宿主下发。
+- 修复桌面端点击「设置」卡顿：WebEngine 设置窗关闭后隐藏缓存复用，并在启动后闲时预热，重开不再重建 250KB 页面、重新加载 28MB 字体与阻塞主线程挂载渲染表面。
+- 修复设置窗重开闪烁：关闭时隐藏页预重置成干净通用页（清搜索词/弹层/抽屉/MCP 过滤/滚动），重开状态未变则跳过整页同步、变了则等 JS 回执再上屏；背板改为等设置窗真正上屏（Qt 绘制 + 页面就绪 + DWM 合成）后再淡入压暗，不再先黑屏再出面板；预热时以 `WA_DontShowOnScreen` 离屏挂载 WebEngine 表面，真实首开 `show()` 从 ~100-150ms 降到 ~20ms。
 - 修复桌面端空白会话 / 窄窗状态下输入卡宽度、侧栏默认宽度、Markdown 列表项与代码块边界混判，以及未落盘实时会话 `_live_meta` 缺少 `model/provider` 字段的问题。
 
 ## [0.1.0] - Initial Development Line

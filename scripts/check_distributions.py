@@ -16,14 +16,14 @@ def check(directory: Path) -> None:
         names = {PurePosixPath(*PurePosixPath(item.name).parts[1:]).as_posix()
                  for item in archive.getmembers() if item.isfile()}
     required = {'pyproject.toml', 'uv.lock', 'src/codepulse/cli.py', 'tests/conftest.py',
-                'services/auth/manage.py', 'evals/selftest.py', 'scripts/check_distributions.py'}
+                'evals/selftest.py', 'scripts/check_distributions.py'}
     if missing := required - names:
         raise ValueError(f'Source archive is missing: {sorted(missing)}')
     forbidden = {'output', '.codepulse', '__pycache__', '.venv', '.selftest', '.compare', '.recheck-config'}
     for name in names:
         path = PurePosixPath(name)
         if (forbidden.intersection(path.parts) or path.suffix in {'.pyc', '.sqlite3', '.dpapi'}
-                or path.name == '.env'):
+                or path.name in {'.env', '.dev_secret_key'}):
             raise ValueError(f'Runtime data in source archive: {name}')
     with zipfile.ZipFile(wheels[0]) as archive:
         packaged = set(archive.namelist())
@@ -33,8 +33,10 @@ def check(directory: Path) -> None:
               'codepulse/assets/fonts/Inter-Variable.ttf',
               'codepulse/assets/fonts/Inter-Italic-Variable.ttf',
               'codepulse/assets/fonts/Inter-OFL.txt',
-              'codepulse/assets/boot/intro.mp4',
-              'codepulse/account/web/authorize.html', 'codepulse/account/web/auth.js'}
+              'codepulse/prompt/text/tools.json',
+              'codepulse/skills/builtin/commit/SKILL.md',
+              'codepulse/subagent/builtin/explore.md',
+              'codepulse/desktop/settings/settings_panel.html'}
     if missing := assets - packaged:
         raise ValueError(f'Wheel is missing assets: {sorted(missing)}')
     print(f'Distributions verified: {len(names)} source files, {len(packaged)} wheel entries; '
