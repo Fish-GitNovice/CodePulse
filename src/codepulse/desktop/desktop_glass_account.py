@@ -22,7 +22,66 @@ from codepulse.memory.manager import MemoryManager
 
 
 class _GlassAccountMixin:
-    """Preferences dialog, permission sync, and slash commands."""
+    """Preferences dialog, account controller, permission sync, and slash commands."""
+
+    def account_store(self):
+        store = getattr(self, "_account_store", None)
+        if store is None:
+            from codepulse.account import AccountStore
+            store = AccountStore()
+            self._account_store = store
+        return store
+
+    def account_controller(self):
+        controller = getattr(self, "_account_controller", None)
+        if controller is None:
+            from codepulse.desktop.settings.desktop_login import AccountController
+            controller = AccountController(self.account_store(), parent=self)
+            controller.changed.connect(self._sync_account_ui)
+            controller.login_failed.connect(self._on_account_login_failed)
+            controller.session_expired.connect(self._on_account_session_expired)
+            self._account_controller = controller
+        return controller
+
+    def current_account(self):
+        return self.account_store().current()
+
+    def _sync_account_ui(self):
+        controller = getattr(self, "_account_controller", None)
+        if controller is None:
+            return
+        nav = getattr(self, "sidebar_navigation", None)
+        chip = getattr(nav, "account_chip", None) if nav is not None else None
+        if chip is not None and isValid(chip):
+            status = controller.status_text if controller.logging_in else ""
+            chip.set_account(controller.current_account(), status_text=status)
+        dialog = getattr(self, "_settings_dialog", None)
+        bridge = getattr(dialog, "web_bridge", None) if dialog is not None else None
+        if bridge is not None and isValid(bridge):
+            push = getattr(bridge, "push_account_state", None)
+            if callable(push):
+                push()
+
+    def _on_account_login_failed(self, message: str):
+        if message:
+            self._set_status(f"登录失败：{message}", timeout_ms=6000)
+
+    def _on_account_session_expired(self):
+        self._set_status("登录状态已过期，请重新登录", timeout_ms=6000)
+
+    def _close_account_controller(self):
+        popup = getattr(self, "_account_popup", None)
+        if popup is not None and isValid(popup):
+            popup.close()
+        self._account_popup = None
+        manager = getattr(self, "_user_manager_popup", None)
+        if manager is not None and isValid(manager):
+            manager.close()
+        self._user_manager_popup = None
+        controller = getattr(self, "_account_controller", None)
+        if controller is not None:
+            controller.close()
+            self._account_controller = None
 
     def open_settings(self, category=None):
         if category is not None:
@@ -57,15 +116,34 @@ class _GlassAccountMixin:
         from codepulse.desktop.automation.desktop_automation import resume_service_if_configured
         resume_service_if_configured(self)
 
-    def _close_auxiliary_pages(self) -> None:
-        if self._plugins_active or self._plugins_page is not None:
-            from codepulse.desktop.settings.desktop_plugins import close_plugins
-            close_plugins(self)
-        else:
-            self._plugins_active = False
-        if self._automation_active:
+    def _close_auxiliary_pages(self, *, exclude: str | None = None) -> None:
+        if exclude != "plugins":
+            if self._plugins_active or self._plugins_page is not None:
+                from codepulse.desktop.settings.desktop_plugins import close_plugins
+                close_plugins(self)
+            else:
+                self._plugins_active = False
+        if exclude != "schedules" and self._automation_active:
             from codepulse.desktop.automation.desktop_automation import close_automation
             close_automation(self)
+        if exclude != "usage":
+            if self._usage_active or self._usage_page is not None:
+                from codepulse.desktop.shell.desktop_usage import close_usage
+                close_usage(self)
+            else:
+                self._usage_active = False
+        if exclude != "inbox":
+            if getattr(self, "_inbox_active", False) or getattr(self, "_inbox_page", None) is not None:
+                from codepulse.desktop.shell.desktop_inbox import close_inbox
+                close_inbox(self)
+            else:
+                self._inbox_active = False
+        if exclude != "runtime":
+            if getattr(self, "_runtime_active", False) or getattr(self, "_runtime_page", None) is not None:
+                from codepulse.desktop.shell.desktop_runtime_panel import close_runtime
+                close_runtime(self)
+            else:
+                self._runtime_active = False
 
     def _dispose_settings_cache(self):
         """真正销毁被缓存复用的设置窗（应用退出或替换缓存时）。"""
@@ -134,11 +212,14 @@ class _GlassAccountMixin:
             dialog.prepare_for_show()
             dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
             dialog.show()
-            QApplication.processEvents()
-            dialog.hide()
-            dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            if isValid(dialog) and self._settings_dialog is not dialog and not getattr(self, "_closing", False):
+                dialog.hide()
+                dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
         except Exception:
             pass
+        if not isValid(dialog) or getattr(self, "_closing", False):
+            return False
         bridge = getattr(dialog, "web_bridge", None)
         if bridge is not None and hasattr(bridge, "pageReady"):
             def _paint_prewarmed_first_frame():
@@ -357,6 +438,8 @@ class _GlassAccountMixin:
             # 状态与上次不同，隐藏页要异步整页套用：等 JS 回执（≤80ms 兜底）
             # 再上屏，避免窗口先显示旧内容、随后整页 swap 的闪烁。
             self._wait_for_reopen_settle(dialog, dialog.web_bridge)
+        if getattr(self, "_closing", False) or self._settings_dialog is not dialog or not isValid(dialog):
+            return
         prepare = getattr(dialog, "prepare_for_show", None)
         if callable(prepare):
             prepare()

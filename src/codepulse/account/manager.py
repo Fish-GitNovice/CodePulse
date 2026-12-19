@@ -1,0 +1,236 @@
+"""Thread-safe session lifecycle manager with background token refresh."""
+
+from __future__ import annotations
+
+import random
+import threading
+import time
+from typing import Callable
+
+from .protocol import BrowserAuthClient
+from .session import (
+    MIN_REFRESH_DELAY_SECONDS,
+    REFRESH_FALLBACK_SECONDS,
+    REFRESH_JITTER_SECONDS,
+    REFRESH_LEAD_SECONDS,
+    AuthAccount,
+    AuthSession,
+    UnauthorizedError,
+    UnreachableError,
+)
+from .storage import FileSessionStorage
+
+
+class AuthManager:
+    """Coordinates session caching, encrypted persistence, refresh, and listeners."""
+
+    def __init__(
+        self,
+        storage: FileSessionStorage,
+        client: BrowserAuthClient,
+        *,
+        clock: Callable[[], float] = time.time,
+        auto_refresh: bool = True,
+    ):
+        self.storage = storage
+        self.client = client
+        self._clock = clock
+        self._auto_refresh = auto_refresh
+        self._lock = threading.RLock()
+        self._session: AuthSession | None = None
+        self._loaded = False
+        self._closed = False
+        self._listeners: list[Callable[[AuthSession | None], None]] = []
+        self._expired_listeners: list[Callable[[], None]] = []
+        self._timer: threading.Timer | None = None
+
+    def _ensure_loaded(self) -> None:
+        if not self._loaded:
+            self._session = self.storage.load()
+            self._loaded = True
+            if self._session is not None and self._auto_refresh:
+                self._schedule_refresh_locked(self._session)
+
+    def session(self) -> AuthSession | None:
+        with self._lock:
+            self._ensure_loaded()
+            return self._session
+
+    def reload(self) -> AuthSession | None:
+        with self._lock:
+            self._session = self.storage.load()
+            self._loaded = True
+            session = self._session
+            if session is not None and self._auto_refresh:
+                self._schedule_refresh_locked(session)
+            else:
+                self._cancel_timer_locked()
+            listeners = list(self._listeners)
+        self._emit(listeners, session)
+        return session
+
+    def set_session(self, session: AuthSession) -> AuthSession:
+        self.storage.save(session)
+        with self._lock:
+            self._session = session
+            self._loaded = True
+            if self._auto_refresh:
+                self._schedule_refresh_locked(session)
+            listeners = list(self._listeners)
+        self._emit(listeners, session)
+        return session
+
+    def clear_session(self, *, notify_expired: bool = False) -> None:
+        self.storage.clear()
+        with self._lock:
+            self._session = None
+            self._loaded = True
+            self._cancel_timer_locked()
+            listeners = list(self._listeners)
+            expired_listeners = list(self._expired_listeners) if notify_expired else []
+        self._emit(listeners, None)
+        for cb in expired_listeners:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def logout(self) -> None:
+        with self._lock:
+            self._ensure_loaded()
+            current = self._session
+        if current is not None:
+            self.client.logout(current.tokens.access_token, current.tokens.refresh_token)
+            try:
+                self.storage.remove_account(current.account.uid)
+            except Exception:
+                pass
+        self.clear_session(notify_expired=False)
+
+    def refresh_now(self) -> AuthSession | None:
+        with self._lock:
+            self._ensure_loaded()
+            current = self._session
+        if current is None or not current.tokens.refresh_token:
+            return current
+        try:
+            refreshed = self.client.refresh(current.tokens.refresh_token)
+        except UnauthorizedError:
+            self.clear_session(notify_expired=True)
+            return None
+        except UnreachableError:
+            return current
+        return self.set_session(refreshed)
+
+    def update_profile(
+        self,
+        *,
+        nickname: str | None = None,
+        avatar_url: str | None = None,
+    ) -> AuthAccount:
+        current = self.session()
+        if current is None:
+            raise UnauthorizedError("当前未登录")
+        try:
+            updated = self.client.update_profile(
+                current.tokens.access_token,
+                nickname=nickname,
+                avatar_url=avatar_url,
+            )
+        except UnauthorizedError:
+            refreshed = self.refresh_now()
+            if refreshed is None:
+                raise
+            updated = self.client.update_profile(
+                refreshed.tokens.access_token,
+                nickname=nickname,
+                avatar_url=avatar_url,
+            )
+            current = refreshed
+        self.set_session(current.with_account(updated))
+        return updated
+
+    def sync_profile(self) -> AuthAccount | None:
+        current = self.session()
+        if current is None:
+            return None
+        try:
+            fresh = self.client.fetch_me(current.tokens.access_token)
+        except UnauthorizedError:
+            refreshed = self.refresh_now()
+            return refreshed.account if refreshed is not None else None
+        except UnreachableError:
+            return current.account
+        if fresh != current.account:
+            self.set_session(current.with_account(fresh))
+        return fresh
+
+    def add_listener(self, callback: Callable[[AuthSession | None], None]) -> Callable[[], None]:
+        with self._lock:
+            self._listeners.append(callback)
+
+        def unsubscribe() -> None:
+            with self._lock:
+                try:
+                    self._listeners.remove(callback)
+                except ValueError:
+                    pass
+
+        return unsubscribe
+
+    def on_expired(self, callback: Callable[[], None]) -> Callable[[], None]:
+        with self._lock:
+            self._expired_listeners.append(callback)
+
+        def unsubscribe() -> None:
+            with self._lock:
+                try:
+                    self._expired_listeners.remove(callback)
+                except ValueError:
+                    pass
+
+        return unsubscribe
+
+    def update_client(self, client: BrowserAuthClient) -> None:
+        with self._lock:
+            self.client = client
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cancel_timer_locked()
+            self._listeners.clear()
+            self._expired_listeners.clear()
+
+    def _emit(self, listeners: list[Callable[[AuthSession | None], None]], session: AuthSession | None) -> None:
+        for cb in listeners:
+            try:
+                cb(session)
+            except Exception:
+                pass
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _schedule_refresh_locked(self, session: AuthSession) -> None:
+        self._cancel_timer_locked()
+        if self._closed or not session.tokens.refresh_token or not session.tokens.expires_at:
+            return
+        remaining = session.tokens.expires_at - self._clock()
+        if remaining > REFRESH_LEAD_SECONDS:
+            delay = remaining - REFRESH_LEAD_SECONDS + random.uniform(0, REFRESH_JITTER_SECONDS)
+        else:
+            delay = max(MIN_REFRESH_DELAY_SECONDS, REFRESH_FALLBACK_SECONDS)
+        timer = threading.Timer(delay, self._background_refresh)
+        timer.daemon = True
+        timer.name = "codepulse-auth-refresh"
+        self._timer = timer
+        timer.start()
+
+    def _background_refresh(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+        self.refresh_now()
