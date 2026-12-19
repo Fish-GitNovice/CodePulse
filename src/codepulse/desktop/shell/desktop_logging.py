@@ -1,6 +1,7 @@
 """Desktop diagnostic logging with secret redaction and pythonw stderr capture."""
 from __future__ import annotations
 
+import faulthandler
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -10,9 +11,12 @@ import threading
 from codepulse.secret_guard import redact
 
 LOG_FILENAME = "desktop.log"
+CRASH_LOG_FILENAME = "crash.log"
 MAX_LOG_BYTES = 2 * 1024 * 1024
+MAX_CRASH_LOG_BYTES = 1 * 1024 * 1024
 BACKUP_COUNT = 3
 _ACTIVE_LOG_PATH: Path | None = None
+_FAULT_LOG_HANDLE = None
 
 
 def desktop_log_path(log_dir: Path | str | None = None) -> Path:
@@ -126,11 +130,26 @@ def _install_qt_message_handler() -> None:
     previous_handler[0] = qInstallMessageHandler(qt_handler)
 
 
+def _enable_faulthandler(log_dir: Path) -> None:
+    global _FAULT_LOG_HANDLE
+    if _FAULT_LOG_HANDLE is not None:
+        return
+    crash_file = log_dir / CRASH_LOG_FILENAME
+    try:
+        mode = "w" if crash_file.is_file() and crash_file.stat().st_size > MAX_CRASH_LOG_BYTES else "a"
+        handle = crash_file.open(mode, encoding="utf-8", buffering=1)
+        faulthandler.enable(file=handle, all_threads=True)
+        _FAULT_LOG_HANDLE = handle
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
 def configure_desktop_logging(
     log_dir: Path | str | None = None,
     *,
     level: int = logging.INFO,
     capture_qt: bool = False,
+    enable_faulthandler: bool = False,
 ) -> Path:
     """Attach a rotating redacted file handler and capture missing stderr/unhandled errors."""
     global _HOOKS_INSTALLED, _ACTIVE_LOG_PATH
@@ -193,6 +212,8 @@ def configure_desktop_logging(
 
     if capture_qt:
         _install_qt_message_handler()
+    if enable_faulthandler:
+        _enable_faulthandler(base)
 
     return log_file
 

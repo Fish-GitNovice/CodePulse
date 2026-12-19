@@ -935,6 +935,31 @@ def _notify_live_media_changed(widget):
         hook()
 
 
+def _notify_renderer_crash(status, exit_code) -> None:
+    """Record confirmed abnormal WebEngine renderer termination for next-launch GPU checks."""
+    import os
+
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    is_normal = False
+    try:
+        from PySide6.QtWebEngineCore import QWebEnginePage
+        term_enum = getattr(QWebEnginePage, "RenderProcessTerminationStatus", None)
+        normal = getattr(term_enum, "NormalTerminationStatus", None) if term_enum is not None else None
+        if normal is not None and status == normal:
+            is_normal = True
+    except ImportError:
+        pass
+    # 0xC0000135 (-1073741515 / 3221225781) is STATUS_DLL_NOT_FOUND (sandbox ACL issue), not a GPU crash.
+    if is_normal or exit_code in (0, -1073741515, 0xC0000135):
+        return
+    try:
+        from codepulse.desktop.shell.desktop_launch import record_webengine_renderer_crash
+        record_webengine_renderer_crash(exit_code)
+    except Exception:  # noqa: BLE001 - diagnostic bookkeeping must never interrupt UI
+        _LOG.debug("记录 WebEngine 渲染崩溃状态失败", exc_info=True)
+
+
 def _set_page_lifecycle(view, *, active: bool):
     """Pause/resume QtWebEngine renderer animation ticks when a web preview is hidden."""
     if not _qt_valid(view):
@@ -2233,6 +2258,7 @@ class HtmlPreview(QWidget):
             "HtmlPreview 渲染进程退出: status=%s exit_code=%s path=%s url=%s",
             status, exit_code, self.path, self._requested.toString(),
         )
+        _notify_renderer_crash(status, exit_code)
         self._load_failed = True
         self._render_crash = (status, exit_code)
         if not self._unloaded and self.path is not None and self.isVisible():
@@ -2244,7 +2270,7 @@ class HtmlPreview(QWidget):
             _status, code = crash
             return (
                 f'无法渲染此页面（渲染进程异常退出，退出码 {code}）：{self.path}\n'
-                '可点右上角「⋯ → 代码」查看源码。'
+                '可点右上角「⋯ → 代码」查看源码；若反复出现，重启 CodePulse 后会自动切换更稳定的渲染档位。'
             )
         return f'无法渲染此页面：{self.path}\n可点右上角「⋯ → 代码」查看源码。'
 
@@ -3038,6 +3064,7 @@ class WorkspaceBrowser(QWidget):
             "WorkspaceBrowser 渲染进程退出: status=%s exit_code=%s url=%s",
             status, exit_code, self.url.text(),
         )
+        _notify_renderer_crash(status, exit_code)
         self._loading = False
         self._load_failed = True
         self.progress.hide()
