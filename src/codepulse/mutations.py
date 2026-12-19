@@ -63,15 +63,63 @@ class BackupError(Exception):
 _WRITE_RETRIES = 8
 
 
-def win_long_path(path: Path) -> Path:
-    """Apply Windows extended-length prefix when resolved path nears MAX_PATH."""
-    resolved = path.resolve()
-    text = str(resolved)
-    if os.name == "nt" and len(text) >= 240 and not text.startswith("\\\\?\\"):
+def win_long_path(path: Path | str, *, force: bool = False) -> Path:
+    """Apply Windows extended-length prefix when resolved path nears MAX_PATH.
+
+    Uses ``os.path.abspath`` instead of ``Path.resolve`` so symlinks and
+    junctions keep their own identity for ``is_symlink``/``isjunction`` checks.
+    Pass ``force=True`` for recursive operations (such as ``shutil.rmtree``)
+    whose root is below 240 chars but whose descendants may cross MAX_PATH.
+    """
+    p = Path(path)
+    if os.name != "nt":
+        return p
+    text = os.path.abspath(p)
+    if (force or len(text) >= 240) and not text.startswith("\\\\?\\"):
         if text.startswith("\\\\"):
             return Path("\\\\?\\UNC\\" + text[2:])
         return Path("\\\\?\\" + text)
-    return path
+    return p
+
+
+_acl_warned: set[str] = set()
+_acl_warned_lock = threading.Lock()
+
+
+def restrict_windows_acl(path: Path) -> None:
+    """在 Windows 上裁掉继承权限、仅保留当前账户完全控制（失败仅告警一次）。"""
+    if os.name != "nt":
+        return
+    account = os.environ.get("USERNAME") or ""
+    if not account:
+        return
+    domain = os.environ.get("USERDOMAIN", "")
+    principal = f"{domain}\\{account}" if domain else account
+    import logging
+    import subprocess
+    from .child_env import filtered_environment
+
+    resolved = win_long_path(Path(path).resolve())
+    key = os.path.normcase(str(resolved))
+    try:
+        result = subprocess.run(
+            ["icacls", str(resolved), "/inheritance:r", "/grant:r", f"{principal}:F"],
+            capture_output=True, timeout=10, check=False,
+            env=filtered_environment(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            with _acl_warned_lock:
+                if key not in _acl_warned:
+                    _acl_warned.add(key)
+                    logging.getLogger(__name__).warning(
+                        "无法收紧 %s 的访问权限（icacls 退出码 %d）", path, result.returncode
+                    )
+    except (OSError, subprocess.SubprocessError) as exc:
+        with _acl_warned_lock:
+            if key not in _acl_warned:
+                _acl_warned.add(key)
+                logging.getLogger(__name__).warning("无法收紧 %s 的访问权限：%s", path, exc)
 
 
 def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, durable: bool = True) -> None:
@@ -80,8 +128,8 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, dura
     全仓唯一的原子写原语：此前 config/sessions/metrics/account/team/trust 等
     各自手写同一流程，fsync 与临时名策略各不相同——固定 `.tmp` 名会让两个
     写方互踩（sessions.py 修过一次，worktree/session.py 一直还带着），漏掉
-    fsync 的会在崩溃后留半截文件。`mode` 在替换前施加到临时文件（凭据文件
-    落盘前收紧 POSIX 权限；Windows 的 ACL 收紧是替换后的调用方职责）。
+    fsync 的会在崩溃后留半截文件。`mode` 在替换前施加到临时文件；当传入
+    仅限属主访问的权限位（如 `0o600`）时，Windows 上会在替换后同步收紧 ACL。
     """
     target = win_long_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -101,6 +149,8 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, dura
         for attempt in range(_WRITE_RETRIES):
             try:
                 os.replace(temporary, target)
+                if mode is not None and os.name == "nt" and (mode & 0o077) == 0:
+                    restrict_windows_acl(path)
                 return
             except OSError as exc:
                 last = exc
@@ -237,12 +287,13 @@ class Operation:
                 os.replace(temporary, target)
             self.committed = True
         finally:
+            io_temp = win_long_path(temporary)
             try:
-                if temporary.exists():
-                    os.chmod(temporary, stat.S_IWRITE | stat.S_IREAD)
+                if io_temp.exists():
+                    os.chmod(io_temp, stat.S_IWRITE | stat.S_IREAD)
             except OSError:
                 pass
-            win_long_path(temporary).unlink(missing_ok=True)
+            io_temp.unlink(missing_ok=True)
 
 
 if TYPE_CHECKING:  # pragma: no cover

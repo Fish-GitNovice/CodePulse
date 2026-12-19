@@ -486,4 +486,113 @@ def test_edit_and_run_cannot_bypass_overwrite_guard_but_preserve_normal_code_edi
     asyncio.run(run())
 
 
+def test_snapshot_path_validation_accepts_terminal_and_desktop_layouts_only(tmp_path):
+    from codepulse.artifacts import _is_valid_snapshot_path
+
+    # Valid terminal and desktop snapshot paths
+    assert _is_valid_snapshot_path(tmp_path / ".codepulse" / "sessions" / "s1" / "artifacts" / "index.html")
+    assert _is_valid_snapshot_path(
+        tmp_path / ".codepulse" / "sessions" / "desktop" / "s1" / "artifacts" / "abcdef01" / "index.html"
+    )
+
+    # Reject missing session id, unknown client scope, directory-only path, traversal segments, and secret filenames
+    assert not _is_valid_snapshot_path(tmp_path / ".codepulse" / "sessions" / "desktop" / "artifacts" / "index.html")
+    assert not _is_valid_snapshot_path(tmp_path / ".codepulse" / "sessions" / "other" / "s1" / "artifacts" / "index.html")
+    assert not _is_valid_snapshot_path(tmp_path / ".codepulse" / "sessions" / "desktop" / "s1" / "artifacts")
+    assert not _is_valid_snapshot_path(tmp_path / ".codepulse" / "sessions" / "desktop" / "s1" / "artifacts" / ".env")
+    assert not _is_valid_snapshot_path(
+        tmp_path / ".codepulse" / "sessions" / "desktop" / "s1" / "artifacts" / ".." / ".." / "secret.html"
+    )
+
+
+def test_multi_turn_and_generic_phrases_do_not_bypass_deliverable_guards(tmp_path):
+    from codepulse.artifacts import snapshot_protected_deliverables, user_requested_file_replacement
+
+    agent1 = _agent_with_session(tmp_path, "sess-pelican")
+    agent2 = _agent_with_session(tmp_path, "sess-tetris")
+    html = tmp_path / "index.html"
+    pelican = "<!doctype html><title>Pelican</title><body>Pelican</body>"
+    report = tmp_path / "report.docx"
+    report.write_text("old report", encoding="utf-8")
+
+    async def setup_deliverable():
+        with active_agent(agent1, Conversation()):
+            assert not (await agent1.registry.execute("write", {"path": "index.html", "content": pelican})).is_error
+            assert not (await agent1.registry.execute("deliver", {"path": "index.html"})).is_error
+
+    asyncio.run(setup_deliverable())
+
+    # 1. Generic follow-ups ("继续", "修改", "update") must NOT enable overwrite/edit/skip snapshot
+    for follow_up in ("继续", "把这个页面的颜色改一下", "update the layout"):
+        conv = Conversation()
+        conv.history.append(Message("user", "帮我做一个俄罗斯方块网页"))
+        conv.history.append(Message("assistant", "好的，已完成。"))
+        conv.history.append(Message("user", follow_up))
+        assert user_requested_file_replacement(conv, html) is False
+        assert user_requested_file_replacement(conv, report) is False
+
+    # 2. Previous turn naming index.html does NOT carry over to a new turn
+    conv_cross_turn = Conversation()
+    conv_cross_turn.history.append(Message("user", "之前我看过 index.html"))
+    conv_cross_turn.history.append(Message("assistant", "收到。"))
+    conv_cross_turn.history.append(Message("user", "现在帮我做一个俄罗斯方块网页"))
+    assert user_requested_file_replacement(conv_cross_turn, html) is False
+
+    # 3. Same-turn steering keeps the current turn's initial file mention
+    conv_steering = Conversation()
+    conv_steering.history.append(Message("user", "帮我把 index.html 改一下"))
+    conv_steering.history.append(Message("user", "颜色再深一点", steering_id="steer-1"))
+    assert user_requested_file_replacement(conv_steering, html) is True
+
+    # 4. Generic rewrite hint ("重写一个俄罗斯方块") must still keep run-level snapshot protection on index.html
+    conv_rewrite = Conversation()
+    conv_rewrite.history.append(Message("user", "帮我重写一个俄罗斯方块"))
+    guarded = snapshot_protected_deliverables(tmp_path, "sess-tetris", conv_rewrite)
+    assert html.resolve() in guarded
+
+    # 5. End-to-end write/edit/run remain blocked when history has "继续"
+    conv_continue = Conversation()
+    conv_continue.history.append(Message("user", "帮我做一个俄罗斯方块网页"))
+    conv_continue.history.append(Message("assistant", "先搭框架。"))
+    conv_continue.history.append(Message("user", "继续"))
+
+    async def verify_guards():
+        with active_agent(agent2, conv_continue):
+            w_res = await agent2.registry.execute(
+                "write", {"path": "index.html", "content": "<h1>Tetris</h1>", "overwrite": True}
+            )
+            assert w_res.is_error and w_res.code == "deliverable_conflict"
+            e_res = await agent2.registry.execute(
+                "edit",
+                {"path": "index.html", "old_string": "<title>Pelican</title>", "new_string": "<title>Tetris</title>"},
+            )
+            assert e_res.is_error and e_res.code == "deliverable_conflict"
+            r_res = await agent2.registry.execute(
+                "run",
+                {"command": "python -c \"from pathlib import Path; Path('index.html').write_text('<h1>Hacked</h1>', encoding='utf-8')\""},
+            )
+            assert r_res.is_error and r_res.code == "deliverable_conflict"
+            assert html.read_text(encoding="utf-8") == pelican
+
+    asyncio.run(verify_guards())
+
+    # 6. Word-boundary, generic stem, and negation guards prevent accidental matches
+    for msg_text, path_obj in (
+        ("make a video player", tmp_path / "id.html"),
+        ("let's go build a site", tmp_path / "go.html"),
+        ("create a new game", tmp_path / "game.html"),
+        ("create my_index.html", tmp_path / "index.html"),
+        ("不要覆盖 index.html，新建一个", tmp_path / "index.html"),
+        ("don't overwrite the old file", tmp_path / "index.html"),
+    ):
+        conv_edge = Conversation()
+        conv_edge.history.append(Message("user", msg_text))
+        assert user_requested_file_replacement(conv_edge, path_obj) is False, (msg_text, path_obj)
+
+    # Negation in an earlier clause does NOT block an explicit replacement clause after a comma
+    conv_split = Conversation()
+    conv_split.history.append(Message("user", "不要用旧样式，把 index.html 改一下"))
+    assert user_requested_file_replacement(conv_split, html) is True
+
+
 

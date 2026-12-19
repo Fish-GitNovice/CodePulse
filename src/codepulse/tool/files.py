@@ -12,13 +12,14 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..permission.rule import secret_file_name
 from ..permission.sandbox import PathSandbox
 from .base import BaseTool, MAX_EDIT_BYTES, Result, SandboxViolation, schema
 from ..mutations import (
     BackupError, FileConflict, commit_backup, prepare_backup, run_mutation, win_long_path,
 )
 from ..documents.document_text import DOCUMENT_SUFFIXES, read_document
-from ..secret_guard import redact_with_notice
+from ..secret_guard import redact, redact_with_notice
 
 
 def _redact_output(content: str) -> str:
@@ -67,7 +68,7 @@ class ReadFile(BaseTool):
         # 会话级读取记录：(会话对象ID, 路径) -> (文件戳, 起始行, 结束行, 是否完整, 时间)。
         # 模型忘了自己读过、或探索阶段来回翻同一个文件时，直接提示而不是
         # 把同一份内容再灌一遍上下文；按 Conversation ID 隔离，防止主/子 Agent 串扰。
-        self._reads: dict[tuple[int, str], dict[str, Any]] = {}
+        self._reads: dict[tuple[Any, str], dict[str, Any]] = {}
         self._reads_lock = threading.Lock()
 
     def clear_read_cache(self) -> None:
@@ -99,9 +100,13 @@ class ReadFile(BaseTool):
                 return self._read_document(io_path, offset, limit)
             stat = io_path.stat()
             stamp = (stat.st_mtime_ns, stat.st_size)
-            # 按当前 Conversation 隔离缓存键：主 Agent 与子 Agent 共享同一个 Registry，
-            # 绝不能让子 Agent 读过的文件把主 Agent（或新会话）误判为"上下文中已有"。
-            conv_scope = id(caller[1]) if caller is not None else 0
+            # 按当前 Conversation 实例隔离缓存键：主 Agent 与子 Agent 共享同一个 Registry，
+            # 且不能用裸 id(conv)，否则会话回收重分配内存地址后新会话会误撞旧缓存。
+            if caller is not None:
+                conv_id = getattr(caller[1], "instance_id", None)
+                conv_scope: Any = ("conv", conv_id) if isinstance(conv_id, int) else ("obj", id(caller[1]))
+            else:
+                conv_scope = 0
             key = (conv_scope, str(path))
             with self._reads_lock:
                 cached = self._reads.get(key)
@@ -415,7 +420,9 @@ class WriteFile(BaseTool):
             return Result(f'写入文件失败：{exc}', True, 'write_error')
 
 
-def _locate_unique_span(text: str, raw_old: str, raw_new: str) -> tuple[int, int, str] | Result:
+def _locate_unique_span(
+    text: str, raw_old: str, raw_new: str, *, allow_preview: bool = True
+) -> tuple[int, int, str] | Result:
     """Locate the single match span (start, end, normalized_new) for an edit hunk."""
     old = raw_old
     new = raw_new
@@ -446,10 +453,10 @@ def _locate_unique_span(text: str, raw_old: str, raw_new: str) -> tuple[int, int
             return Result(f"匹配到 {count} 处{loc}：原文不唯一，请提供更长上下文", True, "match_count")
         anchor = next((line.strip() for line in old.splitlines() if len(line.strip()) >= 6), "")
         hints = []
-        if anchor:
+        if anchor and allow_preview:
             for lineno, line in enumerate(text.splitlines(), 1):
                 if anchor in line:
-                    preview = line.strip()[:80]
+                    preview = redact(line.strip()[:80])[0]
                     hints.append(f"L{lineno}: {preview}")
                     if len(hints) >= 3:
                         break
@@ -562,8 +569,9 @@ class EditFile(BaseTool):
             except UnicodeDecodeError:
                 return Result("文件不是合法 UTF-8 文本，无法编辑；请确认源文件编码。", True, "decode_error")
             spans: list[tuple[int, int, str]] = []
+            allow_preview = secret_file_name(str(path)) is None
             for raw_old, raw_new in hunks:
-                located = _locate_unique_span(text, raw_old, raw_new)
+                located = _locate_unique_span(text, raw_old, raw_new, allow_preview=allow_preview)
                 if isinstance(located, Result):
                     return located
                 spans.append(located)

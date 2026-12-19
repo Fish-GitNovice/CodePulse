@@ -54,6 +54,7 @@ def main():
     parser.add_argument("--report", type=Path)
     parser.add_argument("--timeout", type=float, default=300)
     parser.add_argument("--jobs", type=int, default=1, help="Parallel test subprocesses (0 = auto)")
+    parser.add_argument("--skip-env-sensitive", action="store_true", help="Exclude tests marked env_sensitive")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -76,8 +77,12 @@ def main():
         if not capture:
             print(f"\nTesting {module.name}", flush=True)
         try:
+            cmd = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"]
+            if args.skip_env_sensitive:
+                cmd.extend(["-m", "not env_sensitive"])
+            cmd.append(str(module))
             proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", str(module)],
+                cmd,
                 cwd=root,
                 env=env,
                 timeout=args.timeout,

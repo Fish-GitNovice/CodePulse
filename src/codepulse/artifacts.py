@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -143,6 +144,36 @@ def artifact_snapshot(content: Any) -> ArtifactSnapshot | None:
     return ArtifactSnapshot(path=snap_path, sha256=digest.lower(), size=size)
 
 
+def _is_valid_snapshot_path(snap_path: Path) -> bool:
+    """Verify snapshot path resides inside ``.codepulse/sessions[/<client>]/<id>/artifacts/`` and is not a secret file."""
+    if secret_file_name(str(snap_path)) is not None:
+        return False
+    parts = [p.lower() for p in snap_path.parts]
+    if '..' in parts:
+        return False
+    try:
+        art_idx = len(parts) - 1 - parts[::-1].index('artifacts')
+    except ValueError:
+        return False
+    if art_idx >= len(parts) - 1 or '.' in parts[art_idx + 1:]:
+        return False
+    session_id = parts[art_idx - 1]
+    if session_id in {'', '.', '..'}:
+        return False
+    from .sessions import CLIENTS, CLIENT_TERMINAL
+    client_subdirs = {c.lower() for c in CLIENTS if c != CLIENT_TERMINAL}
+    # Terminal layout: .../.codepulse/sessions/<id>/artifacts/<file...>
+    if art_idx >= 3 and parts[art_idx - 2] == 'sessions' and parts[art_idx - 3] == '.codepulse':
+        return session_id not in client_subdirs
+    # Scoped client layout (e.g. desktop): .../.codepulse/sessions/<client>/<id>/artifacts/<file...>
+    return (
+        art_idx >= 4
+        and parts[art_idx - 2] in client_subdirs
+        and parts[art_idx - 3] == 'sessions'
+        and parts[art_idx - 4] == '.codepulse'
+    )
+
+
 def resolve_artifact_source(path: Path, snapshot: ArtifactSnapshot | None) -> tuple[Path, bool]:
     """Return ``(effective_path, is_snapshot)``.
 
@@ -162,8 +193,9 @@ def resolve_artifact_source(path: Path, snapshot: ArtifactSnapshot | None) -> tu
     except OSError:
         pass
     try:
-        if win_long_path(snapshot.path).is_file():
-            return snapshot.path, True
+        resolved_snap = snapshot.path.resolve()
+        if _is_valid_snapshot_path(resolved_snap) and win_long_path(resolved_snap).is_file():
+            return resolved_snap, True
     except OSError:
         pass
     return path, False
@@ -253,12 +285,7 @@ def find_foreign_deliverable(root: Path, path: Path, session_id: str) -> dict[st
     return entry
 
 
-def release_session_deliverables(root: Path, session_id: str) -> int:
-    """Remove deliverable ownership entries belonging to a deleted session."""
-    sid = str(session_id or '').strip()
-    if not sid:
-        return 0
-    index_path = _deliverables_index_path(root)
+def _purge_session_index(index_path: Path, sid: str) -> int:
     if not win_long_path(index_path).is_file():
         return 0
     try:
@@ -281,6 +308,16 @@ def release_session_deliverables(root: Path, session_id: str) -> int:
             return removed
     except OSError:
         return 0
+
+
+def release_session_deliverables(root: Path, session_id: str) -> int:
+    """Remove deliverable and file-owner entries belonging to a deleted session."""
+    sid = str(session_id or '').strip()
+    if not sid:
+        return 0
+    removed = _purge_session_index(_deliverables_index_path(root), sid)
+    removed += _purge_session_index(_file_owners_index_path(root), sid)
+    return removed
 
 
 def _file_owners_index_path(root: Path) -> Path:
@@ -351,43 +388,85 @@ STANDALONE_DELIVERABLE_SUFFIXES = frozenset({
 })
 
 _OVERWRITE_INTENT_HINTS = (
-    '覆盖', '替换', '重写', '重构', '修改', '改动', '改一下', '改一改', '优化',
-    '升级', '更新', '修复', '继续', '接着', '完善', '调整', '迭代',
-    '原有', '原来', '已有', '现有', '之前', '上一个', '刚才', '这个文件', '这个页面',
-    'overwrite', 'replace', 'rewrite', 'modify', 'update', 'fix', 'edit',
-    'existing', 'previous', 'current file', 'current page',
+    '覆盖', '替换', '重写',
+    'overwrite', 'replace', 'rewrite',
+)
+
+_GENERIC_ARTIFACT_STEMS = frozenset({
+    'index', 'main', 'app', 'demo', 'test', 'page', 'report',
+    'game', 'data', 'file', 'home', 'site', 'web', 'view', 'list', 'form', 'card', 'info',
+})
+
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不要|别|勿|切勿|禁止|避免|不可|不能|不许|无需|不用|\bdon't|\bdo\s+not|\bnever|\bavoid)[^,，。；;\n]{0,12}$"
 )
 
 _MAX_RUN_GUARD_TOTAL_BYTES = 32 * 1024 * 1024
 
 
-def user_requested_file_replacement(conversation: Any, path: Path) -> bool | None:
-    """Return True if user messages in ``conversation`` indicate modifying/replacing ``path``.
-
-    Returns ``None`` when there are no visible user text messages (e.g. direct tool tests).
-    """
+def _current_turn_user_text(conversation: Any) -> str | None:
+    """Return lowercased visible user text for the current turn, or ``None`` if absent."""
     history = getattr(conversation, 'history', None) if conversation is not None else None
     if not history:
         return None
-    user_texts = [
-        str(getattr(msg, 'content', '') or '')
-        for msg in history
-        if getattr(msg, 'role', None) == 'user'
-        and not getattr(msg, 'tool_results', None)
-        and str(getattr(msg, 'content', '') or '').strip()
-    ]
-    if not user_texts:
+    parts: list[str] = []
+    for msg in reversed(history):
+        if getattr(msg, 'role', None) != 'user' or getattr(msg, 'tool_results', None):
+            continue
+        text = str(getattr(msg, 'content', '') or '').strip()
+        if not text:
+            continue
+        parts.append(text)
+        if not getattr(msg, 'steering_id', ''):
+            break
+    if not parts:
         return None
-    combined = '\n'.join(user_texts).lower()
+    parts.reverse()
+    return '\n'.join(parts).lower()
+
+
+def _has_unnegated_token(text_lower: str, token: str, *, ascii_boundary: bool = True) -> bool:
+    """Return True if ``token`` appears without a preceding negation in the same clause."""
+    if not token:
+        return False
+    escaped = re.escape(token)
+    if ascii_boundary:
+        if token[0].isascii() and (token[0].isalnum() or token[0] == '_'):
+            escaped = r'(?<![a-z0-9_])' + escaped
+        if token[-1].isascii() and (token[-1].isalnum() or token[-1] == '_'):
+            escaped = escaped + r'(?![a-z0-9_])'
+    for match in re.finditer(escaped, text_lower):
+        prefix = text_lower[:match.start()]
+        if not _NEGATION_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+def _user_named_file(text_lower: str, path: Path) -> bool:
+    """Return True when ``path``'s filename or non-generic stem appears unnegated in ``text_lower``."""
     name_lower = path.name.lower()
-    if name_lower and name_lower in combined:
+    if _has_unnegated_token(text_lower, name_lower):
         return True
     stem_lower = path.stem.lower()
-    if (stem_lower
-            and stem_lower not in {'index', 'main', 'app', 'demo', 'test', 'page', 'report'}
-            and stem_lower in combined):
+    if not stem_lower or stem_lower in _GENERIC_ARTIFACT_STEMS:
+        return False
+    min_len = 3 if stem_lower.isascii() else 2
+    if len(stem_lower) < min_len:
+        return False
+    return _has_unnegated_token(text_lower, stem_lower)
+
+
+def user_requested_file_replacement(conversation: Any, path: Path) -> bool | None:
+    """Return True if the current-turn user message indicates modifying/replacing ``path``.
+
+    Returns ``None`` when there are no visible user text messages (e.g. direct tool tests).
+    """
+    current_text = _current_turn_user_text(conversation)
+    if current_text is None:
+        return None
+    if _user_named_file(current_text, path):
         return True
-    return any(hint in combined for hint in _OVERWRITE_INTENT_HINTS)
+    return any(_has_unnegated_token(current_text, hint) for hint in _OVERWRITE_INTENT_HINTS)
 
 
 def has_other_workspace_sessions(root: Path, session_id: str) -> bool:
@@ -520,11 +599,12 @@ def snapshot_protected_deliverables(
 
     guarded: dict[Path, tuple[int, int, str, bytes]] = {}
     total_bytes = 0
+    current_text = _current_turn_user_text(conversation)
     for cand in candidates:
         try:
             if secret_file_name(str(cand)) is not None:
                 continue
-            if user_requested_file_replacement(conversation, cand) is True:
+            if current_text is not None and _user_named_file(current_text, cand):
                 continue
             io_cand = win_long_path(cand)
             if not io_cand.is_file():

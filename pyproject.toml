@@ -99,6 +99,7 @@ markers = [
     "browser: 启动真实 Playwright/Chromium 浏览器的端到端用例",
     "tui: Textual 终端界面用例",
     "slow: 外部进程、浏览器、文档渲染、TUI Pilot 等耗时用例（可用 -m 'not desktop and not slow' 跑秒级纯逻辑快回归）",
+    "env_sensitive: 受本机环境或并行调度时序影响的用例（可用 -m 'not env_sensitive' 跳过或单独重跑）",
 ]
 
 [tool.ruff]
