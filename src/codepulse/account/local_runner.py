@@ -16,27 +16,40 @@ from .session import AuthConfig, LocalServiceUnavailableError
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def _health_ok(server_url: str, timeout: float = 0.8) -> bool:
+def _health_state(server_url: str, timeout: float = 0.8) -> str:
+    """Return ``'ok'``, ``'conflict'`` (another HTTP service answered), or ``'down'``."""
     try:
         resp = httpx.get(f"{server_url.rstrip('/')}/health", timeout=timeout, trust_env=False)
-        if resp.status_code != 200:
-            return False
+    except httpx.HTTPError:
+        return "down"
+    try:
         data = resp.json()
-        return bool(isinstance(data, dict) and data.get("ok"))
-    except (httpx.HTTPError, ValueError):
-        return False
+    except ValueError:
+        return "conflict"
+    if resp.status_code == 200 and isinstance(data, dict) and data.get("ok") is True:
+        return "ok"
+    return "conflict"
+
+
+def _health_ok(server_url: str, timeout: float = 0.8) -> bool:
+    return _health_state(server_url, timeout=timeout) == "ok"
 
 
 def ensure_local_service(config: AuthConfig, account_dir: Path, *, wait_seconds: float = 6.0) -> None:
     """Start ``codepulse.account.server`` if *config* points to loopback and is down."""
     if not config.is_local or not config.auto_start_local:
         return
-    if _health_ok(config.server_url):
+    state = _health_state(config.server_url)
+    if state == "ok":
         return
 
     parsed = urlsplit(config.server_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if state == "conflict":
+        raise LocalServiceUnavailableError(
+            f"端口 {port} 已被其他本地服务占用，无法启动登录服务（可在账号设置中切换服务地址或先停止旧服务）"
+        )
     if parsed.scheme != "http":
         raise LocalServiceUnavailableError("本地登录服务仅支持 http:// 自动启动")
 
@@ -69,14 +82,23 @@ def ensure_local_service(config: AuthConfig, account_dir: Path, *, wait_seconds:
 
     try:
         with open(log_path, "ab") as log_file:
-            subprocess.Popen(cmd, stdout=log_file, stderr=log_file, **kwargs)  # type: ignore[arg-type]
+            proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, **kwargs)  # type: ignore[arg-type]
     except OSError as exc:
         raise LocalServiceUnavailableError(f"无法启动本地登录服务：{exc}") from exc
 
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
-        if _health_ok(config.server_url, timeout=0.6):
+        cur = _health_state(config.server_url, timeout=0.6)
+        if cur == "ok":
             return
+        if cur == "conflict":
+            raise LocalServiceUnavailableError(
+                f"端口 {port} 已被其他本地服务占用，无法启动登录服务"
+            )
+        if proc.poll() is not None:
+            raise LocalServiceUnavailableError(
+                f"本地登录服务启动失败（端口 {port}），请查看 {log_path}"
+            )
         time.sleep(0.15)
     raise LocalServiceUnavailableError(
         f"本地登录服务启动超时（端口 {port}），请查看 {log_path}"

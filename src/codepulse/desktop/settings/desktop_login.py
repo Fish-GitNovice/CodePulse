@@ -269,9 +269,15 @@ class AccountController(QObject):
             return
         self._login_state = STATE_IDLE
         self._status_text = ""
-        self._last_error = ""
         self._cancel_event = None
-        self.store.auth.set_session(session)
+        try:
+            self.store.auth.set_session(session)
+        except Exception as exc:
+            message = describe_error(exc)
+            self._last_error = message
+            self.login_failed.emit(message)
+        else:
+            self._last_error = ""
         self.changed.emit()
 
     def _on_worker_error(self, message: str, canceled: bool) -> None:

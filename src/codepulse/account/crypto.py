@@ -1,9 +1,9 @@
 """Field-level AES-256-GCM encryption backed by a DPAPI-protected data key.
 
 Three-layer envelope:
-1. ``protector.bin``: 32-byte master key wrapped with Windows DPAPI
+1. ``protector.v2.bin``: 32-byte master key wrapped with Windows DPAPI
    (or owner-only file permissions on non-Windows platforms).
-2. ``keyblob``: JSON containing the 32-byte data key wrapped with the protector.
+2. ``keyblob.v2``: JSON containing the 32-byte data key wrapped with the protector.
 3. Individual sensitive fields sealed with AES-256-GCM + AAD bound to
    ``purpose | resource | field_path`` so ciphertext cannot be transplanted
    across fields or session files.
@@ -31,8 +31,10 @@ SUITE = 1
 KEY_BYTES = 32
 NONCE_BYTES = 12
 SEALED_MARK = "$sealed"
-KEYBLOB_NAME = "keyblob"
-PROTECTOR_NAME = "protector.bin"
+# Use versioned filenames so legacy v1 ``keyblob`` / ``protector.bin`` files in
+# ``~/.codepulse/account`` never collide with the v2 DPAPI entropy and format.
+KEYBLOB_NAME = "keyblob.v2"
+PROTECTOR_NAME = "protector.v2.bin"
 PROTECTOR_PURPOSE = "codepulse-account-protector-v2"
 
 

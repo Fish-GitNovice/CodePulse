@@ -25,6 +25,7 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -506,7 +507,9 @@ class AuthDatabase:
 
 
 class _AuthHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR lets a second process silently bind an already
+    # listening port instead of failing with EADDRINUSE.
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
     def __init__(self, address: tuple[str, int], handler_cls, *, db: AuthDatabase, public_base_url: str):

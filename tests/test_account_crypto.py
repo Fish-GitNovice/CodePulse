@@ -57,3 +57,18 @@ def test_file_session_storage_encrypts_tokens_and_clears(tmp_path):
 
     storage.clear()
     assert storage.load() is None
+
+
+def test_keyring_ignores_legacy_v1_keyblob_and_protector(tmp_path):
+    (tmp_path / "protector.bin").write_bytes(b"legacy-dpapi-blob")
+    (tmp_path / "keyblob").write_text(
+        json.dumps({"version": 1, "key_id": "legacy", "slots": []}),
+        encoding="utf-8",
+    )
+    ring = AccountKeyring(tmp_path)
+    sealed = ring.seal_text("tok-v2", purpose="session", resource="session.json", field_path="tokens.access_token")
+    assert ring.unseal_text(sealed, purpose="session", resource="session.json", field_path="tokens.access_token") == "tok-v2"
+    assert (tmp_path / "protector.v2.bin").is_file()
+    assert (tmp_path / "keyblob.v2").is_file()
+    # Legacy files are left untouched.
+    assert (tmp_path / "protector.bin").read_bytes() == b"legacy-dpapi-blob"

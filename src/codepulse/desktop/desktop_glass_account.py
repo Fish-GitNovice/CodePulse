@@ -74,10 +74,6 @@ class _GlassAccountMixin:
         if popup is not None and isValid(popup):
             popup.close()
         self._account_popup = None
-        manager = getattr(self, "_user_manager_popup", None)
-        if manager is not None and isValid(manager):
-            manager.close()
-        self._user_manager_popup = None
         controller = getattr(self, "_account_controller", None)
         if controller is not None:
             controller.close()
