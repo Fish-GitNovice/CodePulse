@@ -275,6 +275,8 @@ class AnthropicProvider:
         try:
             # async with：流结束 / 异常 / 取消时连接都由 SDK 自动释放
             async with client.messages.stream(**kwargs) as stream:
+                from ..provider_quota import record_stream_response_headers
+                record_stream_response_headers(stream, self._name)
                 async for event in stream:
                     etype = event.type
                     if etype == "message_start":

@@ -49,6 +49,8 @@ from codepulse.config import (
     _expand_api_key,
     _expand_env_refs,
     config_version,
+    magpie_overlay_path,
+    project_config_path,
     remove_mcp_server,
     save_providers,
     set_mcp_disabled_tools,
@@ -111,6 +113,12 @@ from codepulse.preferences import (
     APPEARANCE_BOUNDS,
     TERMINAL_SCROLLBACK_CHOICES,
     Preferences,
+)
+from codepulse.provider_quota import (
+    build_cached_quota_overview,
+    query_provider_quota,
+    save_provider_budget,
+    save_provider_custom_endpoint,
 )
 from codepulse.provider_catalog import (
     PROVIDERS,
@@ -546,6 +554,7 @@ class SettingsWebBridge(QObject):
     categoryRequested = Signal(str)
     providerProbeDone = Signal(str, bool, int, str)
     providerModelsFetched = Signal(str, bool, str, str)
+    providerQuotaDone = Signal(str, str)
     mcpProbeDone = Signal(str, bool, int, int, str)
     mcpToolsRefreshed = Signal(str, str)
     comfyuiProbeDone = Signal(str, bool, int, str, str)
@@ -797,26 +806,46 @@ class SettingsWebBridge(QObject):
             os.environ.pop("NO_PROXY", None)
             os.environ.pop("no_proxy", None)
 
-    def _raw_provider_credentials(self) -> dict[str, str]:
-        """Preserve `${ENV_VAR}` placeholders from config.yaml when displaying apiKey."""
+    def _provider_file_for_origin(self, origin: str | None) -> Path:
+        w = self._window
+        norm = str(origin or "").strip().lower()
+        if norm == "magpie":
+            return magpie_overlay_path()
+        if norm == "project":
+            return project_config_path(w.project)
+        return user_config_path(getattr(w, "user_config_path", None))
+
+    def _raw_provider_credentials(self, origin: str | None = None) -> dict[str, str]:
+        """Preserve `${ENV_VAR}` placeholders from the provider's own config file."""
         creds: dict[str, str] = {}
-        try:
-            path = self._window._model_config_path()
-            if path.is_file():
-                raw = read_mapping(path)
-                for row in raw.get("providers") or ():
-                    if isinstance(row, dict):
-                        name = str(row.get("name") or row.get("use") or "")
-                        val = row.get("api_key")
-                        if name and isinstance(val, str) and "$" in val:
-                            creds[name] = val
-        except Exception:
-            pass
+        paths = (
+            [self._provider_file_for_origin(origin)]
+            if origin
+            else [
+                user_config_path(getattr(self._window, "user_config_path", None)),
+                project_config_path(self._window.project),
+            ]
+        )
+        for path in paths:
+            try:
+                if path.is_file():
+                    raw = read_mapping(path)
+                    for row in raw.get("providers") or ():
+                        if isinstance(row, dict):
+                            name = str(row.get("name") or row.get("use") or "")
+                            val = row.get("api_key")
+                            if name and isinstance(val, str) and "$" in val:
+                                creds[name] = val
+            except Exception:
+                pass
         return creds
 
     def _build_provider_groups(self) -> list[dict[str, Any]]:
         """Group flat ProviderConfig items into provider rows matching the HTML UI."""
-        raw_creds = self._raw_provider_credentials()
+        raw_creds_by_origin = {
+            "user": self._raw_provider_credentials("user"),
+            "project": self._raw_provider_credentials("project"),
+        }
         disabled_ids = self._load_disabled_providers()
         groups_by_key: dict[str, list[Any]] = {}
         order: list[str] = []
@@ -834,7 +863,13 @@ class SettingsWebBridge(QObject):
             first = items[0]
             first_name = str(getattr(first, "name", "") or key)
             display_name = str(getattr(first, "display_name", "") or first_name or key)
+            origin = str(getattr(first, "origin", "") or "")
+            if origin not in {"user", "project", "magpie"}:
+                origin = "user"
+            origin_path = self._provider_file_for_origin(origin)
+            untrusted = any(bool(getattr(cfg, "untrusted", False)) for cfg in items)
             base_url = str(getattr(first, "base_url", "") or "")
+            raw_creds = raw_creds_by_origin.get(origin, {})
             raw_key = raw_creds.get(first_name) or str(getattr(first, "api_key", "") or "")
             masked = _mask_api_key(raw_key)
             models = [str(getattr(cfg, "model", "")) for cfg in items if getattr(cfg, "model", "")]
@@ -876,12 +911,19 @@ class SettingsWebBridge(QObject):
                 "items": list(items),
                 "raw_key": raw_key,
                 "masked_key": masked,
+                "origin": origin,
+                "origin_path": origin_path,
+                "untrusted": untrusted,
             })
             ui_rows.append({
                 "id": key,
                 "name": display_name,
                 "providerKey": provider_key,
                 "protocol": protocol,
+                "origin": origin,
+                "originPath": str(origin_path),
+                "managed": origin == "magpie",
+                "untrusted": untrusted,
                 "enabled": key not in disabled_ids,
                 "url": base_url,
                 "apiKey": masked,
@@ -1228,6 +1270,7 @@ class SettingsWebBridge(QObject):
         code_lo, code_hi = APPEARANCE_BOUNDS["code_font_size"]
         glass_lo, glass_hi = APPEARANCE_BOUNDS["glass_opacity"]
         sb_lo, sb_hi = APPEARANCE_BOUNDS["scrollbar_width"]
+        provider_rows = self._build_provider_groups()
         return {
             "capabilityMode": prefs.capability_mode if prefs.capability_mode in {"fast", "balanced", "thorough"} else "balanced",
             "queue": prefs.queue_send_mode if prefs.queue_send_mode in {"immediate", "queue"} else "immediate",
@@ -1247,6 +1290,7 @@ class SettingsWebBridge(QObject):
             "wallpaper": self._build_wallpaper_state(),
             "visualPlugins": self._build_visual_plugins(),
             "startupAnimation": bool(prefs.startup_animation),
+            "webengineGpu": self._build_webengine_gpu_state(),
             "streamAnimation": bool(prefs.stream_animation),
             "autoScroll": bool(prefs.auto_scroll_chat),
             "smoothScroll": bool(prefs.smooth_scroll),
@@ -1258,7 +1302,9 @@ class SettingsWebBridge(QObject):
             "autoMemory": bool(prefs.auto_memory_enabled),
             "memoryNotes": self._build_memory_notes(),
             "shortcuts": self._load_shortcuts(),
-            "providers": self._build_provider_groups(),
+            "providers": provider_rows,
+            "providerQuotas": self._build_provider_quotas_state(provider_rows),
+            "providerOriginFilter": "all",
             "providerCatalog": _build_provider_catalog_payload(),
             "defaultReasoningLevel": prefs.default_reasoning_level if prefs.default_reasoning_level in REASONING_LEVELS else "",
             "autoCompact": bool(prefs.auto_compact_enabled),
@@ -1377,8 +1423,10 @@ class SettingsWebBridge(QObject):
         """Sync provider/config updates from disk into an open settings window."""
         if not self._alive:
             return
+        provider_rows = self._build_provider_groups()
         patch = {
-            "providers": self._build_provider_groups(),
+            "providers": provider_rows,
+            "providerQuotas": self._build_provider_quotas_state(provider_rows),
             "comfyui": self._build_comfyui_state(),
             "mcp": self._build_mcp_state(),
         }
@@ -1592,6 +1640,28 @@ class SettingsWebBridge(QObject):
         except Exception as exc:
             self.stateError.emit(f"保存快捷键失败：{exc}")
 
+    def _build_webengine_gpu_state(self) -> dict[str, Any]:
+        from codepulse.desktop.shell.desktop_launch import describe_webengine_gpu_state
+
+        return describe_webengine_gpu_state()
+
+    @Slot(str, result=str)
+    def setWebengineGpuMode(self, mode: str) -> str:
+        from codepulse.desktop.shell.desktop_launch import set_webengine_gpu_mode
+
+        try:
+            state = set_webengine_gpu_mode(mode)
+        except ValueError as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "webengineGpu": state}, ensure_ascii=False)
+
+    @Slot(result=str)
+    def resetWebengineGpu(self) -> str:
+        from codepulse.desktop.shell.desktop_launch import reset_webengine_gpu_state
+
+        state = reset_webengine_gpu_state()
+        return json.dumps({"ok": True, "webengineGpu": state}, ensure_ascii=False)
+
     # ── Wallpaper, Visual Plugins, Memory & Tools ───────────────────────
 
     @Slot(result=str)
@@ -1703,6 +1773,176 @@ class SettingsWebBridge(QObject):
             "enabledTools": list(self._preferences.enabled_tools),
             "comfyui": self._build_comfyui_state(),
         }, ensure_ascii=False)
+
+    # ── Provider Quotas ─────────────────────────────────────────────────
+
+    def _usage_projects_for_quota(self) -> list[tuple[Path, str]]:
+        try:
+            from codepulse.desktop.shell.desktop_usage import collect_usage_projects
+
+            items = collect_usage_projects(self._window)
+            if items:
+                return items
+        except Exception:
+            _LOG.debug("收集全部用量项目失败，回退到当前项目", exc_info=True)
+        proj = getattr(self._window, "project", None)
+        if proj:
+            p = Path(proj)
+            return [(p, p.name or str(p))]
+        return []
+
+    def _build_provider_quotas_state(self, provider_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        try:
+            cfgs = {
+                str(grp["id"]): list(grp["items"])
+                for grp in self._provider_groups
+                if grp.get("items")
+            }
+            return build_cached_quota_overview(
+                provider_rows,
+                provider_cfgs=cfgs,
+                project=self._usage_projects_for_quota(),
+            )
+        except Exception:
+            _LOG.debug("构建提供商额度快照失败", exc_info=True)
+            return {}
+
+    def _provider_group_by_id(self, provider_id: str) -> dict[str, Any] | None:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return None
+        for grp in self._provider_groups:
+            if grp.get("id") == pid:
+                return grp
+        return None
+
+    def _spawn_quota_query(self, grp: dict[str, Any], *, force: bool, req_id: str) -> None:
+        items = grp.get("items") or []
+        if not items:
+            return
+        first = items[0]
+        group_id = str(grp["id"])
+        raw_key = str(grp.get("raw_key") or getattr(first, "api_key", "") or "")
+        disabled_ids = self._load_disabled_providers()
+        enabled = group_id not in disabled_ids
+        provider_key = str(getattr(first, "provider", "") or "")
+        protocol = str(getattr(first, "protocol", "openai-compat") or "openai-compat")
+        base_url = str(getattr(first, "base_url", "") or "")
+        model = str(getattr(first, "model", "") or "")
+        projects = self._usage_projects_for_quota()
+
+        def worker() -> None:
+            try:
+                res = query_provider_quota(
+                    group_id,
+                    provider_key=provider_key,
+                    protocol=protocol,
+                    base_url=base_url,
+                    api_key=raw_key,
+                    model=model,
+                    enabled=enabled,
+                    provider_cfg=list(items),
+                    project=projects,
+                    force=bool(force),
+                )
+            except Exception as exc:
+                msg = str(exc)
+                if raw_key and raw_key != "local":
+                    msg = msg.replace(raw_key, "••••")
+                res = {
+                    "providerId": group_id,
+                    "status": "error",
+                    "source": "none",
+                    "headline": "查询失败",
+                    "detail": msg[:180],
+                    "error": msg[:180],
+                    "checkedAt": time.time(),
+                    "cached": False,
+                }
+            self._emit_if_alive(
+                self.providerQuotaDone,
+                req_id,
+                json.dumps(res, ensure_ascii=False),
+            )
+
+        threading.Thread(target=worker, daemon=True, name="settings-provider-quota").start()
+
+    @Slot(str, bool, str)
+    def refreshProviderQuota(self, provider_id: str, force: bool, req_id: str) -> None:
+        if not self._provider_groups:
+            self._build_provider_groups()
+        grp = self._provider_group_by_id(provider_id)
+        if grp is None:
+            payload = {
+                "providerId": str(provider_id or ""),
+                "status": "error",
+                "headline": "未找到提供商",
+                "detail": "配置可能已被修改",
+                "checkedAt": time.time(),
+            }
+            self._emit_if_alive(self.providerQuotaDone, req_id, json.dumps(payload, ensure_ascii=False))
+            return
+        self._spawn_quota_query(grp, force=bool(force), req_id=req_id)
+
+    @Slot(bool, str)
+    def refreshAllProviderQuotas(self, force: bool, req_id: str) -> None:
+        if not self._provider_groups:
+            self._build_provider_groups()
+        groups = list(self._provider_groups)
+        disabled_ids = self._load_disabled_providers()
+        for grp in groups:
+            if grp.get("id") in disabled_ids and not force:
+                continue
+            self._spawn_quota_query(grp, force=bool(force), req_id=req_id)
+
+    @Slot(str, result=str)
+    def saveProviderQuotaConfig(self, payload_json: str) -> str:
+        try:
+            data = json.loads(payload_json or "{}")
+            pid = str(data.get("providerId") or "").strip()
+            if not pid:
+                return json.dumps({"ok": False, "error": "缺少提供商标识"}, ensure_ascii=False)
+            budget_raw = data.get("budget")
+            if isinstance(budget_raw, dict) and budget_raw.get("limit") not in (None, "", 0, "0"):
+                limit = float(budget_raw.get("limit"))
+                save_provider_budget(
+                    pid,
+                    limit,
+                    unit=str(budget_raw.get("unit") or "tokens"),
+                    period=str(budget_raw.get("period") or "month"),
+                )
+            elif "budget" in data:
+                save_provider_budget(pid, None)
+            custom_raw = data.get("customEndpoint")
+            if isinstance(custom_raw, dict) and str(custom_raw.get("url") or "").strip():
+                save_provider_custom_endpoint(
+                    pid,
+                    str(custom_raw.get("url") or ""),
+                    json_path=str(custom_raw.get("jsonPath") or "data.balance"),
+                    currency=str(custom_raw.get("currency") or "USD"),
+                    header=str(custom_raw.get("header") or "Authorization"),
+                    prefix=str(custom_raw.get("prefix") if custom_raw.get("prefix") is not None else "Bearer "),
+                )
+            elif "customEndpoint" in data:
+                save_provider_custom_endpoint(pid, "")
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        except OSError as exc:
+            return json.dumps({"ok": False, "error": f"保存失败：{exc}"}, ensure_ascii=False)
+
+        rows = self._build_provider_groups()
+        overview = self._build_provider_quotas_state(rows)
+        return json.dumps({"ok": True, "providerQuotas": overview}, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def openQuotaConsole(self, url: str) -> str:
+        from urllib.parse import urlsplit
+        clean = str(url or "").strip()
+        parts = urlsplit(clean)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            return json.dumps({"ok": False, "error": "无效的控制台地址"}, ensure_ascii=False)
+        QDesktopServices.openUrl(QUrl(clean))
+        return json.dumps({"ok": True}, ensure_ascii=False)
 
     # ── Providers ───────────────────────────────────────────────────────
 
@@ -1926,6 +2166,13 @@ class SettingsWebBridge(QObject):
 
             groups = [dict(g, items=list(g["items"])) for g in self._provider_groups]
             is_edit = 0 <= idx < len(groups)
+            if is_edit and str(groups[idx].get("origin") or "") == "magpie":
+                raise ConfigError("Magpie 提供商由 ~/.codepulse/magpie.yaml 托管，请在 Magpie 中修改或断开。")
+            target_origin = (
+                str(groups[idx].get("origin") or "user")
+                if is_edit
+                else ("project" if str(data.get("origin") or "") == "project" else "user")
+            )
             existing_items: list[ProviderConfig] = groups[idx]["items"] if is_edit else []
             editing_first: ProviderConfig | None = existing_items[0] if existing_items else None
             others_flat = [cfg for i, g in enumerate(groups) if i != idx for cfg in g["items"]]
@@ -2015,6 +2262,8 @@ class SettingsWebBridge(QObject):
                     "display_name": label,
                     "model_label": stored_lbl,
                     "use_custom_protocol": use_custom_protocol,
+                    "origin": target_origin,
+                    "untrusted": False,
                 }
                 if protocol != "openai-compat":
                     changes["prompt_cache"] = "auto"
@@ -2097,11 +2346,11 @@ class SettingsWebBridge(QObject):
                 result_items.append(updated)
 
             if is_edit:
-                groups[idx] = {**groups[idx], "id": connection_id, "items": result_items, "raw_key": api_key}
+                groups[idx] = {**groups[idx], "id": connection_id, "items": result_items, "raw_key": api_key, "origin": target_origin, "untrusted": False}
             else:
-                groups.append({"id": connection_id, "items": result_items, "raw_key": api_key})
+                groups.append({"id": connection_id, "items": result_items, "raw_key": api_key, "origin": target_origin, "untrusted": False})
 
-            ok, err = self._persist_all_provider_groups(groups)
+            ok, err = self._persist_all_provider_groups(groups, origins=(target_origin,))
             if not ok:
                 raise ConfigError(err)
         except (ConfigError, ValueError) as exc:
@@ -2109,29 +2358,70 @@ class SettingsWebBridge(QObject):
 
         return json.dumps({"ok": True, "providers": self._build_provider_groups()}, ensure_ascii=False)
 
-    def _persist_all_provider_groups(self, groups: list[dict[str, Any]]) -> tuple[bool, str]:
+    def _persist_all_provider_groups(
+        self,
+        groups: list[dict[str, Any]],
+        *,
+        origins: tuple[str, ...] | None = None,
+    ) -> tuple[bool, str]:
+        """Persist non-managed provider groups back to their own origin files.
+
+        - Entries with ``origin="magpie"`` are never written into ``config.yaml``.
+        - ``origins`` restricts disk writes to the layer(s) actually touched by an
+          add / edit / delete action so editing a user provider never modifies or
+          creates a project ``.codepulse/config.yaml`` (and vice versa).
+        """
         w = self._window
-        flat: list[ProviderConfig] = []
-        for grp in groups:
-            flat.extend(grp["items"])
-        if not flat:
+        total_remaining = sum(len(grp.get("items") or ()) for grp in groups)
+        if total_remaining == 0:
             return False, "请至少保留一个模型提供商"
-        # Keep only dedicated purpose=="image" providers in config.yaml intact when editing chat providers.
-        existing_names = {cfg.name for cfg in flat}
-        for img_cfg in list(getattr(getattr(w, "config", None), "image_providers", ()) or ()):
-            if getattr(img_cfg, "purpose", "") == "image" and getattr(img_cfg, "name", "") not in existing_names:
-                flat.append(img_cfg)
-        path = w._model_config_path()
+
+        target_origins = list(dict.fromkeys(origins)) if origins else ["user", "project"]
+        user_file = user_config_path(getattr(w, "user_config_path", None))
+        proj_file = project_config_path(w.project)
+
         try:
-            expected = config_version(path)
-            save_providers(
-                w.project,
-                flat,
-                user_config=getattr(w, "user_config_path", None),
-                expected_version=expected,
-                config_path=path,
-                trust_path=getattr(w, "config_trust_path", None),
-            )
+            for origin in target_origins:
+                if origin == "magpie":
+                    continue
+                if origin not in {"user", "project"}:
+                    origin = "user"
+                path = proj_file if origin == "project" else user_file
+                flat: list[ProviderConfig] = []
+                for grp in groups:
+                    grp_origin = str(grp.get("origin") or "user")
+                    if grp_origin == "magpie":
+                        continue
+                    if grp_origin not in {"user", "project"}:
+                        grp_origin = "user"
+                    if grp_origin == origin:
+                        flat.extend(grp["items"])
+                # Preserve dedicated purpose=="image" providers belonging to this file.
+                existing_names = {cfg.name for cfg in flat}
+                for img_cfg in list(getattr(getattr(w, "config", None), "image_providers", ()) or ()):
+                    img_origin = str(getattr(img_cfg, "origin", "") or "user")
+                    if (
+                        getattr(img_cfg, "purpose", "") == "image"
+                        and img_origin == origin
+                        and getattr(img_cfg, "name", "") not in existing_names
+                    ):
+                        flat.append(img_cfg)
+                if not flat and not path.is_file():
+                    continue
+                if not flat and origin == "user":
+                    # Only refuse clearing user providers if nothing else remains on disk.
+                    if total_remaining == 0:
+                        return False, "请至少保留一个模型提供商"
+                expected = config_version(path)
+                save_providers(
+                    w.project,
+                    flat,
+                    user_config=getattr(w, "user_config_path", None),
+                    expected_version=expected,
+                    config_path=path,
+                    trust_path=getattr(w, "config_trust_path", None),
+                    allow_empty=(not flat and total_remaining > 0),
+                )
             w._reload_model_config()
             if getattr(w, "_model_config_watch", None) is not None:
                 w._model_config_watch.reset()
@@ -2144,7 +2434,10 @@ class SettingsWebBridge(QObject):
         if not entries:
             return None
         try:
-            path = self._window._model_config_path()
+            origin = str(getattr(entries[0], "origin", "") or "user")
+            if origin == "magpie":
+                return None
+            path = self._provider_file_for_origin(origin)
             if not path.is_file():
                 return None
             data = read_mapping(path)
@@ -2234,22 +2527,27 @@ class SettingsWebBridge(QObject):
 
         def _on_save(entries: list[ProviderConfig]) -> bool:
             groups = [dict(g, items=list(g["items"])) for g in self._provider_groups]
+            if is_edit and str(groups[index].get("origin") or "") == "magpie":
+                panel.editor._status.setText("Magpie 提供商由 ~/.codepulse/magpie.yaml 托管，请在 Magpie 中修改或断开。")
+                return False
+            target_origin = str(groups[index].get("origin") or "user") if is_edit else "user"
+            tagged_entries = [replace(e, origin=target_origin, untrusted=False) for e in entries]
             if is_edit:
-                if entries:
-                    conn_id = entries[0].connection_id or entries[0].name
-                    groups[index] = {**groups[index], "id": conn_id, "items": list(entries)}
+                if tagged_entries:
+                    conn_id = tagged_entries[0].connection_id or tagged_entries[0].name
+                    groups[index] = {**groups[index], "id": conn_id, "items": tagged_entries, "origin": target_origin, "untrusted": False}
                 else:
                     if len(groups) <= 1:
                         panel.editor._status.setText("至少要保留一个模型提供商。")
                         return False
                     groups.pop(index)
             else:
-                if not entries:
+                if not tagged_entries:
                     panel.editor._status.setText("请至少添加一个模型。")
                     return False
-                conn_id = entries[0].connection_id or entries[0].name
-                groups.append({"id": conn_id, "items": list(entries)})
-            ok, err = self._persist_all_provider_groups(groups)
+                conn_id = tagged_entries[0].connection_id or tagged_entries[0].name
+                groups.append({"id": conn_id, "items": tagged_entries, "origin": target_origin, "untrusted": False})
+            ok, err = self._persist_all_provider_groups(groups, origins=(target_origin,))
             if not ok:
                 panel.editor._status.setText("尚未保存 · " + err)
                 return False
@@ -2308,6 +2606,9 @@ class SettingsWebBridge(QObject):
 
         if 0 <= idx < len(groups):
             existing_grp = groups[idx]
+            if str(existing_grp.get("origin") or "") == "magpie":
+                return json.dumps({"ok": False, "error": "Magpie 提供商由 ~/.codepulse/magpie.yaml 托管，请在 Magpie 中修改或断开。"}, ensure_ascii=False)
+            target_origin = str(existing_grp.get("origin") or "user")
             existing_items: list[ProviderConfig] = existing_grp["items"]
             template = existing_items[0]
             use_key = (
@@ -2332,12 +2633,15 @@ class SettingsWebBridge(QObject):
                     base_url=url,
                     api_key=use_key,
                     model=model_id,
+                    origin=target_origin,
+                    untrusted=False,
                 ))
-            groups[idx] = {**existing_grp, "items": new_items, "raw_key": use_key}
+            groups[idx] = {**existing_grp, "items": new_items, "raw_key": use_key, "origin": target_origin, "untrusted": False}
             if latency:
                 with self._state_lock:
                     self._provider_latencies[conn_id] = int(latency)
         else:
+            target_origin = "project" if str(data.get("origin") or "") == "project" else "user"
             if not api_key_in and not url:
                 return json.dumps({"ok": False, "error": "请填写接口地址或 API Key"}, ensure_ascii=False)
             conn_id = _slugify_provider_id(name, taken_ids)
@@ -2354,13 +2658,14 @@ class SettingsWebBridge(QObject):
                     base_url=url,
                     display_name=name,
                     connection_id=conn_id,
+                    origin=target_origin,
                 ))
-            groups.append({"id": conn_id, "items": new_items, "raw_key": api_key_in})
+            groups.append({"id": conn_id, "items": new_items, "raw_key": api_key_in, "origin": target_origin, "untrusted": False})
             if latency:
                 with self._state_lock:
                     self._provider_latencies[conn_id] = int(latency)
 
-        ok, err = self._persist_all_provider_groups(groups)
+        ok, err = self._persist_all_provider_groups(groups, origins=(target_origin,))
         if not ok:
             return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
         return json.dumps({"ok": True, "providers": self._build_provider_groups()}, ensure_ascii=False)
@@ -2385,11 +2690,15 @@ class SettingsWebBridge(QObject):
     def deleteProvider(self, index: int) -> str:
         if not (0 <= index < len(self._provider_groups)):
             return json.dumps({"ok": False, "error": "未找到要删除的提供商"}, ensure_ascii=False)
+        removed_grp = self._provider_groups[index]
+        removed_origin = str(removed_grp.get("origin") or "user")
+        if removed_origin == "magpie":
+            return json.dumps({"ok": False, "error": "Magpie 提供商由 ~/.codepulse/magpie.yaml 托管，请在 Magpie 中断开。"}, ensure_ascii=False)
         if len(self._provider_groups) <= 1:
             return json.dumps({"ok": False, "error": "请至少保留一个模型提供商"}, ensure_ascii=False)
-        removed_id = str(self._provider_groups[index]["id"])
+        removed_id = str(removed_grp["id"])
         groups = [dict(g, items=list(g["items"])) for i, g in enumerate(self._provider_groups) if i != index]
-        ok, err = self._persist_all_provider_groups(groups)
+        ok, err = self._persist_all_provider_groups(groups, origins=(removed_origin,))
         if not ok:
             return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
         disabled = self._load_disabled_providers()
@@ -3172,10 +3481,16 @@ class SettingsWebBridge(QObject):
                             if lv in (raw_p.get("reasoningEfforts") or ())
                         ),
                     ))
-                new_groups.append({"id": conn_id, "items": items, "raw_key": use_key})
+                imp_origin = str(raw_p.get("origin") or (matched.get("origin") if matched else "") or "user")
+                if imp_origin == "magpie":
+                    continue
+                if imp_origin not in {"user", "project"}:
+                    imp_origin = "user"
+                new_groups.append({"id": conn_id, "items": items, "raw_key": use_key, "origin": imp_origin})
 
             if new_groups:
-                ok_p, err_p = self._persist_all_provider_groups(new_groups)
+                imp_origins = tuple(dict.fromkeys(str(g.get("origin") or "user") for g in new_groups))
+                ok_p, err_p = self._persist_all_provider_groups(new_groups, origins=imp_origins)
                 if not ok_p:
                     warnings.append(f"模型提供商保存失败：{err_p}")
                 else:

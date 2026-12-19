@@ -275,8 +275,9 @@ class ModelRuntimeController:
         if preferences is None:
             return
         if "provider_index" in changes and 0 <= changes["provider_index"] < len(host.providers):
-            changes["provider_key"] = model_key(host.providers[changes["provider_index"]])
-            changes["provider_source"] = str(self.model_config_path())
+            active = host.providers[changes["provider_index"]]
+            changes["provider_key"] = model_key(active)
+            changes["provider_source"] = str(self.provider_source_path(active))
         for key, value in changes.items():
             setattr(preferences, key, value)
         try:
@@ -287,20 +288,34 @@ class ModelRuntimeController:
         except OSError as exc:
             host._set_status(f"保存设置失败：{exc}")
 
-    def load_model_config_file(self, path):
+    def provider_source_path(self, cfg=None) -> Path:
+        """Return the concrete YAML file backing ``cfg`` (or the primary save file)."""
+        from codepulse.config import magpie_overlay_path, project_config_path
+
+        host = self.host
+        origin = str(getattr(cfg, "origin", "") or "")
+        if origin == "magpie":
+            return magpie_overlay_path()
+        if origin == "project":
+            return project_config_path(host.project)
+        if origin == "user":
+            return user_config_path(host.user_config_path)
+        return self.model_config_path()
+
+    def _stat_token(self, p: Path):
+        try:
+            st = p.stat()
+            return (os.path.normcase(str(p)), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def load_model_config_file(self, path, *, apply_magpie: bool | None = None):
         host = self.host
         load_fn = self._loader()
         target = Path(path)
         global_config = user_config_path(host.user_config_path)
 
-        def _stat_key(p: Path):
-            try:
-                st = p.stat()
-                return (os.path.normcase(str(p)), st.st_mtime_ns, st.st_size)
-            except OSError:
-                return None
-
-        target_stat = _stat_key(target)
+        target_stat = self._stat_token(target)
         is_global = False
         try:
             if os.path.normcase(str(target.resolve(strict=False))) == os.path.normcase(
@@ -313,11 +328,24 @@ class ModelRuntimeController:
             (target.parent.parent if target.parent.name == ".codepulse" and target.name == "config.yaml" else None)
         )
         trust_stat = (
-            _stat_key(Path(host.config_trust_path))
+            self._stat_token(Path(host.config_trust_path))
             if project is not None and host.config_trust_path is not None
             else None
         )
-        cache_key = (id(load_fn), is_global, str(project) if project is not None else "", target_stat, trust_stat)
+        include_magpie = True if apply_magpie is None else bool(apply_magpie)
+        magpie_stat = None
+        if include_magpie:
+            from codepulse.config import magpie_overlay_path
+            magpie_stat = self._stat_token(magpie_overlay_path())
+        cache_key = (
+            id(load_fn),
+            is_global,
+            str(project) if project is not None else "",
+            target_stat,
+            trust_stat,
+            include_magpie,
+            magpie_stat,
+        )
         cache = self.config_cache
         if target_stat is not None and cache_key in cache:
             cfg = cache.pop(cache_key)
@@ -325,16 +353,68 @@ class ModelRuntimeController:
             if is_dataclass(cfg) and not isinstance(cfg, type):
                 return replace(cfg, providers=list(cfg.providers), image_providers=list(cfg.image_providers))
             return cfg
-        if is_global or project is None or not target.is_file():
-            cfg = load_fn(target)
+        from codepulse import config as config_mod
+
+        kwargs: dict = {}
+        if not (is_global or project is None or not target.is_file()):
+            kwargs["project_root"] = project
+            kwargs["trust_path"] = host.config_trust_path
+        if load_fn is config_mod.load:
+            dropped: list[str] = []
+            cfg = load_fn(target, apply_magpie=include_magpie, dropped_fields=dropped, **kwargs)
+            if is_global and is_dataclass(cfg) and not isinstance(cfg, type):
+                cfg = config_mod._tag_config_origin(cfg, "user")
+            elif project is not None and is_dataclass(cfg) and not isinstance(cfg, type):
+                cfg = config_mod._tag_config_origin(
+                    cfg, "project", untrusted_indices=config_mod._untrusted_provider_indices(dropped),
+                )
         else:
-            cfg = load_fn(target, project_root=project, trust_path=host.config_trust_path)
+            cfg = load_fn(target, **kwargs)
+            if is_dataclass(cfg) and not isinstance(cfg, type) and hasattr(cfg, "providers"):
+                origin = "user" if is_global else ("project" if project is not None else "")
+                if origin:
+                    cfg = config_mod._tag_config_origin(cfg, origin)
         if target_stat is not None:
             cache.pop(cache_key, None)
             cache[cache_key] = cfg
             while len(cache) > 16:
                 cache.pop(next(iter(cache)))
         return cfg
+
+    def load_merged_config(self):
+        """Load merged ``user + project + magpie`` config with per-file caching."""
+        from codepulse import config as config_mod
+        from codepulse.config import Config, merge_configs, project_config_path
+
+        host = self.host
+        user_file = user_config_path(host.user_config_path)
+        proj_file = project_config_path(host.project) if host.model_scope != model_scope.GLOBAL else None
+        if proj_file is not None and model_scope.same_path(proj_file, user_file):
+            proj_file = None
+
+        user_cfg = None
+        proj_cfg = None
+        if user_file.is_file():
+            try:
+                user_cfg = self.load_model_config_file(user_file, apply_magpie=False)
+            except ConfigError as exc:
+                if self._is_empty_or_missing_config(user_file, exc):
+                    user_cfg = None
+                else:
+                    raise
+        if proj_file is not None and proj_file.is_file():
+            try:
+                proj_cfg = self.load_model_config_file(proj_file, apply_magpie=False)
+            except ConfigError as exc:
+                if self._is_empty_or_missing_config(proj_file, exc):
+                    proj_cfg = None
+                else:
+                    raise
+
+        if user_cfg is None and proj_cfg is None:
+            base = Config(providers=[], image_providers=[])
+            return config_mod._apply_magpie_overlay(base)
+        return merge_configs(user_cfg, proj_cfg, include_magpie=True)
 
     def model_config_path(self):
         host = self.host
@@ -348,7 +428,11 @@ class ModelRuntimeController:
         host = self.host
         path = self.model_config_path()
         try:
-            loaded = self.load_model_config_file(path)
+            loaded = (
+                self.load_model_config_file(self.source_override)
+                if self.source_override
+                else self.load_merged_config()
+            )
         except (OSError, ConfigError, UnicodeError):
             host._set_status("模型配置更新失败，继续使用上次有效配置。请检查配置文件格式与字段。")
             return
@@ -412,7 +496,10 @@ class ModelRuntimeController:
         msg = str(exc)
         if not path.exists() and "配置文件不存在" in msg:
             return True
-        if path.is_file() and "providers 列表不能为空" in msg:
+        if path.is_file() and (
+            "providers 列表不能为空" in msg
+            or "配置缺少顶层 providers 列表" in msg
+        ):
             return True
         return False
 
@@ -424,23 +511,14 @@ class ModelRuntimeController:
         if config is not None:
             host.config = config
         else:
+            host.config = self.load_merged_config()
             path = model_scope.catalogue_path(
                 host.project, host.model_scope, user_config=host.user_config_path,
             )
-            if path is None and host.model_scope == model_scope.GLOBAL:
-                path = model_scope.user_path(host.user_config_path)
-            target = path if path is not None else host.project / ".codepulse" / "config.yaml"
-            try:
-                host.config = self.load_model_config_file(target)
-            except ConfigError as exc:
-                if self._is_empty_or_missing_config(target, exc):
-                    host.config = Config(providers=[], image_providers=[])
-                else:
-                    raise
             own_catalogue = path is not None and not model_scope.is_user_level(
                 path, host.user_config_path)
             self.source_override = None
-            if not own_catalogue:
+            if not own_catalogue and not host.config.providers:
                 self.adopt_remembered_catalogue()
         host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
         host.provider_index = 0

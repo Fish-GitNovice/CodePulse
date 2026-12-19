@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer
 
-from codepulse.config import config_version, project_config_path, user_config_path
+from codepulse.config import config_version, magpie_overlay_path, project_config_path, user_config_path
 
 # `Path.resolve()` goes through Win32 realpath, which opens a handle per call and
 # is slow when a filter driver (AV) sits in front of the directory. The poll runs
@@ -56,23 +56,35 @@ class ModelConfigWatch(QObject):
         if not self._closed:
             self.debounce.start()
 
-    def _signature(self):
-        path = _resolved(self.host._model_config_path())
+    def _file_version(self, path: Path):
         try:
             stat = path.stat()
         except OSError:
-            return path, None
-        # The poll only needs to notice a change; hashing the whole catalogue is
-        # needed just once per revision, not once per second.
-        token = (path, stat.st_mtime_ns, stat.st_size)
+            return None
+        return (path, stat.st_mtime_ns, stat.st_size)
+
+    def _signature(self):
+        primary = _resolved(self.host._model_config_path())
+        user_cfg = _resolved(user_config_path(self.host.user_config_path))
+        proj_cfg = _resolved(project_config_path(self.host.project))
+        magpie_cfg = _resolved(magpie_overlay_path())
+        token = (
+            self._file_version(primary),
+            self._file_version(user_cfg),
+            self._file_version(proj_cfg),
+            self._file_version(magpie_cfg),
+        )
         if self._version_token == token:
-            return path, self._version
-        try:
-            version = config_version(path)
-        except OSError as exc:
-            version = type(exc).__name__
+            return primary, self._version
+        versions = []
+        for p in (primary, user_cfg, proj_cfg, magpie_cfg):
+            try:
+                versions.append(config_version(p))
+            except OSError as exc:
+                versions.append(type(exc).__name__)
+        version = tuple(versions)
         self._version_token, self._version = token, version
-        return path, version
+        return primary, version
 
     def _sync_paths(self):
         user_cfg = _resolved(user_config_path(self.host.user_config_path))

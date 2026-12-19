@@ -182,6 +182,8 @@ class OpenAICompatProvider:
                 record_transport(req, kwargs, 'openai-compat')
                 stream = await client.chat.completions.create(**kwargs)
             async with stream:
+                from ..provider_quota import record_stream_response_headers
+                record_stream_response_headers(stream, self._name)
                 async for chunk in stream:
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:

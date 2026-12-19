@@ -623,9 +623,9 @@ def test_v13_layout_and_new_bridge_slots(window):
       panelBgColor: getComputedStyle(document.getElementById('panel')).backgroundColor,
       panelAfterShadow: getComputedStyle(document.getElementById('panel'), '::after').boxShadow,
     })"""))
-    assert colors["winBg"] in {"#181819", "#ffffff"}
-    assert colors["winBorder"] in {"#323235", "#b0b0b0"}
-    assert colors["sidebarBg"] in {"#141415", "#fafafa"}
+    assert colors["winBg"] in {"#08090c", "#ffffff"}
+    assert colors["winBorder"] in {"#2f3340", "#b0b0b0"}
+    assert colors["sidebarBg"] in {"#111216", "#fafafa"}
     border_px = float(colors["panelBorderTop"].removesuffix("px"))
     assert 0.5 <= border_px <= 1.0
     assert colors["panelBgColor"] == colors["panelBorderColor"]
@@ -1535,3 +1535,223 @@ def test_external_pushes_before_js_ready_are_queued_and_flushed_on_notify_ready(
     assert emitted[0]["theme"] == "dark"
     assert "providers" in emitted[0]
     assert "mcp" in emitted[0]
+
+
+def test_mcp_switch_toggle_updates_in_place_without_replacing_dom(window):
+    """MCP 开关切换成功后就地更新节点，不重建整页 DOM，避免过渡被打断与悬停态闪烁。"""
+    from codepulse.config import upsert_mcp_server
+
+    upsert_mcp_server(
+        window.project,
+        "alpha-mcp",
+        {"type": "http", "url": "https://alpha.example.com/mcp/", "enabled": True},
+        user_config=window.user_config_path,
+        layer="user",
+    )
+    upsert_mcp_server(
+        window.project,
+        "beta-mcp",
+        {"type": "http", "url": "https://beta.example.com/mcp/", "enabled": True},
+        user_config=window.user_config_path,
+        layer="user",
+    )
+
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    assert dialog is not None
+    view = dialog.web_view
+    loaded, ready = _wait_web_ready(view)
+    assert loaded is True and ready is True
+
+    assert window._settings_builder.show_named_category("mcp") is True
+    QApplication.processEvents()
+
+    # 记录原始 DOM 节点与兄弟卡片的探测结果，然后点击 alpha-mcp 开关
+    setup = json.loads(_run_js(view, """(() => {
+      const aIdx = S.mcp.findIndex(m => m.name === 'alpha-mcp');
+      const bIdx = S.mcp.findIndex(m => m.name === 'beta-mcp');
+      if (aIdx < 0 || bIdx < 0) return JSON.stringify({ ok: false });
+      S.mcp[bIdx].probe = { ok: true, ms: 42, msg: '' };
+      syncMcpCardUi(bIdx);
+      const card = document.querySelector(`.mcp-card[data-mcpcard="${aIdx}"]`);
+      const sw = document.getElementById(`mcpSw_${aIdx}`);
+      window.__cpTestCard = card;
+      window.__cpTestSw = sw;
+      sw.click();
+      return JSON.stringify({ ok: true, aIdx, bIdx });
+    })()"""))
+    assert setup["ok"] is True
+    a_idx = setup["aIdx"]
+    b_idx = setup["bIdx"]
+
+    # 等待持久化完成（bridge 回调返回）
+    assert _wait_until(lambda: any(
+        s["name"] == "alpha-mcp" and s["enabled"] is False
+        for s in dialog.web_bridge._build_mcp_state()
+    ))
+
+    # 让 JS 事件循环完整处理 bridge 回调
+    for _ in range(5):
+        QApplication.processEvents()
+    loop1 = QEventLoop()
+    QTimer.singleShot(120, loop1.quit)
+    loop1.exec()
+
+    after = json.loads(_run_js(view, f"""(() => {{
+      const card = document.querySelector('.mcp-card[data-mcpcard="{a_idx}"]');
+      const sw = document.getElementById('mcpSw_{a_idx}');
+      const state = document.getElementById('mcpState_{a_idx}')?.textContent || '';
+      const bState = document.getElementById('mcpState_{b_idx}')?.textContent || '';
+      return JSON.stringify({{
+        sameCard: card === window.__cpTestCard,
+        sameSw: sw === window.__cpTestSw,
+        swOn: sw ? sw.classList.contains('on') : null,
+        ariaChecked: sw ? sw.getAttribute('aria-checked') : null,
+        cardDisabled: card ? card.classList.contains('disabled') : null,
+        state,
+        bState,
+      }});
+    }})()"""))
+    assert after["sameCard"] is True
+    assert after["sameSw"] is True
+    assert after["swOn"] is False
+    assert after["ariaChecked"] == "false"
+    assert after["cardDisabled"] is True
+    assert "已停用" in after["state"]
+    assert "42ms" in after["bState"]
+
+    # 再点击开启，确认同样保持同一 DOM 节点
+    _run_js(view, f"document.getElementById('mcpSw_{a_idx}').click()")
+    assert _wait_until(lambda: any(
+        s["name"] == "alpha-mcp" and s["enabled"] is True
+        for s in dialog.web_bridge._build_mcp_state()
+    ))
+    loop2 = QEventLoop()
+    QTimer.singleShot(120, loop2.quit)
+    loop2.exec()
+
+    reopened = json.loads(_run_js(view, f"""(() => {{
+      const card = document.querySelector('.mcp-card[data-mcpcard="{a_idx}"]');
+      const sw = document.getElementById('mcpSw_{a_idx}');
+      return JSON.stringify({{
+        sameCard: card === window.__cpTestCard,
+        sameSw: sw === window.__cpTestSw,
+        swOn: sw ? sw.classList.contains('on') : null,
+        cardDisabled: card ? card.classList.contains('disabled') : null,
+        state: document.getElementById('mcpState_{a_idx}')?.textContent || '',
+      }});
+    }})()"""))
+    assert reopened["sameCard"] is True
+    assert reopened["sameSw"] is True
+    assert reopened["swOn"] is True
+    assert reopened["cardDisabled"] is False
+    assert "就绪" in reopened["state"]
+
+    # 抽屉内开关也应就地更新，不替换抽屉开关节点
+    drawer_setup = json.loads(_run_js(view, f"""(() => {{
+      openMcpDrawer({a_idx}, true);
+      window.__cpTestDrSw = document.getElementById('drMcpSw_{a_idx}');
+      window.__cpTestDrSw.click();
+      return JSON.stringify({{ ok: !!window.__cpTestDrSw }});
+    }})()"""))
+    assert drawer_setup["ok"] is True
+    assert _wait_until(lambda: any(
+        s["name"] == "alpha-mcp" and s["enabled"] is False
+        for s in dialog.web_bridge._build_mcp_state()
+    ))
+    loop3 = QEventLoop()
+    QTimer.singleShot(120, loop3.quit)
+    loop3.exec()
+
+    dr_after = json.loads(_run_js(view, f"""(() => {{
+      const drSw = document.getElementById('drMcpSw_{a_idx}');
+      const btnText = document.getElementById('drToggleBtn')?.textContent || '';
+      return JSON.stringify({{
+        sameDrSw: drSw === window.__cpTestDrSw,
+        drOn: drSw ? drSw.classList.contains('on') : null,
+        btnText,
+        state: document.getElementById('drMcpState')?.textContent || '',
+      }});
+    }})()"""))
+    assert dr_after["sameDrSw"] is True
+    assert dr_after["drOn"] is False
+    assert dr_after["btnText"] == "启用"
+    assert "已停用" in dr_after["state"]
+
+    dialog.reject()
+
+
+def test_account_page_renders_provider_quota_panel_and_updates_in_place(window):
+    """「账号与资料」页在「账号状态」下方展示提供商额度面板，异步返回时就地更新对应行。"""
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    assert dialog is not None
+    view = dialog.web_view
+    loaded, ready = _wait_web_ready(view)
+    assert loaded is True and ready is True
+    bridge = dialog.web_bridge
+
+    assert window._settings_builder.show_named_category("account") is True
+    QApplication.processEvents()
+
+    info = json.loads(_run_js(view, """(() => {
+      const page = document.querySelector('.page[data-cat="account"]');
+      const secs = Array.from(page.querySelectorAll('.sec'));
+      const titles = secs.map(s => s.querySelector('.sec-h')?.textContent?.trim() || '');
+      const quotaRows = page.querySelectorAll('.quota-row');
+      const pid = quotaRows[0]?.dataset?.quotaRow || '';
+      window.__cpQuotaRow = quotaRows[0] || null;
+      return JSON.stringify({ titles, rowCount: quotaRows.length, pid });
+    })()"""))
+    assert info["titles"][0] == "账号状态"
+    assert info["titles"][1] == "提供商额度"
+    assert info["rowCount"] >= 1
+    pid = info["pid"]
+    assert pid
+
+    payload = {
+        "providerId": pid,
+        "status": "ok",
+        "source": "builtin",
+        "adapter": "deepseek",
+        "headline": "¥88.50",
+        "detail": "充值 ¥88.50",
+        "estimatedTokens": 2500000,
+        "consoleUrl": "https://platform.deepseek.com/usage",
+        "checkedAt": 1797700000,
+    }
+    bridge.providerQuotaDone.emit("q_test", json.dumps(payload, ensure_ascii=False))
+    assert _wait_until(lambda: _run_js(
+        view,
+        f"""(() => {{
+          const row = Array.from(document.querySelectorAll('.quota-row')).find(el => el.dataset.quotaRow === {json.dumps(pid)});
+          return row && row.querySelector('[data-quota-headline]')?.textContent === '¥88.50';
+        }})()""",
+    ) is True)
+
+    after = json.loads(_run_js(view, f"""(() => {{
+      const row = Array.from(document.querySelectorAll('.quota-row')).find(el => el.dataset.quotaRow === {json.dumps(pid)});
+      return JSON.stringify({{
+        sameNode: row === window.__cpQuotaRow,
+        headline: row?.querySelector('[data-quota-headline]')?.textContent || '',
+        detail: row?.querySelector('[data-quota-detail]')?.textContent || '',
+        consoleVisible: row?.querySelector('[data-act="quotaConsole"]')?.style.display !== 'none',
+      }});
+    }})()"""))
+    assert after["sameNode"] is True
+    assert after["headline"] == "¥88.50"
+    assert "充值 ¥88.50" in after["detail"]
+    assert "估算" in after["detail"]
+    assert after["consoleVisible"] is True
+
+    # 打开额度设置弹窗，确认本地预算与自定义接口输入项存在
+    dlg_ok = _run_js(view, f"""(() => {{
+      openProviderQuotaDialog({json.dumps(pid)});
+      const ok = !!document.querySelector('#qdBudgetLimit') && !!document.querySelector('#qdCustomUrl');
+      return ok;
+    }})()""")
+    assert dlg_ok is True
+
+    dialog.reject()

@@ -104,6 +104,9 @@ class ProviderConfig:
     # Legacy metadata, retained only to migrate the previous image default.
     # All configured models now belong to one catalogue, with no usage opt-in.
     purpose: Literal["chat", "image"] = "chat"
+    # Runtime-only provenance (never written back to config.yaml).
+    origin: Literal["", "user", "project", "magpie"] = ""
+    untrusted: bool = False
 
     def supports(self, capability: str) -> bool:
         """该 provider 是否声明了某项能力（vision / tool_use / thinking …）。"""
@@ -703,24 +706,180 @@ def resolve_config_path(root: str | Path, *, user_config: str | Path | None = No
     return fallback if fallback.exists() else None
 
 
+def merge_provider_configs(
+    user_providers: list[ProviderConfig],
+    project_providers: list[ProviderConfig],
+) -> list[ProviderConfig]:
+    """Merge user-level and project-level provider lists.
+
+    User-level entries remain visible in every workspace so personal keys never
+    vanish when opening a repository with its own ``.codepulse/config.yaml``.
+    A project entry with the same non-empty ``name`` overrides the user entry,
+    mirroring how MCP server layering works.
+    """
+    project_names = {p.name for p in project_providers if p.name}
+    merged = [p for p in user_providers if p.name not in project_names]
+    merged.extend(project_providers)
+    return merged
+
+
+def _tag_config_origin(
+    cfg: Config,
+    origin: Literal["", "user", "project", "magpie"],
+    *,
+    untrusted_indices: set[int] | frozenset[int] = frozenset(),
+) -> Config:
+    providers = [
+        replace(p, origin=origin, untrusted=(idx in untrusted_indices))
+        for idx, p in enumerate(cfg.providers)
+    ]
+    untrusted_names = {p.name for p in providers if p.untrusted and p.name}
+    images = [
+        replace(p, origin=origin, untrusted=(p.name in untrusted_names))
+        for p in cfg.image_providers
+    ]
+    return replace(cfg, providers=providers, image_providers=images)
+
+
+def merge_configs(
+    user_cfg: Config | None,
+    project_cfg: Config | None,
+    *,
+    include_magpie: bool = True,
+) -> Config:
+    """Combine user and project ``Config`` layers and optionally overlay Magpie."""
+    if user_cfg is None and project_cfg is None:
+        raise ConfigError("没有可合并的模型配置")
+    if user_cfg is None:
+        assert project_cfg is not None
+        merged = project_cfg
+    elif project_cfg is None:
+        merged = user_cfg
+    else:
+        seen_warnings: set[str] = set()
+        warnings: list[str] = []
+        for w in (*user_cfg.warnings, *project_cfg.warnings):
+            if w not in seen_warnings:
+                seen_warnings.add(w)
+                warnings.append(w)
+        merged = Config(
+            providers=merge_provider_configs(user_cfg.providers, project_cfg.providers),
+            image_providers=merge_provider_configs(user_cfg.image_providers, project_cfg.image_providers),
+            enable_subagent_background=(
+                project_cfg.enable_subagent_background
+                if project_cfg.enable_subagent_background is not None
+                else user_cfg.enable_subagent_background
+            ),
+            coordinator_mode=bool(project_cfg.coordinator_mode or user_cfg.coordinator_mode),
+            warnings=tuple(warnings),
+        )
+    if include_magpie:
+        merged = _apply_magpie_overlay(merged)
+    return merged
+
+
+def _untrusted_provider_indices(dropped_fields: list[str]) -> set[int]:
+    indices: set[int] = set()
+    for field_name in dropped_fields:
+        if field_name.startswith("providers["):
+            rest = field_name[len("providers["):]
+            idx_str, sep, _ = rest.partition("]")
+            if sep and idx_str.isdigit():
+                indices.add(int(idx_str))
+    return indices
+
+
+def _load_optional_layer(
+    path: Path,
+    *,
+    origin: Literal["user", "project"],
+    project_root: str | Path | None = None,
+    trust_path: str | Path | None = None,
+    allow_empty_providers: bool = False,
+) -> Config | None:
+    if not path.is_file():
+        return None
+    data = _read_config_mapping(path)
+    dropped: list[str] = []
+    if project_root is not None:
+        data = apply_config_trust(
+            data, path=path, project_root=project_root, trust_path=trust_path, dropped=dropped,
+        )
+    if allow_empty_providers:
+        if data is None or (isinstance(data, dict) and not data.get("providers")):
+            return None
+    cfg = _config_from_mapping(data)
+    untrusted_indices = _untrusted_provider_indices(dropped) if project_root is not None else frozenset()
+    return _tag_config_origin(cfg, origin, untrusted_indices=untrusted_indices)
+
+
+def load_merged(
+    root: str | Path,
+    *,
+    user_config: str | Path | None = None,
+    trust_path: str | Path | None = None,
+    include_project: bool = True,
+    include_magpie: bool = True,
+) -> Config:
+    """Load merged ``user + project + magpie`` model configuration.
+
+    User-level ``~/.codepulse/config.yaml`` is always loaded when present so
+    personal providers stay visible in every workspace. Project-level
+    ``<project>/.codepulse/config.yaml`` is merged on top (overriding matching
+    provider names) and gated by ``config_trust``. Magpie overlay is appended
+    once at the end with ``origin="magpie"``.
+    """
+    user_file = user_config_path(user_config)
+    proj_file = project_config_path(root) if include_project else None
+    if proj_file is not None and _same_path(proj_file, user_file):
+        proj_file = None
+
+    user_cfg: Config | None = None
+    proj_cfg: Config | None = None
+    if user_file.is_file():
+        user_cfg = _load_optional_layer(
+            user_file,
+            origin="user",
+            allow_empty_providers=(proj_file is not None and proj_file.is_file()),
+        )
+    if proj_file is not None and proj_file.is_file():
+        proj_cfg = _load_optional_layer(
+            proj_file,
+            origin="project",
+            project_root=root,
+            trust_path=trust_path,
+            allow_empty_providers=(user_cfg is not None),
+        )
+
+    if user_cfg is None and proj_cfg is None:
+        if include_project:
+            raise ConfigError(
+                f"配置文件不存在：既没有 {project_config_path(root)}，"
+                f"也没有用户级默认 {user_file}\n"
+                "请参考 .codepulse/config.yaml.example 创建其中之一"
+            )
+        raise ConfigError(
+            f"配置文件不存在：{user_file}\n"
+            "请参考 .codepulse/config.yaml.example 创建"
+        )
+    return merge_configs(user_cfg, proj_cfg, include_magpie=include_magpie)
+
+
 def load_effective(root: str | Path, *, user_config: str | Path | None = None,
                    trust_path: str | Path | None = None) -> Config:
-    """加载项目生效配置：先项目级，再用户级全局默认；都没有才报错。
+    """加载项目生效配置：合并用户级全局默认与项目级覆盖，再叠加 Magpie。
 
     错误信息同时点出两个候选路径，避免"明明有全局默认却提示缺项目配置"这类误报。
     项目级配置随仓库分发，其 ``base_url`` / ``headers`` 只有在用户目录的信任库
     确认过之后才会生效；用户级全局配置是用户自己维护的，保持可信。
     """
-    path = resolve_config_path(root, user_config=user_config)
-    if path is None:
-        raise ConfigError(
-            f"配置文件不存在：既没有 {project_config_path(root)}，"
-            f"也没有用户级默认 {user_config_path(user_config)}\n"
-            "请参考 .codepulse/config.yaml.example 创建其中之一"
-        )
-    if _same_path(path, project_config_path(root)):
-        return load(path, project_root=root, trust_path=trust_path)
-    return load(path)
+    return load_merged(
+        root,
+        user_config=user_config,
+        trust_path=trust_path,
+        include_project=True,
+        include_magpie=True,
+    )
 
 
 def effective_config_path(root: str | Path, *, user_config: str | Path | None = None) -> Path:
@@ -817,6 +976,7 @@ def save_providers(
     image_defaults: dict[str, Any] | None = None,
     trust_path: str | Path | None = None,
     trusted_sections: tuple[str, ...] = ("providers",),
+    allow_empty: bool = False,
 ) -> Path:
     """把 provider 列表写回生效的 config.yaml，返回写入的路径。
 
@@ -826,6 +986,11 @@ def save_providers(
 
     ``config_path`` pins a catalogue borrowed by the desktop's default workspace;
     edits must go back to the file displayed in settings, not the launch folder.
+
+    ``allow_empty=True`` allows clearing the ``providers`` key from a secondary
+    layer (e.g. removing the last project-level override when user-level
+    providers still exist) without touching ``image_generation`` /
+    ``video_generation`` / other sections.
 
     现有文件解析不了时直接报错而不是覆盖：宁可让用户先修好，也不能把一份
     写坏的文件换成另一份写坏的文件。
@@ -844,6 +1009,7 @@ def save_providers(
             image_defaults=image_defaults,
             trust_path=trust_path,
             trusted_sections=trusted_sections,
+            allow_empty=allow_empty,
         )
 
 
@@ -857,6 +1023,7 @@ def _save_providers_locked(
     image_defaults: dict[str, Any] | None = None,
     trust_path: str | Path | None = None,
     trusted_sections: tuple[str, ...] = ("providers",),
+    allow_empty: bool = False,
 ) -> Path:
     if expected_version is not _UNSET_VERSION and config_version(path) != expected_version:
         raise ConfigChangedError("模型配置已被其他窗口或程序修改，请重新打开设置后再保存。")
@@ -871,29 +1038,32 @@ def _save_providers_locked(
                 raise ConfigError(f"{path.name} 顶层必须是键值映射")
             data = loaded
     before = {**data}
-    sources_by_name: dict[str, dict[str, Any]] = {}
-    sources_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    for item in (data.get('providers') or []):
-        if isinstance(item, dict):
-            item_name = str(item.get('name') or item.get('use') or '')
-            item_model = str(item.get('model') or '')
-            sources_by_name.setdefault(item_name, item)
-            sources_by_key[(item_name, item_model)] = item
-    rows = []
-    for cfg in providers:
-        row = provider_mapping(cfg)
-        source = sources_by_key.get((cfg.name, cfg.model)) or sources_by_name.get(cfg.name, {})
-        raw_key = source.get('api_key', '')
-        preset = resolve_provider(source.get('use', ''))
-        if not raw_key and preset and preset.api_key_env:
-            raw_key = '${' + preset.api_key_env + '}'
-        if isinstance(raw_key, str) and '$' in raw_key and os.path.expandvars(raw_key) == cfg.api_key:
-            row['api_key'] = raw_key
-        for key, value in source.get('headers', {}).items() if isinstance(source.get('headers'), dict) else ():
-            if isinstance(value, str) and '$' in value and os.path.expandvars(value) == cfg.headers.get(key):
-                row.setdefault('headers', {})[key] = value
-        rows.append(row)
-    data["providers"] = rows
+    if not providers and allow_empty:
+        data.pop("providers", None)
+    else:
+        sources_by_name: dict[str, dict[str, Any]] = {}
+        sources_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for item in (data.get('providers') or []):
+            if isinstance(item, dict):
+                item_name = str(item.get('name') or item.get('use') or '')
+                item_model = str(item.get('model') or '')
+                sources_by_name.setdefault(item_name, item)
+                sources_by_key[(item_name, item_model)] = item
+        rows = []
+        for cfg in providers:
+            row = provider_mapping(cfg)
+            source = sources_by_key.get((cfg.name, cfg.model)) or sources_by_name.get(cfg.name, {})
+            raw_key = source.get('api_key', '')
+            preset = resolve_provider(source.get('use', ''))
+            if not raw_key and preset and preset.api_key_env:
+                raw_key = '${' + preset.api_key_env + '}'
+            if isinstance(raw_key, str) and '$' in raw_key and os.path.expandvars(raw_key) == cfg.api_key:
+                row['api_key'] = raw_key
+            for key, value in source.get('headers', {}).items() if isinstance(source.get('headers'), dict) else ():
+                if isinstance(value, str) and '$' in value and os.path.expandvars(value) == cfg.headers.get(key):
+                    row.setdefault('headers', {})[key] = value
+            rows.append(row)
+        data["providers"] = rows
     if image_provider is _UNSET_VERSION:
         # Migrate the old role flag into a default-model reference, rather than
         # retaining a role that hides the model from one of the two callers.
@@ -901,7 +1071,9 @@ def _save_providers_locked(
         previous = data.get("image_generation", {})
         if legacy_image and isinstance(previous, dict) and not ("provider" in previous or previous.get("model")):
             image_provider = legacy_image
-    if image_provider is not _UNSET_VERSION:
+    if image_provider is _UNSET_VERSION:
+        pass
+    else:
         if image_provider is not None and image_provider not in {cfg.name for cfg in providers}:
             raise ConfigError("所选图片生成模型不存在，请重新选择。")
         # A reference replaces legacy connection fields only after an explicit
@@ -916,7 +1088,7 @@ def _save_providers_locked(
                                               if key in {"size", "quality", "timeout", "backend", "comfyui"}})
         data["image_generation"]["provider"] = image_provider
     # Validate the complete replacement before touching a working config file.
-    if not _config_from_mapping(data).providers:
+    if not (allow_empty and not providers) and not _config_from_mapping(data).providers:
         raise ConfigError("至少要保留一个模型。")
     _guard_secret_write(path, data)
     project_root = _config_project_root(path, user_config)
@@ -1011,7 +1183,9 @@ def _config_project_root(path: Path, user_config: str | Path | None) -> Path | N
 
 
 def load(path: str | Path, *, project_root: str | Path | None = None,
-         trust_path: str | Path | None = None) -> Config:
+         trust_path: str | Path | None = None,
+         dropped_fields: list[str] | None = None,
+         apply_magpie: bool = True) -> Config:
     """加载并校验配置，任何问题都抛 ConfigError，绝不带出崩溃堆栈。
 
     校验链（顺序即报错优先级）：文件存在 → YAML 合法 → 有 providers
@@ -1023,9 +1197,16 @@ def load(path: str | Path, *, project_root: str | Path | None = None,
     """
     p = Path(path)
     data = _read_config_mapping(p)
-    data = apply_config_trust(data, path=p, project_root=project_root, trust_path=trust_path)
+    dropped: list[str] = []
+    data = apply_config_trust(data, path=p, project_root=project_root, trust_path=trust_path, dropped=dropped)
+    if dropped_fields is not None:
+        dropped_fields.extend(dropped)
     cfg = _config_from_mapping(data)
-    if _is_app_config_file(p):
+    if project_root is not None and _same_path(p, project_config_path(project_root)):
+        cfg = _tag_config_origin(cfg, "project", untrusted_indices=_untrusted_provider_indices(dropped))
+    elif _same_path(p, user_config_path()):
+        cfg = _tag_config_origin(cfg, "user")
+    if apply_magpie and _is_app_config_file(p):
         cfg = _apply_magpie_overlay(cfg)
     return cfg
 
@@ -1068,6 +1249,7 @@ def _magpie_provider() -> ProviderConfig | None:
         base_url=base_url,
         capabilities=resolve_capabilities("openai-compat"),
         display_name="Magpie",
+        origin="magpie",
     )
 
 

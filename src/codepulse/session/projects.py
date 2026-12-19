@@ -216,11 +216,32 @@ class ProjectRegistry:
         档下所有工作区共用用户级配置，项目自己的 ``.codepulse/config.yaml``
         不再参与解析，这里也就不能顺手把它加载进来。
         """
+        from codepulse.config import load_merged, merge_configs
+
         project = resolved_path(project)
         if not project.is_dir():
             raise FileNotFoundError(f"项目目录不可用：{project}")
-        source = catalogue_path(project, scope, user_config=user_config)
-        if source is None:
+        user_file = user_config_path(user_config)
+        project_file = project / ".codepulse" / "config.yaml"
+        include_project = (
+            scope != "global"
+            and project_file.is_file()
+            and not same_path(project_file, user_file)
+        )
+        has_user = user_file.is_file()
+        if not has_user and not include_project:
             return project, current_config, "current"
-        origin = "global" if same_path(source, user_config_path(user_config)) else "project"
-        return project, loader(source), origin
+        if loader is load:
+            cfg = load_merged(
+                project,
+                user_config=user_config,
+                include_project=include_project,
+                include_magpie=True,
+            )
+            origin = "project" if include_project and not has_user else "global"
+            return project, cfg, origin
+        user_cfg = loader(user_file) if has_user else None
+        proj_cfg = loader(project_file) if include_project else None
+        merged = merge_configs(user_cfg, proj_cfg, include_magpie=False)
+        origin = "project" if include_project and not has_user else "global"
+        return project, merged, origin
