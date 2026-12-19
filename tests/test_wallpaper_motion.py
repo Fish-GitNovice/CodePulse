@@ -282,3 +282,23 @@ def test_live_media_probe_only_scans_a_visible_workspace(app):
     finally:
         window.close()
 
+
+def test_composer_logs_warning_and_emits_empty_images_on_failure(app, caplog):
+    import logging
+    from codepulse_transparent_theme.motion import _WallpaperComposer
+
+    composer = _WallpaperComposer()
+    emitted = []
+    composer.published.connect(lambda full, soft, tint, serial: emitted.append((full.isNull(), soft.isNull(), tint.isNull(), serial)))
+
+    class BrokenFrame:
+        def toImage(self):
+            raise RuntimeError("boom")
+
+    with caplog.at_level(logging.WARNING, logger="codepulse_transparent_theme.motion"):
+        composer.compose(BrokenFrame(), {}, 42)
+
+    assert emitted == [(True, True, True, 42)]
+    assert any("动态壁纸帧合成失败" in rec.message and "42" in rec.message for rec in caplog.records)
+
+

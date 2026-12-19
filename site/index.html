@@ -1222,7 +1222,7 @@
     transition: transform 0.9s var(--ease);
   }
   .l-chat { left: 31%; top: 9%; width: 36%; }
-  .l-code { left: 61.5%; top: 18%; width: 35%; z-index: 6; }
+  .l-code { left: 63%; top: 18%; width: 34%; z-index: 6; }
   .l-pop  { left: 4.5%; top: 62%; width: 42%; z-index: 8; }
 
   .at-card {
@@ -1328,11 +1328,159 @@
   }
   .at-chip i { width: 6px; height: 6px; border-radius: 50%; background: var(--sage); box-shadow: 0 0 10px var(--sage); }
   .at-chip.warn i { background: #f0b45a; box-shadow: 0 0 10px #f0b45a; animation: rec-blink 1.2s steps(2, jump-none) infinite; }
-  .at-chip.c1 { left: 64%; top: 8.4%; animation-delay: -3s; }
+  .at-chip.c1 { right: 3.6%; top: 7.6%; animation-delay: -3s; }
   .at-chip.c2 { right: 4%; top: 80.5%; animation-delay: -6s; }
   .at-chip.swap { opacity: 0; translate: 0 8px; filter: blur(4px); }
 
   .at-progress { z-index: 22; height: 2px; }
+
+  /* ==========================================================================
+     Pulse Stage — live-rendered motion study (no screen recordings)
+     ========================================================================== */
+  .stage-ambient.static {
+    opacity: 1;
+    background: radial-gradient(48% 58% at 60% 46%, rgba(110, 194, 149, 0.16), transparent 70%);
+    filter: blur(40px);
+  }
+  .pulse-stage { cursor: pointer; }
+  .ps-canvas, .motion-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%; height: 100%;
+    display: block;
+  }
+  .ps-canvas { z-index: 3; }
+  .motion-canvas { z-index: 2; }
+  .at-corner.tr { right: 3.6%; top: 5%; letter-spacing: 0.16em; }
+  .live-chip i { background: var(--sage); box-shadow: 0 0 8px rgba(110, 194, 149, 0.9); }
+
+  .ps-prompt {
+    position: absolute;
+    left: 62%; top: 46%;
+    z-index: 7;
+    width: min(46%, 520px);
+    text-align: center;
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(-50%, -50%);
+    transition: opacity 0.45s var(--ease), filter 0.55s var(--ease), letter-spacing 0.7s var(--ease), transform 0.7s var(--ease);
+  }
+  .ps-prompt.on { opacity: 1; }
+  .ps-prompt.dissolve { opacity: 0; filter: blur(12px); letter-spacing: 0.32em; transform: translate(-50%, -50%) scale(0.9); }
+  .ps-prompt-k {
+    display: inline-block;
+    margin-bottom: 14px;
+    padding: 3px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--sage-line);
+    background: var(--sage-bg);
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.22em;
+    color: var(--sage-bright);
+  }
+  .ps-prompt p {
+    font-size: clamp(17px, 2vw, 24px);
+    line-height: 1.55;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: #fff;
+    text-wrap: balance;
+  }
+  .ps-caret {
+    display: inline-block;
+    width: 2px; height: 1.05em;
+    margin-left: 4px;
+    vertical-align: -0.16em;
+    background: var(--sage-bright);
+    box-shadow: 0 0 10px var(--sage);
+    animation: rec-blink 1s steps(2, jump-none) infinite;
+  }
+
+  .ps-console {
+    position: absolute;
+    left: 4.5%; top: 64%;
+    width: 27%;
+    height: 24%;
+    z-index: 6;
+    pointer-events: none;
+  }
+  .ps-group {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    opacity: 0;
+    transition: opacity 0.35s var(--ease);
+  }
+  .ps-group.on { opacity: 1; }
+  .ps-line {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    opacity: 0;
+    transform: translateX(-10px);
+    transition: opacity 0.35s var(--ease), transform 0.55s var(--ease);
+  }
+  .ps-line.on { opacity: 1; transform: none; }
+  .ps-line b { width: 12px; flex-shrink: 0; font-weight: 400; color: var(--sage-bright); }
+  .ps-line .k { color: var(--ink); }
+  .ps-line .v { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+  .ps-line.dim b, .ps-line.dim .k { color: var(--muted); }
+  .ps-line.warn b { color: #f0b45a; }
+  .ps-line.add b, .ps-line.add .k, .ps-line.add .v { color: var(--sage-bright); }
+  .ps-line.head { margin-top: 2px; }
+  .ps-line.head .k { font-weight: 600; }
+
+  .ps-approve {
+    position: absolute;
+    left: 62%; top: 68.5%;
+    z-index: 8;
+    width: min(312px, 31%);
+    padding: 11px 14px 11px;
+    border-radius: 14px;
+    pointer-events: none;
+    background: linear-gradient(180deg, rgba(26, 27, 33, 0.9), rgba(14, 15, 19, 0.94));
+    border: 1px solid rgba(240, 180, 90, 0.38);
+    box-shadow: 0 30px 60px -24px rgba(0, 0, 0, 0.95), 0 0 44px -10px rgba(240, 180, 90, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.95);
+    transition: opacity 0.4s var(--ease), transform 0.6s var(--ease), border-color 0.4s var(--ease), box-shadow 0.4s var(--ease);
+  }
+  .ps-approve.on { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  .ps-approve.ok { border-color: var(--sage-line); box-shadow: 0 30px 60px -24px rgba(0, 0, 0, 0.95), 0 0 44px -10px rgba(110, 194, 149, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07); }
+  .ps-approve-h { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+  .ps-approve-h b { font-size: 13.5px; font-weight: 600; color: #fff; }
+  .ps-approve-h span { font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.08em; color: #f0b45a; }
+  .ps-approve.ok .ps-approve-h span { color: var(--sage-bright); }
+  .ps-approve p { font-size: 12px; line-height: 1.65; color: var(--muted); }
+  .ps-approve em { font-style: normal; font-family: var(--mono); font-size: 11px; }
+  .ps-approve em.a { color: var(--sage-bright); }
+  .ps-approve em.d { color: #ff8f8f; }
+  .ps-approve-a { display: flex; justify-content: flex-end; gap: 8px; margin-top: 7px; }
+  .ps-btn {
+    padding: 5px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    transition: transform 0.18s var(--ease), box-shadow 0.3s var(--ease), background 0.3s var(--ease);
+  }
+  .ps-btn.ghost { color: var(--muted); }
+  .ps-btn.pri {
+    color: #04130b;
+    font-weight: 600;
+    background: linear-gradient(180deg, #8fd8b0, #5db285);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5);
+  }
+  .ps-approve.press .ps-btn.pri { transform: scale(0.93); box-shadow: 0 0 0 6px rgba(110, 194, 149, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.5); }
 
   .stage-right {
     display: flex;
@@ -2529,6 +2677,7 @@
     .cap-body span { display: none; }
     .cap-body strong { font-size: 11.5px; }
     .cam-zoom { display: none; }
+    .view-switch { display: none; }
     .arch-screen.fallback-active { aspect-ratio: auto; min-height: 330px; }
     .tui-row { grid-template-columns: 16px 68px minmax(0, 1fr); font-size: 11px; }
     .tui-row .tm { display: none; }
@@ -2613,176 +2762,64 @@
 
       <!-- Widescreen Frameless-Glass Hero Stage -->
       <div class="stage-wrap rise" id="stage-wrap">
-        <div class="stage-ambient" id="stage-ambient" aria-hidden="true"><canvas width="64" height="40"></canvas></div>
-        <div class="stage-tilt" id="stage-tilt" data-view="atelier">
-
-        <!-- Atelier: the recording, sliced live into floating exhibit panels -->
-        <div class="atelier" id="atelier" role="img" aria-label="CodePulse 实机录屏艺术构图：对话推理流、实时文件与关键时刻特写">
-          <div class="at-bg" aria-hidden="true">
-            <i class="at-blob a"></i><i class="at-blob b"></i><i class="at-blob c"></i>
-            <div class="at-grid"></div>
-            <svg class="at-rings" viewBox="0 0 600 600" fill="none">
-              <circle cx="300" cy="300" r="150"/>
-              <circle cx="300" cy="300" r="215" class="dash"/>
-              <circle cx="300" cy="300" r="290"/>
-              <circle cx="300" cy="10" r="3" class="dot"/>
-            </svg>
-            <div class="at-beam"></div>
-            <svg class="at-pulse" viewBox="0 0 1120 120" preserveAspectRatio="none">
-              <path d="M0 70 H360 L392 70 L410 22 L436 108 L456 48 L470 70 H1120"/>
-            </svg>
-          </div>
-
-          <div class="at-corner tl" aria-hidden="true">CODEPULSE <b>/</b> LIVE ATELIER</div>
-          <div class="at-corner br" aria-hidden="true">REAL CAPTURE · 60 FPS · 2064×1280</div>
-
-          <div class="at-type" id="at-type">
-            <span class="at-kicker">CHAPTER <em>/ 05</em></span>
-            <span class="at-num" id="at-num">01</span>
-            <strong id="at-title">打开本地工作区</strong>
-            <p id="at-sub">右栏直接审阅 gateway_engine.py：同步串行、没有背压</p>
-          </div>
-
-          <div class="at-layer l-chat" style="--d:8">
-            <figure class="at-card at-chat">
-              <figcaption><b>FIG.A</b> 推理流 · Conversation</figcaption>
-              <div class="at-canvas"><canvas data-crop=".2,.035,.58,.885"></canvas><i class="at-lift" id="at-lift"></i></div>
-            </figure>
-          </div>
-
-          <div class="at-layer l-code" style="--d:18">
-            <figure class="at-card at-code">
-              <figcaption><b>FIG.B</b> 实时文件 · Editor</figcaption>
-              <div class="at-canvas"><canvas data-crop=".6,.035,.995,.70"></canvas></div>
-            </figure>
-          </div>
-
-          <div class="at-layer l-pop" id="at-pop" style="--d:30">
-            <figure class="at-card at-focus">
-              <figcaption><b>FOCUS</b> <span id="at-pop-label">下达任务</span></figcaption>
-              <div class="at-canvas"><canvas id="at-pop-canvas"></canvas></div>
-            </figure>
-          </div>
-
-          <div class="at-chip c1" id="at-chip-a"><i></i><span>本地工作区 · StreamFlow</span></div>
-          <div class="at-chip c2" id="at-chip-b"><i></i><span>DeepSeek-R1 · 默认权限</span></div>
-
-          <div class="screen-progress at-progress" id="at-progress" aria-hidden="true"><i></i></div>
-        </div>
-
-        <div class="museum-bezel">
-          <div class="lit-frame" data-lit>
-            <div class="stage-screen" id="stage-screen">
-              <div class="cam" id="hero-cam">
-                <video id="demo-video" autoplay loop muted playsinline preload="auto" poster="assets/codepulse-agent-engineering-poster.png"
-                       aria-label="CodePulse StreamFlow 异步网关重构与并发验证实机交互视频">
-                  <source src="assets/codepulse-agent-engineering-v4.mp4?v=enc3" type="video/mp4">
-                  <source src="assets/codepulse-agent-engineering-v4.webm?v=enc3" type="video/webm">
-                </video>
-              </div>
-              <div class="cam-spot" aria-hidden="true"></div>
-              <div class="cam-vignette" aria-hidden="true"></div>
-
-              <div class="stage-caption" id="stage-caption" aria-live="polite">
-                <span class="cap-idx" id="cap-idx">01</span>
-                <div class="cap-body">
-                  <strong id="cap-title">打开本地工作区</strong>
-                  <span id="cap-sub">右栏直接审阅 gateway_engine.py：同步串行、没有背压</span>
-                </div>
-              </div>
-
-              <!-- Smart Preview Fallback (auto-hides when real video loads) -->
-              <div class="desk-sim" id="desk-sim" aria-hidden="true">
-                <div class="desk-bar">
-                  <div class="desk-dots"><i></i><i></i><i></i></div>
-                  <span>CodePulse — ~/workspace/streamflow-gateway</span>
-                  <span class="desk-status"><i></i>LOCAL · 3-LAYER GATE</span>
-                </div>
-                <div class="desk-body">
-                  <aside class="desk-left">
-                    <div>
-                      <div class="desk-lbl">Workspace</div>
-                      <ul class="desk-tree">
-                        <li class="active"><span>src/gateway.py</span><span class="tag">M</span></li>
-                        <li><span>src/router.py</span><span class="tag">A</span></li>
-                        <li><span>src/pool.py</span><span class="tag">A</span></li>
-                        <li><span>tests/test_load.py</span></li>
-                        <li><span>CODEPULSE.md</span></li>
-                      </ul>
-                    </div>
-                    <div>
-                      <div class="desk-lbl">Sessions</div>
-                      <ul class="desk-tree">
-                        <li class="active"><span>#04 异步网关重构</span></li>
-                        <li><span>#03 并发压测分析</span></li>
-                      </ul>
-                    </div>
-                  </aside>
-
-                  <div class="desk-mid">
-                    <div class="desk-prompt">
-                      <b>TASK</b>重构 StreamFlow 异步网关，拆分连接池与路由模块，确保并发压测零回归。
-                    </div>
-                    <div class="desk-logs" id="sim-logs"></div>
-                    <div class="desk-gate" id="sim-gate">
-                      <div class="desk-gate-top">
-                        <span class="desk-gate-tag" id="sim-gate-tag">WRITE-APPROVAL · 等待本机授权</span>
-                        <span id="sim-gate-scope">Scope: src/</span>
-                      </div>
-                      <div class="desk-gate-desc" id="sim-gate-desc">edit src/gateway.py (-48 +19) · create src/router.py (+64)</div>
-                      <div class="desk-gate-btns">
-                        <span class="desk-gbtn pri">批准本轮写入</span>
-                        <span class="desk-gbtn">仅本次</span>
-                        <span class="desk-gbtn">拒绝</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <aside class="desk-right">
-                    <div class="desk-diff-head">
-                      <span id="sim-diff-title">Diff · src/gateway.py</span>
-                      <span class="desk-cp" id="sim-cp">/rewind #03</span>
-                    </div>
-                    <div class="desk-diff-lines" id="sim-diff-lines"></div>
-                  </aside>
-                </div>
-              </div>
-
-              <div class="stage-progress" id="stage-progress" role="slider" aria-label="视频播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                <div class="stage-progress-track">
-                  <div class="stage-progress-fill" id="stage-progress-fill"></div>
-                </div>
-              </div>
+        <div class="stage-ambient static" aria-hidden="true"></div>
+        <div class="stage-tilt" id="stage-tilt">
+          <div class="atelier pulse-stage" id="pulse-stage" role="img"
+               aria-label="CodePulse 原理动画：一句话下达任务，只读调查自动放行，写入前经三层权限审批，拆分模块并逐轮快照，回归测试全部通过">
+            <div class="at-bg" aria-hidden="true">
+              <i class="at-blob a"></i><i class="at-blob b"></i><i class="at-blob c"></i>
+              <div class="at-grid"></div>
+              <div class="at-beam"></div>
             </div>
+            <canvas class="ps-canvas" id="ps-canvas" aria-hidden="true"></canvas>
+
+            <div class="at-corner tl" aria-hidden="true">CODEPULSE <b>/</b> MOTION STUDY</div>
+            <div class="at-corner tr" aria-hidden="true">AGENT LOOP · 16S · RENDERED LIVE</div>
+
+            <div class="at-type" id="at-type">
+              <span class="at-kicker">CHAPTER <em>/ 05</em></span>
+              <span class="at-num" id="at-num">01</span>
+              <strong id="at-title">一句话，下达整个工程任务</strong>
+              <p id="at-sub">自然语言就是指令：重构网关、拆分策略、跑通测试</p>
+            </div>
+
+            <div class="ps-console" id="ps-console" aria-hidden="true"></div>
+
+            <div class="ps-prompt" id="ps-prompt" aria-hidden="true">
+              <span class="ps-prompt-k">TASK · 自然语言指令</span>
+              <p><span id="ps-prompt-text"></span><i class="ps-caret"></i></p>
+            </div>
+
+            <div class="ps-approve" id="ps-approve" aria-hidden="true">
+              <div class="ps-approve-h"><b>允许执行 编辑？</b><span>L3 · 权限档位</span></div>
+              <p>修改 gateway_engine.py <em class="a">+28</em> <em class="d">−14</em><br>新建 retry_policy.py <em class="a">+16</em></p>
+              <div class="ps-approve-a"><span class="ps-btn ghost">拒绝</span><span class="ps-btn pri" id="ps-approve-btn">允许本次</span></div>
+            </div>
+
+            <div class="screen-progress at-progress" id="at-progress" aria-hidden="true"><i></i></div>
           </div>
-        </div>
         </div>
 
         <div class="stage-controls">
           <div class="stage-left">
-            <span class="live-chip"><i aria-hidden="true"></i>REAL CAPTURE</span>
-            <span class="stage-title">StreamFlow 多模块工程重构实录</span>
+            <span class="live-chip"><i aria-hidden="true"></i>LIVE RENDER</span>
+            <span class="stage-title">Agent Loop · 一次完整的工程任务</span>
           </div>
           <div class="stage-right">
-            <span class="cam-zoom" id="cam-zoom" aria-hidden="true">×1.00</span>
-            <div class="view-switch" role="group" aria-label="展示方式">
-              <button type="button" data-view="atelier" aria-pressed="true">艺术构图</button>
-              <button type="button" data-view="full" aria-pressed="false">全屏实录</button>
-            </div>
-            <span id="video-time">0:00 / 0:11</span>
+            <span id="video-time">0:00 / 0:16</span>
             <button class="flow-toggle" type="button" id="flow-play-btn" aria-pressed="true">
               <i aria-hidden="true"></i>
-              <span>实时播放中</span>
+              <span>实时渲染中</span>
             </button>
           </div>
         </div>
 
-        <div class="stage-steps" id="stage-steps" aria-label="演示章节跳转">
+        <div class="stage-steps" id="stage-steps" aria-label="动画章节跳转">
           <button class="stage-step is-current" type="button" data-t="0"><b>01<em> · 0:00</em></b><span>下达任务</span></button>
-          <button class="stage-step" type="button" data-t="4.8"><b>02<em> · 0:04</em></b><span>只读调查</span></button>
-          <button class="stage-step" type="button" data-t="6.0"><b>03<em> · 0:06</em></b><span>写前审批</span></button>
-          <button class="stage-step" type="button" data-t="7.3"><b>04<em> · 0:07</em></b><span>拆分模块</span></button>
-          <button class="stage-step" type="button" data-t="8.2"><b>05<em> · 0:08</em></b><span>回归验证</span></button>
+          <button class="stage-step" type="button" data-t="3.2"><b>02<em> · 0:03</em></b><span>只读调查</span></button>
+          <button class="stage-step" type="button" data-t="6.4"><b>03<em> · 0:06</em></b><span>写前审批</span></button>
+          <button class="stage-step" type="button" data-t="9.4"><b>04<em> · 0:09</em></b><span>拆分模块</span></button>
+          <button class="stage-step" type="button" data-t="12.4"><b>05<em> · 0:12</em></b><span>回归验证</span></button>
         </div>
       </div>
     </div>
@@ -2863,55 +2900,11 @@
         <div class="arch-media">
           <div class="lit-frame" data-lit>
             <div class="arch-screen" data-arch-screen>
-              <div class="cam" data-cam="[[0,.5,.5,1],[0.15,.5,.5,1],[0.75,.42,.27,1.6],[1.05,.42,.28,1.6],[1.55,.6,.75,1.6],[4.2,.6,.75,1.6],[4.8,.6,.24,1.55],[5.9,.6,.24,1.55],[6.6,.5,.5,1]]">
-                <video autoplay loop muted playsinline preload="metadata" aria-label="CodePulse 原生写前审批卡片实拍视频">
-                  <source src="assets/spot-approval-v6.mp4?v=enc3" type="video/mp4">
-                  <source src="assets/spot-approval-v6.webm?v=enc3" type="video/webm">
-                </video>
-              </div>
-              <div class="cam-spot" aria-hidden="true"></div>
-              <div class="screen-progress" aria-hidden="true"><i></i></div>
-              <div class="arch-fallback">
-                <div class="gate-layers">
-                  <div class="gate-layer">
-                    <span>LAYER 01</span>
-                    <strong>显式规则层</strong>
-                    <small>PASS · deny &gt; allow</small>
-                  </div>
-                  <div class="gate-layer">
-                    <span>LAYER 02</span>
-                    <strong>任务范围锁定</strong>
-                    <small>LOCKED: src/gateway/</small>
-                  </div>
-                  <div class="gate-layer">
-                    <span>LAYER 03</span>
-                    <strong>权限档位层</strong>
-                    <small id="gate-l3-lbl">AWAIT APPROVAL</small>
-                  </div>
-                </div>
-                <div class="gate-card">
-                  <div class="gate-card-top">
-                    <b>原生写前审批卡片</b>
-                    <span>OS User: local</span>
-                  </div>
-                  <div class="gate-cmd">
-                    <span>edit_file · src/gateway/router.py</span>
-                    <em>+28  -14</em>
-                  </div>
-                  <div class="gate-actions" id="gate-actions">
-                    <button class="gate-btn pri" type="button" data-gate-act="once">批准本次</button>
-                    <button class="gate-btn" type="button" data-gate-act="deny">拒绝</button>
-                  </div>
-                  <div class="gate-res" id="gate-res">
-                    <span id="gate-res-msg"></span>
-                    <button class="gate-reset" type="button" id="gate-reset">重置演示</button>
-                  </div>
-                </div>
-              </div>
+              <canvas class="motion-canvas" data-scene="gate" aria-hidden="true"></canvas>
             </div>
           </div>
           <div class="arch-caption">
-            <span>实机审批卡片：等待授权确认后再执行磁盘写入，全过程因果可溯</span>
+            <span>读取自动放行；写入停在 L3 等你批准；越界写入在 L2 直接阻断</span>
             <span class="tag">默认权限模式</span>
           </div>
         </div>
@@ -2941,34 +2934,12 @@
         <div class="arch-media">
           <div class="lit-frame" data-lit>
             <div class="arch-screen" data-arch-screen>
-              <div class="cam" data-cam="[[0,.5,.5,1],[0.1,.5,.5,1],[0.7,.8,.27,1.5],[1.2,.8,.27,1.5],[1.7,.86,.4,1.85],[3.8,.86,.42,1.85],[4.5,.5,.5,1]]">
-                <video autoplay loop muted playsinline preload="metadata" aria-label="CodePulse 三栏工作台文件浏览与实时 Diff 对比视频">
-                  <source src="assets/spot-workbench-v3.mp4?v=enc3" type="video/mp4">
-                  <source src="assets/spot-workbench-v3.webm?v=enc3" type="video/webm">
-                </video>
-              </div>
-              <div class="cam-spot" aria-hidden="true"></div>
-              <div class="screen-progress" aria-hidden="true"><i></i></div>
-              <div class="arch-fallback">
-                <div class="rw-head">
-                  <span id="rw-file-lbl" style="color:var(--ink);">src/gateway/router.py</span>
-                  <span id="rw-snap-lbl" style="color:var(--sage-bright);">SNAPSHOT T-1 · READY</span>
-                </div>
-                <div class="rw-diff" id="rw-diff"></div>
-                <div class="rw-foot">
-                  <div class="rw-pills" role="group" aria-label="检查点时间轴">
-                    <button class="rw-pill" type="button" data-rw="0">T-2 基线</button>
-                    <button class="rw-pill active" type="button" data-rw="1">T-1 拆分路由</button>
-                    <button class="rw-pill" type="button" data-rw="2">T0 并发限流</button>
-                  </div>
-                  <button class="quiet-btn" type="button" id="rw-apply">执行 /rewind</button>
-                </div>
-              </div>
+              <canvas class="motion-canvas" data-scene="rewind" aria-hidden="true"></canvas>
             </div>
           </div>
           <div class="arch-caption">
-            <span>右侧三栏面板：本会话多文件变更 Diff 与工作区树无缝切换</span>
-            <span class="tag">Ctrl+B 切换面板</span>
+            <span>每轮写入前自动快照；/rewind 让文件与对话一起回到任意检查点</span>
+            <span class="tag">FileHistory</span>
           </div>
         </div>
       </div>
@@ -2995,80 +2966,14 @@
         </div>
 
         <div class="arch-media">
-          <div class="dual-bar">
-            <div class="seg-switch" role="tablist" aria-label="双端视图切换">
-              <button class="active" type="button" role="tab" aria-selected="true" data-dual="desktop">桌面端主题过渡</button>
-              <button type="button" role="tab" aria-selected="false" data-dual="tui">Textual 终端 TUI</button>
-            </div>
-          </div>
 
           <div class="lit-frame" data-lit>
             <div class="arch-screen" data-arch-screen>
-              <div class="cam" data-cam="[[0,.5,.5,1],[0.2,.5,.5,1],[0.9,.8,.36,1.5],[2.3,.8,.38,1.5],[2.9,.5,.5,1],[4.0,.5,.5,1],[4.6,.38,.3,1.45],[5.6,.38,.3,1.45],[6.1,.5,.5,1]]">
-                <video id="dual-desktop-vid" autoplay loop muted playsinline preload="metadata" aria-label="CodePulse 桌面端深色与浅色主题圆形扩散过渡实拍视频">
-                  <source src="assets/spot-dual-v3.mp4?v=enc3" type="video/mp4">
-                  <source src="assets/spot-dual-v3.webm?v=enc3" type="video/webm">
-                </video>
-              </div>
-              <div class="cam-spot" aria-hidden="true"></div>
-              <div class="screen-progress" aria-hidden="true"><i></i></div>
-              <div class="arch-fallback">
-                <div class="reveal-sim" id="reveal-sim">
-                  <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:11px;">
-                    <span>PySide6 Desktop · Glassmorphic Theme</span>
-                    <button class="quiet-btn" type="button" id="reveal-toggle">模拟深浅扩散过渡</button>
-                  </div>
-                  <div style="font-size:13px;line-height:1.7;" class="reveal-muted">
-                    桌面端支持深色 / 浅色毛玻璃主题圆形扩散无缝切换，内置 Playwright 浏览器、APScheduler Cron 定时调度与 ComfyUI 本地多模态管线。
-                  </div>
-                  <div style="font-family:var(--mono);font-size:10.5px;display:flex;justify-content:space-between;" class="reveal-muted">
-                    <span>CODEPULSE.md 分层记忆</span>
-                    <span>Session Isolated</span>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Authentic Textual Terminal TUI -->
-              <div class="tui-overlay hidden" id="dual-tui-box">
-                <div class="tui-head">
-                  <span><b>codepulse</b> · Textual Terminal Workbench</span>
-                  <span class="tui-mode">acceptEdits · Shift+Tab</span>
-                </div>
-                <div class="tui-list">
-                  <div class="tui-row">
-                    <span class="ok">✓</span>
-                    <span class="nm">repo_map</span>
-                    <span class="pt">src/codepulse/permission/ — 索引 24 个符号</span>
-                    <span class="tm">0.4s</span>
-                  </div>
-                  <div class="tui-row">
-                    <span class="ok">✓</span>
-                    <span class="nm">read</span>
-                    <span class="pt">src/permission_gate.py</span>
-                    <span class="tm">0.2s</span>
-                  </div>
-                  <div class="tui-row">
-                    <span class="spin" aria-hidden="true"></span>
-                    <span class="nm">edit</span>
-                    <span class="pt">src/permission_gate.py (+4 -2)</span>
-                    <span class="tm" id="tui-dur">1.1s</span>
-                  </div>
-                  <div class="tui-row">
-                    <span class="ok">✓</span>
-                    <span class="nm">pytest</span>
-                    <span class="pt">tests/test_gate.py — 12 passed</span>
-                    <span class="tm">1.9s</span>
-                  </div>
-                </div>
-                <div class="tui-foot">
-                  <span>Ctrl+P 粘贴截图 · /rewind 回退 · /doctor 诊断<i class="tui-cursor" aria-hidden="true"></i></span>
-                  <span>Session isolated</span>
-                </div>
-              </div>
+              <canvas class="motion-canvas" data-scene="dual" aria-hidden="true"></canvas>
             </div>
           </div>
           <div class="arch-caption" id="dual-caption">
-            <span>桌面端支持深色 / 浅色毛玻璃主题圆形扩散无缝切换，即改即存</span>
+            <span>桌面端与终端共用同一核心；扩展以 MCP / Skill / Hook 环绕接入</span>
             <span class="tag">PySide6 &amp; Textual</span>
           </div>
         </div>
@@ -3581,454 +3486,6 @@
     });
   });
 
-  /* ---------------- Act 1: Hero Stage Video + Smart Fallback ---------------- */
-  const stageScreen = document.getElementById('stage-screen');
-  const video = document.getElementById('demo-video');
-  const playBtn = document.getElementById('flow-play-btn');
-  const progressBar = document.getElementById('stage-progress');
-  const progressFill = document.getElementById('stage-progress-fill');
-  const timeEl = document.getElementById('video-time');
-  const stepBtns = [...document.querySelectorAll('#stage-steps .stage-step')];
-  const stepTimes = stepBtns.map(b => parseFloat(b.dataset.t || '0'));
-
-  const simLogs = document.getElementById('sim-logs');
-  const simGate = document.getElementById('sim-gate');
-  const simGateTag = document.getElementById('sim-gate-tag');
-  const simGateScope = document.getElementById('sim-gate-scope');
-  const simGateDesc = document.getElementById('sim-gate-desc');
-  const simDiffTitle = document.getElementById('sim-diff-title');
-  const simCp = document.getElementById('sim-cp');
-  const simDiffLines = document.getElementById('sim-diff-lines');
-
-  const SIM_CHAPTERS = [
-    {
-      await: false,
-      logs: [
-        { ok: true, fn: 'repo_map', txt: 'src/ — 索引 18 个异步符号与依赖图', tm: '0.3s' },
-        { ok: true, fn: 'read', txt: 'src/gateway.py (lines 1-142)', tm: '0.1s' }
-      ],
-      tag: 'READ-ONLY · 规则层自动放行', scope: 'Scope: src/',
-      desc: '只读检索阶段：定位连接池阻塞与路由耦合点',
-      diffTitle: 'Symbol Map · src/gateway.py', cp: '/rewind #01',
-      diff: [
-        '<div class="ctx">class StreamGateway:</div>',
-        '<div class="ctx">  async def dispatch(self, req):</div>',
-        '<div class="ctx">    # 路由匹配与连接池强耦合</div>',
-        '<div class="ctx">    conn = await self._acquire()</div>'
-      ]
-    },
-    {
-      await: false,
-      logs: [
-        { ok: true, fn: 'repo_map', txt: 'src/ — 索引 18 个异步符号与依赖图', tm: '0.3s' },
-        { ok: true, fn: 'pytest', txt: 'tests/test_load.py --benchmark', tm: '1.8s' }
-      ],
-      tag: 'BASELINE · 基线压测已记录', scope: 'Scope: tests/',
-      desc: 'p99=142ms · throughput=1,840 req/s · 0 errors',
-      diffTitle: 'Benchmark · Baseline', cp: '/rewind #02',
-      diff: [
-        '<div class="ctx">tests/test_load.py::test_concurrency</div>',
-        '<div class="add">+ workers=64  p50=38ms  p99=142ms</div>',
-        '<div class="ctx">  memory_peak: 84.2 MB</div>',
-        '<div class="ctx">  checkpoint #02 saved</div>'
-      ]
-    },
-    {
-      await: true,
-      logs: [
-        { ok: true, fn: 'pytest', txt: '基线压测完成 (p99=142ms)', tm: '1.8s' },
-        { ok: false, fn: 'edit', txt: '请求写入 src/gateway.py 与 src/router.py', tm: 'pending' }
-      ],
-      tag: 'WRITE-APPROVAL · 等待本机授权', scope: 'Scope: src/',
-      desc: 'edit src/gateway.py (-48 +19) · create src/router.py (+64)',
-      diffTitle: 'Pending Diff · src/gateway.py', cp: '/rewind #03',
-      diff: [
-        '<div class="del">- conn = await self._acquire_inline()</div>',
-        '<div class="del">- route = self._match_table(req.path)</div>',
-        '<div class="add">+ route = self.router.resolve(req.path)</div>',
-        '<div class="add">+ async with self.pool.lease() as conn:</div>'
-      ]
-    },
-    {
-      await: false,
-      logs: [
-        { ok: true, fn: 'snapshot', txt: 'FileHistory 检查点 #03 已建立', tm: '0.1s' },
-        { ok: true, fn: 'edit', txt: '拆分 src/router.py 与 src/pool.py', tm: '0.6s' }
-      ],
-      tag: 'EXECUTING · 已获本轮写入授权', scope: 'Scope: src/',
-      desc: '已写入 3 个文件，随时可通过 /rewind 还原至检查点 #03',
-      diffTitle: 'Live Diff · src/router.py', cp: '/rewind #03',
-      diff: [
-        '<div class="add">+ class AsyncRouter:</div>',
-        '<div class="add">+   def resolve(self, path: str):</div>',
-        '<div class="add">+     return self._trie.match(path)</div>',
-        '<div class="ctx">  # 0 lint warnings</div>'
-      ]
-    },
-    {
-      await: false,
-      logs: [
-        { ok: true, fn: 'edit', txt: '拆分 src/router.py 与 src/pool.py', tm: '0.6s' },
-        { ok: true, fn: 'pytest', txt: 'tests/test_load.py — 24 passed (p99=61ms)', tm: '1.4s' }
-      ],
-      tag: 'VERIFIED · 回归验证全部通过', scope: 'Checkpoint #04',
-      desc: 'p99 延迟下降 57% (142ms → 61ms)，全部并发测试通过',
-      diffTitle: 'Regression · Passed', cp: '/rewind #04',
-      diff: [
-        '<div class="add">+ 24 passed in 1.42s</div>',
-        '<div class="add">+ p99: 142ms -> 61ms (-57.0%)</div>',
-        '<div class="ctx">  git diff --stat: 3 files changed</div>',
-        '<div class="ctx">  ready for review</div>'
-      ]
-    }
-  ];
-
-  const fmtTime = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
-
-  /* Keynote-style lower-third captions, keyed to the real recording */
-  const CAPTIONS = [
-    { t: 0,   i: '01', title: '打开本地工作区',         sub: '右栏直接审阅 gateway_engine.py：同步串行、没有背压' },
-    { t: 1.4, i: '01', title: '用一句话下达重构任务',     sub: '有界异步背压 · 拆分重试策略 · 跑通 test_gateway.py' },
-    { t: 4.8, i: '02', title: '只读调查，自动放行',       sub: 'repo_map 索引符号 → 读取源码 → 运行基线测试' },
-    { t: 6.0, i: '03', title: '写入之前，必须由你批准',   sub: '原生审批卡片列明改动范围与理由，拒绝即零写入' },
-    { t: 7.3, i: '04', title: '获准后拆分模块',           sub: '新建 retry_policy.py、改写网关，每一步都先建检查点' },
-    { t: 8.2, i: '05', title: '回归验证全部通过',           sub: 'asyncio.Queue 有界背压 + Semaphore 并发上限' },
-    { t: 9.4, i: '05', title: '逐文件复核每一处变更',       sub: '切到 retry_policy.py：指数退避 + 有界抖动，可随时 /rewind' }
-  ];
-  const capEl = document.getElementById('stage-caption');
-  const capIdx = document.getElementById('cap-idx');
-  const capTitle = document.getElementById('cap-title');
-  const capSub = document.getElementById('cap-sub');
-  const atType = document.getElementById('at-type');
-  const atNum = document.getElementById('at-num');
-  const atTitle = document.getElementById('at-title');
-  const atSub = document.getElementById('at-sub');
-  let capCur = 0;
-  let capTimer = null;
-  const setCaption = (i) => {
-    if (i === capCur || !capEl) return;
-    capCur = i;
-    const c = CAPTIONS[i];
-    clearTimeout(capTimer);
-    capEl.classList.add('swap');
-    capTimer = setTimeout(() => {
-      capIdx.textContent = c.i;
-      capTitle.textContent = c.title;
-      capSub.textContent = c.sub;
-      requestAnimationFrame(() => capEl.classList.remove('swap'));
-      if (atType) {
-        atNum.textContent = c.i;
-        atTitle.textContent = c.title;
-        atSub.textContent = c.sub;
-        requestAnimationFrame(() => atType.classList.remove('swap'));
-      }
-    }, reduce ? 0 : 190);
-    atType?.classList.add('swap');
-  };
-  const DEMO_DUR = 11.0;
-  let fbActive = false;
-  let fbTime = 0;
-  let fbPlaying = !reduce;
-  let fbLastTs = 0;
-  let fbIdx = -1;
-
-  const setPlayUI = (playing) => {
-    if (!playBtn) return;
-    playBtn.classList.toggle('paused', !playing);
-    playBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
-    playBtn.querySelector('span').textContent = playing ? '实时播放中' : '已暂停';
-  };
-
-  const renderSim = (idx) => {
-    if (idx === fbIdx) return;
-    fbIdx = idx;
-    const ch = SIM_CHAPTERS[idx] || SIM_CHAPTERS[0];
-    if (simLogs) {
-      simLogs.innerHTML = ch.logs.map(l =>
-        `<div class="desk-log"><span class="${l.ok ? 'ok' : ''}">${l.ok ? '✓' : '○'}</span><span class="fn">${l.fn}</span><span>${l.txt}</span><span class="tm">${l.tm}</span></div>`
-      ).join('');
-    }
-    if (simGate) simGate.classList.toggle('is-await', ch.await);
-    if (simGateTag) simGateTag.textContent = ch.tag;
-    if (simGateScope) simGateScope.textContent = ch.scope;
-    if (simGateDesc) simGateDesc.textContent = ch.desc;
-    if (simDiffTitle) simDiffTitle.textContent = ch.diffTitle;
-    if (simCp) simCp.textContent = ch.cp;
-    if (simDiffLines) simDiffLines.innerHTML = ch.diff.join('');
-    stepBtns.forEach((b, i) => b.classList.toggle('is-current', i === idx));
-  };
-
-  const syncTimeline = (t, dur) => {
-    const ratio = Math.min(1, Math.max(0, t / dur));
-    if (progressFill) progressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
-    if (progressBar) progressBar.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
-    if (timeEl) timeEl.textContent = `${fmtTime(t)} / ${fmtTime(dur)}`;
-    let idx = 0;
-    for (let i = 0; i < stepTimes.length; i++) if (t + 0.08 >= stepTimes[i]) idx = i;
-    if (fbActive) renderSim(idx);
-    else stepBtns.forEach((b, i) => b.classList.toggle('is-current', i === idx));
-    stepBtns.forEach((b, i) => {
-      const s = stepTimes[i], e = i + 1 < stepTimes.length ? stepTimes[i + 1] : dur;
-      const seg = Math.min(1, Math.max(0, (t - s) / Math.max(0.01, e - s)));
-      b.style.setProperty('--seg', seg.toFixed(4));
-      b.classList.toggle('is-done', i < idx);
-    });
-    let ci = 0;
-    for (let i = 0; i < CAPTIONS.length; i++) if (t + 0.05 >= CAPTIONS[i].t) ci = i;
-    setCaption(ci);
-    if (typeof atelierSync === 'function') atelierSync(t, dur, idx);
-  };
-
-  const fbTick = (ts) => {
-    if (!fbActive) return;
-    if (fbPlaying) {
-      if (fbLastTs) fbTime = (fbTime + (ts - fbLastTs) / 1000) % DEMO_DUR;
-      fbLastTs = ts;
-      syncTimeline(fbTime, DEMO_DUR);
-      requestAnimationFrame(fbTick);
-    } else {
-      fbLastTs = 0;
-    }
-  };
-
-  const enableHeroFallback = () => {
-    if (fbActive) return;
-    fbActive = true;
-    stageScreen.classList.add('fallback-active');
-    if (typeof setView === 'function') setView('full');
-    syncTimeline(fbTime, DEMO_DUR);
-    setPlayUI(fbPlaying);
-    if (fbPlaying) requestAnimationFrame(fbTick);
-  };
-
-  if (video) {
-    let errCount = 0;
-    const sources = video.querySelectorAll('source');
-    sources.forEach(s => s.addEventListener('error', () => { if (++errCount >= sources.length) enableHeroFallback(); }));
-    video.addEventListener('error', enableHeroFallback);
-    video.addEventListener('loadeddata', () => {
-      fbActive = false;
-      stageScreen.classList.remove('fallback-active');
-    });
-    setTimeout(() => { if (video.readyState === 0 && video.networkState === 3) enableHeroFallback(); }, 750);
-
-    let vidRaf = null;
-    const pumpVid = () => {
-      if (fbActive || video.paused) { vidRaf = null; return; }
-      const d = (video.duration && isFinite(video.duration)) ? video.duration : DEMO_DUR;
-      syncTimeline(video.currentTime || 0, d);
-      vidRaf = requestAnimationFrame(pumpVid);
-    };
-    video.addEventListener('timeupdate', () => {
-      if (fbActive) return;
-      const d = (video.duration && isFinite(video.duration)) ? video.duration : DEMO_DUR;
-      syncTimeline(video.currentTime || 0, d);
-    });
-    video.addEventListener('play', () => { setPlayUI(true); if (!reduce && !vidRaf) vidRaf = requestAnimationFrame(pumpVid); });
-    video.addEventListener('pause', () => setPlayUI(false));
-    video.addEventListener('click', () => playBtn && playBtn.click());
-    if (!reduce) { video.muted = true; video.play().catch(() => {}); } else setPlayUI(false);
-  }
-
-  document.getElementById('desk-sim')?.addEventListener('click', () => playBtn && playBtn.click());
-
-  stepBtns.forEach((b) => {
-    b.addEventListener('click', () => {
-      const target = parseFloat(b.dataset.t || '0');
-      if (fbActive) {
-        fbTime = target;
-        syncTimeline(fbTime, DEMO_DUR);
-      } else if (video) {
-        video.currentTime = target;
-      }
-    });
-  });
-
-  if (progressBar) {
-    progressBar.addEventListener('click', (e) => {
-      const r = progressBar.getBoundingClientRect();
-      const ratio = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-      if (fbActive) {
-        fbTime = ratio * DEMO_DUR;
-        syncTimeline(fbTime, DEMO_DUR);
-      } else if (video) {
-        const d = (video.duration && isFinite(video.duration)) ? video.duration : DEMO_DUR;
-        video.currentTime = ratio * d;
-      }
-    });
-  }
-
-  playBtn?.addEventListener('click', () => {
-    if (fbActive) {
-      fbPlaying = !fbPlaying;
-      setPlayUI(fbPlaying);
-      if (fbPlaying) { fbLastTs = 0; requestAnimationFrame(fbTick); }
-    } else if (video) {
-      if (video.paused) { video.muted = true; video.play().catch(() => {}); }
-      else video.pause();
-    }
-  });
-
-  /* ---------------- Atelier: live-sliced exhibit composition ---------------- */
-  const stageTiltEl = document.getElementById('stage-tilt');
-  const atelier = document.getElementById('atelier');
-  const atPop = document.getElementById('at-pop');
-  const atPopCanvas = document.getElementById('at-pop-canvas');
-  const atPopLabel = document.getElementById('at-pop-label');
-  const atLift = document.getElementById('at-lift');
-  const atProgress = document.getElementById('at-progress');
-  const atChipA = document.getElementById('at-chip-a');
-  const atChipB = document.getElementById('at-chip-b');
-  const viewBtns = [...document.querySelectorAll('.view-switch [data-view]')];
-
-  /* crop = [x0, y0, x1, y1] in normalised frame coordinates */
-  const CHAT_CROP = [.2, .035, .58, .885];
-  const POPS = [
-    { t0: 1.5,  t1: 4.65,  label: '下达任务 · 输入框特写', crop: [.2, .505, .58, .665] },
-    { t0: 5.0,  t1: 5.95,  label: '只读调查 · 工具时间线', crop: [.2, .27, .52, .47] },
-    { t0: 6.0,  t1: 7.28,  label: '写前审批 · 原生确认卡片', crop: [.2, .665, .58, .86] },
-    { t0: 7.45, t1: 8.25,  label: '获准执行 · 编辑进行中', crop: [.2, .31, .52, .52] },
-    { t0: 9.4,  t1: 10.85, label: '交付摘要 · 测试全部通过', crop: [.2, .24, .59, .44] }
-  ];
-  const CHIPS = [
-    [['', '本地工作区 · StreamFlow'], ['', 'DeepSeek-R1 · 默认权限']],
-    [['', '✓ repo_map · 索引符号'], ['', '✓ unittest · 基线记录']],
-    [['warn', '等待你的授权'], ['warn', 'WRITE · gateway_engine.py']],
-    [['', '✎ retry_policy.py · 新建'], ['', 'Checkpoint #03 已建立']],
-    [['', '✓ 并发与重试用例全部通过'], ['', '/rewind 随时可回退']]
-  ];
-
-  let view = (window.innerWidth < 760) ? 'full' : 'atelier';
-  const setView = (v) => {
-    view = v;
-    if (stageTiltEl) stageTiltEl.dataset.view = v;
-    viewBtns.forEach((b) => b.setAttribute('aria-pressed', b.dataset.view === v ? 'true' : 'false'));
-    atDirty = true;
-  };
-  viewBtns.forEach((b) => b.addEventListener('click', () => { if (!fbActive || b.dataset.view === 'full') setView(b.dataset.view); }));
-
-  const slices = [];
-  let atDirty = true;
-  const fitSlice = (s) => {
-    const box = s.c.parentElement;
-    const [x0, y0, x1, y1] = s.crop;
-    const vw = video?.videoWidth || 2064, vh = video?.videoHeight || 1280;
-    box.style.aspectRatio = `${((x1 - x0) * vw).toFixed(1)} / ${((y1 - y0) * vh).toFixed(1)}`;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.round(Math.min(box.clientWidth * dpr, (x1 - x0) * vw));
-    const h = Math.round(w * ((y1 - y0) * vh) / ((x1 - x0) * vw));
-    if (w > 0 && (s.c.width !== w || s.c.height !== h)) { s.c.width = w; s.c.height = h; }
-  };
-  const drawSlice = (s) => {
-    if (!video || !s.crop || video.readyState < 2 || !video.videoWidth) return;
-    const [x0, y0, x1, y1] = s.crop;
-    const vw = video.videoWidth, vh = video.videoHeight;
-    try {
-      s.ctx.drawImage(video, x0 * vw, y0 * vh, (x1 - x0) * vw, (y1 - y0) * vh, 0, 0, s.c.width, s.c.height);
-    } catch { /* not decodable yet */ }
-  };
-  if (atelier) {
-    atelier.querySelectorAll('canvas[data-crop]').forEach((c) => {
-      slices.push({ c, ctx: c.getContext('2d', { alpha: false }), crop: c.dataset.crop.split(',').map(Number) });
-    });
-  }
-  const popSlice = atPopCanvas ? { c: atPopCanvas, ctx: atPopCanvas.getContext('2d', { alpha: false }), crop: POPS[0].crop } : null;
-  const refit = () => { slices.forEach(fitSlice); if (popSlice) fitSlice(popSlice); atDirty = true; };
-  refit();
-  window.addEventListener('resize', refit);
-  video?.addEventListener('loadedmetadata', refit);
-  if (document.fonts) document.fonts.ready.then(refit);
-
-  let popCur = -1;
-  let popTimer = null;
-  const placeLift = (crop) => {
-    if (!atLift) return;
-    const [cx0, cy0, cx1, cy1] = CHAT_CROP;
-    const [x0, y0, x1, y1] = crop;
-    atLift.style.left = ((x0 - cx0) / (cx1 - cx0) * 100).toFixed(2) + '%';
-    atLift.style.top = ((y0 - cy0) / (cy1 - cy0) * 100).toFixed(2) + '%';
-    atLift.style.width = ((x1 - x0) / (cx1 - cx0) * 100).toFixed(2) + '%';
-    atLift.style.height = ((y1 - y0) / (cy1 - cy0) * 100).toFixed(2) + '%';
-  };
-  const setPop = (i) => {
-    if (i === popCur || !atPop || !popSlice) return;
-    popCur = i;
-    clearTimeout(popTimer);
-    atPop.classList.remove('show');
-    atLift?.classList.remove('show');
-    if (i < 0) return;
-    popTimer = setTimeout(() => {
-      const p = POPS[i];
-      popSlice.crop = p.crop;
-      atPopLabel.textContent = p.label;
-      fitSlice(popSlice);
-      drawSlice(popSlice);
-      placeLift(p.crop);
-      atPop.classList.add('show');
-      atLift?.classList.add('show');
-    }, reduce ? 0 : 280);
-  };
-
-  let chipCur = -1;
-  let chipTimer = null;
-  const setChips = (i) => {
-    if (i === chipCur || !atChipA) return;
-    chipCur = i;
-    const set = CHIPS[i] || CHIPS[0];
-    [atChipA, atChipB].forEach((el) => el.classList.add('swap'));
-    clearTimeout(chipTimer);
-    chipTimer = setTimeout(() => {
-      [atChipA, atChipB].forEach((el, k) => {
-        el.classList.toggle('warn', set[k][0] === 'warn');
-        el.querySelector('span').textContent = set[k][1];
-        el.classList.remove('swap');
-      });
-    }, reduce ? 0 : 220);
-  };
-
-  var atelierSync = (t, dur, chapterIdx) => {
-    if (atProgress) atProgress.style.setProperty('--p', Math.min(1, t / dur).toFixed(4));
-    let pi = -1;
-    for (let i = 0; i < POPS.length; i++) if (t >= POPS[i].t0 && t < POPS[i].t1) pi = i;
-    setPop(pi);
-    setChips(chapterIdx);
-  };
-
-  /* Paint loop — only while the atelier is on screen and the frame changed */
-  let atVisible = true;
-  if (atelier && 'IntersectionObserver' in window) {
-    new IntersectionObserver((es) => { atVisible = es[0].isIntersecting; }, { threshold: 0 }).observe(atelier);
-  }
-  let atLastT = -1;
-  const atLoop = () => {
-    if (view === 'atelier' && atVisible && video && video.readyState >= 2) {
-      const t = video.currentTime;
-      if (t !== atLastT || atDirty) {
-        atLastT = t;
-        atDirty = false;
-        slices.forEach(drawSlice);
-        if (popCur >= 0) drawSlice(popSlice);
-      }
-    }
-    requestAnimationFrame(atLoop);
-  };
-  if (atelier) requestAnimationFrame(atLoop);
-
-  /* Pointer parallax across depth layers */
-  if (atelier && finePointer && !reduce) {
-    atelier.addEventListener('pointermove', (e) => {
-      const r = atelier.getBoundingClientRect();
-      atelier.style.setProperty('--px', (((e.clientX - r.left) / r.width) * 2 - 1).toFixed(3));
-      atelier.style.setProperty('--py', (((e.clientY - r.top) / r.height) * 2 - 1).toFixed(3));
-    });
-    atelier.addEventListener('pointerleave', () => {
-      atelier.style.setProperty('--px', '0');
-      atelier.style.setProperty('--py', '0');
-    });
-  }
-  atelier?.addEventListener('click', () => playBtn && playBtn.click());
-  setView(view);
-
   /* ---------------- Act 3: 3-in-1 Architecture Theater ---------------- */
   const archTabsWrap = document.getElementById('arch-tabs');
   const archTabs = [...document.querySelectorAll('[data-arch-tab]')];
@@ -4075,167 +3532,6 @@
   };
   window.addEventListener('hashchange', syncArchHash);
   syncArchHash();
-
-  /* Video fallback detection for the 3 theater screens */
-  document.querySelectorAll('[data-arch-screen]').forEach((scr) => {
-    const v = scr.querySelector('video');
-    if (!v) return;
-    let errs = 0;
-    const srcs = v.querySelectorAll('source');
-    const triggerFb = () => scr.classList.add('fallback-active');
-    srcs.forEach(s => s.addEventListener('error', () => { if (++errs >= srcs.length) triggerFb(); }));
-    v.addEventListener('error', triggerFb);
-    v.addEventListener('loadeddata', () => scr.classList.remove('fallback-active'));
-    setTimeout(() => { if (v.readyState === 0 && v.networkState === 3) triggerFb(); }, 750);
-  });
-
-  /* ---------------- Director Camera Rig ----------------
-     Recordings are captured at ~2K, but shown at ~1K. Instead of showing a tiny
-     full desktop, a virtual camera glides to wherever the action is, using the
-     spare resolution so text stays crisp. Keyframes: [time, focusX, focusY, zoom]. */
-  const HERO_CAM = [
-    [0, .5, .5, 1], [0.35, .5, .5, 1],
-    [1.1, .79, .3, 1.45], [1.4, .79, .3, 1.45],      // 源码：同步串行实现
-    [2.0, .39, .56, 1.9], [4.45, .39, .56, 1.9],     // 输入框：逐字下达任务
-    [5.1, .36, .26, 1.75], [5.85, .36, .3, 1.75],    // 工具时间线：只读调查
-    [6.35, .39, .76, 1.9], [7.15, .39, .76, 1.9],    // 写前审批卡片
-    [7.65, .35, .38, 1.65], [8.2, .35, .4, 1.65],    // 编辑执行
-    [8.6, .36, .47, 1.55], [9.15, .36, .42, 1.55],   // 完成摘要
-    [9.55, .75, .25, 1.6], [9.95, .75, .25, 1.6],    // 文件树
-    [10.3, .8, .32, 1.45], [10.55, .8, .32, 1.45],   // retry_policy.py
-    [11.0, .5, .5, 1]
-  ];
-  const easeCam = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
-  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-  const sampleCam = (keys, t) => {
-    if (t <= keys[0][0]) return keys[0];
-    for (let i = 0; i < keys.length - 1; i++) {
-      const a = keys[i], b = keys[i + 1];
-      if (t < b[0]) {
-        const u = easeCam((t - a[0]) / Math.max(0.001, b[0] - a[0]));
-        return [t, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, a[3] + (b[3] - a[3]) * u];
-      }
-    }
-    return keys[keys.length - 1];
-  };
-
-  const camToggle = document.getElementById('cam-toggle');
-  const camZoomEl = document.getElementById('cam-zoom');
-  let camOn = !reduce;
-  const IDLE = [0, .5, .5, 1];
-  const rigs = [];
-  const addRig = (camEl, keys) => {
-    const screen = camEl.parentElement;
-    const rig = {
-      el: camEl, screen, keys,
-      video: camEl.querySelector('video'),
-      prog: screen.querySelector('.screen-progress'),
-      s: { x: .5, y: .5, z: 1 },
-      visible: false, last: ''
-    };
-    rigs.push(rig);
-    return rig;
-  };
-  const heroCamEl = document.getElementById('hero-cam');
-  const heroRig = heroCamEl ? addRig(heroCamEl, HERO_CAM) : null;
-  document.querySelectorAll('.cam[data-cam]').forEach((el) => {
-    try { addRig(el, JSON.parse(el.dataset.cam.replace(/([\[,])\s*\./g, '$10.'))); } catch {}
-  });
-
-  if ('IntersectionObserver' in window) {
-    const camIo = new IntersectionObserver((entries) => {
-      entries.forEach((e) => {
-        const r = rigs.find((x) => x.screen === e.target);
-        if (r) r.visible = e.isIntersecting;
-      });
-    }, { threshold: 0 });
-    rigs.forEach((r) => camIo.observe(r.screen));
-  } else {
-    rigs.forEach((r) => { r.visible = true; });
-  }
-
-  const applyRig = (r, k) => {
-    const v = r.video;
-    const t = v ? (v.currentTime || 0) : 0;
-    const fb = r.screen.classList.contains('fallback-active');
-    const target = camOn && !fb ? sampleCam(r.keys, t) : IDLE;
-    const s = r.s;
-    s.x += (target[1] - s.x) * k;
-    s.y += (target[2] - s.y) * k;
-    s.z += (target[3] - s.z) * k;
-    const tx = clamp(0.5 - s.x * s.z, 1 - s.z, 0);
-    const ty = clamp(0.5 - s.y * s.z, 1 - s.z, 0);
-    const key = `${tx.toFixed(4)}|${ty.toFixed(4)}|${s.z.toFixed(4)}`;
-    if (key !== r.last) {
-      r.last = key;
-      const st = r.screen.style;
-      st.setProperty('--cam-tx', (tx * 100).toFixed(3) + '%');
-      st.setProperty('--cam-ty', (ty * 100).toFixed(3) + '%');
-      st.setProperty('--cam-z', s.z.toFixed(4));
-      st.setProperty('--sx', ((tx + s.x * s.z) * 100).toFixed(2) + '%');
-      st.setProperty('--sy', ((ty + s.y * s.z) * 100).toFixed(2) + '%');
-      st.setProperty('--spot', clamp((s.z - 1.05) / 0.75, 0, 1).toFixed(3));
-      if (r === heroRig && camZoomEl) camZoomEl.textContent = '×' + s.z.toFixed(2);
-    }
-    if (r.prog && v && v.duration && isFinite(v.duration)) {
-      r.prog.style.setProperty('--p', (t / v.duration).toFixed(4));
-    }
-  };
-
-  let camLast = 0;
-  const camLoop = (now) => {
-    const dt = camLast ? Math.min(0.1, (now - camLast) / 1000) : 0.016;
-    camLast = now;
-    const k = 1 - Math.exp(-dt * 6.5);
-    for (const r of rigs) if (r.visible && !(r === heroRig && view !== 'full')) applyRig(r, k);
-    requestAnimationFrame(camLoop);
-  };
-  if (rigs.length) requestAnimationFrame(camLoop);
-
-  const setCamUI = () => {
-    if (!camToggle) return;
-    camToggle.setAttribute('aria-pressed', camOn ? 'true' : 'false');
-    camToggle.querySelector('span').textContent = camOn ? '导演运镜' : '原始全景';
-  };
-  setCamUI();
-  camToggle?.addEventListener('click', () => { camOn = !camOn; setCamUI(); });
-
-  /* ---------------- Ambilight: sample the hero video into a blurred halo ---------------- */
-  const ambient = document.getElementById('stage-ambient');
-  const ambCanvas = ambient?.querySelector('canvas');
-  const ambCtx = ambCanvas?.getContext('2d', { alpha: false });
-  if (ambCtx && video && !reduce) {
-    let ambLast = 0;
-    const ambTick = (now) => {
-      if (heroRig?.visible && !fbActive && video.readyState >= 2 && now - ambLast > 110) {
-        ambLast = now;
-        try {
-          ambCtx.drawImage(video, 0, 0, ambCanvas.width, ambCanvas.height);
-          ambient.classList.add('on');
-        } catch { /* cross-origin or not ready */ }
-      }
-      requestAnimationFrame(ambTick);
-    };
-    requestAnimationFrame(ambTick);
-  }
-
-  /* ---------------- Scroll-driven 3D landing of the hero screen ---------------- */
-  const stageTilt = document.getElementById('stage-tilt');
-  if (stageTilt && !reduce) {
-    let tiltTick = false;
-    const syncTilt = () => {
-      tiltTick = false;
-      const vh = window.innerHeight;
-      const r = stageTilt.getBoundingClientRect();
-      const p = clamp((vh - r.top) / (vh * 0.8), 0, 1);
-      const e = 1 - Math.pow(1 - p, 2.2);
-      stageTilt.style.setProperty('--tilt', (18 * (1 - e)).toFixed(2) + 'deg');
-      stageTilt.style.setProperty('--tscale', (0.9 + 0.1 * e).toFixed(4));
-    };
-    window.addEventListener('scroll', () => { if (!tiltTick) { tiltTick = true; requestAnimationFrame(syncTilt); } }, { passive: true });
-    window.addEventListener('resize', syncTilt);
-    syncTilt();
-  }
 
   /* Tab 1 Interactive Approval */
   const gateActions = document.getElementById('gate-actions');
@@ -4503,5 +3799,6 @@
   });
 })();
 </script>
+<script src="assets/motion.js?v=1" defer></script>
 </body>
 </html>

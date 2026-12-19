@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 import time
 
@@ -15,6 +16,8 @@ from codepulse.desktop.theme.desktop_wallpaper import compose_background_image
 from codepulse_transparent_theme.reveal import (LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS,
                                        REVEAL_POSTER, REVEAL_START_MS, REVEAL_VIDEO,
                                        paint_wallpaper_shade)
+
+_LOG = logging.getLogger(__name__)
 # 空闲时跟随源帧；交互时降低发布频率，把 GUI 绘制时间留给滚动和输入。
 # 24fps 源上的 90ms 门槛实际每三帧才发布一帧（约 8fps）。
 # 保留 50ms 交互预算，通常每隔一帧发布；悬停和静置保持源帧率。
@@ -58,28 +61,33 @@ class _WallpaperComposer(QObject):
     published = Signal(QImage, QImage, QImage, int)
 
     def compose(self, frame, params, serial):
-        image = frame.toImage()
-        if image.isNull():
-            return
-        size = QSize(params["width"], params["height"])
-        full = compose_background_image(image, size, params["fit"], params["position"],
-                                        params["zoom"], params["focus_x"], params["focus_y"])
-        if params["effects"]:
-            shade_painter = QPainter(full)
-            paint_wallpaper_shade(shade_painter, full.rect())
-            shade_painter.end()
-        # 动画主题使用清晰原帧；普通壁纸仍保留原有磨砂 backdrop。
-        soft = full
-        if not params["effects"]:
-            small = full.scaled(max(1, full.width() // 4), max(1, full.height() // 4),
-                                Qt.AspectRatioMode.IgnoreAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation)
-            soft = small.scaled(full.size(), Qt.AspectRatioMode.IgnoreAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation)
-        # 供 desktop_scrim 采样亮度的小图，KeepAspectRatio 保证横纵折算一致。
-        tint = full.scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio,
-                           Qt.TransformationMode.FastTransformation)
-        self.published.emit(full, soft, tint, serial)
+        try:
+            image = frame.toImage()
+            if image.isNull():
+                self.published.emit(QImage(), QImage(), QImage(), serial)
+                return
+            size = QSize(params["width"], params["height"])
+            full = compose_background_image(image, size, params["fit"], params["position"],
+                                            params["zoom"], params["focus_x"], params["focus_y"])
+            if params["effects"]:
+                shade_painter = QPainter(full)
+                paint_wallpaper_shade(shade_painter, full.rect())
+                shade_painter.end()
+            # 动画主题使用清晰原帧；普通壁纸仍保留原有磨砂 backdrop。
+            soft = full
+            if not params["effects"]:
+                small = full.scaled(max(1, full.width() // 4), max(1, full.height() // 4),
+                                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation)
+                soft = small.scaled(full.size(), Qt.AspectRatioMode.IgnoreAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation)
+            # 供 desktop_scrim 采样亮度的小图，KeepAspectRatio 保证横纵折算一致。
+            tint = full.scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.FastTransformation)
+            self.published.emit(full, soft, tint, serial)
+        except Exception:
+            _LOG.warning("动态壁纸帧合成失败 (serial=%s)", serial, exc_info=True)
+            self.published.emit(QImage(), QImage(), QImage(), serial)
 
 
 class WallpaperMotion(QObject):
@@ -453,6 +461,10 @@ class WallpaperMotion(QObject):
         self._composing = False
         pending, self._pending = self._pending, None
         params = self._params
+        if full.isNull():
+            if pending is not None and not self._closed and self._active and not self._revealing:
+                self._dispatch(pending)
+            return
         if serial != self._serial or self._closed or not self._active or self._revealing or params is None:
             return
         if self._scrolling() or self._live_workspace_occluded():
