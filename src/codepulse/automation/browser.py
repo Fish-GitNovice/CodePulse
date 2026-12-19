@@ -209,15 +209,23 @@ class BrowserWorker:
                         sources.append(val)
                 for src_url in sources:
                     frame_parsed = urlsplit(src_url) if src_url else None
-                    if (frame_parsed and frame_parsed.scheme.lower() in {'http', 'https'}
-                            and _host_classification(frame_parsed.hostname or '') == 'public'):
+                    if not frame_parsed:
+                        continue
+                    src_scheme = frame_parsed.scheme.lower()
+                    if src_scheme in {'http', 'https'} and _host_classification(frame_parsed.hostname or '') == 'public':
                         route.abort('accessdenied')
                         return
-            # 对公网文档/子帧/XHR/Fetch 请求校验 3xx 服务端重定向目标，防止通过
+                    if src_scheme == 'blob':
+                        inner = urlsplit(src_url[5:])
+                        if inner.scheme.lower() in {'http', 'https'} and _host_classification(inner.hostname or '') == 'public':
+                            route.abort('accessdenied')
+                            return
+                    if src_scheme == 'data':
+                        route.abort('accessdenied')
+                        return
+            # 对所有公网请求校验 3xx 服务端重定向目标，防止通过 img/script/document 等资源的
             # `302 Location: http://169.254.169.254/...` 或 `http://127.0.0.1/...` 绕过 route 守卫。
-            resource_type = getattr(req, 'resource_type', '')
             if (target_kind == 'public'
-                    and resource_type in {'document', 'sub_frame', 'xhr', 'fetch'}
                     and callable(getattr(route, 'fetch', None))
                     and callable(getattr(route, 'fulfill', None))):
                 try:
@@ -244,6 +252,26 @@ class BrowserWorker:
 
         if callable(getattr(context, 'route', None)):
             context.route('**/*', _guard_route)
+        if callable(getattr(context, 'route_web_socket', None)):
+            def _guard_ws(ws_route):
+                ws_url = getattr(ws_route, 'url', '') or ''
+                parsed_ws = urlsplit(ws_url)
+                kind = _host_classification(parsed_ws.hostname or '')
+                if kind == 'metadata':
+                    ws_route.close(code=1008, reason='blocked')
+                    return
+                if kind == 'local':
+                    # Only allow loopback/LAN websockets when no public page is driving them.
+                    page_urls = [getattr(p, 'url', '') for p in getattr(context, 'pages', [])]
+                    if any(
+                        urlsplit(u).scheme.lower() in {'http', 'https'}
+                        and _host_classification(urlsplit(u).hostname or '') == 'public'
+                        for u in page_urls if isinstance(u, str) and u
+                    ):
+                        ws_route.close(code=1008, reason='blocked')
+                        return
+                ws_route.connect_to_server()
+            context.route_web_socket('**/*', _guard_ws)
         self.contexts[project] = context
         self.pages[project] = {}
         self.headless[project] = effective_headless

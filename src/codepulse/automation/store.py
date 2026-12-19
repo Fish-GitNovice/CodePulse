@@ -158,9 +158,22 @@ class Store:
         return [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in rows]
 
     def unseen(self, project):
-        with self.connect() as db:
+        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute('BEGIN IMMEDIATE')
             rows = db.execute("SELECT * FROM runs WHERE project=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20", (str(project),)).fetchall()
-            db.executemany('UPDATE runs SET seen=1 WHERE id=?', [(row['id'],) for row in rows])
+            if rows:
+                db.executemany('UPDATE runs SET seen=1 WHERE id=?', [(row['id'],) for row in rows])
+            db.execute('COMMIT')
+        except Exception:
+            try:
+                db.execute('ROLLBACK')
+            except Exception:
+                pass
+            raise
+        finally:
+            db.close()
         return [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in rows]
 
     def recover_interrupted(self):

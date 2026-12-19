@@ -59,7 +59,7 @@ async def run(args):
         while True:
             messages = mailbox.read()
             if any(m.type == "shutdown_request" for m in messages):
-                mailbox.receive()
+                mailbox.ack([m.id for m in messages])
                 break
             approvals = [m for m in messages if m.type == "plan_approval_response"]
             if member.plan_mode_required and not pending and not approvals:

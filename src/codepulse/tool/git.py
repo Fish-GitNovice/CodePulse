@@ -44,7 +44,7 @@ class GitTool(BaseTool):
         try:
             payload = await execute_git(self.name, args, cwd_from_ctx() or self.cwd, self.sandbox)
         except GitError as exc:
-            return Result(str(exc), True, exc.code)
+            return Result(redact_with_notice(str(exc)), True, exc.code)
         code = ('timeout' if payload.get('timed_out') else 'git_error'
                 if 'exit_code' in payload and payload['exit_code'] != 0 else 'ok')
         # `git diff` / `git show` 直接把文件原文给模型，和 `read`、`run`、`search`
@@ -52,6 +52,19 @@ class GitTool(BaseTool):
         for key in ('stdout', 'stderr', 'patch'):
             if isinstance(payload.get(key), str):
                 payload[key] = redact_with_notice(payload[key])
+        if isinstance(payload.get('remotes'), list):
+            payload['remotes'] = [
+                redact_with_notice(item) if isinstance(item, str) else item
+                for item in payload['remotes']
+            ]
+        if isinstance(payload.get('commits'), list):
+            payload['commits'] = [
+                {
+                    k: (redact_with_notice(v) if isinstance(v, str) else v)
+                    for k, v in item.items()
+                } if isinstance(item, dict) else (redact_with_notice(item) if isinstance(item, str) else item)
+                for item in payload['commits']
+            ]
         encoded = json.dumps(payload, ensure_ascii=False)
         raw_len = len(encoded)
         was_truncated = bool(payload.get('output_truncated'))

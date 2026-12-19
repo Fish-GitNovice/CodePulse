@@ -37,12 +37,32 @@ def _tokens(command: str) -> list[str]:
         return []
 
 
-def _read_only(command: str, sandbox: PathSandbox) -> bool:
+def _strict_tokens(command: str) -> list[str]:
+    """Conservative tokenizer for auto-approved commands.
+
+    Windows ``cmd.exe`` and MSVCRT treat ASCII single quotes as literal
+    characters rather than argument delimiters, so ``shlex.split`` would group
+    ``'dir -c core.fsmonitor=evil'`` into one token while ``cmd.exe`` splits it
+    into separate arguments. Reject single quotes and any whitespace-bearing
+    token so ambiguous quoting always falls back to explicit confirmation.
+    """
+    if "'" in command:
+        return []
     words = _tokens(command)
+    if not words:
+        return []
+    if any(any(ch.isspace() for ch in word) for word in words):
+        return []
+    return words
+
+
+def _read_only(command: str, sandbox: PathSandbox) -> bool:
+    words = _strict_tokens(command)
     if not words:
         return False
     if words[0].lower() == "git" and len(words) > 2 and words[1] == "-C":
-        if not sandbox.contains(words[2]):
+        target = words[2]
+        if target.startswith("-") or not sandbox.contains(target):
             return False
         words = ["git", *words[3:]]
     words = [word.lower() for word in words]
@@ -56,7 +76,7 @@ def _read_only(command: str, sandbox: PathSandbox) -> bool:
 
 
 def _project_task(command: str, sandbox: PathSandbox) -> bool:
-    words = _tokens(command)
+    words = _strict_tokens(command)
     if not words:
         return False
     executable = words.pop(0).replace("\\", "/")

@@ -9,8 +9,8 @@ from codepulse.desktop import ASSETS
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
-    QColor, QFontMetricsF, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen,
-    QPixmap, QShortcut,
+    QColor, QFontMetricsF, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPalette,
+    QPen, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
@@ -24,7 +24,7 @@ from codepulse.desktop.theme.desktop_ui import (
     SectionHeading, draw_chevron, ui_font, elide, navigation_font,
 )
 from codepulse.desktop.theme.desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
-from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
+from codepulse.desktop.theme.desktop_scrollbars import PillScrollBar, RevealScrollBar, install_reveal_scrollbars
 from codepulse.glass.surface import window_corner_radius, window_surface_path, paint_panel_surface
 from codepulse.desktop.shell.desktop_window_shape import paint_crisp_card
 
@@ -57,6 +57,11 @@ def _ensure_icons_registered():
     # 图标 × 视频壁纸的 30fps 重绘，纯碎的每帧浪费。
     ICONS.update({
         "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+        "new_task": (
+            '<path d="M12 3.5H5.8A2.3 2.3 0 0 0 3.5 5.8v12.4a2.3 2.3 0 0 0 2.3 2.3h12.4'
+            'a2.3 2.3 0 0 0 2.3-2.3V12"/>'
+            '<path d="M18.3 3.1a2 2 0 1 1 2.8 2.8L11.7 15.3l-3.6.9.9-3.6Z"/>'
+        ),
         "chat": '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
         "settings_general": SETTINGS_GEAR,
         "settings_appearance": SETTINGS_APPEARANCE,
@@ -304,41 +309,35 @@ class NavigationButton(QPushButton):
     def fill_token(self, active: bool) -> str:
         """这一档该铺哪个面色。
 
-        悬停/聚焦与会话行同一层中性灰：`sidebar_hover`(#e0e4e9) 带蓝，点完
-        按钮焦点留在上面，整块就一直是"淡蓝"的。
-
-        抬起的那一档（侧栏顶部的「新任务」）**深色下不能再用 `sheet`**：
-        `sheet`(#202022) 与侧栏底 `sidebar`(#1f1f1f) 只差 1 个灰阶，整枚按钮
-        看不见面、只剩外面那圈环，读起来像一张空框（2026-11-20 用户要求
-        "底色加深"）。深色改取 `sheet_alt`(#19191b)——比侧栏底再暗一档，
-        才成为一块实心块；浅色下 `sheet`(#ffffff) 压在 #f2f2f2 的侧栏上本来
-        就分得清，跟着换成 #f9fafb 反而更淡，所以只动深色。
+        悬停/聚焦与会话行同一层中性灰；抬起的那一档（侧栏顶部的「新建任务」）
+        使用 `new_task_bg`：深色下比侧栏略抬一档（#212124），浅色下为纯白 #ffffff。
         """
         if active:
             return "session_selected"
         if not self.elevated:
             return "sidebar"
-        return "sheet_alt" if theme.is_dark() else "sheet"
+        return "new_task_bg"
 
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             fill = self.fill_token(self.isChecked() or self.underMouse() or self.hasFocus())
-            # 悬停/选中底一律圆角；compact 档与会话行共用同一块内缩胶囊尺寸（`sidebar_row_area` + 圆角 7）。
+            # 悬停/选中底一律圆角；compact 档与会话行共用同一块内缩胶囊尺寸（`sidebar_row_area`），
+            # 抬起的「新建任务」采用与下方搜索框一致的 8px 圆角。
             area = theme.sidebar_row_area(self.rect()) if self.compact else QRectF(self.rect())
-            radius = 7 if self.compact else 10
+            radius = (8 if self.elevated else 7) if self.compact else 10
             color = theme.token_color(fill)
             if getattr(self.window(), "_wallpaper_effects_active", False):
                 color.setAlpha(65 if self.elevated or fill == "session_selected" else 0)
             # 只有抬起的那一档有边线：按设备像素网格对齐控件原点后画 1 物理像素
             # 填充环（`paint_crisp_card`），避免 150% 缩放下控件 y 落在半格时
-            # 上下边线被抗锯齿劈成两行，颜色取中性细灰（浅色 #e0e0e0，对齐参考稿）。
+            # 上下边线被抗锯齿劈成两行，颜色取柔和细灰，避免生硬亮框。
             if self.elevated:
                 hover = self.underMouse() or self.hasFocus()
                 if theme.is_dark():
-                    ring = "#54545b" if hover else "#464648"
+                    ring = "#3c3c42" if hover else "#2f2f34"
                 else:
-                    ring = "#cccccc" if hover else "#dfdfdf"
+                    ring = "#dcdce0" if hover else "#ececef"
                 paint_crisp_card(p, area.toRect() if self.compact else self.rect(), radius, fill=color, border=QColor(ring))
             else:
                 theme.paint_surface(p, area, radius, fill=color, border=None)
@@ -346,12 +345,12 @@ class NavigationButton(QPushButton):
             ink = "ink" if active else "session_title"
             icon_size = 16 if self.compact else 20
             glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=icon_size).paint(
-                p, 12, round(area.center().y() - icon_size / 2), icon_size, icon_size)
+                p, 9 if self.compact else 12, round(area.center().y() - icon_size / 2), icon_size, icon_size)
             p.setPen(theme.token_color(ink))
             p.setFont(navigation_font(13, 500) if self.compact else ui_font(15, 500))
             draw_sidebar_text(
                 p,
-                QRectF(34 if self.compact else 38, area.top(), self.width() - 90, area.height()),
+                QRectF(31 if self.compact else 38, area.top(), self.width() - 90, area.height()),
                 self.text(),
             )
             trailing = self.property("trailing") or ""
@@ -364,6 +363,33 @@ class NavigationButton(QPushButton):
                     str(trailing),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 )
+
+
+def _paint_sidebar_plus(painter: QPainter, rect: QRectF, color: str) -> None:
+    """在圆形按钮正中绘制对称加号，避免奇数像素 SVG 位图取整偏移。"""
+    center = rect.center()
+    arm = min(rect.width(), rect.height()) * 0.225
+    pen = QPen(theme.token_color(color), 1.45)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawLine(QPointF(center.x() - arm, center.y()), QPointF(center.x() + arm, center.y()))
+    painter.drawLine(QPointF(center.x(), center.y() - arm), QPointF(center.x(), center.y() + arm))
+    painter.restore()
+
+
+def _paint_sidebar_more(painter: QPainter, rect: QRectF, color: str) -> None:
+    """在圆形按钮正中绘制三点图标，与会话行行尾「⋯」完全一致。"""
+    center = rect.center()
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(theme.token_color(color))
+    for offset in (-4.5, 0.0, 4.5):
+        painter.drawEllipse(center + QPointF(offset, 0.0), 1.25, 1.25)
+    painter.restore()
 
 
 class ProjectRow(KeyboardFocusMixin, QPushButton):
@@ -390,9 +416,9 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
     HEIGHT = theme.SIDEBAR_ROW_HEIGHT
     # 图标、名称、行尾动作的横向锚点，写成一处方便对齐会话列表的缩进。
     # 参考图的胶囊比内容宽出一圈：图标退进 12px，左缘和上面那行「空间 (N)」
-    # 标题的文字左缘齐平；名称接在图标后面 8px（TEXT_LEFT = 12 + 16 + 8）。
-    FOLDER_LEFT = 12
-    TEXT_LEFT = 36
+    # 标题的文字左缘齐平；名称接在图标后面，与上方「新建任务」图标/文字两列对齐。
+    FOLDER_LEFT = 9
+    TEXT_LEFT = 31
     ICON_SIZE = 16
     # 行尾动作的圆形命中区与悬停底：与标题行 `sideTool`（22×22）及会话行「⋯」
     # 保持同径且「⋯」圆心对齐；标题让出的宽度由 `_action_reserve()` 按实际动作数算。
@@ -555,6 +581,12 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         rect = self._action_rects()[name]
         if hovered or pressed:
             theme.paint_sidebar_action_hover(painter, rect, pressed=pressed)
+        if kind == "plus":
+            _paint_sidebar_plus(painter, rect, color)
+            return
+        if kind == "more":
+            _paint_sidebar_more(painter, rect, color)
+            return
         ratio = painter.device().devicePixelRatioF() or self.devicePixelRatioF() or 1.0
         pixmap = glyph_pixmap(kind, theme.token(color), ratio, size)
         width = pixmap.width() / ratio
@@ -965,6 +997,7 @@ class WorkspacePopup(WhitePopup):
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBar(PillScrollBar(self.scroll))
         self.list_widget = QWidget()
         self.list_layout = QVBoxLayout(self.list_widget)
         self.list_layout.setContentsMargins(0, 0, 0, 0)
@@ -1071,10 +1104,168 @@ class WorkspacePopup(WhitePopup):
         super().keyPressEvent(event)
 
 
+class SessionSearchInput(QLineEdit):
+    """Compact rounded session filter input directly under the New Task button."""
+
+    activateFirst = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("sessionSearch")
+        self.setPlaceholderText("搜索会话")
+        self.setAccessibleName("搜索会话")
+        # 与上方「新建任务」同一档字号/字重，图标同尺寸同左缘，两行文字基线一致。
+        self.setFont(navigation_font(13, 500))
+        set_ui_height(self, theme.SIDEBAR_ROW_HEIGHT)
+        self._clear_action = self.addAction(
+            QIcon(), QLineEdit.ActionPosition.TrailingPosition,
+        )
+        self._clear_action.setToolTip("清除搜索")
+        self._clear_action.triggered.connect(self.clear)
+        self._clear_action.setVisible(False)
+        self.textChanged.connect(self._sync_clear_action)
+        self.returnPressed.connect(self.activateFirst.emit)
+        self.apply_style()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        # 放大镜字形在 24 视口里只占 16/24，取 17px 后墨迹尺寸才与上方 16px 的
+        # 新建任务图标一致。
+        icon_size = 17
+        left = 9
+        top = round((self.height() - icon_size) / 2)
+        with QPainter(self) as painter:
+            glyph("search", theme.token("muted"), self.devicePixelRatioF(), size=icon_size).paint(
+                painter, left, top, icon_size, icon_size,
+            )
+
+    def _sync_clear_action(self, text: str) -> None:
+        self._clear_action.setVisible(bool(text))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            if self.text():
+                self.clear()
+            else:
+                self.clearFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def apply_style(self) -> None:
+        dpr = self.devicePixelRatioF()
+        self._clear_action.setIcon(glyph("close", theme.token("muted"), dpr, size=13))
+        wallpaper_fx = bool(getattr(self.window(), "_wallpaper_effects_active", False))
+        if wallpaper_fx:
+            bg = "rgba(255,255,255,26)" if theme.is_dark() else "rgba(255,255,255,150)"
+            bg_hover = "rgba(255,255,255,36)" if theme.is_dark() else "rgba(255,255,255,180)"
+            border = "rgba(255,255,255,28)" if theme.is_dark() else "rgba(0,0,0,22)"
+            border_focus = "rgba(255,255,255,68)" if theme.is_dark() else "rgba(0,0,0,58)"
+        elif theme.is_dark():
+            bg = theme.token("sidebar_hover")
+            bg_hover = theme.token("sidebar_selected")
+            border = "transparent"
+            border_focus = theme.token("session_selected_border")
+        else:
+            bg = "#f3f3f4"
+            bg_hover = "#ededef"
+            border = "transparent"
+            border_focus = "#d6d6da"
+        self.setFont(navigation_font(13, 400))
+        self.setTextMargins(0, 0, 0, 0)
+        theme.style_widget(
+            self,
+            f"QLineEdit#sessionSearch {{"
+            f" background: {bg}; color: @ink; border: 1px solid {border};"
+            f" border-radius: 8px; padding: 0 6px 0 27px; margin: 1px 1px;"
+            f" font-size: 13px; font-weight: 400; }}"
+            f"QLineEdit#sessionSearch:hover {{ background: {bg_hover}; }}"
+            f"QLineEdit#sessionSearch:focus {{ background: {bg_hover}; border-color: {border_focus}; }}",
+        )
+        # 占位符与左侧放大镜图标同用 muted 色阶，区分于上方主操作按钮「新建任务」与已输入内容。
+        self._apply_placeholder_palette()
+
+    def _apply_placeholder_palette(self) -> None:
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.PlaceholderText, theme.token_color("muted"))
+        self.setPalette(palette)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次 show 时的 QSS polish 会重写调色板，显示后再落一次占位符颜色。
+        self._apply_placeholder_palette()
+
+
+class SideToolButton(QPushButton):
+    """侧栏标题行上的圆形图标按钮：与 `ProjectRow._paint_action` 完全同款绘制。"""
+
+    def __init__(self, symbol: str, parent=None):
+        super().__init__(parent)
+        self._symbol = symbol
+        self._hovered = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if not self._hovered and self.rect().contains(event.position().toPoint()):
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self.update()
+        return super().event(event)
+
+    def paintEvent(self, event):
+        hovered = self._hovered or self.underMouse() or self.hasFocus()
+        pressed = self.isDown()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(self.rect())
+            if hovered or pressed or self.isChecked():
+                theme.paint_sidebar_action_hover(painter, rect, pressed=pressed)
+            if self._symbol == "plus":
+                _paint_sidebar_plus(painter, rect, "ink" if (hovered or pressed) else "ink_soft")
+                return
+            ratio = painter.device().devicePixelRatioF() or self.devicePixelRatioF() or 1.0
+            color = "ink" if (hovered or pressed) else "muted"
+            pixmap = glyph_pixmap(self._symbol, theme.token(color), ratio, 14)
+            width = pixmap.width() / ratio
+            height = pixmap.height() / ratio
+            origin = QPointF(
+                round((rect.left() + (rect.width() - width) / 2.0) * ratio) / ratio,
+                round((rect.top() + (rect.height() - height) / 2.0) * ratio) / ratio,
+            )
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            painter.drawPixmap(origin, pixmap)
+
+
 def side_tool(symbol, tooltip, callback, *, checkable=False):
     """侧栏标题行上的小图标按钮（添加空间）。"""
-    button = QPushButton()
-    button.setFixedSize(22, 22)
+    button = SideToolButton(symbol)
+    button.setFixedSize(ProjectRow.ACTION_SIZE, ProjectRow.ACTION_SIZE)
     button.setObjectName("sideTool")
     button.setToolTip(tooltip)
     button.setAccessibleName(tooltip)
@@ -1142,11 +1333,12 @@ class NavigationEdgeFade(QWidget):
         strip = QImage(1, pixels, QImage.Format.Format_ARGB32_Premultiplied)
         strip.fill(Qt.GlobalColor.transparent)
         with QPainter(strip) as painter:
+            ramp = max(1.0, pixels - max(1.0, 3.0 * ratio))
             for row in range(pixels):
-                if row == pixels - 1:
+                if row >= ramp:
                     alpha = base.alpha()
                 else:
-                    t = (row + 0.5) / pixels
+                    t = (row + 0.5) / ramp
                     factor = t * t * (3.0 - 2.0 * t)
                     alpha = round(base.alpha() * factor)
                 color = QColor(base)
@@ -1412,17 +1604,31 @@ class HeadingRow(QWidget):
 
 def build_navigation(n):
     w = n.w
-    side = QVBoxLayout(w.navigation_sidebar)
-    # 滚动视口一直伸到侧栏底缘：底部账号栏是悬浮在列表上方的覆盖层，不占
-    # 布局里的一行，列表行从栏的背后穿过——栏顶那条被裁掉一半的行正是
-    # 分层感的来源。原先视口止于账号分隔线，列表和栏是两块拼接的面，
-    # 中间一条 1px 硬线，怎么调都是平的。
+    from codepulse.desktop.shell.desktop_activity_rail import LeftActivityRail
+
+    side = QHBoxLayout(w.navigation_sidebar)
+    # 上方按左右两栏切分（最左侧图标导航栏 + 右侧项目与会话栏），总宽维持原侧栏宽度不变；
+    # 底部悬浮设置栏（AccountFooter）直接挂在 navigation_sidebar 下方并横跨整条侧栏全宽，
+    # 由 `_place_account_footer` 通过 `side.setContentsMargins(0, 0, 0, height)` 给底栏让位。
     side.setContentsMargins(0, 0, 0, 0)
     side.setSpacing(0)
+
+    w.left_rail = LeftActivityRail(w.navigation_sidebar)
+    w.left_rail.bind_window(w)
+    side.addWidget(w.left_rail)
+
+    content_column = QWidget(w.navigation_sidebar)
+    content_column.setObjectName("sidebarContentColumn")
+    content_column.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+    content_layout = QVBoxLayout(content_column)
+    content_layout.setContentsMargins(0, 0, 0, 0)
+    content_layout.setSpacing(0)
+    side.addWidget(content_column, 1)
+
     header = QWidget()
     header_layout = QVBoxLayout(header)
     # 左侧留 7 + 胶囊 `sidebar_row_area` 水平内缩 1 = 8px（150% 缩放下 12 物理像素），
-    # 与底部设置按钮左缘及参考图间距对齐；与下方 `sections` 保持完全一致。
+    # 与下方 `sections` 保持完全一致。
     header_layout.setContentsMargins(7, 0, 8, 0)
     # 紧凑档 `NavigationButton` 内部已由 `sidebar_row_area` 上下各内缩 `SIDEBAR_ROW_GAP`(1px)，
     # 布局再给 2px，相邻胶囊实际视觉缝隙 = 1 + 2 + 1 = 4px（150% 缩放下 6 物理像素，对齐参考图）。
@@ -1439,27 +1645,23 @@ def build_navigation(n):
     header_layout.addWidget(n.sidebar_header)
     header_layout.addSpacing(2)
     w.new_button.deleteLater()
-    w.new_button = NavigationButton("新任务", "plus", elevated=True, compact=True)
+    w.new_button = NavigationButton("新建任务", "new_task", elevated=True, compact=True)
     w.new_button.clicked.connect(n.new_chat)
     w.new_button.setObjectName("aetherNewChat")
-    w.new_button.setProperty("navigationGlyph", "plus")
+    w.new_button.setProperty("navigationGlyph", "new_task")
     header_layout.addWidget(w.new_button)
-    w.schedules_button = NavigationButton("定时任务", "clock", compact=True)
-    w.schedules_button.setObjectName("aetherSchedules")
-    w.schedules_button.setCheckable(True)
-    w.schedules_button.setProperty("navigationGlyph", "clock")
-    w.schedules_button.setAccessibleName("定时任务")
-    w.schedules_button.clicked.connect(w._open_automation)
-    header_layout.addWidget(w.schedules_button)
-    w.plugins_button = NavigationButton("插件", "settings_tools", compact=True)
-    w.plugins_button.setObjectName("aetherPlugins")
-    w.plugins_button.setCheckable(True)
-    w.plugins_button.setProperty("navigationGlyph", "settings_tools")
-    w.plugins_button.setAccessibleName("插件")
-    w.plugins_button.clicked.connect(w._open_plugins)
-    header_layout.addWidget(w.plugins_button)
-    side.addWidget(header)
-    side.addSpacing(8)
+    header_layout.addSpacing(2)
+    w.session_search = SessionSearchInput(header)
+    w.session_search.textChanged.connect(n.set_search_query)
+    w.session_search.activateFirst.connect(n.open_first_search_match)
+    header_layout.addWidget(w.session_search)
+    w.inbox_button = w.left_rail.inbox_button
+    w.runtime_button = w.left_rail.runtime_button
+    w.schedules_button = w.left_rail.schedules_button
+    w.plugins_button = w.left_rail.plugins_button
+    w.usage_button = w.left_rail.usage_button
+    content_layout.addWidget(header)
+    content_layout.addSpacing(8)
     # Only this outer viewport scrolls: spaces, their chats and recent chats
     # move together. Header actions and settings remain outside it.
     w.navigation_scroll = NavigationScroll()
@@ -1478,24 +1680,26 @@ def build_navigation(n):
     navigation_content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
     sections = QVBoxLayout(navigation_content)
     # 与 `header_layout` 共用同一左右边距（7 + 胶囊内缩 1 = 8px），保证空间/最近
-    # 列表胶囊与顶部「新任务」及底部设置按钮左缘完全对齐。
+    # 列表胶囊与顶部「新任务」左缘完全对齐。
     sections.setContentsMargins(7, 0, 8, 0)
     # 分区内部（标题→它下面那一列）贴得很紧，参考图里「空间 (2)」的下一行
     # 空间行只隔一条行距；区块之间才留呼吸位，靠下面补的 addSpacing 撑开。
     sections.setSpacing(2)
     sections.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
     w.navigation_scroll.setWidget(navigation_content)
-    side.addWidget(w.navigation_scroll, 1)
+    content_layout.addWidget(w.navigation_scroll, 1)
     # ── 空间树 ────────────────────────────────────────────────
     # 空间在前，点开一个空间，它下面的会话直接列在空间行下方（参考界面就是这个
     # 结构）。跨空间的「最近」区在下面单独成区；`w.sessions_box` 仍不上屏——
     # Ctrl+R 恢复、按 id 打开会话还依赖它。
     # 「空间」标题可点按折叠整棵空间树（⌄/›），添加空间的＋悬停本行才显示。
     theme.style_widget(w.projects_heading,
-        'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0 0 0 12px;'
+        'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0 0 0 10px;'
         ' font-size:11px; font-weight:500; letter-spacing:.3px; }'
         'QPushButton:hover { color:@ink; }')
     spaces_row = HeadingRow()
+    # 右缘留出与 ProjectRow 行尾动作一致的内边距（ACTION_RIGHT=7），避开右侧滚动条并与下方空间行动作对齐。
+    spaces_row.layout().setContentsMargins(0, 0, ProjectRow.ACTION_RIGHT, 0)
     w.projects_heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     w.projects_heading.toggled.connect(w._toggle_spaces_section)
     spaces_row.layout().addWidget(w.projects_heading, 1)
@@ -1546,7 +1750,7 @@ def build_navigation(n):
     w.recent_heading.setChecked(w._settings.value("navigation/recentExpanded", True, type=bool))
     w.recent_heading.setAccessibleName("最近会话")
     theme.style_widget(w.recent_heading,
-        'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0 0 0 12px;'
+        'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0 0 0 10px;'
         ' font-size:11px; font-weight:500; letter-spacing:.3px; }'
         'QPushButton:hover { color:@ink; }')
     w.recent_heading.toggled.connect(w._toggle_recent_section)
@@ -1598,9 +1802,21 @@ def build_navigation(n):
     w.recent_more.clicked.connect(n.toggle_recent_show_all)
     sections.addWidget(w.recent_more)
     sections.addStretch()
-    # ── 侧栏底部设置入口 ──────────────────────────────────────
-    # 侧栏底部保持与列表同色的悬浮底栏，放置原生整行「设置」按钮；Ctrl+, 快捷键照旧。
-    settings_button = SettingsButton()
+    # ── 侧栏底部账号栏与设置齿轮 ───────────────────────────────
+    # 左侧：头像 + 用户名/未登录胶囊，点击弹出账号菜单（资料/切换账号/登录或退出/设置）。
+    # 最右侧：紧凑齿轮按钮，直接打开设置（Ctrl+, 快捷键照旧）。
+    from codepulse.desktop.shell.desktop_account import (
+        AccountChip,
+        GearSettingsButton,
+        open_account_menu,
+    )
+    account_controller = w.account_controller()
+    account_chip = AccountChip(account_controller.current_account())
+    account_chip.clicked.connect(lambda _checked=False: open_account_menu(account_chip, w))
+    n.account_chip = account_chip
+    w.account_chip = account_chip
+
+    settings_button = GearSettingsButton()
     settings_button.clicked.connect(lambda _checked=False: w.open_settings())
     n.settings_destination = settings_button
     w.settings_nav_button = settings_button
@@ -1614,8 +1830,9 @@ def build_navigation(n):
     chip_row = QWidget()
     chip_layout = QHBoxLayout(chip_row)
     chip_layout.setContentsMargins(8, FOOTER_PAD, 8, FOOTER_PAD)
-    chip_layout.setSpacing(0)
-    chip_layout.addWidget(settings_button, 1)
+    chip_layout.setSpacing(4)
+    chip_layout.addWidget(account_chip, 1)
+    chip_layout.addWidget(settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
     footer_layout.addWidget(chip_row)
     footer.setParent(w.navigation_sidebar)
     footer.raise_()
@@ -1657,9 +1874,10 @@ def refresh_navigation(n):
         "QLabel#brand { font-size:15px; font-weight:700; color:@ink; }"
         "QLabel#navigationEmpty { color:@muted; font-size:13px; padding:24px 6px; }"
         "QPushButton#sideTool { border:0; border-radius:11px; padding:0; background:transparent; }"
-        "QPushButton#sideTool:hover { background:@sidebar_hover; }"
-        "QPushButton#sideTool:focus { background:@sidebar_hover; }"
-        "QPushButton#sideTool:checked { background:@sidebar_selected; color:@ink_soft; }"
+        "QPushButton#sideTool:hover { background:@sidebar_action_hover; }"
+        "QPushButton#sideTool:pressed { background:@sidebar_action_pressed; }"
+        "QPushButton#sideTool:focus { background:@sidebar_action_hover; }"
+        "QPushButton#sideTool:checked { background:@sidebar_action_hover; color:@ink; }"
         "QScrollArea#projectTree { background:transparent; border:0; }"
         "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }"
         "QScrollArea#navigationScroll { background:transparent; border:0; }"
@@ -1685,6 +1903,12 @@ def refresh_navigation(n):
                 button.setIconSize(QSize(size, size))
     w.side_toggle.setIcon(glyph("tree", theme.token("muted"), w.devicePixelRatioF(), size=18))
     w.side_toggle.setIconSize(QSize(18, 18))
+    search_input = getattr(w, "session_search", None)
+    if search_input is not None and hasattr(search_input, "apply_style"):
+        search_input.apply_style()
+    rail = getattr(w, "left_rail", None)
+    if rail is not None:
+        rail.refresh_theme()
 
 
 class ThemePreview(QPushButton):

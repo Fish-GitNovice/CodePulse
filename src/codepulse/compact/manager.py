@@ -358,12 +358,17 @@ class ContextManager:
         overhead_tokens: int = 0,
         output_tokens: int = 0,
     ) -> bool:
-        if not _AUTO_COMPACT_ENABLED or not messages or self.runtime.auto_compact.tripped():
+        if not _AUTO_COMPACT_ENABLED or not messages:
             return False
         deduped = deduplicate_results(messages, runtime=self.runtime)
         out = output_tokens if output_tokens > 0 else int(getattr(self.provider, '_max_output_tokens', 0) or 0)
         limit = self.input_limit(out) if (overhead_tokens or output_tokens or out) else self.auto_threshold
-        return conv.estimate_tokens(deduped, overhead_tokens=overhead_tokens) >= limit
+        estimated = conv.estimate_tokens(deduped, overhead_tokens=overhead_tokens)
+        if self.runtime.auto_compact.tripped():
+            if estimated < limit:
+                self.runtime.auto_compact.succeeded()
+            return False
+        return estimated >= limit
 
     async def _summary_stream(self, request: Request) -> str:
         events = stream_request(self.summary_provider, request, tools=[])

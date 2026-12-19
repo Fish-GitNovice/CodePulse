@@ -112,7 +112,8 @@ class _TuiExtensionsMixin:
                 self.query_one("#team-status", Static).update(
                     f"● {len(members)} teammate(s) · {sum(m.active for m in members)} running" if members else ""
                 )
-                if self.stream_task is not None or self.compacting or self._session_closing or self.provider is None:
+                if (self.stream_task is not None or self.compacting or getattr(self, "_submitting", False)
+                        or self._session_closing or self.provider is None or len(self.screen_stack) > 1):
                     continue  # leave messages unread until the lead can safely resume
                 pending_buf = getattr(self, "_deferred_team_messages", None)
                 if pending_buf:
@@ -122,7 +123,8 @@ class _TuiExtensionsMixin:
                     messages = await asyncio.to_thread(self.team_mgr.drain_leads)
                 if not messages:
                     continue
-                if self.stream_task is not None or self.compacting or self._session_closing or self.provider is None:
+                if (self.stream_task is not None or self.compacting or getattr(self, "_submitting", False)
+                        or self._session_closing or self.provider is None or len(self.screen_stack) > 1):
                     # 线程池拉取期间状态变忙：暂存等下一轮空闲再注入，避免破坏 user/assistant 交替结构。
                     buf = getattr(self, "_deferred_team_messages", None)
                     if buf is None:

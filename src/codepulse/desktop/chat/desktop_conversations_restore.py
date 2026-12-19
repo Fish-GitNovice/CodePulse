@@ -120,7 +120,8 @@ class _ConversationRestoreMixin:
                 page_cost(conversation, len(page.messages)),
                 state.draft if state else "", dict(state.files) if state else {},
                 dict(state.images) if state else {}, state.usage if state else (0, 0, 0, 0),
-                last_input=state.last_input if state else None)
+                last_input=state.last_input if state else None,
+                telemetry=getattr(state, "telemetry", None) if state else None)
             pending_cache = job.get("pending_cache") or []
             self._staged_restore = None
             self._sync_meta_warm_gate()

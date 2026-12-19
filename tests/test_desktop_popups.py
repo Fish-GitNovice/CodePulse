@@ -6,7 +6,7 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QFontDatabase, QFontMetricsF, QMouseEvent, QPalette, QTextLayout
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QStyle, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.chat.desktop_chat import TextContextPopup
@@ -1102,5 +1102,35 @@ def test_compact_session_popup_has_snug_refined_proportions(qapp, popup_owner):
             unpin_menu.close()
     finally:
         typography.set_ui_font_size(previous_size)
+
+
+def test_workspace_popup_uses_pill_scrollbar_unaffected_by_window_qss(qapp, popup_owner):
+    """WorkspacePopup 使用自绘圆角胶囊滚动条，不受主窗 STYLE margin 级联挤压。"""
+    from types import SimpleNamespace
+    from codepulse.desktop.shell.desktop_aether import WorkspacePopup
+    from codepulse.desktop.theme.desktop_scrollbars import PillScrollBar
+    from codepulse.glass.surface import STYLE
+
+    theme.style_window(popup_owner, STYLE)
+    entries = [(f"k{i}", f"space_{i}") for i in range(12)]
+    popup = WorkspacePopup(popup_owner, entries, "k0", lambda _k: None, lambda: None)
+    popup.picker = SimpleNamespace(popup=None, _set_popup_open=lambda _v: None, update=lambda: None)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        popup.show()
+        qapp.processEvents()
+        bar = popup.scroll.verticalScrollBar()
+        assert isinstance(bar, PillScrollBar)
+        assert bar.isVisible()
+        rect = bar.handle_rect()
+        assert rect.width() == PillScrollBar.HANDLE_WIDTH
+        assert rect.height() >= rect.width()
+        bar._set_hover(rect.center().toPoint())
+        assert bar._hover_control == QStyle.SubControl.SC_ScrollBarSlider
+        pixmap = bar.grab()
+        assert not pixmap.isNull()
+    finally:
+        popup.close()
+
 
 

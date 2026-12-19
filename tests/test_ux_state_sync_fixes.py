@@ -164,19 +164,19 @@ def test_status_toasts_are_visible_for_user_feedback_calls(window):
     for i in range(4):
         window._attached_images[f"k{i}"] = object()
     window._paste_image(QImage(10, 10, QImage.Format.Format_RGBA8888))
-    assert window.status_toast.isVisible()
-    assert "最多添加 4 张图片" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "最多添加 4 张图片" in window.status.text()
 
     # 空会话点反馈
     window._attached_images.clear()
     window._send_feedback()
-    assert window.status_toast.isVisible()
-    assert "请先开始一个会话" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "请先开始一个会话" in window.status.text()
 
     # 计划模式切换
     window._toggle_plan_mode()
-    assert window.status_toast.isVisible()
-    assert "计划模式" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "计划模式" in window.status.text()
 
 
 def test_command_output_on_welcome_screen_is_visible_and_clear_keeps_clean_welcome(window):
@@ -185,11 +185,11 @@ def test_command_output_on_welcome_screen_is_visible_and_clear_keeps_clean_welco
     assert window.showing_chat is True
     assert "/status" in window.transcript.toPlainText()
 
-    # /clear 回到干净欢迎页并用 toast 提示，且清空最近列表高亮
+    # /clear 回到干净欢迎页且不再弹出顶部 toast
     _run_cmd(window, "/clear")
     assert window.showing_chat is False
-    assert window.status_toast.isVisible()
-    assert "已开始新会话" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "已开始新会话" in window.status.text()
 
 
 def test_turn_summary_card_undo_and_diff_target_specific_turn(window, monkeypatch, tmp_path):
@@ -516,7 +516,8 @@ def test_overview_finalizes_interrupted_tools_and_compact_isolates_previous_repl
     # 3) 压缩完成后，旧检查点标记 compacted，不会错配压缩后消息下标
     window._show_compact(CompactEvent("manual", "after", 5000, 1200))
     assert window.file_history.snapshot_for_history_index(len(window.conversation.history)) is None
-    assert "5,000 → 1,200" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "5,000 → 1,200" in window.status.text()
 
 
 def test_background_run_route_failure_and_cancelled_toast_labels(window):
@@ -534,8 +535,8 @@ def test_background_run_route_failure_and_cancelled_toast_labels(window):
         scope = events.EventScope.session(controller.identity)
         window.session_runs.route(events.Failure("网络超时", scope=scope))
         window.session_runs.route(events.Finished(scope=scope))
-        assert window.status_toast.isVisible()
-        assert "会话请求失败：后台失败任务" in window.status_toast._text
+        assert not window.status_toast.isVisible()
+        assert "会话请求失败：后台失败任务" in window.status.text()
     finally:
         window.session_runs.runs.pop(run_key, None)
 

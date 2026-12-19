@@ -16,7 +16,7 @@ import asyncio
 from codepulse.agent import Agent, ToolPhase
 from codepulse.capability import ARTIFACT_OUTPUT_FLOOR, OUTPUT_BUDGET_CEILING
 from codepulse.conversation import Conversation
-from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete, ToolCallDelta, ToolCallStart
+from codepulse.llm import StreamEnd, TextDelta, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart
 from codepulse.llm.errors import ResponseIncompleteError
 from codepulse.tool import new_default_registry
 
@@ -34,13 +34,15 @@ class BudgetProvider:
     def __init__(self, scripts, budget=1024):
         self.scripts = scripts
         self.requests = []
-        # 预算必须在调用当刻取值：重试会就地抬高同一个 Request 对象。
+        # 预算与 reminder 必须在调用当刻取值：重试会就地更新同一个 Request 对象。
         self.budgets = []
+        self.reminders = []
         self._max_output_tokens = budget
 
     async def stream(self, request):
         self.requests.append(request)
         self.budgets.append(request.max_output_tokens)
+        self.reminders.append(request.reminder)
         for event in self.scripts[len(self.requests) - 1]:
             if isinstance(event, Exception):
                 raise event
@@ -126,4 +128,70 @@ def test_truncated_tool_call_is_closed_as_not_applied_before_the_retry(tmp_path)
     assert (tmp_path / 'scene.html').read_text(encoding='utf-8') == 'done'
     # 首轮被截断 → 抬到 16384 重试；之后照常进入工具轮与收尾轮。
     assert provider.budgets[:2] == [8192, 16384]
+    assert 'write' in provider.reminders[1]
+    assert 'edit' in provider.reminders[1]
     assert len(provider.requests) >= 3
+
+
+def test_repeated_thinking_truncation_adapts_strategy_and_breaks_early(tmp_path):
+    """思考阶段连续耗尽单轮上限时：首轮重试必须注入精简思考策略，二轮仍无产出立即熔断，不再盲跑第 3 轮。"""
+    thinking_chunk = '反复推演方案。' * 40
+    conv, provider, events = run(tmp_path, [
+        [ThinkingDelta(thinking_chunk), ResponseIncompleteError('Chat Completions 响应不完整：length')],
+        [ThinkingDelta(thinking_chunk), ResponseIncompleteError('Chat Completions 响应不完整：length')],
+        [ThinkingDelta(thinking_chunk), ResponseIncompleteError('Chat Completions 响应不完整：length')],
+    ], SCENE_TASK, budget=1024)
+
+    assert provider.budgets == [8192, 65_536]
+    assert provider._max_output_tokens == 65_536
+    assert '主要额度消耗在思考阶段' in provider.reminders[1]
+    assert any('思考过程耗尽单轮上限' in event.notice and '提到 65,536' in event.notice for event in events)
+    err = events[-1].err
+    assert isinstance(err, ResponseIncompleteError)
+    assert getattr(err, 'truncation_cause', '') == 'thinking_exhausted'
+    assert getattr(err, 'retries', 0) == 1
+    assert '思考过程耗尽了单轮输出上限' in str(err)
+
+
+def test_explicit_output_budget_is_not_overridden_by_thinking_discovery(tmp_path):
+    thinking_chunk = '反复推演方案。' * 40
+    conv = Conversation()
+    conv.add_user(SCENE_TASK)
+    provider = BudgetProvider([
+        [ThinkingDelta(thinking_chunk), ResponseIncompleteError('Chat Completions 响应不完整：length')],
+        [ThinkingDelta(thinking_chunk), ResponseIncompleteError('Chat Completions 响应不完整：length')],
+    ], budget=1024)
+    provider._explicit_output_budget = True
+
+    collect(provider, conv, tmp_path)
+    assert provider.budgets == [8192, 16_384]
+    assert provider._max_output_tokens == 1024
+
+
+def test_truncation_retry_reminder_is_not_duplicated_across_retries(tmp_path):
+    conv = Conversation()
+    conv.add_user(SCENE_TASK)
+    provider = BudgetProvider([[TextDelta('...'), ResponseIncompleteError('截断')]] * 4, budget=1024)
+
+    collect(provider, conv, tmp_path)
+    assert len(provider.requests) == 3
+    # 每次重试都从原始 base_reminder 重建，不能越叠越多。
+    assert provider.reminders[1].count('上一轮因单次输出达到 token 上限被截断') == 1
+    assert provider.reminders[2].count('上一轮因单次输出达到 token 上限被截断') == 1
+
+
+def test_classify_truncation_keeps_thinking_exhausted_with_tiny_tool_fragment():
+    from codepulse.agent.types import classify_truncation
+
+    assert classify_truncation(
+        thinking_units=16_000,
+        text_units=0,
+        tool_arg_units=30,
+        has_pending_tools=True,
+    ) == 'thinking_exhausted'
+    assert classify_truncation(
+        thinking_units=100,
+        text_units=0,
+        tool_arg_units=12_000,
+        has_pending_tools=True,
+    ) == 'tool_args_truncated'

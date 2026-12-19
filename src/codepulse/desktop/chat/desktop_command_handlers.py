@@ -157,8 +157,9 @@ class DesktopCommandHandlers:
     def backup_text(history, backup_name) -> str:
         if not backup_name or history is None:
             return ""
+        from codepulse.mutations import win_long_path
         try:
-            return (history.directory / backup_name).read_text(encoding="utf-8", errors="replace")
+            return win_long_path(history.directory / backup_name).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
 
@@ -222,13 +223,16 @@ class DesktopCommandHandlers:
             before = w._backup_text(history, backup_name)
             if isinstance(card_after, dict) and rel_name in card_after:
                 after = card_after[rel_name]
-            elif target.is_file():
-                try:
-                    after = target.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    after = ""
             else:
-                after = ""
+                from codepulse.mutations import win_long_path
+                io_target = win_long_path(target)
+                if io_target.is_file():
+                    try:
+                        after = io_target.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        after = ""
+                else:
+                    after = ""
             rows.append((rel_name, before, after))
         from codepulse.desktop.workspace.desktop_diff import show_turn_diff
         show_turn_diff(w, title, rows)

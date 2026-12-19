@@ -148,14 +148,17 @@ class Manager:
                 # 仅在孤儿分支无未合并提交时用 -B 复用，避免强行重置丢失提交。
                 flag = "-B" if branch_exists else "-b"
                 await run_git(self.repo_root, "worktree", "add", flag, branch, "--", str(wt_path), base_ref)
-            except RuntimeError:
+                await perform_post_creation_setup(self.repo_root, wt_path, self.symlink_dirs)
+                head = await run_git(wt_path, "rev-parse", "HEAD")
+                worktree = Worktree(name=name, path=str(wt_path), branch=branch, based_on=base_ref, head_commit=head, manual=manual)
+                self._save_metadata(worktree)
+            except BaseException:
                 if not existed_before:
-                    shutil.rmtree(wt_path, ignore_errors=True)
+                    with contextlib.suppress(Exception):
+                        await self._remove_path(wt_path, "" if branch_exists else branch)
+                    if wt_path.exists():
+                        shutil.rmtree(wt_path, ignore_errors=True)
                 raise
-            await perform_post_creation_setup(self.repo_root, wt_path, self.symlink_dirs)
-            head = await run_git(wt_path, "rev-parse", "HEAD")
-            worktree = Worktree(name=name, path=str(wt_path), branch=branch, based_on=base_ref, head_commit=head, manual=manual)
-            self._save_metadata(worktree)
             self.active[name] = worktree
             return worktree
 
@@ -236,6 +239,8 @@ class Manager:
             await self.remove(name)
         except WorktreeHasChangesError:
             return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
+        except ValueError:
+            return AutoCleanupReport(kept=False)
         return AutoCleanupReport(kept=False)
 
     # ── 过期清理 ──────────────────────────────────────────────
@@ -292,9 +297,14 @@ class Manager:
         except RuntimeError as exc:
             # 目录还在但 git 已经不认它（例如手工删过）——退化成直接删目录。
             if path.exists():
-                shutil.rmtree(path, ignore_errors=True)
+                try:
+                    shutil.rmtree(path)
+                except OSError as rm_exc:
+                    raise RuntimeError(f"无法彻底删除 Worktree 目录（{rm_exc}）：{path}") from rm_exc
             warn(f"worktree remove {path.name}: {exc}")
         await asyncio.sleep(REMOVE_DELAY_SECONDS)
+        if path.exists():
+            raise RuntimeError(f"无法彻底删除 Worktree 目录（可能被其他进程占用）：{path}")
         if branch:
             try:
                 await run_git(self.repo_root, "branch", "-D", branch)

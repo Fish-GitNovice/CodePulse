@@ -502,7 +502,9 @@ class ExecutionJournal:
         known = {result.tool_use_id for message in messages for result in message.tool_results}
         rebuilt = []
         from .llm import Message
-        for message in messages:
+        idx = 0
+        while idx < len(messages):
+            message = messages[idx]
             rebuilt.append(message)
             missing = []
             for call in message.tool_uses:
@@ -521,7 +523,15 @@ class ExecutionJournal:
                             else '上次执行在此中断；没有确认成功结果，可根据当前状态继续。')
                     missing.append(ToolResultBlock(call.tool_use_id, text, not (step and step['status'] == 'completed')))
             if missing:
+                # Merge synthesized missing tool_results into an immediately following
+                # user(tool_results) message so Anthropic does not see split user tool_result turns.
+                nxt = messages[idx + 1] if idx + 1 < len(messages) else None
+                if nxt is not None and nxt.role == 'user' and nxt.tool_results:
+                    rebuilt.append(replace(nxt, tool_results=[*nxt.tool_results, *missing]))
+                    idx += 2
+                    continue
                 rebuilt.append(Message('user', '', tool_results=missing))
+            idx += 1
         present = {message.steering_id for message in rebuilt if message.steering_id}
         for item in run['steering']:
             if item['status'] == 'pending' and item['id'] not in present:

@@ -53,6 +53,7 @@ class ProjectView:
     images: dict[str, Any] = field(default_factory=dict)
     usage: tuple[int, int, int, int] = (0, 0, 0, 0)
     last_input: int | None = None
+    telemetry: Any = None
 
 
 class ProjectRegistry:

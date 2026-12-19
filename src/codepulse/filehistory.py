@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 from contextlib import ExitStack
@@ -11,7 +12,7 @@ import threading
 from pathlib import Path
 
 from .llm import Message
-from .mutations import atomic_write, atomic_write_bytes, file_lock, path_lock
+from .mutations import atomic_write, atomic_write_bytes, file_lock, path_lock, win_long_path
 from .permission.rule import secret_file_name
 from .sessions import _message_from_dict, _message_to_dict, get_session_file_path
 from .checkpoint_store import MessageStore
@@ -54,7 +55,7 @@ class FileHistory:
         self._ref_counts: dict[str, int] = {}
         checkpoints_path = self.directory / "checkpoints.json"
         try:
-            data = json.loads(checkpoints_path.read_text(encoding="utf-8"))
+            data = json.loads(win_long_path(checkpoints_path).read_text(encoding="utf-8"))
         except FileNotFoundError:
             data = None
         except (OSError, ValueError) as exc:
@@ -120,14 +121,18 @@ class FileHistory:
             self.tracked = kept_tracked
             changed = True
         referenced.update(value for value in self.tracked.values() if value)
-        try:
-            for item in self.directory.glob("*.bak"):
-                if item.name not in referenced:
-                    item.unlink(missing_ok=True)
-                    changed = True
-        except OSError:
-            logging.getLogger(__name__).warning("清理检查点孤儿备份失败", exc_info=True)
-            changed = False
+        io_dir = win_long_path(self.directory)
+        if io_dir.exists():
+            try:
+                with os.scandir(io_dir) as entries:
+                    names = [entry.name for entry in entries if entry.name.endswith(".bak")]
+                for name in names:
+                    if name not in referenced:
+                        win_long_path(self.directory / name).unlink(missing_ok=True)
+                        changed = True
+            except OSError:
+                logging.getLogger(__name__).warning("清理检查点孤儿备份失败", exc_info=True)
+                changed = False
         if changed:
             self.save()
 
@@ -139,14 +144,15 @@ class FileHistory:
         return resolved
 
     def _backup(self, path: Path) -> str | None:
+        io_path = win_long_path(path)
         try:
-            st = path.stat()
+            st = io_path.stat()
         except OSError:
             return None
         key = str(path)
         cached = self._backup_stat_cache.get(key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            cached_backup = self.directory / cached[2]
+            cached_backup = win_long_path(self.directory / cached[2])
             try:
                 if cached_backup.is_file() and cached_backup.stat().st_size == st.st_size:
                     return cached[2]
@@ -154,17 +160,18 @@ class FileHistory:
                 pass
         if st.st_size > MAX_EDIT_BYTES:
             raise ValueError("检查点文件超过 16 MiB 上限")
-        with path.open("rb") as handle:
+        with io_path.open("rb") as handle:
             content = handle.read(MAX_EDIT_BYTES + 1)
         if len(content) > MAX_EDIT_BYTES:
             raise ValueError("检查点文件超过 16 MiB 上限")
         name = hashlib.sha256(content).hexdigest() + ".bak"
-        self.directory.mkdir(parents=True, exist_ok=True)
+        win_long_path(self.directory).mkdir(parents=True, exist_ok=True)
         backup = self.directory / name
         if not backup.resolve().is_relative_to(self._resolved_dir):
             raise ValueError("备份路径越界")
+        io_backup = win_long_path(backup)
         try:
-            if backup.stat().st_size == len(content) and backup.read_bytes() == content:
+            if io_backup.stat().st_size == len(content) and io_backup.read_bytes() == content:
                 if len(self._backup_stat_cache) >= 512:
                     self._backup_stat_cache.pop(next(iter(self._backup_stat_cache)))
                 self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
@@ -226,12 +233,16 @@ class FileHistory:
                 if value
             }
             referenced.update(value for value in self.tracked.values() if value)
-            try:
-                for item in self.directory.glob("*.bak"):
-                    if item.name not in referenced:
-                        item.unlink(missing_ok=True)
-            except OSError:
-                logging.getLogger(__name__).debug("清理检查点孤儿备份失败", exc_info=True)
+            io_dir = win_long_path(self.directory)
+            if io_dir.exists():
+                try:
+                    with os.scandir(io_dir) as entries:
+                        names = [entry.name for entry in entries if entry.name.endswith(".bak")]
+                    for name in names:
+                        if name not in referenced:
+                            win_long_path(self.directory / name).unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).debug("清理检查点孤儿备份失败", exc_info=True)
 
     def _save_message_chain(self, messages: list) -> str | None:
         """增量构建检查点消息哈希链：共享前缀跳过 `_message_to_dict` 与 SHA-256。"""
@@ -378,7 +389,7 @@ class FileHistory:
             before = ""
             if backup_name:
                 try:
-                    before = (self.directory / backup_name).read_text(encoding="utf-8", errors="replace")
+                    before = win_long_path(self.directory / backup_name).read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     before = ""
             try:
@@ -386,9 +397,10 @@ class FileHistory:
             except (OSError, ValueError):
                 continue
             after = ""
-            if target.is_file():
+            io_target = win_long_path(target)
+            if io_target.is_file():
                 try:
-                    after = target.read_text(encoding="utf-8", errors="replace")
+                    after = io_target.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     after = ""
             if before == after:
@@ -423,7 +435,7 @@ class FileHistory:
             from .artifacts import find_foreign_file_owner
             for name, backup_name in snapshot.backups.items():
                 path = self._path(name)
-                if self.session_id and path.exists():
+                if self.session_id and win_long_path(path).exists():
                     foreign = find_foreign_file_owner(self.root, path, self.session_id)
                     if foreign is not None:
                         owner = str(foreign.get("session_id") or "")
@@ -435,24 +447,25 @@ class FileHistory:
                     if not isinstance(backup_name, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", backup_name):
                         raise ValueError("检查点备份无效")
                     backup = self.directory / backup_name
-                    if not backup.resolve().is_relative_to(self.directory.resolve()):
+                    if not backup.resolve().is_relative_to(self._resolved_dir):
                         raise ValueError("备份路径越界")
-                    with backup.open("rb") as source:
+                    with win_long_path(backup).open("rb") as source:
                         content = source.read(MAX_EDIT_BYTES + 1)
                     if hashlib.sha256(content).hexdigest() + ".bak" != backup_name:
                         raise ValueError("检查点文件备份校验失败，未恢复任何文件")
                 prepared.append((path, content))
             for path, content in prepared:
+                io_path = win_long_path(path)
                 if content is None:
-                    if path.exists():
-                        path.unlink()
+                    if io_path.exists():
+                        io_path.unlink()
                         changes.append(str(path.relative_to(self.root)))
-                elif not path.exists() or path.read_bytes() != content:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    temp = path.with_name(f".codepulse-rewind-{secrets.token_hex(4)}")
+                elif not io_path.exists() or io_path.read_bytes() != content:
+                    io_path.parent.mkdir(parents=True, exist_ok=True)
+                    temp = win_long_path(path.with_name(f".codepulse-rewind-{secrets.token_hex(4)}"))
                     try:
                         temp.write_bytes(content)
-                        temp.replace(path)
+                        temp.replace(io_path)
                     finally:
                         temp.unlink(missing_ok=True)
                     changes.append(str(path.relative_to(self.root)))

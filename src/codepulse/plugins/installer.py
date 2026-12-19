@@ -239,6 +239,17 @@ def install_from_url(
     return install_from_bytes(data, store, enable=enable, source=url.strip())
 
 
+def _reject_symlinks(root: Path) -> None:
+    if root.is_symlink():
+        raise PluginInstallError(f"插件目录不允许包含符号链接：{root}")
+    for current, dirs, files in os.walk(root, followlinks=False):
+        cur = Path(current)
+        for name in (*dirs, *files):
+            candidate = cur / name
+            if candidate.is_symlink():
+                raise PluginInstallError(f"插件目录不允许包含符号链接：{candidate.relative_to(root)}")
+
+
 def install_from_directory(
     src_dir: Path | str,
     store: PluginStore,
@@ -249,4 +260,5 @@ def install_from_directory(
     directory = Path(src_dir)
     if not directory.is_dir():
         raise PluginInstallError(f"插件目录不存在：{directory}")
+    _reject_symlinks(directory)
     return _commit_staged_dir(directory, store, enable=enable, source=source or f"dir:{directory.name}")

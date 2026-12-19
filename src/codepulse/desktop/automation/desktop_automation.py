@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
 import sqlite3
 
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
 from codepulse.automation.client import call, ensure_service
 from codepulse.automation.paths import automation_home
+from codepulse.automation.store import Store, run_artifacts
 from codepulse.desktop.automation.desktop_automation_chat import TaskConversation
 from codepulse.desktop.automation.desktop_automation_ui import (
     TaskForm, TaskHub, scroll_page, style_workspace, suspend_updates,
@@ -42,13 +44,52 @@ def _project_has_saved_tasks(project) -> bool:
         return False
 
 
+def _load_saved_tasks_snapshot(project) -> dict | None:
+    """Read-only snapshot of saved tasks/runs so first open renders immediately before the daemon responds."""
+    db_path = automation_home() / 'tasks.sqlite3'
+    if not db_path.exists():
+        return None
+    try:
+        resolved = str(Path(project).resolve())
+        with sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True, timeout=0.05) as db:
+            db.row_factory = sqlite3.Row
+            task_rows = db.execute(
+                'SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200',
+                (resolved,),
+            ).fetchall()
+            tasks = Store._decode_rows(task_rows)
+            if not tasks:
+                return None
+            for task in tasks:
+                task['next_run_time'] = None
+                prompt = str(task['spec'].get('prompt') or '')
+                task['prompt_truncated'] = len(prompt) > 512
+                task['spec']['prompt'] = prompt[:512]
+                policy = task['spec'].get('execution')
+                if isinstance(policy, dict):
+                    names = policy.get('allowed_tools')
+                    if isinstance(names, list):
+                        task['tool_count'] = len(names)
+                        task['tools_truncated'] = len(names) > 30
+                        if names:
+                            policy['allowed_tools'] = names[:30]
+            run_rows = db.execute(
+                'SELECT * FROM runs WHERE project=? ORDER BY started DESC LIMIT 30',
+                (resolved,),
+            ).fetchall()
+            runs = [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in run_rows]
+            return {'status': 'ok', 'tasks': tasks, 'runs': runs}
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+
+
 class AutomationPage(QWidget):
     def paintEvent(self, event):
         if theme.animation_enabled():
             return
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
-            painter.fillPath(window_surface_path(self), theme.token_color("canvas"))
+            painter.fillPath(window_surface_path(self), theme.token_color("canvas" if theme.is_dark() else "page"))
 
     def __init__(self, window):
         super().__init__(window)
@@ -86,6 +127,8 @@ class AutomationPage(QWidget):
             root.addWidget(self.content, 1)
 
             # View 0: Single-canvas Automation Hub
+            saved_snapshot = _load_saved_tasks_snapshot(self.project)
+            defer_empty = False if saved_snapshot is not None else _project_has_saved_tasks(self.project)
             self.hub_scroll, _hub_body = scroll_page()
             self.hub_scroll.setObjectName('taskHubScroll')
             self.hub = self.gallery = TaskHub(
@@ -97,7 +140,8 @@ class AutomationPage(QWidget):
                 on_edit=self.edit_task,
                 on_continue=self.continue_task,
                 on_delete=self.delete_task,
-                defer_empty=_project_has_saved_tasks(self.project),
+                on_refresh=self.refresh,
+                defer_empty=defer_empty,
             )
             self.hub_scroll.setWidget(self.hub)
             self.new_button = self.hub.new_button
@@ -133,6 +177,9 @@ class AutomationPage(QWidget):
             self.content.addWidget(self.form_scroll)
 
             style_workspace(self)
+            if saved_snapshot is not None:
+                self.data = saved_snapshot
+                self.render_list()
         mark_deferred_typography(self)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -487,9 +534,14 @@ class AutomationPage(QWidget):
 
 
 def open_automation(window):
-    from codepulse.desktop.settings.desktop_plugins import close_plugins
     with suspend_updates(getattr(window, 'main_card', None)):
-        close_plugins(window)
+        if hasattr(window, '_close_auxiliary_pages'):
+            window._close_auxiliary_pages(exclude='schedules')
+        else:
+            from codepulse.desktop.settings.desktop_plugins import close_plugins
+            from codepulse.desktop.shell.desktop_usage import close_usage
+            close_plugins(window)
+            close_usage(window)
         window._plugin_return = False
         window._close_settings_page()
         page = getattr(window, '_automation_page', None)

@@ -493,3 +493,143 @@ def test_openai_compat_third_tool_index1_without_id_does_not_collide_after_remap
         ("read", {"path": "b.py"}),
         ("read", {"path": "c.py"}),
     ]
+
+
+LEAKED_DSML_SCREENSHOT = (
+    "< | DSML | calls>\n"
+    '< | DSML | invoke name="run">\n'
+    '< | DSML | parameter name="command" string="true">"C:\n'
+    '\\Users\\admin\\Desktop\\CodePulse.venv\\Scripts\\python.exe" -m codepulse.ui_test '
+    "cyber-sky-striker.html --plan _mplan.json --output shots</ | DSML | parameter>\n"
+    '< | DSML | parameter name="description" string="true">用短版移动计划验证触屏拖拽、EMP 与 Boss</ | DSML | parameter>\n'
+    '< | DSML | parameter name="timeout" string="false">180</ | DSML | parameter>\n'
+    "</ | DSML | invoke>\n"
+    "</ | DSML | calls>"
+)
+
+
+def test_detect_leaked_tool_markup_variants_and_exclusions():
+    from codepulse.agent.runner_stream import detect_leaked_tool_markup
+
+    # Real leaked formats (spaced ASCII bars, fullwidth bars, truncated invoke)
+    assert detect_leaked_tool_markup(LEAKED_DSML_SCREENSHOT, tool_names={"run"}) == "dsml"
+    assert detect_leaked_tool_markup(
+        "<｜DSML｜calls>\n<｜DSML｜invoke name=\"read\">\n"
+        "<｜DSML｜parameter name=\"path\">a.txt</｜DSML｜parameter>\n"
+        "</｜DSML｜invoke>\n</｜DSML｜calls>",
+        tool_names={"read"},
+    ) == "dsml"
+    assert detect_leaked_tool_markup(
+        '好的，我来执行。\n<|DSML|invoke name="run"><|DSML|parameter name="command">dir',
+        tool_names={"run"},
+    ) == "dsml"
+
+    # Legitimate prose or Markdown code examples must not trigger retries
+    assert detect_leaked_tool_markup("这是 DSML 格式说明。", tool_names={"run"}) is None
+    assert detect_leaked_tool_markup(
+        f"模型泄露了如下标记：\n```text\n{LEAKED_DSML_SCREENSHOT}\n```",
+        tool_names={"run"},
+    ) is None
+    assert detect_leaked_tool_markup(
+        '这里 `< | DSML | invoke name="run">` 只是行内示例。',
+        tool_names={"run"},
+    ) is None
+    assert detect_leaked_tool_markup("示例里出现了 < | DSML | calls> 开头。", tool_names={"run"}) is None
+    assert detect_leaked_tool_markup("<div>hello</div>", tool_names={"run"}) is None
+
+
+def test_leaked_dsml_markup_retries_once_and_recovers(tmp_path):
+    """模型把工具调用吐成 DSML 文本时自动清屏并重试一次，不误执行损坏命令。"""
+    from codepulse.agent import MALFORMED_TOOL_CALL_MAX_RETRIES
+
+    target = tmp_path / "ok.txt"
+    target.write_text("hello", encoding="utf-8")
+    seen_reminders: list[str] = []
+
+    class RecordingProvider(ScriptedProvider):
+        async def stream(self, request):
+            seen_reminders.append(request.reminder)
+            async for ev in super().stream(request):
+                yield ev
+
+    scripts = [
+        [TextDelta(LEAKED_DSML_SCREENSHOT), StreamEnd(stop_reason="stop")],
+        [
+            TextDelta("重新调用读取。"),
+            ToolCallStart("t1", "read"),
+            ToolCallComplete("t1", "read", {"path": "ok.txt"}),
+            StreamEnd(stop_reason="tool_calls"),
+        ],
+        [TextDelta("已完成读取。"), StreamEnd(stop_reason="stop")],
+    ]
+    conv = Conversation()
+    conv.add_user("task")
+    provider = RecordingProvider(scripts)
+
+    async def collect():
+        async def approve(_request):
+            return "allow_once"
+
+        agent = Agent(provider, new_default_registry(tmp_path), "system",
+                      permission_prompt=approve, cwd=str(tmp_path))
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert error_of(events) is None
+    assert provider.calls == 3
+    assert any(ev.reset_text for ev in events)
+    retry_notices = notices(events)
+    assert any(
+        "DSML" in note and "未实际执行" in note and f"1/{MALFORMED_TOOL_CALL_MAX_RETRIES}" in note
+        for note in retry_notices
+    )
+    assert "DSML" in seen_reminders[1]
+    assert all("DSML" not in (msg.content or "") for msg in conv.history)
+    assert conv.history[-1].content == "已完成读取。"
+
+
+def test_repeated_leaked_dsml_markup_aborts_cleanly_without_polluting_history(tmp_path):
+    """连续两次泄露 DSML 时清空脏文本并明确报错终止，不伪装成已完成回复。"""
+    from codepulse.agent import MALFORMED_TOOL_CALL_MAX_RETRIES
+    from codepulse.llm.errors import LLMError
+
+    scripts = [[TextDelta(LEAKED_DSML_SCREENSHOT), StreamEnd(stop_reason="stop")] for _ in range(4)]
+    conv = Conversation()
+    conv.add_user("task")
+    provider = ScriptedProvider(scripts)
+
+    async def collect():
+        async def approve(_request):
+            return "allow_once"
+
+        agent = Agent(provider, new_default_registry(tmp_path), "system",
+                      permission_prompt=approve, cwd=str(tmp_path))
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert provider.calls == MALFORMED_TOOL_CALL_MAX_RETRIES + 1
+    assert sum(1 for ev in events if ev.reset_text) >= 2
+    err = error_of(events)
+    assert isinstance(err, LLMError)
+    assert "DSML" in str(err)
+    assert "未实际执行" in str(err)
+    assert all("DSML" not in (msg.content or "") for msg in conv.history)
+    assert conv.history[-1].turn_status == "failed"
+
+
+def test_quoted_dsml_explanation_is_not_retried(tmp_path):
+    """回复在 Markdown 代码块中解释 DSML 时，不得误判为工具调用泄露。"""
+    explanation = f"这是服务端未解析的原始标记示例：\n\n```text\n{LEAKED_DSML_SCREENSHOT}\n```"
+    conv = Conversation()
+    conv.add_user("这是什么情况")
+    provider = ScriptedProvider([[TextDelta(explanation), StreamEnd(stop_reason="stop")]])
+
+    async def collect():
+        agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path))
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert provider.calls == 1
+    assert error_of(events) is None
+    assert not any(ev.reset_text for ev in events)
+    assert conv.history[-1].content == explanation

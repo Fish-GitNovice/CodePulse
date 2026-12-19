@@ -543,7 +543,7 @@ def test_cancelled_turn_keeps_body_clean_and_shows_stopped_header(window, monkey
     assert not reply.body.isVisible()
     assert not reply.footer.isVisible()
     assert reply.activity is not None and reply.activity._outcome == "已停止"
-    assert reply.activity.header.property("show_divider") is False
+    assert "paintEvent" not in type(reply.activity.header).__dict__, "收尾行与正文之间不再画分隔线"
 
 
 def test_restored_cancelled_turn_suppresses_synthetic_notice(window):
@@ -565,7 +565,7 @@ def test_restored_cancelled_turn_suppresses_synthetic_notice(window):
     assert not reply.body.isVisible()
     assert not reply.footer.isVisible()
     assert reply.activity is not None and reply.activity._outcome == "已停止"
-    assert reply.activity.header.property("show_divider") is False
+    assert "paintEvent" not in type(reply.activity.header).__dict__, "收尾行与正文之间不再画分隔线"
 
 
 def test_recall_while_busy_does_not_stop_when_cancelled_and_stops_when_confirmed(window, monkeypatch):

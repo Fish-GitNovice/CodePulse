@@ -237,26 +237,25 @@ def test_new_task_pill_matches_recent_session_pill_size_and_alignment(window):
     item_rect = window.recent_box.visualItemRect(item)
     session_area = theme.sidebar_row_area(item_rect).translated(
         window.recent_box.viewport().mapTo(sidebar, QPoint(0, 0)))
-    assert button_area.left() == 8
+    assert button_area.left() == window.left_rail.width() + 8
     assert button_area.left() == session_area.left()
-    assert button_area.left() == window.sidebar_navigation.settings_destination.mapTo(sidebar, QPoint(0, 0)).x()
+    assert window.sidebar_navigation.settings_destination.mapTo(sidebar, QPoint(0, 0)).x() == 8
     assert button_area.right() == session_area.right()
     assert button_area.width() == session_area.width()
     assert button_area.height() == session_area.height()
 
 
 def test_sidebar_header_nav_pills_gap(window):
-    """「新任务」「定时任务」「插件」相邻胶囊的视觉缝隙保持在 4 逻辑像素（含各 1px 内缩）。"""
+    """「新任务」与「搜索会话」在侧栏头部垂直对齐，定时任务与插件归入最左侧导航栏。"""
     from PySide6.QtCore import QPoint
-    from codepulse.desktop.theme import desktop_theme as theme
 
     QTest.qWait(40)
-    sidebar = window.navigation_sidebar
-    pills = [
-        theme.sidebar_row_area(btn.rect()).translated(btn.mapTo(sidebar, QPoint(0, 0)))
-        for btn in (window.new_button, window.schedules_button, window.plugins_button)
-    ]
-    assert pills[1].top() - pills[0].bottom() == 4
-    assert pills[2].top() - pills[1].bottom() == 4
+    rail = window.left_rail
+    new_rect = window.new_button.geometry()
+    search_rect = window.session_search.geometry()
+    assert search_rect.top() >= new_rect.bottom()
+    assert rail.isAncestorOf(window.schedules_button)
+    assert rail.isAncestorOf(window.plugins_button)
+    assert window.plugins_button.mapTo(rail, QPoint()).y() > window.schedules_button.mapTo(rail, QPoint()).y()
 
 

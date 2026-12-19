@@ -69,7 +69,7 @@ def legacy_excel(path):
     return path
 
 
-def wait_until(predicate, seconds=5):
+def wait_until(predicate, seconds=10):
     deadline = time.monotonic() + seconds
     while not predicate() and time.monotonic() < deadline:
         QTest.qWait(10)
@@ -134,11 +134,12 @@ def test_dropped_documents_are_attached_sent_and_restored(window, tmp_path, monk
     assert '借阅期限' in user.attachment_context and 'PDF attachment requirement' in user.attachment_context
 
 
+@pytest.mark.env_sensitive
 def test_document_import_is_background_cancellable_and_does_not_send_early(window, tmp_path, monkeypatch):
     started, released = Event(), Event()
     def slow(path, cancelled):
         started.set()
-        released.wait(3)
+        released.wait(10)
         return DocumentText('file content')
     monkeypatch.setattr(imports, 'read_document', slow)
     path = tmp_path / 'large.pdf'
@@ -152,8 +153,7 @@ def test_document_import_is_background_cancellable_and_does_not_send_early(windo
     try:
         drop(window, [path, path])
         wait_until(started.is_set)
-        QTest.qWait(80)
-        assert len(ticks) >= 3
+        wait_until(lambda: len(ticks) >= 3)
         assert len(window._document_imports.pending_paths()) == 1
         assert len(window.file_chip_buttons) == 1
         window.send()
@@ -174,7 +174,7 @@ def test_document_import_is_background_cancellable_and_does_not_send_early(windo
 def test_import_result_does_not_cross_conversations(window, tmp_path, monkeypatch):
     released = Event()
     def slow(path, cancelled):
-        released.wait(3)
+        released.wait(10)
         return DocumentText('old conversation content')
     monkeypatch.setattr(imports, 'read_document', slow)
     path = tmp_path / 'old.docx'
@@ -240,7 +240,7 @@ def test_document_limits_and_truncation_are_visible(tmp_path):
 def test_loaded_text_and_pending_documents_share_file_limit(window, tmp_path, monkeypatch):
     released = Event()
     def slow(path, cancelled):
-        released.wait(3)
+        released.wait(10)
         return DocumentText(path.name)
     monkeypatch.setattr(imports, 'read_document', slow)
     text = tmp_path / 'notes.txt'

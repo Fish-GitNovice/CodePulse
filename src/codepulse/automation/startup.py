@@ -21,16 +21,20 @@ def set_startup(enabled, home):
         executable = Path(windowless_python())
         arguments = subprocess.list2cmdline(['-m', 'codepulse.automation', 'serve', '--home', str(Path(home).resolve())])
         folder.mkdir(parents=True, exist_ok=True)
-        def literal(value):
-            return "'" + str(value).replace("'", "''") + "'"
-        script = ("$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut(" + literal(target) + ");"
-                  "$shortcut.TargetPath = " + literal(executable) + ";"
-                  "$shortcut.Arguments = " + literal(arguments) + ";"
-                  "$shortcut.WindowStyle = 7; $shortcut.Save()")
+        env = runtime_environment()
+        env['CP_LNK_TARGET'] = str(target)
+        env['CP_LNK_EXE'] = str(executable)
+        env['CP_LNK_ARGS'] = str(arguments)
+        script = (
+            "$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($env:CP_LNK_TARGET);"
+            "$shortcut.TargetPath = $env:CP_LNK_EXE;"
+            "$shortcut.Arguments = $env:CP_LNK_ARGS;"
+            "$shortcut.WindowStyle = 7; $shortcut.Save()"
+        )
         subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], check=True,
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
                        creationflags=subprocess.CREATE_NO_WINDOW,
-                       env=runtime_environment())
+                       env=env)
         return '已启用登录启动：' + str(target)
     target.unlink(missing_ok=True)
     return '已关闭自动化服务的登录启动（现有后台服务继续运行）'

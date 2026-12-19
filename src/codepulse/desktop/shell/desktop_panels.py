@@ -1777,6 +1777,9 @@ class ContextRing(QWidget):
         """点击圆环弹上下文窗口分解卡片；空会话不弹。"""
         from codepulse.desktop.theme.desktop_tooltip import hide_active_tooltip
         hide_active_tooltip()
+        meter = getattr(self.app_window, "speed_meter", None)
+        if meter is not None and meter.popup.isVisible():
+            meter.hide_popup()
         self.refresh()
         if self.used <= 0:
             self.hide_popup()

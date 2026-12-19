@@ -276,3 +276,105 @@ def test_turn_error_redacts_secrets_in_history(tmp_path):
     assert 'sk-secret1234567890abcdef' not in saved_error
     assert 'pass@h.local' not in saved_error
     assert '[redacted]' in saved_error
+
+
+def test_resume_cached_run_warns_instead_of_stale_ok_and_runs_after_write(tmp_path):
+    cmd_args = {'command': 'echo fresh-run'}
+    key = hashlib.sha256(encoded(['run', cmd_args]).encode()).hexdigest()
+
+    # Without any workspace edit, hitting _recovered_results must not silently return OLD CACHED OUTPUT.
+    provider1 = Provider([
+        [ToolCallComplete('r1', 'run', cmd_args), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('需先核对'), StreamEnd()],
+    ])
+    agent1 = agent_for(tmp_path, provider1)
+    agent1._recovered_results[key] = {'content': 'OLD CACHED OUTPUT', 'is_error': False, 'code': 'ok'}
+    executed1 = []
+
+    async def exec_run1(args):
+        executed1.append(args)
+        return Result('NEW OUTPUT')
+
+    import types
+    agent1.registry.get('run').execute = exec_run1
+    conv1 = Conversation()
+    conv1.add_user('继续')
+    events1 = collect(agent1, conv1)
+    res1 = next(ev.tool.result for ev in events1 if ev.tool and ev.tool.result)
+    assert not executed1
+    assert res1.is_error and res1.code == 'already_executed'
+    assert '旧输出可能已过期' in res1.content
+
+    # After a verified write in the resumed turn, the cached run receipt is invalidated and executes fresh.
+    provider2 = Provider([
+        [ToolCallComplete('w1', 'write', {'path': 'a.txt', 'content': 'v2'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('r2', 'run', cmd_args), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已重跑'), StreamEnd()],
+    ])
+    agent2 = agent_for(tmp_path, provider2)
+    agent2._recovered_results[key] = {'content': 'OLD CACHED OUTPUT', 'is_error': False, 'code': 'ok'}
+    executed2 = []
+
+    async def exec_run2(args):
+        executed2.append(args)
+        return Result('NEW OUTPUT')
+
+    agent2.registry.get('run').execute = exec_run2
+    conv2 = Conversation()
+    conv2.add_user('改完重跑')
+    events2 = collect(agent2, conv2)
+    run_res2 = [ev.tool.result for ev in events2 if ev.tool and ev.tool.result and ev.tool.name == 'run'][0]
+    assert len(executed2) == 1
+    assert not run_res2.is_error and run_res2.content == 'NEW OUTPUT'
+
+
+def test_check_write_handles_mid_turn_tool_unregistration_without_crashing(tmp_path):
+    provider = Provider([
+        [ToolCallComplete('w1', 'write', {'path': 'out.txt', 'content': 'hello'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已完成写入'), StreamEnd()],
+    ])
+    agent = agent_for(tmp_path, provider)
+    write_tool = agent.registry.get('write')
+    orig_execute = write_tool.execute
+
+    async def execute_then_unregister(args):
+        res = await orig_execute(args)
+        agent.registry._tools.pop('write', None)
+        return res
+
+    write_tool.execute = execute_then_unregister
+    conv = Conversation()
+    conv.add_user('写入 out.txt')
+    events = collect(agent, conv)
+    tool_result = next(ev.tool.result for ev in events if ev.tool and ev.tool.result)
+    assert not tool_result.is_error
+    assert (tmp_path / 'out.txt').read_text(encoding='utf-8') == 'hello'
+    assert events[-1].done and events[-1].outcome == 'answered'
+
+
+def test_check_write_missing_tool_returns_verification_failed_instead_of_raising(tmp_path, monkeypatch):
+    provider = Provider([
+        [ToolCallComplete('w1', 'write', {'path': 'out.txt', 'content': 'hello'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('核验失败'), StreamEnd()],
+    ])
+    agent = agent_for(tmp_path, provider)
+    orig_validate = agent.registry.validate_arguments
+
+    def validate_then_remove(name, args):
+        res = orig_validate(name, args)
+        agent.registry._tools.pop('write', None)
+        return res
+
+    async def fake_execute(name, args, **kwargs):
+        (tmp_path / args['path']).write_text(args['content'], encoding='utf-8')
+        return Result('saved')
+
+    monkeypatch.setattr(agent.registry, 'validate_arguments', validate_then_remove)
+    monkeypatch.setattr(agent.registry, 'execute', fake_execute)
+    conv = Conversation()
+    conv.add_user('写入 out.txt')
+    events = collect(agent, conv)
+    tool_result = next(ev.tool.result for ev in events if ev.tool and ev.tool.result)
+    assert tool_result.is_error and tool_result.code == 'verification_failed'
+    assert '不在注册表中' in tool_result.content
+    assert events[-1].done and events[-1].outcome == 'answered'

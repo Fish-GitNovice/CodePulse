@@ -593,3 +593,32 @@ def test_pending_row_hides_attachment_names_when_text_is_present(qapp):
     QApplication.processEvents()
     assert mixed_row.preview.text() == 'notes.md、1 张图片'
     assert mixed_row.preview.toolTip() == '附件：notes.md、截图-1.png'
+
+
+def test_edit_middle_pending_message_preserves_queue_order(window):
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
+
+    window.busy = True
+    first = PendingMessage('第一条', {}, {}, kind='queued')
+    middle = PendingMessage('第二条', {}, {}, kind='queued')
+    last = PendingMessage('第三条', {}, {}, kind='queued')
+    window._pending_prompt_queue.extend([first, middle, last])
+    window._sync_pending_messages()
+
+    window.input.setPlainText('正在打的草稿')
+    window._edit_pending_message(middle)
+
+    assert window.input.toPlainText() == '第二条'
+    assert [m.text for m in window._pending_prompt_queue] == ['第一条', '正在打的草稿', '第三条']
+    window.busy = False
+
+
+def test_desktop_rewind_resets_auto_compact_fuse_via_context_runtime(window):
+    window.context_runtime.auto_compact.failed()
+    window.context_runtime.auto_compact.failed()
+    window.context_runtime.auto_compact.failed()
+    assert window.context_runtime.auto_compact.tripped() is True
+
+    window._recall_truncate(0)
+    assert window.context_runtime.auto_compact.consecutive_failures == 0
+    assert window.context_runtime.auto_compact.tripped() is False

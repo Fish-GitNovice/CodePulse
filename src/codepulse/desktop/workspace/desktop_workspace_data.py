@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 from PySide6.QtGui import QImageReader
 from shiboken6 import isValid
 from codepulse.documents.document_text import DOCUMENT_SUFFIXES, read_document
+from codepulse.mutations import win_long_path
 from codepulse.tool.search import IGNORED_DIRS
 from codepulse.tool.search_cache import FileListCache
 
@@ -53,7 +54,7 @@ class WorkspaceJob(QRunnable):
 
 def file_stamp(path):
     try:
-        stat = Path(path).stat()
+        stat = win_long_path(path).stat()
         return stat.st_mtime_ns, stat.st_size
     except OSError:
         return None
@@ -61,8 +62,9 @@ def file_stamp(path):
 
 def read_preview(path, cancelled):
     path = Path(path)
-    size = path.stat().st_size
-    if not path.is_file():
+    io_path = win_long_path(path)
+    size = io_path.stat().st_size
+    if not io_path.is_file():
         raise ValueError("请选择普通文件")
     if path.suffix.lower() in INLINE_VIDEO_SUFFIXES:
         return {"kind": "video", "path": path, "size": size}
@@ -85,7 +87,7 @@ def read_preview(path, cancelled):
         document = read_document(path, cancelled)
         return {"kind": "text", "text": document.text, "size": size, "path": path,
                 "truncated": document.truncated, "extracted_document": True}
-    with path.open("rb") as stream:
+    with io_path.open("rb") as stream:
         raw = stream.read(TEXT_LIMIT + 1)
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         text = raw[:TEXT_LIMIT].decode("utf-16", errors="replace")
@@ -108,7 +110,7 @@ def _walk_workspace_files(root: Path, cancelled, state: dict[str, bool]):
             return
         directory = pending.pop()
         try:
-            with os.scandir(directory) as entries:
+            with os.scandir(win_long_path(directory)) as entries:
                 for entry in entries:
                     if cancelled.is_set():
                         state["aborted"] = True
@@ -119,7 +121,7 @@ def _walk_workspace_files(root: Path, cancelled, state: dict[str, bool]):
                         break
                     if entry.is_symlink():
                         continue
-                    path = Path(entry.path)
+                    path = directory / entry.name
                     if entry.is_dir(follow_symlinks=False):
                         if entry.name not in SEARCH_SKIP:
                             pending.append(path)
@@ -171,15 +173,16 @@ def session_changes(project, session_id, cancelled, cache=None):
 
     directory = get_session_file_path(project, session_id).parent / "file-history"
     checkpoint = directory / "checkpoints.json"
-    if not checkpoint.exists():
+    io_checkpoint = win_long_path(checkpoint)
+    if not io_checkpoint.exists():
         return [], 0
-    if checkpoint.stat().st_size > 32_000_000:
+    if io_checkpoint.stat().st_size > 32_000_000:
         raise ValueError("检查点索引过大，请从本轮变更卡查看变更")
     stamp = file_stamp(checkpoint)
     if cache is not None and cache.get("index_stamp") == stamp:
         backups = cache["backups"]
     else:
-        data = json.loads(checkpoint.read_text(encoding="utf-8"))
+        data = json.loads(io_checkpoint.read_text(encoding="utf-8"))
         snapshots = data.get("snapshots", [])
         backups = snapshots[0].get("backups", {}) if snapshots else data.get("tracked", {})
     if not isinstance(backups, dict):
@@ -212,14 +215,16 @@ def session_changes(project, session_id, cancelled, cache=None):
                 continue
             before = ""
             if source is not None:
-                if source.stat().st_size > TEXT_LIMIT:
+                io_source = win_long_path(source)
+                if io_source.stat().st_size > TEXT_LIMIT:
                     raise ValueError("备份过大")
-                before = source.read_text(encoding="utf-8")
+                before = io_source.read_text(encoding="utf-8")
             after = ""
-            if path.exists():
-                if path.stat().st_size > TEXT_LIMIT:
+            io_path = win_long_path(path)
+            if io_path.exists():
+                if io_path.stat().st_size > TEXT_LIMIT:
                     raise ValueError("文件过大")
-                after = path.read_text(encoding="utf-8")
+                after = io_path.read_text(encoding="utf-8")
             if "\0" in before or "\0" in after:
                 raise ValueError("二进制文件")
             if before == after:
@@ -363,13 +368,14 @@ def git_uncommitted_changes(project, cancelled):
             if not (is_untracked or is_unborn_unstaged):
                 continue
             target = (repo / raw_name).resolve()
-            if not target.is_relative_to(repo) or not target.is_file():
+            io_target = win_long_path(target)
+            if not target.is_relative_to(repo) or not io_target.is_file():
                 continue
             try:
-                if target.stat().st_size > TEXT_LIMIT:
+                if io_target.stat().st_size > TEXT_LIMIT:
                     omitted += 1
                     continue
-                content = target.read_text(encoding='utf-8')
+                content = io_target.read_text(encoding='utf-8')
                 if '\0' in content or content.count('\n') > 30_000:
                     omitted += 1
                     continue
@@ -418,8 +424,9 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
             state = await service.status(repo)
             entry = next((item for item in state.get('files', []) if item.get('path') == repo_rel), None)
             if entry is not None and entry.get('index') == '?':
-                if target.is_file() or target.is_symlink():
-                    target.unlink()
+                io_target = win_long_path(target)
+                if io_target.is_file() or io_target.is_symlink():
+                    io_target.unlink()
                 return f'已移除未跟踪文件 {norm}'
             if state.get('head'):
                 res = await service.call(
@@ -427,8 +434,9 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
                 )
             else:
                 res = await service.call(repo, 'rm', '--cached', '-f', '--', repo_rel, read_only=False)
-                if target.is_file():
-                    target.unlink()
+                io_target = win_long_path(target)
+                if io_target.is_file():
+                    io_target.unlink()
             if res.exit_code != 0:
                 detail = (res.stderr or res.stdout or b'').decode('utf-8', 'replace').strip()
                 raise GitError('git_error', detail or f'撤销 {norm} 失败')
@@ -445,9 +453,10 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
 
     directory = get_session_file_path(project, session_id).parent / 'file-history'
     checkpoint = directory / 'checkpoints.json'
-    if not checkpoint.exists():
+    io_checkpoint = win_long_path(checkpoint)
+    if not io_checkpoint.exists():
         raise ValueError('当前会话没有可恢复的检查点')
-    data = json.loads(checkpoint.read_text(encoding='utf-8'))
+    data = json.loads(io_checkpoint.read_text(encoding='utf-8'))
     snapshots = data.get('snapshots', [])
     backups = snapshots[0].get('backups', {}) if snapshots else data.get('tracked', {})
     backup_found = False
@@ -463,21 +472,23 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
     if not backup_found:
         raise ValueError(f'{norm} 没有可恢复的会话检查点')
     with file_lock(target):
-        if target.exists():
+        io_target = win_long_path(target)
+        if io_target.exists():
             foreign = find_foreign_file_owner(root, target, session_id)
             if foreign is not None:
                 owner = str(foreign.get('session_id') or '')
                 raise ValueError(f'{norm} 已被其他会话（{owner}）修改或交付，已阻止撤销以避免误删新内容')
         if backup is None:
-            if target.is_file() or target.is_symlink():
-                target.unlink()
+            if io_target.is_file() or io_target.is_symlink():
+                io_target.unlink()
             return f'已删除会话中新建的 {norm}'
         if not isinstance(backup, str) or not re.fullmatch(r'[0-9a-f]{64}\.bak', backup):
             raise ValueError('检查点备份文件无效')
         source = (directory / backup).resolve()
-        if not source.is_relative_to(directory.resolve()) or not source.is_file():
+        io_source = win_long_path(source)
+        if not source.is_relative_to(directory.resolve()) or not io_source.is_file():
             raise ValueError('检查点备份文件已丢失')
-        with source.open('rb') as handle:
+        with io_source.open('rb') as handle:
             content = handle.read(MAX_EDIT_BYTES + 1)
         if len(content) > MAX_EDIT_BYTES or hashlib.sha256(content).hexdigest() + '.bak' != backup:
             raise ValueError('检查点备份文件校验失败')

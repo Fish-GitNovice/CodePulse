@@ -12,6 +12,7 @@ token 估算单位外推（CJK 字符按每字 1 token、其余按 3.5 字符 1 
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -26,6 +27,7 @@ from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlo
 # CJK 统一表意文字、扩展 A、日文假名、韩文谚文、CJK 标点与全角符号。
 _CJK_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]")
 _CJK_RUN_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
+_CONVERSATION_IDS = itertools.count(1)
 
 
 def text_units(text: str) -> int:
@@ -147,6 +149,7 @@ class Conversation:
     compactions: int = field(default=0, repr=False, compare=False)
     #: 单调递增的历史版本号：用于 L4 压缩提交前的并发变更检测。
     version: int = field(default=0, repr=False, compare=False)
+    instance_id: int = field(default_factory=_CONVERSATION_IDS.__next__, init=False, repr=False, compare=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
     @classmethod
@@ -171,9 +174,10 @@ class Conversation:
     def _append(self, message: Message) -> None:
         if message.created_at is None:
             message.created_at = time.time()
-        # Persist before publishing the message to the in-memory history.
-        self._notify(self.on_append, message)
         with self._lock:
+            # Persist under _lock so concurrent replace_messages / compare_and_replace
+            # cannot snapshot history without `message` and overwrite disk after on_append.
+            self._notify(self.on_append, message)
             if self._units_list == id(self.history) and self._units_count == len(self.history):
                 msg_units, breakdown = _message_units_detailed(message)
                 self._units += msg_units

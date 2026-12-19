@@ -57,13 +57,14 @@ def probe(payload: dict) -> dict:
             extracted: list[dict] = []
             remaining = text_limit
             for page in reader.pages[:max_pages]:
-                content = page.extract_text() or ''
-                if len(content) > remaining:
-                    content = content[:remaining]
+                if remaining <= 0:
+                    break
+                original = page.extract_text() or ''
+                content = original[:remaining] if len(original) > remaining else original
                 remaining -= len(content)
-                has_image = _page_has_image(page) if len(content.strip()) < 80 else False
+                has_image = _page_has_image(page) if len(original.strip()) < 80 else False
                 extracted.append({'text': content, 'has_image': has_image})
-                if remaining <= 0 and not has_image:
+                if remaining <= 0:
                     break
             result['extracted'] = extracted
     return result

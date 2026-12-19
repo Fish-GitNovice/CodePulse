@@ -122,8 +122,14 @@ def _reduce(s, e):
         phase = {'end_turn': 'done', 'error': 'error', 'interrupted': 'cancelled'}.get(e['reason'])
         if phase is None:
             return s
+        blocks = tuple(
+            replace(b, done=True, status='failed')
+            if b.kind == 'tool' and not b.done and b.status not in {'completed', 'failed'}
+            else replace(b, done=True)
+            for b in s.blocks
+        )
         return replace(s, phase=phase, agent_phase='model_done', error=None if e['reason'] == 'end_turn' else s.error,
-                       blocks=tuple(replace(b, done=True) for b in s.blocks))
+                       blocks=blocks)
     if t in {'text.delta', 'thought.delta'}:
         if s.phase in {'done', 'cancelled', 'error'}:
             return s

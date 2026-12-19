@@ -50,6 +50,7 @@ _TURN_WINDOW_FLAGS: tuple[str, ...] = (
     "_turn_stage", "_last_error", "_stopped", "_input_locked",
     "_session_hooks_started", "_session_ended", "_turn_attachment_context",
     "_overview_tool_calls", "_overview_plan", "_overview_last_elapsed_sec",
+    "_session_telemetry",
 )
 _TURN_RESET_DEFAULTS: tuple[tuple[str, object], ...] = (
     ("_turn_stage", ""), ("_last_error", ""), ("_stopped", False),
@@ -359,7 +360,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             (conversation._anchor_input_tokens, conversation._anchor_units),
             (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint,
             activity_disclosures=tuple(activity_disclosures), pending_messages=tuple(w._pending_prompt_queue),
-            last_input=getattr(w, "last_input_tokens", None))
+            last_input=getattr(w, "last_input_tokens", None),
+            telemetry=getattr(w, "_session_telemetry", None))
         self.session_states.move_to_end(key)
         if len(self.session_states) > self._max_session_states:
             for candidate_key in list(self.session_states):
@@ -472,6 +474,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = state.usage if valid else _archived_usage(w)
             w.last_input_tokens = state.last_input if valid else _archived_last_input(w)
+            if valid and getattr(state, "telemetry", None) is not None:
+                w._session_telemetry = state.telemetry
+            else:
+                self._hydrate_archived_telemetry()
             w._refresh_attachments()
             if valid and rebuilt:
                 for index, process, tools, full in state.expanded_rows:
@@ -514,11 +520,15 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._overview_tool_calls = []
             w._overview_plan = None
             w._overview_last_elapsed_sec = 0.0
+            self._hydrate_archived_telemetry()
             w._refresh_attachments()
         ring = getattr(w, "context_ring", None)
         if ring is not None:
             used = state.context_used if valid and state.context_signature == self._context_signature(w.conversation) else None
             ring.refresh(used=used, defer_overhead=True)
+        refresh_meter = getattr(w, "_refresh_speed_meter", None)
+        if callable(refresh_meter):
+            refresh_meter()
         w._input_changed()
         overview = getattr(w, "overview_store", None)
         if overview is not None:
@@ -567,7 +577,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             theme.current(), page_cost(conversation, len(w.transcript.messages)),
             w.input.toPlainText(), dict(w._attached_files), dict(w._attached_images),
             (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens),
-            last_input=getattr(w, "last_input_tokens", None))
+            last_input=getattr(w, "last_input_tokens", None),
+            telemetry=getattr(w, "_session_telemetry", None))
         if run is not None:
             run.page = page
         else:
@@ -959,8 +970,49 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 w.transcript.start_message_before(_anchor, 'assistant', supersede=False, continuation=_cont, turn_head=_head)
             w.transcript.start_activity(w._turn_started, continuation=_cont)
 
+    def _hydrate_archived_telemetry(self) -> None:
+        from codepulse.session_telemetry import SessionTelemetry, load_session_telemetry
+
+        w = self.window
+        fallback_usage = (
+            getattr(w, "total_input_tokens", 0),
+            getattr(w, "total_output_tokens", 0),
+            getattr(w, "cache_read_tokens", 0),
+            getattr(w, "cache_write_tokens", 0),
+        )
+        metadata = getattr(self, "_view_metadata", None)
+        fallback_model = str(getattr(metadata, "model", "") or "")
+        if not fallback_model:
+            providers = getattr(w, "providers", None) or ()
+            p_idx = int(getattr(w, "provider_index", 0) or 0)
+            if 0 <= p_idx < len(providers):
+                fallback_model = str(getattr(providers[p_idx], "model", "") or "")
+        session_id = getattr(w, "session_id", None)
+        if not session_id:
+            telemetry = SessionTelemetry()
+            telemetry.seed_legacy_usage(fallback_usage, model=fallback_model)
+            w._session_telemetry = telemetry
+            return
+        try:
+            session_dir = get_session_file_path(w.project, session_id).parent
+        except ValueError:
+            telemetry = SessionTelemetry()
+            telemetry.seed_legacy_usage(fallback_usage, model=fallback_model)
+            w._session_telemetry = telemetry
+            return
+        w._session_telemetry = load_session_telemetry(
+            session_dir,
+            fallback_usage=fallback_usage,
+            fallback_model=fallback_model,
+        )
+
     def _handle_model_event(self, event):
         w = self.window
+        telemetry = getattr(w, "_session_telemetry", None)
+        if telemetry is None:
+            from codepulse.session_telemetry import SessionTelemetry
+            telemetry = SessionTelemetry()
+            w._session_telemetry = telemetry
         if getattr(event, 'user_message', ''):
             self._handle_steered_user_message(event)
         if getattr(event, 'outcome', ''):
@@ -989,15 +1041,39 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.cache_write_tokens = step_cache_write
             w.last_input_tokens = step_uncached
         if has_input or getattr(event, "output_tokens", 0):
+            resp_model = str(getattr(event, "response_model", "") or "").strip()
+            if not resp_model:
+                cfg = getattr(w, "_turn_provider_config", None)
+                if cfg is None:
+                    providers = getattr(w, "providers", None) or ()
+                    p_idx = int(getattr(w, "provider_index", 0) or 0)
+                    cfg = providers[p_idx] if 0 <= p_idx < len(providers) else None
+                resp_model = str(getattr(cfg, "model", "") or "").strip()
+            telemetry.finish_step(
+                model=resp_model,
+                input_tokens=int(getattr(event, "input_tokens", 0) or 0),
+                output_tokens=int(getattr(event, "output_tokens", 0) or 0),
+                cache_read=int(getattr(event, "cache_read", 0) or 0),
+                cache_write=int(getattr(event, "cache_write", 0) or 0),
+                input_includes_cache=bool(getattr(event, "input_includes_cache", False)),
+                elapsed_ms=float(getattr(event, "elapsed_ms", 0.0) or 0.0),
+                ttft_ms=float(getattr(event, "ttft_ms", 0.0) or 0.0),
+            )
             w._refresh_usage()
         if getattr(event, "compact", None) is not None:
             w._show_compact(event.compact)
         if getattr(event, "iteration", 0):
+            telemetry.begin_step()
+            if hasattr(w, "_refresh_speed_meter"):
+                w._refresh_speed_meter()
             w._stage("等待模型响应")
             activity = w.transcript.activity()
             if activity is not None:
                 activity.begin_waiting(event.iteration)
         if getattr(event, "reset_text", False) and w.transcript.current is not None:
+            telemetry.reset_active_step()
+            if hasattr(w, "_refresh_speed_meter"):
+                w._refresh_speed_meter()
             w.transcript.current.reset_body()
             w.transcript.current.body.hide()
             activity = w.transcript.activity()
@@ -1005,14 +1081,54 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 activity.reset_reasoning()
                 activity.begin_waiting()
                 w._stage("正在重新连接模型")
-        if getattr(event, "thinking", "") and w.show_thinking:
-            w.transcript.reasoning(event.thinking)
+        is_cancel_text = bool(
+            getattr(event, "stop_reason", None) == "cancelled"
+            and event.text in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}
+        )
+        stream_toks = int(getattr(event, "stream_output_tokens", 0) or 0)
+        stream_ms = float(getattr(event, "stream_elapsed_ms", 0.0) or 0.0)
+        stream_ttft = float(getattr(event, "ttft_ms", 0.0) or 0.0)
+        thinking_delta = getattr(event, "thinking", "") or ""
+        text_delta = "" if is_cancel_text else (getattr(event, "text", "") or "")
+        tool_req = bool(event.tool is not None and event.tool.phase == ToolPhase.REQUESTED)
+        if thinking_delta or text_delta or tool_req or stream_toks > 0:
+            if telemetry.note_stream_delta(
+                text=text_delta,
+                thinking=thinking_delta,
+                has_tool=tool_req,
+                stream_output_tokens=stream_toks,
+                stream_elapsed_ms=stream_ms,
+                ttft_ms=stream_ttft,
+            ):
+                if hasattr(w, "_refresh_speed_meter"):
+                    w._refresh_speed_meter()
+        is_tool_stream_progress = bool(
+            stream_toks > 0
+            and not thinking_delta
+            and not text_delta
+            and not event.tool
+            and not getattr(event, "text_done", False)
+            and not event.notice
+            and getattr(event, "retry", None) is None
+            and not event.err
+            and not getattr(event, "done", False)
+            and not getattr(event, "output_tokens", 0)
+            and not getattr(event, "input_tokens", 0)
+        )
+        if is_tool_stream_progress:
+            activity = w.transcript.activity()
+            if activity is not None and hasattr(activity, "note_tool_stream_progress"):
+                activity.note_tool_stream_progress()
+            w._stage("正在生成工具参数")
+        if thinking_delta and w.show_thinking:
+            w.transcript.reasoning(thinking_delta)
             w._stage("正在思考")
-        if event.text:
-            if not (getattr(event, "stop_reason", None) == "cancelled"
-                    and event.text in {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}):
-                w._append(event.text)
-                w._stage("正在回复")
+        if text_delta:
+            activity = w.transcript.activity()
+            if activity is not None and hasattr(activity, "note_text_queued"):
+                activity.note_text_queued()
+            w._append(text_delta)
+            w._stage("正在回复")
         if getattr(event, 'text_done', False):
             activity = w.transcript.activity()
             if activity is not None:
@@ -1024,6 +1140,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._stage("正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果")
             if event.tool.approval_status:
                 w._stage({'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status])
+            if event.tool.phase == ToolPhase.END:
+                if telemetry.note_tool_end(event.tool.tool_id, getattr(event.tool, "duration_ms", None)):
+                    meter = getattr(w, "speed_meter", None)
+                    if meter is not None and meter.popup.isVisible():
+                        meter.refresh()
             overview = getattr(w, "overview_store", None)
             if overview is not None:
                 overview.on_tool_event(event.tool)
@@ -1037,20 +1158,43 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             if activity is not None:
                 activity.phase_label.set_retry(event.retry)
         if event.err:
+            telemetry.cancel_or_fail_step()
+            if hasattr(w, "_refresh_speed_meter"):
+                w._refresh_speed_meter()
             w._last_error = str(event.err)
             if w.transcript.current is None:
                 w.transcript.start_message('assistant')
-            w.transcript.current.stream.finish('error', {
-                'code': type(event.err).__name__, 'message': str(event.err)})
+            err_payload: dict[str, object] = {
+                'code': type(event.err).__name__,
+                'message': str(event.err),
+            }
+            retries = getattr(event.err, 'retries', None)
+            if isinstance(retries, int) and not isinstance(retries, bool) and retries > 0:
+                err_payload['retries'] = retries
+            status_code = getattr(event.err, 'status_code', None)
+            if status_code is not None:
+                err_payload['status_code'] = status_code
+            w.transcript.current.stream.finish('error', err_payload)
         if getattr(event, "stop_reason", None) == "cancelled":
+            telemetry.cancel_or_fail_step()
+            if hasattr(w, "_refresh_speed_meter"):
+                w._refresh_speed_meter()
             w._stopped = True
         if getattr(event, 'done', False):
+            telemetry.cancel_or_fail_step()
+            if hasattr(w, "_refresh_speed_meter"):
+                w._refresh_speed_meter()
             self._finish_reply()
             w._stage('正在收尾')
             w._set_status('回复已结束，正在收尾')
 
     def _handle_terminal_error_or_cancel(self, item):
         w = self.window
+        telemetry = getattr(w, "_session_telemetry", None)
+        if telemetry is not None:
+            telemetry.cancel_or_fail_step()
+            if hasattr(w, "_refresh_speed_meter"):
+                w._refresh_speed_meter()
         is_failure = isinstance(item, events.Failure)
         if is_failure:
             w._last_error = item.text
@@ -1103,6 +1247,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         ring = getattr(w, "context_ring", None)
         if ring is not None:
             ring.refresh()
+        telemetry = getattr(w, "_session_telemetry", None)
+        if telemetry is not None:
+            telemetry.cancel_or_fail_step()
+        if hasattr(w, "_refresh_speed_meter"):
+            w._refresh_speed_meter()
         overview = getattr(w, "overview_store", None)
         if overview is not None:
             overview.on_turn_finished()
@@ -1183,10 +1332,6 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._pending_selection = None
         self._loader.cancel_pending()
         self._cancel_staged_restore()
-        if not self._closed:
-            status = getattr(self.window, "status", None)
-            if status is not None and status.text() == "正在打开会话…":
-                self.window._set_status("")
 
     @staticmethod
     def _requires_background_load(project, session_id):
@@ -1204,8 +1349,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             archive = get_session_file_path(str(project), session_id)
         except ValueError:
             return False  # Let load_session report the invalid ID normally.
+        from codepulse.mutations import win_long_path
         try:
-            if archive.stat().st_size >= SYNC_LOAD_BYTES:
+            if win_long_path(archive).stat().st_size >= SYNC_LOAD_BYTES:
                 return True
         except OSError:
             pass  # A missing file is load_session's error to raise.
@@ -1319,8 +1465,6 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 deliver,
             )
             self._sync_meta_warm_gate()
-            if announce:
-                w._set_status("正在打开会话…")
             return True
         try:
             metadata, conv = load_session(str(project), session_id)
@@ -1361,9 +1505,6 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
     def _discard_stale_open(self, on_failure, *, announce: bool, reason: str) -> None:
         if self._closed:
             return
-        status = getattr(self.window, "status", None)
-        if announce and status is not None and status.text() == "正在打开会话…":
-            self.window._set_status("")
         self._notify_open_failure(RuntimeError(reason), on_failure)
 
     def _enqueue_deferred_cache(self, pending: list) -> None:

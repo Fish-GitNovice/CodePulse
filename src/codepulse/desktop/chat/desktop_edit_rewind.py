@@ -92,12 +92,15 @@ class EditRewindController:
         history = getattr(self._app, "file_history", None)
         if history is None or not getattr(history, "snapshots", None):
             # 没有检查点也要先确认：撤回是不可逆动作，绝不静默删轮，也不在确认前停掉运行中的回复。
+            expected_conv = self._app.conversation
             prompt = (
                 "当前回复正在进行中，确认后将先停止并撤回这条消息及其后的对话（没有可还原的文件检查点）。"
                 if self._app.busy else
                 "撤回这条消息及其后的对话？没有可还原的文件检查点。"
             )
             if self._app._confirm("确认撤回", prompt, "撤回"):
+                if self._app.conversation is not expected_conv or message not in self._app.transcript.messages:
+                    return
                 self._execute_confirmed_recall(message, index, target_content, None, False)
             return
         if self._app._edit_probe_job is not None:
@@ -278,6 +281,11 @@ class EditRewindController:
                     if callable(sync_pending):
                         sync_pending()
         self._app.conversation.replace_messages(messages)
+        # 与 TUI 对齐：回滚后上下文回到检查点，重置自动压缩熔断计数以免永久失效。
+        runtime = getattr(self._app, "context_runtime", None)
+        auto_compact = getattr(runtime, "auto_compact", None)
+        if auto_compact is not None and callable(getattr(auto_compact, "succeeded", None)):
+            auto_compact.succeeded()
         view = getattr(self._app, "conversation_view", None)
         if view is not None and hasattr(view, "note_user_activity"):
             view.note_user_activity()

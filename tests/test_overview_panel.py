@@ -1555,3 +1555,121 @@ def test_capsule_hides_historical_tasks_uses_muted_done_dot_and_auto_dismisses(w
         ctrl.content.render(orig_snap)
         ctrl.capsule.sync()
         ctrl.close_panel()
+
+
+def test_compact_capsule_renders_vector_glyph_and_count_pill_without_kanji(window):
+    """紧凑态无计数时不显示单字「概」，而是绘制圆形矢量微标；有计数时显示带状态圆点的迷你胶囊。"""
+    from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, PlanSnapshot, PlanStepItem
+
+    window.show()
+    window.resize(1280, 820)
+    window._set_chat_mode(True)
+    ctrl = window.overview_controller
+    store = window.overview_store
+    orig_snap = store.snapshot
+    try:
+        ctrl.close_panel()
+        window.file_workspace.show()
+        QApplication.processEvents()
+
+        # 1. 运行中但无子智能体/后台任务计数 -> 22x22 圆形微标，不再显示 "概"
+        busy_snap = OverviewSnapshot(session_id="compact-1", is_busy=True, turn_elapsed_text="5s")
+        store.snapshot = busy_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.compact
+        assert ctrl.capsule.pill.text() == ""
+        assert ctrl.capsule.pill.width() == ctrl.capsule.pill.height()
+        assert ctrl.capsule.pill.grab().size().width() > 0
+
+        # 2. 有任务进度但无计数 -> 圆形进度环
+        plan_snap = OverviewSnapshot(
+            session_id="compact-1",
+            is_busy=False,
+            plan=PlanSnapshot(
+                steps=(
+                    PlanStepItem(title="步骤一", status="completed"),
+                    PlanStepItem(title="步骤二", status="in_progress"),
+                ),
+                done_count=1,
+                total_count=2,
+            ),
+        )
+        store.snapshot = plan_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.pill.text() == ""
+        assert ctrl.capsule.pill._plan_done == 1
+        assert ctrl.capsule.pill._plan_total == 2
+        assert ctrl.capsule.pill.grab().size().width() > 0
+
+        # 3. 失败态无计数 -> 圆形叉号微标
+        failed_snap = OverviewSnapshot(
+            session_id="compact-1",
+            status_kind="failed",
+            plan=PlanSnapshot(
+                steps=(PlanStepItem(title="步骤一", status="in_progress"),),
+                done_count=0,
+                total_count=1,
+            ),
+        )
+        store.snapshot = failed_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.pill.text() == ""
+        assert ctrl.capsule.pill._state == "failed"
+        assert ctrl.capsule.pill.grab().size().width() > 0
+
+        # 4. 有后台/子智能体计数 -> 迷你胶囊带状态圆点 + 数字（宽度大于高度）
+        count_snap = OverviewSnapshot(session_id="compact-1", running_subagents=2)
+        store.snapshot = count_snap
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert ctrl.capsule.pill.text() == "2"
+        assert ctrl.capsule.pill.width() > ctrl.capsule.pill.height()
+        assert ctrl.capsule.pill.grab().size().width() > 0
+    finally:
+        ctrl.capsule.pill._anim_timer.stop()
+        window.file_workspace.hide()
+        store.snapshot = orig_snap
+        ctrl.content.render(orig_snap)
+        ctrl.capsule.sync()
+        ctrl.close_panel()
+
+
+def test_capsule_stays_expanded_when_chat_panel_has_room(window):
+    """未开右侧栏时按对话面板宽度决定展开，不能因正文右侧留白收窄而误缩成圆环。"""
+    from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot
+
+    window.show()
+    window._set_chat_mode(True)
+    window.file_workspace.hide()
+    ctrl = window.overview_controller
+    store = window.overview_store
+    orig_snap = store.snapshot
+    try:
+        ctrl.close_panel()
+        store.snapshot = OverviewSnapshot(session_id="expand-1", is_busy=True, turn_elapsed_text="40:14")
+        for size in ((940, 700), (1080, 820), (1280, 820)):
+            window.resize(*size)
+            window._layout_stage()
+            ctrl.capsule.sync()
+            QApplication.processEvents()
+            assert not ctrl.capsule.compact, f"{size} 对话面板足够宽，不应收成紧凑圆环"
+            assert ctrl.capsule.pill.text() == "运行中 40:14"
+
+        # 宽屏下即使展开右侧栏，只要留白足够也不强制收起。
+        window.resize(1920, 1080)
+        window.file_workspace.show()
+        window._layout_stage()
+        ctrl.capsule.sync()
+        QApplication.processEvents()
+        assert not ctrl.capsule.compact
+        assert ctrl.capsule.pill.text() == "运行中 40:14"
+    finally:
+        ctrl.capsule.pill._anim_timer.stop()
+        window.file_workspace.hide()
+        store.snapshot = orig_snap
+        ctrl.content.render(orig_snap)
+        ctrl.capsule.sync()
+        ctrl.close_panel()

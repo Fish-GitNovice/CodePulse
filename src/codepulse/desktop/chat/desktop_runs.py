@@ -66,8 +66,11 @@ SESSION_FIELDS = (
     "_pending_team_messages", "_pending_prompt",
     # 忙时排队与其乐观引导行：跨 park/restore 保留，切会话不打断用户排好的队。
     "_pending_prompt_queue",
+    "_steering_segments", "_steering_rows", "_steering_cut",
     # 概览面板单会话态：本轮工具时间线、计划文档与上轮总耗时，切会话自动隔离。
     "_overview_tool_calls", "_overview_plan", "_overview_last_elapsed_sec",
+    # 会话速度与吞吐统计态：切会话与后台运行隔离保存。
+    "_session_telemetry",
 )
 
 
@@ -100,6 +103,9 @@ class SessionTurn(SessionHost, TurnRunner):
         if not isinstance(services, list):
             services = window._automatic_memory_services = []
         self._automatic_memory_services = services
+        self._retry_continuation_note = str(getattr(window, "_retry_continuation_note", "") or "")
+        if hasattr(window, "_retry_continuation_note"):
+            window._retry_continuation_note = ""
         self._config_path = window._model_config_path()
         from codepulse.desktop.shell.desktop_runtime_setup import RuntimeSetupController
         from codepulse.reasoning import with_reasoning_level
@@ -503,11 +509,20 @@ class DesktopRuns:
         # 队列与乐观行属于被切走的会话（快照已存进 run.fields）；窗口回到干净态。
         w._pending_prompt_queue = deque()
         w._pending_guidance_rows = []
+        w._steering_segments = {}
+        w._steering_rows = {}
+        w._steering_cut = set()
+        if hasattr(w, "_deferred_message_action"):
+            w._deferred_message_action = None
         w._sync_pending_messages()
         w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
         w.tool_count = 0
         w.mcp_summary = []
         w.context_window = w._provider_window()
+        from codepulse.session_telemetry import SessionTelemetry
+        w._session_telemetry = SessionTelemetry()
+        if hasattr(w, "_refresh_speed_meter"):
+            w._refresh_speed_meter()
         w.send_controls.setCurrentWidget(w.send_button)
         w.permission_menu.setEnabled(not w.plan_mode)
         w._input_changed()
@@ -532,12 +547,44 @@ class DesktopRuns:
                 prev_ev, curr_ev = last.event, item.event
                 if _is_plain_text_event(prev_ev) and _is_plain_text_event(curr_ev):
                     run.pending[-1] = events.ModelEvent(
-                        replace(prev_ev, text=prev_ev.text + curr_ev.text), scope=item.scope
+                        replace(
+                            prev_ev,
+                            text=prev_ev.text + curr_ev.text,
+                            stream_output_tokens=max(prev_ev.stream_output_tokens, curr_ev.stream_output_tokens),
+                            stream_elapsed_ms=max(prev_ev.stream_elapsed_ms, curr_ev.stream_elapsed_ms),
+                            ttft_ms=curr_ev.ttft_ms or prev_ev.ttft_ms,
+                        ),
+                        scope=item.scope,
                     )
                     return
                 if _is_plain_thinking_event(prev_ev) and _is_plain_thinking_event(curr_ev):
                     run.pending[-1] = events.ModelEvent(
-                        replace(prev_ev, thinking=prev_ev.thinking + curr_ev.thinking), scope=item.scope
+                        replace(
+                            prev_ev,
+                            thinking=prev_ev.thinking + curr_ev.thinking,
+                            stream_output_tokens=max(prev_ev.stream_output_tokens, curr_ev.stream_output_tokens),
+                            stream_elapsed_ms=max(prev_ev.stream_elapsed_ms, curr_ev.stream_elapsed_ms),
+                            ttft_ms=curr_ev.ttft_ms or prev_ev.ttft_ms,
+                        ),
+                        scope=item.scope,
+                    )
+                    return
+                if (
+                    not getattr(prev_ev, "text", "") and not getattr(curr_ev, "text", "")
+                    and not getattr(prev_ev, "thinking", "") and not getattr(curr_ev, "thinking", "")
+                    and getattr(prev_ev, "stream_output_tokens", 0) > 0
+                    and getattr(curr_ev, "stream_output_tokens", 0) > 0
+                    and _is_plain_model_event(prev_ev, "text")
+                    and _is_plain_model_event(curr_ev, "text")
+                ):
+                    run.pending[-1] = events.ModelEvent(
+                        replace(
+                            prev_ev,
+                            stream_output_tokens=max(prev_ev.stream_output_tokens, curr_ev.stream_output_tokens),
+                            stream_elapsed_ms=max(prev_ev.stream_elapsed_ms, curr_ev.stream_elapsed_ms),
+                            ttft_ms=curr_ev.ttft_ms or prev_ev.ttft_ms,
+                        ),
+                        scope=item.scope,
                     )
                     return
                 if _is_plain_requested_tool_event(prev_ev) and _is_plain_requested_tool_event(curr_ev):
@@ -707,6 +754,10 @@ class DesktopRuns:
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = state.usage
             w.last_input_tokens = state.last_input
+            if getattr(state, "telemetry", None) is not None:
+                w._session_telemetry = state.telemetry
+            elif getattr(w, "_session_telemetry", None) is None:
+                w.conversation_view._hydrate_archived_telemetry()
         else:
             with QSignalBlocker(w.input):
                 w.input.clear()
@@ -717,6 +768,8 @@ class DesktopRuns:
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w)
             w.last_input_tokens = _archived_last_input(w)
+            if getattr(w, "_session_telemetry", None) is None:
+                w.conversation_view._hydrate_archived_telemetry()
         w._cancel_requested = run.runner._cancel_requested
         w.busy = True  # Finished, if buffered, must finalize the retained page.
         w._sync_pending_messages()

@@ -444,11 +444,11 @@ def test_window_frame_token_is_the_subtlest_that_still_shows():
 
 
 @pytest.mark.parametrize("mode,bg,fill,ring", [
-    ("light", "#fafafa", "#ffffff", "#dfdfdf"),
-    ("dark", "#1f1f1f", "#19191b", "#464648"),
+    ("light", "#fafafa", "#ffffff", "#ececef"),
+    ("dark", "#1b1b1c", "#212124", "#2f2f34"),
 ])
 def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mode, bg, fill, ring):
-    """「新任务」在 150% 缩放且纵坐标落在半物理像素时，四边仍是一格纯色 1px 细线。"""
+    """「新建任务」在 150% 缩放且纵坐标落在半物理像素时，四边仍是一格纯色 1px 细线。"""
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QRegion
     from codepulse.desktop.shell.desktop_aether import NavigationButton
@@ -456,7 +456,7 @@ def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mo
 
     previous = theme.current()
     theme.set_theme(mode)
-    button = NavigationButton("新任务", "plus", elevated=True)
+    button = NavigationButton("新建任务", "new_task", elevated=True)
     ratio = 1.5
     width, height = 244, 42
     ox, oy = 12, 89  # 89 * 1.5 = 133.5（半格物理像素）
@@ -638,4 +638,56 @@ def test_overlays_do_not_bulge_or_double_blend_window_corners(app):
             QApplication.processEvents()
     finally:
         window.close()
+
+
+@pytest.mark.parametrize("ratio", [1.0, 1.25, 1.5, 2.0])
+@pytest.mark.parametrize("origin,size", [
+    ((258, 34), (1014, 778)),
+    ((259, 35), (1015, 779)),
+])
+def test_main_panel_frame_keeps_all_four_one_pixel_edges_at_fractional_dpi(app, ratio, origin, size):
+    """主面板外框在 125%/150% 小数缩放与奇偶偏移/尺寸下，四条直边仍须保留 1 物理像素描边并与圆角对齐。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QRegion
+    from codepulse.desktop.shell.desktop_shell_frames import MainPanelFrame
+    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_RADIUS
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    ox, oy = origin
+    w, h = size
+    shell = QWidget()
+    shell.resize(ox + w + 16, oy + h + 16)
+    shell.setStyleSheet(f"background: {theme.token('canvas_shell')};")
+    card = QWidget(shell)
+    card.setGeometry(ox, oy, w, h)
+    card.setStyleSheet(f"background: {theme.token('canvas')};")
+    MainPanelFrame(card)
+
+    image = QImage(round(shell.width() * ratio), round(shell.height() * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(theme.token_color("canvas_shell"))
+    try:
+        with QPainter(image) as painter:
+            shell.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+    finally:
+        shell.close()
+
+    border = theme.token_color("canvas_border")
+    dl = math.floor(ox * ratio + 0.5)
+    dt = math.floor(oy * ratio + 0.5)
+    dr = math.floor((ox + w) * ratio + 0.5)
+    db = math.floor((oy + h) * ratio + 0.5)
+    cx = (dl + dr) // 2
+    cy = (dt + db) // 2
+    join_y = dt + math.ceil(MAIN_PANEL_RADIUS * ratio)
+
+    assert image.pixelColor(cx, dt) == border
+    assert image.pixelColor(cx, db - 1) == border
+    assert image.pixelColor(dl, cy) == border
+    assert image.pixelColor(dr - 1, cy) == border
+    assert image.pixelColor(dr - 2, cy) != border
+    assert image.pixelColor(cx, db - 2) != border
+    assert image.pixelColor(dr - 1, join_y) == border
+
 

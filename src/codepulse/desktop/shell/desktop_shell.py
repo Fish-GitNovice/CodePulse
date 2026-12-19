@@ -35,11 +35,11 @@ class WindowCommandBar(QFrame):
         with QPainter(self) as painter:
             if getattr(self.window(), "_wallpaper_effects_active", False):
                 paint_effects_header(self, painter)
-                return
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
-            # 菜单条横跨整个窗口上缘，必须沿窗口外形填充，否则左上/右上
-            # 圆角会被这条直角横带盖掉。
-            painter.fillPath(window_surface_path(self), theme.token_color('window_bar'))
+            else:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+                # 菜单条横跨整个窗口上缘，必须沿窗口外形填充，否则左上/右上
+                # 圆角会被这条直角横带盖掉。
+                painter.fillPath(window_surface_path(self), theme.token_color('window_bar'))
 
     def __init__(self, window):
         super().__init__()
@@ -47,7 +47,7 @@ class WindowCommandBar(QFrame):
         self.setObjectName('windowCommandBar')
         set_ui_height(self, WINDOW_BAR_HEIGHT)
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 0, 8, 0)
+        row.setContentsMargins(13, 0, 8, 0)
         row.setSpacing(10)
         window.side_toggle.setParent(self)
         row.addWidget(window.side_toggle)
@@ -86,6 +86,9 @@ class WindowCommandBar(QFrame):
         self.files_action = self.view_menu.addAction('右侧栏\tCtrl+B', window._toggle_file_workspace)
         self.view_menu.aboutToShow.connect(self.prepare_view)
         self.shortcuts_action = self.help_menu.addAction('键盘快捷键\tCtrl+/', self.shortcuts)
+        sidebar = getattr(window, 'navigation_sidebar', None)
+        if sidebar is not None:
+            sidebar.installEventFilter(self)
         self.apply_palette()
 
     def _add_menu(self, title):
@@ -140,9 +143,14 @@ class WindowCommandBar(QFrame):
             callback()
 
     def prepare_view(self):
-        self.files_action.setEnabled(self.w._settings_dialog is None
-                                    and not getattr(self.w, '_automation_active', False)
-                                    and not getattr(self.w, '_plugins_active', False))
+        has_aux = (
+            self.w._has_auxiliary_page()
+            if callable(getattr(self.w, "_has_auxiliary_page", None))
+            else (getattr(self.w, '_automation_active', False)
+                  or getattr(self.w, '_plugins_active', False)
+                  or getattr(self.w, '_usage_active', False))
+        )
+        self.files_action.setEnabled(self.w._settings_dialog is None and not has_aux)
 
     def shortcuts(self):
         # 模态窗挡住主窗，重复触发（菜单 / Ctrl+/）只把已开的窗提到前面。
@@ -194,9 +202,14 @@ class WindowCommandBar(QFrame):
             # 所以调色板随后再贴一次，供勾选框、滚动箭头这些 Qt 自绘部分取色。
             theme.style_widget(menu, menu_style(MENU_BAR_ITEMS, font_size=13))
             white_palette(menu)
+        self.update()
 
 
     def eventFilter(self, watched, event):
+        sidebar = getattr(self.w, 'navigation_sidebar', None)
+        if watched is sidebar and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            self.update()
+            return False
         # QMenuBar consumes clicks even between its actions. Treat only those
         # blank spots as title-bar space, leaving menu actions interactive.
         if (watched is self.menus

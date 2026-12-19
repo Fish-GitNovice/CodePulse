@@ -52,7 +52,11 @@ def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
     else:
         try:
             pgid = os.getpgid(process.pid)
-            os.killpg(pgid, signal.SIGTERM if grace_seconds > 0 else signal.SIGKILL)
+            sig = signal.SIGTERM if grace_seconds > 0 else signal.SIGKILL
+            if pgid == process.pid and pgid != os.getpgrp():
+                os.killpg(pgid, sig)
+            else:
+                os.kill(process.pid, sig)
         except (OSError, ProcessLookupError, PermissionError):
             pass
         if grace_seconds > 0:
@@ -61,7 +65,11 @@ def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
                 time.sleep(0.02)
         if process.poll() is None:
             try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                pgid = os.getpgid(process.pid)
+                if pgid == process.pid and pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.kill(process.pid, signal.SIGKILL)
             except (OSError, ProcessLookupError, PermissionError):
                 pass
     if process.poll() is None:

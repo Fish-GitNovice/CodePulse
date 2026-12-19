@@ -58,7 +58,7 @@ def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = Non
             path = path.resolve()
             if not path.is_relative_to(boundary):
                 return f"<!-- @include 路径超出允许范围，已跳过: {path} -->"
-            if depth > 1 and secret_file_name(str(path)):
+            if secret_file_name(str(path)):
                 return f"<!-- @include 凭据文件已跳过: {path.name} -->"
             if path in visited:
                 return f"<!-- @include 检测到环路，已跳过: {path} -->"

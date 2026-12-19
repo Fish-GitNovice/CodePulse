@@ -27,6 +27,7 @@ from ..process_runtime import kill_process_tree, run_process
 from ..process_guard import ProcessProtectionError
 from ..child_env import filtered_environment
 from ..http_redirects import open_authenticated
+from ..secret_guard import redact
 
 SubagentRunner = Callable[[SubagentAction, Payload, float, bool], Awaitable["ExecutionResult"]]
 
@@ -227,9 +228,9 @@ class Executor:
         except ValueError:
             decision = None
         if isinstance(decision, dict) and decision.get("decision") == "block":
-            return ExecutionResult(blocked=True, reason=_tail(str(decision.get("reason", ""))) or "blocked by hook")
+            return ExecutionResult(blocked=True, reason=_tail(redact(str(decision.get("reason", "")))[0]) or "blocked by hook")
         if reject:
-            return ExecutionResult(blocked=True, reason=_tail(text) or "blocked by hook")
+            return ExecutionResult(blocked=True, reason=_tail(redact(text)[0]) or "blocked by hook")
         return ExecutionResult()
 
 

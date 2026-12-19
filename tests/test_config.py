@@ -627,3 +627,108 @@ def test_all_providers_preserves_distinct_api_keys_for_same_name_model_and_url(t
     loaded = load(cfg_path)
     assert len(loaded.all_providers) == 2
     assert {p.api_key for p in loaded.all_providers} == {"sk-account-one-123456", "sk-account-two-654321"}
+
+
+# ── Magpie 适配：~/.codepulse/magpie.yaml 覆盖层 ─────────────────────────
+
+def test_magpie_overlay_appends_provider_to_effective_config(tmp_path, monkeypatch):
+    """Magpie 插件写入 magpie.yaml 后，应用配置末尾多出一个 magpie provider。"""
+    home = tmp_path / "cp_home"
+    home.mkdir()
+    monkeypatch.setenv("CODEPULSE_HOME", str(home))
+    (home / "magpie.yaml").write_text(
+        "model: deepseek/deepseek-chat\n"
+        "base_url: http://127.0.0.1:3425/v1\n"
+        "api_key: magpie-codepulse\n",
+        encoding="utf-8",
+    )
+    project = tmp_path / "proj"
+    (project / ".codepulse").mkdir(parents=True)
+    (project / ".codepulse" / "config.yaml").write_text(_VALID, encoding="utf-8")
+
+    cfg = load_effective(project)
+
+    assert [p.name for p in cfg.providers] == ["global", "magpie"]
+    magpie = cfg.providers[-1]
+    assert magpie.protocol == "openai-compat"
+    assert magpie.model == "deepseek/deepseek-chat"
+    assert magpie.base_url == "http://127.0.0.1:3425/v1"
+    assert magpie.api_key == "magpie-codepulse"
+    assert magpie.display_name == "Magpie"
+
+
+def test_magpie_overlay_defaults_when_connect_keys_absent(tmp_path, monkeypatch):
+    """只通过 CLI 设过模型时 magpie.yaml 只有 model，回落到默认网关地址与专属密钥。"""
+    home = tmp_path / "cp_home"
+    home.mkdir()
+    monkeypatch.setenv("CODEPULSE_HOME", str(home))
+    (home / "magpie.yaml").write_text("model: deepseek/deepseek-chat\n", encoding="utf-8")
+    project = tmp_path / "proj"
+    project.mkdir()
+    (home / "config.yaml").write_text(_VALID, encoding="utf-8")
+
+    cfg = load_effective(project)
+
+    magpie = cfg.providers[-1]
+    assert magpie.name == "magpie"
+    assert magpie.base_url == "http://127.0.0.1:3425/v1"
+    assert magpie.api_key == "magpie-codepulse"
+
+
+def test_magpie_overlay_ignored_when_model_cleared(tmp_path, monkeypatch):
+    """Magpie 断开后 magpie.yaml 为空对象/没有 model，不应再出现 magpie provider。"""
+    home = tmp_path / "cp_home"
+    home.mkdir()
+    monkeypatch.setenv("CODEPULSE_HOME", str(home))
+    (home / "magpie.yaml").write_text("{}\n", encoding="utf-8")
+    project = tmp_path / "proj"
+    project.mkdir()
+    global_cfg = tmp_path / "global.yaml"
+    global_cfg.write_text(_VALID, encoding="utf-8")
+
+    cfg = load_effective(project, user_config=global_cfg)
+
+    assert [p.name for p in cfg.providers] == ["global"]
+
+
+def test_magpie_overlay_does_not_touch_plain_config_files(tmp_path, monkeypatch):
+    """非应用配置路径（普通 config.yaml 单测/工具调用）不注入 magpie provider。"""
+    home = tmp_path / "cp_home"
+    home.mkdir()
+    monkeypatch.setenv("CODEPULSE_HOME", str(home))
+    (home / "magpie.yaml").write_text("model: deepseek/deepseek-chat\n", encoding="utf-8")
+    f = _write(tmp_path, _VALID)
+
+    cfg = load(f)
+
+    assert [p.name for p in cfg.providers] == ["global"]
+
+
+def test_reasoning_dialect_and_effort_map_round_trip_and_validation(tmp_path):
+    f = _write(tmp_path, """
+providers:
+  - name: gw
+    protocol: openai-compat
+    api_key: k
+    model: acme-think
+    reasoning_dialect: budget
+    reasoning_efforts: [low, high, max]
+    reasoning_effort_map:
+      max: xhigh
+""")
+    cfg = load(f)
+    p = cfg.providers[0]
+    assert p.reasoning_dialect == "budget"
+    assert p.reasoning_efforts == ("low", "high", "max")
+    assert p.reasoning_effort_map == {"max": "xhigh"}
+
+    bad = _write(tmp_path, """
+providers:
+  - name: claude
+    protocol: anthropic
+    api_key: k
+    model: claude-custom
+    reasoning_dialect: budget
+""")
+    with pytest.raises(ConfigError, match="openai-compat"):
+        load(bad)

@@ -254,7 +254,8 @@ def _rewrite_session_legacy_paths(
     target_chats: Path,
 ) -> bool:
     """Rewrite legacy ``chats`` absolute paths inside ``conversation.jsonl`` safely."""
-    conv_file = session_dir / "conversation.jsonl"
+    from codepulse.mutations import win_long_path
+    conv_file = win_long_path(session_dir / "conversation.jsonl")
     if not conv_file.is_file() or not legacy_dirs:
         return False
     rewriters = [_build_legacy_path_rewriter(src, target_chats) for src in legacy_dirs]

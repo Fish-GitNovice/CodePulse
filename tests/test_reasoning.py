@@ -9,7 +9,13 @@ from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
 from codepulse.llm import ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolUseBlock, new_provider
 from codepulse.preferences import Preferences, load_preferences, save_preferences
-from codepulse.reasoning import effective_reasoning_level, reasoning_label, reasoning_options, with_reasoning_level
+from codepulse.reasoning import (
+    effective_reasoning_level,
+    reasoning_label,
+    reasoning_level_hint,
+    reasoning_options,
+    with_reasoning_level,
+)
 from test_provider_tools import FakeResponses, FakeStream
 
 
@@ -170,3 +176,63 @@ def test_switching_from_deepseek_to_claude_does_not_send_unsigned_thinking_block
     message = Message("assistant", "answer", thinking_blocks=[ThinkingBlock("previous provider reasoning")])
     assert build_anthropic_messages([message])[0]["content"] == [{"type": "text", "text": "answer"}]
     assert build_anthropic_messages([message], include_unsigned_thinking=True)[0]["content"][0]["type"] == "thinking"
+
+
+@pytest.mark.parametrize("protocol,provider,model,expected", [
+    ("openai-compat", "dashscope", "glm-5.3", (("low", "low"), ("high", "high"), ("max", "max"))),
+    ("openai-compat", "dashscope", "kimi-k3.1", (("low", "low"), ("high", "high"), ("max", "max"))),
+    ("openai-compat", "deepseek", "deepseek-v4.1", (("low", "low"), ("high", "high"), ("max", "max"))),
+    ("anthropic", "anthropic", "claude-opus-4-9", (("low", "low"), ("high", "high"), ("max", "max"))),
+    ("anthropic", "anthropic", "claude-sonnet-4-9", (("low", "low"), ("high", "high"), ("max", "max"))),
+])
+def test_newer_model_families_remain_supported(protocol, provider, model, expected):
+    cfg = ProviderConfig("offline", protocol, "key", model, provider=provider)
+    assert reasoning_options(cfg) == expected
+
+
+def test_unrecognized_model_supports_explicit_dialect_and_safe_effort_mapping():
+    effort_cfg = ProviderConfig(
+        "gw", "openai-compat", "key", "acme-future-v1",
+        reasoning_efforts=("low", "high", "max"),
+    )
+    assert reasoning_options(effort_cfg) == (("low", "low"), ("high", "medium"), ("max", "high"))
+    maxed = with_reasoning_level(effort_cfg, "max")
+    assert maxed.params["reasoning_effort"] == "high"
+
+    dialect_only = ProviderConfig(
+        "gw", "openai-compat", "key", "acme-future-v2",
+        reasoning_dialect="effort",
+    )
+    assert reasoning_options(dialect_only) == (("low", "low"), ("high", "medium"), ("max", "high"))
+
+    mapped = ProviderConfig(
+        "gw", "openai-compat", "key", "acme-future-v3",
+        reasoning_efforts=("low", "high", "max"),
+        reasoning_effort_map={"max": "xhigh"},
+    )
+    assert reasoning_options(mapped) == (("low", "low"), ("high", "medium"), ("max", "xhigh"))
+    assert with_reasoning_level(mapped, "max").params["reasoning_effort"] == "xhigh"
+
+    budget_cfg = ProviderConfig(
+        "gw", "openai-compat", "key", "acme-hybrid-v1",
+        reasoning_dialect="budget",
+        max_output_tokens=32_768,
+    )
+    assert reasoning_options(budget_cfg) == (("low", "low"), ("high", "high"), ("max", "max"))
+    applied = with_reasoning_level(budget_cfg, "high")
+    assert applied.params["extra_body"]["thinking_budget"] == 16_384
+    assert applied.params["extra_body"]["enable_thinking"] is True
+
+
+def test_reasoning_level_hint_explains_non_identical_api_mapping():
+    gpt6 = ProviderConfig("o", "openai", "k", "gpt-6")
+    assert "medium" in reasoning_level_hint(gpt6, "low")
+    assert reasoning_level_hint(gpt6, "high") == ""
+
+    qwen38 = ProviderConfig("q", "openai-compat", "k", "qwen3.8-max", provider="dashscope")
+    assert "medium" in reasoning_level_hint(qwen38, "high")
+    assert "xhigh" in reasoning_level_hint(qwen38, "max")
+    assert reasoning_level_hint(qwen38, "low") == ""
+
+    custom = ProviderConfig("g", "openai-compat", "k", "acme-v1", reasoning_efforts=("low", "high", "max"))
+    assert "high" in reasoning_level_hint(custom, "max")

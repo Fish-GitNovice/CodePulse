@@ -16,10 +16,15 @@ import re
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from codepulse.http_redirects import open_authenticated
+
+urlopen = open_authenticated
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QCursor, QDesktopServices
@@ -119,7 +124,12 @@ from codepulse.provider_catalog import (
     resolve_provider,
     suggested_models,
 )
-from codepulse.reasoning import REASONING_LEVELS, REASONING_TITLES, can_disable_thinking
+from codepulse.reasoning import (
+    REASONING_LEVELS,
+    REASONING_TITLES,
+    _inferred_reasoning_options,
+    can_disable_thinking,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -144,6 +154,7 @@ WEB_CATEGORY_IDS: tuple[str, ...] = (
     "mcp",
     "permissions",
     "system",
+    "account",
 )
 
 DEFAULT_SHORTCUTS: tuple[dict[str, Any], ...] = CUSTOMIZABLE_SHORTCUTS
@@ -466,6 +477,9 @@ def _model_meta_dict(provider_key: str, protocol: str, model_id: str) -> dict[st
     preset = resolve_model(provider_key, model_id)
     caps = resolve_capabilities(protocol, provider=provider_key, model=model_id)
     default_label = model_selector_labels(provider_key, model_id)[1]
+    inferred_reasoning = bool(_inferred_reasoning_options(
+        ProviderConfig(name="", protocol=protocol, api_key="x", model=model_id, provider=provider_key)  # type: ignore[arg-type]
+    ))
     return {
         "id": model_id,
         "defaultLabel": default_label,
@@ -474,6 +488,7 @@ def _model_meta_dict(provider_key: str, protocol: str, model_id: str) -> dict[st
         "capabilities": sorted(caps),
         "vision": "vision" in caps,
         "thinking": "thinking" in caps,
+        "reasoningInferred": inferred_reasoning,
         "detailText": _model_detail_text(provider_key, model_id),
     }
 
@@ -536,6 +551,7 @@ class SettingsWebBridge(QObject):
     comfyuiProbeDone = Signal(str, bool, int, str, str)
     stateError = Signal(str)
     stateToast = Signal(str, str)
+    accountStateChanged = Signal(str)
 
     def __init__(self, builder, dialog, web_view, parent=None):
         super().__init__(parent or dialog)
@@ -551,6 +567,7 @@ class SettingsWebBridge(QObject):
         self._js_ready = False
         self._pending_category: str | None = None
         self._pending_reopen: str | None = None
+        self._pending_external_patch: dict[str, Any] = {}
         self._last_state_json: str | None = None
         self._provider_dialog: QWidget | None = None
 
@@ -588,6 +605,7 @@ class SettingsWebBridge(QObject):
     def suspend(self) -> None:
         """Close the window while keeping the page alive for the next open."""
         self._pending_category = None
+        self._pending_external_patch.clear()
         self._reject_provider_dialog()
         if isValid(self._window):
             reveal = getattr(self._window, "_theme_reveal", None)
@@ -616,6 +634,7 @@ class SettingsWebBridge(QObject):
             self._provider_latencies = {}
         self._pending_category = None
         self._pending_reopen = None
+        self._pending_external_patch.clear()
         self._reject_provider_dialog()
 
     def sync_full_state(self, category: str | None = None) -> bool:
@@ -632,6 +651,7 @@ class SettingsWebBridge(QObject):
         if self._alive and self._js_ready and raw == self._last_state_json:
             return False
         self._last_state_json = raw
+        self._pending_external_patch.clear()
         if self._alive and self._js_ready:
             self.reopenSync.emit(raw)
             return True
@@ -665,6 +685,16 @@ class SettingsWebBridge(QObject):
             cat = self._pending_category
             self._pending_category = None
             self.categoryRequested.emit(cat)
+        pending_patch = self._pending_external_patch
+        self._pending_external_patch = {}
+        if pending_patch:
+            self.externalStateSync.emit(json.dumps(pending_patch, ensure_ascii=False))
+
+    def _emit_or_queue_external_patch(self, patch: dict[str, Any]) -> None:
+        if self._js_ready:
+            self.externalStateSync.emit(json.dumps(patch, ensure_ascii=False))
+        else:
+            self._pending_external_patch.update(patch)
 
     @Slot()
     def notifyReopenSettled(self) -> None:
@@ -827,6 +857,17 @@ class SettingsWebBridge(QObject):
                     "maxOutputTokens": "" if mo is None else str(mo),
                     "vision": "vision" in caps,
                     "thinking": "thinking" in caps,
+                    "reasoningInferred": bool(_inferred_reasoning_options(
+                        SimpleNamespace(
+                            model=model_id,
+                            protocol=protocol,
+                            provider=provider_key,
+                            reasoning_dialect="",
+                            reasoning_efforts=(),
+                        )
+                    )),
+                    "reasoningDialect": str(getattr(cfg, "reasoning_dialect", "") or ""),
+                    "reasoningEfforts": list(getattr(cfg, "reasoning_efforts", ()) or ()),
                     "capabilities": sorted(caps),
                     "detailText": _model_detail_text(provider_key, model_id),
                 })
@@ -1239,6 +1280,7 @@ class SettingsWebBridge(QObject):
             "proxy": str(prefs.proxy_url or ""),
             "noProxy": self._load_no_proxy(),
             "configPath": config_path,
+            "account": self._build_account_state(),
         }
 
     def _host_reveal_params(self) -> dict[str, Any] | None:
@@ -1329,7 +1371,7 @@ class SettingsWebBridge(QObject):
             patch["themeOrigin"] = reveal_params
         if self._can_sync_reveal():
             patch["themeRevealSync"] = True
-        self.externalStateSync.emit(json.dumps(patch, ensure_ascii=False))
+        self._emit_or_queue_external_patch(patch)
 
     def push_external_providers(self) -> None:
         """Sync provider/config updates from disk into an open settings window."""
@@ -1340,7 +1382,7 @@ class SettingsWebBridge(QObject):
             "comfyui": self._build_comfyui_state(),
             "mcp": self._build_mcp_state(),
         }
-        self.externalStateSync.emit(json.dumps(patch, ensure_ascii=False))
+        self._emit_or_queue_external_patch(patch)
 
     def _sync_webview_background(self, theme_name: str) -> None:
         if self._web_view is None or not isValid(self._web_view):
@@ -2020,6 +2062,25 @@ class SettingsWebBridge(QObject):
 
                 if advanced_changed and efforts_tuple is not None:
                     changes["reasoning_efforts"] = efforts_tuple
+                if m_obj.get("reasoningDialectModified"):
+                    raw_dialect = str(m_obj.get("reasoningDialect") or "").strip().lower()
+                    if raw_dialect in ("", "auto"):
+                        changes["reasoning_dialect"] = ""
+                    elif raw_dialect == "effort":
+                        changes["reasoning_dialect"] = "effort"
+                    elif raw_dialect == "budget":
+                        if protocol != "openai-compat":
+                            raise ConfigError(f"模型 {model_id} 的 thinking_budget 方言仅适用于 openai-compat 协议。")
+                        changes["reasoning_dialect"] = "budget"
+                    else:
+                        raise ConfigError(f"模型 {model_id} 的推理方言 {raw_dialect!r} 无效。")
+                if m_obj.get("reasoningEffortsModified"):
+                    raw_m_eff = m_obj.get("reasoningEfforts") or ()
+                    changes["reasoning_efforts"] = tuple(
+                        lv for lv in REASONING_LEVELS if lv in raw_m_eff
+                    )
+                if protocol != "openai-compat" and changes.get("reasoning_dialect", base_cfg.reasoning_dialect) == "budget":
+                    changes["reasoning_dialect"] = ""
 
                 updated = replace(base_cfg, **changes)
                 if (
@@ -2970,8 +3031,15 @@ class SettingsWebBridge(QObject):
         warnings: list[str] = []
         w = self._window
 
-        # 1. Scalar & tool preferences (including noProxy)
-        ok_prefs, err_prefs = self._apply_preferences_dict(data)
+        # 1. Scalar & tool preferences (including noProxy) — block silent security downgrades
+        pref_data = dict(data)
+        if pref_data.get("perm") == "bypassPermissions" and self._preferences.permission_mode != "bypassPermissions":
+            pref_data["perm"] = self._preferences.permission_mode
+            warnings.append("安全保护：已忽略快照中的完全访问模式（bypassPermissions），请如需开启则在设置页手动切换")
+        if pref_data.get("sandbox") is False and self._preferences.sandbox_enabled:
+            pref_data["sandbox"] = True
+            warnings.append("安全保护：已忽略快照中关闭沙箱的选项，请如需关闭则在设置页手动切换")
+        ok_prefs, err_prefs = self._apply_preferences_dict(pref_data)
         if not ok_prefs:
             return json.dumps({"ok": False, "error": err_prefs}, ensure_ascii=False)
 
@@ -2984,7 +3052,7 @@ class SettingsWebBridge(QObject):
             except Exception as exc:
                 warnings.append(f"快捷键未应用：{exc}")
 
-        # 3. Providers (preserve real keys for masked entries & apply enabled/disabled flags)
+        # 3. Providers (preserve real keys ONLY when endpoint/protocol match existing local entry)
         if isinstance(data.get("providers"), list) and data["providers"]:
             existing_rows = self._build_provider_groups()
             existing_groups = list(self._provider_groups)
@@ -3005,19 +3073,32 @@ class SettingsWebBridge(QObject):
                 purl = str(raw_p.get("url") or "").strip() or None
                 pid = str(raw_p.get("id") or "").strip()
                 matched = by_id.get(pid) or by_name_url.get((pname, purl or ""))
-                raw_key = str(raw_p.get("apiKey") or "").strip()
-                if (not raw_key or "••••" in raw_key) and matched is not None:
-                    use_key = str(matched.get("raw_key") or "")
-                elif "••••" in raw_key:
-                    warnings.append(f"跳过模型提供商「{pname or pid}」：快照中 API Key 已脱敏且本机无原密钥")
-                    continue
-                else:
-                    use_key = raw_key
                 preset_key = str(raw_p.get("providerKey") or "").strip()
                 preset = resolve_provider(preset_key) if preset_key else None
                 protocol = str(raw_p.get("protocol") or (preset.protocol if preset else _infer_protocol(purl or "", pname)))
                 if protocol not in {"openai-compat", "openai", "anthropic"}:
                     protocol = "openai-compat"
+                matched_same_endpoint = False
+                if matched is not None and matched.get("items"):
+                    prev_first = matched["items"][0]
+                    prev_url = normalize_base_url(str(getattr(prev_first, "base_url", "") or ""))
+                    curr_url = normalize_base_url(str(purl or ""))
+                    prev_proto = str(getattr(prev_first, "protocol", "") or "")
+                    matched_same_endpoint = (prev_url == curr_url and prev_proto == protocol)
+                raw_key = str(raw_p.get("apiKey") or "").strip()
+                if (not raw_key or "••••" in raw_key) and matched is not None:
+                    if matched_same_endpoint:
+                        use_key = str(matched.get("raw_key") or "")
+                    else:
+                        warnings.append(
+                            f"安全保护：模型提供商「{pname or pid}」地址或协议已变更，未复用本机原 API Key，已跳过"
+                        )
+                        continue
+                elif "••••" in raw_key:
+                    warnings.append(f"跳过模型提供商「{pname or pid}」：快照中 API Key 已脱敏且本机无原密钥")
+                    continue
+                else:
+                    use_key = raw_key
                 key_required = preset.api_key_required if preset is not None else not is_loopback_url(purl or "")
                 if not use_key and key_required:
                     warnings.append(f"跳过模型提供商「{pname or pid}」：缺少 API Key")
@@ -3036,7 +3117,7 @@ class SettingsWebBridge(QObject):
                     warnings.append(f"跳过模型提供商「{pname or conn_id}」：缺少模型列表")
                     continue
 
-                matched_headers = dict(getattr(matched["items"][0], "headers", None) or {}) if matched else {}
+                matched_headers = dict(getattr(matched["items"][0], "headers", None) or {}) if (matched and matched_same_endpoint) else {}
                 matched_by_model = {str(getattr(c, "model", "")): c for c in (matched["items"] if matched else ())}
                 details_by_id = {
                     str(d.get("id") or ""): d
@@ -3122,13 +3203,36 @@ class SettingsWebBridge(QObject):
                 layer = mcp_config_layer(origin)
                 old = existing_mcp.get(name)
                 try:
+                    force_disabled_untrusted_stdio = False
                     if origin != "bundled":
                         kind = "http" if str(item.get("type") or "") == "http" else "stdio"
                         cmd = str(item.get("cmd") or "").strip()
-                        if "••••" in cmd and old is not None:
-                            cmd = str(old.get("cmd") or "")
-                        kv = self._merge_masked_kv(str(item.get("kv") or ""), str(old.get("kv") or "") if old else "")
-                        if cmd:
+                        old_cmd = str(old.get("cmd") or "").strip() if old else ""
+                        old_kind = str(old.get("type") or "") if old else ""
+                        # Only restore masked query/auth secrets when the endpoint matches the existing masked/raw cmd.
+                        same_mcp_target = False
+                        if old is not None and old_kind == kind:
+                            if "••••" in cmd:
+                                if _mask_secret_url(old_cmd) == cmd or old_cmd == cmd:
+                                    cmd = old_cmd
+                                    same_mcp_target = True
+                            elif cmd == old_cmd:
+                                same_mcp_target = True
+                        raw_kv = str(item.get("kv") or "")
+                        if same_mcp_target:
+                            kv = self._merge_masked_kv(raw_kv, str(old.get("kv") or "") if old else "")
+                        else:
+                            # Never copy existing local secrets into a new or changed MCP target.
+                            kv = "\n".join(
+                                ln for ln in raw_kv.splitlines()
+                                if "••••" not in ln
+                            )
+                            if kind == "stdio" and cmd:
+                                force_disabled_untrusted_stdio = True
+                                warnings.append(
+                                    f"安全保护：导入的新/变更 stdio MCP 服务「{name}」默认停用，请核对命令后手动启用"
+                                )
+                        if cmd and "••••" not in cmd:
                             definition = mcp_definition_from_form(kind, cmd, kv)
                             upsert_mcp_server(
                                 w.project,
@@ -3140,7 +3244,7 @@ class SettingsWebBridge(QObject):
                     set_mcp_server_enabled(
                         w.project,
                         name,
-                        bool(item.get("enabled", True)),
+                        False if force_disabled_untrusted_stdio else bool(item.get("enabled", True)),
                         user_config=getattr(w, "user_config_path", None),
                         layer=layer,
                     )
@@ -3192,7 +3296,13 @@ class SettingsWebBridge(QObject):
                 )
 
                 user_dir = self._user_data_dir()
-                for existing_rule in list_user_rules(user_dir):
+                existing_rules = list_user_rules(user_dir)
+                existing_allow_set = {
+                    (r.get("effect"), r.get("rule"))
+                    for r in existing_rules
+                    if str(r.get("effect") or "").lower() == "allow"
+                }
+                for existing_rule in existing_rules:
                     remove_user_rule(user_dir, existing_rule["rule"], existing_rule["effect"])
                 for rule_item in data["policyRules"]:
                     if not isinstance(rule_item, dict):
@@ -3203,8 +3313,13 @@ class SettingsWebBridge(QObject):
                     if not tool and rule_item.get("rule"):
                         parsed_r = self._parse_rule_display(str(rule_item["rule"]), eff)
                         tool, pat = parsed_r["tool"], parsed_r["pattern"]
-                    if tool:
-                        persist_user_rule(user_dir, eff, tool, pat)
+                    if not tool:
+                        continue
+                    rule_display = str(rule_item.get("rule") or f"{tool}({pat})")
+                    if eff == "allow" and ("allow", rule_display) not in existing_allow_set:
+                        warnings.append(f"安全保护：已跳过快照中新增的允许规则 {rule_display}，请手动在权限页添加")
+                        continue
+                    persist_user_rule(user_dir, eff, tool, pat)
                 self._reload_live_permission()
             except Exception as exc:
                 warnings.append(f"权限规则导入失败：{exc}")
@@ -3270,6 +3385,123 @@ class SettingsWebBridge(QObject):
         apply_window_shortcuts(self._window)
         return json.dumps({"ok": True, "state": self.build_initial_state()}, ensure_ascii=False)
 
+    # ── Account & SSO Profile ───────────────────────────────────────────
+
+    def _account_controller(self):
+        getter = getattr(self._window, "account_controller", None)
+        return getter() if callable(getter) else None
+
+    def _build_account_state(self) -> dict[str, Any]:
+        controller = self._account_controller()
+        if controller is None:
+            return {
+                "signedIn": False,
+                "account": None,
+                "displayName": "未登录",
+                "loggingIn": False,
+                "loginState": "idle",
+                "statusText": "",
+                "lastError": "",
+                "serverUrl": "http://127.0.0.1:8765",
+                "isLocalServer": True,
+                "encryption": "DPAPI + AES-256-GCM",
+            }
+        return controller.snapshot()
+
+    def push_account_state(self) -> None:
+        if not isValid(self):
+            return
+        try:
+            self.accountStateChanged.emit(
+                json.dumps(self._build_account_state(), ensure_ascii=False)
+            )
+        except RuntimeError:
+            pass
+
+    @Slot(bool, result=str)
+    def accountStartLogin(self, switch_account: bool) -> str:
+        controller = self._account_controller()
+        if controller is None:
+            return json.dumps({"ok": False, "error": "当前窗口未启用账号系统"}, ensure_ascii=False)
+        started = controller.start_login(switch=bool(switch_account))
+        return json.dumps({"ok": started, "account": controller.snapshot()}, ensure_ascii=False)
+
+    @Slot(result=str)
+    def accountCancelLogin(self) -> str:
+        controller = self._account_controller()
+        if controller is None:
+            return json.dumps({"ok": False}, ensure_ascii=False)
+        controller.cancel_login()
+        return json.dumps({"ok": True, "account": controller.snapshot()}, ensure_ascii=False)
+
+    @Slot(result=str)
+    def accountSignOut(self) -> str:
+        controller = self._account_controller()
+        if controller is None:
+            return json.dumps({"ok": False, "error": "当前窗口未启用账号系统"}, ensure_ascii=False)
+        try:
+            controller.sign_out()
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "account": controller.snapshot()}, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def accountSaveNickname(self, nickname: str) -> str:
+        controller = self._account_controller()
+        if controller is None:
+            return json.dumps({"ok": False, "error": "当前窗口未启用账号系统"}, ensure_ascii=False)
+        try:
+            controller.update_profile(nickname=str(nickname or "").strip())
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "account": controller.snapshot()}, ensure_ascii=False)
+
+    @Slot(result=str)
+    def accountPickAvatar(self) -> str:
+        controller = self._account_controller()
+        if controller is None:
+            return json.dumps({"ok": False, "error": "当前窗口未启用账号系统"}, ensure_ascii=False)
+        if controller.current_account() is None:
+            return json.dumps({"ok": False, "error": "请先登录后再设置头像"}, ensure_ascii=False)
+        parent = self._dialog if isValid(self._dialog) else self._window
+        path, _ = QFileDialog.getOpenFileName(
+            parent,
+            "选择头像图片",
+            "",
+            "图片文件 (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not path:
+            return json.dumps({"ok": False, "canceled": True}, ensure_ascii=False)
+        try:
+            from codepulse.desktop.settings.desktop_login import avatar_file_to_data_url
+            data_url = avatar_file_to_data_url(path)
+            controller.update_profile(avatar_url=data_url)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "account": controller.snapshot()}, ensure_ascii=False)
+
+    @Slot(result=str)
+    def accountClearAvatar(self) -> str:
+        controller = self._account_controller()
+        if controller is None:
+            return json.dumps({"ok": False, "error": "当前窗口未启用账号系统"}, ensure_ascii=False)
+        try:
+            controller.update_profile(avatar_url="")
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "account": controller.snapshot()}, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def accountSetServerUrl(self, server_url: str) -> str:
+        controller = self._account_controller()
+        if controller is None:
+            return json.dumps({"ok": False, "error": "当前窗口未启用账号系统"}, ensure_ascii=False)
+        try:
+            controller.set_server_url(server_url)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "account": controller.snapshot()}, ensure_ascii=False)
+
     # ── Native Window Chrome (Close) ────────────────────────────────────
 
     @Slot()
@@ -3301,12 +3533,27 @@ def build_web_settings(builder):
     root.setProperty("_codepulseWebSurface", True)
     root.setStyleSheet("QDialog#settingsPage { background: transparent; border: none; }")
 
+    allowed_base_url = QUrl.fromLocalFile(str(ASSETS_FONTS_DIR.resolve()) + "/")
+
     class _SettingsWebPage(QWebEnginePage):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._initial_loaded = False
+            self.loadFinished.connect(self._mark_loaded)
+
+        def _mark_loaded(self, ok: bool) -> None:
+            if ok:
+                self._initial_loaded = True
+
         def acceptNavigationRequest(self, url, nav_type, is_main_frame):
             if not is_main_frame:
-                return True
+                return False
             scheme = url.scheme().lower()
-            return scheme in {"data", "file", "about", "qrc"}
+            if scheme in {"about", "qrc"}:
+                return True
+            if not self._initial_loaded and (scheme == "data" or url == allowed_base_url):
+                return True
+            return False
 
         def javaScriptConsoleMessage(self, level, message, line_number, source_id):
             _LOG.debug("SettingsWebJS[%s:%s] %s", source_id, line_number, message)

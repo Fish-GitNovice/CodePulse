@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
@@ -744,7 +745,8 @@ class _WorkspaceSetupMixin:
         self.change_list.viewport().update()
         self.home.sync_theme()
         for browser in self._browser_pages:
-            browser.sync_theme()
+            if isValid(browser):
+                browser.sync_theme()
         if hasattr(self, "paginated_preview"):
             # 分页预览在延迟边界的子树里，样式模板得在这里补一次。
             self.paginated_preview.sync_theme()
@@ -753,9 +755,12 @@ class _WorkspaceSetupMixin:
             self.video_preview.apply_theme()
         self.workspace_page.tree.viewport().update()
         for terminal in self._terminal_pages:
-            terminal._render()
+            if isValid(terminal) and (terminal._rendered_lines or terminal.process is not None or terminal.isVisible()):
+                terminal._render()
         for page in self._background_pages.values():
-            page.sync_theme()
+            if isValid(page):
+                page.sync_theme()
         for page in self._subagent_pages.values():
-            page.sync_theme()
+            if isValid(page):
+                page.sync_theme()
 

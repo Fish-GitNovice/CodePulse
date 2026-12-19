@@ -661,3 +661,61 @@ def test_a_restore_batch_owns_the_width_pass(qapp):
         transcript.close()
 
 
+def test_materialize_history_preserves_original_error_when_activity_is_none(qapp, monkeypatch):
+    transcript = desktop_chat.ChatTranscript()
+    message = desktop_chat.ChatMessage("assistant", None, transcript.content)
+    transcript.messages.append(message)
+    transcript.rows.addWidget(message)
+    stream = message.stream
+    stream.defer_history_details = True
+    assert message.activity is None
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom during flush")
+
+    monkeypatch.setattr(stream, "flush", boom)
+    try:
+        with pytest.raises(RuntimeError, match="boom during flush"):
+            stream.materialize_history()
+        assert stream._hydrate_state is None
+        assert stream._hydrating is False
+    finally:
+        transcript.close()
+
+
+def test_tool_stream_progress_and_silent_text_pause_show_live_indicator(window, monkeypatch):
+    start_turn(window, monkeypatch, '创建一个动画页面')
+    window.busy = True
+    row = window.transcript.current
+    activity = row.activity
+    window.messages.put(ModelEvent(Event(iteration=1)))
+    window.messages.put(ModelEvent(Event(text='准备写入文件。', stream_output_tokens=12, stream_elapsed_ms=400.0, ttft_ms=100.0)))
+    drain(window)
+    assert activity.phase_label.isHidden()
+
+    # Pure tool-argument progress events (ToolCallDelta before ToolCallStart) revive indicator.
+    window.messages.put(ModelEvent(Event(stream_output_tokens=48, stream_elapsed_ms=1200.0, ttft_ms=100.0)))
+    drain(window)
+    assert not activity.phase_label.isHidden()
+    assert '正在生成工具参数' in activity.phase_label.text()
+
+    # Resuming text hides it again.
+    window.messages.put(ModelEvent(Event(text='继续说明。', stream_output_tokens=60, stream_elapsed_ms=1500.0, ttft_ms=100.0)))
+    drain(window)
+    assert activity.phase_label.isHidden()
+
+    # Silent pause after text (e.g., upstream buffers full tool call) surfaces a gentle waiting hint on tick.
+    activity._last_stream_activity_mono = time.monotonic() - (activity._STREAM_STALL_HINT_SECONDS + 0.5)
+    activity.tick()
+    assert not activity.phase_label.isHidden()
+    assert '等待模型继续输出' in activity.phase_label.text()
+
+    # Text resuming hides the waiting hint cleanly.
+    window.messages.put(ModelEvent(Event(text='收尾。', stream_output_tokens=65, stream_elapsed_ms=5000.0, ttft_ms=100.0)))
+    drain(window)
+    assert activity.phase_label.isHidden()
+
+    window.messages.put(Finished())
+    drain(window)
+
+

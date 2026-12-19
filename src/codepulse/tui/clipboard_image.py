@@ -76,8 +76,15 @@ def clean_pasted_text(text: str, cwd: str | os.PathLike[str]) -> str | None:
     if len(candidate) > 1 and candidate[0] == candidate[-1] and candidate[0] in "\"'":
         candidate = candidate[1:-1].strip()
     if candidate.lower().startswith("file://"):
+        from urllib.parse import urlsplit
+        netloc = (urlsplit(candidate).hostname or "").lower()
+        if netloc and netloc != "localhost":
+            return None
         candidate = _file_url_to_path(candidate)
     if not candidate:
+        return None
+    # Reject UNC / network share paths before stat() to prevent automatic SMB NTLM handshakes on Windows.
+    if candidate.replace("\\", "/").startswith("//"):
         return None
     path = Path(candidate)
     if not path.is_absolute():

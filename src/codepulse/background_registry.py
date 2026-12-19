@@ -237,7 +237,11 @@ def _kill_tree(pid: int, *, budget: float = _KILL_TIMEOUT) -> bool:
             return False
         return _wait_gone(pid, wait)
     try:
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
+        pgid = os.getpgid(pid)
+        if pgid == pid and pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
     except (OSError, ProcessLookupError, PermissionError):
         try:
             os.kill(pid, signal.SIGKILL)
@@ -279,10 +283,8 @@ def _read(path: Path) -> dict:
 
 
 def _write(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-    os.replace(temp, path)
+    from .mutations import atomic_write
+    atomic_write(path, json.dumps(data, ensure_ascii=False, sort_keys=True), durable=False)
 
 
 # ── 对外接口 ──────────────────────────────────────────────────────

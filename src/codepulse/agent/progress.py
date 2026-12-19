@@ -17,18 +17,52 @@ class StallPolicy:
     # Preview startup can involve process and port readiness; allow more attempts.
     preview_failures: int = 6
     repeated_failures: int = 5
+    # Global ceiling when workspace edits interleave with the same recurring failure.
+    repeated_failures_cap: int = 10
+    # Pure status polling is exempt from stale_rounds, but still bounded.
+    poll_rounds: int = 20
     stale_warning: int = 3
     failure_warning: int = 2
     preview_warning: int = 3
     repeated_warning: int = 3
+    poll_warning: int = 12
 
     def __post_init__(self) -> None:
-        for stop, warning in ((self.stale_rounds, self.stale_warning),
-                              (self.failure_rounds, self.failure_warning),
-                              (self.preview_failures, self.preview_warning),
-                              (self.repeated_failures, self.repeated_warning)):
-            if (type(stop) is not int or type(warning) is not int or not 0 < warning <= stop):
-                raise ValueError('停滞阈值必须为正整数，且预警线不得超过停止线。')
+        for stop_name, warn_name in (
+            ('stale_rounds', 'stale_warning'),
+            ('failure_rounds', 'failure_warning'),
+            ('preview_failures', 'preview_warning'),
+            ('repeated_failures', 'repeated_warning'),
+            ('poll_rounds', 'poll_warning'),
+        ):
+            stop = getattr(self, stop_name)
+            warning = getattr(self, warn_name)
+            if type(stop) is not int or type(warning) is not int or not 0 < warning <= stop:
+                raise ValueError(
+                    f'停滞阈值必须为正整数，且预警线不得超过停止线'
+                    f'（{stop_name}={stop}, {warn_name}={warning}；调低阈值时请同时指定 {warn_name} 或使用 StallPolicy.with_limits()）。'
+                )
+        if type(self.repeated_failures_cap) is not int or self.repeated_failures_cap < self.repeated_failures:
+            raise ValueError('停滞全局上限 repeated_failures_cap 必须为不小于 repeated_failures 的正整数。')
+
+    @classmethod
+    def with_limits(cls, **overrides: int) -> 'StallPolicy':
+        """Construct a custom policy, clamping default warning thresholds to lowered stop limits."""
+        base = cls()
+        values: dict[str, int] = {name: getattr(base, name) for name in base.__dataclass_fields__}
+        values.update(overrides)
+        for stop_name, warn_name in (
+            ('stale_rounds', 'stale_warning'),
+            ('failure_rounds', 'failure_warning'),
+            ('preview_failures', 'preview_warning'),
+            ('repeated_failures', 'repeated_warning'),
+            ('poll_rounds', 'poll_warning'),
+        ):
+            if stop_name in overrides and warn_name not in overrides:
+                values[warn_name] = min(values[warn_name], max(1, values[stop_name]))
+        if 'repeated_failures' in overrides and 'repeated_failures_cap' not in overrides:
+            values['repeated_failures_cap'] = max(values['repeated_failures_cap'], values['repeated_failures'] * 2)
+        return cls(**values)
 
 
 STALL = StallPolicy()
@@ -127,8 +161,13 @@ class ToolProgress:
         self.preview_failures = 0
         self._warning_due = False
         self.failure_counts: dict[bytes, int] = {}
+        self.total_failure_counts: dict[bytes, int] = {}
         self.failure_actions: dict[bytes, set[bytes]] = {}
+        self._failure_progress_streak: dict[bytes, int] = {}
+        self._failure_edited: set[bytes] = set()
         self.repeated_failures = 0
+        self.total_repeated_failures = 0
+        self.poll_rounds = 0
 
     @property
     def warning_due(self) -> bool:
@@ -138,7 +177,9 @@ class ToolProgress:
     def stalled(self) -> bool:
         return (self.stale_rounds >= self.policy.stale_rounds or self.failure_rounds >= self.policy.failure_rounds
                 or self.preview_failures >= self.policy.preview_failures
-                or self.repeated_failures >= self.policy.repeated_failures)
+                or self.repeated_failures >= self.policy.repeated_failures
+                or self.total_repeated_failures >= self.policy.repeated_failures_cap
+                or self.poll_rounds >= self.policy.poll_rounds)
 
     def continuation_reminder(self) -> str:
         recovery = ('\n已重复出现相同失败证据。先判断是参数/环境错误、访问限制、网络故障还是目标不存在；'
@@ -149,13 +190,15 @@ class ToolProgress:
         preview = (f'\n本机预览启动/访问已失败至少 {self.policy.preview_warning} 次；先读取日志、确认入口和实际监听状态，'
                    '不要继续只换端口或命令写法。静态 HTML 使用 start_preview；'
                    '不能把启动进程退出码 0 当作服务探活成功。' if self.preview_failures >= self.policy.preview_warning else '')
+        polling = (f'\n已连续轮询任务状态 {self.poll_rounds} 轮仍无新变化；先核对任务是否卡住或需要调整方案，不要无限等待。'
+                   if self.poll_rounds >= self.policy.poll_warning else '')
         return (f'同一请求已收到 {self.completed} 次工具回执；最近回执（仅状态，不代表业务验收）：'
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
                 + '\n直接依据工具结果继续执行下一步，直到本轮已授权目标与必要验证全部完成再交付结论；'
                   '还有明确未完成项或已知缺陷时不要中途停下询问是否继续，也不要因担心上下文长度自行收尾（历史压缩由应用自动处理）。'
                   '保留已有进度，不重新复述用户需求和完整计划。'
                   '写入成功只代表文件已保存；检查与交互验收仍需根据用户目标继续，'
-                  '不能将工具成功当作成品质量通过。' + recovery + preview)
+                  '不能将工具成功当作成品质量通过。' + recovery + preview + polling)
 
     def observe(self, calls: list[ToolCallComplete], results: list[ToolResultBlock]) -> int:
         previous_failures = self.failure_rounds
@@ -163,9 +206,10 @@ class ToolProgress:
         evidence = set()
         failures = set()
         new_success = False
+        round_edited = False
         known = set().union(*self.recent)
         routine = []
-        current_failures = set()
+        current_failures: set[bytes] = set()
         for call in calls:
             result = by_id.get(call.tool_id)
             if result is None:
@@ -206,31 +250,65 @@ class ToolProgress:
                                  sort_keys=True, ensure_ascii=False)
             key = sha256(payload.encode('utf-8')).digest()
             evidence.add(key)
-            new_success |= not result.is_error and key not in known and call.tool_name not in self.POLL_TOOLS
+            new_ok = not result.is_error and key not in known and call.tool_name not in self.POLL_TOOLS
+            new_success |= new_ok
+            if new_ok and call.tool_name in {'write', 'edit'}:
+                round_edited = True
             if result.is_error:
                 failure = _failure_key(call, result)
                 if failure is not None:
                     failures.add(failure)
                     current_failures.add(failure)
-                    # Unrelated successful reads cannot erase a recurring
-                    # failure. Only a success of the failed action clears it.
-                    self.failure_counts[failure] = self.failure_counts.get(failure, 0) + 1
                     self.failure_actions.setdefault(failure, set()).add(self._action_key(call))
             else:
                 action = self._action_key(call)
                 for failure, actions in list(self.failure_actions.items()):
                     if action in actions:
                         self.failure_counts.pop(failure, None)
+                        self.total_failure_counts.pop(failure, None)
                         self.failure_actions.pop(failure, None)
+                        self._failure_progress_streak.pop(failure, None)
+                        self._failure_edited.discard(failure)
             routine.append(_routine_success(call, result))
             self.completed += 1
             self.latest.append({'tool': call.tool_name, 'id': call.tool_id[:80],
                                 'status': 'error' if result.is_error else 'ok'})
-        polling = any(call.tool_name in self.POLL_TOOLS for call in calls)
-        self.stale_rounds = self.stale_rounds + 1 if evidence and evidence <= known and not polling else 0
+        if round_edited:
+            self._failure_edited.update(self.failure_counts)
+        for failure in current_failures:
+            self.total_failure_counts[failure] = self.total_failure_counts.pop(failure, 0) + 1
+            self._failure_progress_streak[failure] = 0
+            if round_edited or failure in self._failure_edited:
+                self._failure_edited.discard(failure)
+                self.failure_counts[failure] = self.failure_counts.pop(failure, 1)
+            else:
+                # Unrelated successful reads cannot erase a recurring failure;
+                # parallel duplicates in the same round also count once.
+                self.failure_counts[failure] = self.failure_counts.pop(failure, 0) + 1
+        all_poll = bool(calls) and all(call.tool_name in self.POLL_TOOLS for call in calls)
+        stale = bool(evidence and evidence <= known)
+        self.stale_rounds = self.stale_rounds + 1 if stale and not all_poll else 0
+        self.poll_rounds = self.poll_rounds + 1 if stale and all_poll else 0
         if new_success:
             self.failures.clear()
             self.failure_rounds = 0
+            # Long-running tasks making sustained independent progress should
+            # gradually decay stale sporadic failures instead of tripping much later.
+            for failure in list(self.failure_counts):
+                if failure in current_failures:
+                    continue
+                streak = self._failure_progress_streak.get(failure, 0) + 1
+                self._failure_progress_streak[failure] = streak
+                if streak >= 4:
+                    remaining = self.failure_counts[failure] - 1
+                    if remaining <= 0:
+                        self.failure_counts.pop(failure, None)
+                        self.total_failure_counts.pop(failure, None)
+                        self.failure_actions.pop(failure, None)
+                        self._failure_progress_streak.pop(failure, None)
+                        self._failure_edited.discard(failure)
+                    else:
+                        self.failure_counts[failure] = remaining
         elif failures:
             known_failures = set().union(*self.failures)
             self.failure_rounds = self.failure_rounds + 1 if failures <= known_failures else 0
@@ -239,10 +317,17 @@ class ToolProgress:
         while len(self.failure_counts) > 32:
             oldest = next(iter(self.failure_counts))
             self.failure_counts.pop(oldest)
+            self.total_failure_counts.pop(oldest, None)
             self.failure_actions.pop(oldest, None)
+            self._failure_progress_streak.pop(oldest, None)
+            self._failure_edited.discard(oldest)
         self.repeated_failures = max((self.failure_counts.get(key, 0) for key in current_failures), default=0)
+        self.total_repeated_failures = max((self.total_failure_counts.get(key, 0) for key in current_failures), default=0)
         self._warning_due = (self.stale_rounds == self.policy.stale_warning
                              or self.repeated_failures == self.policy.repeated_warning
+                             or (self.total_repeated_failures == self.policy.repeated_failures
+                                 and self.repeated_failures < self.policy.repeated_warning)
+                             or self.poll_rounds == self.policy.poll_warning
                              or (self.failure_rounds == self.policy.failure_warning
                                  and previous_failures != self.policy.failure_warning))
         self.routine_success = bool(routine) and len(routine) == len(calls) and all(routine) and not self.stalled

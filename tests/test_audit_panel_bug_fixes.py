@@ -110,8 +110,8 @@ def test_prompt_gate_shows_toast_and_preserves_typing_during_wait(window, monkey
 
     window.input.setPlainText("旧草稿")
     window.send()
-    assert window.status_toast.isVisible()
-    assert "正在检查提示词策略" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "正在检查提示词策略" in window.status.text()
 
     # User continues typing while policy check runs.
     window.input.setPlainText("等待期间新打的字")
@@ -334,15 +334,14 @@ def test_changes_empty_state_shows_header_when_requested(window):
 def test_missing_artifact_and_deleted_change_show_status_toast(window, tmp_path):
     missing = tmp_path / "gone.txt"
     open_artifact(window.file_workspace, missing)
-    assert window.status_toast.isVisible()
-    assert "文件已移动或删除" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "文件已移动或删除" in window.status.text()
 
-    window.status_toast.hide()
     window.file_workspace.set_open(True)
     window.file_workspace.change_rows = [("deleted.py", 0, 1, "")]
     window.file_workspace._open_change_row(0)
-    assert window.status_toast.isVisible()
-    assert "该文件已删除" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "该文件已删除" in window.status.text()
 
 
 def test_terminal_clears_worker_on_finish_and_restarts_on_reshow(window, monkeypatch):
@@ -371,12 +370,12 @@ def test_terminal_clears_worker_on_finish_and_restarts_on_reshow(window, monkeyp
 
 def test_single_arg_set_status_shows_toast_for_non_ambient_notices(window):
     window._set_status("请至少保留或配置一个模型提供商。")
-    assert window.status_toast.isVisible()
-    assert "模型提供商" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "模型提供商" in window.status.text()
 
-    window.status_toast.hide()
     window._set_status("回复已结束，正在收尾")
-    assert window.status_toast.isVisible()
+    assert not window.status_toast.isVisible()
+    assert window.status.text() == "回复已结束，正在收尾"
     window.total_input_tokens = 100
     window.total_output_tokens = 20
     window._set_status("")

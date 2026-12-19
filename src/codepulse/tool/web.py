@@ -200,6 +200,13 @@ _PINNED_CLIENT_POOL: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, OrderedDict[tuple[str, str], httpx.AsyncClient]
 ] = weakref.WeakKeyDictionary()
 _MAX_POOLED_PINNED_CLIENTS = 16
+_CLOSING_PINNED_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _on_pinned_close_done(task: asyncio.Task[Any]) -> None:
+    _CLOSING_PINNED_TASKS.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 def _is_real_httpx_client(cls: Any) -> bool:
@@ -660,7 +667,9 @@ def _get_pinned_client(host: str, address: str) -> tuple[httpx.AsyncClient, bool
     while len(per_loop) >= _MAX_POOLED_PINNED_CLIENTS:
         _, evicted = per_loop.popitem(last=False)
         if not evicted.is_closed:
-            loop.create_task(evicted.aclose())
+            close_task = loop.create_task(evicted.aclose())
+            _CLOSING_PINNED_TASKS.add(close_task)
+            close_task.add_done_callback(_on_pinned_close_done)
     client = httpx.AsyncClient(
         transport=_PinnedTransport(host, address),
         trust_env=False,

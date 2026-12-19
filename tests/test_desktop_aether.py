@@ -65,9 +65,8 @@ def test_sidebar_click_surface_is_the_neutral_session_grey(window):
         # 行右端既没有图标也没有文字，采到的就是底色。
         return image.pixelColor(image.width() - 6, image.height() // 2)
 
-    neutral = theme.token_color("session_selected")
-    assert fill(window.project_buttons[window.project]) == neutral
-    assert fill(window.schedules_button) == neutral
+    assert fill(window.project_buttons[window.project]) == theme.token_color("sidebar_hover")
+    assert fill(window.schedules_button) == theme.token_color("session_selected")
 
 
 def test_project_row_discloses_history_and_only_session_selection_switches_directory(window):

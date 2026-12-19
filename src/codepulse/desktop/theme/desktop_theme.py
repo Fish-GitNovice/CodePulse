@@ -34,10 +34,9 @@ SIDEBAR_ROW_HEIGHT = 32
 _LIGHT_SELECTION = '#efefef'
 # 深色档的列表选中面：中性灰（不带蓝）。参考稿的侧栏选中行就是 #2d2d2e，
 # 压在 #1f1f1f 的侧栏上仍然读得出来；带蓝的旧值会在整片中性灰里跳出来。
-_DARK_SELECTION = '#2d2d2e'
-# 侧栏自己的选中面：2026-11-03 侧栏底色抬到 #1f1f1f（用户色样），选中胶囊
-# 跟着抬同样 4 个灰阶，仍是"比侧栏亮一档"的那一层，不会因为底色变亮而糊平。
-_DARK_SIDEBAR_SELECTION = '#313132'
+_DARK_SELECTION = '#1f222c'
+# 侧栏自己的选中面：对齐用量统计冷黑曜石色系（比侧栏 #111216 亮一档）。
+_DARK_SIDEBAR_SELECTION = '#1f222c'
 # 文本选区与上面那些"面上的选中态"是两件事，必须分开取色。
 #
 # `selected` 描述的是"这一行/这一块被选中"，它只需要比**所在面**高一层灰（深色档
@@ -76,16 +75,19 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            # 外围外壳、顶栏与左侧栏全线统一为 #fafafa（用户色样），与纯白 #ffffff 主画布干净分层。
            'sidebar': '#fafafa',
            'sidebar_veil': '#fafafa',
-           'sidebar_hover': '#f1f1f1',
-           'sidebar_selected': '#ececec',
-           # 侧栏会话行的"当前这条"底色：与色样一致的纯中性浅灰 #ececec，压在 #fafafa 外围上层次分明。
-           'session_selected': '#ececec',
-           'session_selected_border': '#dfdfdf',
+           'sidebar_hover': '#f3f3f3',
+           'sidebar_selected': '#ebebeb',
+           # 侧栏会话行的"当前这条"底色：纯中性柔和浅灰 #ebebeb（无硬边框），与悬停 #f3f3f3 清晰分层。
+           'session_selected': '#ebebeb',
+           'session_selected_border': '#e2e2e2',
            'sidebar_action_hover': '#dcdcdc',
            'sidebar_action_pressed': '#d2d2d2',
            'session_title': '#363636',
            'session_meta': '#8e8e8e',
            'sidebar_border': '#e3e3e3',
+           'rail_surface': '#f6f6f7',
+           'rail_border': '#ececee',
+           'new_task_bg': '#ffffff',
            'canvas': '#ffffff',
            'canvas_veil': '#ffffff',
            'sheet': '#ffffff',
@@ -175,53 +177,53 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'code_method': '#205ca8',
            'code_type': '#176678'},
  # 主界面背景按参考色样统一为中性深灰 RGB(20, 20, 20)。
- 'dark': {'user_bg': '#1b1b1c', 'page': '#141414',
-          'page_veil': '#141414',
-          # 菜单条、左侧栏与主画布外围外壳共用一层底色，把圆角卡片衬出来。
-          'window_bar': '#1b1b1c',
-          'window_menu_hover': '#262628',
-          'window_menu_pressed': '#323234',
-          'topbar': '#0e0e10',
-          'canvas_shell': '#1b1b1c',
-          'canvas_border': '#27272a',
-          # 侧栏比画布亮一档（2026-11-03 用户色样：画布 #141414、侧栏 #1f1f1f）。
-          # 层次靠"面抬起来"而不是靠一条描边，所以侧栏分隔线也压到几乎看不见。
-          'sidebar': '#1b1b1c',
-          'sidebar_veil': '#1b1b1c',
-          'sidebar_hover': '#282828',
+ 'dark': {'user_bg': '#15171d', 'page': '#0d0e12',
+          'page_veil': '#0d0e12',
+          # 菜单条、左侧栏与主画布外围外壳共用一层冷黑曜石底色（对齐用量统计页），把圆角卡片衬出来。
+          'window_bar': '#111216',
+          'window_menu_hover': '#1c1e26',
+          'window_menu_pressed': '#252832',
+          'topbar': '#0d0e12',
+          'canvas_shell': '#111216',
+          'canvas_border': '#20222a',
+          # 侧栏与轨道采用用量统计同款冷暗灰阶，避免中性灰发闷。
+          'sidebar': '#111216',
+          'sidebar_veil': '#111216',
+          'sidebar_hover': '#1a1c24',
           'sidebar_selected': _DARK_SIDEBAR_SELECTION,
           'session_selected': _DARK_SIDEBAR_SELECTION,
-          'session_selected_border': '#4c4c4e',
-          'sidebar_action_hover': '#444446',
-          'sidebar_action_pressed': '#4f4f52',
+          'session_selected_border': '#2e3240',
+          'sidebar_action_hover': '#252832',
+          'sidebar_action_pressed': '#2f3340',
           'session_title': '#dedede',
           'session_meta': '#929292',
-          'sidebar_border': '#272727',
-          'canvas': '#0e0e10',
-          'canvas_veil': '#0e0e10',
-          # 抬起来的那张纸：输入卡、弹层、卡片都是它。2026-11-20 用户反馈
-          # 整体偏亮，从参考稿的 #2c2c2e 压深 12 个灰阶到 #202022；家族里
-          # 的相对灰阶差（field/sheet_alt/hairline 等）跟着平移，没动。
-          'sheet': '#1b1b1c',
-          'sheet_alt': '#19191b',
-          'field': '#1a1a1c',
-          'artifact_bg': '#19191b',
-          'artifact_border': '#303035',
-          'artifact_border_hover': '#3d3d42',
-          'artifact_pill_bg': '#27272b',
-          'artifact_pill_hover': '#343439',
-          'shell_bg': '#202022',
-          'shell_border': '#333335',
+          'sidebar_border': '#20222a',
+          'rail_surface': '#131418',
+          'rail_border': '#20222a',
+          'new_task_bg': '#15171e',
+          'canvas': '#0d0e12',
+          'canvas_veil': '#0d0e12',
+          # 抬起来的那张纸：输入卡、弹层、卡片统一对齐用量统计卡面 #131418。
+          'sheet': '#131418',
+          'sheet_alt': '#111216',
+          'field': '#131418',
+          'artifact_bg': '#111216',
+          'artifact_border': '#23252d',
+          'artifact_border_hover': '#323642',
+          'artifact_pill_bg': '#1c1e26',
+          'artifact_pill_hover': '#252832',
+          'shell_bg': '#131418',
+          'shell_border': '#23252d',
           'shell_ink': '#c6c6c8',
-          'shell_scrollbar': '#4a4a4d',
-          'scrollbar': '#77777b',
+          'shell_scrollbar': '#3d414e',
+          'scrollbar': '#6d7280',
           'scrollbar_hover': DARK_MUTED,
-          'artifact_hover': '#222225',
-          'artifact_pressed': '#2d2d32',
-          'hover': '#2a2a2c',
-          # 输入栏胶囊与 `+` 按钮共用同一档中性悬停底色 #2a2a2c。
-          'composer_hover': '#2a2a2c',
-          'window_hover': '#2a2a2c',
+          'artifact_hover': '#1a1c24',
+          'artifact_pressed': '#232632',
+          'hover': '#1c1e26',
+          # 输入栏胶囊与 `+` 按钮共用同一档冷暗悬停底色。
+          'composer_hover': '#1c1e26',
+          'window_hover': '#1c1e26',
           'selected': _DARK_SELECTION,
           # 深色档的文字选区底：同一支蓝压深一档，配白字；压在 #202022 的
           # 输入卡上边界清楚，且不是一条发白的亮条。
@@ -233,20 +235,13 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           # 亮条，比卡片还抢眼），压到比卡面亮一档的中性灰。绿轨在深底上
           # 提亮一档，和参考图里那枚 #34c759 的观感对齐。
           'switch_on': '#34c759',
-          'switch_off': '#303032',
+          'switch_off': '#23252d',
           'switch_knob': '#ffffff',
-          'border': '#323235',
-          # 卡片与按钮外轮廓：与浅色档保持同一视觉权重，统一强于 `border` 且弱于 `window_frame`。
-          'border_strong': '#3c3c3f',
-          # 窗口最外那一圈 1px 描边（`WindowBorder`）。和 `border_strong` 同值
-          # 的旧值（#3a3a3c / 58）压在 #1f1f1f 侧栏上只差 27 个灰阶，在 1px 细
-          # 线上偏暗读不出来；2026-11-21 对齐参考窗口（Windows 11 原生 1px 边缘线）
-          # 取中性灰 #464648（70，比 #141414 亮 50、比 #1f1f1f 亮 39），既能在四边
-          # 均匀读出细线，又不越过 70 的亮条上限。
-          'window_frame': '#464648',
-          # 分组线要**比卡面亮**才看得见：卡面 #1b1b1c 上取 #36363a，
-          # 一条 1px 细线刚好读成"这儿断开了"，再亮就会变成一道实线边框。
-          'divider': '#36363a',
+          'border': '#23252d',
+          # 卡片与按钮外轮廓：对齐用量统计卡边与悬停边。
+          'border_strong': '#323642',
+          'window_frame': '#2f3340',
+          'divider': '#23252d',
           'hairline': '#19191b',
           'line': '#323235',
           'line_strong': '#3c3c3f',
@@ -480,17 +475,16 @@ def paint_animation_surface(widget, painter, rect, radius=14, *, backdrop=False,
 
 
 def paint_sidebar_row_background(painter, rect, *, selected: bool = False):
-    """Keep space and conversation row highlights on the same surface."""
+    """Keep space and conversation row highlights on a clean, borderless pill hierarchy."""
     if animation_enabled():
-        paint_surface(painter, rect, 7, fill=token_color('session_selected'), border='focus')
+        paint_surface(painter, rect, 7, fill=token_color('session_selected' if selected else 'sidebar_hover'),
+                      border='focus' if selected else None)
         return
-    if selected:
-        paint_surface(painter, rect, 7, fill=token_color('session_selected'),
-                      border='session_selected_border')
-        return
+    painter.save()
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(token_color("session_selected"))
+    painter.setBrush(token_color('session_selected' if selected else 'sidebar_hover'))
     painter.drawRoundedRect(rect, 7, 7)
+    painter.restore()
 
 
 def paint_sidebar_action_hover(painter: QPainter, rect, *, pressed: bool = False) -> None:
@@ -1562,13 +1556,13 @@ def _settings_palette(t, *, card="sheet"):
     return {role:t[token] for role, token in roles.items()}
 
 
-LIGHT_PALETTE = _settings_palette(DESIGN_TOKENS[LIGHT], card="wash")
+LIGHT_PALETTE = _settings_palette(DESIGN_TOKENS[LIGHT], card="sheet")
 DARK_PALETTE = _settings_palette(DESIGN_TOKENS[DARK])
 
 
 def settings_palette():
     if animation_enabled():
-        return _settings_palette(tokens(), card="sheet" if is_dark() else "wash")
+        return _settings_palette(tokens(), card="sheet")
     return DARK_PALETTE if is_dark() else LIGHT_PALETTE
 
 

@@ -449,6 +449,8 @@ def markdown_selections(document):
     range_idx = 0
     quote_fmt = QTextCharFormat()
     quote_fmt.setForeground(theme.token_color('muted'))
+    strong_fmt = QTextCharFormat()
+    strong_fmt.setForeground(theme.color(typography.STRONG_INK))
     inline_fmt = QTextCharFormat()
     inline_fmt.setForeground(theme.token_color('inline_code'))
     inline_fmt.setBackground(theme.token_color('field'))
@@ -484,6 +486,16 @@ def markdown_selections(document):
                         cursor.setPosition(frag_pos + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
                         selection.cursor = cursor
                         selection.format = quote_fmt
+                        result.append(selection)
+                    elif (not in_quote and not in_code and not frag_fmt.isAnchor()
+                          and not frag_fmt.fontFixedPitch() and frag_fmt.fontWeight() >= 600):
+                        selection = QTextEdit.ExtraSelection()
+                        cursor = QTextCursor(base_cursor)
+                        frag_pos = fragment.position()
+                        cursor.setPosition(frag_pos)
+                        cursor.setPosition(frag_pos + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                        selection.cursor = cursor
+                        selection.format = strong_fmt
                         result.append(selection)
                 iterator += 1
         block = block.next()

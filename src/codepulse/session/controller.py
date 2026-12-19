@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 from ..compact import SessionRuntime
 from ..conversation import Conversation
 from ..filehistory import FileHistory
+from ..mutations import win_long_path
 from .. import sessions
 
 if TYPE_CHECKING:
@@ -43,6 +44,7 @@ class SessionController:
         self._synced_with_archive = False
         self.persistence_error: Exception | None = None
         self._file_history_lock = threading.Lock()
+        self._writer_lock = threading.RLock()
         self._journals: dict[str, ExecutionJournal] = {}
         self._file_history: FileHistory | None = None
         self.auto_checkpoints_enabled: bool = True
@@ -126,28 +128,29 @@ class SessionController:
         self.runtime = runtime
 
     def ensure_writer(self, *, model: str = "", provider: str = "") -> sessions.Writer:
-        if self.writer is None:
-            self.session_id = self.session_id or self.runtime.session_id
-            self.writer = sessions.Writer(self.project, self.session_id, model=model, provider=provider)
-            # A replaced/forked in-memory conversation may have no archive yet.
-            # Seed its existing prefix before the first appended message, skipping
-            # expensive full-archive reloads when empty or freshly synced from disk.
-            if not self.writer.had_records:
-                if self.conversation.history:
-                    self.writer.replace_all(self.conversation.messages())
-            elif not self._synced_with_archive:
-                _, stored = sessions.load_session(str(self.project), self.session_id)
-                if stored.messages() != self.conversation.messages():
-                    self.writer.replace_all(self.conversation.messages())
-            self._synced_with_archive = True
-        if model:
-            self.writer.model = model
-        if provider:
-            self.writer.provider = provider
-        if ((self.writer.model and self.writer.model != self.writer._recorded_model)
-                or (self.writer.provider and self.writer.provider != self.writer._recorded_provider)):
-            self.writer.save_metadata()
-        return self.writer
+        with self._writer_lock:
+            if self.writer is None:
+                self.session_id = self.session_id or self.runtime.session_id
+                self.writer = sessions.Writer(self.project, self.session_id, model=model, provider=provider)
+                # A replaced/forked in-memory conversation may have no archive yet.
+                # Seed its existing prefix before the first appended message, skipping
+                # expensive full-archive reloads when empty or freshly synced from disk.
+                if not self.writer.had_records:
+                    if self.conversation.history:
+                        self.writer.replace_all(self.conversation.messages())
+                elif not self._synced_with_archive:
+                    _, stored = sessions.load_session(str(self.project), self.session_id)
+                    if stored.messages() != self.conversation.messages():
+                        self.writer.replace_all(self.conversation.messages())
+                self._synced_with_archive = True
+            if model:
+                self.writer.model = model
+            if provider:
+                self.writer.provider = provider
+            if ((self.writer.model and self.writer.model != self.writer._recorded_model)
+                    or (self.writer.provider and self.writer.provider != self.writer._recorded_provider)):
+                self.writer.save_metadata()
+            return self.writer
 
     def append(self, message: Message) -> None:
         try:
@@ -181,8 +184,8 @@ class SessionController:
             raise RuntimeError("只能为未开始的新任务创建空会话")
         if self.session_id is None:
             identity = self.runtime.session_id
-            while (sessions.get_session_file_path(self.project, identity).exists()
-                   or (sessions.sessions_dir(str(self.project))/(identity+".json")).exists()):
+            while (win_long_path(sessions.get_session_file_path(self.project, identity)).exists()
+                   or win_long_path(sessions.sessions_dir(str(self.project)) / (identity + ".json")).exists()):
                 identity = sessions.new_session_id()
             if identity != self.runtime.session_id:
                 self.bind(self.project, self.conversation, identity,
@@ -336,15 +339,18 @@ class SessionController:
                 model_name = getattr(provider, "model", "")
                 provider_name = getattr(provider, "name", "")
                 save_work = asyncio.create_task(asyncio.to_thread(self.save, model=model_name, provider=provider_name))
+                cancelled = False
                 try:
                     while not save_work.done():
                         try:
                             await asyncio.shield(save_work)
                         except asyncio.CancelledError:
-                            pass
+                            cancelled = True
                     save_work.result()
                 finally:
                     self.running = False
+                if cancelled:
+                    raise asyncio.CancelledError()
 
     def prepare_turn(self) -> None:
         if self.running:
@@ -395,9 +401,10 @@ class SessionController:
         return agent
 
     def close(self, *, close_journals: bool = False) -> None:
-        if self.writer is not None:
-            self.writer.close()
-            self.writer = None
+        with self._writer_lock:
+            if self.writer is not None:
+                self.writer.close()
+                self.writer = None
         if close_journals and self._journals:
             for journal in list(self._journals.values()):
                 try:

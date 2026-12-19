@@ -140,6 +140,12 @@ class _WorkspaceTabsMixin:
             return
         if target.isEmpty():
             return
+        if target.isLocalFile():
+            # Directories or missing local paths must never fall through to browser.open_path()
+            # which would start a static HTTP preview server rooted at target.parent (e.g. `~`).
+            self.set_open(True)
+            self.host._set_status('无法在浏览器中打开本地目录或不存在的文件：' + (target.toLocalFile() or raw))
+            return
 
         def _prepare(_was_open):
             matched_index = self._find_matching_browser_tab(target)

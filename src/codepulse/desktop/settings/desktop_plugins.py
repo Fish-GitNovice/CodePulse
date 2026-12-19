@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import logging
 
 from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Signal
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -26,18 +27,19 @@ from codepulse.desktop.plugins.registry import (
     reload_manifest_plugins,
 )
 from codepulse.desktop.settings.desktop_plugin_catalog import PluginCatalog
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_scaling import (
     hold_typography,
     mark_deferred_typography,
     sync_deferred_typography_on_show,
 )
+from codepulse.glass.surface import window_corner_radius, window_surface_path
 from codepulse.plugins.installer import (
+    MAX_DOWNLOAD_BYTES,
     PluginInstallError,
     download_bytes,
     inspect_archive_bytes,
-    inspect_zip_file,
     install_from_bytes,
-    install_from_zip,
 )
 from codepulse.plugins.marketplace import (
     BUILTIN_MARKETPLACE_ENTRIES,
@@ -186,6 +188,14 @@ class _RegistryManagerDialog(QDialog):
 
 
 class PluginsPage(QWidget):
+    def paintEvent(self, event):
+        if theme.animation_enabled():
+            return
+        bg = theme.token_color("canvas" if theme.is_dark() else "page")
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            painter.fillPath(window_surface_path(self), bg)
+
     @property
     def store(self) -> PluginStore:
         return PluginStore()
@@ -473,39 +483,28 @@ class PluginsPage(QWidget):
 
     def install_zip_path(self, zip_path: str, *, confirm: bool = True) -> bool:
         self.error.hide()
+        from pathlib import Path
         try:
-            inspection = inspect_zip_file(zip_path)
+            path = Path(zip_path)
+            if not path.is_file():
+                raise PluginInstallError(f"找不到插件文件：{path}")
+            if path.stat().st_size > MAX_DOWNLOAD_BYTES:
+                raise PluginInstallError(f"插件包超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 大小上限")
+            data = path.read_bytes()
+            if len(data) > MAX_DOWNLOAD_BYTES:
+                raise PluginInstallError(f"插件包超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 大小上限")
+            inspection = inspect_archive_bytes(data)
         except (PluginInstallError, OSError, ValueError) as exc:
             self.error.setText(f"无法导入插件：{exc}")
             self.error.show()
             return False
-        existing = self.store.get(inspection.manifest.id)
-        is_update = existing is not None
-        preserve_enabled = existing.enabled if existing is not None else True
-        if confirm:
-            reply = QMessageBox.question(
-                self.host,
-                "确认更新插件" if is_update else "确认导入插件",
-                _format_install_confirmation(inspection, zip_path, is_update=is_update),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes if not inspection.has_risks else QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return False
-        try:
-            installed = install_from_zip(zip_path, self.store, enable=preserve_enabled)
-        except (PluginInstallError, OSError, ValueError) as exc:
-            self.error.setText(f"安装插件失败：{exc}")
-            self.error.show()
-            return False
-        mcp_names = tuple(
-            sorted(set(inspection.mcp_names) | (set(existing.inspection.mcp_names) if existing is not None else set()))
+        return self._finish_archive_install(
+            data,
+            inspection,
+            f"local:{path.name}",
+            confirm=confirm,
+            fallback_name=inspection.manifest.name,
         )
-        self._reload_catalog(affected_mcp_names=mcp_names)
-        verb = "已更新" if is_update else "已导入并启用"
-        if hasattr(self.host, "_set_status"):
-            self.host._set_status(f"{verb}插件「{installed.manifest.name}」v{installed.manifest.version}")
-        return True
 
     def install_remote_url(self) -> bool:
         self.error.hide()
@@ -634,9 +633,14 @@ def close_plugins(window):
 def open_plugins(window):
     window._plugin_return = False
     window._close_settings_page()
-    from codepulse.desktop.automation.desktop_automation import close_automation
+    if hasattr(window, "_close_auxiliary_pages"):
+        window._close_auxiliary_pages(exclude="plugins")
+    else:
+        from codepulse.desktop.automation.desktop_automation import close_automation
+        from codepulse.desktop.shell.desktop_usage import close_usage
 
-    close_automation(window)
+        close_automation(window)
+        close_usage(window)
     page = getattr(window, "_plugins_page", None)
     current_keys = tuple(p.key for p in installed_plugins())
     if page is not None and tuple(p.key for p in getattr(page, "_plugins", ())) != current_keys:

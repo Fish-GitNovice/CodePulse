@@ -172,3 +172,77 @@ def test_thorough_never_shrinks_a_larger_base_budget():
 
     apply_output_budget(provider, "balanced")
     assert provider._max_output_tokens == 65_536
+
+
+@pytest.mark.parametrize("model", ["o1", "o3", "o4", "gpt-5-pro", "gpt-6.1-sol"])
+def test_foreground_mandatory_reasoning_models_get_mandatory_budget_floor(model):
+    config = cfg(protocol="openai", model=model)
+    assert output_budget(config) == 16_384
+    assert OpenAIProvider(config)._max_output_tokens == 16_384
+
+
+def test_active_optional_reasoning_raises_foreground_budget_above_4096():
+    from codepulse.reasoning import with_reasoning_level
+
+    config = with_reasoning_level(cfg(protocol="anthropic", model="claude-opus-4-6"), "max")
+    assert output_budget(config) == 18_432
+
+
+def test_zhipu_glm53_forced_reasoning_budget_and_effort():
+    from codepulse.reasoning import (
+        budget_dialect,
+        can_disable_thinking,
+        effective_thinking,
+        reasoning_active,
+        reasoning_options,
+        with_reasoning_level,
+    )
+
+    config = cfg(provider="zhipu", model="glm-5.3-flash", context_window=512_000)
+    assert not budget_dialect(config)
+    assert not can_disable_thinking(config)
+    assert effective_thinking(config) is True
+    assert reasoning_active(config) is True
+    assert reasoning_options(config) == (("low", "low"), ("high", "high"), ("max", "max"))
+    assert output_budget(config) == 65_536
+
+    high_cfg = with_reasoning_level(config, "high")
+    assert high_cfg.params["reasoning_effort"] == "high"
+    assert output_budget(high_cfg) == 65_536
+
+    max_cfg = with_reasoning_level(config, "max")
+    assert max_cfg.params["reasoning_effort"] == "max"
+    assert output_budget(max_cfg) == 131_072
+
+    assert output_budget(cfg(provider="zhipu", model="glm-5.3-flash", max_output_tokens=16_384)) == 16_384
+
+    # DashScope 渠道仍走既有 budget 方言，不受影响
+    ds_cfg = cfg(provider="dashscope", model="glm-5.3")
+    assert budget_dialect(ds_cfg) is True
+
+
+def test_moonshot_kimi_k3_and_prefixed_deepseek_variants():
+    from codepulse.reasoning import (
+        budget_dialect,
+        can_disable_thinking,
+        effective_thinking,
+        reasoning_active,
+        reasoning_options,
+        with_reasoning_level,
+    )
+
+    kimi = cfg(provider="moonshot", model="kimi-k3", context_window=512_000)
+    assert not budget_dialect(kimi)
+    assert not can_disable_thinking(kimi)
+    assert effective_thinking(kimi) is True
+    assert reasoning_active(kimi) is True
+    assert reasoning_options(kimi) == (("low", "low"), ("high", "high"), ("max", "max"))
+    assert output_budget(kimi) == 131_072
+    assert with_reasoning_level(kimi, "high").params["reasoning_effort"] == "high"
+
+    prefixed = cfg(provider="", model="raccoon/sn-deepseek-v4-1-flash-1214", context_window=512_000)
+    assert effective_thinking(prefixed) is True
+    assert reasoning_active(prefixed) is True
+    assert reasoning_options(prefixed) == (("low", "low"), ("high", "high"), ("max", "max"))
+    assert output_budget(prefixed) == 65_536
+    assert with_reasoning_level(prefixed, "high").params["reasoning_effort"] == "high"

@@ -660,3 +660,22 @@ def test_teammate_inherits_media_tool_configs_summary_provider_and_provider_mode
         await rt.close()
 
     asyncio.run(check())
+
+
+def test_mailbox_ack_consumes_only_peeked_ids_preserving_new_arrivals(tmp_path):
+    mailbox = FileMailbox(tmp_path, "alice")
+    first = mailbox.send("lead", "task 1")
+    second = mailbox.send("lead", "task 2")
+
+    peeked = mailbox.read()
+    assert [m.id for m in peeked] == [first.id, second.id]
+
+    # A third message arrives between read() and ack()
+    third = mailbox.send("lead", "task 3")
+    acked = mailbox.ack([m.id for m in peeked])
+    assert [m.id for m in acked] == [first.id, second.id]
+
+    remaining = mailbox.read()
+    assert [m.id for m in remaining] == [third.id]
+    assert [m.id for m in mailbox.receive()] == [third.id]
+    assert mailbox.read() == []

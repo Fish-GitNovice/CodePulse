@@ -130,6 +130,7 @@ class _AgentToolsMixin:
         _execute_accepts_validate: tuple[Any, bool] | None
         _nonzero_exit_runs: set[str]
         _uncertain_browser_opens: set[str]
+        _workspace_mutated: bool
         approval_upgrader: ApprovalUpgrader | None
         permission_prompt: PermissionPrompt | None
         max_parallel_tools: int
@@ -458,7 +459,9 @@ class _AgentToolsMixin:
                                     self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__'))
         # Preview URLs belong to this process; after restart the old port may
         # be gone. Starting this idempotent local service must probe again.
-        cached = (None if idempotent or (browser_open and self._browser_was_closed)
+        cached = (None if idempotent
+                  or (browser_open and self._browser_was_closed)
+                  or (call.tool_name == 'run' and self._workspace_mutated)
                   else self._recovered_results.get(fingerprint))
         if cached is not None:
             result = Result(**cached)
@@ -482,7 +485,21 @@ class _AgentToolsMixin:
                     result = Result('先前操作已完成，但当前文件与旧结果不一致；未覆盖或重放。'
                                     '请先读取当前文件，依据用户目标和已有授权决定后续修改。',
                                     True, 'local_state_changed')
+            elif call.tool_name == 'run':
+                prior_summary = str(cached.get('content') or '').strip()
+                if len(prior_summary) > 300:
+                    prior_summary = prior_summary[:300] + '…'
+                detail = f'\n原执行回执摘录：{prior_summary}' if prior_summary else ''
+                result = Result(
+                    '此前执行中该命令已运行并记录完成，续做时未重复执行，旧输出可能已过期；'
+                    '请勿将旧结果视为当前实时状态，如需复查请先核对当前状态或调整命令/参数。' + detail,
+                    True,
+                    'already_executed',
+                )
         else:
+            # Capture write/edit tool before execution so mid-turn unregistration
+            # cannot break post-write verification.
+            pre_write_tool = self.registry.get(call.tool_name) if call.tool_name in {'write', 'edit'} else None
             # Catch only tool execution: journal/permission/checkpoint failures
             # must still surface, and cancellation must drain the whole batch.
             try:
@@ -512,7 +529,7 @@ class _AgentToolsMixin:
                 result = Result(f'工具内部异常（{type(exc).__name__}），未能取得完整结果；'
                                 '请先核对执行状态，再决定是否重试。', True, 'internal_error')
         if cached is None and not result.is_error and call.tool_name in {'write', 'edit'}:
-            write_tool = self.registry.get(call.tool_name)
+            write_tool = self.registry.get(call.tool_name) or pre_write_tool
 
             def check_write() -> dict[str, str]:
                 if write_tool is None:
@@ -567,7 +584,8 @@ class _AgentToolsMixin:
                     # re-running a previously failing test/command is a fresh check.
                     self._uncertain_calls.difference_update(self._nonzero_exit_runs)
                     self._nonzero_exit_runs.clear()
-            except (OSError, ValueError, UnicodeError, KeyError) as exc:
+                    self._workspace_mutated = True
+            except (OSError, ValueError, UnicodeError, KeyError, RuntimeError) as exc:
                 result = Result(f'写入后的文件核验失败：{exc}', True, 'verification_failed')
         if journal is not None and self.execution_id:
             await asyncio.to_thread(journal.complete, self.execution_id, call, result)

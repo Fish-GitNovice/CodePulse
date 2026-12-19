@@ -21,6 +21,14 @@ from PySide6.QtSvg import QSvgRenderer
 _CACHE_LIMIT = 512
 _cache: OrderedDict[tuple[str, float, int, int], QPixmap] = OrderedDict()
 
+# 全项目统一的刷新/重试双弧顺时针箭头（24×24 视图盒，180° 中心对称，旋转 360° 无裁切）。
+REFRESH_ICON_SVG = (
+    '<path d="M4.62 12a7.38 7.38 0 0 1 7.38-7.38 8 8 0 0 1 5.53 2.25l1.85 1.85"/>'
+    '<path d="M19.38 4.62v4.1h-4.1"/>'
+    '<path d="M19.38 12a7.38 7.38 0 0 1-7.38 7.38 8 8 0 0 1-5.53-2.25l-1.85-1.85"/>'
+    '<path d="M8.72 15.28h-4.1v4.1"/>'
+)
+
 
 def wrap_body(body: str, color: str, *, stroke: float = 1.6) -> str:
     """把 24×24 视图盒的 SVG 主体包成完整 SVG 文本。

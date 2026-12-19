@@ -44,6 +44,7 @@ from . import session_cache
 from .conversation import Conversation
 from .history_window import HISTORY_PAGE_CHARS, record_display_chars, record_render_overhead
 from .llm import Message
+from .mutations import win_long_path
 from .secret_guard import redact
 from .sessions_codec import (
     TITLE_MAX_CHARS as TITLE_MAX_CHARS,
@@ -217,7 +218,8 @@ def new_session_id() -> str:
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+    io_path = win_long_path(path)
+    return io_path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(io_path))
 
 
 def get_session_file_path(cwd: str | Path, session_id: str) -> Path:
@@ -261,7 +263,7 @@ def _title_metadata_path(cwd: str | Path, session_id: str) -> Path:
     """JSONL sessions keep their editable title beside the append-only log."""
     session_file = get_session_file_path(cwd, session_id)
     path = session_file.with_name("metadata.json")
-    if path.is_symlink() and not path.resolve().is_relative_to(session_file.parent):
+    if win_long_path(path).is_symlink() and not path.resolve().is_relative_to(session_file.parent):
         raise ValueError("会话路径超出项目范围")
     return path
 
@@ -310,17 +312,18 @@ class Writer:
         # Migration happens before opening the writer. Keep the legacy file as
         # a backup, but seed the log from it if it contains the newest history.
         legacy = None
+        io_path = win_long_path(self.path)
         if session_id is not None:
             legacy_path = _session_json_path(cwd, session_id)
-            if legacy_path.exists():
+            if win_long_path(legacy_path).exists():
                 try:
                     legacy = _load_legacy(legacy_path, session_id)
                 except (OSError, ValueError, TypeError):
-                    if not self.path.exists():
+                    if not io_path.exists():
                         raise
-                if legacy is not None and self.path.exists() and _load_jsonl(self.path, session_id, cache_write=False)[0].updated_at >= legacy[0].updated_at:
+                if legacy is not None and io_path.exists() and _load_jsonl(self.path, session_id, cache_write=False)[0].updated_at >= legacy[0].updated_at:
                     legacy = None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        win_long_path(self.path.parent).mkdir(parents=True, exist_ok=True)
         _warn_sync_folder(self.path.parent)
         self._lock = threading.RLock()
         self._dirty_sync = False
@@ -329,7 +332,7 @@ class Writer:
         self._recorded_usage: tuple[int, int, int, int] | None = None
         #: 上一次写进旁挂文件的压缩次数，同样用来去重。
         self._recorded_compactions: int | None = None
-        self._file = self.path.open("ab")
+        self._file = io_path.open("ab")
         try:
             self._init_after_open(model, provider)
         except BaseException:
@@ -350,7 +353,8 @@ class Writer:
 
     def _init_after_open(self, model: str, provider: str) -> None:
         self.model, self.provider = model, provider
-        size = self.path.stat().st_size
+        io_path = win_long_path(self.path)
+        size = io_path.stat().st_size
         self.had_records = bool(size)
         stored = _load_jsonl_meta_only(self.path, self.session_id) if size else None
         stats = _read_stats(self.path.parent)
@@ -363,7 +367,7 @@ class Writer:
         self._explicitly_created = stored.explicitly_created if stored is not None else False
         # A truncated crash tail must not consume the first record appended on resume.
         if size:
-            with self.path.open("rb") as handle:
+            with io_path.open("rb") as handle:
                 handle.seek(-1, os.SEEK_END)
                 if handle.read(1) != b"\n":
                     self._file.write(b"\n")
@@ -574,23 +578,37 @@ def _load_jsonl(path: Path, session_id: str, *, cache_write: bool = True) -> tup
 def clean_expired_sessions(cwd: str | Path, *, max_age_days: int = 30, current_session: str | None = None) -> list[str]:
     """Clean inactive generated sessions; retain legacy IDs and recently resumed sessions."""
     directory = sessions_dir(str(cwd))
+    resolved_dir = directory.resolve()
+    io_dir = win_long_path(directory)
     removed: list[str] = []
-    if not directory.exists():
+    if not io_dir.exists():
         return removed
-    for entry in directory.iterdir():
-        if entry.name == current_session or not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4,32}", entry.name) or not entry.is_dir() or entry.is_symlink():
+    try:
+        with os.scandir(io_dir) as it:
+            names = [item.name for item in it]
+    except OSError:
+        return removed
+    for name in names:
+        entry = directory / name
+        io_entry = win_long_path(entry)
+        if name == current_session or not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4,32}", name) or not io_entry.is_dir() or io_entry.is_symlink():
             continue
         try:
-            created = time.mktime(time.strptime(entry.name[:15], "%Y%m%d-%H%M%S"))
-            archive = entry / "conversation.jsonl"
-            modified = archive.stat().st_mtime if archive.exists() else entry.stat().st_mtime
+            created = time.mktime(time.strptime(name[:15], "%Y%m%d-%H%M%S"))
+            archive = win_long_path(entry / "conversation.jsonl")
+            modified = archive.stat().st_mtime if archive.exists() else io_entry.stat().st_mtime
             if time.time() - max(created, modified) <= max_age_days * 86400:
                 continue
-            if not entry.resolve().is_relative_to(directory.resolve()):
+            if not entry.resolve().is_relative_to(resolved_dir):
                 continue
-            shutil.rmtree(entry)
-            session_cache.forget(str(directory), entry.name)
-            removed.append(entry.name)
+            shutil.rmtree(win_long_path(entry, force=True))
+            session_cache.forget(str(directory), name)
+            try:
+                from .artifacts import release_session_deliverables
+                release_session_deliverables(Path(cwd), name)
+            except Exception:
+                pass
+            removed.append(name)
         except (OSError, ValueError):
             continue
     return removed
@@ -624,14 +642,15 @@ def save_session(
 ) -> SessionMeta:
     """Both clients commit to the same JSONL log; legacy JSON is read-only."""
     directory = sessions_dir(cwd)
-    directory.mkdir(parents=True, exist_ok=True)
+    win_long_path(directory).mkdir(parents=True, exist_ok=True)
     messages = conversation.messages()
     path = _session_json_path(cwd, session_id)
     jsonl_path = get_session_file_path(cwd, session_id)
     saved_title = _read_title_override(_title_metadata_path(cwd, session_id))
-    if title is None and path.exists():
+    io_legacy = win_long_path(path)
+    if title is None and io_legacy.exists():
         try:
-            previous = json.loads(path.read_text(encoding="utf-8"))
+            previous = json.loads(io_legacy.read_text(encoding="utf-8"))
             if saved_title is None and previous.get("custom_title") and isinstance(previous.get("title"), str):
                 saved_title = previous["title"]
         except (OSError, ValueError, AttributeError):
@@ -656,7 +675,7 @@ def save_session(
     store = _store_root(jsonl_path)
     if store is not None:
         try:
-            file_size = jsonl_path.stat().st_size
+            file_size = win_long_path(jsonl_path).stat().st_size
             replay = _ArchiveReplay(keep_messages=True)
             replay.messages = list(messages)
             replay.count = len(messages)
@@ -689,14 +708,16 @@ def rename_session(cwd: str | Path, session_id: str, title: str) -> str:
         raise ValueError(f"会话名称须为 1–{TITLE_MAX_CHARS} 个字符")
     jsonl_path = get_session_file_path(cwd, session_id)
     json_path = _session_json_path(cwd, session_id)
-    if not jsonl_path.is_file() and not json_path.is_file():
+    io_jsonl = win_long_path(jsonl_path)
+    io_json = win_long_path(json_path)
+    if not io_jsonl.is_file() and not io_json.is_file():
         raise FileNotFoundError("会话不存在")
-    if jsonl_path.is_file():
+    if io_jsonl.is_file():
         _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": title})
         with _META_MEMO_LOCK:
             _LOADED_META_CACHE.pop((str(jsonl_path), session_id), None)
-    if json_path.is_file():
-        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    if io_json.is_file():
+        payload = json.loads(io_json.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("会话文件格式不正确")
         payload["title"] = title
@@ -723,14 +744,15 @@ def record_session_model(cwd: str | Path, session_id: str, *, model: str, provid
         path = get_session_file_path(cwd, session_id)
     except ValueError:
         return False
-    if not path.is_file():
+    io_path = win_long_path(path)
+    if not io_path.is_file():
         return False
     provider = provider or ""
     try:
-        size = path.stat().st_size
+        size = io_path.stat().st_size
         if not size:
             return False  # 空档案：等第一轮对话自己写，别留下没有消息的元数据。
-        with path.open("rb") as handle:
+        with io_path.open("rb") as handle:
             back = min(size, _MODEL_TAIL_BYTES)
             handle.seek(size - back)
             tail = handle.read().decode("utf-8", "replace")
@@ -753,7 +775,7 @@ def record_session_model(cwd: str | Path, session_id: str, *, model: str, provid
         stamp = time.time()
     record = {"model": model, "provider": provider, "type": "metadata", "ts": stamp}
     try:
-        with path.open("ab") as handle:
+        with io_path.open("ab") as handle:
             # 崩溃留下的半行先补个换行，否则新记录会和它粘成一条坏行。
             if tail and not tail.endswith("\n"):
                 handle.write(b"\n")
@@ -829,7 +851,7 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
         if hits:
             note = f"导出时已脱敏 {hits} 处疑似凭据；会话原始记录未改动。"
             content = content.rstrip("\n") + f"\n\n> {note}\n"
-    path.write_text(content, encoding="utf-8")
+    win_long_path(path).write_text(content, encoding="utf-8")
     if hits:
         import sys
 
@@ -863,9 +885,9 @@ def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
 
 def _read_session_archive(jsonl_path: Path, path: Path, session_id: str) -> tuple[SessionMeta, Conversation]:
     """JSONL 优先、旧版 .json 兜底：按更新时间取较新的那份。"""
-    if jsonl_path.exists():
+    if win_long_path(jsonl_path).exists():
         current = _load_jsonl(jsonl_path, session_id)
-        if path.exists():
+        if win_long_path(path).exists():
             try:
                 legacy = _load_legacy(path, session_id)
             except (OSError, ValueError, TypeError):
@@ -878,7 +900,7 @@ def _read_session_archive(jsonl_path: Path, path: Path, session_id: str) -> tupl
 
 
 def _load_legacy(path: Path, session_id: str) -> tuple[SessionMeta, Conversation]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(win_long_path(path).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("会话文件格式不正确")
     messages = _legacy_messages(payload)
@@ -912,7 +934,7 @@ def _load_legacy(path: Path, session_id: str) -> tuple[SessionMeta, Conversation
 def _file_fingerprint(path: Path) -> tuple[int, int, int] | None:
     """A cheap cache key that changes when an archive or title sidecar changes."""
     try:
-        stat = path.stat()
+        stat = win_long_path(path).stat()
     except FileNotFoundError:
         return None
     return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
@@ -932,9 +954,10 @@ def _probe_tail(path: Path, records: int, window: int) -> deque[Message]:
     records that survive inside the window are the newest ones whether that
     replacement marker sits inside the window or before it.
     """
-    size = path.stat().st_size
+    io_path = win_long_path(path)
+    size = io_path.stat().st_size
     start = max(0, size - window)
-    with path.open("rb") as handle:
+    with io_path.open("rb") as handle:
         handle.seek(start)
         blob = handle.read(size - start)
     lines = blob.split(b"\n")
@@ -989,11 +1012,12 @@ def first_screen_work(cwd: str | Path, session_id: str, *, records: int, structu
     分页切点与终端端口径仍是纯字符估算。
     """
     jsonl_path = get_session_file_path(str(cwd), session_id)
-    if not jsonl_path.exists():
+    io_jsonl = win_long_path(jsonl_path)
+    if not io_jsonl.exists():
         # Legacy ``.json`` archives load whole; fall back to their size as a rough
         # proxy, since a single JSON document cannot be scanned incrementally.
         try:
-            return _session_json_path(str(cwd), session_id).stat().st_size
+            return win_long_path(_session_json_path(str(cwd), session_id)).stat().st_size
         except OSError:
             return 0
 
@@ -1008,7 +1032,7 @@ def first_screen_work(cwd: str | Path, session_id: str, *, records: int, structu
             return 0
         if len(tail) >= records or window >= _PROBE_WINDOW_LIMIT:
             break
-        if window >= jsonl_path.stat().st_size:
+        if window >= io_jsonl.stat().st_size:
             break
         window *= 4
     # The count bound came from the deque; now apply the same character bound the
@@ -1078,7 +1102,7 @@ def _listed_jsonl_meta(archive: Path, session_id: str, fingerprint: tuple[Any, .
         else:
             current = _scan_jsonl_meta(archive, session_id)
     legacy_path = _legacy_json_beside(archive, session_id)
-    if legacy_path is not None and legacy_path.exists():
+    if legacy_path is not None and win_long_path(legacy_path).exists():
         try:
             legacy = _load_legacy(legacy_path, session_id)[0]
         except (OSError, ValueError, TypeError):
@@ -1091,7 +1115,7 @@ def _listed_jsonl_meta(archive: Path, session_id: str, fingerprint: tuple[Any, .
 
 @lru_cache(maxsize=1024)
 def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> SessionMeta:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(win_long_path(path).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("会话文件格式不正确")
     messages = _legacy_messages(payload)
@@ -1218,7 +1242,7 @@ def _live_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMet
         # Never listed before: inspect the archive in memory if it exists, without
         # writing synchronous disk meta caches on the GUI thread for an active session.
         path = get_session_file_path(str(cwd), session_id)
-        if path.exists():
+        if win_long_path(path).exists():
             replay = _ArchiveReplay(keep_messages=False)
             replay.feed_file(path)
             meta = replay.meta(path, session_id)
@@ -1246,8 +1270,9 @@ def _fast_jsonl_meta_preview(archive: Path, session_id: str, size: int) -> Sessi
     head_bytes = 16 * 1024
     tail_bytes = 8 * 1024
     replay = _ArchiveReplay(keep_messages=False)
+    io_archive = win_long_path(archive)
     try:
-        with archive.open("rb") as handle:
+        with io_archive.open("rb") as handle:
             first_line = handle.readline(256 * 1024)
             pos = handle.tell()
             if first_line:
@@ -1277,7 +1302,7 @@ def _fast_jsonl_meta_preview(archive: Path, session_id: str, size: int) -> Sessi
                     replay.feed(raw)
     except OSError:
         _LOG.debug("快速预览扫描大 JSONL 会话失败: %s", archive, exc_info=True)
-    stat = archive.stat()
+    stat = io_archive.stat()
     saved = replay.saved_title if replay.saved_title not in PLACEHOLDER_TITLES else None
     title = (_read_title_override(archive.with_name("metadata.json"))
              or saved
@@ -1317,7 +1342,7 @@ def _meta_from_cache_hit(
             _store_replay(store, session_id, archive, replay, before)
     current = replay.meta(archive, session_id)
     legacy_path = _legacy_json_beside(archive, session_id)
-    if legacy_path is not None and legacy_path.exists():
+    if legacy_path is not None and win_long_path(legacy_path).exists():
         try:
             legacy = _load_legacy(legacy_path, session_id)[0]
         except (OSError, ValueError, TypeError):
@@ -1354,7 +1379,7 @@ def list_sessions(
     directory = sessions_dir(cwd)
     resolved_dir = directory.resolve()
     try:
-        scanner = os.scandir(directory)
+        scanner = os.scandir(win_long_path(directory))
     except (FileNotFoundError, NotADirectoryError, OSError):
         return []
     session_dirs: list[tuple[str, str]] = []
@@ -1363,11 +1388,11 @@ def list_sessions(
         for entry in scanner:
             name = entry.name
             try:
-                entry_path = Path(entry.path)
+                entry_path = directory / name
                 if _is_reparse_or_symlink(entry_path) or not entry_path.resolve().is_relative_to(resolved_dir):
                     continue
                 if entry.is_dir(follow_symlinks=False) and re.fullmatch(r"[A-Za-z0-9_-]+", name):
-                    session_dirs.append((name, entry.path))
+                    session_dirs.append((name, str(entry_path)))
                 elif name.endswith(".json") and entry.is_file(follow_symlinks=False):
                     stem = name[:-5]
                     try:
@@ -1375,7 +1400,7 @@ def list_sessions(
                         fp: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
                     except OSError:
                         fp = None
-                    legacy_files[stem] = (entry.path, fp)
+                    legacy_files[stem] = (str(entry_path), fp)
             except OSError:
                 continue
     if not session_dirs and not legacy_files:
@@ -1465,7 +1490,7 @@ def _remove_tree(directory: Path) -> None:
     """
     for attempt in range(DELETE_ATTEMPTS):
         try:
-            shutil.rmtree(directory)
+            shutil.rmtree(win_long_path(directory, force=True))
             return
         except FileNotFoundError:
             return
@@ -1488,7 +1513,7 @@ def delete_session(cwd: str, session_id: str) -> bool:
     json_path = _session_json_path(cwd, session_id)  # Validate before building deletion targets.
     removed = False
     directory = get_session_file_path(cwd, session_id).parent
-    if directory.exists():
+    if win_long_path(directory).exists():
         _remove_tree(directory)
         removed = True
     with _META_MEMO_LOCK:
@@ -1498,7 +1523,7 @@ def delete_session(cwd: str, session_id: str) -> bool:
         _LAST_META.pop(key, None)
         _LAST_META_FINGERPRINT.pop(key, None)
     try:
-        json_path.unlink()
+        win_long_path(json_path).unlink()
         removed = True
     except FileNotFoundError:
         pass
@@ -1506,6 +1531,11 @@ def delete_session(cwd: str, session_id: str) -> bool:
         _LOG.debug("删除旧版 JSON 会话失败: %s", json_path, exc_info=True)
     if removed:
         session_cache.forget(str(sessions_dir(cwd)), session_id)
+        try:
+            from .artifacts import release_session_deliverables
+            release_session_deliverables(Path(cwd), session_id)
+        except Exception:
+            pass
     return removed
 
 

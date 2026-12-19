@@ -28,7 +28,9 @@ from . import userdirs
 DEFAULT_FILENAME = "config_trust.yaml"
 ROUTING_SECTIONS = frozenset({"providers", "image_generation", "video_generation"})
 TrustRecord = str | dict[str, str]
-_ENV_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_ENV_REF_PATTERN = re.compile(
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%"
+)
 
 
 def _env_refs(value: Any) -> list[str]:
@@ -36,7 +38,11 @@ def _env_refs(value: Any) -> list[str]:
         dumped = yaml.safe_dump(value, allow_unicode=True)
     except yaml.YAMLError:
         return []
-    return sorted(set(_ENV_REF_PATTERN.findall(dumped)))
+    found = {
+        next(g for g in groups if g)
+        for groups in _ENV_REF_PATTERN.findall(dumped)
+    }
+    return sorted(found)
 
 
 def default_path() -> Path:
@@ -152,7 +158,7 @@ def remember_trust(path: str | Path | None, project_root: str | Path, value: str
 def _write_trust(target, trust) -> None:
     from .mutations import atomic_write
 
-    atomic_write(Path(target), yaml.safe_dump(trust, allow_unicode=True, sort_keys=True))
+    atomic_write(Path(target), yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), mode=0o600)
 
 
 def forget_project(path: str | Path | None, project_root: str | Path) -> None:

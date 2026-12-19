@@ -423,6 +423,7 @@ class ChatTranscript(QScrollArea):
         self.auto_scroll_enabled = True
         self.follow_bottom = True
         self._restore_depth = 0
+        self._pending_failure_notify: bool | None = None
         self._restore_preserve_scroll = False
         self._laid_out_width = None
         self._last_scroll_value = 0
@@ -2077,7 +2078,10 @@ class ChatTranscript(QScrollArea):
 
     def notify_failure_state(self, *, reset_dismissed: bool = False):
         if self._restore_depth == 0:
+            self._pending_failure_notify = None
             self.failureStateChanged.emit(bool(reset_dismissed))
+        else:
+            self._pending_failure_notify = bool(self._pending_failure_notify) or bool(reset_dismissed)
 
     def set_busy(self, busy):
         self.busy = busy

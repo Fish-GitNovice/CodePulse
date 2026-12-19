@@ -538,6 +538,75 @@ async def test_openai_compat_null_delta_and_null_tool_index(monkeypatch) -> None
     assert any(getattr(ev, "stop_reason", None) in ("stop", "tool_calls") for ev in collected)
 
 
+@pytest.mark.asyncio
+async def test_openai_compat_tool_call_starts_without_streaming_id(monkeypatch) -> None:
+    from codepulse.config import ProviderConfig
+    from codepulse.conversation import Conversation
+    from codepulse.llm import ToolCallComplete, ToolCallDelta, ToolCallStart
+    from codepulse.llm.openai_compat_provider import OpenAICompatProvider
+
+    class FakeStream:
+        def __init__(self, chunks):
+            self._iter = iter(chunks)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration:
+                raise StopAsyncIteration
+
+    chunks = [
+        SimpleNamespace(
+            usage=None,
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning_content=None, tool_calls=[
+                SimpleNamespace(index=0, id=None, function=SimpleNamespace(name="write", arguments='{"path":"a.html"')),
+            ]), finish_reason=None)],
+        ),
+        SimpleNamespace(
+            usage=None,
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning_content=None, tool_calls=[
+                SimpleNamespace(index=0, id="late_id_1", function=SimpleNamespace(name=None, arguments=',"content":"ok"}')),
+            ]), finish_reason=None)],
+        ),
+        SimpleNamespace(
+            usage=None,
+            choices=[SimpleNamespace(delta=None, finish_reason="tool_calls")],
+        ),
+    ]
+
+    cfg = ProviderConfig(name="compat", protocol="openai-compat", api_key="k", model="glm-5.3-flash")
+    provider = OpenAICompatProvider(cfg)
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: asyncio.sleep(0, result=FakeStream(chunks)),
+    )
+
+    conv = Conversation()
+    conv.add_user("write file")
+    collected = [ev async for ev in provider.stream(conv)]
+    starts = [ev for ev in collected if isinstance(ev, ToolCallStart)]
+    deltas = [ev for ev in collected if isinstance(ev, ToolCallDelta)]
+    completes = [ev for ev in collected if isinstance(ev, ToolCallComplete)]
+    assert len(starts) == 1
+    assert starts[0].tool_name == "write"
+    assert len(deltas) == 2
+    assert len(completes) == 1
+    # Emitted before stream completion AND keeps a single consistent ID across start/delta/complete.
+    assert collected.index(starts[0]) < collected.index(deltas[1]) < collected.index(completes[0])
+    assert starts[0].tool_id == deltas[0].tool_id == deltas[1].tool_id == completes[0].tool_id
+    assert completes[0].arguments == {"path": "a.html", "content": "ok"}
+
+
 def test_layer1_elide_with_none_tool_input(tmp_path: Path) -> None:
     from codepulse.compact.layer1 import offload_and_snip
     from codepulse.compact.state import new_session_runtime

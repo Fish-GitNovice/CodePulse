@@ -95,21 +95,26 @@ def test_recent_and_space_row_highlights_match(qapp, mode, state):
                     delegate.paint(painter, option, listing.indexFromItem(item))
             finally:
                 painter.end()
-            assert image.pixelColor(size.width() // 2, size.height() // 2) == theme.token_color('session_selected')
+            expected_surface = theme.token_color(
+                'sidebar_hover'
+                if is_space or state == QStyle.StateFlag.State_MouseOver
+                else 'session_selected'
+            )
+            assert image.pixelColor(size.width() // 2, size.height() // 2) == expected_surface
             images.append(image)
         # Keep icons, titles and trailing actions outside the compared regions.
         if state == QStyle.StateFlag.State_MouseOver:
             for corner in (QRect(0, 0, 8, 8), QRect(0, size.height() - 8, 8, 8)):
                 assert images[0].copy(corner) == images[1].copy(corner)
         else:
-            # 选中会话在胶囊内侧多一圈 1px 边线，悬停行不画这条边线。
-            border = theme.token_color('session_selected_border')
-            assert images[1].pixelColor(size.width() // 2, 1) == border
-            assert images[1].pixelColor(size.width() // 2, size.height() - 2) == border
-            assert images[1].pixelColor(1, size.height() // 2) == border
-            assert images[1].pixelColor(size.width() - 2, size.height() // 2) == border
+            # 选中会话采用无硬框柔和胶囊（`session_selected`），与悬停态 `sidebar_hover` 分层且保留上下 1px 缝隙。
+            selected_fill = theme.token_color('session_selected')
+            assert images[1].pixelColor(size.width() // 2, 1) == selected_fill
+            assert images[1].pixelColor(size.width() // 2, size.height() - 2) == selected_fill
+            assert images[1].pixelColor(1, size.height() // 2) == selected_fill
+            assert images[1].pixelColor(size.width() - 2, size.height() // 2) == selected_fill
             assert images[1].pixelColor(size.width() // 2, 0).alpha() == 0
-            assert images[0].pixelColor(size.width() // 2, 1) == theme.token_color('session_selected')
+            assert images[0].pixelColor(size.width() // 2, 1) == theme.token_color('sidebar_hover')
     finally:
         space.close()
         listing.close()
@@ -174,7 +179,7 @@ def test_compact_session_rows_keep_a_visible_gap_between_cards(qapp, mode):
                 delegate.paint(painter, option, listing.model().index(row, 0))
         finally:
             painter.end()
-        bands = _surface_bands(image, (surface, theme.token_color('session_selected_border')))
+        bands = _surface_bands(image, (surface, theme.token_color('sidebar_hover')))
         assert len(bands) == 2, '相邻两行必须各自是一张卡片，不能连成一片'
         (top, bottom), (next_top, next_bottom) = bands
         # 胶囊在行内上下各内缩 1px：卡片比行矮 2px。
@@ -339,11 +344,14 @@ def test_title_inset_property_aligns_rows_to_the_section_heading(qapp, mode):
         aligned, _ = _paint_row(listing, item, QStyle.StateFlag.State_None, row)
         plain_left, aligned_left = _ink_left(plain), _ink_left(aligned)
         assert plain_left is not None and aligned_left is not None
-        # 默认（空间树里的会话）压在空间名的 36 上。
-        assert plain_left == pytest.approx(36, abs=2)
-        # 和分区标题齐平的档位：起笔就在标题文字的 12 上。
+        from codepulse.desktop.shell.desktop_aether import ProjectRow
+        # 默认（空间树里的会话）压在空间名的 TEXT_LEFT 上。
+        assert plain_left == pytest.approx(ProjectRow.TEXT_LEFT, abs=2)
+        # 和分区标题齐平的档位：起笔就在标题文字的 HEADING_TEXT_INSET 上。
         assert aligned_left == pytest.approx(navigation.HEADING_TEXT_INSET, abs=2)
-        assert plain_left - aligned_left == pytest.approx(24, abs=2)
+        assert plain_left - aligned_left == pytest.approx(
+            ProjectRow.TEXT_LEFT - navigation.HEADING_TEXT_INSET, abs=2
+        )
     finally:
         listing.close()
         theme.set_theme(before)
@@ -374,13 +382,14 @@ def test_recent_rows_align_with_their_section_heading(client, qapp):
     for left in row_left:
         assert left == pytest.approx(heading_left, abs=2.5), '最近区的行标题没有和分区标题对齐'
 
-    # 空间树里挂在空间名下的会话仍按 36 缩进，没有被这次改动带走。
+    from codepulse.desktop.shell.desktop_aether import ProjectRow
+    # 空间树里挂在空间名下的会话仍按 ProjectRow.TEXT_LEFT 缩进，没有被这次改动带走。
     inside = client.sidebar_navigation.project_lists[client.project]
     assert inside.count() > 0
     item = inside.item(0)
     image, _ = _paint_row(inside, item, QStyle.StateFlag.State_None,
                           QRect(0, 0, width, inside.visualItemRect(item).height()))
-    assert _ink_left(image) == pytest.approx(36, abs=2)
+    assert _ink_left(image) == pytest.approx(ProjectRow.TEXT_LEFT, abs=2)
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
@@ -608,12 +617,8 @@ def test_selected_row_uses_soft_grey_surface_bold_title_and_time(qapp):
         theme.set_theme(before)
 
 
-def test_wide_row_hover_uses_the_same_neutral_grey_as_selection(qapp):
-    """宽档会话行（`w.sessions_box` 那种）悬停不再用带蓝的 `hover`。
-
-    紧凑档一直画 `session_selected`，宽档却用 `hover`(#f0f2f5)——同一个侧栏里
-    两套灰，悬停过去会看到"淡蓝"的一块。
-    """
+def test_wide_row_hover_uses_neutral_grey_distinct_from_selection(qapp):
+    """宽档会话行（`w.sessions_box`）悬停使用无蓝偏中性灰 `sidebar_hover`，比选中态 `session_selected` 更轻柔。"""
     before = theme.current()
     theme.set_theme('light')
     listing = QListWidget()
@@ -622,9 +627,12 @@ def test_wide_row_hover_uses_the_same_neutral_grey_as_selection(qapp):
     try:
         hovered, _ = _paint_row(listing, item, QStyle.StateFlag.State_MouseOver)
         selected, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected)
-        neutral = theme.token_color('session_selected')
-        assert hovered.pixelColor(8, 15) == neutral
-        assert hovered.pixelColor(8, 15) == selected.pixelColor(8, 15)
+        hover_col = hovered.pixelColor(8, 15)
+        select_col = selected.pixelColor(8, 15)
+        assert hover_col == theme.token_color('sidebar_hover')
+        assert select_col == theme.token_color('session_selected')
+        assert hover_col.red() == hover_col.green() == hover_col.blue()
+        assert hover_col.lightness() > select_col.lightness()
     finally:
         listing.close()
         theme.set_theme(before)
@@ -1051,12 +1059,7 @@ def test_recent_keeps_all_sessions_and_can_open_older_than_a_hundred(client, qap
 @pytest.mark.parametrize('appearance', ['light', 'dark'])
 @pytest.mark.parametrize('height', [720, 900])
 def test_sidebar_scroll_stops_above_account_footer(client, qapp, appearance, height):
-    """视口与滚动条止于账号栏上缘，不再伸到底部栏的背后。
-
-    参考界面里滚动条的把手到栏顶就停了，列表内容也不会从栏背后穿过；
-    分层感由栏面抬高一档的色阶独自承担（2026-11-03 用户定稿）。滚动时
-    栏与胶囊纹丝不动。
-    """
+    """视口与滚动条止于账号栏上缘，不再伸到底部栏的背后。"""
     client.apply_theme(appearance)
     client.resize(1200, height)
     client.projects_heading.setChecked(True)
@@ -1073,11 +1076,9 @@ def test_sidebar_scroll_stops_above_account_footer(client, qapp, appearance, hei
     for position in (0, 17, bar.maximum()):
         bar.setValue(position)
         qapp.processEvents()
-        # 视口和滚动条都停在栏的上缘：行与把手不再钻到栏的背后。
         assert viewport.mapTo(sidebar, QPoint(0, viewport.height())).y() == footer_top
         assert bar.mapTo(sidebar, QPoint(0, bar.height())).y() == footer_top
         assert footer.mapTo(sidebar, QPoint()).y() == footer_top
-        # 底部设置按钮上下使用相同留白，不额外预留一条阴影带。
         btn = client.sidebar_navigation.settings_destination
         btn_y = btn.mapTo(sidebar, QPoint()).y()
         assert btn_y - footer_top == sidebar.height() - btn_y - btn.height()
@@ -1325,7 +1326,7 @@ def test_sidebar_scrollbar_only_paints_while_hovered_without_shifting_content(cl
     if not theme.is_dark():
         assert shown.name() == '#cccccc'
     # Header, nested lists and the settings footer all belong to the sidebar.
-    for child in [client.new_button, client.recent_box.viewport(), client.sidebar_navigation.settings_destination]:
+    for child in [client.new_button, client.session_search, client.recent_box.viewport(), client.sidebar_navigation.settings_destination]:
         enter(child)
         qapp.sendEvent(child, QEvent(QEvent.Type.Leave))
         assert bar.property('sidebarHovered') and thumb_color() == shown
@@ -1366,7 +1367,10 @@ def test_sidebar_edge_stays_flat_beside_opaque_scroll_gutter(client, qapp, mode)
             surface = theme.token_color('sidebar')
             divider = theme.token_color('sidebar_border')
             ratio = image.height() / sidebar.height()
-            footer_top = round(sidebar.account_footer.mapTo(sidebar, QPoint()).y() * ratio)
+            footer_top = (
+                round(sidebar.account_footer.mapTo(sidebar, QPoint()).y() * ratio)
+                if sidebar.account_footer is not None else image.height()
+            )
             off = [y for y in range(1, footer_top - 1)
                    if image.pixelColor(edge, y) != surface]
             assert not off, f'{mode}: 侧栏右缘不是纯底色，物理行 {off[:8]}'
@@ -2224,7 +2228,7 @@ def test_only_clicking_a_session_in_another_workspace_switches_context(client, q
 
 
 def test_sidebar_has_no_session_search_field(client, qapp):
-    assert not hasattr(client, "session_search")
+    assert client.session_search.isVisible()
     assert not hasattr(client.sidebar_navigation, "header_search")
     assert client.project_tree_scroll.isVisible()
     assert not client.sidebar_navigation.empty.isVisible()
@@ -2518,8 +2522,8 @@ def test_sidebar_and_workspace_picker_have_no_redundant_tooltips(client, qapp):
     assert client.project_buttons[other].toolTip() == ""
     assert client.projects_heading.toolTip() == ""
     assert client.recent_heading.toolTip() == ""
-    assert client.schedules_button.toolTip() == ""
-    assert client.plugins_button.toolTip() == ""
+    assert client.schedules_button.toolTip() != ""
+    assert client.plugins_button.toolTip() != ""
     assert client.workspace_picker.toolTip() == ""
 
     spaces_more = client.navigation_sidebar.findChild(QPushButton, 'spacesMoreRow')
@@ -2628,7 +2632,7 @@ def test_project_row_action_buttons_paint_circular_hover_and_pressed_fill(qapp, 
         return image
 
     try:
-        row_bg = theme.token_color('session_selected')
+        row_bg = theme.token_color('sidebar_hover')
         hover_bg = theme.token_color('sidebar_action_hover')
         pressed_bg = theme.token_color('sidebar_action_pressed')
         rects = row._action_rects()
@@ -2723,7 +2727,7 @@ def test_session_row_more_button_paints_circular_hover_and_keeps_menu_click(qapp
         top_inside = int(round(btn.top() - row_rect.top())) + 2
         corner_x = int(btn.left() - row_rect.left())
         corner_y = int(btn.top() - row_rect.top())
-        row_bg = theme.token_color('session_selected')
+        row_bg = theme.token_color('sidebar_hover')
         hover_bg = theme.token_color('sidebar_action_hover')
 
         # 悬停在行标题上时不画圆形底色。

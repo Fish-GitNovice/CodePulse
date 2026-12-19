@@ -127,9 +127,11 @@ def test_three_columns_have_independent_aligned_headers(window, mode):
     conversation = window.topbar
     files = window.file_workspace.header
     sidebar_header = window.sidebar_navigation.sidebar_header
-    assert side.isVisible() and files.isVisible()
+    rail = window.left_rail
+    assert rail.isVisible() and side.isVisible() and files.isVisible()
     assert origin(side, window).x() == 0
-    assert not hasattr(window, 'activity_rail')
+    assert side.isAncestorOf(rail)
+    assert origin(rail, window).x() == 0
     assert origin(side, window).x() + side.width() == origin(conversation, window).x()
     assert origin(files, window).x() > origin(conversation, window).x()
     assert origin(sidebar_header, window).y() == origin(conversation, window).y() == origin(files, window).y()
@@ -178,7 +180,7 @@ def test_narrow_sidebar_toggle_keeps_open_files(window):
     QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
     settle(window)
     assert window.navigation_sidebar.isVisible()
-    assert not hasattr(window, "session_search")
+    assert window.session_search.isVisible()
     assert not hasattr(window.sidebar_navigation, "header_search")
     assert path in window.file_workspace.paths
 
@@ -499,7 +501,7 @@ def test_chat_topbar_omits_bottom_hairline_while_preserving_layering(window):
     window.main_stack.setCurrentWidget(other)
     settle(window)
     other_image = window.topbar.grab().toImage()
-    assert other_image.pixelColor(x, other_image.height() - 1) == theme.token_color('sidebar_border')
+    assert other_image.pixelColor(x, other_image.height() - 1) == theme.token_color('topbar')
 
 
 def test_chat_topbar_to_panel_seam_stays_solid_at_fractional_dpi(window):

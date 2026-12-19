@@ -7,7 +7,6 @@ import fnmatch
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -260,8 +259,12 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
     # Spooling bounds Python memory and keeps directory traversal out of the UI.
     try:
         with tempfile.TemporaryFile() as output:
+            from ..shell_runtime import which_without_cwd
+            git_exe = which_without_cwd("git")
+            if not git_exe:
+                raise FileNotFoundError("git")
             options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-            result = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+            result = subprocess.run([git_exe, "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
                                     stdout=output, stderr=subprocess.DEVNULL, timeout=min(5, max(.01, budget.deadline - monotonic())) if budget else 5,
                                     env=inspection_environment(), **options)
             if result.returncode == 0:
@@ -416,7 +419,8 @@ class Glob(BaseTool):
 
 def _rg_executable() -> str | None:
     """Return the native ripgrep executable path when available."""
-    return shutil.which("rg")
+    from ..shell_runtime import which_without_cwd
+    return which_without_cwd("rg")
 
 
 def _top_dir_bucket(path_str: str, anchor: Path | None) -> str:

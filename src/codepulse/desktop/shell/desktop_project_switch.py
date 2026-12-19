@@ -52,6 +52,9 @@ class ProjectSwitchController:
         if toggle is not None:
             with QSignalBlocker(toggle):
                 toggle.setChecked(self._app.navigation_sidebar.isHidden())
+        rail = getattr(self._app, 'left_rail', None)
+        if rail is not None:
+            rail.sync_state()
 
     def _toggle_sidebar(self):
         resize = getattr(self._app, 'navigation_resize', None)
@@ -120,7 +123,14 @@ class ProjectSwitchController:
         QTimer.singleShot(0, self._app.input, self._app.input.setFocus)
 
     def _toggle_file_workspace(self):
-        if getattr(self._app, '_automation_active', False) or getattr(self._app, '_plugins_active', False):
+        has_aux = (
+            self._app._has_auxiliary_page()
+            if callable(getattr(self._app, "_has_auxiliary_page", None))
+            else (getattr(self._app, '_automation_active', False)
+                  or getattr(self._app, '_plugins_active', False)
+                  or getattr(self._app, '_usage_active', False))
+        )
+        if has_aux:
             return
         workspace = getattr(self._app, "file_workspace", None)
         if workspace is not None:
@@ -300,6 +310,7 @@ class ProjectSwitchController:
             dict(self._app._attached_files), dict(self._app._attached_images),
             (self._app.total_input_tokens, self._app.total_output_tokens, self._app.cache_read_tokens, self._app.cache_write_tokens),
             last_input=self._app.last_input_tokens,
+            telemetry=getattr(self._app, "_session_telemetry", None),
         ), sync=sync)
         if not sync:
             QTimer.singleShot(0, self._app, self._app._settings.sync)
@@ -321,6 +332,10 @@ class ProjectSwitchController:
             self._app._attached_images = dict(view.images)
             self._app.total_input_tokens, self._app.total_output_tokens, self._app.cache_read_tokens, self._app.cache_write_tokens = view.usage
             self._app.last_input_tokens = view.last_input
+            if getattr(view, "telemetry", None) is not None:
+                self._app._session_telemetry = view.telemetry
+            elif hasattr(self._app, "conversation_view"):
+                self._app.conversation_view._hydrate_archived_telemetry()
             self._app.input.setPlainText(view.draft)
             self._app._set_chat_mode(bool(self._app.conversation.history))
             self._app._render_conversation()
@@ -328,6 +343,8 @@ class ProjectSwitchController:
             ring = getattr(self._app, "context_ring", None)
             if ring is not None:
                 ring.refresh()
+            if hasattr(self._app, "_refresh_speed_meter"):
+                self._app._refresh_speed_meter()
             self._app._set_status("")
             self._finish_project_restore()
             return
@@ -338,6 +355,10 @@ class ProjectSwitchController:
         self._app.total_input_tokens = self._app.total_output_tokens = 0
         self._app.cache_read_tokens = self._app.cache_write_tokens = 0
         self._app.last_input_tokens = None
+        from codepulse.session_telemetry import SessionTelemetry
+        self._app._session_telemetry = SessionTelemetry()
+        if hasattr(self._app, "_refresh_speed_meter"):
+            self._app._refresh_speed_meter()
         self._app._refresh_attachments()
         session_id = self._app._settings.value(self._project_session_key(self._app.project), "")
         if isinstance(session_id, str) and session_id:
@@ -543,12 +564,6 @@ class ProjectSwitchController:
                     self._refresh_projects()
             if self._app.selected_project is None:
                 self._app._set_status("")
-            elif self._app.model_scope == model_scope.GLOBAL:
-                self._app._set_status(f"所有工作区统一使用全局模型配置（{len(self._app.providers)} 个模型）")
-            elif origin == "global":
-                self._app._set_status(f"{project.name} 没有自己的配置，已沿用全局默认配置")
-            elif origin == "current":
-                self._app._set_status(f"{project.name} 还没有自己的配置，沿用当前模型设置")
 
     def clear_project_selection(self, *, silent=False, reveal_in_sidebar=False, restore_view=True):
         """Leave project chats intact and switch to the separate general workspace.

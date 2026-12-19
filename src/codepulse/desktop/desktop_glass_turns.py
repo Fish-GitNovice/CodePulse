@@ -123,6 +123,7 @@ class _GlassTurnsMixin:
                 summary=card.details.text(),
                 progress=card.progress_prefix,
                 has_progress=card.has_progress,
+                retry_label=card.retry_label,
                 enabled=True,
             )
             if not was_visible:
@@ -149,7 +150,7 @@ class _GlassTurnsMixin:
                 or not hasattr(message, 'failure_card')
                 or not getattr(message.failure_card, 'retryable', False)):
             return
-        self._resume_failed_turn()
+        self._resume_failed_turn(message=message)
 
     def _require_configured_provider(self, draft: str = "") -> bool:
         if getattr(self, "providers", None):
@@ -167,7 +168,31 @@ class _GlassTurnsMixin:
             open_fn("models")
         return False
 
-    def _resume_failed_turn(self):
+    @staticmethod
+    def _truncation_retry_note(error_code: str, error_text: str) -> str:
+        from codepulse.agent.types import truncation_retry_guidance
+
+        low_code = str(error_code or "").lower()
+        low_text = str(error_text or "").lower()
+        if (
+            "responseincompleteerror" in low_code
+            or "响应不完整" in error_text
+            or "输出上限" in error_text
+            or "输出达到单轮上限" in error_text
+            or "思考过程耗尽" in error_text
+            or "finish_reason" in low_text
+            or "max_tokens" in low_text
+            or "：length" in low_text
+            or ": length" in low_text
+        ):
+            if "思考过程耗尽" in error_text or "思考耗尽单轮输出上限" in error_text or "thinking_exhausted" in low_text:
+                return truncation_retry_guidance("thinking_exhausted")
+            if "工具调用参数" in error_text or "工具输出超出单轮上限" in error_text:
+                return truncation_retry_guidance("tool_args_truncated")
+            return truncation_retry_guidance("text_truncated")
+        return ""
+
+    def _resume_failed_turn(self, *, message=None):
         if not self._require_configured_provider():
             return
         self._dismissed_retry_message = None
@@ -178,25 +203,113 @@ class _GlassTurnsMixin:
                 notice.hide()
                 if hasattr(self, "_schedule_compose_relayout"):
                     self._schedule_compose_relayout()
+        transcript = getattr(self, "transcript", None)
+        tail_row = message
+        if tail_row is None and transcript is not None:
+            last_fn = getattr(transcript, "_last_history_message", None)
+            if callable(last_fn):
+                tail_row = last_fn()
+            elif getattr(transcript, "messages", None):
+                tail_row = transcript.messages[-1]
+
         history = self.conversation.history
         last = history[-1] if history else None
+        raw_error_code = ""
+        raw_error_text = str(getattr(last, "turn_error", "") or "")
+        if tail_row is not None and hasattr(tail_row, "failure_card"):
+            diag = getattr(tail_row.failure_card, "diagnostic_view", None)
+            if diag is not None:
+                diag_text = diag.text()
+                if diag_text:
+                    raw_error_code = diag_text.splitlines()[0]
+                    if not raw_error_text:
+                        raw_error_text = diag_text
+        self._retry_continuation_note = self._truncation_retry_note(raw_error_code, raw_error_text)
+
+        from codepulse.agent.contracts import CANCELLED_NOTICE, ERROR_NOTICE
+        partial_text = ""
+        if (
+            last is not None
+            and last.role == 'assistant'
+            and (last.turn_status == 'failed' or last.turn_error)
+            and isinstance(getattr(last, 'content', None), str)
+        ):
+            candidate = last.content.strip()
+            if candidate and candidate not in {ERROR_NOTICE, CANCELLED_NOTICE}:
+                partial_text = candidate
+
+        remaining = history
         if last is not None and last.role == 'assistant' and (last.turn_status == 'failed' or last.turn_error):
-            self.conversation.replace_messages(history[:-1])
-            transcript = getattr(self, "transcript", None)
-            if transcript is not None and getattr(transcript, "messages", None):
-                tail_row = transcript.messages[-1]
-                if getattr(tail_row, "role", None) == "assistant" and hasattr(transcript, "remove_message"):
-                    transcript.remove_message(tail_row)
+            remaining = history[:-1]
+            self.conversation.replace_messages(remaining)
             view = getattr(self, "conversation_view", None)
             if view is not None:
                 from codepulse.desktop.chat.desktop_conversations import history_version
                 view._view_history_version = history_version(self.conversation)
+
+        has_prior_tools = (
+            bool(remaining)
+            and remaining[-1].role == 'user'
+            and bool(remaining[-1].tool_results)
+        )
+        tail_has_body = (
+            tail_row is not None
+            and getattr(tail_row, "role", None) == "assistant"
+            and callable(getattr(tail_row, "_has_answer_body", None))
+            and tail_row._has_answer_body()
+        )
+        if not has_prior_tools and partial_text and tail_has_body:
+            tail_excerpt = partial_text[-2000:]
+            prefix = (
+                "上一轮回复已向用户输出了以下内容但中途中断；"
+                "不要重复已输出的部分，请直接从中断处接着往下写，保持格式与上下文衔接：\n"
+                f"---\n{tail_excerpt}\n---"
+            )
+            self._retry_continuation_note = (
+                f"{prefix}\n\n{self._retry_continuation_note}"
+                if self._retry_continuation_note else prefix
+            )
+        resuming_head = None
+        if tail_row is not None and getattr(tail_row, "role", None) == "assistant":
+            head = tail_row.turn_head or tail_row
+            tail_has_completed = (
+                getattr(tail_row, "activity", None) is not None
+                and bool(tail_row.activity._history_tool_names())
+            )
+            chain = [head, *getattr(head, "turn_segments", ())]
+            chain_has_completed = any(
+                getattr(seg, "activity", None) is not None
+                and bool(seg.activity._history_tool_names())
+                for seg in chain
+            )
+            if (has_prior_tools and tail_has_completed) or (not has_prior_tools and partial_text and tail_has_body):
+                if hasattr(tail_row, "clear_failure"):
+                    tail_row.clear_failure()
+                resuming_head = head
+            elif has_prior_tools and tail_row.turn_head is not None and chain_has_completed:
+                if (
+                    transcript is not None
+                    and tail_row in getattr(transcript, "messages", ())
+                    and hasattr(transcript, "remove_message")
+                ):
+                    transcript.remove_message(tail_row)
+                resuming_head = head
+            elif (
+                transcript is not None
+                and tail_row in getattr(transcript, "messages", ())
+                and hasattr(transcript, "remove_message")
+            ):
+                transcript.remove_message(tail_row)
         self._set_chat_mode(True)
         view = getattr(self, "conversation_view", None)
         if view is not None and hasattr(view, "note_user_activity"):
             view.note_user_activity()
-        self._start_message('assistant')
-        self._launch_turn()
+        if resuming_head is not None:
+            self._start_message('assistant', supersede=False, continuation=True, turn_head=resuming_head)
+            self._launch_turn(resuming_head=resuming_head)
+        else:
+            self._start_message('assistant')
+            self._launch_turn()
 
     def _submit(self, prompt: str, draft: str = "", *, include_attachments=True, extra_context: str = ""):
         if self.busy or not prompt:
@@ -406,6 +519,9 @@ class _GlassTurnsMixin:
             self._overview_tool_calls = []
             self._overview_plan = None
             self._overview_last_elapsed_sec = 0.0
+            from codepulse.session_telemetry import SessionTelemetry
+            self._session_telemetry = SessionTelemetry()
+            self._refresh_speed_meter()
             overview = getattr(self, "overview_store", None)
             if overview is not None:
                 overview.on_session_changed(refresh_diff=False)
@@ -496,6 +612,7 @@ class _GlassTurnsMixin:
             resuming_head.activity.resume_from_input(self._turn_started)
         self.transcript.start_activity(self._turn_started, continuation=resuming_head is not None)
         self._input_changed()
+        self._refresh_speed_meter()
         self._set_status("")
         overview = getattr(self, "overview_store", None)
         if overview is not None:

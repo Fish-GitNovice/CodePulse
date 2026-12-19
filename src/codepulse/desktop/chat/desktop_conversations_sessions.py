@@ -25,6 +25,7 @@ _TURN_WINDOW_FLAGS: tuple[str, ...] = (
     "_turn_stage", "_last_error", "_stopped", "_input_locked",
     "_session_hooks_started", "_session_ended", "_turn_attachment_context",
     "_overview_tool_calls", "_overview_plan", "_overview_last_elapsed_sec",
+    "_session_telemetry",
 )
 _TURN_RESET_DEFAULTS: tuple[tuple[str, object], ...] = (
     ("_turn_stage", ""), ("_last_error", ""), ("_stopped", False),
@@ -69,6 +70,12 @@ class _ConversationSessionsMixin:
         if ring is not None:
             ring.refresh(defer_overhead=True)
             ring.hide_popup()
+        from codepulse.session_telemetry import SessionTelemetry
+        w._session_telemetry = SessionTelemetry()
+        meter = getattr(w, "speed_meter", None)
+        if meter is not None:
+            meter.refresh()
+            meter.hide_popup()
         self._history_conversation = None
         self._history_start = 0
         w._turn_attachment_context = ""
@@ -341,66 +348,65 @@ class _ConversationSessionsMixin:
         # 标题上的计数（「空间 (6)」）由 `navigation.refresh` 一起更新——它数的是
         # 空间数量，不是这里的会话数。
         navigation.refresh(entries)
-        # 「最近」区：完整会话清单，跨空间平铺，由共享侧栏滚动查看。
-        # 行组件与空间子列表同款，签名没变就不动列表（避免每次刷新都重建）。
-        recent = getattr(w, "recent_box", None)
-        if recent is not None:
-            visible_recent = entries
-            # 「查看更多」折叠：默认只列前 RECENT_VISIBLE 条，余下的收进行尾的
-            # 查看更多行里；展开态进签名，切换时强制重建行。
-            show_all = bool(getattr(navigation, "recent_show_all", False))
-            display_recent = (visible_recent if show_all
-                              else visible_recent[:navigation.RECENT_VISIBLE])
-            signature = (show_all,
-                         tuple((session.session_id, str(project), navigation.title(session),
-                                navigation.is_pinned(session.session_id, project))
-                               for session, project in display_recent))
-            if signature != getattr(recent, "recent_signature", None):
-                # 「最近」按轮次结束时间排序：点开一条不改变顺序，哪条会话的对话先
-                # 结束哪条先到最前。行是重建的，所以要把用户正看着的那一行按
-                # （空间, 会话）重新点亮；只点亮「最近」自己这一行，空间树那边不
-                # 跟随——用户要的是“点哪里只有哪里亮”。
-                clicked = recent.currentItem()
-                key = ((str(w._session_project(clicked)),
-                        clicked.data(Qt.ItemDataRole.UserRole))
-                       if clicked is not None else None)
-                recent.recent_signature = signature
-                with QSignalBlocker(recent):
-                    recent.clear()
-                    for session, project in display_recent:
-                        recent.addItem(navigation.item(session, project))
-                    if key is not None:
-                        for row in range(recent.count()):
-                            item = recent.item(row)
-                            if (str(w._session_project(item)),
-                                    item.data(Qt.ItemDataRole.UserRole)) == key:
-                                recent.setCurrentItem(item)
-                                break
-                from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
-                # Keep every recent row at full height; the shared sidebar
-                # viewport scrolls both sections together.
-                from codepulse.desktop.theme.desktop_typography import ui_px
-                recent.reveal_extent = (
-                    len(display_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
-                    if display_recent else 0
-                )
-            else:
-                navigation.sync_listing_tips(
-                    recent, {(project, session.session_id): session for session, project in display_recent}
-                )
-            # 标题计数在签名门外即时刷新（箭头由 SectionHeading 自己画，不进文本）。
-            # 计数始终是会话总数，不随「查看更多」折叠变；空态保留标题与提示。
-            w.recent_heading.setText(f"最近 ({len(visible_recent)})" if visible_recent else "最近")
-            has_recent = bool(visible_recent)
-            w.recent_heading.setVisible(True)
-            w.recent_reveal.set_expanded(has_recent and w.recent_heading.isChecked(), recent.reveal_extent)
-            navigation.sync_recent_more_row()
-            navigation.sync_recent_empty()
+        self._render_recent_section(navigation.entries)
         self._sync_running_rows()
         # 三处列表都可能刚被重排或重建，点击留下的选中会随行一起丢；把高亮重新
         # 对到「现在正在看的那条会话」上——程序性打开（`/resume`、恢复上次会话、
         # 切空间）同样要亮，否则用户看不出自己在看哪条。
         navigation.mark_active_session()
+
+    def _render_recent_section(self, visible_recent):
+        """根据（可能经过搜索过滤的）会话清单渲染「最近」区块。"""
+        w = self.window
+        navigation = getattr(w, "sidebar_navigation", None)
+        recent = getattr(w, "recent_box", None)
+        if recent is None or navigation is None:
+            return
+        searching = bool(getattr(navigation, "search_query", ""))
+        # 「查看更多」折叠：默认只列前 RECENT_VISIBLE 条，余下的收进行尾的
+        # 查看更多行里；搜索状态下展示全部命中结果；展开态进签名，切换时强制重建行。
+        show_all = searching or bool(getattr(navigation, "recent_show_all", False))
+        display_recent = (visible_recent if show_all
+                          else visible_recent[:navigation.RECENT_VISIBLE])
+        signature = (show_all, searching,
+                     tuple((session.session_id, str(project), navigation.title(session),
+                            navigation.is_pinned(session.session_id, project))
+                           for session, project in display_recent))
+        if signature != getattr(recent, "recent_signature", None):
+            clicked = recent.currentItem()
+            key = ((str(w._session_project(clicked)),
+                    clicked.data(Qt.ItemDataRole.UserRole))
+                   if clicked is not None else None)
+            recent.recent_signature = signature
+            with QSignalBlocker(recent):
+                recent.clear()
+                for session, project in display_recent:
+                    recent.addItem(navigation.item(session, project))
+                if key is not None:
+                    for row in range(recent.count()):
+                        item = recent.item(row)
+                        if (str(w._session_project(item)),
+                                item.data(Qt.ItemDataRole.UserRole)) == key:
+                            recent.setCurrentItem(item)
+                            break
+            from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
+            from codepulse.desktop.theme.desktop_typography import ui_px
+            recent.reveal_extent = (
+                len(display_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+                if display_recent else 0
+            )
+        else:
+            navigation.sync_listing_tips(
+                recent, {(project, session.session_id): session for session, project in display_recent}
+            )
+        w.recent_heading.setText(f"最近 ({len(visible_recent)})" if visible_recent else "最近")
+        has_recent = bool(visible_recent)
+        w.recent_heading.setVisible(True)
+        w.recent_reveal.set_expanded(
+            has_recent and (searching or w.recent_heading.isChecked()), recent.reveal_extent,
+        )
+        navigation.sync_recent_more_row()
+        navigation.sync_recent_empty()
 
     def _sync_running_rows(self):
         """把「哪些会话还在跑」刷到侧栏每一行上。

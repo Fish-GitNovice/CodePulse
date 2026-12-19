@@ -75,13 +75,12 @@ def test_whole_file_attach_reports_success_and_duplicates(window):
     workspace.attach_button.click()
     assert list(window._attached_files) == [str(path.resolve())]
     assert window.status.text() == '已加入当前对话，输入需求后发送'
-    assert window.status_toast.isVisible()
-    assert window.status_toast._text == '已加入当前对话，输入需求后发送'
+    assert not window.status_toast.isVisible()
 
     workspace.attach_button.click()
     assert list(window._attached_files) == [str(path.resolve())]
     assert window.status.text() == '该文件已在当前对话中'
-    assert window.status_toast._text == '该文件已在当前对话中'
+    assert not window.status_toast.isVisible()
 
     # 点击一级栏刷新按钮：立即重读最新文件内容。
     path.write_text('{\n  "mcpServers": {"updated": true}\n}\n', encoding='utf-8')

@@ -213,7 +213,7 @@ def test_projects_and_recent_chats_have_independent_navigation(window):
     assert not window.navigation_sidebar.isVisible()
     QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
     settle(window)
-    assert not hasattr(window, "session_search")
+    assert window.session_search.isVisible()
     assert not hasattr(nav, "header_search")
     QTest.mouseClick(window.new_button, Qt.MouseButton.LeftButton)
     settle(window)

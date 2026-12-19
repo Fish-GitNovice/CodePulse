@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from rich.text import Text
 from textual import events
 
 from textual.app import ComposeResult
@@ -15,6 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Static, Input
 
 from ..sessions import SessionMeta, time_ago
+from ..terminal_text import strip_terminal_escapes
 from .settings import ConfirmScreen
 
 LIST_TITLE_MAX = 46
@@ -81,7 +83,14 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
                 table = DataTable(id="history-table", cursor_type="row", zebra_stripes=False)
                 table.add_columns("会话", "消息", "更新时间", "模型", "大小")
                 for meta in self._metas:
-                    table.add_row(_short(meta.title), str(meta.message_count), time_ago(meta.updated_at), meta.model or "-", f"{meta.size_bytes / 1024:.1f} KB", key=meta.session_id)
+                    table.add_row(
+                        Text(strip_terminal_escapes(_short(meta.title))),
+                        str(meta.message_count),
+                        time_ago(meta.updated_at),
+                        Text(strip_terminal_escapes(meta.model or "-")),
+                        f"{meta.size_bytes / 1024:.1f} KB",
+                        key=meta.session_id,
+                    )
                 yield table
                 yield Static("", id="history-detail", markup=False)
             with Horizontal(id="history-footer"):
@@ -198,10 +207,10 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
         table.clear()
         for meta in self._filtered:
             table.add_row(
-                _short(meta.title),
+                Text(strip_terminal_escapes(_short(meta.title))),
                 str(meta.message_count),
                 time_ago(meta.updated_at),
-                meta.model or "-",
+                Text(strip_terminal_escapes(meta.model or "-")),
                 f"{meta.size_bytes / 1024:.1f} KB",
                 key=meta.session_id,
             )

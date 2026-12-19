@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import time
 from collections import deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Collection
 from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from ..capability import grow_output_budget
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request
-from ..conversation import Conversation
+from ..conversation import Conversation, text_units
 from ..llm import (
     Request,
     StreamEnd,
@@ -36,11 +37,14 @@ from ..llm.errors import (
     UpstreamError,
 )
 from ..llm.output import OutputFormatError
+from ..prompt import system_reminder
+from ..reasoning import DISCOVERED_THINKING_OUTPUT_BUDGET
 from ..tool import Result
 from .events import ToolEvent, ToolPhase
 from .reply_review import review_visible_chars
 from .runner_helpers import _TurnRunState, pkg_symbol
 from .types import (
+    MALFORMED_TOOL_CALL_MAX_RETRIES,
     STEERING_STREAM_GRACE,
     STREAM_MAX_RETRIES,
     STREAM_RETRY_AFTER_MAX_DELAY,
@@ -48,6 +52,7 @@ from .types import (
     STREAM_RETRY_JITTER,
     STREAM_RETRY_MAX_DELAY,
     TRUNCATION_MAX_RETRIES,
+    TRUNCATION_SLOW_RETRY_SECONDS,
     Event,
     RetryStatus,
     _Response,
@@ -55,7 +60,68 @@ from .types import (
     _retry_reason,
     _retry_too_long,
     _truncation_exhausted,
+    classify_truncation,
+    truncation_retry_guidance,
 )
+
+
+_FENCED_CODE_RE = re.compile(r"(```|~~~).*?\1", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_DSML_BAR = r"[|｜│¦]"
+_DSML_OPEN_RE = re.compile(
+    rf"<\s*{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(calls|function_calls|invoke|parameter)\b([^>]*)>",
+    re.IGNORECASE,
+)
+_DSML_CLOSE_RE = re.compile(
+    rf"</\s*{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(calls|function_calls|invoke|parameter)\s*>",
+    re.IGNORECASE,
+)
+_DSML_NAME_ATTR_RE = re.compile(r"""\bname\s*=\s*(?:"([^"]+)"|'([^']+)')""", re.IGNORECASE)
+_LEAKED_TOOL_CALL_GUIDANCE = (
+    "上一条回复把工具调用输出成了未解析的原始标记文本（例如 DSML），未实际执行。"
+    "若需要执行操作，请通过标准结构化 tool_calls 接口重新发起工具调用，"
+    "不要在正文中输出任何 DSML/XML 调用标记；若只需回答用户问题，请直接作答。"
+)
+
+
+def detect_leaked_tool_markup(
+    text: str,
+    *,
+    tool_names: Collection[str] = (),
+) -> str | None:
+    """Detect raw DeepSeek DSML tool-call markup leaked into assistant text.
+
+    Inspects only content outside Markdown code fences/inline code so prose or
+    examples discussing DSML are not misclassified as failed tool calls.
+    """
+    if not text or "dsml" not in text.lower():
+        return None
+    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
+    if "dsml" not in cleaned.lower():
+        return None
+    opens = list(_DSML_OPEN_RE.finditer(cleaned))
+    if not opens:
+        return None
+    closes = list(_DSML_CLOSE_RE.finditer(cleaned))
+    open_tags = {match.group(1).lower() for match in opens}
+    close_tags = {match.group(1).lower() for match in closes}
+    offered = {name for name in tool_names if name}
+    if open_tags & close_tags & {"calls", "function_calls"}:
+        return "dsml"
+    for match in opens:
+        if match.group(1).lower() != "invoke":
+            continue
+        name_match = _DSML_NAME_ATTR_RE.search(match.group(2))
+        if name_match is None:
+            continue
+        invoked = (name_match.group(1) or name_match.group(2) or "").strip()
+        if (
+            invoked in offered
+            or (open_tags & {"calls", "function_calls", "parameter"})
+            or "invoke" in close_tags
+        ):
+            return "dsml"
+    return None
 
 
 def _compute_retry_delay(
@@ -118,6 +184,11 @@ class _AgentStreamMixin:
         previews: dict[str, dict[str, str]] = {}
         prior_ids: set[str] = getattr(self, '_turn_tool_ids', set())
         remapped_ids: dict[str, str] = {}
+        stream_started = time.perf_counter()
+        first_output_perf: float | None = None
+        ttft_ms = 0.0
+        stream_tokens = 0
+        last_tool_progress_emit = 0.0
 
         def _unique_tool_id(raw_id: str) -> str:
             if not raw_id:
@@ -142,7 +213,14 @@ class _AgentStreamMixin:
                 if kind is not None and kind not in first:
                     first.add(kind)
                     record('first_output', kind=kind)
+                    if first_output_perf is None:
+                        first_output_perf = time.perf_counter()
+                        ttft_ms = round((first_output_perf - stream_started) * 1000.0, 3)
                 if isinstance(event, TextDelta):
+                    if event.text:
+                        units = text_units(event.text)
+                        stream_tokens += units
+                        response.text_units += units
                     response.text += event.text
                     if request.output_contract is None:
                         # Clean completed sentences stream immediately. Only a
@@ -151,7 +229,12 @@ class _AgentStreamMixin:
                         if visible > response.visible_chars:
                             chunk = response.text[response.visible_chars:visible]
                             response.visible_chars = visible
-                            yield Event(text=chunk)
+                            yield Event(
+                                text=chunk,
+                                stream_output_tokens=stream_tokens,
+                                stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                                ttft_ms=ttft_ms,
+                            )
                 elif isinstance(event, TextComplete):
                     if request.output_contract is None and not review_tail:
                         yield Event(text_done=True)
@@ -159,30 +242,79 @@ class _AgentStreamMixin:
                     # 思考增量只用于实时展示：界面的"思考过程"区边收边渲染。
                     # 完整且带签名的思考块由 ThinkingComplete 收尾（见下），随回复
                     # 入库、并在下一轮原样回传——两条路径互不重复。
-                    yield Event(thinking=event.text)
+                    if event.text:
+                        units = text_units(event.text)
+                        stream_tokens += units
+                        response.thinking_units += units
+                    yield Event(
+                        thinking=event.text,
+                        stream_output_tokens=stream_tokens,
+                        stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                        ttft_ms=ttft_ms,
+                    )
                 elif isinstance(event, ThinkingComplete):
                     response.thinking.append(ThinkingBlock(event.thinking, event.signature))
                 elif isinstance(event, ToolCallStart):
                     mapped_id = _unique_tool_id(event.tool_id)
                     names[mapped_id] = event.tool_name
-                    yield Event(tool=ToolEvent(mapped_id, event.tool_name, {}, ToolPhase.REQUESTED))
+                    yield Event(
+                        tool=ToolEvent(mapped_id, event.tool_name, {}, ToolPhase.REQUESTED),
+                        stream_output_tokens=stream_tokens,
+                        stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                        ttft_ms=ttft_ms,
+                    )
                 elif isinstance(event, ToolCallDelta):
+                    if event.text:
+                        if first_output_perf is None:
+                            first_output_perf = time.perf_counter()
+                            ttft_ms = round((first_output_perf - stream_started) * 1000.0, 3)
+                        units = text_units(event.text)
+                        stream_tokens += units
+                        response.tool_arg_units += units
                     tool_id = _unique_tool_id(event.tool_id) if event.tool_id else ""
                     if not tool_id:
                         # 个别中转端点只在分片里省略 ID；仅当当前只有一个调用时
                         # 才能安全归因，多个调用并存时宁可等完整参数。
                         tool_id = next(iter(names), "") if len(names) == 1 else ""
+                    now_perf = time.perf_counter()
                     if not tool_id or not event.text:
+                        if event.text and now_perf - last_tool_progress_emit >= 0.1:
+                            last_tool_progress_emit = now_perf
+                            yield Event(
+                                stream_output_tokens=stream_tokens,
+                                stream_elapsed_ms=round((now_perf - stream_started) * 1000.0, 3),
+                                ttft_ms=ttft_ms,
+                            )
                         continue
                     name = names.get(tool_id, "")
                     if not name:
+                        if now_perf - last_tool_progress_emit >= 0.1:
+                            last_tool_progress_emit = now_perf
+                            yield Event(
+                                stream_output_tokens=stream_tokens,
+                                stream_elapsed_ms=round((now_perf - stream_started) * 1000.0, 3),
+                                ttft_ms=ttft_ms,
+                            )
                         continue
                     raw = (raw_arguments.get(tool_id, "")+event.text)[:TOOL_ARGUMENT_PREVIEW_BYTES]
                     raw_arguments[tool_id] = raw
                     arguments = preview_tool_arguments(raw)
                     if arguments and arguments != previews.get(tool_id):
                         previews[tool_id] = arguments
-                        yield Event(tool=ToolEvent(tool_id, name, arguments, ToolPhase.REQUESTED))
+                        last_tool_progress_emit = now_perf
+                        yield Event(
+                            tool=ToolEvent(tool_id, name, arguments, ToolPhase.REQUESTED),
+                            stream_output_tokens=stream_tokens,
+                            stream_elapsed_ms=round((now_perf - stream_started) * 1000.0, 3),
+                            ttft_ms=ttft_ms,
+                        )
+                    elif now_perf - last_tool_progress_emit >= 0.1:
+                        last_tool_progress_emit = now_perf
+                        yield Event(
+                            stream_output_tokens=stream_tokens,
+                            stream_elapsed_ms=round((now_perf - stream_started) * 1000.0, 3),
+                            ttft_ms=ttft_ms,
+                        )
                 elif isinstance(event, ToolCallComplete):
                     mapped_id = _unique_tool_id(event.tool_id)
                     if mapped_id != event.tool_id:
@@ -242,6 +374,9 @@ class _AgentStreamMixin:
                 cache_read=response.end.cache_read,
                 cache_write=response.end.cache_write or response.end.cache_creation,
                 input_includes_cache=response.end.input_includes_cache,
+                elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                ttft_ms=ttft_ms,
+                response_model=response.end.response_model,
             )
             if request.output_contract is not None and not response.calls:
                 if response.end.stop_reason not in {'end_turn', 'stop', 'stop_sequence'}:
@@ -251,12 +386,15 @@ class _AgentStreamMixin:
                 except OutputFormatError:
                     if not format_retry:
                         raise
-                    # One final-answer retry only; completed file writes and
-                    # other external actions stay in history and cannot replay.
-                    request.tools = []
-                    request.reminder += '\n格式校验失败。依据已有材料重新给出最终 JSON，不调用工具，不添加解释。'
-                    budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
-                    if pkg_symbol('estimate_request', estimate_request)(request, conv) + budget + safety_margin(self.context_manager.context_window) >= self.context_manager.context_window:
+                    # One final-answer retry only; clone request so transient network retries
+                    # never observe mutated tools=[] or duplicated reminders.
+                    retry_request = replace(
+                        request,
+                        tools=[],
+                        reminder=request.reminder + '\n格式校验失败。依据已有材料重新给出最终 JSON，不调用工具，不添加解释。',
+                    )
+                    budget = int(retry_request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
+                    if pkg_symbol('estimate_request', estimate_request)(retry_request, conv) + budget + safety_margin(self.context_manager.context_window) >= self.context_manager.context_window:
                         raise OutputFormatError('格式校验失败，剩余上下文不足以安全修正') from None
                     record('output_format', action='retry')
                     response.text = ''
@@ -264,7 +402,7 @@ class _AgentStreamMixin:
                     response.thinking.clear()
                     response.end = None
                     yield Event(notice='回复格式未通过校验，正在进行一次格式修正。', notice_kind='output_format')
-                    async for retry_event in self._stream_once(conv, response, request, format_retry=False):
+                    async for retry_event in self._stream_once(conv, response, retry_request, format_retry=False):
                         yield retry_event
                     return
                 if validated != response.text:
@@ -332,25 +470,20 @@ class _AgentStreamMixin:
             _wake_consumer()
 
         async def pump() -> None:
-            cancelled = False
             try:
                 async with aclosing(self._stream_once(conv, response, request)) as stream:
                     async for item in stream:
                         await _push(item)
             except asyncio.CancelledError:
-                cancelled = True
                 # 生成方被取消（停止按钮、provider 内部取消、整轮收尾）必须原样
                 # 传成 CancelledError：换成普通结束会让上层把它记成「响应异常结束」，
                 # 取消就变成了失败。
                 _push_nowait(stopped)
                 raise
             except Exception as exc:  # 按产出顺序交给消费者抛，重试/压缩逻辑不搬家
-                await _push(exc)
+                _push_nowait(exc)
             finally:
-                if cancelled:
-                    _push_nowait(done)
-                else:
-                    await _push(done)
+                _push_nowait(done)
 
         task = asyncio.create_task(pump())
         steer_key = object()
@@ -412,12 +545,21 @@ class _AgentStreamMixin:
         """Stream model response, handling prompt-length emergency compaction, truncation growth, and transient retries."""
         assert state.request is not None and state.active_response is not None
         request = state.request
+        base_reminder = request.reminder
+        offered_tool_names = frozenset(
+            str(tool["name"])
+            for tool in (request.tools or ())
+            if isinstance(tool, dict) and tool.get("name")
+        )
         truncated = 0
+        truncation_elapsed = 0.0
+        malformed_tool_retries = 0
         consecutive_retries = 0
         emergency_compacted = False
         state.pending_tools = {}
         while True:
             emitted = False
+            attempt_started = time.monotonic()
             try:
                 async with aclosing(self._stream_until_steering(
                     state.conv, state.active_response, request,
@@ -428,7 +570,60 @@ class _AgentStreamMixin:
                         if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
                             state.pending_tools[event.tool.tool_id] = (event.tool.name, event.tool.arguments)
                         yield event
-                break
+                leaked_markup = (
+                    detect_leaked_tool_markup(
+                        state.active_response.text,
+                        tool_names=offered_tool_names,
+                    )
+                    if (
+                        offered_tool_names
+                        and request.output_contract is None
+                        and not state.active_response.calls
+                        and not self._steering_cut_stream
+                    )
+                    else None
+                )
+                if leaked_markup is None:
+                    break
+                if malformed_tool_retries >= MALFORMED_TOOL_CALL_MAX_RETRIES:
+                    if getattr(self, '_trace', None) is not None:
+                        self._trace.write(
+                            'malformed_tool_markup_detected',
+                            iteration=self._trace_iteration,
+                            kind=leaked_markup,
+                            attempt=malformed_tool_retries,
+                            action='abort',
+                        )
+                    yield Event(reset_text=True)
+                    state.active_response = _Response()
+                    raise LLMError(
+                        f"模型连续将工具调用输出为未解析的原始标记（{leaked_markup.upper()}），"
+                        "工具未实际执行；请重试、切换模型，或检查上游网关的工具调用解析。"
+                    )
+                malformed_tool_retries += 1
+                state.total_retries += 1
+                if getattr(self, '_trace', None) is not None:
+                    self._trace.write(
+                        'malformed_tool_markup_detected',
+                        iteration=self._trace_iteration,
+                        kind=leaked_markup,
+                        attempt=malformed_tool_retries,
+                        action='retry',
+                    )
+                yield Event(reset_text=True)
+                state.active_response = _Response()
+                yield Event(
+                    notice=(
+                        f"模型将工具调用输出成了原始标记文本（{leaked_markup.upper()}），未实际执行，"
+                        f"正在自动重试（第 {malformed_tool_retries}/{MALFORMED_TOOL_CALL_MAX_RETRIES} 次）…"
+                    ),
+                    notice_kind="retry",
+                )
+                request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(
+                    _LEAKED_TOOL_CALL_GUIDANCE
+                )
+                base_reminder = request.reminder
+                continue
             except PromptTooLongError as exc:
                 if emergency_compacted:
                     raise
@@ -442,35 +637,122 @@ class _AgentStreamMixin:
                     async for ev in compact_events:
                         yield ev
                 state.full_input = pkg_symbol('estimate_request', estimate_request)(request, state.conv)
+                base_reminder = request.reminder
             except ResponseIncompleteError as exc:
                 truncated += 1
-                grown = grow_output_budget(
-                    state.output_budget,
-                    available=(self.context_manager.context_window - state.full_input - state.safety),
+                attempt_elapsed = max(0.0, time.monotonic() - attempt_started)
+                truncation_elapsed += attempt_elapsed
+                resp = state.active_response
+                had_pending_tools = bool(state.pending_tools)
+                truncated_tools = tuple(dict.fromkeys(name for name, _ in state.pending_tools.values()))
+                cause = classify_truncation(
+                    thinking_units=resp.thinking_units,
+                    text_units=resp.text_units,
+                    tool_arg_units=resp.tool_arg_units,
+                    has_pending_tools=had_pending_tools,
                 )
-                if truncated > TRUNCATION_MAX_RETRIES or not grown:
-                    raise _truncation_exhausted(
-                        exc, state.output_budget,
-                        code=bool(state.pending_tools) or state.completion.ui.active,
-                    ) from exc
+                guidance = truncation_retry_guidance(cause, truncated_tools)
+                available = self.context_manager.context_window - state.full_input - state.safety
+                if self.context_manager.context_window > 0:
+                    available -= text_units(guidance)
+                grown = grow_output_budget(state.output_budget, available=available)
+                # 运行时自发现：任何未收录的新模型只要实测吐出思考 token 且撞上 thinking_exhausted，
+                # 在未手动钉死 max_output_tokens 且窗口足够时，直接跃迁到安全思考基线（65,536）
+                # 并缓存在当前 provider 实例上，避免每次换新模型都要先硬编码再多轮撞墙。
+                explicit_cap = bool(getattr(self.provider, '_explicit_output_budget', False))
+                if (
+                    cause == 'thinking_exhausted'
+                    and not explicit_cap
+                    and truncated == 1
+                    and self.context_manager.context_window >= 128_000
+                    and state.output_budget < DISCOVERED_THINKING_OUTPUT_BUDGET
+                ):
+                    discovered = min(DISCOVERED_THINKING_OUTPUT_BUDGET, max(0, int(available)))
+                    if discovered > grown and discovered > state.output_budget:
+                        grown = discovered
+                        underlying = getattr(self.provider, 'provider', self.provider)
+                        if hasattr(underlying, '_max_output_tokens'):
+                            cur = int(getattr(underlying, '_max_output_tokens', 0) or 0)
+                            if discovered > cur:
+                                underlying._max_output_tokens = discovered
+                        if hasattr(underlying, '_reasoning_floor'):
+                            cur_floor = int(getattr(underlying, '_reasoning_floor', 0) or 0)
+                            if discovered > cur_floor:
+                                underlying._reasoning_floor = discovered
                 for tool_id, (name, arguments) in state.pending_tools.items():
                     yield Event(tool=ToolEvent(
                         tool_id, name, arguments, ToolPhase.END,
                         Result('输出被截断，此步骤未执行。', True, 'output_truncated'),
                         'not_applied'))
                 state.pending_tools.clear()
+                repeated_thinking_loop = (
+                    cause == 'thinking_exhausted'
+                    and truncated >= 2
+                    and not had_pending_tools
+                    and resp.text_units == 0
+                )
+                slow_zero_progress = (
+                    truncated >= 2
+                    and truncation_elapsed >= TRUNCATION_SLOW_RETRY_SECONDS * 2
+                    and not had_pending_tools
+                    and resp.text_units == 0
+                )
+                slow_thinking_exhausted = (
+                    cause == 'thinking_exhausted'
+                    and attempt_elapsed >= TRUNCATION_SLOW_RETRY_SECONDS
+                    and (
+                        truncated >= 2
+                        or (not had_pending_tools and resp.text_units == 0 and attempt_elapsed >= TRUNCATION_SLOW_RETRY_SECONDS * 2)
+                    )
+                )
+                if (
+                    truncated > TRUNCATION_MAX_RETRIES
+                    or not grown
+                    or repeated_thinking_loop
+                    or slow_zero_progress
+                    or slow_thinking_exhausted
+                ):
+                    raise _truncation_exhausted(
+                        exc, state.output_budget,
+                        code=had_pending_tools or state.completion.ui.active,
+                        cause=cause,
+                        truncated_tools=truncated_tools,
+                        attempts=max(0, truncated - 1),
+                        elapsed_seconds=truncation_elapsed,
+                    ) from exc
+                state.total_retries += 1
                 yield Event(reset_text=True)
                 state.active_response = _Response()
-                yield Event(notice=(
-                    f"输出达到单轮上限（{state.output_budget:,} tokens），"
-                    f"已把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"),
-                    notice_kind="retry")
+                if cause == 'thinking_exhausted':
+                    notice = (
+                        f"思考过程耗尽单轮上限（{state.output_budget:,} tokens），"
+                        f"已要求精简思考并改为分步交付，把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
+                    )
+                elif cause == 'tool_args_truncated':
+                    tool_label = "、".join(truncated_tools) if truncated_tools else "工具"
+                    notice = (
+                        f"工具调用（{tool_label}）达到单轮上限（{state.output_budget:,} tokens）被截断且未落盘，"
+                        f"已改为先写骨架再分段补全，并把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
+                    )
+                else:
+                    notice = (
+                        f"输出达到单轮上限（{state.output_budget:,} tokens），"
+                        f"已改为精简分步并把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
+                    )
+                yield Event(notice=notice, notice_kind="retry")
                 state.output_budget = grown
                 request.max_output_tokens = grown
+                request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(guidance)
             except (RateLimitError, NetworkError) as exc:
                 consecutive_retries += 1
                 state.total_retries += 1
                 if consecutive_retries > STREAM_MAX_RETRIES:
+                    for tool_id, (name, arguments) in state.pending_tools.items():
+                        yield Event(tool=ToolEvent(
+                            tool_id, name, arguments, ToolPhase.END,
+                            Result('连接中断，此步骤未执行。', True, 'stream_interrupted'),
+                            'not_applied'))
+                    state.pending_tools.clear()
                     raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
                 retry_base = pkg_symbol('STREAM_RETRY_BASE_DELAY', STREAM_RETRY_BASE_DELAY)
                 retry_max_delay = pkg_symbol('STREAM_RETRY_MAX_DELAY', STREAM_RETRY_MAX_DELAY)
@@ -479,6 +761,12 @@ class _AgentStreamMixin:
                 server_delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after is not None else None
                 if server_delay is not None:
                     if server_delay > retry_after_cap:
+                        for tool_id, (name, arguments) in state.pending_tools.items():
+                            yield Event(tool=ToolEvent(
+                                tool_id, name, arguments, ToolPhase.END,
+                                Result('连接中断，此步骤未执行。', True, 'stream_interrupted'),
+                                'not_applied'))
+                        state.pending_tools.clear()
                         raise _retry_too_long(exc, server_delay, retry_after_cap) from exc
                     delay = max(0.5, float(server_delay))
                 else:
@@ -506,3 +794,11 @@ class _AgentStreamMixin:
                 )
                 await asyncio.sleep(delay)
                 yield Event(retry=replace(retry, retry_at=None))
+            except Exception:
+                for tool_id, (name, arguments) in state.pending_tools.items():
+                    yield Event(tool=ToolEvent(
+                        tool_id, name, arguments, ToolPhase.END,
+                        Result('本轮异常终止，此步骤未执行。', True, 'stream_interrupted'),
+                        'not_applied'))
+                state.pending_tools.clear()
+                raise

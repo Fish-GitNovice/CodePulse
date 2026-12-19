@@ -634,7 +634,11 @@ class Manager:
             if getattr(task.sub_agent, "_owns_provider", False):
                 from ..runtime_services import close_provider
                 try:
-                    asyncio.get_running_loop().create_task(close_provider(task.sub_agent.provider))
+                    cleanup = asyncio.get_running_loop().create_task(close_provider(task.sub_agent.provider))
+                    if not hasattr(self, "_cleanup_tasks"):
+                        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+                    self._cleanup_tasks.add(cleanup)
+                    cleanup.add_done_callback(self._cleanup_tasks.discard)
                 except RuntimeError:
                     pass
             self._remove_snapshot(task.id)
@@ -703,15 +707,19 @@ class Manager:
         current_handle = asyncio.current_task()
         aggregator = asyncio.create_task(self._aggregate(bt))
         try:
-            bt.result = await bt.work
-            bt.status = Status.COMPLETED
-        except asyncio.CancelledError:
-            # 两种来源都算取消：stop() 取消了跑动，或退出时取消了观测协程。
-            # 这里不再向上抛，保证终态与完成通知一定被写下。
-            bt.status = Status.CANCELLED
-        except BaseException as exc:  # noqa: BLE001 - 子 Agent 的任何异常都不能带崩主程序
-            bt.status = Status.FAILED
-            bt.err = exc
+            try:
+                bt.result = await bt.work
+                bt.status = Status.COMPLETED
+            except asyncio.CancelledError:
+                # 两种来源都算取消：stop() 取消了跑动，或退出时取消了观测协程。
+                # 若是观测协程自身被取消，必须同时取消并回收 bt.work，避免后台裸跑与使用已关闭 provider。
+                bt.status = Status.CANCELLED
+                if bt.work is not None and not bt.work.done():
+                    bt.work.cancel()
+                    await asyncio.gather(bt.work, return_exceptions=True)
+            except BaseException as exc:  # noqa: BLE001 - 子 Agent 的任何异常都不能带崩主程序
+                bt.status = Status.FAILED
+                bt.err = exc
         finally:
             if bt.handle is not current_handle:
                 aggregator.cancel()

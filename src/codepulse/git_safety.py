@@ -4,10 +4,12 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 
+from .child_env import filtered_environment
+
 
 def _non_interactive_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Git cannot stop to ask a question, and cannot be shadowed by the repo."""
-    env = dict(os.environ if base is None else base)
+    env = filtered_environment() if base is None else dict(base)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ASKPASS"] = ""
     env["GIT_PAGER"] = "cat"
@@ -42,6 +44,9 @@ def inspection_environment(base: Mapping[str, str] | None = None) -> dict[str, s
         ("core.fsmonitor", "false"),
         ("core.hooksPath", os.devnull),
         ("core.pager", "cat"),
+        ("log.showSignature", "false"),
+        ("gpg.program", ""),
+        ("diff.external", ""),
     ):
         env[f"GIT_CONFIG_KEY_{count}"] = key
         env[f"GIT_CONFIG_VALUE_{count}"] = value

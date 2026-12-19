@@ -288,3 +288,19 @@ def test_switching_to_a_plain_summary_model_drops_chat_only_reasoning_controls(p
         {'vendor': True} if 'extra_body' in params else {})
     assert provider._max_output_tokens == 2_048
     assert config == original
+
+
+@pytest.mark.parametrize("model,vendor_cap", [
+    ("glm-5.3", 32_768),
+    ("kimi-k3.1", 32_768),
+    ("qwen-plus", 38_912),
+    ("qwen3.6-flash", 81_920),
+])
+def test_budget_dialect_respects_vendor_caps_without_collapsing_levels(model, vendor_cap):
+    budgets = [
+        with_reasoning_level(qwen(model=model), level).params["extra_body"]["thinking_budget"]
+        for level in ("low", "high", "max")
+    ]
+    assert budgets == sorted(budgets) and len(set(budgets)) == 3
+    assert all(2_048 <= b <= vendor_cap for b in budgets)
+    assert all(b % 1_024 == 0 for b in budgets)

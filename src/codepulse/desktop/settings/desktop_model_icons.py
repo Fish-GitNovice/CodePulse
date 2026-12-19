@@ -84,7 +84,8 @@ def model_icon_name(model: str, provider: str = "") -> str:
     """模型图标资源名，六级解析里的前五级。
 
     1. 供应商 key 直接命中品牌 → 用它（"这家网关提供的就是这个品牌"最可靠）
-    2. 模型名里的品牌关键字（路由服务会带命名空间前缀，如 `Qwen/Qwen3-32B`）
+    2. 模型名里的品牌关键字（路由服务会带命名空间前缀，如 `Qwen/Qwen3-32B`；
+       网关也会加渠道前缀，如 `sn-deepseek-v4-1-flash`，所以按段内包含匹配）
     3. o 系列（`o3-mini`）归 OpenAI
     4. 都没有 → 通用芯片图标
 
@@ -100,7 +101,7 @@ def model_icon_name(model: str, provider: str = "") -> str:
     segments = re.split(r'[/\s:]+', str(model or '').casefold())
     for segment in reversed(segments):
         for prefix, icon in _BRANDS:
-            if segment.startswith(prefix):
+            if prefix in segment:
                 found = _bundled(icon)
                 if found:
                     return found

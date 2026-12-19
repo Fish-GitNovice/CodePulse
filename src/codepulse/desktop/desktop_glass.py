@@ -184,6 +184,9 @@ class SilverDesktopApp(
     _shutdown_event = None
     _automation_active = False
     _plugins_active = False
+    _usage_active = False
+    _inbox_active = False
+    _runtime_active = False
     _app_filter_holds = 0
     _app_filter_installed = False
     _shape_sync_pending = False
@@ -196,6 +199,7 @@ class SilverDesktopApp(
     _settings_finished_handler = None
     _automation_page = None
     _plugins_page = None
+    _usage_page = None
     _theme_reveal = None
     _wallpaper_motion = None
     _compose_relayout = None
@@ -209,10 +213,13 @@ class SilverDesktopApp(
     workspace_splitter = None
     overview_controller = None
     sidebar_navigation = None
+    left_rail = None
     user_config_path = None
     config_trust_path = None
     mcp_trust_path = None
     context_ring = None
+    speed_meter = None
+    _session_telemetry = None
     file_workspace = None
     transcript = None
     topbar = None
@@ -394,6 +401,8 @@ class SilverDesktopApp(
         self.cache_read_tokens = 0
         self.cache_write_tokens = 0
         self.last_input_tokens: int | None = None
+        from codepulse.session_telemetry import SessionTelemetry
+        self._session_telemetry = SessionTelemetry()
         self.tool_count = 7
         self.mcp_summary = []
         # MCP 信任库的位置：None 表示用默认的 ~/.codepulse/mcp_trust.yaml。
@@ -818,7 +827,55 @@ class SilverDesktopApp(
     def _open_skill_panel(self, entries, heading, anchor=None):
         self._composer_menus.open_skill_panel(entries, heading, anchor)
 
+    def active_destination(self) -> str:
+        """Single source of truth for which top-level stage destination is active."""
+        settings = getattr(self, "_settings_dialog", None)
+        if settings is not None:
+            if getattr(settings, "_plugin_id", None):
+                return "plugins"
+            return "settings"
+        if getattr(self, "_inbox_active", False):
+            return "inbox"
+        if getattr(self, "_runtime_active", False):
+            return "runtime"
+        if getattr(self, "_automation_active", False):
+            return "schedules"
+        if getattr(self, "_plugins_active", False):
+            return "plugins"
+        if getattr(self, "_usage_active", False):
+            return "usage"
+        return "chat"
+
+    def _has_auxiliary_page(self) -> bool:
+        return bool(
+            getattr(self, "_automation_active", False)
+            or getattr(self, "_plugins_active", False)
+            or getattr(self, "_usage_active", False)
+            or getattr(self, "_inbox_active", False)
+            or getattr(self, "_runtime_active", False)
+        )
+
+    def _open_home(self):
+        self._show_chat()
+
+    def _open_inbox(self):
+        if self._inbox_active and self.main_stack.currentWidget() is getattr(self, "_inbox_page", None):
+            self._show_chat()
+            return
+        from codepulse.desktop.shell.desktop_inbox import open_inbox
+        open_inbox(self)
+
+    def _open_runtime(self):
+        if self._runtime_active and self.main_stack.currentWidget() is getattr(self, "_runtime_page", None):
+            self._show_chat()
+            return
+        from codepulse.desktop.shell.desktop_runtime_panel import open_runtime
+        open_runtime(self)
+
     def _open_plugins(self):
+        if self._plugins_active and self.main_stack.currentWidget() is self._plugins_page:
+            self._show_chat()
+            return
         from codepulse.desktop.settings.desktop_plugins import open_plugins
         open_plugins(self)
 
@@ -828,6 +885,13 @@ class SilverDesktopApp(
             return
         from codepulse.desktop.automation.desktop_automation import open_automation
         open_automation(self)
+
+    def _open_usage(self):
+        if self._usage_active and self.main_stack.currentWidget() is self._usage_page:
+            self._show_chat()
+            return
+        from codepulse.desktop.shell.desktop_usage import open_usage
+        open_usage(self)
 
     @staticmethod
     def _goal_key(project):
@@ -1351,10 +1415,16 @@ class SilverDesktopApp(
             self._persist_thread = None
             self._persist_queue = None
 
+    def _refresh_speed_meter(self):
+        meter = getattr(self, "speed_meter", None)
+        if meter is not None:
+            meter.refresh()
+
     def _refresh_usage(self):
         ring = self.context_ring
         if ring is not None:
             ring.refresh()
+        self._refresh_speed_meter()
         # 回合进行中（busy=True）只先推迟用量落盘，避免每次流式 Usage 事件都在
         # GUI 线程做 `atomic_write` + `os.fsync`；回合结束、切会话与关窗前仍立即落盘。
         if not self.busy:

@@ -46,13 +46,17 @@ def restrict_to_current_user(path: Path) -> None:
     grant = f'{principal}:(OI)(CI)F' if resolved.is_dir() else f'{principal}:F'
     from .spawn import windows_hidden_process_kwargs
     try:
-        subprocess.run(
+        res = subprocess.run(
             ['icacls', str(resolved), '/inheritance:r', '/grant:r', grant],
             capture_output=True, timeout=10, check=False,
             env=runtime_environment(),
             **windows_hidden_process_kwargs(),
         )
-        if cache_key and fingerprint is not None:
+        if res.returncode != 0:
+            logging.getLogger(__name__).warning(
+                '无法收紧 %s 的访问权限：icacls 退出码 %s', path, res.returncode
+            )
+        elif cache_key and fingerprint is not None:
             _RESTRICTED_PATHS[cache_key] = fingerprint
     except (OSError, subprocess.SubprocessError) as exc:
         logging.getLogger(__name__).warning('无法收紧 %s 的访问权限：%s', path, exc)

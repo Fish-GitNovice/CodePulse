@@ -397,6 +397,10 @@ class _GlassBuildMixin:
         toolbar.addWidget(self.plan_badge)
         self.plan_badge.hide()
         toolbar.addStretch()
+        from codepulse.desktop.shell import desktop_speed
+        self.speed_meter = desktop_speed.SpeedMeter(self)
+        self.speed_meter.hide()
+        toolbar.addWidget(self.speed_meter, alignment=Qt.AlignmentFlag.AlignVCenter)
         self.context_ring = desktop_panels.ContextRing(self)
         self.context_ring.setProperty("composerCompact", True)
         # 空会话（欢迎页）没有上下文可报，圆环整枚收起；第一句发出去后由
@@ -523,27 +527,37 @@ class _GlassBuildMixin:
         # become fragments; measure expanded hints so resizing cannot oscillate.
         margins = self.composer.layout().contentsMargins()
         reserved = margins.left() + margins.right() + 6 + (len(visible_controls) - 1) * self.toolbar.spacing()
+        speed_meter = getattr(self, "speed_meter", None)
+        excluded = (self.provider_menu, self.permission_menu, speed_meter)
         reserved += sum(
             min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
             for widget in visible_controls
-            if widget not in (self.provider_menu, self.permission_menu)
+            if widget not in excluded
         )
         available = max(0, width - reserved)
         permission_hint = self.permission_menu.expanded_size_hint().width()
+        speed_hint = (
+            speed_meter.expanded_size_hint().width()
+            if speed_meter is not None and not speed_meter.isHidden()
+            else 0
+        )
         # 最小模型位预算固定为 ui_px(160)，不随所选模型名称变短而下调：否则在
         # 最窄聊天列切到短名字模型（如 GPT-5.1）时，工具栏会意外跳出紧凑图标态。
-        compact = available < permission_hint + typography.ui_px(160) + typography.ui_px(16)
+        compact = available < permission_hint + speed_hint + typography.ui_px(160) + typography.ui_px(16)
         if compact != self.provider_menu.compact:
             self.context_ring.update()
         self.permission_menu.set_compact(compact)
         self.provider_menu.set_compact(compact)
+        if speed_meter is not None:
+            speed_meter.set_compact(compact)
         if compact:
             self.permission_menu.setMaximumWidth(self.permission_menu.sizeHint().width())
             self.provider_menu.setMaximumWidth(self.provider_menu.sizeHint().width())
         else:
-            permission_width = min(permission_hint, available - 85)
+            available_after_speed = max(0, available - speed_hint)
+            permission_width = min(permission_hint, available_after_speed - 85)
             self.permission_menu.setMaximumWidth(permission_width)
-            self.provider_menu.setMaximumWidth(min(320, available - permission_width))
+            self.provider_menu.setMaximumWidth(min(320, available_after_speed - permission_width))
         # 读 sizeHint 前先作废三层缓存：附件条显隐/输入框增矮发生在任何路径上
         # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
         self._invalidate_compose_chain()

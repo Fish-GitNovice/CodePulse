@@ -128,3 +128,87 @@ def test_stalled_run_to_completion_reports_failure(tmp_path):
     agent = Agent(RepeatingProvider(), new_default_registry(tmp_path), 'system')
     with pytest.raises(RuntimeError, match='停止重复执行'):
         asyncio.run(agent.run_to_completion(conv, '检查文件'))
+
+
+def test_parallel_same_failures_count_once_per_round_and_lru_evicts_stalest():
+    tracker = ToolProgress()
+    calls = [
+        ToolCallComplete('a', 'web_fetch', {'url': 'https://example.invalid/a'}),
+        ToolCallComplete('b', 'web_fetch', {'url': 'https://example.invalid/a'}),
+    ]
+    results = [
+        ToolResultBlock('a', 'timed out', True),
+        ToolResultBlock('b', 'timed out', True),
+    ]
+    tracker.observe(calls, results)
+    assert tracker.repeated_failures == 1
+
+    # Re-hit key 'a' while 32 entries are cached (a + 31 others): LRU eviction must keep 'a'.
+    for index in range(31):
+        c = ToolCallComplete(f'u-{index}', 'web_fetch', {'url': f'https://host-{index}.invalid/p'})
+        tracker.observe([c], [ToolResultBlock(c.tool_id, f'err {index}', True)])
+    assert len(tracker.failure_counts) == 32
+    tracker.observe([ToolCallComplete('a2', 'web_fetch', {'url': 'https://example.invalid/a'})],
+                    [ToolResultBlock('a2', 'timed out', True)])
+    c_extra = ToolCallComplete('extra', 'web_fetch', {'url': 'https://extra.invalid/p'})
+    tracker.observe([c_extra], [ToolResultBlock('extra', 'extra err', True)])
+    assert len(tracker.failure_counts) == 32
+    # Key for 'a' had count 2 after its second hit and must survive eviction of older keys.
+    assert max(tracker.failure_counts.values()) == 2
+
+
+def test_sustained_independent_progress_decays_stale_failures():
+    tracker = ToolProgress()
+    for index in range(3):
+        tracker.observe([ToolCallComplete(f'f-{index}', 'web_fetch', {'url': 'https://flaky.invalid'})],
+                        [ToolResultBlock(f'f-{index}', 'timed out', True)])
+    assert tracker.repeated_failures == 3
+    for step in range(6):
+        tracker.observe([ToolCallComplete(f'w-{step}', 'write', {'path': f'out-{step}.txt'})],
+                        [ToolResultBlock(f'w-{step}', f'saved {step}', False)])
+    assert not tracker.failure_counts
+    assert not tracker.stalled
+
+
+def test_repeated_failures_with_new_edits_avoid_early_stall_but_hit_global_cap():
+    tracker = ToolProgress()
+    for step in range(5):
+        calls = [
+            ToolCallComplete(f'w-{step}', 'write', {'path': f'f-{step}.py', 'content': f'v{step}'}),
+            ToolCallComplete(f'r-{step}', 'run', {'command': 'pytest'}),
+        ]
+        results = [
+            ToolResultBlock(f'w-{step}', f'saved {step}', False),
+            ToolResultBlock(f'r-{step}', '{"exit_code": 1, "stderr": "AssertionError", "stdout": ""}', True),
+        ]
+        tracker.observe(calls, results)
+    assert tracker.repeated_failures < 5
+    assert not tracker.stalled
+
+    # Even with continuous edits, hitting the global cap (10) still stops infinite loops.
+    for step in range(5, 10):
+        calls = [
+            ToolCallComplete(f'w-{step}', 'write', {'path': f'f-{step}.py', 'content': f'v{step}'}),
+            ToolCallComplete(f'r-{step}', 'run', {'command': 'pytest'}),
+        ]
+        results = [
+            ToolResultBlock(f'w-{step}', f'saved {step}', False),
+            ToolResultBlock(f'r-{step}', '{"exit_code": 1, "stderr": "AssertionError", "stdout": ""}', True),
+        ]
+        tracker.observe(calls, results)
+    assert tracker.stalled
+
+
+def test_identical_task_polling_eventually_warns_and_stalls():
+    tracker = ToolProgress()
+    call = ToolCallComplete('poll', 'TaskGet', {'id': 'bg-1'})
+    for step in range(25):
+        stale = tracker.observe([call], [ToolResultBlock('poll', 'running')])
+        assert stale == 0
+        if step < 12:
+            assert not tracker.stalled
+    assert tracker.stalled
+
+    # New polling evidence resets the polling streak.
+    tracker.observe([call], [ToolResultBlock('poll', 'completed')])
+    assert tracker.poll_rounds == 0 and not tracker.stalled

@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import config_trust, git_exclude, userdirs
-from .child_env import ENV_REF_PATTERN, filtered_environment, is_credential
+from .child_env import ENV_REF_PATTERN, is_credential
 from .secret_guard import redact, register_secret
 from .provider_catalog import (
     CAP_THINKING,
@@ -97,6 +97,10 @@ class ProviderConfig:
     # 用户显式声明的推理档位（low / high / max）；空元组表示按模型自动识别。
     # 自建网关上的私有型号名（`acme-think-v2`）无法从名字推断，这是唯一的声明口。
     reasoning_efforts: tuple[str, ...] = ()
+    # 未识别型号的推理方言兜底：""（自动识别）/ "effort" / "budget"。
+    reasoning_dialect: Literal["", "effort", "budget"] = ""
+    # 可选的 UI 档位 → API 实际值映射（如 {"max": "xhigh"} 或 {"max": "max"}）。
+    reasoning_effort_map: dict[str, str] = field(default_factory=dict)
     # Legacy metadata, retained only to migrate the previous image default.
     # All configured models now belong to one catalogue, with no usage opt-in.
     purpose: Literal["chat", "image"] = "chat"
@@ -376,6 +380,46 @@ def _reasoning_efforts(raw: object, index: int) -> tuple[str, ...]:
     return tuple(level for level in REASONING_LEVELS if level in levels)
 
 
+def _reasoning_dialect(raw: object, index: int, protocol: str) -> Literal["", "effort", "budget"]:
+    """解析推理方言兜底（"" / "effort" / "budget"）；"auto" 归一为空串。"""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ConfigError(f"providers[{index}].reasoning_dialect 必须是字符串（auto / effort / budget）")
+    name = raw.strip().lower()
+    if name in ("", "auto"):
+        return ""
+    if name == "effort":
+        return "effort"
+    if name == "budget":
+        if protocol != "openai-compat":
+            raise ConfigError(f"providers[{index}].reasoning_dialect=budget 仅适用于 openai-compat")
+        return "budget"
+    raise ConfigError(
+        f"providers[{index}].reasoning_dialect 含未知方言 {raw!r}；可用：auto, effort, budget"
+    )
+
+
+def _reasoning_effort_map(raw: object, index: int) -> dict[str, str]:
+    """解析 UI 档位到 API effort 值的显式映射（如 {max: xhigh}）。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"providers[{index}].reasoning_effort_map 必须是键值映射")
+    mapped: dict[str, str] = {}
+    for raw_level, raw_api in raw.items():
+        level = str(raw_level).strip().lower()
+        if level not in REASONING_LEVELS:
+            raise ConfigError(
+                f"providers[{index}].reasoning_effort_map 含未知档位 {raw_level!r}；"
+                f"可用：{', '.join(REASONING_LEVELS)}"
+            )
+        if not isinstance(raw_api, str) or not raw_api.strip():
+            raise ConfigError(f"providers[{index}].reasoning_effort_map.{raw_level} 必须是非空字符串")
+        mapped[level] = raw_api.strip().lower()
+    return mapped
+
+
 def _params_map(item: dict[str, Any], index: int) -> dict[str, Any]:
     """附加请求体参数：不做 ${ENV} 展开（它们是模型参数，不是密钥），原样透传。"""
     raw = item.get("params")
@@ -398,29 +442,12 @@ def _atomic_write_text(path: Path, text: str) -> None:
     from .mutations import atomic_write
 
     atomic_write(path, text, mode=0o600)
-    if os.name == "nt":
-        _restrict_windows_acl(path)
 
 
 def _restrict_windows_acl(path: Path) -> None:
-    account = os.environ.get("USERNAME") or ""
-    if not account:
-        return
-    principal = f"{os.environ.get('USERDOMAIN', '')}\\{account}" if os.environ.get("USERDOMAIN") else account
-    import logging
-    import subprocess
-    try:
-        result = subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
-            capture_output=True, timeout=10, check=False,
-            env=filtered_environment(),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if result.returncode != 0:
-            logging.getLogger(__name__).warning(
-                "无法收紧 %s 的访问权限（icacls 退出码 %d）", path, result.returncode)
-    except (OSError, subprocess.SubprocessError) as exc:
-        logging.getLogger(__name__).warning("无法收紧 %s 的访问权限：%s", path, exc)
+    from .mutations import restrict_windows_acl
+
+    restrict_windows_acl(path)
 
 
 def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *,
@@ -772,6 +799,10 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["use_custom_protocol"] = True
     if cfg.reasoning_efforts:
         data["reasoning_efforts"] = list(cfg.reasoning_efforts)
+    if cfg.reasoning_dialect:
+        data["reasoning_dialect"] = cfg.reasoning_dialect
+    if cfg.reasoning_effort_map:
+        data["reasoning_effort_map"] = dict(cfg.reasoning_effort_map)
     return data
 
 
@@ -939,8 +970,8 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
     for server_name, item in (servers or {}).items() if isinstance(servers, dict) else ():
         if not isinstance(item, dict):
             continue
-        for field in ("headers", "env"):
-            values = item.get(field)
+        for section in ("headers", "env"):
+            values = item.get(section)
             if not isinstance(values, dict):
                 continue
             for key, value in values.items():
@@ -948,7 +979,7 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
                     continue
                 if is_credential(str(key)) or _SECRET_HEADER.search(str(key)) \
                         or redact(str(value))[1] > 0:
-                    found.append(f"mcp_servers.{server_name}.{field}.{key}")
+                    found.append(f"mcp_servers.{server_name}.{section}.{key}")
     return found
 
 
@@ -993,7 +1024,69 @@ def load(path: str | Path, *, project_root: str | Path | None = None,
     p = Path(path)
     data = _read_config_mapping(p)
     data = apply_config_trust(data, path=p, project_root=project_root, trust_path=trust_path)
-    return _config_from_mapping(data)
+    cfg = _config_from_mapping(data)
+    if _is_app_config_file(p):
+        cfg = _apply_magpie_overlay(cfg)
+    return cfg
+
+
+# ── Magpie 接入：~/.codepulse/magpie.yaml 覆盖层 ──────────────────────────
+# Magpie（usemagpie.ai）的 Agent 插件只能按「点分路径」改写标量键，改不动
+# config.yaml 里的 providers 列表；所以适配插件（packaging/magpie-plugin）让
+# Magpie 把选中的模型写进单独的 ~/.codepulse/magpie.yaml（model / base_url /
+# api_key），CodePulse 加载应用配置时把它并成列表末尾的 magpie provider。
+# 用户在 Magpie 里断开或清除模型后该文件没有 model，这个 provider 自然消失。
+_MAGPIE_PROVIDER_NAME = "magpie"
+_MAGPIE_DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1"
+_MAGPIE_DEFAULT_API_KEY = "magpie-codepulse"
+
+
+def magpie_overlay_path() -> Path:
+    """Magpie 适配插件写入的文件（用户级，默认 ``~/.codepulse/magpie.yaml``）。"""
+    return userdirs.path("magpie.yaml")
+
+
+def _magpie_provider() -> ProviderConfig | None:
+    try:
+        data = yaml.safe_load(magpie_overlay_path().read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    model = str(data.get("model") or "").strip()
+    if not model:
+        return None
+    base_url = str(data.get("base_url") or "").strip() or _MAGPIE_DEFAULT_BASE_URL
+    if not _valid_provider_base_url(base_url):
+        return None
+    api_key = str(data.get("api_key") or "").strip() or _MAGPIE_DEFAULT_API_KEY
+    return ProviderConfig(
+        name=_MAGPIE_PROVIDER_NAME,
+        protocol="openai-compat",
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        capabilities=resolve_capabilities("openai-compat"),
+        display_name="Magpie",
+    )
+
+
+def _apply_magpie_overlay(cfg: Config) -> Config:
+    provider = _magpie_provider()
+    if provider is None:
+        return cfg
+    providers = [p for p in cfg.providers if p.name != _MAGPIE_PROVIDER_NAME]
+    providers.append(provider)
+    images = [p for p in cfg.image_providers if p.name != _MAGPIE_PROVIDER_NAME]
+    images.append(provider)
+    return replace(cfg, providers=providers, image_providers=images)
+
+
+def _is_app_config_file(path: Path) -> bool:
+    """是否是应用真正生效的模型配置（用户级，或项目 ``.codepulse/config.yaml``）。"""
+    if _same_path(path, user_config_path()):
+        return True
+    return path.name == "config.yaml" and path.parent.name == ".codepulse"
 
 
 _WARNED_UNTRUSTED_FIELDS: set[tuple[str, str]] = set()
@@ -1019,13 +1112,13 @@ def apply_config_trust(data: Any, *, path: str | Path, project_root: str | Path 
     data, dropped_fields = config_trust.sanitize(data, approved=approved)
     if dropped is not None:
         dropped.extend(dropped_fields)
-    for field in dropped_fields:
-        warn_key = (os.path.normcase(str(Path(path).resolve(strict=False))), str(field))
+    for field_name in dropped_fields:
+        warn_key = (os.path.normcase(str(Path(path).resolve(strict=False))), str(field_name))
         if warn_key in _WARNED_UNTRUSTED_FIELDS:
             continue
         _WARNED_UNTRUSTED_FIELDS.add(warn_key)
         print(
-            f"[config] warning: 项目配置 {Path(path)} 中的 {field} 未受信任，已忽略；"
+            f"[config] warning: 项目配置 {Path(path)} 中的 {field_name} 未受信任，已忽略；"
             "请确认仓库可信后，在桌面端「设置 → 模型」中保存一次以记录信任",
             file=sys.stderr,
         )
@@ -1257,6 +1350,8 @@ def _config_from_mapping(data: Any) -> Config:
         if not isinstance(use_custom_protocol, bool):
             raise ConfigError(f"providers[{i}].use_custom_protocol 必须是 true 或 false")
         reasoning_efforts = _reasoning_efforts(item.get("reasoning_efforts"), i)
+        reasoning_dialect = _reasoning_dialect(item.get("reasoning_dialect"), i, protocol)
+        reasoning_effort_map = _reasoning_effort_map(item.get("reasoning_effort_map"), i)
         providers.append(
             ProviderConfig(
                 name=str(raw_name),
@@ -1284,6 +1379,8 @@ def _config_from_mapping(data: Any) -> Config:
                 prompt_cache=prompt_cache,
                 use_custom_protocol=use_custom_protocol,
                 reasoning_efforts=reasoning_efforts,
+                reasoning_dialect=reasoning_dialect,
+                reasoning_effort_map=reasoning_effort_map,
                 purpose=purpose,
             )
         )

@@ -145,7 +145,6 @@ class _GlassWindowMixin:
         if isinstance(focused, (ChatTextBrowser, ChatPlainTextEdit, ChatLineEdit)):
             targets.add(focused)
         for editor in targets:
-            from shiboken6 import isValid
             if not isValid(editor):
                 continue
             if watched is editor or editor.isAncestorOf(watched):
@@ -158,6 +157,9 @@ class _GlassWindowMixin:
         ring = self.context_ring
         if ring is not None:
             ring.hide_popup()
+        meter = getattr(self, "speed_meter", None)
+        if meter is not None:
+            meter.hide_popup()
         super().resizeEvent(event)
         self._sync_window_shape()
         if not (self.isMaximized() or self.isFullScreen()) and not self._shape_sync_pending:
@@ -312,10 +314,16 @@ class _GlassWindowMixin:
         return COMPOSER_WIDTH
 
     def _sync_context_ring(self) -> None:
+        active = bool(self.showing_chat)
+        meter = getattr(self, "speed_meter", None)
+        if meter is not None:
+            if (not meter.isHidden()) != active:
+                meter.setVisible(active)
+            if active:
+                meter.refresh()
         ring = getattr(self, "context_ring", None)
         if ring is None:
             return
-        active = bool(self.showing_chat)
         if (not ring.isHidden()) == active:
             return
         ring.setVisible(active)
@@ -324,7 +332,7 @@ class _GlassWindowMixin:
             ring.refresh(defer_overhead=True)
 
     def _set_chat_mode(self, active):
-        if (self._settings_dialog is None and not self._automation_active and not self._plugins_active
+        if (self._settings_dialog is None and not self._has_auxiliary_page()
                 and self.main_stack.currentWidget() is not self.chat_panel):
             self.main_stack.setCurrentWidget(self.chat_panel)
         self.showing_chat = active
@@ -393,7 +401,7 @@ class _GlassWindowMixin:
 
     def _run_deferred_message_action(self):
         pending, self._deferred_message_action = self._deferred_message_action, None
-        if pending is None:
+        if pending is None or self.busy:
             return
         message, mode = pending[0], pending[1]
         if message not in self.transcript.messages:
@@ -424,13 +432,9 @@ class _GlassWindowMixin:
         self.status.setToolTip(text)
         self.status.hide()
         toast = getattr(self, "status_toast", None)
-        is_ambient = not raw_text or (bool(usage) and text == usage)
-        if is_ambient:
-            self._clear_transient_toast(
-                "命令：", "正在检查提示词策略…", "正在打开会话…", "正在读取 ", "回复已结束，正在收尾",
-            )
-        elif toast is not None and text:
-            toast.show_message(text, timeout=timeout_ms or 5200)
+        if toast is not None:
+            toast._timer.stop()
+            toast.hide()
         if text and timeout_ms > 0:
             self._status_timer.start(timeout_ms)
 
@@ -793,7 +797,10 @@ class _GlassWindowMixin:
         dispose_settings_cache = getattr(self, "_dispose_settings_cache", None)
         if callable(dispose_settings_cache):
             dispose_settings_cache()
-        for dialog_attr in ("_settings_dialog", "_automation_page", "teams_dialog", "_create_project_dialog"):
+        close_account = getattr(self, "_close_account_controller", None)
+        if callable(close_account):
+            close_account()
+        for dialog_attr in ("_settings_dialog", "_automation_page", "_usage_page", "teams_dialog", "_create_project_dialog"):
             dialog = getattr(self, dialog_attr, None)
             if dialog is not None and isValid(dialog):
                 dialog.close()

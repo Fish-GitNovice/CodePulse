@@ -522,3 +522,29 @@ def test_fixed_overhead_alone_never_triggers_proactive_compaction(tmp_path):
     assert len(provider.requests) == 0
     assert not any(event.compact for event in events)
     assert events[-1].outcome == "failed" and "安全预算" in str(events[-1].err)
+
+
+def test_auto_compact_fuse_self_heals_after_cooldown_and_below_threshold(tmp_path, monkeypatch):
+    from codepulse.compact import state as state_module
+
+    now = [100.0]
+    monkeypatch.setattr(state_module.time, "monotonic", lambda: now[0])
+    runtime = new_session_runtime(tmp_path)
+    for _ in range(3):
+        runtime.auto_compact.failed()
+    assert runtime.auto_compact.tripped() is True
+
+    # 冷却期未过保持熔断；越过冷却期后放行一次半开试探。
+    now[0] += 100.0
+    assert runtime.auto_compact.tripped() is True
+    now[0] += runtime.auto_compact.cooldown_seconds
+    assert runtime.auto_compact.tripped() is False
+
+    # 试探仍失败则重新进入冷却熔断；若上下文已回落到阈值以下也应自动复位。
+    runtime.auto_compact.failed()
+    assert runtime.auto_compact.tripped() is True
+    manager = ContextManager(ScriptProvider([SUMMARY]), runtime)
+    small_conv = Conversation([Message("user", "hi"), Message("assistant", "ok")])
+    assert manager.should_auto_compact(small_conv, small_conv.messages()) is False
+    assert runtime.auto_compact.consecutive_failures == 0
+    assert runtime.auto_compact.tripped() is False

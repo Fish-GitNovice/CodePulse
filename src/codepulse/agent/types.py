@@ -53,6 +53,12 @@ STREAM_RETRY_JITTER = 0.25
 # 只给两次——第三次还在截断说明体量确实超过单轮能力，继续加预算只是在同一个
 # 窗口里反复烧钱，该换成"分次写入"的交付方式。
 TRUNCATION_MAX_RETRIES = 2
+# 模型把工具调用泄露成未解析的原始标记（如 DeepSeek DSML）时的自动重试次数。
+# 只给一次：偶发抽风通常一轮即可恢复；若网关解析持续故障，再重试只是浪费耗时和额度。
+MALFORMED_TOOL_CALL_MAX_RETRIES = 1
+# 单次截断若已耗费较长时间且无有效产出（尤其是思考阶段死循环），继续翻倍重跑只会
+# 把 2 分钟拖成 10 分钟以上；超过阈值后只允许一次策略修正重试或立即止损。
+TRUNCATION_SLOW_RETRY_SECONDS = 120.0
 PLAN_REMINDER_INTERVAL = 4
 MAX_ITERATIONS_NOTICE = "已达到自动执行轮次上限，已停止继续调用工具。"
 
@@ -134,24 +140,95 @@ def _retries_exhausted(exc: Exception, retries: int) -> Exception:
     用户的最后一条错误会和事实相反（曾经会留下"将自动重试"却不再重试）。
     """
     message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
+    terminal: RateLimitError | UpstreamError | NetworkError
     if isinstance(exc, RateLimitError):
-        return RateLimitError(message, retry_after=exc.retry_after)
-    if isinstance(exc, UpstreamError):
-        return UpstreamError(message)
-    return NetworkError(message)
+        terminal = RateLimitError(message, retry_after=exc.retry_after)
+    elif isinstance(exc, UpstreamError):
+        terminal = UpstreamError(message)
+    else:
+        terminal = NetworkError(message)
+    terminal.retries = retries
+    return terminal
 
 
-def _truncation_exhausted(exc: Exception, budget: int, code: bool = False) -> Exception:
-    """输出被单轮上限截断、且预算已经加不上去时的终态错误。
+def classify_truncation(
+    *,
+    thinking_units: int = 0,
+    text_units: int = 0,
+    tool_arg_units: int = 0,
+    has_pending_tools: bool = False,
+) -> str:
+    """按本轮流式产出占比判定截断主因，避免把思考耗尽误当成正文或工具过长。"""
+    visible_units = max(0, text_units) + max(0, tool_arg_units)
+    if thinking_units > 0 and (visible_units == 0 or thinking_units >= max(200, visible_units * 4)):
+        return "thinking_exhausted"
+    if has_pending_tools or tool_arg_units > 0:
+        return "tool_args_truncated"
+    return "text_truncated"
 
-    provider 的原话是「响应不完整」——对用户没有任何行动指引。真正的原因是
-    **这一轮的交付物体量超过了单轮输出上限**，可选的出路有三条，必须写在
-    错误里，否则用户只会点一次「重试」，然后拿到同样长度的废稿。
-    """
-    hint = ('先写结构与关键参数，再用 edit 分段补全' if code else '把这次交付拆成几次完成')
-    return ResponseIncompleteError(
-        f"{exc}。本轮输出上限是 {budget:,} tokens，已经是可用上限；"
-        f"这个体量需要分次完成：{hint}，或把能力档位切到「极致」后重试。")
+
+def truncation_retry_guidance(cause: str, truncated_tools: tuple[str, ...] | list[str] = ()) -> str:
+    """返回针对截断成因的续跑策略提示（自动重试与手动重试共用同一口径）。"""
+    tools = "、".join(dict.fromkeys(name for name in truncated_tools if name))
+    if cause == "thinking_exhausted":
+        return (
+            "上一轮因单次输出达到 token 上限被截断，且主要额度消耗在思考阶段，未能产出有效正文或工具调用。"
+            "不要重复冗长思考或穷举方案，请把思考压缩到最短，直接输出精简结果，"
+            "或先用 write 写出最小可运行骨架，再用 edit 分段补全细节。"
+        )
+    if cause == "tool_args_truncated":
+        target = f"（{tools}）" if tools else ""
+        return (
+            f"上一轮因单次输出达到 token 上限被截断，当时未完成的工具调用{target}并未执行或落盘。"
+            "不要重复冗长思考，也不要试图在单次 write 中一次性输出全部超长代码；"
+            "请先简短构思，先用 write 写出精简骨架与核心结构，再用 edit 分段补全细节、动画与交互，最后验收交付。"
+        )
+    return (
+        "上一轮因单次输出达到 token 上限被截断，当时未完成的内容并未落盘。"
+        "不要重复冗长思考，也不要试图在单次 write 中一次性输出全部超长代码；"
+        "请先简短构思，直接输出精简结构化结果；若涉及代码文件，先用 write 写骨架再用 edit 分段补全。"
+    )
+
+
+def _truncation_exhausted(
+    exc: Exception,
+    budget: int,
+    code: bool = False,
+    *,
+    cause: str = "",
+    truncated_tools: tuple[str, ...] | list[str] = (),
+    attempts: int = 0,
+    elapsed_seconds: float = 0.0,
+) -> Exception:
+    """输出被单轮上限截断、且无法继续自动重试时的终态错误。"""
+    tools = "、".join(dict.fromkeys(name for name in truncated_tools if name))
+    retry_note = f"已自动重试 {attempts} 次" if attempts > 0 else "已停止继续自动重试"
+    if cause == "thinking_exhausted":
+        elapsed_hint = f"（累计耗时 {elapsed_seconds:.0f}s）" if elapsed_seconds >= 30 else ""
+        message = (
+            f"{exc}。思考过程耗尽了单轮输出上限（{budget:,} tokens），"
+            f"未能产出可续接正文或工具调用，{retry_note}{elapsed_hint}。"
+            "请分次完成：改用精简思路、先写骨架再 edit 补全，或降低思考档位后重新尝试。"
+        )
+    elif cause == "tool_args_truncated":
+        target = f"（{tools}）" if tools else ""
+        message = (
+            f"{exc}。工具调用参数{target}达到单轮输出上限（{budget:,} tokens）被截断，"
+            f"未完成内容未落盘，{retry_note}。"
+            "这个体量需要分次完成：先用 write 写结构与关键参数，再用 edit 分段补全，或把能力档位切到「极致」后重试。"
+        )
+    else:
+        hint = ('先写结构与关键参数，再用 edit 分段补全' if code else '把这次交付拆成几次完成')
+        message = (
+            f"{exc}。本轮输出上限是 {budget:,} tokens，已经是可用上限；"
+            f"这个体量需要分次完成：{hint}，或把能力档位切到「极致」后重试。"
+        )
+    terminal = ResponseIncompleteError(message)
+    if attempts > 0:
+        terminal.retries = attempts
+    if cause:
+        terminal.truncation_cause = cause
+    return terminal
 
 
 # 子 Agent 的来源。主 Agent 是 "main"；其余都是子 Agent，一律不能再 spawn。
@@ -217,6 +294,11 @@ class Event:
     usage_by_category: dict[str, int] | None = None
     context_used: int = 0
     context_size: int = 0
+    elapsed_ms: float = field(default=0.0, compare=False)
+    ttft_ms: float = field(default=0.0, compare=False)
+    response_model: str = field(default="", compare=False)
+    stream_output_tokens: int = field(default=0, compare=False)
+    stream_elapsed_ms: float = field(default=0.0, compare=False)
 
 
 @dataclass
@@ -226,6 +308,9 @@ class _Response:
     thinking: list[ThinkingBlock] = field(default_factory=list)
     end: StreamEnd | None = None
     visible_chars: int = 0
+    thinking_units: int = 0
+    text_units: int = 0
+    tool_arg_units: int = 0
 
 
 @dataclass(frozen=True)

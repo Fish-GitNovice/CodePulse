@@ -11,7 +11,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from ..mutations import win_long_path
-from .const import AUTO_FAILURE_LIMIT, MESSAGE_RESULT_CHARS, SINGLE_RESULT_CHARS
+from .const import AUTO_FAILURE_COOLDOWN_SECONDS, AUTO_FAILURE_LIMIT, MESSAGE_RESULT_CHARS, SINGLE_RESULT_CHARS
 
 if TYPE_CHECKING:
     pass
@@ -66,20 +66,34 @@ class RecoveryState:
 @dataclass
 class AutoCompactState:
     consecutive_failures: int = 0
+    cooldown_seconds: float = AUTO_FAILURE_COOLDOWN_SECONDS
+    tripped_at: float | None = field(default=None, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def failed(self) -> bool:
         with self.lock:
             self.consecutive_failures += 1
-            return self.consecutive_failures >= AUTO_FAILURE_LIMIT
+            if self.consecutive_failures >= AUTO_FAILURE_LIMIT:
+                self.tripped_at = time.monotonic()
+                return True
+            return False
 
     def succeeded(self) -> None:
         with self.lock:
             self.consecutive_failures = 0
+            self.tripped_at = None
 
     def tripped(self) -> bool:
         with self.lock:
-            return self.consecutive_failures >= AUTO_FAILURE_LIMIT
+            if self.consecutive_failures < AUTO_FAILURE_LIMIT:
+                return False
+            if (
+                self.tripped_at is not None
+                and self.cooldown_seconds > 0
+                and (time.monotonic() - self.tripped_at) >= self.cooldown_seconds
+            ):
+                return False
+            return True
 
 
 @dataclass

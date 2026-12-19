@@ -269,17 +269,25 @@ class DesktopPendingQueue:
             if draft or w._attached_files or w._attached_images
             else None
         )
+        queue_snapshot = list(w._pending_prompt_queue)
+        insert_at = queue_snapshot.index(message) if message in queue_snapshot else None
         if not w._withdraw_pending_message(message):
             return
+        displaced: list[PendingMessage] = []
         if editing:
             w._cancel_message_edit(restore=False)
             ef, ei = edit_attachments or ({}, {})
             if edit_draft or ef or ei:
-                w._pending_prompt_queue.append(
-                    PendingMessage(edit_draft, dict(ef), dict(ei), kind="held")
-                )
+                displaced.append(PendingMessage(edit_draft, dict(ef), dict(ei), kind="held"))
         if replacement is not None:
-            w._pending_prompt_queue.append(replacement)
+            displaced.append(replacement)
+        if displaced:
+            if insert_at is None:
+                w._pending_prompt_queue.extend(displaced)
+            else:
+                pos = min(insert_at, len(w._pending_prompt_queue))
+                for offset, held in enumerate(displaced):
+                    w._pending_prompt_queue.insert(pos + offset, held)
         w.input.setPlainText(message.text)
         w._attached_files = dict(message.files)
         w._attached_images = dict(message.images)

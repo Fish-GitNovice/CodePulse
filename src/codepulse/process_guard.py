@@ -80,7 +80,7 @@ def protected_process_ids() -> set[int]:
 
 
 _TERMINATE = re.compile(
-    r'(?:^|[;&|{}(\r\n])\s*(?:&\s*)?["\']?(?:[A-Za-z]:[^\r\n;|"\']*?[\\/])?'
+    r'(?:^|[;&|{}(\r\n])\s*(?:&\s*)?["\']?(?:(?:[A-Za-z]:|\\\\\?\\[A-Za-z]:|/)[^\r\n;|"\']*?[\\/])?'
     r'(taskkill(?:\.exe)?|stop-process|spps|kill|pkill|killall|tskill(?:\.exe)?)(?![\w-])', re.I)
 _DOT_KILL = re.compile(r'\.\s*kill\s*\(', re.I)
 _MESSAGE = ('已拦截可能结束 CodePulse 的进程终止命令。禁止按进程名批量结束 Python/pythonw 等进程，'

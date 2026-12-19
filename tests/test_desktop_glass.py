@@ -500,12 +500,13 @@ def test_switching_to_a_project_without_config_reuses_the_current_one(window, tm
     current_config = window.config
     assert not (tmp_path / "user-config.yaml").exists()     # 没有全局默认，只能沿用当前
 
+    window.status_toast.hide()
     window._set_project(fresh, opened=True)
 
     assert window.project == fresh
     assert window.config is current_config           # 沿用，而不是去加载新项目的配置
     assert fresh in window.project_buttons
-    assert "沿用当前" in window.status.text()
+    assert not window.status_toast.isVisible()
 
 
 def test_a_config_less_project_inherits_the_global_default(window, tmp_path, monkeypatch):
@@ -521,12 +522,13 @@ def test_a_config_less_project_inherits_the_global_default(window, tmp_path, mon
     fresh = tmp_path / "child-project"
     fresh.mkdir()
 
+    window.status_toast.hide()
     window._set_project(fresh, opened=True)
 
     assert window.project == fresh
     assert loaded_from and loaded_from[-1] == global_config   # 读的是全局默认，不是新项目的路径
     assert window.providers[0].name == "g"
-    assert "全局默认" in window.status.text()
+    assert not window.status_toast.isVisible()
 
 
 def test_a_broken_config_still_blocks_the_switch(window, tmp_path, monkeypatch):
@@ -1235,12 +1237,11 @@ def test_plugins_entry_below_new_task_opens_manager(window, monkeypatch):
 
     opened = []
     monkeypatch.setattr(desktop_plugins, "open_plugins", opened.append)
-    sidebar = window.new_button.parentWidget().layout()
+    rail_layout = window.left_rail.layout()
     button = window.plugins_button
-    assert sidebar.indexOf(button) == sidebar.indexOf(window.schedules_button) + 1
+    assert rail_layout.indexOf(button) == rail_layout.indexOf(window.schedules_button) + 1
     assert button.text() == "插件"
-    assert button.width() == window.new_button.width()
-    assert button.geometry().top() > window.new_button.geometry().bottom()
+    assert button.geometry().top() > window.schedules_button.geometry().bottom()
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
     assert opened == [window]
 
@@ -3659,7 +3660,7 @@ def test_project_tree_keeps_all_histories_and_pin_reorders(window, tmp_path):
     for name in ("nav", "filters", "grouping", "pins"):
         assert not hasattr(reference, name), f"深色档的 {name} 又被加回来了"
     assert window.projects_heading.isVisible(), "「空间 (N)」标题要上屏"
-    assert window.new_button.text() == "新任务"
+    assert window.new_button.text() == "新建任务"
     # 两个空间都在树里；当前空间默认展开，会话挂在它下面。
     assert window.project in window.project_buttons
     assert peer in window.project_buttons
@@ -3679,33 +3680,26 @@ def test_project_tree_keeps_all_histories_and_pin_reorders(window, tmp_path):
     window.apply_theme(theme.LIGHT)
     QApplication.processEvents()
     assert not reference.active
-    # 侧栏搜索入口已移除：空间树常驻，标题行不再有搜索按钮。
-    assert not hasattr(window, "session_search")
+    assert window.session_search.isVisible()
     assert not hasattr(navigation, "header_search")
     assert window.new_button.isVisible()
 
 
-def test_the_new_task_button_sits_on_a_deeper_surface_than_the_sidebar(qapp):
-    """「新任务」在深色下必须是一块比侧栏更暗的实心块。
-
-    `sheet`(#202022) 与侧栏底 `sidebar`(#1f1f1f) 只差 1 个灰阶，整枚按钮
-    看不见面、只剩外面那圈环，读起来像一张空框（2026-11-20 用户要求"底色
-    加深"）。深色改取 `sheet_alt`；浅色 `sheet`(#ffffff) 压在 #f2f2f2 的
-    侧栏上本来就分得清，跟着换只会更淡，所以只动深色。
-    """
+def test_the_new_task_button_sits_on_an_elevated_surface_with_soft_contrast(qapp):
+    """「新建任务」在深色/浅色下使用 `new_task_bg` 柔和抬升表面，悬停态切到 `session_selected`。"""
     from codepulse.desktop.theme import desktop_theme as theme
     previous = theme.DARK if theme.is_dark() else theme.LIGHT
-    button = NavigationButton("新任务", "plus", elevated=True)
+    button = NavigationButton("新建任务", "new_task", elevated=True)
     try:
         theme.set_theme(theme.DARK)
-        assert button.fill_token(False) == "sheet_alt"
-        assert (QColor(theme.token("sheet_alt")).lightness()
-                < QColor(theme.token("sidebar")).lightness()), "整块要压得比侧栏底更暗，否则等于没画"
+        assert button.fill_token(False) == "new_task_bg"
+        assert (QColor(theme.token("new_task_bg")).lightness()
+                > QColor(theme.token("sidebar")).lightness()), "深色下按钮底面应略亮于侧栏"
         theme.set_theme(theme.LIGHT)
-        assert button.fill_token(False) == "sheet"
+        assert button.fill_token(False) == "new_task_bg"
     finally:
         theme.set_theme(previous)
-    # 悬停/聚焦仍是亮起来的那一层，不能比常态更暗。
+    # 悬停/聚焦仍使用高亮选中面。
     assert button.fill_token(True) == "session_selected"
 
 
@@ -5670,10 +5664,7 @@ def test_oversized_file_reports_why_it_was_not_attached(window, tmp_path):
     assert str(big.resolve()) not in window._attached_files
     assert outcome["errors"] and not outcome["added"] and not outcome["duplicates"]
     assert "96 KB" in window.status.text()
-    # 体积错误不含「失败/无法」等危险词，过去只写进隐藏的状态标签；
-    # 现在必须走 toast，用户才看得到为什么没挂上。
-    assert window.status_toast.isVisible()
-    assert "96 KB" in window.status_toast._text
+    assert not window.status_toast.isVisible()
 
 
 def test_sidebar_expansion_survives_restart_only_if_left_expanded(window, qapp, tmp_path):

@@ -294,3 +294,222 @@ def test_retry_notice_dismiss_and_non_retryable_isolation(window, qapp):
     assert row2.failure_card.isVisible()
     assert not row2.failure_card.retryable
     assert window.retry_notice.isHidden()
+
+
+def test_retries_exhausted_uses_structured_retry_count(qapp):
+    from codepulse.agent.types import _retries_exhausted
+    from codepulse.llm.errors import NetworkError
+
+    err = _retries_exhausted(NetworkError('socket hangup'), 4)
+    assert err.retries == 4
+
+    card = TurnFailureCard()
+    try:
+        card.set_error({'code': 'NetworkError', 'message': 'socket hangup without phrase', 'retries': 4})
+        assert card.retryable
+        assert card.details.text() == '网络连接失败，已自动重试 4 次。'
+    finally:
+        card.close()
+
+
+def test_truncated_pending_write_does_not_fabricate_edited_file_and_resume_preserves_prior_steps(window, qapp, monkeypatch):
+    """回归：输出截断时未执行的 write 不可伪造「已编辑 1 个文件」；点「从中断处继续」保留已完成步骤并带截断续跑提示。"""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.llm import ToolUseBlock
+    from codepulse.tool import Result
+
+    window._set_chat_mode(True)
+    window.conversation.add_user('创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画')
+    window.conversation.add_assistant('先检查目录。', tool_uses=[
+        ToolUseBlock('t-find', 'find', {'pattern': '*'}),
+        ToolUseBlock('t-run', 'run', {'command': 'python --version'}),
+    ])
+    window.conversation.add_tool_result('t-find', '未找到匹配文件')
+    window.conversation.add_tool_result('t-run', '{"exit_code": 0}')
+    trunc_msg = (
+        'Chat Completions 响应不完整：length。本轮输出上限是 65,536 tokens，已经是可用上限；'
+        '这个体量需要分次完成：先写结构与关键参数，再用 edit 分段补全。'
+    )
+    window.conversation.add_assistant('准备写入 pelican-bicycle.html', turn_status='failed', turn_error=trunc_msg)
+
+    row = window._start_message('assistant')
+    activity = row.add_activity(time.monotonic())
+    activity.tool_event(ToolEvent('t-find', 'find', {'pattern': '*'}, ToolPhase.START))
+    activity.tool_event(ToolEvent('t-find', 'find', {'pattern': '*'}, ToolPhase.END, Result('未找到匹配文件', False)))
+    activity.tool_event(ToolEvent('t-run', 'run', {'command': 'python --version'}, ToolPhase.START))
+    activity.tool_event(ToolEvent('t-run', 'run', {'command': 'python --version'}, ToolPhase.END, Result('{"exit_code": 0}', False)))
+    # Simulate a write tool call that only reached REQUESTED before ResponseIncompleteError cut off the stream
+    activity.tool_event(ToolEvent('t-write', 'write', {'path': 'pelican-bicycle.html', 'content': '<html>...'}, ToolPhase.REQUESTED))
+
+    err = {'code': 'ResponseIncompleteError', 'message': trunc_msg}
+    row.stream.finish('error', err)
+    activity.finish(error=trunc_msg, elapsed_seconds=378)
+    qapp.processEvents()
+
+    # 1. Aborted pending write MUST NOT become a successful edit or spawn a fake change summary card
+    assert activity.records['t-write'].state != 'end'
+    assert activity.records['t-write'].failed is True
+    assert activity._completed_edited_files() == []
+    assert row.summary_card is None
+    assert '修改了' not in row.failure_card.progress_label.text()
+    assert '已完成 2 次操作' in row.failure_card.progress_label.text()
+
+    # 2. Clicking「从中断处继续」keeps `row` (and its completed find/run steps) in transcript,
+    # clears the failure card, opens a continuation segment under `turn_head=row`, and sets truncation guidance.
+    launched_heads = []
+    monkeypatch.setattr(window, '_launch_turn', lambda *, resuming_head=None: launched_heads.append(resuming_head))
+    assert window.retry_notice.isVisible()
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+
+    assert row in window.transcript.messages
+    assert not hasattr(row, 'failure_card')
+    assert launched_heads == [row]
+    assert window.transcript.current is not row
+    assert window.transcript.current.turn_head is row
+    assert 'token 上限被截断' in window._retry_continuation_note
+    assert 'write' in window._retry_continuation_note and 'edit' in window._retry_continuation_note
+
+
+def test_thinking_exhausted_without_resumable_progress_labels_strategy_retry(window, qapp, monkeypatch):
+    """仅有思考文本、截断提示和未执行工具时，不得误标为「从中断处继续」，且主文案直出真实原因。"""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+
+    window._set_chat_mode(True)
+    trunc_msg = (
+        'Chat Completions 响应不完整：length。思考过程耗尽了单轮输出上限（16,384 tokens），'
+        '未能产出可续接正文或工具调用，已自动重试 1 次（累计耗时 320s）。'
+        '请分次完成：改用精简思路、先写骨架再 edit 补全，或降低思考档位后重新尝试。'
+    )
+    window.conversation.add_user('创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画')
+    window.conversation.add_assistant('', turn_status='failed', turn_error=trunc_msg)
+
+    row = window._start_message('assistant')
+    activity = row.add_activity(time.monotonic())
+    activity.add_reasoning('用户要求创建一个 HTML，反复推演 SVG 结构……')
+    activity.add_notice('思考过程耗尽单轮上限（8,192 tokens），已要求精简思考并改为分步交付，把上限提到 16,384 后重试（第 1/2 次）…')
+    activity.tool_event(ToolEvent('t-write', 'write', {'path': 'pelican.html', 'content': '<svg'}, ToolPhase.REQUESTED))
+
+    row.stream.finish('error', {'code': 'ResponseIncompleteError', 'message': trunc_msg, 'retries': 1})
+    activity.finish(error=trunc_msg, elapsed_seconds=320)
+    qapp.processEvents()
+
+    card = row.failure_card
+    assert not card.has_progress
+    assert card.details.text() == '思考耗尽单轮输出上限，未生成可续接内容（已自动重试 1 次）。'
+    assert card.retry_label == '换策略重试'
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.text() == '换策略重试'
+
+    monkeypatch.setattr(window, '_launch_turn', lambda *, resuming_head=None: None)
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+    assert '主要额度消耗在思考阶段' in window._retry_continuation_note
+
+
+def test_partial_body_failure_resumes_in_place_without_discarding_output(window, qapp, monkeypatch):
+    """无工具调用但已有半截可见正文时：点「从中断处继续」保留原行并携带续写上下文，而不是删掉重来。"""
+    window._set_chat_mode(True)
+    partial = '第一段：已经生成的开头内容。'
+    window.conversation.add_user('写一篇长文')
+    window.conversation.add_assistant(partial, turn_status='failed', turn_error='网络连接失败')
+
+    row = window._start_message('assistant')
+    row.append(partial)
+    row.stream.finish('error', {'code': 'NetworkError', 'message': '连接中断'})
+    qapp.processEvents()
+
+    assert row.failure_card.has_progress
+    assert window.retry_notice.retry_button.text() == '从中断处继续'
+
+    launched_heads = []
+    monkeypatch.setattr(window, '_launch_turn', lambda *, resuming_head=None: launched_heads.append(resuming_head))
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+
+    assert row in window.transcript.messages
+    assert launched_heads == [row]
+    assert window.transcript.current.turn_head is row
+    assert partial in window._retry_continuation_note
+    assert '不要重复已输出的部分' in window._retry_continuation_note
+
+
+@pytest.mark.asyncio
+async def test_runner_stream_emits_not_applied_for_pending_tools_when_truncation_exhausted(tmp_path):
+    """ResponseIncompleteError 无法继续扩容时，必须先给 pending_tools 发 not_applied 终态再抛异常。"""
+    from codepulse.agent import Agent, AgentOptions, ToolPhase
+    from codepulse.conversation import Conversation
+    from codepulse.llm import Request, ToolCallComplete, ToolCallStart
+    from codepulse.llm.errors import ResponseIncompleteError
+    from codepulse.tool import new_default_registry
+
+    class _TruncatingProvider:
+        name = 'fake'
+        model = 'deepseek-v4.1-flash-1214'
+        capabilities = frozenset()
+        _max_output_tokens = 65536
+        _context_window = 65536
+
+        async def stream(self, req: Request):
+            yield ToolCallStart(tool_id='call-write-1', tool_name='write')
+            yield ToolCallComplete(tool_id='call-write-1', tool_name='write', arguments={'path': 'a.html', 'content': 'x'})
+            raise ResponseIncompleteError('Chat Completions 响应不完整：length')
+
+    agent = Agent(_TruncatingProvider(), new_default_registry(tmp_path), options=AgentOptions(cwd=str(tmp_path)))
+    conv = Conversation()
+    conv.add_user('写一个超长 HTML')
+
+    tool_end_events = []
+    errors = []
+    async for ev in agent.run(conv):
+        if ev.tool is not None and ev.tool.phase == ToolPhase.END:
+            tool_end_events.append(ev.tool)
+        if ev.err is not None:
+            errors.append(ev.err)
+
+    assert any(isinstance(e, ResponseIncompleteError) for e in errors)
+    assert any(t.tool_id == 'call-write-1' and t.execution_status == 'not_applied' and t.result and t.result.is_error
+               for t in tool_end_events)
+    assert not (tmp_path / 'a.html').exists()
+
+
+def test_repeated_failure_on_continuation_segment_preserves_original_turn_head(window, qapp, monkeypatch):
+    """续跑段本身再次失败且未完成新工具时：移除空失败续段，但仍挂回原始 turn_head 继续，不丢失首段已完成步骤。"""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.llm import ToolUseBlock
+    from codepulse.tool import Result
+
+    window._set_chat_mode(True)
+    window.conversation.add_user('任务')
+    window.conversation.add_assistant('先查目录。', tool_uses=[ToolUseBlock('t1', 'find', {'pattern': '*'})])
+    window.conversation.add_tool_result('t1', 'ok')
+    window.conversation.add_assistant('', turn_status='failed', turn_error='网络连接失败')
+
+    head = window._start_message('assistant')
+    head_act = head.add_activity(time.monotonic())
+    head_act.tool_event(ToolEvent('t1', 'find', {'pattern': '*'}, ToolPhase.START))
+    head_act.tool_event(ToolEvent('t1', 'find', {'pattern': '*'}, ToolPhase.END, Result('ok', False)))
+    # Also verify an interrupted/stopped pending tool is NOT counted as completed
+    head_act.tool_event(ToolEvent('t-stop', 'write', {'path': 'x.html'}, ToolPhase.REQUESTED))
+    head_act.finish(stopped=True, elapsed_seconds=10)
+    assert head_act._history_tool_names() == ['find']
+
+    cont = window._start_message('assistant', supersede=False, continuation=True, turn_head=head)
+    cont.add_activity(time.monotonic())
+    cont.show_failure({'code': 'NetworkError', 'message': '网络连接失败'})
+    qapp.processEvents()
+
+    launched_heads = []
+    monkeypatch.setattr(window, '_launch_turn', lambda *, resuming_head=None: launched_heads.append(resuming_head))
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+
+    assert head in window.transcript.messages
+    assert cont not in window.transcript.messages
+    assert launched_heads == [head]
+    assert window.transcript.current.turn_head is head
+
+

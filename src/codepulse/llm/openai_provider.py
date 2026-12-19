@@ -20,6 +20,7 @@ import re
 from typing import TYPE_CHECKING, Any, AsyncIterator
 from urllib.parse import urlsplit
 
+import httpx
 import openai as _openai
 from openai import AsyncOpenAI
 
@@ -75,6 +76,7 @@ class OpenAIProvider:
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._max_output_tokens = output_budget(cfg)
+        self._explicit_output_budget = cfg.max_output_tokens is not None
         # 选了档位（或参数里有 effort）就是在推理，跟“显式打开思考”同等对待：
         # 之前只看 thinking=True，gpt-5.1 这类默认不思考的型号选了档位反而不请求
         # 推理摘要，界面上的“思考过程”永远是空的。
@@ -318,3 +320,21 @@ class OpenAIProvider:
                     f"上游返回 {status}（端点：{self._endpoint_host}）：服务暂时不可用。"
                 ) from e
             raise LLMError(f"接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
+        except _openai.APIError as e:
+            if looks_like_prompt_too_long(e):
+                raise PromptTooLongError(f"请求超过上下文窗口（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
+            text_lower = str(e).lower()
+            if "rate_limit" in text_lower or "rate limit" in text_lower or "429" in text_lower:
+                raise RateLimitError(
+                    f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                    retry_after=parse_retry_after(e),
+                ) from e
+            if any(tok in text_lower for tok in ("overloaded", "server_error", "internal", "temporarily", "timeout", "502", "503", "504", "529")):
+                raise UpstreamError(
+                    f"流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+                ) from e
+            raise LLMError(f"接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
+        except httpx.HTTPError as e:
+            raise NetworkError(
+                f"流式传输中断（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e

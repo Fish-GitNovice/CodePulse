@@ -40,7 +40,7 @@ def remember(path: str | Path, project_root: str, name: str, fingerprint: str) -
     with file_lock(trust_path):
         trust = load(trust_path)
         trust.setdefault(project_root, {})[name] = fingerprint
-        atomic_write(trust_path, yaml.safe_dump(trust, allow_unicode=True, sort_keys=True))
+        atomic_write(trust_path, yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), mode=0o600)
 
 
 def forget(path: str | Path, project_root: str) -> None:
@@ -49,4 +49,4 @@ def forget(path: str | Path, project_root: str) -> None:
     with file_lock(trust_path):
         trust = load(trust_path)
         if trust.pop(project_root, None) is not None:
-            atomic_write(trust_path, yaml.safe_dump(trust, allow_unicode=True, sort_keys=True))
+            atomic_write(trust_path, yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), mode=0o600)

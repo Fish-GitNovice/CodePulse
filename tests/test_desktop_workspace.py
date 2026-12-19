@@ -2459,3 +2459,24 @@ def test_pty_worker_ensures_hidden_console_before_spawning(monkeypatch, tmp_path
     worker.run()
     assert order == ['ensure_hidden_console', 'PtyProcess.spawn']
 
+
+def test_workspace_terminal_has_no_screen_cycle_and_palette_sync_skips_idle_hidden(window, qapp, monkeypatch):
+    """TerminalScreen._write 不强引用 WorkspaceTerminal；未渲染的隐藏终端不参与调色板重绘。"""
+    import gc
+
+    workspace = window.file_workspace
+    terminal = workspace.terminal_page
+    # TerminalScreen._write must not hold a direct bound-method reference back to the QWidget.
+    assert getattr(terminal.screen._write, "__self__", None) is not terminal
+    assert terminal not in gc.get_referents(terminal.screen._write)
+
+    # Reset terminal to idle hidden state and confirm apply_palette skips _render().
+    terminal.reset(window.project)
+    terminal.hide()
+    calls = []
+    orig_render = terminal._render
+    monkeypatch.setattr(terminal, "_render", lambda: (calls.append("render"), orig_render()))
+    workspace.apply_palette()
+    assert calls == []
+
+

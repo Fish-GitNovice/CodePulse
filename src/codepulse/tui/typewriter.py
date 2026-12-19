@@ -7,6 +7,7 @@ import unicodedata
 
 from rich.text import Text
 
+from ..terminal_text import strip_terminal_escapes
 from .view import DIM, assistant_block, thinking_block
 
 
@@ -133,10 +134,10 @@ class TypingReply:
         from rich.table import Table
 
         if self._cached_body is None or self.visible < self._cached_text_vis:
-            self._cached_body = Text(self.text[:self.visible])
+            self._cached_body = Text(strip_terminal_escapes(self.text[:self.visible]))
             self._cached_text_vis = self.visible
         elif self.visible > self._cached_text_vis:
-            self._cached_body.append(self.text[self._cached_text_vis:self.visible])
+            self._cached_body.append(strip_terminal_escapes(self.text[self._cached_text_vis:self.visible]))
             self._cached_text_vis = self.visible
         body = self._cached_body.copy()
         body.append("▍" if self.cursor else " ", style=DIM)
@@ -189,7 +190,7 @@ class TypingText(TypingReply):
                     body_text = self._cached_body
                     if body_text.plain.endswith("\n"):
                         body_text = body_text[:-1]
-                    indented = delta.replace("\n", "\n  ")
+                    indented = strip_terminal_escapes(delta).replace("\n", "\n  ")
                     if indented.startswith("\n"):
                         body_text.append(indented + "\n", style=DIM)
                     else:

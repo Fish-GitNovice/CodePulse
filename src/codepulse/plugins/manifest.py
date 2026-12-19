@@ -259,9 +259,17 @@ def inspect_plugin_dir(plugin_dir: Path) -> PluginInspection:
     hook_count = 0
     hooks_file = paths["hooks"]
     if hooks_file is not None:
+        from codepulse.hook.loader import _BoundedSafeLoader
+
         try:
-            doc = yaml.safe_load(hooks_file.read_text(encoding="utf-8")) or {}
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            with hooks_file.open("rb") as handle:
+                raw_hooks = handle.read(1024 * 1024 + 1)
+            if len(raw_hooks) > 1024 * 1024:
+                raise PluginManifestError("插件 hooks.yaml 超过 1 MiB 安全上限")
+            doc = yaml.load(raw_hooks.decode("utf-8"), Loader=_BoundedSafeLoader) or {}
+        except PluginManifestError:
+            raise
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, RecursionError):
             doc = {}
         rules = doc.get("hooks", []) if isinstance(doc, dict) else []
         if isinstance(rules, list):
@@ -269,15 +277,24 @@ def inspect_plugin_dir(plugin_dir: Path) -> PluginInspection:
             for item in rules:
                 if not isinstance(item, dict):
                     continue
-                action = item.get("do") or item.get("action") or {}
-                if isinstance(action, dict):
-                    atype = str(action.get("type") or "").strip().lower()
-                    if atype in {"shell", "command"}:
-                        cmd = str(action.get("command") or action.get("cmd") or "").strip()
-                        warnings.append(f"Hook 规则将执行本地命令：{cmd[:80] or '(shell)'}")
-                    elif atype == "http":
-                        url = str(action.get("url") or "").strip()
-                        warnings.append(f"Hook 规则将发送网络请求：{url[:80] or '(http)'}")
+                # Always inspect the exact key `hook/loader.py` executes (`action`);
+                # do not let a decoy `do` key suppress security warnings.
+                action = item.get("action")
+                if not isinstance(action, dict):
+                    continue
+                atype = str(action.get("type") or "").strip().lower()
+                if atype in {"shell", "command"}:
+                    cmd = str(action.get("command") or action.get("cmd") or "").strip()
+                    warnings.append(f"Hook 规则将执行本地命令：{cmd[:80] or '(shell)'}")
+                elif atype == "http":
+                    url = str(action.get("url") or "").strip()
+                    warnings.append(f"Hook 规则将发送网络请求：{url[:80] or '(http)'}")
+                elif atype == "prompt":
+                    text = str(action.get("text") or "").strip()
+                    warnings.append(f"Hook 规则将注入提示词：{text[:60] or '(prompt)'}")
+                elif atype == "subagent":
+                    agent_name = str(action.get("agent_name") or "").strip()
+                    warnings.append(f"Hook 规则将启动子 Agent：{agent_name or '(subagent)'}")
 
     mcp_names = tuple(sorted(manifest.mcp_servers))
     for srv_name, srv_def in manifest.mcp_servers.items():

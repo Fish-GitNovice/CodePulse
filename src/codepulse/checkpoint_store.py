@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 
-from .mutations import atomic_write
+from .mutations import atomic_write, win_long_path
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _FILENAME = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -27,7 +27,7 @@ class MessageStore:
             return
         self._seeded = True
         try:
-            with os.scandir(self.directory) as entries:
+            with os.scandir(win_long_path(self.directory)) as entries:
                 for entry in entries:
                     name = entry.name
                     if name.endswith(".json"):
@@ -54,7 +54,7 @@ class MessageStore:
         key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         if key not in self.known:
             path = self._path(key)
-            if not path.exists():
+            if not win_long_path(path).exists():
                 atomic_write(path, raw)
             self.known.add(key)
         return key
@@ -76,7 +76,7 @@ class MessageStore:
         return parent
 
     def _read(self, key):
-        raw = self._path(key).read_text(encoding="utf-8")
+        raw = win_long_path(self._path(key)).read_text(encoding="utf-8")
         if hashlib.sha256(raw.encode("utf-8")).hexdigest() != key:
             raise ValueError("检查点消息内容校验失败")
         return json.loads(raw)
@@ -125,11 +125,18 @@ class MessageStore:
                     break
                 keep.update((tail, message_key))
                 tail = parent_key
-        if self.directory.exists():
-            for path in self.directory.glob("*.json"):
-                if _FILENAME.fullmatch(path.stem) and base64.urlsafe_b64decode(path.stem + "=").hex() not in keep:
+        io_dir = win_long_path(self.directory)
+        if io_dir.exists():
+            try:
+                with os.scandir(io_dir) as entries:
+                    names = [entry.name for entry in entries if entry.name.endswith(".json")]
+            except OSError:
+                names = []
+            for name in names:
+                stem = name[:-5]
+                if _FILENAME.fullmatch(stem) and base64.urlsafe_b64decode(stem + "=").hex() not in keep:
                     try:
-                        path.unlink(missing_ok=True)
+                        win_long_path(self.directory / name).unlink(missing_ok=True)
                     except OSError:
                         pass
         self.known.intersection_update(keep)

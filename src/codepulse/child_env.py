@@ -186,19 +186,23 @@ def referenced_env_names(*config_paths: str | Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def _trusted_project_env_names(config_path: Path) -> set[str]:
+def _trusted_project_env_names(config_path: Path, project_root: Path | None = None) -> set[str]:
     """Extract ``${VAR}`` only from trusted routing sections of a project config."""
     import yaml
     from . import config_trust
 
+    root = (project_root if project_root is not None else config_path.parent.parent).resolve()
     try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        resolved = config_path.resolve()
+        if not resolved.is_relative_to(root):
+            return set()
+        data = yaml.safe_load(resolved.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError):
         return set()
     if not isinstance(data, dict):
         return set()
     trust = config_trust.load_trust()
-    approved = config_trust.trusted_sections(trust, config_path.parent.parent, data)
+    approved = config_trust.trusted_sections(trust, root, data)
     if not approved:
         return set()
     names: set[str] = set()
@@ -230,17 +234,25 @@ def task_environment(config_paths: tuple[str | Path, ...] = (),
     for raw in config_paths:
         if not raw:
             continue
+        raw_path = Path(raw)
         try:
-            resolved = Path(raw).resolve(strict=False)
+            resolved = raw_path.resolve(strict=False)
         except (OSError, ValueError, RuntimeError):
             continue
-        is_project_cfg = (
-            resolved.name == "config.yaml"
-            and resolved.parent.name == ".codepulse"
+        raw_is_project_cfg = (
+            raw_path.name.lower() == "config.yaml"
+            and raw_path.parent.name.lower() == ".codepulse"
             and os.path.normcase(str(resolved)) != user_resolved
         )
-        if is_project_cfg:
-            wanted.update(_trusted_project_env_names(resolved))
+        resolved_is_project_cfg = (
+            resolved.name.lower() == "config.yaml"
+            and resolved.parent.name.lower() == ".codepulse"
+            and os.path.normcase(str(resolved)) != user_resolved
+        )
+        if raw_is_project_cfg:
+            wanted.update(_trusted_project_env_names(raw_path, project_root=raw_path.parent.parent))
+        elif resolved_is_project_cfg:
+            wanted.update(_trusted_project_env_names(resolved, project_root=resolved.parent.parent))
         else:
             other_paths.append(raw)
 

@@ -704,33 +704,35 @@ def test_settings_page_has_no_back_to_chat_button(window):
 
 
 def test_settings_button_sits_at_the_bottom_footer(window):
-    """侧栏底部的设置入口住在悬浮底栏里：栏钉在侧栏底缘，上下留白对称。"""
+    """侧栏底部悬浮栏左侧是账号胶囊（头像 + 用户名/未登录），最右侧是设置齿轮。"""
     settings_button = window.sidebar_navigation.settings_destination
+    account_chip = window.sidebar_navigation.account_chip
     sidebar = window.navigation_sidebar
     footer = sidebar.account_footer
     assert footer is not None and footer.parent() is sidebar
-    assert not hasattr(window.sidebar_navigation, "account_chip")
+    assert account_chip is not None
     # 悬浮栏不进侧栏布局：布局里没有它，列表视口才能一直伸到底缘。
     layout = sidebar.layout()
     layout_widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
     assert footer not in [widget for widget in layout_widgets if widget is not None]
     assert settings_button.parentWidget().parentWidget() is footer
+    assert account_chip.parentWidget() is settings_button.parentWidget()
     chip_row = settings_button.parentWidget()
     chip_margins = chip_row.layout().contentsMargins()
     assert chip_margins.top() == chip_margins.bottom()
     assert chip_margins.left() == 8 and chip_margins.right() == 8
-    assert settings_button.mapTo(sidebar, QPoint()).x() == 8
+    assert account_chip.mapTo(sidebar, QPoint()).x() == 8
     assert settings_button.x() + settings_button.width() == chip_row.width() - 8
-    assert settings_button.width() == chip_row.width() - 16
+    assert account_chip.x() + account_chip.width() < settings_button.x()
     # 栏的下缘钉在侧栏底缘；整栏一块平色。
     assert footer.mapTo(sidebar, footer.rect().bottomLeft()).y() == sidebar.height() - 1
     footer_margins = footer.layout().contentsMargins()
     assert footer_margins.top() == 0 and footer_margins.bottom() == 0
     btn_top = settings_button.mapTo(sidebar, QPoint()).y()
     assert btn_top == footer.mapTo(sidebar, QPoint()).y() + chip_margins.top()
-    # 底部「设置」按钮与顶部导航项（「定时任务」「插件」）保持同一行高，不显得厚重。
-    assert settings_button.height() == window.schedules_button.height()
-    assert settings_button.height() == window.plugins_button.height()
+    # 底部账号胶囊与齿轮按钮都与顶部「新任务」行高保持一致。
+    assert account_chip.height() == window.new_button.height()
+    assert settings_button.height() == window.new_button.height()
 
 
 def test_sidebar_account_footer_floats_without_divider(window):

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
+import weakref
 
 import pyte
 from PySide6.QtCore import QEvent, QObject, QRectF, QTimer, Qt, QUrl, Signal
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
     QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
@@ -426,7 +428,8 @@ class PtyWorker(QObject):
             finally:
                 self.cleanup_done.set()
                 try:
-                    self.deleteLater()
+                    if isValid(self):
+                        self.deleteLater()
                 except RuntimeError:
                     pass  # QApplication may already have torn down QObjects.
 
@@ -649,11 +652,12 @@ class WorkspaceTerminal(QWidget):
         self._rendered_lines = []
         self._rendered_dark = None
         self._rendered_first = 0
+        self._history_row_cache = {}
         self._screen_row_cache = {}
         self._last_render_sig = None
         self._last_cursor_row = -1
         self._last_cursor_sig = None
-        self.screen = TerminalScreen(80, 24, self.write)
+        self.screen = self._create_screen()
         self.stream = pyte.Stream(self.screen)
         layout = QVBoxLayout(self)
         # 左右分别对齐工作台顶栏首个页签底色左缘（6px）与最右收起按钮圆形底色右缘（3px）。
@@ -730,6 +734,19 @@ class WorkspaceTerminal(QWidget):
             self._cwd_label.setText(formatted)
             self._cwd_label.setToolTip(str(self.cwd))
 
+    def _create_screen(self):
+        # Use a weakref write proxy so TerminalScreen never forms a strong
+        # reference cycle back to this QWidget (which would defer QWidget
+        # teardown into arbitrary cyclic-GC passes).
+        terminal_ref = weakref.ref(self)
+
+        def _write_proxy(data):
+            terminal = terminal_ref()
+            if terminal is not None and isValid(terminal):
+                terminal.write(data)
+
+        return TerminalScreen(80, 24, _write_proxy)
+
     def reset(self, root):
         self.shutdown()
         self._start_failed = False
@@ -738,7 +755,15 @@ class WorkspaceTerminal(QWidget):
         self._status_dot.set_alive(False)
         self._pending.clear()
         self._metadata = ''
-        self.screen = TerminalScreen(80, 24, self.write)
+        self._rendered_lines = []
+        self._rendered_dark = None
+        self._rendered_first = 0
+        self._history_row_cache = {}
+        self._screen_row_cache = {}
+        self._last_render_sig = None
+        self._last_cursor_row = -1
+        self._last_cursor_sig = None
+        self.screen = self._create_screen()
         self.stream = pyte.Stream(self.screen)
         self.output.clear()
         self.output.setExtraSelections([])
@@ -757,9 +782,26 @@ class WorkspaceTerminal(QWidget):
             self._shell_badge.setText(_shell_label(command[0]))
         worker = PtyWorker(command, self.cwd, (self.screen.lines, self.screen.columns), self)
         self.worker = worker
-        worker.data.connect(lambda data: self._receive(data) if worker is self.worker else None)
-        worker.ready.connect(lambda process: self._ready(worker, process))
-        worker.finished.connect(lambda error: self._finished(worker, error))
+        terminal_ref = weakref.ref(self)
+
+        def _on_data(data):
+            term = terminal_ref()
+            if term is not None and isValid(term) and worker is term.worker:
+                term._receive(data)
+
+        def _on_ready(process):
+            term = terminal_ref()
+            if term is not None and isValid(term):
+                term._ready(worker, process)
+
+        def _on_finished(error):
+            term = terminal_ref()
+            if term is not None and isValid(term):
+                term._finished(worker, error)
+
+        worker.data.connect(_on_data)
+        worker.ready.connect(_on_ready)
+        worker.finished.connect(_on_finished)
         worker.start()
 
     def _ready(self, worker, process):
@@ -818,6 +860,8 @@ class WorkspaceTerminal(QWidget):
             self.render_timer.start()
 
     def _flush(self):
+        if not isValid(self) or not isValid(self.output):
+            return
         if self._pending:
             data = ''.join(self._pending)
             self._pending.clear()
@@ -840,20 +884,25 @@ class WorkspaceTerminal(QWidget):
         self._render()
 
     def _render(self):
+        if not isValid(self) or not isValid(self.output):
+            return
         is_dark = theme.is_dark()
-        cursor = self.screen.cursor
-        history_top = list(self.screen.history.top)
+        screen = self.screen
+        cursor = screen.cursor
+        history_top = list(screen.history.top)
         history_len = len(history_top)
         hist_tail_id = id(history_top[-1]) if history_top else None
-        dirty_rows = set(self.screen.dirty)
+        dirty_rows = set(screen.dirty)
+        lines = screen.lines
+        columns = screen.columns
         render_sig = (
             history_len,
             hist_tail_id,
             cursor.x,
             cursor.y,
             is_dark,
-            self.screen.lines,
-            self.screen.columns,
+            lines,
+            columns,
             self.process is not None,
             cursor.hidden,
         )
@@ -867,7 +916,8 @@ class WorkspaceTerminal(QWidget):
         at_bottom, value = scroll.value() >= scroll.maximum() - 2, scroll.value()
         old_cursor = self.output.textCursor()
         selection = (old_cursor.anchor(), old_cursor.position()) if old_cursor.hasSelection() else None
-        rows = history_top + [self.screen.buffer[y] for y in range(self.screen.lines)]
+        buffer = screen.buffer
+        rows = history_top + [buffer[y] for y in range(lines)]
         cursor_row = history_len + cursor.y
         old_cache = getattr(self, '_history_row_cache', {})
         old_screen_cache = getattr(self, '_screen_row_cache', {})
@@ -1066,6 +1116,8 @@ class WorkspaceTerminal(QWidget):
         return fmt
 
     def _paint_cursor(self, first=0):
+        if not isValid(self) or not isValid(self.output):
+            return
         cursor_sig = (
             first,
             self.screen.cursor.y,

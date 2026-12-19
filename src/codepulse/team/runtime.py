@@ -61,8 +61,16 @@ class TeamRuntime:
         self.tasks = agent_tool.task_manager
         self.watchers: set[asyncio.Task] = set()
         self.writers: dict[str, sessions.Writer] = {}
+        self._member_locks: dict[str, asyncio.Lock] = {}
         self.closing = False
         manager.runtime = self
+
+    def _member_lock(self, agent_id: str) -> asyncio.Lock:
+        lock = self._member_locks.get(agent_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._member_locks[agent_id] = lock
+        return lock
 
     def _make_agent(self, team: Team, member: Member):
         host = self.agent_tool.host()
@@ -308,6 +316,10 @@ class TeamRuntime:
             await self.stop_member(team, member)
             team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
             return
+        async with self._member_lock(member.agent_id):
+            await self._wake_locked(team, member, message_type, payload)
+
+    async def _wake_locked(self, team, member, message_type, payload):
         if member.backend_type != "in-process":
             from .pane import spawn_pane, wake_pane
             if message_type == "plan_approval_response":
@@ -375,24 +387,25 @@ class TeamRuntime:
         self._watch(team, member)
 
     async def stop_member(self, team, member):
-        member.status = "stopped"
-        if member.backend_type == "in-process":
-            await self.tasks.stop(member.task_id)
-            bt = self.tasks.get(member.task_id)
-            if bt and bt.handle:
-                await asyncio.gather(bt.handle, return_exceptions=True)
-            if bt is not None and getattr(bt.sub_agent, "_owns_provider", False):
-                from ..runtime_services import close_provider
-                await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
-        else:
-            from .pane import kill_pane
-            await kill_pane(member)
-            from dataclasses import asdict
-            atomic_json(team.directory / "progress" / f"{member.agent_id}.json", asdict(member))
-        writer = self.writers.pop(member.agent_id, None)
-        if writer:
-            writer.close()
-        team.save()
+        async with self._member_lock(member.agent_id):
+            member.status = "stopped"
+            if member.backend_type == "in-process":
+                await self.tasks.stop(member.task_id)
+                bt = self.tasks.get(member.task_id)
+                if bt and bt.handle:
+                    await asyncio.gather(bt.handle, return_exceptions=True)
+                if bt is not None and getattr(bt.sub_agent, "_owns_provider", False):
+                    from ..runtime_services import close_provider
+                    await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
+            else:
+                from .pane import kill_pane
+                await kill_pane(member)
+                from dataclasses import asdict
+                atomic_json(team.directory / "progress" / f"{member.agent_id}.json", asdict(member))
+            writer = self.writers.pop(member.agent_id, None)
+            if writer:
+                writer.close()
+            team.save()
 
     async def stop_team(self, team):
         with self.manager._lock:

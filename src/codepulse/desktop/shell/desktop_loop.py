@@ -809,6 +809,10 @@ class TurnRunner:
                 from codepulse.model_scope import execution_source
                 self.agent.model_source = execution_source(self)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
+                retry_note = str(getattr(self, '_retry_continuation_note', '') or '')
+                if retry_note:
+                    self.agent._initial_continuation_note = retry_note
+                    self._retry_continuation_note = ''
                 if memory_manager is not None and opts.auto_memory_enabled:
                     from codepulse.memory.automatic import AutomaticMemory
                     services = getattr(self, '_automatic_memory_services', None)

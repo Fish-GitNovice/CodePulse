@@ -153,3 +153,59 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
         splash.close()
         if hasattr(splash, 'window'):
             splash.window.close()
+
+
+def test_tool_record_caches_arguments_run_json_and_throttles_card_rebuild(app, monkeypatch):
+    import json as _json
+    from codepulse.agent.contracts import ToolEvent, ToolPhase
+    from codepulse.desktop.chat import desktop_activity_records as dar
+    from codepulse.tool import Result
+
+    # 1. _format_arguments caches serialization when arguments object is unchanged.
+    args = {'path': 'a.txt', 'content': 'x' * 500}
+    record = ToolRecord(ToolEvent('t1', 'write', args, ToolPhase.START), None)
+    dumps_calls = []
+    orig_dumps = dar.json.dumps
+    monkeypatch.setattr(dar.json, 'dumps', lambda *a, **kw: (dumps_calls.append(1), orig_dumps(*a, **kw))[1])
+    assert record._format_arguments() == record._format_arguments()
+    assert len(dumps_calls) == 0
+    record.update_event(ToolEvent('t1', 'write', {'path': 'b.txt', 'content': 'y'}, ToolPhase.START))
+    assert '"b.txt"' in record._format_arguments()
+    assert len(dumps_calls) == 1
+
+    # 2. Expanded running ToolRecord skips redundant rebuilds and throttles streaming rebuilds.
+    run_record = ToolRecord(ToolEvent('r1', 'run', {'command': 'echo hi'}, ToolPhase.START), None)
+    builds = []
+    orig_build = run_record._build_card
+    monkeypatch.setattr(run_record, '_build_card', lambda output: (builds.append(output), orig_build(output))[1])
+    run_record.toggle.setChecked(True)
+    assert len(builds) == 1
+
+    # Unchanged heartbeats / identical content must not rebuild the card.
+    run_record.update_event(ToolEvent('r1', 'run', {'command': 'echo hi'}, ToolPhase.START))
+    assert len(builds) == 1
+
+    # Rapid streaming output updates while running are throttled within 350ms.
+    for i in range(5):
+        out = f'line {i}\n'
+        run_record.output = out
+        run_record._set_content(run_record._format_arguments(), out)
+    assert len(builds) == 1
+
+    # Completing the tool flushes immediately.
+    run_record.update_event(ToolEvent('r1', 'run', {'command': 'echo hi'}, ToolPhase.END, Result('done', False)))
+    assert len(builds) == 2
+
+    # 3. run tool skips json.loads on plain text streaming output and caches repeated JSON strings.
+    loads_calls = []
+    orig_loads = dar.json.loads
+    monkeypatch.setattr(dar.json, 'loads', lambda *a, **kw: (loads_calls.append(1), orig_loads(*a, **kw))[1])
+    run_record.output = 'plain streaming output'
+    run_record._set_content('$ echo hi', 'plain streaming output')
+    assert len(loads_calls) == 0
+
+    payload = _json.dumps({'stdout': 'ok', 'exit_code': 0})
+    run_record.output = payload
+    run_record._set_content('$ echo hi', payload)
+    run_record._set_content('$ echo hi', payload)
+    assert len(loads_calls) == 1

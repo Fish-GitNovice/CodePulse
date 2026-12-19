@@ -436,3 +436,23 @@ def test_package_main_import_does_not_launch_cli(monkeypatch):
     )
     assert res.returncode == 0
     assert "CodePulse" in res.stdout
+
+
+def test_headless_unknown_tool_limit_reports_blocked(tmp_path, monkeypatch):
+    _write_config(tmp_path)
+    monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "home"))
+    calls = [
+        [ToolCallComplete(f"u{i}", "nonexistent_tool", {}), StreamEnd("tool_calls", 5, 2)]
+        for i in range(4)
+    ]
+    fake = _FakeProvider("fake-model-a", calls)
+    opts = headless.parse_args(["--cwd", str(tmp_path), "--no-mcp", "--no-session", "test unknown"])
+    res = asyncio.run(
+        headless.run_headless_async(
+            opts,
+            provider_factory=lambda cfg: fake,
+            summary_factory=lambda cfg: None,
+        )
+    )
+    assert res.status == "blocked"
+    assert res.exit_code == 1

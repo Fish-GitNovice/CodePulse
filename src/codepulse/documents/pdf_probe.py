@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import copy
 import json
 import os
 from pathlib import Path
@@ -29,15 +30,22 @@ PDF_PROBE_SECONDS = 20
 # + 页树解析，约 0.5–2 s），而 read 分页读同一份 PDF 时每一页都会重跑一遍。
 # 指纹是 (normcase 路径, mtime_ns, size)——文件被替换即失效；只缓存成功结果，
 # 失败（损坏/加密）的处置要求调用方每次重新面对。
-_PROBE_CACHE: OrderedDict[tuple[str, int, int, bool], dict] = OrderedDict()
+_PROBE_CACHE: OrderedDict[tuple[str, int, int, bool, int, int], dict] = OrderedDict()
 _PROBE_CACHE_LOCK = Lock()
 _PROBE_CACHE_LIMIT = 16
 
 
-def _probe_key(path, *, extract_text: bool = False):
+def _probe_key(path, *, extract_text: bool = False, max_pages: int = 500, text_limit: int = 96_000):
     target = Path(path)
     stat = target.stat()
-    return (os.path.normcase(str(target)), stat.st_mtime_ns, stat.st_size, bool(extract_text))
+    return (
+        os.path.normcase(str(target)),
+        stat.st_mtime_ns,
+        stat.st_size,
+        bool(extract_text),
+        int(max_pages) if extract_text else 0,
+        int(text_limit) if extract_text else 0,
+    )
 
 
 def _python_executable() -> Path:
@@ -63,7 +71,7 @@ def probe_pdf(
     """
     options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
     try:
-        key = _probe_key(path, extract_text=extract_text)
+        key = _probe_key(path, extract_text=extract_text, max_pages=max_pages, text_limit=text_limit)
     except OSError:
         key = None
     if key is not None:
@@ -71,7 +79,7 @@ def probe_pdf(
             cached = _PROBE_CACHE.get(key)
             if cached is not None:
                 _PROBE_CACHE.move_to_end(key)
-                return dict(cached)
+                return copy.deepcopy(cached)
     req: dict = {'path': str(path)}
     if extract_text:
         req.update(extract_text=True, max_pages=int(max_pages), text_limit=int(text_limit))

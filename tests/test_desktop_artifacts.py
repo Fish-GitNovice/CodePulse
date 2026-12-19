@@ -4,8 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
@@ -367,7 +366,7 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
     assert panel.cards[0].size_text == '2.0 KB'
     assert panel.paths == paths
     assert len(panel.cards) == 4
-    assert panel.all_button.text() == '全部 5 项  ›'
+    assert panel.all_button.text() == '查看所有产物 (5)  ›'
     assert workspace.isHidden()
     # 产物排在回复正文之后、页脚之前（用户要求：放在对话的最后）。
     assert row.column_layout.indexOf(row.body) < row.column_layout.indexOf(panel)
@@ -541,45 +540,18 @@ def test_staged_history_uses_its_target_project_and_live_rows_follow_current_pro
 
 
 def test_artifact_cards_reflow_without_losing_paths(qapp, tmp_path):
-    """宽屏下固定宽度居中并以双列小卡展示，图文等高同宽，窄屏自动回落单列且不丢路径。"""
-    from codepulse.desktop.theme.desktop_typography import ui_px
-
     panel = ArtifactPanel()
     panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     try:
-        for index in range(2):
-            img = tmp_path / f'photo-{index}.png'
-            picture(img)
-            panel.add_path(img, summary=f'示例图片 {index}')
-        for index in range(2):
-            doc = tmp_path / f'file-{index}.md'
-            doc.write_text(f'# File {index}', encoding='utf-8')
-            panel.add_path(doc, summary=f'示例文档 {index}')
-        panel.set_context(topic='双列卡片布局测试', duration='23m 39s', steps='18 步', space='spaces/kk')
-        panel.resize(680, 500)
+        for index in range(4):
+            panel.add_path(tmp_path / f'file-{index}.md')
+        panel.resize(620, 400)
         panel.show()
         qapp.processEvents()
         assert panel.columns == 2
-        assert len(panel.image_cards) == 2
-        assert len(panel.file_cards) == 2
-        # 图文子卡片完全等高同宽（36px 极简无框行）
-        assert panel.image_cards[0].height() == panel.file_cards[0].height() == ui_px(ArtifactCard.ROW_HEIGHT)
-        assert abs(panel.image_cards[0].width() - panel.file_cards[0].width()) <= 1
-        assert panel.image_cards[0].width() < panel.surface.width()
-        # 宽屏下固定 488×158 居中，不铺满整行
-        assert panel.surface.width() == ui_px(ArtifactPanel.PANEL_WIDTH)
-        assert panel.surface.height() == ui_px(ArtifactPanel.PANEL_HEIGHT)
-        assert abs(panel.surface.x() - (panel.width() - panel.surface.width()) // 2) <= 1
-        assert panel.header._title_text == '双列卡片布局测试'
-        assert panel.header._duration_text == '23m 39s'
-        assert panel.header._steps_text == '18 步'
-        assert panel.header.space_button.text() == 'spaces/kk'
-        assert '4 项' in panel.header._collapsed_pill_text
-
-        panel.resize(330, 500)
+        panel.resize(330, 400)
         qapp.processEvents()
         assert panel.columns == 1
-        assert panel.surface.width() == 330
         assert len(panel.paths) == len(panel.cards) == 4
         assert panel.all_button.isHidden()
     finally:
@@ -588,54 +560,34 @@ def test_artifact_cards_reflow_without_losing_paths(qapp, tmp_path):
 
 
 def test_artifact_cards_fill_width_until_a_third_file_arrives(qapp, tmp_path):
-    """面板宽度固定一致，1~4 个文件均采用收缩留白的双列小卡，折叠与重置后布局保持一致。"""
-    from codepulse.desktop.theme.desktop_typography import ui_px
-
     panel = ArtifactPanel()
     panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
-    panel.resize(680, 420)
+    panel.resize(680, 400)
     panel.show()
     try:
         for index in range(4):
-            f = tmp_path / f'file-{index}.md'
-            f.write_text('hello', encoding='utf-8')
-            panel.add_path(f)
+            panel.add_path(tmp_path / f'file-{index}.md')
             qapp.processEvents()
             cards = panel.cards
-            # 无论 1 项还是多项，面板宽度始终固定一致；仅 1 项时整行横跨托盘不留半边空洞
-            assert panel.columns == 2
-            assert panel.surface.width() == ui_px(ArtifactPanel.PANEL_WIDTH)
             if len(cards) == 1:
-                assert cards[0].width() > panel.surface.width() // 2
+                assert cards[0].width() == panel.width()
+                assert cards[0].x() == 0
             else:
-                assert cards[0].width() < panel.surface.width() // 2
-            if len(cards) >= 2:
                 assert cards[0].y() == cards[1].y()
                 assert cards[1].x() > cards[0].geometry().right()
                 assert abs(cards[0].width() - cards[1].width()) <= 1
                 if len(cards) >= 3:
                     assert cards[2].y() > cards[0].geometry().bottom()
 
-        panel.set_expanded(False)
+        panel.resize(330, 400)
         qapp.processEvents()
-        assert not panel.is_expanded()
-        assert panel.body.isHidden()
-        assert panel.surface.height() == ui_px(ArtifactPanel.COLLAPSED_HEIGHT)
-        panel.set_expanded(True)
-        qapp.processEvents()
-        assert panel.is_expanded()
-        assert panel.body.isVisible()
-        assert panel.surface.height() == ui_px(ArtifactPanel.PANEL_HEIGHT)
-
+        assert all(card.width() == panel.width() for card in panel.cards)
         panel.reset()
         panel.resize(680, 200)
-        single = tmp_path / 'single-again.md'
-        single.write_text('again', encoding='utf-8')
-        panel.add_path(single)
+        panel.add_path(tmp_path / 'single-again.md')
         qapp.processEvents()
         assert len(panel.cards) == 1
-        assert panel.columns == 2
-        assert panel.surface.width() == ui_px(ArtifactPanel.PANEL_WIDTH)
+        assert panel.cards[0].width() == panel.width()
     finally:
         panel.close()
         panel.deleteLater()
@@ -992,11 +944,10 @@ def test_artifact_card_and_more_button_render_crisp_single_pixel_hairline(qapp, 
         host.deleteLater()
 
 
-def test_deliver_summary_and_image_gallery_flow_live_and_restored(window, qapp):
-    """deliver 的 summary 与生图的 prompt 简介应进入面板，图片生成异步缩略图并支持会话全部入口。"""
+def test_deliver_summary_and_history_records_flow(window, qapp):
+    """deliver 的 summary 与生图的 prompt 简介应保留在产物卡片和历史记录中。"""
     import asyncio
     from codepulse.artifacts import history_artifact_records
-    from codepulse.desktop.workspace.desktop_artifacts import ArtifactImageCard
     from codepulse.tool import new_default_registry
 
     html_path = window.project / 'landing.html'
@@ -1015,13 +966,9 @@ def test_deliver_summary_and_image_gallery_flow_live_and_restored(window, qapp):
                   ToolPhase.END, Result(img_payload)),
         immediate=True,
     )
-    assert len(row1.artifacts.image_cards) == 1
-    img_card = row1.artifacts.image_cards[0]
-    assert isinstance(img_card, ArtifactImageCard)
-    assert img_card.summary == '霓虹赛博城市夜景横幅'
-    wait_until(lambda: img_card._pixmap is not None and not img_card._pixmap.isNull())
+    assert len(row1.artifacts.cards) == 1
+    assert row1.artifacts.cards[0].summary == '霓虹赛博城市夜景横幅'
 
-    # Simulate conversation history having both turns so session_all_button activates on turn 2
     window.conversation.history = [
         Message('user', '先画张图'),
         Message('assistant', '', tool_uses=[
@@ -1045,74 +992,10 @@ def test_deliver_summary_and_image_gallery_flow_live_and_restored(window, qapp):
     assert row2.artifacts is None
     row2.set_generating(False)
     assert row2.artifacts is not None
-    assert len(row2.artifacts.file_cards) == 1
-    assert row2.artifacts.file_cards[0].summary == '完整可交互的产品落地页入口'
-    assert not row2.artifacts.session_all_button.isHidden()
-    assert '会话全部 (2)' in row2.artifacts.session_all_button.text()
-
-    row2.artifacts.session_all_button.click()
-    assert window.file_workspace.pages.currentWidget() is window.file_workspace.home
-    assert window.file_workspace.home.artifact_paths == [img_path, html_path]
+    assert len(row2.artifacts.cards) == 1
+    assert row2.artifacts.cards[0].summary == '完整可交互的产品落地页入口'
 
     records = history_artifact_records(window.conversation.history, window.project)
     assert [r.summary for r in records] == ['霓虹赛博城市夜景横幅', '完整可交互的产品落地页入口']
-
-
-def test_artifact_panel_quick_copy_and_header_folder_action(qapp, tmp_path, monkeypatch):
-    """图文小卡等高对齐，支持快捷复制路径（带对勾反馈）、点击工作区路径复制与头部一键打开所在目录。"""
-    img = tmp_path / 'preview.png'
-    picture(img)
-    doc = tmp_path / 'index.html'
-    doc.write_text('<html></html>', encoding='utf-8')
-    opened = []
-    monkeypatch.setattr(desktop_artifacts.QDesktopServices, 'openUrl', lambda url: opened.append(url) or True)
-
-    panel = ArtifactPanel()
-    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
-    panel.resize(620, 400)
-    panel.set_context(topic='封面与落地页交付', duration='5m 10s', steps='8 步', space='spaces/demo')
-    panel.add_path(img, summary='封面预览图', root=tmp_path)
-    panel.add_path(doc, summary='交互式网页入口', root=tmp_path)
-    panel.show()
-    qapp.processEvents()
-    try:
-        img_card = panel.image_cards[0]
-        file_card = panel.file_cards[0]
-        assert img_card.isVisible() and file_card.isVisible()
-        assert img_card.height() == file_card.height()
-        assert panel.columns == 2
-        assert panel.header._title_text == '封面与落地页交付'
-        assert panel.header.space_button.isVisible()
-
-        panel.header.space_button.click()
-        assert QApplication.clipboard().text() == str(tmp_path.resolve())
-        assert panel.header.space_button._copied is True
-
-        assert file_card.copy_button is not None
-        file_card.copy_button.click()
-        assert QApplication.clipboard().text() == str(doc)
-        assert file_card.copy_button._checked_flash is True
-
-        panel.folder_button.click()
-        assert len(opened) == 1
-        assert Path(opened[0].toLocalFile()) == tmp_path.resolve()
-
-        # Pointer move inside a child card propagates through eventFilter into surface sheen state
-        local_center = QPointF(file_card.rect().center())
-        hover_ev = QMouseEvent(
-            QEvent.Type.MouseMove, local_center, file_card.mapToGlobal(local_center.toPoint()),
-            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
-        )
-        QApplication.sendEvent(file_card, hover_ev)
-        for _ in range(10):
-            panel.surface._step_sheen()
-        expected_pos = QPointF(file_card.mapTo(panel.surface, local_center.toPoint()))
-        assert panel.surface._hovered is True
-        assert abs(panel.surface._pointer_pos.x() - expected_pos.x()) <= 1.0
-        assert abs(panel.surface._pointer_pos.y() - expected_pos.y()) <= 1.0
-        assert panel.surface._sheen_opacity > 0.8
-    finally:
-        panel.close()
-        panel.deleteLater()
 
 

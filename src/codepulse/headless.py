@@ -201,6 +201,11 @@ def _load_image_blocks(image_paths: Sequence[str], cwd: Path) -> list[ImageBlock
         resolved = candidate.resolve() if candidate.is_absolute() else (cwd / candidate).resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"图片文件不存在：{resolved}")
+        size = resolved.stat().st_size
+        if size <= 0:
+            raise ValueError(f"图片文件为空：{resolved}")
+        if size > MAX_IMAGE_BYTES:
+            raise ValueError(f"图片文件过大（{size} bytes > {MAX_IMAGE_BYTES} bytes）：{resolved}")
         data = resolved.read_bytes()
         if not data:
             raise ValueError(f"图片文件为空：{resolved}")
@@ -500,7 +505,7 @@ async def run_headless_async(
             status, exit_code = "timeout", 124
         elif error or outcome in {
             "error", "failed", "max_iterations", "turn_deadline", "no_progress", "cancelled", "interrupted",
-        } or stop_reason in {"max_iterations", "turn_deadline", "no_progress", "cancelled", "unknown_tools", "error"}:
+        } or stop_reason in {"max_iterations", "turn_deadline", "no_progress", "cancelled", "unknown_tool_limit", "error"}:
             status, exit_code = ("blocked", 1) if outcome == "blocked" else ("failed", 1)
         elif outcome in {"blocked", "needs_input"} or (blocked_tools and not answer):
             status, exit_code = "blocked", 1

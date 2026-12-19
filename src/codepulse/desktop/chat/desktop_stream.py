@@ -711,9 +711,8 @@ class StreamRenderer(QObject):
         self._hydrate_timer.stop()
         self._hydrate_state = None
         self._hydrating = False
-        self._pending_events = []
-        self._pending_ids = set()
-        self._hydrating = False
+        self._pending_events.clear()
+        self._pending_ids.clear()
         self.timer.stop()
         self.adapter = StreamAdapter()
         self.state = initialState
@@ -727,8 +726,6 @@ class StreamRenderer(QObject):
         self.finish_timer.stop()
         self.animated = self.finishing = self.settling = False
         self.replaying_history = self.defer_history_details = False
-        self._pending_events.clear()
-        self._pending_ids.clear()
         if self.row.activity is not None:
             self.row.activity._deferred_stream = None
 
@@ -785,9 +782,9 @@ class StreamRenderer(QObject):
             # cannot re-enter hydration; keep its metadata pointer until completion.
             self.defer_history_details = False
             self._hydrate_state = (
-                activity._outcome,
-                activity.elapsed,
-                getattr(activity, '_paused_for_input', False),
+                activity._outcome if activity is not None else '',
+                activity.elapsed if activity is not None else 0.0,
+                getattr(activity, '_paused_for_input', False) if activity is not None else False,
                 self.state.error,
                 row._full_body_text,
             )
@@ -809,7 +806,8 @@ class StreamRenderer(QObject):
             self._finish_history_hydration(self._hydrate_state)
         except Exception:
             self._hydrate_state = None
-            activity._deferred_stream = None
+            if row.activity is not None:
+                row.activity._deferred_stream = None
             raise
         finally:
             self._hydrating = False
@@ -988,9 +986,21 @@ class StreamRenderer(QObject):
         phase = {'pending': ToolPhase.REQUESTED, 'in_progress': ToolPhase.START,
                  'completed': ToolPhase.END, 'failed': ToolPhase.END}.get(block.status, ToolPhase.START)
         content = block.buf+'\n'.join(path+'\n'+diff for path, diff in block.diff)
-        result = (native.result if native and native.result is not None else
-                  Result(content, block.status == 'failed')) if block.done else None
-        status = native.execution_status if native else ''
+        if native and native.result is not None:
+            result = native.result
+        elif block.done:
+            # Never fabricate a successful tool receipt when a turn ended while the tool was
+            # still pending/in_progress (e.g., stream truncated mid-argument before execution).
+            is_error = block.status != 'completed'
+            fallback_text = content or ('本轮结束，未收到执行结果' if is_error else '')
+            result = Result(fallback_text, is_error, 'not_applied' if is_error else 'ok')
+            if is_error:
+                phase = ToolPhase.END
+        else:
+            result = None
+        status = native.execution_status if native else (
+            'not_applied' if (block.done and block.status != 'completed') else ''
+        )
         approval = native.approval_status if native else ''
         if approval:
             # Awaiting/denied are approval metadata; a synthetic canonical

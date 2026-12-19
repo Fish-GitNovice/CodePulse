@@ -65,10 +65,12 @@ def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
     candidate = Path(raw).expanduser()
     candidates.append(candidate)
     base = candidate if candidate.is_absolute() or cwd is None else cwd / candidate
+    candidates.append(base)
+    resolve_failed = False
     try:
         candidates.append(base.resolve(strict=False))
     except (OSError, ValueError, RuntimeError):
-        pass
+        resolve_failed = True
     for item in candidates:
         parts = [_clean_segment(part) for part in item.parts if part not in ("", ".")]
         for index, part in enumerate(parts):
@@ -92,6 +94,8 @@ def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
                     return "Git Hook 脚本（会在本机执行）"
         if parts and parts[-1] in _INSTRUCTION_FILES:
             return "项目指令文件（内容会进入系统提示词）"
+    if resolve_failed:
+        return "无法解析的受限路径（可能包含重解析点或循环符号链接）"
     return None
 
 
@@ -611,7 +615,11 @@ class PermissionEngine:
             if exact:
                 rule = exact
             elif parts and not args.get("env") and args.get("expected_exit_codes", [0]) == [0]:
-                segment_rules = [self.rules.evaluate(tool, part) for part in parts]
+                shell_arg = args.get("shell")
+                segment_rules = [
+                    self.rules.evaluate(tool, command_identity(part, shell=shell_arg))
+                    for part in parts
+                ]
                 rule = segment_rules[0] if all(item and item[0] == "allow" for item in segment_rules) else None
             else:
                 rule = None

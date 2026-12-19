@@ -10,7 +10,6 @@ import time
 from collections.abc import AsyncGenerator, Callable, Collection, Sequence
 from contextlib import aclosing
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..capability import raise_output_budget
@@ -112,6 +111,7 @@ class _AgentPhasesMixin:
         plan: PlanDoc | None
         plan_store: PlanStore
         execution_journal: ExecutionJournal | None
+        file_history: Any
         execution_id: str
         requested_execution_id: str
         resume_execution_id: str
@@ -486,6 +486,8 @@ class _AgentPhasesMixin:
             ) from exc
         self._project_rules.reset_exposure()
         self._clear_read_cache()
+        if self.file_history is not None:
+            self.file_history.mark_compacted()
         after = conv.estimate_tokens(request.messages)
         yield Event(compact=CompactEvent("emergency", "after", before, after))
         # 紧急压缩按原文重建了消息，引导包装要重新投影（历史仍是原文）。
@@ -790,6 +792,8 @@ class _AgentPhasesMixin:
                 state.compact_messages = state.conv.messages()
                 self._project_rules.reset_exposure()
                 self._clear_read_cache()
+                if self.file_history is not None:
+                    self.file_history.mark_compacted()
                 after = state.conv.estimate_tokens()
                 yield Event(compact=CompactEvent("auto", "after", before, after))
             else:
@@ -857,7 +861,8 @@ class _AgentPhasesMixin:
                 attach_dir = runtime.session_dir / 'attachments'
                 sandbox = getattr(self.registry, 'sandbox', None)
                 if sandbox is not None and not sandbox.contains(attach_dir):
-                    attach_dir = Path(self.cwd) / '.codepulse' / 'sessions' / runtime.session_id / 'attachments'
+                    from ..sessions import sessions_dir
+                    attach_dir = sessions_dir(self.cwd) / runtime.session_id / 'attachments'
                 image_key = (
                     tuple((idx, id(m)) for idx, m in enumerate(conv.history) if m.role == 'user' and m.images),
                     attach_dir,

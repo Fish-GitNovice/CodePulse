@@ -303,6 +303,8 @@ class RuntimeSetupController:
             return
         if generation != getattr(self._app, "_worktree_generation", 0) or project != self._app.project:
             return
+        if not getattr(self._app, "_worktree_probe_inflight", False) or getattr(self._app, "worktree_manager", None) is not None:
+            return
         self._app._worktree_probe_inflight = False
         self._app.worktree_manager = manager
         if manager is not None:
@@ -325,6 +327,7 @@ class RuntimeSetupController:
             manager = open_manager(self._app.project)
             self._app.worktree_manager = manager
             self._app._worktree_probe_inflight = False
+            self._app._worktree_generation = getattr(self._app, "_worktree_generation", 0) + 1
             backend = getattr(self._app, "project_backend", None)
             if backend is not None and getattr(backend, "agent_tool", None) is not None:
                 backend.agent_tool.worktree_mgr = manager

@@ -30,10 +30,8 @@ TIP_ROLE = int(Qt.ItemDataRole.UserRole)+3
 # 该会话有正在执行的轮次（后台运行也标）。`_refresh_sessions` 每次原地刷写，
 # 最近列表的行尾指示只看这个角色，不回头查运行注册表。
 RUNNING_ROLE = int(Qt.ItemDataRole.UserRole)+4
-# 分区标题（「空间」「最近」）的文字左缘 = 侧栏内容左缘 + 12（标题按钮 QSS 的
-# padding-left）。「最近」列表的行要跟它上面的标题齐在同一条竖线上，缩进就用这个
-# 值（`titleInset` 属性，相对行左缘）——不用空间名的 36，那是空间树里的对齐基准。
-HEADING_TEXT_INSET = 12
+# 分区标题（「空间」「最近」）的文字左缘与上方「新建任务」图标左缘齐平（侧栏内容左缘 + 10）。
+HEADING_TEXT_INSET = 10
 
 
 class _ProjectState(NamedTuple):
@@ -220,14 +218,9 @@ class ConversationDelegate(QStyledItemDelegate):
         title_metrics = self._title_strong_metrics if selected else self._title_metrics
         painter.setFont(title_font)
         painter.setPen(ink)
-        # Indent the title, while keeping the task's rounded surface as wide as
-        # its project row. Indenting the whole list cuts off its left side.
-        # 缩进：紧凑档（空间下的会话）和空间名左缘对齐——参考图里会话标题
-        # 正好压在空间名的起始位置（`ProjectRow.TEXT_LEFT` = 36），不是再往里
-        # 缩一截。`area` 比行本身多缩了 1px，所以这里取 35。
-        # 列表可以用 `titleInset`（相对行左缘的逻辑像素）整体改写缩进：「最近」区的
-        # 行上面直接压着分区标题，缩进要按标题的 12 来，否则整列比标题右 24px。
-        left = area.left() + (35 if compact else 12)
+        # 缩进：紧凑档（空间下的会话）和空间名左缘（`ProjectRow.TEXT_LEFT` = 31）及
+        # 顶部「新建任务」文字对齐。`area` 比行本身多缩了 1px，所以这里取 30。
+        left = area.left() + (30 if compact else 12)
         inset = option.widget.property("titleInset") if option.widget is not None else None
         if inset is not None:
             left = QRectF(option.rect).left() + float(inset)
@@ -355,7 +348,9 @@ class SidebarNavigation:
             if settings is not None else False
         self.spaces_show_all = bool(settings.value("navigation/spacesShowAll", False, type=bool)) \
             if settings is not None else False
+        self._all_entries = []
         self.entries = []
+        self.search_query = ""
         self.project_lists = {}
         self.project_groups = {}
         self._project_snapshot = None
@@ -708,8 +703,59 @@ class SidebarNavigation:
         self.w._set_status("已置顶，列表已移到最前" if pinned else "已取消置顶", timeout_ms=2400)
         QTimer.singleShot(0, self.w._settings.sync)
 
+    def matches_query(self, session, project, query: str | None = None) -> bool:
+        q = (self.search_query if query is None else str(query or "")).strip().casefold()
+        if not q:
+            return True
+        if q in self.title(session).casefold():
+            return True
+        preview = str(getattr(session, "preview", "") or "")
+        if preview and q in preview.casefold():
+            return True
+        name = self.w.project_registry.display_name(project)
+        return q in name.casefold()
+
+    def filter_entries(self, entries) -> list:
+        if not self.search_query:
+            return list(entries)
+        return [(s, p) for s, p in entries if self.matches_query(s, p, self.search_query)]
+
+    def set_search_query(self, text: str) -> None:
+        query = (text or "").strip().casefold()
+        if query == self.search_query:
+            return
+        self.search_query = query
+        self.entries = self.filter_entries(self._all_entries)
+        self._project_snapshot = None
+        recent = getattr(self.w, "recent_box", None)
+        if recent is not None:
+            recent.recent_signature = None
+        self._hide_session_card()
+        self.refresh_projects()
+        view = getattr(self.w, "conversation_view", None)
+        if view is not None and hasattr(view, "_render_recent_section"):
+            view._render_recent_section(self.entries)
+        self.mark_active_session()
+
+    def open_first_search_match(self) -> None:
+        if not self.entries:
+            return
+        session, project = self.entries[0]
+        self.w.conversation_view._request_session_open(
+            project, session.session_id, title=self.title(session), from_sidebar=True,
+        )
+
+    def _is_project_expanded(self, project, has_sessions: bool = True) -> bool:
+        if self.search_query and has_sessions:
+            return True
+        return project in self.expanded
+
+    def _is_project_show_all(self, project) -> bool:
+        return bool(self.search_query) or project in self.show_all
+
     def refresh(self, entries):
-        self.entries = entries
+        self._all_entries = list(entries)
+        self.entries = self.filter_entries(self._all_entries)
         self._hide_session_card()   # 条目会被原地改写，卡片上的内容可能已经过期
         self.refresh_projects()
 
@@ -777,20 +823,32 @@ class SidebarNavigation:
         """Include the default workspace in the same invalidation as projects."""
         w = self.w
         snapshot = []
+        query = self.search_query
         projects = w.project_registry.ordered_projects()
+        if query:
+            projects = [
+                p for p in projects
+                if grouped.get(p) or query in w.project_registry.display_name(p).casefold()
+            ]
         general = w.project_registry.general_project
-        if general is not None and (grouped.get(general) or w.project == general):
-            projects.insert(0, general)
+        if general is not None:
+            include_general = (
+                bool(grouped.get(general)) or query in "默认工作区".casefold()
+                if query else bool(grouped.get(general) or w.project == general)
+            )
+            if include_general:
+                projects.insert(0, general)
         for project in projects:
             sessions = grouped[project]
             sessions.sort(key=lambda s: (not self.is_pinned(s.session_id, project), -s.updated_at))
-            visible = sessions if project in self.show_all else sessions[:5]
+            show_all = self._is_project_show_all(project)
+            visible = sessions if show_all else sessions[:5]
             title = '默认工作区' if project == general else w.project_registry.display_name(project)
             snapshot.append(_ProjectState(
-                project, title, project in self.expanded, project in self.show_all, len(sessions),
+                project, title, self._is_project_expanded(project, bool(sessions)), show_all, len(sessions),
                 tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
                       for s in visible)))
-        return theme.current(), tuple(snapshot)
+        return (theme.current(), query), tuple(snapshot)
 
     def _can_update_projects_in_place(self, prev_snapshot, new_snapshot) -> bool:
         if prev_snapshot is None or prev_snapshot[0] != new_snapshot[0]:
@@ -850,7 +908,7 @@ class SidebarNavigation:
             )
             if new_st.count > 0:
                 sessions = grouped[project]
-                visible = sessions if project in self.show_all else sessions[:5]
+                visible = sessions if self._is_project_show_all(project) else sessions[:5]
                 listing = self.project_lists[project]
                 group = self.project_groups[project]
                 runs = getattr(w, "session_runs", None)
@@ -883,7 +941,9 @@ class SidebarNavigation:
                     listing.setFixedHeight(target_h)
                 group.session_signature = self._session_signature(project, sessions)
                 group.session_body.reveal.set_expanded(True, listing.height())
-                group.reveal.set_expanded(project in self.expanded, group.layout().sizeHint().height())
+                group.reveal.set_expanded(
+                    self._is_project_expanded(project, True), group.layout().sizeHint().height(),
+                )
         self._sync_project_tree_height(immediate=True)
         return True
 
@@ -901,15 +961,26 @@ class SidebarNavigation:
         w.project_buttons = {}
         self._visible_sessions = sum(len(sessions) for sessions in grouped.values())
         # The built-in workspace always precedes user projects.
+        query = self.search_query
         general = w.project_registry.general_project
-        if general is not None and (grouped.get(general) or w.project == general):
-            self._project_row(general, grouped.get(general, []), title="默认工作区", symbol="project")
+        if general is not None:
+            include_general = (
+                bool(grouped.get(general)) or query in "默认工作区".casefold()
+                if query else bool(grouped.get(general) or w.project == general)
+            )
+            if include_general:
+                self._project_row(general, grouped.get(general, []), title="默认工作区", symbol="project")
         # 空间树折叠：默认工作区不计入限额、始终可见；用户空间超过
         # SPACES_VISIBLE 个时只列前 5 个，余下的收进「查看更多 (N)」，
         # 点开看全部、再点「收起」折回（参考界面同款）。标题上的计数
         # 始终是空间总数，不随折叠变。
         projects = w.project_registry.ordered_projects()
-        overflow = len(projects) - self.SPACES_VISIBLE
+        if query:
+            projects = [
+                p for p in projects
+                if grouped.get(p) or query in w.project_registry.display_name(p).casefold()
+            ]
+        overflow = 0 if query else (len(projects) - self.SPACES_VISIBLE)
         if overflow > 0 and not self.spaces_show_all:
             active_user_project = w.project in projects
             projects = projects[:self.SPACES_VISIBLE]
@@ -955,8 +1026,9 @@ class SidebarNavigation:
         # 默认工作区不给行尾「+」：它本身就是新会话的兜底去处，再放一枚等于把
         # 「新任务」重复一遍（用户指出这一枚多余）。用户空间保留——那是"切到
         # 那个空间开一张空白页"的唯一行内入口。
+        is_expanded = self._is_project_expanded(project, bool(sessions))
         row = ProjectRow(title or w.project_registry.display_name(project), len(sessions),
-                         expanded=project in self.expanded, symbol=symbol,
+                         expanded=is_expanded, symbol=symbol,
                          new_session=project != general)
         row.project = project
         row.clicked.connect(lambda _=False, p=project: self.select_project(p, toggle=True))
@@ -976,7 +1048,7 @@ class SidebarNavigation:
             # Prepare the small preview during metadata refresh, before a click
             # starts the animation. Closed spaces retain their five cached rows.
             group = self._session_group(project, sessions)
-            group.reveal.set_expanded(project in self.expanded, group.layout().sizeHint().height())
+            group.reveal.set_expanded(is_expanded, group.layout().sizeHint().height())
             w.project_tree_layout.addWidget(group)
 
     def _session_group(self, project, sessions):
@@ -1003,7 +1075,8 @@ class SidebarNavigation:
         children.itemClicked.connect(w._queue_selected_session)
         children.menuRequested.connect(
             lambda pos, source=children: w.conversation_view._show_session_menu(pos, source=source))
-        visible = sessions if project in self.show_all else sessions[:5]
+        show_all = self._is_project_show_all(project)
+        visible = sessions if show_all else sessions[:5]
         for session in visible:
             children.addItem(self.item(session, project))
         children.setFixedHeight(len(visible) * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2)
@@ -1019,7 +1092,7 @@ class SidebarNavigation:
         layout.addWidget(body)
         container.session_body = body
         container.more_button = None
-        if len(sessions) > 5:
+        if len(sessions) > 5 and not self.search_query:
             from codepulse.desktop.shell.desktop_aether import ProjectRow, SidebarMoreButton
             # 与上面缩进的会话标题左缘（ProjectRow.TEXT_LEFT = 36）对齐，而不是贴在
             # 空间图标左外侧的 8px；同时沿用 SidebarMoreButton，保持字栈与灰阶渲染一致。
@@ -1046,10 +1119,12 @@ class SidebarNavigation:
     def _fit_session_group(self, project, group):
         if self.project_groups.get(project) is not group:
             return
-        group.reveal.set_expanded(project in self.expanded, group.layout().sizeHint().height())
+        group.reveal.set_expanded(
+            self._is_project_expanded(project, True), group.layout().sizeHint().height(),
+        )
 
     def _finish_session_reveal(self, project, group):
-        if self.project_groups.get(project) is group and project not in self.show_all:
+        if self.project_groups.get(project) is group and not self._is_project_show_all(project):
             children = self.project_lists[project]
             while children.count() > 5:
                 children.takeItem(children.count() - 1)
@@ -1121,10 +1196,12 @@ class SidebarNavigation:
         extent = (clip.extent if clip is not None
                   else w.project_tree_scroll.widget().minimumHeight())
         # 尊重「空间」标题的折叠态：收起时布局重排不得把树重新亮出来。
-        w.spaces_reveal.set_expanded(has_projects and w.projects_heading.isChecked(),
+        w.spaces_reveal.set_expanded(has_projects and (bool(self.search_query) or w.projects_heading.isChecked()),
                                      extent, animate=animate)
         self.empty.setVisible(not has_projects)
-        self.empty.setText("还没有空间\n点右上角 ＋ 添加一个目录。")
+        self.empty.setText(
+            "未找到匹配的空间或会话" if self.search_query else "还没有空间\n点右上角 ＋ 添加一个目录。"
+        )
 
     def select_project(self, project, *, toggle=False):
         """Sidebar rows only disclose groups; explicit project actions may switch."""
@@ -1215,7 +1292,7 @@ class SidebarNavigation:
         more = getattr(w, "recent_more", None)
         if more is None:
             return
-        overflow = len(self.entries) - self.RECENT_VISIBLE
+        overflow = 0 if self.search_query else (len(self.entries) - self.RECENT_VISIBLE)
         visible = bool(w.recent_heading.isChecked() and overflow > 0)
         more.setVisible(visible)
         if overflow > 0:
@@ -1226,7 +1303,8 @@ class SidebarNavigation:
         empty = getattr(self.w, "recent_empty", None)
         if empty is None:
             return
-        empty.setVisible(not self.entries and self.w.recent_heading.isChecked())
+        empty.setText("未找到匹配的会话" if self.search_query else "还没有最近会话")
+        empty.setVisible(not self.entries and (bool(self.search_query) or self.w.recent_heading.isChecked()))
 
     def new_chat_in_project(self, project):
         """空间行尾的「+」：切到这个空间，停在一条空白会话上。

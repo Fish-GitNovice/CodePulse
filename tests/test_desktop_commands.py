@@ -162,8 +162,8 @@ def test_clear_command_starts_a_new_session(window):
     assert window.conversation.history == []
     assert window.session_id is None
     assert window.showing_chat is False
-    assert window.status_toast.isVisible()
-    assert "已开始新会话" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "已开始新会话" in window.status.text()
 
 
 def test_teams_command_opens_the_team_window(window):
@@ -752,8 +752,8 @@ def test_rewind_lists_and_restores_checkpoints(window, monkeypatch):
     run(window, "/rewind 0")
     assert transcript(window) == ""
     assert window.showing_chat is False
-    assert window.status_toast.isVisible()
-    assert "已回滚到检查点 0" in window.status_toast._text
+    assert not window.status_toast.isVisible()
+    assert "已回滚到检查点 0" in window.status.text()
     assert window.conversation.history == []
     assert window.session_id is not None
     assert window.chat_title.text() == "新会话"

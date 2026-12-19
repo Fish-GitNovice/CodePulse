@@ -706,21 +706,31 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         text = event.value.strip()
         if not text:
             return
-        # fork 型 Skill 执行期间（compacting 占位）同样拒绝新提交。
-        if (self.stream_task is not None or self.compacting) and not text.startswith("/"):
+        # fork 型 Skill 执行期间（compacting 占位）与前置 hook 执行期间同样拒绝重入提交。
+        submitting = bool(getattr(self, "_submitting", False))
+        if (self.stream_task is not None or self.compacting or submitting) and not text.startswith("/"):
             agent = getattr(self, '_active_agent', None)
             steer = getattr(agent, 'steer', None)
-            if not self.compacting and callable(steer) and steer(text):
+            if not self.compacting and not submitting and callable(steer) and steer(text):
                 self.query_one('#input', InputArea).clear()
                 self.show_notice('补充要求已排入当前任务，将在安全步骤边界处理。')
             else:
                 self.show_notice('当前任务正在准备或结束，输入已保留，请稍后发送。')
             return
+        if submitting:
+            return
         input_area = self.query_one("#input", InputArea)
         if not text.startswith("/"):
             # UserPromptSubmit 在写入对话历史之前派发：Hook 拦下这条消息时不消费
             # 输入框内容，用户改完可以直接重发。
-            blocked = await self._dispatch_hook(HookEvent.USER_PROMPT_SUBMIT, prompt=text)
+            expected_conv = self.conversation
+            self._submitting = True
+            try:
+                blocked = await self._dispatch_hook(HookEvent.USER_PROMPT_SUBMIT, prompt=text)
+            finally:
+                self._submitting = False
+            if self._session_closing or self.conversation is not expected_conv or self.stream_task is not None or self.compacting:
+                return
             if blocked.blocked:
                 self.query_one("#log", Transcript).write(error_block(blocked.blocked_result()))
                 input_area.focus()
@@ -1201,18 +1211,31 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         task.add_done_callback(self._background_tasks.discard)
 
     async def _apply_rewind(self, index: int, mode: str) -> None:
+        if (
+            getattr(self, "stream_task", None) is not None
+            or getattr(self, "compacting", False)
+            or getattr(self, "_session_closing", False)
+        ):
+            self.show_notice("当前任务尚未结束，无法执行回滚。")
+            return
+        expected_conv = self.conversation
+        self.compacting = True
         try:
+            flush = getattr(self, "_flush_save_tasks", None)
+            if callable(flush):
+                await flush()
             changed, messages = await asyncio.to_thread(
                 self.file_history.rewind, index, restore_files=mode != "conversation"
             )
+            if getattr(self, "_session_closing", False) or self.conversation is not expected_conv:
+                return
             if mode != "code":
-                await asyncio.to_thread(self.conversation.replace_messages, messages)
+                self.conversation.replace_messages(messages)
                 # 回滚后的上下文回到检查点，自动压缩的连续失败计数一并清零：
                 # 否则 tripped 状态会让回滚后的会话永久失去 auto-compact。
                 # 注意 auto_compact 挂在 SessionRuntime 上，不在 Agent 的
                 # ContextManager 上——App 侧只有 context_runtime。
                 self.context_runtime.auto_compact.succeeded()
-                flush = getattr(self, "_flush_save_tasks", None)
                 if callable(flush):
                     await flush()
                 # Replay through the same durable resume path, even for an empty checkpoint.
@@ -1220,6 +1243,8 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
             self.query_one("#log", Transcript).write(assistant_block(f"⟲ 已回滚到检查点，恢复 {len(changed)} 个文件（{mode}）。"))
         except (OSError, ValueError, IndexError, KeyError) as exc:
             self.query_one("#log", Transcript).write(error_block(exc))
+        finally:
+            self.compacting = False
 
     async def action_cancel_turn(self) -> None:
         """取消当前 Agent Loop；待确认时 Esc 等价于拒绝该次请求；空闲时不做任何事。"""

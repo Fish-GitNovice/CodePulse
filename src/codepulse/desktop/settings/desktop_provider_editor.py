@@ -1739,6 +1739,8 @@ class ProviderEditor:
             temperature=previous.temperature if previous else None,
             timeout=previous.timeout if previous else None,
             reasoning_efforts=tuple(getattr(previous, "reasoning_efforts", ()) or ()),
+            reasoning_dialect=str(getattr(previous, "reasoning_dialect", "") or ""),
+            reasoning_effort_map=dict(getattr(previous, "reasoning_effort_map", None) or {}),
             use_custom_protocol=self._use_custom_protocol(),
         )
 

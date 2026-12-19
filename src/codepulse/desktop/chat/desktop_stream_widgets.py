@@ -57,6 +57,12 @@ def failure_text(error):
                                                   '连接失败', '连接中断', '网络异常'):
         return '网络连接失败，请检查网络后重试。'
     if contains('responseincomplete', '响应不完整', '输出被截断'):
+        if contains('思考过程耗尽了单轮输出上限', 'thinking_exhausted'):
+            return '思考耗尽单轮输出上限，未生成可续接内容。'
+        if contains('工具调用参数') and contains('单轮输出上限', '被截断'):
+            return '工具输出超出单轮上限被截断，未完成内容未落盘。'
+        if contains('已经是可用上限', '单轮输出上限'):
+            return '输出超出单轮上限，已无法继续扩容；请分步完成。'
         return '回复未完整生成，请重试或继续。'
     if status == '400' or contains('invalid_parameter_error', 'invalid_request_error', 'bad_request'):
         return '请求参数或消息格式被模型拒绝，请检查输入内容或切换模型。'
@@ -346,7 +352,8 @@ class RetryNoticeBar(QFrame):
 
         self.sync_theme()
 
-    def set_failure(self, *, summary: str, progress: str = '', has_progress: bool = False, enabled: bool = True):
+    def set_failure(self, *, summary: str, progress: str = '', has_progress: bool = False,
+                    retry_label: str = '', enabled: bool = True):
         summary = (summary or '').strip()
         subtitle = (progress or '').strip().rstrip('。；;')
         self._summary = summary
@@ -354,7 +361,8 @@ class RetryNoticeBar(QFrame):
         self.title_label.setText(summary)
         self.subtitle_label.setText(subtitle)
         self.subtitle_label.setVisible(bool(subtitle))
-        self.retry_button.setText('从中断处继续' if has_progress else '继续尝试')
+        label = (retry_label or '').strip() or ('从中断处继续' if has_progress else '继续尝试')
+        self.retry_button.setText(label)
         self.retry_button.setEnabled(enabled)
         self.setAccessibleName(summary)
         self._sync_responsive_layout()
@@ -516,6 +524,7 @@ class TurnFailureCard(QFrame):
         self.setObjectName('turnFailure')
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._retryable = False
+        self._is_truncation = False
         self._has_progress = False
         self._progress_prefix = ''
         self._inline_actions = None
@@ -607,7 +616,11 @@ class TurnFailureCard(QFrame):
 
     @property
     def retry_label(self) -> str:
-        return '从中断处继续' if self._has_progress else '继续尝试'
+        if self._has_progress:
+            return '从中断处继续'
+        if self._is_truncation:
+            return '换策略重试'
+        return '继续尝试'
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -746,13 +759,27 @@ class TurnFailureCard(QFrame):
 
     def set_error(self, error):
         summary = failure_text(error)
+        truncation_prefixes = ('思考耗尽单轮输出上限', '工具输出超出单轮上限', '输出超出单轮上限', '回复未完整生成')
+        is_truncation = summary.startswith(truncation_prefixes)
         retryable = summary.startswith(('网络连接失败', '模型服务暂时不可用',
-            '请求超时', '请求过于频繁', '回复未完整生成'))
+            '请求超时', '请求过于频繁', *truncation_prefixes))
         raw_message = str(error.get('message') or '')
-        exhausted = re.search(r'已自动重试\s+(\d+)\s*次', raw_message)
-        if exhausted and retryable and '本轮累计' not in raw_message:
-            summary = f'{summary.split("，", 1)[0]}，已自动重试 {exhausted[1]} 次。'
+        retries = error.get('retries')
+        if is_truncation and summary != '回复未完整生成，请重试或继续。':
+            if isinstance(retries, int) and not isinstance(retries, bool) and retries > 0:
+                summary = f'{summary.rstrip("。")}（已自动重试 {retries} 次）。'
+            else:
+                exhausted = re.search(r'已自动重试\s+(\d+)\s*次', raw_message)
+                if exhausted and '本轮累计' not in raw_message:
+                    summary = f'{summary.rstrip("。")}（已自动重试 {exhausted[1]} 次）。'
+        elif isinstance(retries, int) and not isinstance(retries, bool) and retries > 0 and retryable:
+            summary = f'{summary.split("，", 1)[0]}，已自动重试 {retries} 次。'
+        else:
+            exhausted = re.search(r'已自动重试\s+(\d+)\s*次', raw_message)
+            if exhausted and retryable and '本轮累计' not in raw_message:
+                summary = f'{summary.split("，", 1)[0]}，已自动重试 {exhausted[1]} 次。'
         self._retryable = retryable
+        self._is_truncation = is_truncation
         self.details.setText(summary)
         severity = 'warning' if retryable else 'error'
         self.status_dot.set_severity(severity)

@@ -14,6 +14,7 @@ from .git_safety import config_environment, inspection_environment
 from .git_specs import validate_git
 from .permission.sandbox import PathSandbox, SandboxViolation
 from .process_runtime import run_process
+from .shell_runtime import which_without_cwd
 
 class GitError(Exception):
     def __init__(self, code: str, message: str):
@@ -54,7 +55,7 @@ _git_executable_cache = None
 def _git_executable() -> str | None:
     global _git_executable_cache
     if _git_executable_cache is None:
-        _git_executable_cache = shutil.which('git') or ''
+        _git_executable_cache = which_without_cwd('git') or ''
     return _git_executable_cache or None
 
 

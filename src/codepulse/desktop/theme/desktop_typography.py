@@ -452,21 +452,28 @@ def glyph_centred_baseline(font: QFont, glyph: str, dpr: float,
     return best
 
 LIGHT_INK = "#363636"
+# Resource Han Rounded CN ships only Medium (500) and Bold (700). Softening the
+# light-mode bold ink keeps dense CJK glyphs from looking overly heavy on white
+# while keeping the rounded family and native Bold face intact.
+LIGHT_STRONG_INK = "#4c4c4c"
 LIGHT_MUTED = "#707070"
 LIGHT_ERROR = "#b4233b"
 DARK_INK = "#e7e9ea"
+DARK_STRONG_INK = DARK_INK
 DARK_MUTED = "#9b9c9f"
 DARK_ERROR = "#ff9a8c"
 
 INK = LIGHT_INK
+STRONG_INK = LIGHT_STRONG_INK
 MUTED = LIGHT_MUTED
 ERROR = LIGHT_ERROR
 
 
 def set_dark(is_dark: bool) -> None:
-    """主题切换时改写三个文本色常量。"""
-    global INK, MUTED, ERROR
+    """主题切换时改写文本色常量。"""
+    global INK, STRONG_INK, MUTED, ERROR
     INK = DARK_INK if is_dark else LIGHT_INK
+    STRONG_INK = DARK_STRONG_INK if is_dark else LIGHT_STRONG_INK
     MUTED = DARK_MUTED if is_dark else LIGHT_MUTED
     ERROR = DARK_ERROR if is_dark else LIGHT_ERROR
 

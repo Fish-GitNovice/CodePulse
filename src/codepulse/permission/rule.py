@@ -50,8 +50,8 @@ def normalize_tool(value: str) -> str:
 # 读得到凭据文件 = 密钥直接进入对话历史。这几个名字由代码硬编码拒绝，
 # 不来自任何 yaml：deny 虽然跨层优先，但项目自带的 permissions.yaml 仍能靠
 # 一条更宽的 allow 与它并存——真正不可覆盖的只有这里。
-# `search` 也在列：免确认的只读工具，直接把 path 指到凭据文件时同样要挡。
-_SECRET_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file", "search"})
+# `search` 与 `edit` 也在列：前者可直接检索文件内容，后者失配时会回显原文行。
+_SECRET_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file", "search", "edit"})
 # 模板文件里只有键名没有值，本来就该被读。
 _ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist"})
 _PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
@@ -92,10 +92,14 @@ UNSAFE_LOCAL_OPEN_SUFFIXES = frozenset({
 
 def is_safe_local_open_target(target: str | Path) -> bool:
     """Reject UNC network shares and executable suffixes when opening local attachments externally."""
-    raw = str(target)
-    if raw.startswith(("\\\\", "//")):
+    raw = str(target).strip()
+    if not raw:
         return False
-    return Path(raw).suffix.lower() not in UNSAFE_LOCAL_OPEN_SUFFIXES
+    slashed = raw.replace("\\", "/")
+    if slashed.startswith("//"):
+        return False
+    clean_name, _ = _file_name(raw)
+    return Path(clean_name).suffix.lower() not in UNSAFE_LOCAL_OPEN_SUFFIXES
 
 
 def secret_file_name(value: str) -> str | None:
@@ -128,6 +132,8 @@ def secret_file_reason(tool: str, value: str) -> str | None:
     if reason is None:
         return None
     if reason.startswith("项目配置"):
+        if tool == "edit":
+            return None
         return "内置规则：项目配置可能含明文密钥，禁止直接读取；需要查看结构请用设置界面"
     if reason.startswith("环境变量"):
         return "内置规则：环境变量文件可能含凭据，禁止直接读取；模板文件（.env.example 等）不受限"

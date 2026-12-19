@@ -40,8 +40,12 @@ def _claim_client_scope(argv: list[str]) -> list[str]:
     rest: list[str] = []
     requested: str | None = None
     index = 0
+    subcommands = {"run", "doctor", "automation", "desktop"}
     while index < len(argv):
         item = argv[index]
+        if item == "--" or item in subcommands:
+            rest.extend(argv[index:])
+            break
         if item == "--client":
             if index + 1 >= len(argv):
                 raise SystemExit("--client 需要一个值：terminal 或 desktop")

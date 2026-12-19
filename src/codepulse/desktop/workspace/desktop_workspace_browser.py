@@ -554,6 +554,11 @@ def _guarded_web_page_cls():
         def acceptNavigationRequest(self, url, nav_type, is_main_frame):
             import time
             scheme = (url.scheme() or "").lower()
+            current = self.url()
+            cur_scheme = (current.scheme() or "").lower()
+            cur_is_public = cur_scheme in {"http", "https"} and _browser_host_kind(current.host()) == "public"
+            if scheme in {"data", "blob", "file"} and cur_is_public:
+                return False
             if scheme in {"http", "https"}:
                 kind = _browser_host_kind(url.host())
                 if kind == "metadata":
@@ -575,12 +580,7 @@ def _guarded_web_page_cls():
                             QWebEnginePage.NavigationType.NavigationTypeBackForward,
                         ):
                             host_allowed = True
-                    current = self.url()
-                    if (
-                        not host_allowed
-                        and (current.scheme() or "").lower() in {"http", "https"}
-                        and _browser_host_kind(current.host()) == "public"
-                    ):
+                    if not host_allowed and (cur_is_public or cur_scheme in {"data", "blob"}):
                         return False
                 elif is_main_frame and self._host_allowed_local:
                     self._host_allowed_local = None
@@ -607,7 +607,7 @@ def _install_ssrf_interceptor(profile):
         def interceptRequest(self, info):
             url = info.requestUrl()
             scheme = (url.scheme() or "").lower()
-            if scheme not in {"http", "https"}:
+            if scheme not in {"http", "https", "ws", "wss"}:
                 return
             kind = _browser_host_kind(url.host())
             if kind == "metadata":
@@ -615,7 +615,8 @@ def _install_ssrf_interceptor(profile):
                 return
             if kind == "local":
                 origin = info.firstPartyUrl()
-                if (origin.scheme() or "").lower() in {"http", "https"} and _browser_host_kind(origin.host()) == "public":
+                origin_scheme = (origin.scheme() or "").lower()
+                if (origin_scheme in {"http", "https"} and _browser_host_kind(origin.host()) == "public") or origin_scheme in {"data", "blob"}:
                     info.block(True)
                     return
                 headers = info.httpHeaders() if hasattr(info, "httpHeaders") else {}

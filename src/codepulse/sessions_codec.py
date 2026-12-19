@@ -19,7 +19,7 @@ from typing import Any, BinaryIO, TypeVar, cast
 from . import session_cache
 from .conversation import Conversation
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
-from .mutations import atomic_write
+from .mutations import atomic_write, win_long_path
 from .secret_guard import redact
 
 _LOG = logging.getLogger(__name__)
@@ -94,13 +94,13 @@ def _last_assistant_preview(messages: list[Message]) -> str:
 @lru_cache(maxsize=1024)
 def _read_title_override_cached(path_str: str, fingerprint: tuple[int, int, int]) -> str | None:
     try:
-        title = json.loads(Path(path_str).read_text(encoding="utf-8")).get("title")
+        title = json.loads(win_long_path(path_str).read_text(encoding="utf-8")).get("title")
     except (OSError, UnicodeError, ValueError, AttributeError):
         return None
     return title if isinstance(title, str) and title.strip() else None
 
 def _read_title_override(path: Path) -> str | None:
-    if path.is_symlink():
+    if win_long_path(path).is_symlink():
         return None
     fp = _stat_fingerprint(path)
     if fp is None:
@@ -422,7 +422,7 @@ class _ArchiveReplay:
         二进制解码（`errors="replace"`）与原先文本模式对合法 JSONL 完全一致；
         按 b"\\n" 切行不会做换行翻译，偏移也就不会漂。"""
         consumed = offset
-        with path.open("rb") as handle:
+        with win_long_path(path).open("rb") as handle:
             size = os.fstat(handle.fileno()).st_size
             if offset == 0 and size >= 256 * 1024:
                 prefix_raws: list[bytes] = []
@@ -616,7 +616,7 @@ class _ArchiveReplay:
     # ── 结果 ────────────────────────────────────────────────────────────
 
     def meta(self, path: Path, session_id: str) -> SessionMeta:
-        stat = path.stat()
+        stat = win_long_path(path).stat()
         saved = self.saved_title if self.saved_title not in PLACEHOLDER_TITLES else None
         title = (_read_title_override(path.with_name("metadata.json"))
                  or saved
@@ -774,7 +774,7 @@ def write_compactions(directory: str | Path, count: object) -> None:
 def _read_stats(directory: str | Path) -> dict[str, Any]:
     """旁挂统计原样读出来；不是合法对象就当空。"""
     try:
-        payload = json.loads((Path(directory) / USAGE_FILE_NAME).read_text(encoding="utf-8"))
+        payload = json.loads(win_long_path(Path(directory) / USAGE_FILE_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return {}
     return payload if isinstance(payload, dict) else {}
@@ -822,6 +822,10 @@ def _message_to_dict(m: Message, *, include_tool_calls: bool = True) -> dict[str
                 "content": tr.content,
                 "is_error": tr.is_error,
                 **({"execution_status": tr.execution_status} if tr.execution_status else {}),
+                **({"archive_path": tr.archive_path} if tr.archive_path else {}),
+                **({"data_version": tr.data_version} if tr.data_version else {}),
+                **({"env_key": tr.env_key} if tr.env_key else {}),
+                **({"raw_hash": tr.raw_hash} if tr.raw_hash else {}),
                 **({"image": {"media_type": tr.image.media_type, "data": tr.image.data, "name": tr.image.name}} if tr.image else {}),
             }
             for tr in m.tool_results
@@ -865,6 +869,10 @@ def _message_from_dict(d: dict[str, Any]) -> Message:
                 is_error=tr.get("is_error", False),
                 image=ImageBlock(**tr["image"]) if isinstance(tr.get("image"), dict) else None,
                 execution_status=tr.get("execution_status", ""),
+                raw_hash=tr.get("raw_hash", ""),
+                data_version=tr.get("data_version", ""),
+                env_key=tr.get("env_key", ""),
+                archive_path=tr.get("archive_path", ""),
             )
             for tr in d.get("tool_results", [])
         ],
@@ -914,7 +922,7 @@ def _title_candidate(message: Message) -> str | None:
 def _stat_fingerprint(path: str | Path) -> tuple[int, int, int] | None:
     """Path-string fast path matching `_file_fingerprint` without extra Path construction."""
     try:
-        stat_result = os.stat(path)
+        stat_result = os.stat(win_long_path(path))
     except FileNotFoundError:
         return None
     return stat_result.st_mtime_ns, stat_result.st_ctime_ns, stat_result.st_size

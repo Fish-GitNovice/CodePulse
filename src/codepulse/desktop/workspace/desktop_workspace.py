@@ -556,10 +556,11 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         self.sync_visibility()
 
     def sync_toggle_visibility(self, visible=None):
-        """顶栏那枚面板开关只在面板**收起**时留着。
+        """顶栏那枚面板开关只在对话面板且右侧栏**收起**时留着。
 
         面板打开后，收起入口已经在面板自己的标题栏里（`close_panel`）——太阳
         旁边再挂一枚同样的开关就是重复件，还占掉对话标题的横向空间（截图反馈）。
+        切到用量统计/定时任务/插件/设置等非对话页时，右侧栏本就不可用，按钮一并隐藏。
         收起时必须把它放回来：这是除 Ctrl+B / 视图菜单之外，鼠标唯一能点到的
         重新打开入口。`visible` 由 `sync_visibility` 算好后传入，避免重复推导。
         """
@@ -568,15 +569,17 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         button = getattr(self, "toggle_button", None)
         if button is None:
             return
+        on_chat = self.host.main_stack.currentWidget() is self.host.chat_panel
+        show_button = on_chat and (not visible)
         # 已经一致就别动：`setVisible` 会触发一次布局，顶栏每 500ms 同步一次。
-        if button.isHidden() == bool(visible):
+        if button.isHidden() == (not show_button):
             return
-        button.setVisible(not visible)
+        button.setVisible(show_button)
         topbar = getattr(self.host, "topbar", None)
         top_layout = topbar.layout() if topbar is not None else None
         if top_layout is not None:
-            # 面板收起时留 3px 边距以对齐窗口控制按钮；展开后改回 8px，避免按钮贴近分栏线。
-            right_margin = 8 if visible else 3
+            # 面板收起且按钮可见时留 3px 边距以对齐窗口控制按钮；展开或非对话页改回 8px。
+            right_margin = 3 if show_button else 8
             margins = top_layout.contentsMargins()
             if margins.right() != right_margin:
                 top_layout.setContentsMargins(margins.left(), margins.top(), right_margin, margins.bottom())

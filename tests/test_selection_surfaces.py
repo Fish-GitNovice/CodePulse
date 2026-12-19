@@ -193,11 +193,11 @@ def test_checked_navigation_matches_space_background(qapp, mode, compact):
         button.setChecked(True)
         qapp.processEvents()
         space_image, button_image = render(space), render(button)
-        expected = space_image.pixelColor(200, space.height() // 2)
-        # 侧栏的选中面是它自己那一档（`session_selected`），比通用的 `selected`
-        # 深一级——侧栏底色本身已经是 #f2f2f2，用通用档会淡到看不见。
-        assert expected == theme.token_color('session_selected')
-        assert button_image.pixelColor(200, button.height() // 2) == expected
+        space_color = space_image.pixelColor(200, space.height() // 2)
+        button_color = button_image.pixelColor(200, button.height() // 2)
+        assert space_color == theme.token_color('sidebar_hover')
+        assert button_color == theme.token_color('session_selected')
+        assert_no_blue_selection(space_image, allow_cleartype_fringe=True)
         assert_no_blue_selection(button_image, allow_cleartype_fringe=True)
         blank = NavigationButton('', 'settings', compact=compact)
         try:

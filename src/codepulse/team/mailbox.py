@@ -161,7 +161,15 @@ class FileMailbox:
                 _EMPTY_MAILBOX_STAMPS.pop(self.path, None)
             return unread
 
-    def receive(self, *, exclude_types: tuple[str, ...] | set[str] = ()) -> list[MailMessage]:
+    def receive(
+        self,
+        *,
+        exclude_types: tuple[str, ...] | set[str] = (),
+        ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> list[MailMessage]:
+        target_ids = set(ids) if ids is not None else None
+        if target_ids is not None and not target_ids:
+            return []
         cached_stamp = _EMPTY_MAILBOX_STAMPS.get(self.path)
         if cached_stamp is not None and _mailbox_stat(self.path) == cached_stamp:
             return []
@@ -173,7 +181,9 @@ class FileMailbox:
             changed = False
             for message in messages:
                 if not message.get("read"):
-                    if excluded and message.get("type", "text") in excluded:
+                    skip_type = bool(excluded and message.get("type", "text") in excluded)
+                    skip_id = target_ids is not None and str(message.get("id", "")) not in target_ids
+                    if skip_type or skip_id:
                         still_unread = True
                     else:
                         unread.append(MailMessage.from_dict(message))
@@ -192,3 +202,7 @@ class FileMailbox:
                         _EMPTY_MAILBOX_STAMPS.clear()
                     _EMPTY_MAILBOX_STAMPS[self.path] = stamp
             return unread
+
+    def ack(self, ids: set[str] | list[str] | tuple[str, ...]) -> list[MailMessage]:
+        """仅消费指定 ID 的消息，避免覆盖 peek 与 consume 之间新到达的投递。"""
+        return self.receive(ids=ids)

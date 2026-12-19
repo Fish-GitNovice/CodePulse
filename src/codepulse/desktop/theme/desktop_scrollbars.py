@@ -159,6 +159,98 @@ class ReasoningScrollBar(QScrollBar):
                     width=5.2, height=3.7, radius=0.75)
 
 
+class PillScrollBar(QScrollBar):
+    """Always-visible, antialiased rounded pill scrollbar for compact popup lists."""
+
+    TRACK_WIDTH = 10
+    HANDLE_WIDTH = 6
+    RIGHT_GAP = 1
+    MIN_HANDLE_LENGTH = 24
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Vertical, parent)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self._hover_control = QStyle.SubControl.SC_None
+        self.setMouseTracking(True)
+        # Explicitly reset margin/padding/border so ancestor QSS cannot squeeze the thumb.
+        self.setStyleSheet(
+            f'QScrollBar:vertical {{ background:transparent; width:{self.TRACK_WIDTH}px;'
+            ' margin:2px 0; padding:0; border:0; }'
+            f'QScrollBar::handle:vertical {{ background:transparent;'
+            f' min-height:{self.MIN_HANDLE_LENGTH}px; margin:0; padding:0; border:0; }}'
+            'QScrollBar::sub-line:vertical, QScrollBar::add-line:vertical {'
+            ' background:transparent; height:0; margin:0; border:0; }'
+            'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }'
+        )
+        self.valueChanged.connect(self._sync_hover)
+        self.rangeChanged.connect(self._sync_hover)
+        self.sliderPressed.connect(self.update)
+        self.sliderReleased.connect(self.update)
+
+    def handle_rect(self) -> QRectF:
+        """Return the pill handle geometry with full semicircular end caps."""
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        slider = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, option,
+            QStyle.SubControl.SC_ScrollBarSlider, self,
+        )
+        if slider.isEmpty():
+            return QRectF()
+        width = float(min(self.HANDLE_WIDTH, max(2, self.width() - self.RIGHT_GAP)))
+        x = max(0.0, self.width() - width - self.RIGHT_GAP)
+        height = max(width, float(slider.height()) - 1.0)
+        return QRectF(x, slider.y() + 0.5, width, height)
+
+    def _set_hover(self, pos) -> None:
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        control = self.style().hitTestComplexControl(
+            QStyle.ComplexControl.CC_ScrollBar, option, pos, self,
+        )
+        if control != self._hover_control:
+            self._hover_control = control
+            self.update()
+
+    def _sync_hover(self, *_) -> None:
+        if self.underMouse():
+            self._set_hover(self.mapFromGlobal(QCursor.pos()))
+
+    def enterEvent(self, event):
+        self._set_hover(event.position().toPoint())
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        self._set_hover(event.position().toPoint())
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self._set_hover(event.position().toPoint())
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover_control = QStyle.SubControl.SC_None
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        if self.maximum() <= self.minimum():
+            return
+        rect = self.handle_rect()
+        if rect.isEmpty():
+            return
+        slider = QStyle.SubControl.SC_ScrollBarSlider
+        active = self._hover_control == slider or self.isSliderDown()
+        color = theme.token_color('scrollbar_hover' if active else 'scrollbar')
+        radius = rect.width() / 2.0
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(rect, radius, radius)
+
+
 class RevealScrollBar(QScrollBar):
     """悬停才显形的细把手：鼠标落进滚动槽淡入，移开淡出（2026-10-20 用户定稿）。
 

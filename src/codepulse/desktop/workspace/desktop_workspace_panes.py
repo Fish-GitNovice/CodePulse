@@ -24,7 +24,7 @@ from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 from codepulse.font_catalog import UI_FONT_STACK
 from codepulse.desktop.theme.desktop_ui import draw_chevron, draw_hairline, navigation_font
 from codepulse.desktop.theme.desktop_typography import set_ui_height, text_font
-from codepulse.desktop.theme.svg_icon import svg_pixmap as svg_pixmap
+from codepulse.desktop.theme.svg_icon import REFRESH_ICON_SVG, svg_pixmap as svg_pixmap
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
 from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR
 from codepulse.desktop.theme.desktop_scrollbars import (
@@ -202,14 +202,8 @@ ICONS = {
     "close": '<path d="M6 6l12 12M18 6 6 18"/>',
     "fit": '<path d="M8 3H4v4m12-4h4v4M4 17v4h4m12-4v4h-4"/>',
     "save": '<path d="M12 3v12m-5-5 5 5 5-5M4 18v3h16v-3"/>',
-    # 两个半圆弧 + 实心三角箭头（半径 7，圆心 12,12，缺口对称落在 0°/180°）。
-    # 早先的箭头是两条短折线：18px 下只剩一个拐角，"箭头"读不出来；实心三角在
-    # 27 个物理像素里仍是一个干净的楔形，转圈时每一帧的朝向也一眼看得懂。
-    # 三角的底边压在弧尾（沿切线回退 0.55），不是另贴一个点，旋转时不会脱开。
-    "refresh": '<path d="M5.42 9.61A7 7 0 0 1 18.6 9.61"/>'
-               '<path d="M18.58 14.39A7 7 0 0 1 5.4 14.39"/>'
-               '<path d="M15.83 9.65L19.71 12.71L20.71 7.87Z" fill="currentColor" stroke="none"/>'
-               '<path d="M8.17 14.35L4.29 11.29L3.29 16.13Z" fill="currentColor" stroke="none"/>',
+    # 双弧顺时针折角箭头（与用量统计页共用 REFRESH_ICON_SVG，360° 旋转无裁切）。
+    "refresh": REFRESH_ICON_SVG,
     "changes": '<path d="M6 4v11a4 4 0 0 0 4 4h8M6 9h6a4 4 0 0 1 4 4v6"/><circle cx="6" cy="4" r="2"/><circle cx="18" cy="19" r="2"/>',
     "search": '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
     "browser": '<g stroke-width="1.5"><circle cx="12" cy="12" r="9.5"/>'

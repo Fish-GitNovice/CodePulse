@@ -1,7 +1,10 @@
 """Pick a checkpoint, then choose code and/or conversation restoration."""
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
+
+from ..terminal_text import strip_terminal_escapes
 
 
 class RewindScreen(ModalScreen[tuple[int, str] | None]):
@@ -19,7 +22,10 @@ class RewindScreen(ModalScreen[tuple[int, str] | None]):
 
     def compose(self) -> ComposeResult:
         yield Static("回滚检查点 · Esc 取消", id="rewind-title")
-        yield OptionList(*(f"{i + 1}. {s.label}" for i, s in enumerate(self.snapshots)), id="rewind-options")
+        yield OptionList(
+            *(Text(f"{i + 1}. {strip_terminal_escapes(str(s.label))}") for i, s in enumerate(self.snapshots)),
+            id="rewind-options",
+        )
 
     def on_mount(self) -> None:
         self.query_one(OptionList).focus()

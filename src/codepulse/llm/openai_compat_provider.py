@@ -15,6 +15,7 @@ from uuid import uuid4
 from typing import TYPE_CHECKING, Any, AsyncIterator
 from urllib.parse import urlsplit
 
+import httpx
 import openai as _openai
 from openai import AsyncOpenAI
 
@@ -69,6 +70,7 @@ class OpenAICompatProvider:
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._max_output_tokens = output_budget(cfg)
+        self._explicit_output_budget = cfg.max_output_tokens is not None
         # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
         self._reasoning_active = reasoning_active(cfg)
         # 档位在构造期已经烘进 cfg（with_reasoning_level），这里只留个标签给环境块。
@@ -241,7 +243,7 @@ class OpenAICompatProvider:
                             call_index = existing if existing is not None else (max(calls, default=-1) + 1)
                         else:
                             call_index = max(calls, default=0)
-                        state = calls.setdefault(call_index, {"id": "", "name": "", "args": [], "started": False})
+                        state = calls.setdefault(call_index, {"id": "", "emitted_id": "", "name": "", "args": [], "started": False})
                         if delta.id:
                             state["id"] = delta.id
                         if delta.function:
@@ -249,12 +251,16 @@ class OpenAICompatProvider:
                                 state["name"] += delta.function.name
                             if delta.function.arguments:
                                 state["args"].append(delta.function.arguments)
-                            if state["id"] and state["name"] and not state["started"] and state["args"]:
+                            if state["name"] and not state["started"] and state["args"]:
+                                # Emit as soon as name and first argument fragment exist, even if
+                                # a relay defers or omits delta.id; reuse the same emitted_id through completion.
+                                emitted_id = state["id"] or f"call_{call_namespace}_{call_index}"
+                                state["emitted_id"] = emitted_id
                                 state["started"] = True
-                                yield ToolCallStart(state["id"], state["name"])
-                                yield ToolCallDelta("".join(state["args"]), state["id"])
+                                yield ToolCallStart(emitted_id, state["name"])
+                                yield ToolCallDelta("".join(state["args"]), emitted_id)
                             elif state["started"] and delta.function.arguments:
-                                yield ToolCallDelta(delta.function.arguments, state["id"])
+                                yield ToolCallDelta(delta.function.arguments, state["emitted_id"] or state["id"])
             if stop_reason is None:
                 raise UpstreamError("Chat Completions 异常断流，未收到 finish_reason")
             if stop_reason == "length":
@@ -269,7 +275,7 @@ class OpenAICompatProvider:
                 call = calls[index]
                 # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验
                 # 拒掉整轮。用响应命名空间与流内序号生成 ID，跨响应不冲突。
-                call_id = call["id"] or f"call_{call_namespace}_{index}"
+                call_id = call.get("emitted_id") or call["id"] or f"call_{call_namespace}_{index}"
                 full_args = "".join(call["args"])
                 if not call['started']:
                     yield ToolCallStart(call_id, call['name'])
@@ -321,4 +327,24 @@ class OpenAICompatProvider:
                 ) from e
             raise LLMError(
                 f"兼容接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
+        except _openai.APIError as e:
+            if looks_like_prompt_too_long(e):
+                raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{safe_error_text(e)}") from e
+            text_lower = str(e).lower()
+            if "rate_limit" in text_lower or "rate limit" in text_lower or "429" in text_lower:
+                raise RateLimitError(
+                    f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                    retry_after=parse_retry_after(e),
+                ) from e
+            if any(tok in text_lower for tok in ("overloaded", "server_error", "internal", "temporarily", "timeout", "502", "503", "504", "529")):
+                raise UpstreamError(
+                    f"兼容接口流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+                ) from e
+            raise LLMError(
+                f"兼容接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
+        except httpx.HTTPError as e:
+            raise NetworkError(
+                f"兼容接口流式传输中断（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e

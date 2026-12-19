@@ -75,3 +75,48 @@ async def test_partial_page_is_not_marked_complete(tool, tmp_path):
     page2 = await tool.execute({"path": str(file), "offset": 101, "limit": 100})
     assert page2.code == "ok"
     assert "101\tline 101" in page2.content
+
+
+@pytest.mark.asyncio
+async def test_deleted_conversation_address_reuse_never_hits_read_cache(tool, tmp_path):
+    """删除旧 Conversation 后即使内存地址被复用，新会话首次读取也不得误判 already_read。"""
+    import gc
+    from codepulse.agent.context import active_agent
+    from codepulse.conversation import Conversation
+
+    file = _write(tmp_path, 20)
+
+    class _DummyRuntime:
+        def __init__(self, root: Path):
+            self.tool_results_dir = root / ".tool_results"
+
+    class _DummyContextManager:
+        def __init__(self, root: Path):
+            self.runtime = _DummyRuntime(root)
+
+    class _DummyAgent:
+        def __init__(self, root: Path):
+            self.context_manager = _DummyContextManager(root)
+
+    agent = _DummyAgent(tmp_path)
+    conv1 = Conversation()
+    old_id = id(conv1)
+    with active_agent(agent, conv1):
+        first = await tool.execute({"path": str(file)})
+        assert first.code == "ok"
+    del conv1
+    gc.collect()
+
+    reused = None
+    allocated = []
+    for _ in range(128):
+        candidate = Conversation()
+        if id(candidate) == old_id:
+            reused = candidate
+            break
+        allocated.append(candidate)
+    target = reused or Conversation()
+    with active_agent(agent, target):
+        second = await tool.execute({"path": str(file)})
+        assert second.code == "ok"
+        assert "line 1" in second.content

@@ -34,6 +34,9 @@ class ReferenceChrome:
         embedded_settings = settings and not w._settings_dialog.isWindow()
         automation = getattr(w, '_automation_active', False)
         plugins = getattr(w, '_plugins_active', False)
+        usage = getattr(w, '_usage_active', False)
+        inbox = getattr(w, '_inbox_active', False)
+        runtime = getattr(w, '_runtime_active', False)
         plugin_config = settings and bool(getattr(w._settings_dialog, '_plugin_id', None))
         side_hidden = w.navigation_sidebar.isHidden()
         if w.side_toggle.isChecked() != side_hidden:
@@ -43,7 +46,7 @@ class ReferenceChrome:
             dest_checked = settings and not plugin_config
             if navigation.settings_destination.isChecked() != dest_checked:
                 navigation.settings_destination.setChecked(dest_checked)
-        show_dest = bool(embedded_settings or automation or plugins)
+        show_dest = bool(embedded_settings or automation or plugins or usage or inbox or runtime)
         if w.conversation_header.isHidden() != show_dest:
             w.conversation_header.setVisible(not show_dest)
         if w.destination_title.isHidden() == show_dest:
@@ -59,7 +62,10 @@ class ReferenceChrome:
         dest_text = (f"插件 / {plugin_title}" if plugin_config and plugin_title else
                      "插件" if plugin_config else
                      "设置" if embedded_settings else
-                     "定时任务" if automation else "插件")
+                     "收件箱" if inbox else
+                     "运行与诊断" if runtime else
+                     "定时任务" if automation else
+                     "用量统计" if usage else "插件")
         if w.destination_title.text() != dest_text:
             w.destination_title.setText(dest_text)
         if hasattr(w, 'schedules_button') and w.schedules_button.isChecked() != bool(automation):
@@ -67,6 +73,8 @@ class ReferenceChrome:
         plugins_checked = bool(plugins or plugin_config)
         if hasattr(w, 'plugins_button') and w.plugins_button.isChecked() != plugins_checked:
             w.plugins_button.setChecked(plugins_checked)
+        if hasattr(w, 'usage_button') and w.usage_button.isChecked() != bool(usage):
+            w.usage_button.setChecked(usage)
         if w.file_workspace.toggle_button.text():
             w.file_workspace.toggle_button.setText('')
         count = len(w.file_workspace.paths)
@@ -84,3 +92,6 @@ class ReferenceChrome:
                 overview_ctrl.hide_floating()
         # 面板打开时顶栏那枚开关让位给面板自己的标题栏按钮。
         w.file_workspace.sync_toggle_visibility()
+        rail = getattr(w, "left_rail", None)
+        if rail is not None:
+            rail.sync_state()

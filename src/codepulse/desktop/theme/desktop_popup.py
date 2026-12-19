@@ -66,10 +66,10 @@ QPushButton:hover, QPushButton:focus {{ background: {POPUP_HOVER}; }}
 QPushButton:pressed {{ background: #e9edef; }}
 QPushButton:disabled {{ color: #a0a4aa; }}
 QScrollArea, QAbstractItemView {{ background: transparent; border: none; outline: none; }}
-QScrollBar:vertical {{ background: transparent; width: 8px; }}
-QScrollBar::handle:vertical {{ background: #c4c9ce; border-radius: 3px; min-height: 25px; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; padding: 0; border: none; }}
+QScrollBar::handle:vertical {{ background: #c4c9ce; border-radius: 4px; min-height: 25px; margin: 0; border: none; }}
 QScrollBar::handle:vertical:hover {{ background: {POPUP_MUTED}; }}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 """
 MENU_ROW_STYLE = f"""

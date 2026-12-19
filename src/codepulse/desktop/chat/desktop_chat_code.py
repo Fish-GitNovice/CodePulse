@@ -752,9 +752,15 @@ class CodeCardMixin:
                     emphasis.clearProperty(QTextFormat.Property.FontPointSize)
                     emphasis.setProperty(QTextFormat.Property.FontPixelSize, size)
                     between_code = _is_between_code_fragments(run_flags, idx)
-                    emphasis.setFontWeight(
-                        400 if _isolated_emphasis(fragment_text, block.text(), between_code=between_code) else 700
-                    )
+                    is_isolated = _isolated_emphasis(fragment_text, block.text(), between_code=between_code)
+                    emphasis.setFontWeight(400 if is_isolated else 700)
+                    if (not is_isolated and not quote_level and getattr(self, "role", None) != "user"
+                            and not emphasis.isAnchor() and not emphasis.fontFixedPitch()):
+                        fg = emphasis.foreground().color().name().lower()
+                        if (not emphasis.hasProperty(QTextFormat.Property.ForegroundBrush)
+                                or fg in {typography.LIGHT_INK, typography.DARK_INK,
+                                          typography.LIGHT_STRONG_INK, typography.DARK_STRONG_INK}):
+                            emphasis.setForeground(theme.color(typography.STRONG_INK))
                     cursor.setPosition(position)
                     cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(emphasis)
@@ -1180,6 +1186,7 @@ class CodeCardMixin:
             # 只有夹在正文里的行内芯片按 INLINE_CODE_SCALE 缩一档。
             fenced = (block_style.hasProperty(QTextFormat.Property.BlockCodeFence)
                       or block_style.hasProperty(QTextFormat.Property.BlockCodeLanguage))
+            in_quote = bool(block_style.intProperty(QTextFormat.Property.BlockQuoteLevel))
             block_frags = []
             iterator = block.begin()
             while not iterator.atEnd():
@@ -1196,27 +1203,44 @@ class CodeCardMixin:
                         fragment.text(),
                         code,
                         fmt.fontWeight(),
+                        in_quote,
+                        fmt.isAnchor(),
+                        fmt.hasProperty(QTextFormat.Property.ForegroundBrush),
+                        fmt.foreground().color().name().lower(),
                     ))
                 iterator += 1
-            frag_flags = [(txt, is_code) for _, _, txt, is_code, _ in block_frags]
+            frag_flags = [(txt, is_code) for _, _, txt, is_code, *_ in block_frags]
             block_text = block.text()
-            for idx, (f_pos, f_len, f_txt, code, weight) in enumerate(block_frags):
+            for idx, (f_pos, f_len, f_txt, code, weight, frag_quote, is_anchor, has_fg, fg) in enumerate(block_frags):
                 if (not code and weight >= 600
                         and _isolated_emphasis(
                             f_txt, block_text, between_code=_is_between_code_fragments(frag_flags, idx)
                         )):
                     weight = 400
-                ranges.append((max(start, f_pos), min(end, f_pos + f_len), code, weight, fenced))
+                ranges.append((max(start, f_pos), min(end, f_pos + f_len), code, weight, fenced,
+                               frag_quote, is_anchor, has_fg, fg))
             block = block.next()
         inline_size = max(1, round(self.font_size * typography.INLINE_CODE_SCALE))
         family = self.font_family
+        neutral_inks = {
+            typography.LIGHT_INK, typography.DARK_INK,
+            typography.LIGHT_STRONG_INK, typography.DARK_STRONG_INK,
+        }
+        strong_ink = theme.color(typography.STRONG_INK)
+        strong_ranges: list[tuple[int, int]] = []
         merged: list[tuple[int, int, QTextCharFormat]] = []
-        for begin, finish, code, weight, fenced in ranges:
+        for begin, finish, code, weight, fenced, frag_quote, is_anchor, has_fg, fg in ranges:
             if finish <= begin:
                 continue
             inline_code = code and not fenced
             size = inline_size if inline_code else self.font_size
             preserve_bold = not code and weight >= 600
+            if (preserve_bold and not frag_quote and not is_anchor and getattr(self, "role", None) != "user"
+                    and (not has_fg or fg in neutral_inks)):
+                if strong_ranges and strong_ranges[-1][1] == begin:
+                    strong_ranges[-1] = (strong_ranges[-1][0], finish)
+                else:
+                    strong_ranges.append((begin, finish))
             style = _normalized_char_format(size, code, preserve_bold, inline_code, family)
             if merged and merged[-1][1] == begin and merged[-1][2] is style:
                 prev_b, _, prev_s = merged[-1]
@@ -1230,6 +1254,13 @@ class CodeCardMixin:
             cursor.setPosition(begin)
             cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
             cursor.mergeCharFormat(style)
+        if strong_ranges:
+            strong_style = QTextCharFormat()
+            strong_style.setForeground(strong_ink)
+            for begin, finish in strong_ranges:
+                cursor.setPosition(begin)
+                cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
+                cursor.mergeCharFormat(strong_style)
 
     def _code_block_ranges(self, *, document=None):
         """找出围栏代码块：连续整行都是等宽字体的段落。

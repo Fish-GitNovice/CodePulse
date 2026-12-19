@@ -379,8 +379,9 @@ def test_hook_inheritance_reads_the_users_config_not_the_probe_sandbox(repo):
                 "GIT_CONFIG_KEY_0": "core.hooksPath",
                 "GIT_CONFIG_VALUE_0": "sandbox-value"}
     sandbox = inspection_environment(injected)
-    assert sandbox["GIT_CONFIG_COUNT"] == "4"
-    assert [sandbox[f"GIT_CONFIG_KEY_{index}"] for index in range(4)].count("core.hooksPath") == 2
+    count = int(sandbox["GIT_CONFIG_COUNT"])
+    assert count == 7
+    assert [sandbox[f"GIT_CONFIG_KEY_{index}"] for index in range(count)].count("core.hooksPath") == 2
     clean = config_environment(injected)
     assert not any(name.startswith("GIT_CONFIG_") for name in clean)
     assert clean["GIT_TERMINAL_PROMPT"] == "0" and clean["NoDefaultCurrentDirectoryInExePath"] == "1"
@@ -1024,3 +1025,32 @@ def test_worktree_core_tools_handle_deep_paths(repo):
 
     asyncio.run(check())
     assert "return 2" in win_long_path(nested / "deep_file.py").read_text(encoding="utf-8")
+
+
+def test_remove_path_aborts_before_branch_or_metadata_cleanup_when_rmtree_fails(repo, monkeypatch):
+    import shutil
+    import codepulse.worktree.manager as wm
+
+    manager = Manager(repo)
+    worktree = asyncio.run(manager.create("keep-branch", "HEAD", manual=True))
+    wt_path = Path(worktree.path)
+    meta_file = manager.metadata_dir / f"{wt_path.name}.json"
+    assert meta_file.is_file()
+
+    async def failing_git(root, *args):
+        if args and args[0] == "worktree" and args[1] == "remove":
+            raise RuntimeError("locked")
+        raise AssertionError(f"unexpected git call after rmtree failure: {args}")
+
+    def failing_rmtree(p, *args, **kwargs):
+        raise PermissionError("file in use")
+
+    monkeypatch.setattr(wm, "run_git", failing_git)
+    monkeypatch.setattr(shutil, "rmtree", failing_rmtree)
+
+    with pytest.raises(RuntimeError, match="无法彻底删除 Worktree 目录"):
+        asyncio.run(manager._remove_path(wt_path, worktree.branch))
+
+    assert wt_path.exists()
+    assert meta_file.is_file()
+    assert worktree.branch in git(["branch", "--list"], repo).stdout

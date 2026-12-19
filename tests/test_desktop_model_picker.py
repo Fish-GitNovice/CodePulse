@@ -307,6 +307,21 @@ def test_model_choice_page_switches_model_and_uses_its_supported_effort_levels(c
     assert client.provider_menu.level_text() == "Low"
 
 
+def test_reasoning_picker_tooltip_warns_when_api_effort_differs_from_ui_label(client):
+    client.providers = [
+        ProviderConfig("OpenAI", "openai", "unused", "gpt-6"),
+    ]
+    client._rebuild_provider_menu()
+    client.provider_menu.setCurrentIndex(0)
+    client.reasoning_menu.setCurrentIndex(0)  # Low -> API medium
+    settle(client)
+    assert "medium" in client.reasoning_menu.toolTip()
+    root, submenu = open_effort(client, model_index=0)
+    assert "medium" in submenu.rows[0].toolTip()
+    assert submenu.rows[1].toolTip() == ""
+    root.close()
+
+
 def test_model_reasoning_levels_are_independent_across_models_and_restarts(client):
     """每个模型的推理等级独立存储：改一个不会连带改变其他模型，且重启后仍各自保留。"""
     root, submenu = open_effort(client, model_index=0)
@@ -444,7 +459,7 @@ def test_long_model_name_elides_instead_of_widening_the_popup(client):
     from codepulse.desktop.chat.desktop_model_picker import ROW_RIGHT_RESERVE
     from codepulse.desktop.theme.desktop_ui import elide
 
-    long_name = "anthropic-claude-3-5-sonnet-20241022-thinking-preview"
+    long_name = "anthropic-claude-3-5-sonnet-20241022-thinking-preview-extended-context-20261231"
     client.providers = list(client.providers) + [
         replace(client.providers[0], name="long", model=long_name)
     ]
@@ -454,10 +469,11 @@ def test_long_model_name_elides_instead_of_widening_the_popup(client):
     QApplication.processEvents()
     page = root.choice_page
     row = page.rows[-1]
-    assert row.text() == "Anthropic-Claude-3-5-Sonnet-20241022-Thinking-Preview"
+    assert row.text() == "Anthropic-Claude-3-5-Sonnet-20241022-Thinking-Preview-Extended-Context-20261231"
     assert not row.toolTip()
     assert row.width() <= page.width(), "行宽应跟随弹层，而不是被模型名撑开"
-    text_width = row.width() - 10 - row.LOGO - row.LOGO_GAP - ROW_RIGHT_RESERVE
+    # 绘制时 inside_stroke_rect 左右各收 2px，文本预算要扣掉这 4px。
+    text_width = row.width() - 14 - row.LOGO - row.LOGO_GAP - ROW_RIGHT_RESERVE
     shown = elide(row.text(), row.label_font, text_width)
     assert shown != row.text() and shown.endswith("…")
     root.close()
@@ -518,7 +534,14 @@ def test_model_choice_rows_carry_the_brand_mark(client):
     assert row.icon_name.endswith("/deepseek"), "行图标应与胶囊一致地按模型名解析"
 
     image = _render(row)
-    assert _ink_pixels(image, 10 + row.LOGO) > 20, "logo 区域应画出图形，而不是留白"
+    logo_left = 10
+    logo_pixels = sum(
+        1
+        for x in range(logo_left, logo_left + row.LOGO)
+        for y in range(image.height())
+        if image.pixelColor(x, y).alpha() > 20
+    )
+    assert logo_pixels > 20, "logo 区域应画出图形，而不是留白"
     root.close()
 
 
@@ -709,3 +732,183 @@ def test_model_popup_and_submenu_never_exceed_window_or_screen(client):
     finally:
         if root.isVisible():
             root.close()
+
+
+# ── 按连接分组的模型清单 ──────────────────────────────────────────────
+
+def _grouped_selector():
+    from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
+
+    providers = [
+        ProviderConfig(
+            "dashscope-2", "openai-compat", "offline-key", "deepseek-v4.1-flash-1214",
+            base_url="https://dashscope.example/v1", display_name="百炼", connection_id="dashscope",
+        ),
+        ProviderConfig(
+            "maas", "openai-compat", "offline-key", "deepseek-v4.1-flash-1214",
+            base_url="https://maas.example/v1", display_name="蚂蚁数科", connection_id="maas",
+        ),
+        ProviderConfig(
+            "moonshot", "openai-compat", "offline-key", "kimi-k3",
+            base_url="https://moonshot.example/v1", display_name="Kimi", connection_id="moonshot",
+        ),
+        ProviderConfig(
+            "zhipu", "openai-compat", "offline-key", "glm-5.3-flash",
+            base_url="https://zhipu.example/v1", display_name="智谱", connection_id="zhipu",
+        ),
+        ProviderConfig(
+            "magpie", "openai-compat", "magpie-codepulse", "raccoon/sn-deepseek-v4-1-flash-1214",
+            base_url="http://127.0.0.1:3425/v1", display_name="Magpie",
+        ),
+    ]
+    selector = ModelReasoningSelector()
+    for provider in providers:
+        selector.add_provider(provider)
+    selector.setCurrentIndex(0)
+    return selector
+
+
+def test_model_menu_groups_models_by_connection(app):
+    """多连接时按 display_name 分组：连接名作为小标题放在每组模型上方（上下结构）。"""
+    from codepulse.desktop.chat.desktop_model_picker import (
+        GROUP_HEADER_HEIGHT,
+        LIST_MAX_HEIGHT,
+        ModelSettingsPopup,
+    )
+    from codepulse.desktop.theme.desktop_popup import POPUP_ROW_HEIGHT
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    selector = _grouped_selector()
+    popup = ModelSettingsPopup(selector)
+    try:
+        page = popup.choice_page
+        headers = page.group_headers
+        assert [header.label for header in headers] == ["百炼", "蚂蚁数科", "Kimi", "智谱", "Magpie"]
+        assert [header.active for header in headers] == [True, False, False, False, False]
+        assert [widget.text for widget in page.header_widgets] == [
+            "百炼", "蚂蚁数科", "Kimi", "智谱", "Magpie",
+        ]
+        assert [row.text() for row in popup.rows] == [
+            "DeepSeek-V4.1-Flash-1214",
+            "DeepSeek-V4.1-Flash-1214",
+            "Kimi-K3",
+            "GLM-5.3-Flash",
+            "Sn-DeepSeek-V4-1-Flash-1214",
+        ]
+        # 连接名只挂在每组首行上方，后续行不重复。
+        assert page.group_meta == [
+            ("百炼", True),
+            ("蚂蚁数科", False),
+            ("Kimi", False),
+            ("智谱", False),
+            ("Magpie", False),
+        ]
+        # 组首行上方的小标题控件在布局里排在对应行之前。
+        layout = page.scroll.widget().layout()
+        order = [layout.itemAt(i).widget() for i in range(layout.count())]
+        assert order[0] is page.header_widgets[0] and order[1] is popup.rows[0]
+        assert order[2] is page.header_widgets[1] and order[3] is popup.rows[1]
+        assert popup.rows[0].accessibleName() == "百炼 · DeepSeek-V4.1-Flash-1214"
+        assert popup.rows[1].accessibleName() == "蚂蚁数科 · DeepSeek-V4.1-Flash-1214"
+        # 网关渠道前缀（sn-deepseek…）也应识别为 DeepSeek 品牌，而不是退回通用芯片。
+        assert popup.rows[4].icon_name.endswith("/deepseek")
+        expected = min(
+            ui_px(LIST_MAX_HEIGHT),
+            len(popup.rows) * ui_px(POPUP_ROW_HEIGHT)
+            + len(page.header_widgets) * ui_px(GROUP_HEADER_HEIGHT),
+        )
+        assert page.scroll.height() == expected
+        selector.refresh_summary()
+        assert "百炼 · DeepSeek-V4.1-Flash-1214" in selector.accessibleName()
+    finally:
+        popup.close()
+        selector.deleteLater()
+
+
+def test_grouped_model_menu_keeps_rows_wide_and_headers_compact(app):
+    """上下结构：模型行从最左侧起排（不再被连接名栏挤窄），小标题行保持紧凑。"""
+    from codepulse.desktop.chat.desktop_model_picker import (
+        GROUP_HEADER_HEIGHT,
+        LIST_MAX_HEIGHT,
+        ModelSettingsPopup,
+        ROW_LOGO,
+    )
+    from codepulse.desktop.theme.desktop_popup import POPUP_ROW_HEIGHT
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    selector = _grouped_selector()
+    popup = ModelSettingsPopup(selector)
+    try:
+        page = popup.choice_page
+        widest = popup.rows[4]
+        assert widest.text() == "Sn-DeepSeek-V4-1-Flash-1214"
+        from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+        from codepulse.desktop.theme.desktop_ui import elide
+        content = popup.width() - 2 * (POPUP_MARGIN + 4) - 4
+        budget = content - 10 - widest.LOGO - widest.LOGO_GAP - 26
+        assert elide(widest.text(), widest.label_font, budget) == widest.text(), "最长模型名应完整显示，不再被连接名栏挤掉"
+        assert ui_px(GROUP_HEADER_HEIGHT) <= ui_px(20), "小标题行应比模型行明显矮，避免卡片再次被拉长"
+        # 行内不再预留连接名栏：logo 直接贴在行左侧内边距后。
+        row = popup.rows[0]
+        image = _render(row)
+        logo_left = 10
+        logo_pixels = sum(
+            1
+            for x in range(logo_left, logo_left + ROW_LOGO)
+            for y in range(image.height())
+            if image.pixelColor(x, y).alpha() > 20
+        )
+        assert logo_pixels > 20
+        expected = min(
+            ui_px(LIST_MAX_HEIGHT),
+            len(page.rows) * ui_px(POPUP_ROW_HEIGHT)
+            + len(page.header_widgets) * ui_px(GROUP_HEADER_HEIGHT),
+        )
+        assert page.scroll.height() == expected
+    finally:
+        popup.close()
+        selector.deleteLater()
+
+
+def test_model_menu_stays_flat_for_a_single_connection(app):
+    """只有一个连接时不画分组标题，保持原来的平铺清单。"""
+    from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector, ModelSettingsPopup
+
+    selector = ModelReasoningSelector()
+    for model in ("kimi-k2", "kimi-k3"):
+        selector.add_provider(ProviderConfig(
+            "moonshot", "openai-compat", "offline-key", model,
+            base_url="https://moonshot.example/v1", display_name="Kimi", connection_id="moonshot",
+        ))
+    popup = ModelSettingsPopup(selector)
+    try:
+        assert popup.choice_page.group_headers == []
+        assert [row.text() for row in popup.rows] == ["Kimi-K2", "Kimi-K3"]
+    finally:
+        popup.close()
+        selector.deleteLater()
+
+
+def test_model_menu_height_caps_when_many_groups_overflow(app):
+    """分组标题也计入高度；连接很多时封顶并交给滚动条。"""
+    from codepulse.desktop.chat.desktop_model_picker import (
+        LIST_MAX_HEIGHT,
+        ModelReasoningSelector,
+        ModelSettingsPopup,
+    )
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    selector = ModelReasoningSelector()
+    for index in range(12):
+        selector.add_provider(ProviderConfig(
+            f"conn-{index}", "openai-compat", "offline-key", f"acme-model-{index}",
+            base_url=f"https://acme{index}.example/v1", display_name=f"连接 {index}", connection_id=f"conn-{index}",
+        ))
+    popup = ModelSettingsPopup(selector)
+    try:
+        assert len(popup.choice_page.group_headers) == 12
+        assert len(popup.choice_page.header_widgets) == 12
+        assert popup.choice_page.scroll.height() == ui_px(LIST_MAX_HEIGHT)
+    finally:
+        popup.close()
+        selector.deleteLater()

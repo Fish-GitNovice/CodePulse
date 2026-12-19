@@ -11,8 +11,10 @@ from codepulse.glass.surface import window_surface_path
 
 # 设置窗真正上屏后再淡入背板：背板若抢在窗口之前压暗宿主，用户看到的是
 # 整屏先黑一下、设置面板随后才出现（2026-12-15 用户反馈的打开闪烁）。
-# InOutCubic 前段变化很慢，即使提前一两帧开始也几乎看不出压暗。
-REVEAL_MS = 160
+# 淡入用 OutCubic 而不是 InOutCubic：后者前 1/4 只走 6%，加上等待上屏的
+# 一两帧，观感就是面板已经出来、背景却慢半拍才变暗（2026-12-19 用户反馈）。
+# OutCubic 第一帧就走 30%，背景与面板几乎同帧起步，尾部再柔和收住。
+REVEAL_MS = 140
 DISMISS_MS = 120
 
 
@@ -51,7 +53,6 @@ class SettingsBackdrop(QWidget):
         self._reveal_pending = False
         self.progress = 0.
         self.animation = QVariantAnimation(self)
-        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.animation.valueChanged.connect(self._set_progress)
         self.animation.finished.connect(self._finished)
         host.installEventFilter(self)
@@ -100,6 +101,10 @@ class SettingsBackdrop(QWidget):
     def _set_animation(self, target, duration):
         self.animation.stop()
         self.animation.setDuration(duration)
+        # 压暗（reveal）要立刻给反馈，用 OutCubic；淡出（dismiss）保持柔和收尾。
+        easing = (QEasingCurve.Type.OutCubic if target > self.progress
+                  else QEasingCurve.Type.InOutCubic)
+        self.animation.setEasingCurve(easing)
         self.animation.setStartValue(self.progress)
         self.animation.setEndValue(target)
 

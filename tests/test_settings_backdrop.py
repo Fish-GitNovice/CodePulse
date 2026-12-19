@@ -1,7 +1,7 @@
 """The settings shade tracks theme/lifecycle without blocking live replies."""
 from dataclasses import replace
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
@@ -154,6 +154,34 @@ def test_backdrop_stays_clear_until_the_settings_window_is_on_screen(window):
     assert clear == original
     page._reveal_backdrop_now()
     complete_animation(backdrop)
+    assert backdrop.progress == 1.0
+
+
+def test_reveal_starts_on_the_next_event_loop_pass_without_polling(window):
+    """页面就绪且窗口已绘制后，背板应立刻起步，不能再靠 16ms 轮询 + 32ms 延时。"""
+    page = open_settings(window)
+    backdrop = page.backdrop
+    assert backdrop._reveal_pending is True
+    page._painted_since_show = True
+    bridge = getattr(page, "web_bridge", None)
+    if bridge is not None:
+        bridge._js_ready = True
+    page._try_reveal_backdrop()
+    QApplication.processEvents()
+    assert backdrop._reveal_pending is False
+    assert backdrop.animation.state() == QAbstractAnimation.State.Running
+
+
+def test_reveal_eases_in_fast_so_the_dim_tracks_the_panel(window):
+    """压暗用 OutCubic 快速起步：1/4 时长已走过半程，不再慢半拍。"""
+    page = open_settings(window)
+    backdrop = page.backdrop
+    page._reveal_backdrop_now()
+    assert backdrop.animation.easingCurve().type() == QEasingCurve.Type.OutCubic
+    duration = backdrop.animation.duration()
+    backdrop.animation.setCurrentTime(max(1, duration // 4))
+    assert backdrop.progress > 0.5
+    backdrop.animation.setCurrentTime(duration)
     assert backdrop.progress == 1.0
 
 

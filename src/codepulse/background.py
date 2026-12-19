@@ -226,7 +226,11 @@ def _signal_tree(process: subprocess.Popen) -> None:
             logging.getLogger(__name__).debug("taskkill 失败 pid=%s", pid, exc_info=True)
         return
     try:
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
+        pgid = os.getpgid(pid)
+        if pgid == pid and pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
     except (OSError, ProcessLookupError, PermissionError):
         try:
             os.kill(pid, signal.SIGKILL)

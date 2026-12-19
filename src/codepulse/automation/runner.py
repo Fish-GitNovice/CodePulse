@@ -70,7 +70,12 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     # 否则"key 只写在 ~/.codepulse/config.yaml"的用法会静默失败。
                     execution_policy = spec.get('execution') if isinstance(spec.get('execution'), dict) else {}
                     model_cfg = execution_policy.get('model_config_path')
-                    config_paths = [p for p in config_search_paths(task['project']) if p]
+                    model_scope = str(execution_policy.get('model_scope') or '').strip().lower()
+                    if model_scope == 'global':
+                        from ..config import user_config_path
+                        config_paths = [user_config_path()]
+                    else:
+                        config_paths = [p for p in config_search_paths(task['project']) if p]
                     if isinstance(model_cfg, str) and model_cfg.strip():
                         config_paths.append(Path(model_cfg))
                     # execute 子进程会被当前线程同步 wait() 与 kill_process_tree_sync() 回收，

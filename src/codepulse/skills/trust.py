@@ -30,6 +30,11 @@ def _script_hashes(base_dir: Path, command: list[str]) -> dict[str, str]:
     """Hash local helper script files referenced in a Skill tool command."""
     hashes: dict[str, str] = {}
     root = base_dir.resolve()
+    # Project skills live at <project>/.codepulse/skills/<name>; also hash relative
+    # scripts located elsewhere inside <project> so `../../../scripts/tool.py` cannot evade tampering checks.
+    project_boundary = root
+    if root.parent.name.lower() == "skills" and root.parent.parent.name.lower() == ".codepulse":
+        project_boundary = root.parent.parent.parent.resolve()
     for token in command:
         if not token or token.startswith("-"):
             continue
@@ -37,7 +42,7 @@ def _script_hashes(base_dir: Path, command: list[str]) -> dict[str, str]:
         target = candidate if candidate.is_absolute() else (root / candidate)
         try:
             resolved = target.resolve()
-            if resolved.is_file() and resolved.is_relative_to(root):
+            if resolved.is_file() and (resolved.is_relative_to(root) or resolved.is_relative_to(project_boundary)):
                 hashes[token] = hashlib.sha256(resolved.read_bytes()).hexdigest()
         except OSError:
             continue

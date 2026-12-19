@@ -354,6 +354,44 @@ def configure_windows_webengine_sandbox() -> str | None:
     return None
 
 
+_WINDOWS_WEBENGINE_GPU_WORKAROUND_FLAGS = (
+    "--disable-accelerated-2d-canvas",
+    "--disable-gpu-compositing",
+)
+_EXPLICIT_WEBENGINE_GPU_FLAGS = frozenset({
+    "--disable-accelerated-2d-canvas",
+    "--enable-accelerated-2d-canvas",
+    "--disable-gpu-compositing",
+    "--enable-gpu-compositing",
+    "--disable-gpu",
+    "--use-angle",
+    "--use-gl",
+    "--in-process-gpu",
+})
+
+
+def configure_windows_webengine_gpu_workaround() -> tuple[str, ...]:
+    """Avoid Chromium 140 / ANGLE D3D11 StateManager11 crashes on Windows.
+
+    Heavy 2D Canvas workloads combined with backdrop-filter compositing can
+    trigger an access violation inside ``Qt6WebEngineCore.dll`` (ANGLE
+    ``rx::StateManager11``, 0xc0000005), crashing the host ``pythonw.exe``
+    process. Disabling accelerated 2D canvas and GPU compositing routes those
+    paths through Skia's software rasterizer/compositor while keeping WebGL
+    hardware-accelerated. Respects explicit overrides already set in
+    ``QTWEBENGINE_CHROMIUM_FLAGS``.
+    """
+    if os.name != "nt":
+        return ()
+    tokens = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split()
+    lowered = {tok.split("=", 1)[0].lower() for tok in tokens}
+    if lowered & _EXPLICIT_WEBENGINE_GPU_FLAGS:
+        return ()
+    tokens.extend(_WINDOWS_WEBENGINE_GPU_WORKAROUND_FLAGS)
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(tokens)
+    return _WINDOWS_WEBENGINE_GPU_WORKAROUND_FLAGS
+
+
 def _report_job_status() -> None:
     """日志就绪后补报 Job Object 的降级情况（绑定发生在配置日志之前）。"""
     try:
@@ -420,6 +458,7 @@ def main() -> None:
 
     bind_process_job()
     webengine_sandbox_fallback = configure_windows_webengine_sandbox()
+    webengine_gpu_flags = configure_windows_webengine_gpu_workaround()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")
@@ -538,6 +577,12 @@ def main() -> None:
             "PySide6 二进制缺少 Users/ALL APPLICATION PACKAGES 读取执行权限（%s），"
             "已自动设置 QTWEBENGINE_DISABLE_SANDBOX=1 以防止右侧预览渲染进程 0xC0000135 崩溃。",
             webengine_sandbox_fallback,
+        )
+    if webengine_gpu_flags:
+        logging.getLogger(__name__).info(
+            "已自动追加 QTWEBENGINE_CHROMIUM_FLAGS=%s 以规避 Windows ANGLE D3D11 StateManager11 崩溃"
+            "（可通过显式设置 QTWEBENGINE_CHROMIUM_FLAGS 覆盖）。",
+            " ".join(webengine_gpu_flags),
         )
 
     # 启动卡已上屏：现在在后台对账上一实例崩溃留下的孤儿，不阻塞启动卡显示。

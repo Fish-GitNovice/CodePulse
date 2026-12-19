@@ -84,12 +84,13 @@ DeepSeek 思考开启时，自定义温度勾选框和数值框禁用，并显�
 
 | 接口 | 档位参数 | 说明 |
 | --- | --- | --- |
-| OpenAI Responses（gpt-5 / gpt-6） | `reasoning.effort` | 仅 GPT-5.2+ / GPT-6 提供“最高”（xhigh）；选了档位就按推理模式处理，不再发送 temperature / top_p |
-| Anthropic 4.6+ | `output_config.effort` | 自适应思考 + effort；opus 额外提供 max |
+| OpenAI Responses（gpt-5 / gpt-6） | `reasoning.effort` | 仅 GPT-5.2+ / GPT-6 提供“最高”（GPT-5.2+ 发送 `xhigh`，GPT-6 发送 `max`）；**GPT-6 的 `Low` 实际发送官方 `medium`**（避免暴露过弱的思考档位）；选了档位就按推理模式处理，不再发送 temperature / top_p |
+| Anthropic 4.6+ | `output_config.effort` | 自适应思考 + effort；opus 4.6 / 4.8+ 与 sonnet 4.8+ 提供 max（opus 4.7 的 Max 发送 `xhigh`） |
 | DeepSeek V4 / deepseek-pro / deepseek-flash | `reasoning_effort`（关闭时用 `thinking.type`） | 三档；思考模式下温度不生效 |
-| 百炼 DashScope 混合思考模型（qwen3.6 等） | `extra_body.thinking_budget` | 按输出上限的 25% / 50% / 75% 折算思考预算，正文至少留 2048；它与 `reasoning_effort` 互斥，只发前者 |
+| 百炼 DashScope 混合思考模型（qwen3.6 / glm-5.x / kimi-k3.x 等） | `extra_body.thinking_budget` | 按输出上限的 25% / 50% / 75% 折算思考预算（按厂商模型上限约束并按 1024 对齐，正文至少留 2048）；Qwen 3.8 改为直接发送 effort（**High 实际发送官方 `medium`**、Max 发送 `xhigh`） |
+| 未识别型号兜底（`reasoning_dialect` / `reasoning_efforts`） | 按声明方言与档位 | 可在配置或「设置 → 模型」单模型展开区指定 `effort` / `budget`（仅 `openai-compat`）及可用档位；`effort` 兜底含 `Max` 时默认安全映射为 `low / medium / high`，避免向仅认标准三档的兼容端点发送 `"max"` 引发 400（支持 `xhigh`/`max` 的网关可通过 `reasoning_effort_map` 显式覆盖） |
 
-百炼这类“预算方言”在思考模式下仍接受 temperature / top_p（官方推荐 0.6 / 0.95），不跟随 OpenAI / Anthropic 的剥除规则。后台链路（记忆提取、压缩摘要）不继承前台的等级：能关闭思考的模型直接关闭，关不掉的型号（gpt-5-pro、o1 系）把预算抬到思考下限之上；摘要请求还会按思考占用量追加输出预算，避免摘要被推理吃光后截断。
+百炼这类“预算方言”在思考模式下仍接受 temperature / top_p（官方推荐 0.6 / 0.95），不跟随 OpenAI / Anthropic 的剥除规则。前台对无法关闭思考的强制推理型号（`o1` / `o3` / `o4` / `gpt-5-pro` / `gpt-6-astra` 等）默认也会把未显式配置的输出预算抬到 `16384`（`MANDATORY_THINKING_BUDGET`）以上，避免首次请求被推理耗光；后台链路（记忆提取、压缩摘要）不继承前台的等级：能关闭思考的模型直接关闭，关不掉的型号把预算抬到思考下限之上；摘要请求还会按思考占用量追加输出预算，避免摘要被推理吃光后截断。
 
 ## 严格工具输出：按端点显式启用
 

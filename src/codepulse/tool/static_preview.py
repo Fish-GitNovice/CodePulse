@@ -197,10 +197,14 @@ class StaticPreviews:
 
     def start(self, entry: Path, *, scope: tuple[str, str] | None = None) -> dict[str, Any]:
         entry = Path(entry).resolve()
+        if not entry.is_file():
+            raise ValueError(f'静态预览入口必须是已存在的文件：{entry}')
         root = entry.parent
         norm_scope = scope_key(*scope) if scope and any(scope) else None
         changed_scope: tuple[str, str] | None = None
         evicted: list[tuple[ThreadingHTTPServer, threading.Thread]] = []
+        created_server: tuple[ThreadingHTTPServer, threading.Thread] | None = None
+        created_service_id: str | None = None
         with self._lock:
             item = self._servers.get(root)
             reused = bool(item and item[1].is_alive())
@@ -236,6 +240,7 @@ class StaticPreviews:
                                           name='codepulse-static-preview')
                 thread.start()
                 self._servers[root] = server, thread
+                created_server = (server, thread)
             server, _ = self._servers[root]
             url = f'http://127.0.0.1:{server.server_port}/{quote(entry.name)}'
             if norm_scope is not None:
@@ -250,15 +255,30 @@ class StaticPreviews:
                         scope=norm_scope,
                         started_at=existing.started_at if (existing and existing.status == running) else time.time(),
                     )
+                    if existing is None:
+                        created_service_id = service_id
                     changed_scope = norm_scope
         for old_server, old_thread in evicted:
             old_server.shutdown()
             old_server.server_close()
             old_thread.join(timeout=2)
         # Never use system HTTP proxies for our own loopback health check.
-        with build_opener(ProxyHandler({})).open(Request(url, method='HEAD'), timeout=3) as response:
-            if response.status != 200:
-                raise ValueError('静态入口探活失败')
+        try:
+            with build_opener(ProxyHandler({})).open(Request(url, method='HEAD'), timeout=3) as response:
+                if response.status != 200:
+                    raise ValueError('静态入口探活失败')
+        except Exception:
+            if created_server is not None:
+                with self._lock:
+                    if self._servers.get(root) == created_server:
+                        self._servers.pop(root, None)
+                    if created_service_id is not None:
+                        self._records.pop(created_service_id, None)
+                srv, thr = created_server
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=2)
+            raise
         if changed_scope is not None:
             self._notify(changed_scope)
         return {'status': 'ready', 'url': url, 'path': str(entry), 'reused': reused,

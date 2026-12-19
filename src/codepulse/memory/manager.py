@@ -10,7 +10,9 @@ from pathlib import Path
 
 import yaml
 
-from ..mutations import atomic_write
+from ..mutations import atomic_write, path_lock
+from ..permission.rule import secret_file_name
+from ..secret_guard import redact
 from ..userdirs import path as user_path
 
 MAX_ENTRYPOINT_LINES = 200
@@ -54,7 +56,8 @@ class MemoryFile:
 
 class MemoryManager:
     def __init__(self, work_dir: str | Path, user_dir: str | Path | None = None) -> None:
-        self.project_dir = Path(work_dir).resolve() / ".codepulse" / "memory"
+        self.project_root = Path(work_dir).resolve()
+        self.project_dir = self.project_root / ".codepulse" / "memory"
         self.user_dir = Path(user_dir or user_path("memory")).resolve()
         # 索引快照缓存：MEMORY.md 是 system prompt 的组成部分，桌面端每轮都会
         # 重建 system prompt。文本没变就复用上一份字符串，保证内容不变时
@@ -62,11 +65,30 @@ class MemoryManager:
         self._reminder_cache_key: tuple | None = None
         self._reminder_cache_text: str = ""
 
+    def _validated_dir(self, scope: str, directory: Path) -> Path | None:
+        """Ensure memory directory cannot escape its owning root via symlinks."""
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            return None
+        if scope == "project" and not resolved.is_relative_to(self.project_root):
+            return None
+        if scope == "user" and not resolved.is_relative_to(self.user_dir):
+            return None
+        return resolved
+
     def _scan(self) -> list[MemoryFile]:
         memories = []
         for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
+            base = self._validated_dir(scope, directory)
+            if base is None or not base.is_dir():
+                continue
             for path in directory.glob("*.md"):
-                if path.name == "MEMORY.md" or not path.resolve().is_relative_to(directory.resolve()):
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    continue
+                if path.name == "MEMORY.md" or not resolved.is_relative_to(base) or secret_file_name(str(resolved)):
                     continue
                 try:
                     header, body = parse_frontmatter(path.read_text(encoding="utf-8"))
@@ -91,27 +113,37 @@ class MemoryManager:
 
     def list_files(self) -> tuple[list[str], list[str]]:
         """List both scopes without rebuilding indexes or reading note bodies."""
-        def names(directory: Path) -> list[str]:
+        def names(scope: str, directory: Path) -> list[str]:
+            base = self._validated_dir(scope, directory)
+            if base is None:
+                return []
             try:
                 return sorted(p.name for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".md"
-                              and p.resolve().is_relative_to(directory))
+                              and p.resolve().is_relative_to(base))
             except FileNotFoundError:
                 return []
             except OSError:
                 logging.getLogger(__name__).warning("无法读取记忆目录：%s", directory, exc_info=True)
                 return []
         with _LOCK:
-            return names(self.project_dir), names(self.user_dir)
+            return names("project", self.project_dir), names("user", self.user_dir)
 
     def rebuild_index(self) -> None:
         with _LOCK:
             notes = self._scan()
             for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
+                base = self._validated_dir(scope, directory)
+                if base is None:
+                    continue
                 items = [note for note in notes if note.scope == scope]
                 if not directory.exists() and not items:
                     continue
                 lines = [f"- [{self._one_line(n.name)}]({n.path.name}) ({n.type}) — {self._one_line(n.description)}" for n in items]
-                atomic_write(directory / "MEMORY.md", bounded_index("\n".join(lines)))
+                index_file = directory / "MEMORY.md"
+                with path_lock(index_file):
+                    if index_file.is_symlink() and not index_file.resolve().is_relative_to(base):
+                        continue
+                    atomic_write(index_file, bounded_index("\n".join(lines)))
             self._reminder_cache_key = None
 
     rebuildIndex = rebuild_index
@@ -127,22 +159,34 @@ class MemoryManager:
             # 换新文本（那会打断 prompt cache 前缀，代价是整段历史重付）。
             stats = []
             for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
+                base = self._validated_dir(scope, directory)
+                if base is None:
+                    stats.append((scope, directory, None))
+                    continue
                 try:
-                    st = (directory / "MEMORY.md").stat()
-                    stats.append((scope, directory, (st.st_mtime_ns, st.st_size)))
+                    mem_file = directory / "MEMORY.md"
+                    resolved_file = mem_file.resolve()
+                    if not resolved_file.is_relative_to(base) or secret_file_name(str(resolved_file)):
+                        stats.append((scope, directory, None))
+                        continue
+                    st = resolved_file.stat()
+                    stats.append((scope, directory, (st.st_mtime_ns, st.st_size, str(resolved_file))))
                 except OSError:
                     stats.append((scope, directory, None))
             key = tuple(stats)
             if key == self._reminder_cache_key:
                 return self._reminder_cache_text
             parts = []
-            for scope, directory, _mtime in stats:
+            for scope, directory, meta in stats:
+                if meta is None:
+                    continue
                 try:
-                    text = (directory / "MEMORY.md").read_text(encoding="utf-8").strip()
+                    text = Path(meta[2]).read_text(encoding="utf-8").strip()
                 except (OSError, UnicodeError):
                     text = ""
                 if not text:
                     continue
+                text = redact(text)[0]
                 parts.append(f"{scope} memory directory: {directory}\n{text}")
             self._reminder_cache_key = key
             self._reminder_cache_text = bounded_index("\n\n".join(parts))
@@ -151,11 +195,15 @@ class MemoryManager:
     load_index = build_system_reminder
     buildSystemReminder = build_system_reminder
 
-    def _safe_path(self, directory: Path, filename: str) -> Path:
+    def _safe_path(self, directory: Path, filename: str, *, scope: str = "") -> Path:
         if not re.fullmatch(r"[a-zA-Z0-9_-]+\.md", filename) or filename.upper() == "MEMORY.MD":
             raise ValueError("无效的记忆文件名")
+        base = self._validated_dir(scope or ("user" if directory == self.user_dir else "project"), directory)
+        if base is None:
+            raise ValueError("记忆目录越界")
         path = directory / filename
-        if not path.resolve().is_relative_to(directory.resolve()):
+        resolved = path.resolve()
+        if not resolved.is_relative_to(base) or secret_file_name(str(resolved)):
             raise ValueError("记忆路径越界")
         return path
 
@@ -233,10 +281,21 @@ class MemoryManager:
         if scope not in {"project", "user", "all"}:
             raise ValueError("scope must be project, user or all")
         with _LOCK:
-            for directory in ([self.project_dir, self.user_dir] if scope == "all" else [self.project_dir if scope == "project" else self.user_dir]):
+            targets = (
+                [("project", self.project_dir), ("user", self.user_dir)]
+                if scope == "all"
+                else [("project", self.project_dir) if scope == "project" else ("user", self.user_dir)]
+            )
+            for target_scope, directory in targets:
+                base = self._validated_dir(target_scope, directory)
+                if base is None or not base.is_dir():
+                    continue
                 for path in directory.glob("*.md"):
-                    if path.resolve().is_relative_to(directory.resolve()):
-                        path.unlink()
+                    try:
+                        if path.resolve().is_relative_to(base):
+                            path.unlink()
+                    except OSError:
+                        continue
             self.rebuild_index()
 
 class Manager(MemoryManager):

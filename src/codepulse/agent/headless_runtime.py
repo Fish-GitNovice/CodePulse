@@ -13,6 +13,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from pathlib import Path
@@ -420,6 +421,7 @@ class HeadlessSubprocessClient:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             env=filtered_environment(),
             bufsize=1,
         )
@@ -542,9 +544,9 @@ class HeadlessSubprocessClient:
                 raise
             return req_id
 
-    def request(self, op: str, **params: Any) -> dict[str, Any]:
+    def request(self, op: str, *, timeout: float | None = None, **params: Any) -> dict[str, Any]:
         """Send a non-streaming request (e.g. ``ping``, ``status``, ``steer``, ``cancel``, ``shutdown``)."""
-        return self.call(op, **params)
+        return self.call(op, timeout=timeout, **params)
 
     def call(
         self,
@@ -552,14 +554,25 @@ class HeadlessSubprocessClient:
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_permission: Callable[[dict[str, Any]], str] | None = None,
+        timeout: float | None = None,
         **params: Any,
     ) -> dict[str, Any]:
         """Send one command over JSONL stdio and read responses until completion."""
         waiter: queue.Queue[tuple[str, Any]] = queue.Queue()
         req_id = self._send_frame(op, waiter=waiter, **params)
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
         try:
             while True:
-                kind, payload = waiter.get()
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"headless daemon 请求超时：{op}")
+                    try:
+                        kind, payload = waiter.get(timeout=remaining)
+                    except queue.Empty:
+                        raise TimeoutError(f"headless daemon 请求超时：{op}") from None
+                else:
+                    kind, payload = waiter.get()
                 if kind == "event":
                     if on_event is not None:
                         on_event(payload)
@@ -609,7 +622,7 @@ class HeadlessSubprocessClient:
         try:
             if self._proc.poll() is None:
                 try:
-                    self.request("shutdown")
+                    self.request("shutdown", timeout=3.0)
                 except Exception:
                     self._proc.terminate()
             return int(self._proc.wait(timeout=5.0))

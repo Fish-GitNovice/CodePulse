@@ -1,4 +1,5 @@
 """One composer entry for model selection with cascading reasoning-effort submenu."""
+from dataclasses import dataclass
 from math import ceil
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, QStringListModel, Qt, QTimer, Signal
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
+from codepulse.desktop.chat.desktop_model_selection import provider_group_id
 from codepulse.desktop.settings.desktop_model_icons import model_icon_name
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import (
@@ -53,12 +55,119 @@ ROW_LOGO = FLAT_SELECTOR_ICON
 ROW_LOGO_GAP = 7
 ROW_SUFFIX_GAP = 6
 ROW_RIGHT_RESERVE = 26
+ROW_LEFT_PAD = 10.0
+# 连接名放在每组模型上方的小标题行里（上下结构）：左对齐、小号弱化文字，不再
+# 占行首栏，模型名从最左侧起排；组间只用标题行的留白分隔，不画横线。
+GROUP_HEADER_HEIGHT = 20
+GROUP_HEADER_FONT_SIZE = 11
+GROUP_HEADER_TRACKING = 0.3
+GROUP_HEADER_INSET_X = 12.0
 SUBMENU_GAP = 3
 SUBMENU_HOVER_CLOSE_MS = 120
-LIST_MAX_HEIGHT = 248
+LIST_MAX_HEIGHT = 300
 HEADING_HEIGHT = 18
 FONT_SIZE = 12.5
 SUBMENU_ROW_HEIGHT = 26
+
+
+def _provider_label(provider) -> str:
+    """连接在菜单分组里显示的名字：优先用户填的 display_name，退回配置名。"""
+    if provider is None:
+        return ""
+    display = str(getattr(provider, "display_name", "") or "").strip()
+    if display:
+        return display
+    return str(getattr(provider, "name", "") or "").strip()
+
+
+def _grouped_indices(selector) -> list[tuple[str, str, list[int]]]:
+    """按连接把模型条目分组，保持配置顺序。
+
+    返回 ``[(group_key, group_label, [item_index, ...]), ...]``。只有所有条目都
+    来自具名连接且确实多于一个分组时才分组；直接 ``addItem`` 的裸选择器或全部
+    模型属于同一个连接时返回单组，调用方据此退回平铺列表。
+    """
+    lookup = getattr(selector, "_provider_at", None)
+    groups: list[tuple[str, str, list[int]]] = []
+    positions: dict[str, int] = {}
+    for index in range(len(selector.items)):
+        provider = lookup(index) if callable(lookup) else None
+        label = _provider_label(provider)
+        key = provider_group_id(provider) if provider is not None and label else ""
+        if not key:
+            return [("", "", list(range(len(selector.items))))]
+        if key not in positions:
+            positions[key] = len(groups)
+            groups.append((key, label, []))
+        groups[positions[key]][2].append(index)
+    if len(groups) <= 1:
+        return [("", "", list(range(len(selector.items))))]
+    return groups
+
+
+@dataclass(frozen=True)
+class ModelGroupLabel:
+    """连接分组的展示信息；画在每组模型上方的一行小标题里。"""
+
+    label: str
+    active: bool
+
+
+def _group_layout(selector) -> tuple[list[tuple[str, bool]], list[ModelGroupLabel]]:
+    """返回逐行的 ``(上方连接名, 连接名是否高亮)`` 以及分组清单。
+
+    只有每个分组的第一行带连接名（画在该行上方的标题行），后续行留空；
+    平铺清单两种信息都为空，样式与原来完全一致。
+    """
+    count = len(selector.items)
+    groups = _grouped_indices(selector)
+    if len(groups) <= 1:
+        return [("", False)] * count, []
+    current = selector.currentIndex()
+    meta: list[tuple[str, bool]] = [("", False)] * count
+    labels: list[ModelGroupLabel] = []
+    for _key, group_label, indices in groups:
+        active = current in indices
+        labels.append(ModelGroupLabel(group_label, active))
+        if indices:
+            meta[indices[0]] = (group_label, active)
+    return meta, labels
+
+
+def _paint_group_header(painter: QPainter, rect: QRectF, label: str, *, active: bool, font) -> None:
+    """在模型行上方画连接名小标题：左对齐，弱化色，当前连接略亮。"""
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    painter.setFont(font)
+    painter.setPen(theme.token_color("ink_soft" if active else "muted"))
+    text_rect = QRectF(rect.left() + GROUP_HEADER_INSET_X, rect.top(), max(1.0, rect.width() - 2 * GROUP_HEADER_INSET_X), rect.height())
+    draw_text_centred(painter, text_rect, elide(label, font, text_rect.width()))
+
+
+class ModelGroupHeader(QWidget):
+    """每组模型上方的一行连接名小标题。"""
+
+    def __init__(self, parent, text: str, *, active: bool):
+        super().__init__(parent)
+        self.text = text
+        self.active = active
+        self.label_font = ui_font(
+            GROUP_HEADER_FONT_SIZE, 500 if active else 400, tracking=GROUP_HEADER_TRACKING
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        set_ui_height(self, GROUP_HEADER_HEIGHT)
+        self.setAccessibleName(text)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            _paint_group_header(
+                painter,
+                QRectF(self.rect()),
+                self.text,
+                active=self.active,
+                font=self.label_font,
+            )
 
 
 def _draw_checkmark(painter, x: float, y: float, color) -> None:
@@ -101,14 +210,14 @@ def _paint_model_row(
     if highlighted:
         _paint_hover_pill(painter, area)
 
+    logo_left = area.left() + ROW_LEFT_PAD
     logo_space = ROW_LOGO + ROW_LOGO_GAP if show_logo else 0
-    left_pad = area.left() + 10.0
-    text_left = left_pad + logo_space
+    text_left = logo_left + logo_space
     available = max(1.0, area.right() - ROW_RIGHT_RESERVE - text_left)
     if show_logo:
         icon_tone = theme.token("ink" if (checked or highlighted) else "ink_soft")
         painter.drawPixmap(
-            QPointF(left_pad, area.center().y() - ROW_LOGO / 2.0),
+            QPointF(logo_left, area.center().y() - ROW_LOGO / 2.0),
             permission_icon(icon_name, icon_tone, ROW_LOGO, dpr=dpr),
         )
 
@@ -301,8 +410,10 @@ class ModelReasoningSelector(GlassSelector):
 
     def refresh_summary(self, *_args):
         raw = self.items[self._current][2] if self._current >= 0 else ""
+        provider_label = _provider_label(self._provider_at(self._current)) if self._current >= 0 else ""
+        title = f"{provider_label} · {self.full_title()}" if provider_label else self.full_title()
         self.setAccessibleName(
-            f"模型：{self.full_title()}，推理等级：{self.level_text() or 'Not supported'}"
+            f"模型：{title}，推理等级：{self.level_text() or 'Not supported'}"
             + (f"，模型 ID：{raw}" if raw else "")
         )
         self._update_selection_tip()
@@ -717,8 +828,15 @@ class ReasoningSubmenuPopup(GlassPopup):
         width = int(max(ui_px(self.MIN_WIDTH), min(ui_px(self.MAX_WIDTH), 2 * pad + widest + 46)))
         self.setFixedWidth(width)
 
+        model_cfg = root.selector._provider_at(model_index) if hasattr(root.selector, "_provider_at") else None
         for index, (title, key) in enumerate(options):
             row = ReasoningOptionRow(self, index, title, key, key == active_key)
+            if model_cfg is not None:
+                from codepulse.reasoning import reasoning_level_hint
+
+                hint = reasoning_level_hint(model_cfg, key)
+                if hint:
+                    row.setToolTip(hint)
             layout.addWidget(row)
             self.rows.append(row)
 
@@ -834,13 +952,21 @@ class CompactModelChoiceRow(QPushButton):
     LOGO = ROW_LOGO
     LOGO_GAP = ROW_LOGO_GAP
 
-    def __init__(self, choices: "CompactModelChoices", index: int, title: str, checked: bool, show_logo: bool = True):
+    def __init__(
+        self,
+        choices: "CompactModelChoices",
+        index: int,
+        title: str,
+        checked: bool,
+        show_logo: bool = True,
+    ):
         super().__init__(title, choices)
         self.choices = choices
         self.popup = choices.root
         self.index = index
         self.checked = checked
         self.show_logo = show_logo
+        self.provider_label = choices.provider_label_at(index)
         item = choices.selector.items[index]
         self.icon_name = item[3] or model_icon_name(title)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -848,7 +974,10 @@ class CompactModelChoiceRow(QPushButton):
         self.suffix_font = ui_font(FONT_SIZE, 400, tracking=0)
         set_ui_height(self, POPUP_ROW_HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName(title)
+        provider_text = self.provider_label or (
+            _provider_label(choices.selector._provider_at(index)) if hasattr(choices.selector, "_provider_at") else ""
+        )
+        self.setAccessibleName(f"{provider_text} · {title}" if provider_text else title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
         self.setMouseTracking(True)
         self.clicked.connect(lambda: choices.choose(index))
@@ -912,6 +1041,10 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
 
     def refresh_typography(self):
         self.fonts = [ui_font(FONT_SIZE, 400), ui_font(FONT_SIZE, 500)]
+        self.header_fonts = [
+            ui_font(GROUP_HEADER_FONT_SIZE, 400, tracking=GROUP_HEADER_TRACKING),
+            ui_font(GROUP_HEADER_FONT_SIZE, 500, tracking=GROUP_HEADER_TRACKING),
+        ]
 
     def icon_for(self, index):
         """Resolve brand icon consistently with button rows."""
@@ -920,8 +1053,16 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
             return items[index.row()][3]
         return model_icon_name(str(index.data() or ""))
 
+    def _row_header(self, row: int) -> tuple[str, bool]:
+        meta = getattr(self.choices, "group_meta", None)
+        if meta is None or not 0 <= row < len(meta):
+            return "", False
+        return meta[row]
+
     def sizeHint(self, option, index):
-        return QSize(100, ui_px(POPUP_ROW_HEIGHT))
+        header, _active = self._row_header(index.row())
+        height = ui_px(POPUP_ROW_HEIGHT) + (ui_px(GROUP_HEADER_HEIGHT) if header else 0)
+        return QSize(100, height)
 
     def paint(self, painter, option, index):
         row = index.row()
@@ -943,10 +1084,23 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
         selected_focus = keyboard and bool(option.state & QStyle.StateFlag.State_Selected)
         highlighted = hovered or submenu_open or selected_focus
 
+        header_label, header_active = self._row_header(row)
         painter.save()
+        rect = QRectF(option.rect)
+        if header_label:
+            header_h = float(ui_px(GROUP_HEADER_HEIGHT))
+            header_fonts = getattr(self, "header_fonts", None)
+            _paint_group_header(
+                painter,
+                QRectF(rect.left(), rect.top(), rect.width(), header_h),
+                header_label,
+                active=header_active,
+                font=header_fonts[1 if header_active else 0] if header_fonts else self.fonts[0],
+            )
+            rect = QRectF(rect.left(), rect.top() + header_h, rect.width(), rect.height() - header_h)
         _paint_model_row(
             painter,
-            QRectF(option.rect),
+            rect,
             title=str(index.data() or ""),
             level_text=level_text,
             icon_name=self.icon_for(index),
@@ -998,6 +1152,8 @@ class CompactModelChoices(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.rows: list[CompactModelChoiceRow] = []
+        self.group_meta, self.group_headers = _group_layout(selector)
+        self.header_widgets: list[ModelGroupHeader] = []
         self.view: _ModelChoiceList | None = None
         self.model: QStringListModel | None = None
         if len(selector.items) > 80:
@@ -1006,7 +1162,8 @@ class CompactModelChoices(QWidget):
             view.setModel(self.model)
             view.setItemDelegate(_ModelChoiceDelegate(self, view))
             view.setFrameShape(QListView.Shape.NoFrame)
-            view.setUniformItemSizes(True)
+            # 组首行比普通行高出一段标题高度，不能再按等尺寸缓存。
+            view.setUniformItemSizes(False)
             from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
             enable_item_view_hover(view)
             view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1030,33 +1187,74 @@ class CompactModelChoices(QWidget):
         choices = QVBoxLayout(content)
         choices.setContentsMargins(0, 0, 0, 0)
         choices.setSpacing(0)
-        for index, item in enumerate(selector.items):
-            row = CompactModelChoiceRow(
-                self,
-                index,
-                item[0],
-                index == selector.currentIndex(),
-                show_logo=self.show_logo,
-            )
-            choices.addWidget(row)
-            self.rows.append(row)
+        groups = _grouped_indices(selector)
+        current_index = selector.currentIndex()
+        for _key, group_label, indices in groups:
+            if group_label:
+                header = ModelGroupHeader(
+                    content,
+                    group_label,
+                    active=self.group_meta[indices[0]][1] if indices else False,
+                )
+                choices.addWidget(header)
+                self.header_widgets.append(header)
+            for index in indices:
+                item = selector.items[index]
+                row = CompactModelChoiceRow(
+                    self,
+                    index,
+                    item[0],
+                    index == current_index,
+                    show_logo=self.show_logo,
+                )
+                choices.addWidget(row)
+                self.rows.append(row)
         self.scroll = scroll
         scroll.setWidget(content)
-        scroll.setFixedHeight(self._list_height(len(self.rows)))
+        scroll.setFixedHeight(self._content_height())
         layout.addWidget(scroll)
 
+    def provider_label_at(self, index: int) -> str:
+        """该行所属连接的显示名（用于无障碍名）；平铺清单为空。"""
+        if not self.group_headers:
+            return ""
+        if 0 <= index < len(self.group_meta) and self.group_meta[index][0]:
+            return self.group_meta[index][0]
+        # 非组首行：向前找到最近的组标题。
+        for position in range(min(index, len(self.group_meta)) - 1, -1, -1):
+            if self.group_meta[position][0]:
+                return self.group_meta[position][0]
+        return ""
+
     def _list_height(self, count: int) -> int:
-        return min(ui_px(LIST_MAX_HEIGHT), count * ui_px(POPUP_ROW_HEIGHT))
+        rows_height = count * ui_px(POPUP_ROW_HEIGHT)
+        headers_height = len(self.group_headers) * ui_px(GROUP_HEADER_HEIGHT)
+        return min(ui_px(LIST_MAX_HEIGHT), rows_height + headers_height)
+
+    def _content_height(self) -> int:
+        """模型行加上方连接名小标题的总高，封顶在清单最大高度。"""
+        total = len(self.rows) * ui_px(POPUP_ROW_HEIGHT)
+        total += len(self.header_widgets) * ui_px(GROUP_HEADER_HEIGHT)
+        return min(ui_px(LIST_MAX_HEIGHT), total)
 
     def sync_height(self) -> None:
-        count = self.model.rowCount() if self.model is not None else len(self.rows)
-        self.scroll.setFixedHeight(self._list_height(count))
+        if self.view is not None:
+            self.scroll.setFixedHeight(self._list_height(self.model.rowCount()))
+        else:
+            self.scroll.setFixedHeight(self._content_height())
 
     def refresh_typography(self) -> None:
+        self.group_meta, self.group_headers = _group_layout(self.selector)
         if self.view is not None:
             delegate = self.view.itemDelegate()
             if hasattr(delegate, "refresh_typography"):
                 delegate.refresh_typography()
+        for header in self.header_widgets:
+            header.label_font = ui_font(
+                GROUP_HEADER_FONT_SIZE, 500 if header.active else 400, tracking=GROUP_HEADER_TRACKING
+            )
+            set_ui_height(header, GROUP_HEADER_HEIGHT)
+            header.update()
         for row in self.rows:
             row.label_font = ui_font(FONT_SIZE, 500 if row.checked else 400, tracking=0)
             row.suffix_font = ui_font(FONT_SIZE, 400, tracking=0)
@@ -1160,8 +1358,10 @@ class ModelSettingsPopup(GlassPopup):
     """Single model list popup with a cascading reasoning-effort side submenu."""
 
     corner_radius = 12
-    MIN_CARD_WIDTH = 236
-    MAX_CARD_WIDTH = 328
+    MIN_CARD_WIDTH = 248
+    # 行内容为「品牌标识 + 模型名 + 推理等级 + 右侧指示」，宽度按最长行估算，
+    # 连接名另起一行小标题放在组上方，不再占行内横向空间。
+    MAX_CARD_WIDTH = 440
 
     def _compute_card_width(self) -> int:
         pad = POPUP_MARGIN + 4
@@ -1174,7 +1374,7 @@ class ModelSettingsPopup(GlassPopup):
             text_w = title_metrics.horizontalAdvance(title)
             if level_text:
                 text_w += ROW_SUFFIX_GAP + suffix_metrics.horizontalAdvance(level_text)
-            row_w = 10 + ROW_LOGO + ROW_LOGO_GAP + text_w + ROW_RIGHT_RESERVE
+            row_w = ROW_LEFT_PAD + ROW_LOGO + ROW_LOGO_GAP + text_w + ROW_RIGHT_RESERVE
             if row_w > widest_row:
                 widest_row = row_w
         needed = 2 * pad + 4 + ceil(widest_row)

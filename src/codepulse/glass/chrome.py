@@ -1047,8 +1047,8 @@ class TopBar(QWidget):
         chat = getattr(window, "chat_panel", None)
         return stack is not None and chat is not None and stack.currentWidget() is chat
 
-    def _paint_divider(self, painter, *, divider: bool = True, divider_color=None):
-        """Draw the static bottom hairline divider when outside the chat stage."""
+    def _paint_divider(self, painter, *, divider: bool = False, divider_color=None):
+        """TopBar omits the static bottom hairline divider across all pages."""
         if not divider:
             return
         from codepulse.desktop.theme.desktop_ui import draw_hairline
@@ -1107,7 +1107,7 @@ class TopBar(QWidget):
 
     def paintEvent(self, event):
         window = self.window()
-        divider = not self._shows_chat_panel()
+        divider = False
         bg = getattr(window, "_background_pixmap", None)
         has_wallpaper = bg is not None and not bg.isNull()
         effects_active = bool(getattr(window, "_wallpaper_effects_active", False))

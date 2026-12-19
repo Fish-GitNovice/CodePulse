@@ -29,8 +29,8 @@ def _model(config):
 
 
 def _deepseek_toggle(config):
-    model = _model(config)
-    return model.startswith('deepseek-v4') or model in {'deepseek-pro', 'deepseek-flash'}
+    slug = _canonical_deepseek_slug(_model(config))
+    return bool(re.match(r'^deepseek-v4(?:[.\-_]|$)', slug)) or slug in {'deepseek-pro', 'deepseek-flash'}
 
 
 def _dashscope_effort(config):
@@ -46,6 +46,11 @@ def _dashscope_toggle(config):
             and (budget_dialect(config) or _dashscope_effort(config) or _deepseek_toggle(config)))
 
 
+def _uses_enable_thinking(config):
+    """DashScope 系列与显式配置为 budget 方言的兼容端点均使用 enable_thinking 开关。"""
+    return _dashscope_toggle(config) or budget_dialect(config)
+
+
 def _dashscope_default_thinking(config):
     # Unlike Qwen 3.5+, the Plus/Flash aliases and Kimi 2.5/2.6 default to off.
     return not _model(config).startswith(('qwen-plus', 'qwen-flash', 'kimi-k2.5', 'kimi-k2.6'))
@@ -54,13 +59,19 @@ def _dashscope_default_thinking(config):
 def budget_dialect(config):
     """该模型用 ``thinking_budget`` 表达思考长度，而不是 effort 枚举。
 
-    Only known hybrid chat families qualify. Sharing a DashScope endpoint does
-    not imply budget support (older Qwen, audio, coder and custom models differ).
+    Only known hybrid chat families qualify by default; explicit
+    ``reasoning_dialect="budget"`` acts as a configurable override for
+    unrecognized ``openai-compat`` models.
     Qwen 3.8 uses effort controls to avoid budgets collapsing into the same tier.
     Reference: https://help.aliyun.com/zh/model-studio/deep-thinking
     """
     if getattr(config, 'protocol', '') != 'openai-compat':
         return False
+    explicit_dialect = str(getattr(config, 'reasoning_dialect', '') or '').strip().lower()
+    if explicit_dialect == 'effort':
+        return False
+    if explicit_dialect == 'budget':
+        return True
     if getattr(config, 'provider', '') != 'dashscope':
         return False
     model = _model(config)
@@ -75,8 +86,20 @@ def budget_dialect(config):
         r'|qwen3(?:\.[567])?-\d+(?:\.\d+)?[bt](?:-a\d+b)?(?:-thinking)?(?:-\d+)?'
         r'|qwen3-vl-\d+b(?:-a\d+b)?-thinking(?:-\d+)?'
         r'|qwen-(?:plus|flash)(?:-(?:latest|\d+))*'
-        r'|glm-(?:4\.[567]|5(?:\.[12])?)(?:-(?:air|flash|\d+))*'
-        r'|kimi-k2\.[567](?:-code)?(?:-\d+)?)', model))
+        r'|glm-(?:4\.[567]|5(?:\.\d+)?)(?:-(?:air|flash|\d+))*'
+        r'|kimi-k(?:2\.[567]|3(?:\.\d+)?)(?:-code)?(?:-\d+)?)', model))
+
+
+def _thinking_budget_bounds(config) -> tuple[int, int]:
+    """返回预算方言模型的 (最小预算, 最大预算) 约束，避免超出各厂商阈值。"""
+    model = _model(config)
+    if model.startswith(('glm-', 'kimi-k')):
+        return (MIN_THINKING_BUDGET, 32_768)
+    if re.match(r'qwen3\.[567](?:-|$)', model):
+        return (MIN_THINKING_BUDGET, 81_920)
+    if model.startswith(('qwen-plus', 'qwen-flash', 'qwen3-')):
+        return (MIN_THINKING_BUDGET, 38_912)
+    return (MIN_THINKING_BUDGET, 32_768)
 
 
 def thinking_budget(config):
@@ -89,11 +112,30 @@ def thinking_budget(config):
     return None
 
 
-def thinking_quota(level: str, total: int) -> int:
+def thinking_quota(
+    level: str,
+    total: int,
+    *,
+    min_budget: int = MIN_THINKING_BUDGET,
+    max_budget: int | None = None,
+) -> int:
     """档位 → 思考预算。``total`` 是本轮输出上限（思考与正文共用）。"""
+    total_int = max(0, int(total))
+    answer_floor = (
+        min(MIN_ANSWER_BUDGET, max(512, total_int // 4))
+        if total_int < min_budget + MIN_ANSWER_BUDGET
+        else MIN_ANSWER_BUDGET
+    )
+    ceiling = max(1_024, total_int - answer_floor) if total_int > 1_024 else total_int
+    if max_budget is not None:
+        ceiling = min(ceiling, max(1_024, int(max_budget)))
+    floor = min(int(min_budget), ceiling)
     share = THINKING_SHARE.get(level, THINKING_SHARE['high'])
-    ceiling = max(MIN_THINKING_BUDGET, int(total) - MIN_ANSWER_BUDGET)
-    return max(MIN_THINKING_BUDGET, min(ceiling, int(int(total) * share)))
+    base = min(total_int, int(ceiling / THINKING_SHARE['max']))
+    raw = int(round(base * share))
+    if ceiling - floor >= 2_048 and raw >= 2_048:
+        raw = int(round(raw / 1_024)) * 1_024
+    return max(floor, min(ceiling, raw))
 
 
 def reasoning_active(config) -> bool:
@@ -123,7 +165,7 @@ def _controls(config):
     params = _mapping(getattr(config, 'params', None))
     extra = _mapping(params.get('extra_body'))
     thinking = _mapping(extra.get('thinking', params.get('thinking')))
-    if _dashscope_toggle(config):
+    if _uses_enable_thinking(config):
         enabled = extra.get('enable_thinking', params.get('enable_thinking'))
         if isinstance(enabled, bool):
             thinking = {'type': 'enabled' if enabled else 'disabled'}
@@ -137,9 +179,40 @@ def _controls(config):
     return thinking.get('type'), effort
 
 
+def _canonical_deepseek_slug(model: object) -> str:
+    """剥离网关路径与渠道前缀（如 raccoon/sn-deepseek-v4-1-flash），返回规范化 deepseek-* 名称。"""
+    lower = str(model or "").lower().split("/")[-1]
+    match = re.search(r'(?:^|[-_])(deepseek-(?:v\d|pro|flash|reasoner|r\d)\S*)$', lower)
+    return match.group(1) if match else ""
+
+
+def _forced_effort_reasoning(config) -> str:
+    """已知强制思考（禁用报 400）且仅靠 reasoning_effort(low/high/max) 控档的兼容模型族。
+
+    返回家族键（'glm' / 'kimi'）或空串；DashScope 预算方言保持独立，互不干扰。
+    """
+    if getattr(config, 'protocol', '') != 'openai-compat':
+        return ""
+    if budget_dialect(config):
+        return ""
+    model = _model(config)
+    if re.match(r'^glm-5\.[34](?:-|$)', model):
+        return "glm"
+    if re.match(r'^kimi-k3(?:[.\-]|$)', model):
+        return "kimi"
+    return ""
+
+
+def _glm_forced_reasoning(config) -> bool:
+    """智谱官方 GLM-5.3/5.4 系列：强制思考（禁用报 400），支持 reasoning_effort low/high/max。"""
+    return _forced_effort_reasoning(config) == "glm"
+
+
 def can_disable_thinking(config):
     """Known mandatory-reasoning models cannot be sent an invented 'none'."""
     model = _model(config)
+    if _forced_effort_reasoning(config):
+        return False
     if getattr(config, 'protocol', '') == 'anthropic' or _deepseek_toggle(config):
         return True
     if model.startswith(('o1', 'o3', 'o4', 'gpt-6-astra', 'gpt-6.1-sol', 'deepseek-reasoner', 'deepseek-r1')):
@@ -229,7 +302,7 @@ def generation_parameters(config, *, allow_sampling=None):
 
     explicit = getattr(config, 'thinking', None)
     protocol = getattr(config, 'protocol', '')
-    if _dashscope_toggle(config):
+    if _uses_enable_thinking(config):
         # These are extension fields, not keyword arguments accepted by the SDK.
         for name in ('enable_thinking', 'thinking_budget'):
             if name in options:
@@ -254,7 +327,7 @@ def generation_parameters(config, *, allow_sampling=None):
     if explicit is not None:
         if explicit is False and not can_disable_thinking(config):
             raise ValueError(f'模型 {config.model} 不支持关闭思考，请选择使用模型默认或开启。')
-        if _dashscope_toggle(config):
+        if _uses_enable_thinking(config):
             options.pop('thinking', None)
             extra.pop('thinking', None)
             extra['enable_thinking'] = explicit
@@ -317,28 +390,20 @@ def generation_parameters(config, *, allow_sampling=None):
     return options
 
 
-def reasoning_options(config):
-    """Return (UI level, API effort) pairs only for known supported models.
-
-    Unknown gateways/models keep their original configuration. In particular,
-    a model advertising thinking does not necessarily accept effort controls.
-    """
+def _inferred_reasoning_options(config):
+    """按已知模型家族或显式 reasoning_dialect 推断 (UI 档位, API 值) 对。"""
     model = str(getattr(config, "model", "")).lower().split("/")[-1]
     protocol = getattr(config, "protocol", "")
-    if protocol not in {"openai", "openai-compat", "anthropic"}:
-        return ()
-    declared = tuple(getattr(config, "reasoning_efforts", ()) or ())
-    if declared:
-        # 用户显式声明优先：自建网关的私有型号名推断不出来，这是唯一的声明口。
-        # 档位名原样当 API 值发（三家协议都认 low/medium/high 这一套）。
-        return tuple((level, level) for level in REASONING_LEVELS if level in declared)
     if budget_dialect(config):
         # 预算方言：档位落成 thinking_budget，API 值只是 UI 档位的占位（见
         # with_reasoning_level），因此三档全开。
         return tuple((level, level) for level in REASONING_LEVELS)
     if _dashscope_effort(config):
         return (("low", "low"), ("high", "medium"), ("max", "xhigh"))
-    if model.startswith("deepseek-v4") or model in {"deepseek-pro", "deepseek-flash"}:
+    deepseek_slug = _canonical_deepseek_slug(model)
+    if re.match(r"^deepseek-v4(?:[.\-_]|$)", deepseek_slug) or deepseek_slug in {"deepseek-pro", "deepseek-flash"}:
+        return tuple((level, level) for level in REASONING_LEVELS)
+    if _forced_effort_reasoning(config):
         return tuple((level, level) for level in REASONING_LEVELS)
     if protocol in {"openai", "openai-compat"}:
         if model.startswith(("gpt-5", "gpt-6")) and "chat" not in model:
@@ -354,19 +419,81 @@ def reasoning_options(config):
     if protocol == "anthropic":
         # Effort and adaptive thinking are supported by the 4.6+ families.
         normal = model.replace(".", "-")
-        if re.match(r"claude-(opus|sonnet)-4-[678](?:-|$)", normal):
+        match = re.match(r"claude-(opus|sonnet)-4-(\d+)(?:-|$)", normal)
+        if match and int(match.group(2)) >= 6:
+            family, minor = match.group(1), int(match.group(2))
             levels = [("low", "low"), ("high", "high")]
-            if normal.startswith('claude-opus-4-7'):
+            if family == "opus" and minor == 7:
                 levels.append(("max", "xhigh"))
-            elif normal.startswith(('claude-opus-4-6', 'claude-opus-4-8', 'claude-sonnet-4-8')):
+            elif (family == "opus" and minor >= 6) or minor >= 8:
                 levels.append(("max", "max"))
             return tuple(levels)
+    if str(getattr(config, "reasoning_dialect", "") or "").strip().lower() == "effort":
+        # 未识别型号显式开启 effort 方言时，走三家协议普遍兼容的 low/medium/high。
+        return (("low", "low"), ("high", "medium"), ("max", "high"))
     return ()
+
+
+def reasoning_options(config):
+    """Return (UI level, API effort) pairs for supported or explicitly declared models.
+
+    Unknown gateways/models keep their original configuration unless
+    ``reasoning_efforts`` or ``reasoning_dialect`` is configured.
+    """
+    protocol = getattr(config, "protocol", "")
+    if protocol not in {"openai", "openai-compat", "anthropic"}:
+        return ()
+    inferred = _inferred_reasoning_options(config)
+    declared = tuple(getattr(config, "reasoning_efforts", ()) or ())
+    effort_map = _mapping(getattr(config, "reasoning_effort_map", None))
+    if declared:
+        if budget_dialect(config):
+            pairs = [(level, level) for level in REASONING_LEVELS if level in declared]
+        elif inferred:
+            inferred_map = dict(inferred)
+            default_map = {"low": "low", "high": "high", "max": "high"}
+            pairs = [
+                (level, inferred_map.get(level, default_map[level]))
+                for level in REASONING_LEVELS
+                if level in declared
+            ]
+        else:
+            # 未识别型号手动声明档位时，避免把 UI 内部的 "max" 原样发往仅认
+            # low/medium/high 的兼容端点引发 400；包含 max 时映射为 low/medium/high。
+            if "max" in declared and "high" in declared:
+                safe_map = {"low": "low", "high": "medium", "max": "high"}
+            else:
+                safe_map = {"low": "low", "high": "high", "max": "high"}
+            pairs = [(level, safe_map[level]) for level in REASONING_LEVELS if level in declared]
+    else:
+        pairs = list(inferred)
+    if effort_map and not budget_dialect(config):
+        pairs = [
+            (
+                level,
+                effort_map[level].strip().lower()
+                if isinstance(effort_map.get(level), str) and effort_map[level].strip()
+                else api_value,
+            )
+            for level, api_value in pairs
+        ]
+    return tuple(pairs)
 
 
 def reasoning_title(config, level):
     """Use stable UI labels; model-specific API values belong in request mapping."""
     return REASONING_TITLES.get(level, level)
+
+
+def reasoning_level_hint(config, level="") -> str:
+    """当 UI 档位与实际发送的接口 effort 值不一致时，返回可读提示；否则返回空串。"""
+    if not level or budget_dialect(config):
+        return ""
+    api_value = dict(reasoning_options(config)).get(level, "")
+    if not api_value or api_value == level:
+        return ""
+    title = reasoning_title(config, level)
+    return f"{title} 档位实际按接口 {api_value} 发送"
 
 
 def effective_reasoning_level(config, requested=""):
@@ -446,7 +573,13 @@ def _level_for_budget(config) -> str:
     if budget is None:
         return ""
     total = _quota_total(config)
-    return min(REASONING_LEVELS, key=lambda level: abs(thinking_quota(level, total) - budget))
+    min_budget, max_budget = _thinking_budget_bounds(config)
+    return min(
+        REASONING_LEVELS,
+        key=lambda level: abs(
+            thinking_quota(level, total, min_budget=min_budget, max_budget=max_budget) - budget
+        ),
+    )
 
 
 def with_reasoning_level(config, requested=""):
@@ -465,8 +598,16 @@ def with_reasoning_level(config, requested=""):
         params.pop("reasoning_effort", None)
         extra.pop("reasoning_effort", None)
         params.pop("thinking_budget", None)
-        extra["thinking_budget"] = thinking_quota(level, _quota_total(config))
-        if _controls(config)[0] == 'disabled' or not _dashscope_default_thinking(config):
+        min_budget, max_budget = _thinking_budget_bounds(config)
+        extra["thinking_budget"] = thinking_quota(
+            level, _quota_total(config), min_budget=min_budget, max_budget=max_budget
+        )
+        needs_enable = (
+            _controls(config)[0] == 'disabled'
+            or (getattr(config, 'provider', '') == 'dashscope' and not _dashscope_default_thinking(config))
+            or getattr(config, 'provider', '') != 'dashscope'
+        )
+        if needs_enable:
             params.pop('enable_thinking', None)
             extra['enable_thinking'] = True
         params["extra_body"] = extra
@@ -518,6 +659,11 @@ DASHSCOPE_THINKING_OUTPUT_BUDGET = 65_536   # 思考轮：思考与正文共用�
 DEEPSEEK_OUTPUT_BUDGET = 8192          # 非思考轮
 DEEPSEEK_THINKING_OUTPUT_BUDGET = 65_536
 DEEPSEEK_MAX_EFFORT_OUTPUT_BUDGET = 131_072
+ZHIPU_THINKING_OUTPUT_BUDGET = 65_536
+ZHIPU_MAX_EFFORT_OUTPUT_BUDGET = 131_072
+KIMI_THINKING_OUTPUT_BUDGET = 131_072
+# 未收录的兼容思考模型在运行时被证实会消耗思考 token 时，单次提升至该安全基线（仍受窗口余量约束）。
+DISCOVERED_THINKING_OUTPUT_BUDGET = 65_536
 MIN_OUTPUT_BUDGET = 1024
 
 # 后台请求（记忆提取 / 压缩摘要）的默认预算：输出很短，不需要给大额度。
@@ -530,7 +676,7 @@ EFFORT_RESERVE = {"low": 4_096, "high": 8_192, "max": 16_384}
 
 
 def _is_deepseek(model: object) -> bool:
-    return str(model or "").lower().split("/")[-1].startswith("deepseek")
+    return bool(_canonical_deepseek_slug(model))
 
 
 def _positive(value) -> int | None:
@@ -578,7 +724,10 @@ def reasoning_reserve(config) -> int:
         return 0
     level = effective_reasoning_level(config)
     if budget_dialect(config):
-        return thinking_quota(level or "high", _quota_total(config))
+        min_budget, max_budget = _thinking_budget_bounds(config)
+        return thinking_quota(
+            level or "high", _quota_total(config), min_budget=min_budget, max_budget=max_budget
+        )
     estimate = EFFORT_RESERVE.get(level, EFFORT_RESERVE["high"])
     return min(max(MIN_ANSWER_BUDGET, output_budget(config) // 2), estimate * 2)
 
@@ -613,6 +762,22 @@ def output_budget(config) -> int:
             budget = DEEPSEEK_THINKING_OUTPUT_BUDGET
         else:
             budget = DEEPSEEK_OUTPUT_BUDGET
+    elif _forced_effort_reasoning(config) == "glm":
+        level = effective_reasoning_level(config)
+        budget = (ZHIPU_MAX_EFFORT_OUTPUT_BUDGET if level == "max"
+                  else ZHIPU_THINKING_OUTPUT_BUDGET)
+    elif _forced_effort_reasoning(config) == "kimi":
+        budget = KIMI_THINKING_OUTPUT_BUDGET
+    elif not can_disable_thinking(config) and reasoning_active(config):
+        # 强制思考型号（o1 / gpt-5-pro / gpt-6-astra 等）前台对话同样需要兜住
+        # 思考消耗，否则 4096 默认上限会在首次请求被推理吃光导致截断。
+        level = effective_reasoning_level(config)
+        reserve = EFFORT_RESERVE.get(level, 0)
+        budget = max(MANDATORY_THINKING_BUDGET, reserve + MIN_ANSWER_BUDGET if reserve else 0)
+    elif reasoning_active(config):
+        level = effective_reasoning_level(config)
+        reserve = EFFORT_RESERVE.get(level, EFFORT_RESERVE["high"])
+        budget = max(DEFAULT_OUTPUT_BUDGET, reserve + MIN_ANSWER_BUDGET)
     else:
         budget = DEFAULT_OUTPUT_BUDGET
     window = _effective_context_window(config)

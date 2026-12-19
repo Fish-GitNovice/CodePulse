@@ -98,7 +98,13 @@ class ModelRuntimeController:
         return with_reasoning_level(config, self.requested_level_for(config))
 
     def sync_reasoning_picker(self, close_popup: bool = True) -> None:
-        from codepulse.reasoning import effective_reasoning_level, reasoning_options, reasoning_title
+        from codepulse.provider_catalog import CAP_THINKING
+        from codepulse.reasoning import (
+            effective_reasoning_level,
+            reasoning_level_hint,
+            reasoning_options,
+            reasoning_title,
+        )
 
         host = self.host
         selector = getattr(host, "reasoning_menu", None)
@@ -115,6 +121,7 @@ class ModelRuntimeController:
             prefs.reasoning_level = requested
         level = effective_reasoning_level(config, requested)
         downgraded = bool(requested) and bool(options) and requested not in dict(options)
+        hint = reasoning_level_hint(config, level)
         with QSignalBlocker(selector):
             selector.clear()
             for key, _api_value in options:
@@ -132,8 +139,17 @@ class ModelRuntimeController:
                     f"当前模型不支持 {reasoning_title(config, requested) or requested}，"
                     f"已回退：{reasoning_title(config, level) or '默认'}"
                 )
+                if hint:
+                    tooltip = f"{tooltip}（{hint}）"
             elif not options:
-                tooltip = "不支持推理调节"
+                if getattr(config, "thinking", None) is True or (
+                    hasattr(config, "supports") and config.supports(CAP_THINKING)
+                ):
+                    tooltip = "未识别型号的推理控制；可在「设置 → 模型」中配置推理方言与档位"
+                else:
+                    tooltip = "不支持推理调节"
+            elif hint:
+                tooltip = f"推理等级（{hint}）"
             else:
                 tooltip = "推理等级"
             selector.setToolTip(tooltip)

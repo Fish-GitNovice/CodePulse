@@ -228,11 +228,11 @@ def test_web_settings_dom_interaction_updates_real_preferences(window):
     assert loaded is True
     assert ready is True
 
-    # Verify all 9 nav categories rendered in DOM (including memory & tools)
+    # Verify all 10 nav categories rendered in DOM (including memory, tools & account)
     nav_labels = json.loads(
         _run_js(view, "JSON.stringify([...document.querySelectorAll('.nav-item .nav-label')].map(el => el.textContent))")
     )
-    assert nav_labels == ["通用", "外观", "快捷键", "规则与记忆", "模型与服务", "工具", "MCP 服务", "权限与安全", "终端与网络"]
+    assert nav_labels == ["通用", "外观", "快捷键", "规则与记忆", "模型与服务", "工具", "MCP 服务", "权限与安全", "终端与网络", "账号与资料"]
 
     # Click "排队发送" inside the real HTML DOM and verify Python Preferences updated
     _run_js(view, "document.querySelector('#queueSeg button[data-v=\"queue\"]').click(); true")
@@ -368,6 +368,33 @@ def test_html_provider_editor_full_save_and_catalog_metadata(window):
     assert "vision" in saved.capabilities and "thinking" in saved.capabilities
     assert tuple(saved.reasoning_efforts) == ("low", "high")
 
+    # Per-model reasoningDialect & reasoningEfforts fallback on a preset provider
+    model_fb = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": -1,
+        "providerKey": "dashscope",
+        "providerId": "dashscope-custom",
+        "displayName": "DashScope Custom",
+        "url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "protocol": "openai-compat",
+        "apiKey": "sk-test-valid-123456",
+        "models": [
+            {
+                "id": "unrecognized-hybrid-v1",
+                "thinking": True,
+                "thinkingModified": True,
+                "reasoningDialect": "budget",
+                "reasoningDialectModified": True,
+                "reasoningEfforts": ["low", "high", "max"],
+                "reasoningEffortsModified": True,
+            },
+        ],
+    })))
+    assert model_fb["ok"] is True
+    saved_fb = next((c for c in window.providers if c.model == "unrecognized-hybrid-v1"), None)
+    assert saved_fb is not None
+    assert saved_fb.reasoning_dialect == "budget"
+    assert tuple(saved_fb.reasoning_efforts) == ("low", "high", "max")
+
     # Verify max_output_tokens > context_window is rejected
     bad = json.loads(bridge.saveProviderFull(json.dumps({
         "index": -1,
@@ -442,6 +469,22 @@ def test_html_provider_editor_dom_workflow(window):
     assert "512K" in card_info["chips"]
     assert "8K" in card_info["chips"]
     assert card_info["checks"] == 2
+
+    # Expanding "自定义设置" in preset mode exposes display name input
+    preset_custom_info = json.loads(_run_js(view, """JSON.stringify((() => {
+      document.querySelector('#peCustomToggle').click();
+      const nameEl = document.querySelector('#peNameInput');
+      if (nameEl) {
+        nameEl.value = '百炼';
+        nameEl.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return {
+        hasName: !!nameEl,
+        hasUrl: !!document.querySelector('#peUrlInput'),
+        nameVal: document.querySelector('#peNameInput')?.value || '',
+      };
+    })())"""))
+    assert preset_custom_info == {"hasName": True, "hasUrl": True, "nameVal": "百炼"}
 
     # Switch to "自定义模型 API" tab and verify protocol selector & advanced section
     custom_info = json.loads(_run_js(view, """JSON.stringify((() => {
@@ -838,7 +881,7 @@ def test_prewarmed_settings_page_opens_immediately(window):
     assert dialog.isVisible()
     view = dialog.web_view
     assert _wait_until(lambda: _run_js(view, (
-        "document.querySelectorAll('.page').length === 9"
+        "document.querySelectorAll('.page').length === 10"
         " && document.querySelector('.page.on')?.dataset.cat === 'general'"
     )) is True)
 
@@ -1460,3 +1503,35 @@ def test_reopening_settings_emits_no_disconnect_runtime_warning(window):
             QApplication.processEvents()
     runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning) and "disconnect" in str(w.message).lower()]
     assert runtime_warnings == [], [str(w.message) for w in runtime_warnings]
+
+
+def test_external_pushes_before_js_ready_are_queued_and_flushed_on_notify_ready(window):
+    from codepulse.desktop.settings.desktop_settings_web import SettingsWebBridge
+
+    class _Builder:
+        def __init__(self, app_window):
+            self.app_window = app_window
+
+    bridge = SettingsWebBridge(_Builder(window), window, None, window)
+    emitted = []
+    bridge.externalStateSync.connect(lambda raw: emitted.append(json.loads(raw)))
+
+    assert bridge._js_ready is False
+    prefs = Preferences(
+        theme="dark",
+        chat_font_family=window.preferences.chat_font_family,
+        chat_font_size=16,
+        code_font_size=14,
+        glass_opacity=60,
+        scrollbar_width=10,
+        wallpaper_effects_enabled=False,
+    )
+    bridge.push_external_appearance(prefs)
+    bridge.push_external_providers()
+    assert emitted == []
+
+    bridge.notifyReady()
+    assert len(emitted) == 1
+    assert emitted[0]["theme"] == "dark"
+    assert "providers" in emitted[0]
+    assert "mcp" in emitted[0]

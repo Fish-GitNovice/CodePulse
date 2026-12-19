@@ -1,6 +1,4 @@
 """Centered settings shell; category pages keep their existing layouts."""
-import time
-
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QVBoxLayout
@@ -12,10 +10,9 @@ from codepulse.desktop.settings.desktop_settings_backdrop import (
 )
 from codepulse.glass.dialog import DIALOG_EDGE, GlassDialog, fit_dialog_to_screen, visible_dialog_area
 
-# 设置窗第一次 Qt 绘制后，再等一两帧让 DWM 把它真正合成上屏，然后才淡入背板。
-# 太早会让宿主先暗下来、面板还没出现（打开瞬间整屏黑闪）；太晚只是背景稍晚压暗。
-BACKDROP_REVEAL_DELAY_MS = 32
-# 页面迟迟没就绪（加载失败等）时不能一直不压暗宿主，超时后照常淡入。
+# 设置窗首次绘制完成、且 Web 页就绪后立即淡入背板（不再叠加轮询间隔与固定延时，
+# 那会让面板先出来、背景慢半拍才变暗）。页面迟迟没就绪（加载失败等）时不能一直
+# 不压暗宿主，超时后照常淡入。
 BACKDROP_PAGE_READY_TIMEOUT = 3.0
 
 # 设置面板相对主窗的留白、比例与尺寸上下限（宽/高占主窗 80%，上限 1024×880，随主窗缩放动态调整）。
@@ -77,10 +74,10 @@ class FloatingSettingsWindow(GlassDialog):
         self.backdrop = None
         self._backdrop_pending = False
         self._painted_since_show = False
-        self._backdrop_wait_started = 0.
-        self._backdrop_reveal_timer = QTimer(self)
-        self._backdrop_reveal_timer.setInterval(16)
-        self._backdrop_reveal_timer.timeout.connect(self._poll_backdrop_reveal)
+        self._backdrop_bridge = None
+        self._backdrop_timeout_timer = QTimer(self)
+        self._backdrop_timeout_timer.setSingleShot(True)
+        self._backdrop_timeout_timer.timeout.connect(self._on_backdrop_timeout)
         self._host = parent.window()
         self._host.installEventFilter(self)
         self._fit_timer = QTimer(self)
@@ -131,6 +128,8 @@ class FloatingSettingsWindow(GlassDialog):
             apply_nav()
 
     def showEvent(self, event):
+        # 先清绘制标记再交给基类：若 show 过程中同步派发了 paintEvent，也要算作已绘制。
+        self._painted_since_show = False
         super().showEvent(event)
         # 启动预热用 WA_DontShowOnScreen 离屏挂载 WebEngine 表面：此时宿主可见、
         # 本窗口离屏，绝不能把背板真正盖到宿主上（会闪一块没有窗口的暗色遮罩），
@@ -142,11 +141,14 @@ class FloatingSettingsWindow(GlassDialog):
             already_dimmed = (existing is not None and isValid(existing)
                               and existing.isVisible() and existing.progress > 0.01)
             self.backdrop = present_backdrop(self, self._host, reveal=already_dimmed)
-            self._painted_since_show = False
             self._backdrop_pending = not already_dimmed
             if self._backdrop_pending:
-                self._backdrop_wait_started = time.monotonic()
-                self._backdrop_reveal_timer.start()
+                self._hook_backdrop_bridge()
+                self._backdrop_timeout_timer.start(int(BACKDROP_PAGE_READY_TIMEOUT * 1000))
+                # 预热复用的窗口页面已就绪：绘制完成后的下一轮事件循环直接压暗。
+                QTimer.singleShot(0, self, self._try_reveal_backdrop)
+            else:
+                self._backdrop_timeout_timer.stop()
             if not self._placed:
                 area = visible_dialog_area(self)
                 if area is not None:
@@ -156,25 +158,52 @@ class FloatingSettingsWindow(GlassDialog):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self._backdrop_pending and self.isVisible():
-            self._painted_since_show = True
+        if not self.isVisible():
+            return
+        # 即使绘制发生在 showEvent 里、_backdrop_pending 还没置位，也要记下来，
+        # 否则 showEvent 末尾的首次尝试会误判成"尚未绘制"而一直等不到下一帧。
+        self._painted_since_show = True
+        if self._backdrop_pending:
+            self._try_reveal_backdrop()
 
-    def _poll_backdrop_reveal(self):
+    def _hook_backdrop_bridge(self):
+        bridge = getattr(self, "web_bridge", None)
+        if bridge is None or bridge is self._backdrop_bridge:
+            return
+        self._backdrop_bridge = bridge
+        try:
+            bridge.pageReady.connect(self._on_backdrop_page_ready)
+        except (RuntimeError, TypeError):
+            self._backdrop_bridge = None
+
+    def _on_backdrop_page_ready(self):
+        # 冷启动时窗口先挂出、页面后就绪：页面一就绪就尝试压暗，不等下一次轮询。
+        if self._backdrop_pending and self.isVisible():
+            self._try_reveal_backdrop()
+
+    def _try_reveal_backdrop(self):
         if not self._backdrop_pending or not self.isVisible():
             self._backdrop_pending = False
-            self._backdrop_reveal_timer.stop()
+            self._backdrop_timeout_timer.stop()
             return
         if not self._painted_since_show:
             return
         # 冷启动时 Web 页还没就绪：透明窗体先挂在那里不可见，等页面真正
         # 能画出来再压暗宿主，否则背板会先于面板出现。
         bridge = getattr(self, "web_bridge", None)
-        if (bridge is not None and not getattr(bridge, "_js_ready", False)
-                and time.monotonic() - self._backdrop_wait_started < BACKDROP_PAGE_READY_TIMEOUT):
+        if bridge is not None and not getattr(bridge, "_js_ready", False):
             return
         self._backdrop_pending = False
-        self._backdrop_reveal_timer.stop()
-        QTimer.singleShot(BACKDROP_REVEAL_DELAY_MS, self, self._reveal_backdrop_now)
+        self._backdrop_timeout_timer.stop()
+        # 等这一帧真正提交后再压暗：面板先上屏，背板紧随其后，不会整屏先黑一下。
+        QTimer.singleShot(0, self, self._reveal_backdrop_now)
+
+    def _on_backdrop_timeout(self):
+        if not self._backdrop_pending or not self.isVisible():
+            self._backdrop_pending = False
+            return
+        self._backdrop_pending = False
+        QTimer.singleShot(0, self, self._reveal_backdrop_now)
 
     def _reveal_backdrop_now(self):
         if not self.isVisible():
@@ -219,7 +248,7 @@ class FloatingSettingsWindow(GlassDialog):
     def hideEvent(self, event):
         self._fit_timer.stop()
         self._settle_timer.stop()
-        self._backdrop_reveal_timer.stop()
+        self._backdrop_timeout_timer.stop()
         self._backdrop_pending = False
         if self.backdrop is not None and isValid(self.backdrop):
             self.backdrop.dismiss(id(self))

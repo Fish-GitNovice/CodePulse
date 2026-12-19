@@ -853,6 +853,7 @@ def test_cards_stay_parented_without_top_level_window_popups(tmp_path, monkeypat
         app.processEvents()
 
 
+
 def test_initial_hub_defers_empty_templates_when_tasks_exist_on_disk(tmp_path, monkeypatch):
     import threading
     from codepulse.automation.store import Store
@@ -889,9 +890,10 @@ def test_initial_hub_defers_empty_templates_when_tasks_exist_on_disk(tmp_path, m
     try:
         assert started.wait(2)
         assert not page.hub.templates_section.isVisible()
-        assert not page.hub.tasks_section.isVisible()
+        assert page.hub.tasks_section.isVisible()
+        assert len(page.hub.task_cards) == 1
         gate.set()
-        wait_for(app, lambda: not page.jobs and len(page.hub.task_cards) == 1)
+        wait_for(app, lambda: not page.jobs and page.data['tasks'][0]['next_run_time'] == task['next_run_time'])
         assert page.hub.tasks_section.isVisible()
         assert not page.hub.templates_section.isVisible()
     finally:
@@ -902,6 +904,7 @@ def test_initial_hub_defers_empty_templates_when_tasks_exist_on_disk(tmp_path, m
         page.deleteLater()
         owner.deleteLater()
         app.processEvents()
+
 
 
 def test_delete_task_leaves_detail_immediately_and_background_refresh_keeps_cache(tmp_path, monkeypatch):
@@ -960,6 +963,7 @@ def test_delete_task_leaves_detail_immediately_and_background_refresh_keeps_cach
         app.processEvents()
 
 
+
 def test_task_card_hover_stays_stable_across_child_buttons(tmp_path, monkeypatch):
     from PySide6.QtCore import QEvent, QPointF
     from PySide6.QtGui import QEnterEvent
@@ -995,6 +999,7 @@ def test_task_card_hover_stays_stable_across_child_buttons(tmp_path, monkeypatch
         page.deleteLater()
         owner.deleteLater()
         app.processEvents()
+
 
 
 def test_automation_cards_paint_visible_strong_border_when_unhovered():
@@ -1176,5 +1181,67 @@ def test_task_detail_formats_run_timestamps_and_refreshes_dark_theme(tmp_path, m
         owner.close()
         QThreadPool.globalInstance().waitForDone(5000)
         page.deleteLater()
+        owner.deleteLater()
+        app.processEvents()
+
+
+
+def test_automation_page_preloads_saved_tasks_snapshot_and_shows_loading_fallback(tmp_path, monkeypatch):
+    from codepulse.automation.store import Store
+
+    app = QApplication.instance() or QApplication([])
+    store = Store(tmp_path / 'auto_home')
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    resolved = str(proj.resolve())
+    store.put(
+        't-snap',
+        resolved,
+        {
+            'name': '每日简报',
+            'kind': 'agent',
+            'prompt': '总结昨日提交' * 100,
+            'trigger': 'interval',
+            'seconds': 3600,
+            'timezone': 'Asia/Shanghai',
+            'execution': {'allowed_tools': [f'tool_{i}' for i in range(35)]},
+        },
+        state='active',
+    )
+    run_id = store.begin({'id': 't-snap', 'project': resolved, 'spec': {'name': '每日简报'}})
+    store.finish(run_id, 'completed', '已完成汇总')
+
+    monkeypatch.setattr(desktop_automation, 'automation_home', lambda: tmp_path / 'auto_home')
+    owner = QWidget()
+    owner.project = proj
+    owner.permission_mode = 'default'
+    owner.providers = []
+    owner.provider_index = 0
+
+    # Snapshot preload renders cards immediately before any daemon call completes.
+    page = desktop_automation.AutomationPage(owner)
+    try:
+        assert page.hub._loaded is True
+        assert len(page.hub.task_cards) == 1
+        assert page.data['tasks'][0]['next_run_time'] is None
+        assert page.data['tasks'][0]['prompt_truncated'] is True
+        assert len(page.data['tasks'][0]['spec']['prompt']) == 512
+        assert page.data['tasks'][0]['tools_truncated'] is True
+        assert len(page.data['tasks'][0]['spec']['execution']['allowed_tools']) == 30
+        assert '共 1 项已安排' in page.tasks_heading.text()
+    finally:
+        page.close()
+        page.deleteLater()
+
+    # Fallback when snapshot read fails while DB has saved tasks displays explicit loading text.
+    monkeypatch.setattr(desktop_automation, '_load_saved_tasks_snapshot', lambda _p: None)
+    page2 = desktop_automation.AutomationPage(owner)
+    try:
+        assert page2.hub._loaded is False
+        assert page2.tasks_heading.text() == '正在加载定时任务…'
+    finally:
+        page2.close()
+        owner.close()
+        page2.deleteLater()
         owner.deleteLater()
         app.processEvents()

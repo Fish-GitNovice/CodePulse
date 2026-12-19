@@ -818,6 +818,8 @@ class ChatMessage(CodeCardMixin, QWidget):
             mapping[dark_value.lower()] = target
         mapping[typography.LIGHT_INK] = typography.INK
         mapping[typography.DARK_INK] = typography.INK
+        mapping[typography.LIGHT_STRONG_INK] = typography.INK
+        mapping[typography.DARK_STRONG_INK] = typography.INK
         mapping[typography.LIGHT_MUTED] = typography.MUTED
         mapping[typography.DARK_MUTED] = typography.MUTED
         mapping[typography.LIGHT_ERROR] = typography.ERROR
@@ -839,7 +841,13 @@ class ChatMessage(CodeCardMixin, QWidget):
                           else theme.token(name))
                 mapping[palette[name]] = target
         mapping[typography.LIGHT_INK] = mapping[typography.DARK_INK] = self._ink()
+        mapping[typography.LIGHT_STRONG_INK] = mapping[typography.DARK_STRONG_INK] = self._ink()
         mapping[typography.LIGHT_MUTED] = mapping[typography.DARK_MUTED] = theme.color(typography.MUTED).name()
+        neutral_inks = {
+            typography.LIGHT_INK, typography.DARK_INK,
+            typography.LIGHT_STRONG_INK, typography.DARK_STRONG_INK,
+        }
+        strong_ink = theme.color(typography.STRONG_INK).name().lower()
         if self.role == "user":
             # 用户消息使用主题正文墨色。整份映射
             # 压到当前主题墨色上：旧版本按 user_ink 渲染的 #ffffff / #111827
@@ -862,12 +870,19 @@ class ChatMessage(CodeCardMixin, QWidget):
                 # not the text fragments recolored below. Keep its font/gutter.
                 if block.textList() is not None and block.charFormat().foreground().color() != marker_ink:
                     markers.append(block.position())
+                in_quote = bool(block.blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel))
                 iterator = block.begin()
                 while not iterator.atEnd():
                     fragment = iterator.fragment()
                     if fragment.isValid():
-                        current = fragment.charFormat().foreground().color().name().lower()
-                        target = mapping.get(current)
+                        frag_fmt = fragment.charFormat()
+                        current = frag_fmt.foreground().color().name().lower()
+                        if (self.role != "user" and not in_quote
+                                and not frag_fmt.fontFixedPitch() and not frag_fmt.isAnchor()
+                                and frag_fmt.fontWeight() >= 600 and current in neutral_inks):
+                            target = strong_ink
+                        else:
+                            target = mapping.get(current)
                         if target and target.lower() != current:
                             replacements.append((fragment.position(), fragment.length(), target))
                     iterator += 1
@@ -1146,8 +1161,13 @@ class ChatMessage(CodeCardMixin, QWidget):
         # A theme change, timestamp sync or a retry must not reveal them early.
         self.footer.setVisible(not generating)
         if self.activity is not None:
-            self.activity.phase_label.setVisible(generating and self.activity._response_kind != 'text'
-                                                 and bool(self.activity.phase_label.text()))
+            show_phase = (
+                self.activity._response_kind != 'text'
+                or bool(getattr(self.activity, '_live_hint_active', False))
+            )
+            self.activity.phase_label.setVisible(
+                generating and show_phase and bool(self.activity.phase_label.text())
+            )
         # Updating a footer must not construct the hidden process just to ask
         # whether its Copy action should be enabled.
         # Live output cannot be copied yet. Avoid serializing the growing
@@ -1155,8 +1175,6 @@ class ChatMessage(CodeCardMixin, QWidget):
         # current content again, including deferred history and sealed runs.
         copyable = not generating and self._is_copyable()
         self.copy_button.setEnabled(copyable)
-        if self.artifacts is not None and not generating:
-            self.artifacts._update_header_copy()
 
     def set_generating(self, generating):
         if self._generating != generating:
@@ -1294,8 +1312,6 @@ class ChatMessage(CodeCardMixin, QWidget):
             completed_ops += len(act._history_tool_names())
             for path, _added, _removed in act._completed_edited_files():
                 edited_paths.add(path)
-            if act.has_own_details():
-                has_context = True
         parts = []
         if completed_ops:
             parts.append(f'已完成 {completed_ops} 次操作')
@@ -1318,6 +1334,19 @@ class ChatMessage(CodeCardMixin, QWidget):
         transcript = getattr(self, 'artifact_transcript', None)
         if transcript is not None and hasattr(transcript, 'notify_failure_state'):
             transcript.notify_failure_state(reset_dismissed=True)
+
+    def clear_failure(self):
+        """Remove the failure card when resuming mid-turn while preserving prior completed steps."""
+        card = getattr(self, 'failure_card', None)
+        if card is not None:
+            self.column_layout.removeWidget(card)
+            card.hide()
+            card.deleteLater()
+            delattr(self, 'failure_card')
+        transcript = getattr(self, 'artifact_transcript', None)
+        if transcript is not None and hasattr(transcript, 'notify_failure_state'):
+            transcript.notify_failure_state()
+        self.changed.emit()
 
     def set_width(self, available):
         if self.is_dehydrated:
@@ -1643,6 +1672,10 @@ class ChatMessage(CodeCardMixin, QWidget):
                 transcript._restore_depth -= 1
                 if geom_changed:
                     transcript._update_edge_fade()
+                if transcript._restore_depth == 0 and getattr(transcript, '_pending_failure_notify', None) is not None:
+                    reset = transcript._pending_failure_notify
+                    transcript._pending_failure_notify = None
+                    transcript.failureStateChanged.emit(reset)
 
     @contextmanager
     def _render_batch(self):
@@ -1934,8 +1967,6 @@ class ChatMessage(CodeCardMixin, QWidget):
                 path, note, snapshot=snapshots.get(path),
                 summary=summaries.get(path, ''), root=self.artifact_root,
             )
-        panel.refresh_session_count()
-        panel._update_header_copy()
         if self._available_width and not self.defer_width:
             self.set_width(self._available_width)
         self.changed.emit()

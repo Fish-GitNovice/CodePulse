@@ -12,6 +12,8 @@ import math
 class LLMError(Exception):
     """LLM 调用错误的基类。"""
 
+    retries: int | None = None
+
 
 class AuthenticationError(LLMError):
     """401 / API key 无效。上层应提示检查配置。"""

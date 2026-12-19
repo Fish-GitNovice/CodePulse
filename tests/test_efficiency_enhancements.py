@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import io
 import json
 import subprocess
 
@@ -116,16 +117,36 @@ def test_grep_rg_fast_path_filters_secrets_reports_distribution_and_falls_back(t
         }}),
     ]
 
-    orig_run = subprocess.run
+    orig_popen = subprocess.Popen
+    rg_calls: list[list[str]] = []
 
-    def fake_run(cmd, **kwargs):
+    class FakeRgPopen:
+        def __init__(self, payload: bytes, returncode: int) -> None:
+            self.stdout = io.BytesIO(payload)
+            self.returncode = returncode
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout=None) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            pass
+
+    def fake_popen(cmd, **kwargs):
         if cmd and cmd[0] == 'rg':
-            return subprocess.CompletedProcess(cmd, 0, ('\n'.join(rg_events) + '\n').encode('utf-8'), b'')
-        return orig_run(cmd, **kwargs)
+            rg_calls.append(list(cmd))
+            return FakeRgPopen(('\n'.join(rg_events) + '\n').encode('utf-8'), 0)
+        return orig_popen(cmd, **kwargs)
 
-    monkeypatch.setattr(search.subprocess, 'run', fake_run)
+    monkeypatch.setattr(search.subprocess, 'Popen', fake_popen)
     res = asyncio.run(search.Grep(tmp_path).execute({'path': str(tmp_path), 'pattern': 'match_here'}))
     assert not res.is_error
+    assert len(rg_calls) == 1
     assert 'src/app.py:1:match_here = 1' in res.content
     assert '.env' not in res.content
     assert 'decode_error' in res.content and 'src/bad_enc.bin' in res.content
@@ -133,12 +154,14 @@ def test_grep_rg_fast_path_filters_secrets_reports_distribution_and_falls_back(t
     # Exit code 2 (e.g. lookaround unsupported by rg) must fall back transparently to Python worker.
     def fake_unsupported(cmd, **kwargs):
         if cmd and cmd[0] == 'rg':
-            return subprocess.CompletedProcess(cmd, 2, b'', b'regex parse error')
-        return orig_run(cmd, **kwargs)
+            rg_calls.append(list(cmd))
+            return FakeRgPopen(b'', 2)
+        return orig_popen(cmd, **kwargs)
 
-    monkeypatch.setattr(search.subprocess, 'run', fake_unsupported)
+    monkeypatch.setattr(search.subprocess, 'Popen', fake_unsupported)
     fallback_res = asyncio.run(search.Grep(tmp_path).execute({'path': str(tmp_path), 'pattern': r'(?<=match_)here'}))
     assert not fallback_res.is_error
+    assert len(rg_calls) == 2
     assert 'src/app.py:1:match_here = 1' in fallback_res.content
 
 

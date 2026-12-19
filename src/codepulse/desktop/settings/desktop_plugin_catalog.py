@@ -17,39 +17,91 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.automation.desktop_automation_ui import button, scroll_page
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
+from codepulse.desktop.shell.desktop_usage_kit import (
+    PillSegmentButton,
+    SegmentedTrack,
+    USAGE_MARGIN_BOTTOM,
+    USAGE_MARGIN_H,
+    USAGE_MARGIN_TOP,
+    UsageAccentBadge,
+    UsageCard,
+    UsageKpiCard,
+    UsagePillButton,
+    UsageRowRule,
+    UsageStatusDot,
+    paint_usage_card,
+    usage_max_width,
+    usage_ui_font,
+)
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_ui import ui_font
 
 
-class PluginIcon(QWidget):
-    def __init__(self, *, accent_dark: str = '#b9b0ff', accent_light: str = '#6f5bcb'):
-        super().__init__()
-        self._accent_dark = accent_dark
-        self._accent_light = accent_light
-        self.setFixedSize(ui_px(36), ui_px(36))
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+def _plugin_visual(category: str, key: str = "") -> tuple[str, str]:
+    blob = f"{category} {key}".casefold()
+    if any(k in blob for k in ("外观", "主题", "theme", "wallpaper")):
+        return "tool_skill", "blue"
+    if any(k in blob for k in ("安全", "审查", "review", "audit", "guard")):
+        return "kit_shield", "green"
+    if any(k in blob for k in ("效率", "工作流", "agent", "mcp", "skill")):
+        return "kit_bolt", "amber"
+    return "tool_plugin", "blue"
 
-    def paintEvent(self, event):
-        from codepulse.desktop.workspace.desktop_workspace import paint_icon
 
-        dark = theme.is_dark()
-        ink = QColor(self._accent_dark if dark else self._accent_light)
-        gradient = QLinearGradient(0, 0, self.width(), self.height())
-        base = QColor(ink)
-        base.setAlpha(42 if dark else 25)
-        gradient.setColorAt(0, base)
-        base.setAlpha(18 if dark else 10)
-        gradient.setColorAt(1, base)
-        with QPainter(self) as painter:
-            theme.paint_surface(painter, self.rect(), ui_px(10), fill=gradient, border=None)
-            inset = ui_px(8)
-            paint_icon(
-                painter,
-                'tool_skill',
-                ink.name(),
-                QRectF(self.rect()).adjusted(inset, inset, -inset, -inset),
-            )
+class PluginIcon(UsageAccentBadge):
+    """Usage-dashboard-styled tinted rounded-square badge for plugin cards."""
+
+    def __init__(self, *, symbol: str = 'tool_skill', tone: str = 'blue'):
+        super().__init__(symbol, tone=tone, size=34, icon_size=17, radius=8.0)
+
+
+class _SpotlightRow(QFrame):
+    """Compact marketplace recommendation row inside the UsageCard spotlight list."""
+
+    def __init__(self, entry, on_install, *, show_rule: bool = False, parent=None):
+        super().__init__(parent)
+        self.entry = entry
+        self.setObjectName('pluginSpotRow')
+        wrap = QVBoxLayout(self)
+        wrap.setContentsMargins(0, 0, 0, 0)
+        wrap.setSpacing(0)
+        if show_rule:
+            wrap.addWidget(UsageRowRule(self))
+
+        inner = QWidget(self)
+        hl = QHBoxLayout(inner)
+        hl.setContentsMargins(ui_px(16), ui_px(11), ui_px(14), ui_px(11))
+        hl.setSpacing(ui_px(12))
+        sym, tone = _plugin_visual(entry.category, entry.id)
+        hl.addWidget(UsageAccentBadge(sym, tone=tone, size=30, icon_size=15, radius=8.0, parent=inner), 0, Qt.AlignmentFlag.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        name_lbl = QLabel(f'{entry.name}  v{entry.version}', inner)
+        name_lbl.setObjectName('pluginName')
+        name_lbl.setFont(usage_ui_font(13, 500, tnum=True))
+        title_row.addWidget(name_lbl, 0)
+        if entry.category:
+            cat_lbl = QLabel(entry.category, inner)
+            cat_lbl.setObjectName('pluginCapPill')
+            cat_lbl.setFont(usage_ui_font(11, 400))
+            title_row.addWidget(cat_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        col.addLayout(title_row)
+
+        desc_lbl = QLabel(entry.description, inner)
+        desc_lbl.setObjectName('pluginDescription')
+        desc_lbl.setFont(usage_ui_font(12, 400))
+        col.addWidget(desc_lbl)
+        hl.addLayout(col, 1)
+
+        btn = UsagePillButton('安装', height=28, primary=True, parent=inner)
+        btn.clicked.connect(lambda _c=False, e=entry: on_install(e))
+        hl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        wrap.addWidget(inner)
 
 
 class PluginCard(QFrame):
@@ -58,27 +110,35 @@ class PluginCard(QFrame):
         self.setObjectName('pluginCard')
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self._hovered = False
         self.plugin = plugin
         box = QVBoxLayout(self)
         box.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(12))
         box.setSpacing(ui_px(10))
         heading = QHBoxLayout()
-        heading.setSpacing(ui_px(10))
-        heading.addWidget(PluginIcon())
+        heading.setSpacing(ui_px(12))
+        sym, tone = _plugin_visual(getattr(plugin, 'category', ''), getattr(plugin, 'key', ''))
+        heading.addWidget(PluginIcon(symbol=sym, tone=tone))
         names = QVBoxLayout()
-        names.setSpacing(ui_px(2))
+        names.setSpacing(ui_px(3))
         version = getattr(plugin, 'version', '')
         title_text = f'{plugin.title}  v{version}' if version else plugin.title
         title = QLabel(title_text, objectName='pluginName')
-        title.setFont(ui_font(15, 600))
+        title.setFont(usage_ui_font(13.5, 500, tnum=True))
         names.addWidget(title)
-        cat_parts = [getattr(plugin, 'category', '外观与体验')]
-        caps = getattr(plugin, 'capabilities', ())
-        if caps:
-            cat_parts.extend(caps)
-        category = QLabel(' · '.join(cat_parts), objectName='pluginMuted')
-        category.setFont(ui_font(12, 400))
-        names.addWidget(category)
+        pills_row = QHBoxLayout()
+        pills_row.setSpacing(ui_px(6))
+        cat_text = getattr(plugin, 'category', '外观与体验')
+        if cat_text:
+            c_pill = QLabel(cat_text, objectName='pluginCapPill')
+            c_pill.setFont(usage_ui_font(11, 400))
+            pills_row.addWidget(c_pill, 0)
+        for cap in getattr(plugin, 'capabilities', ())[:3]:
+            cap_pill = QLabel(str(cap), objectName='pluginCapPill')
+            cap_pill.setFont(usage_ui_font(11, 400))
+            pills_row.addWidget(cap_pill, 0)
+        pills_row.addStretch(1)
+        names.addLayout(pills_row)
         heading.addLayout(names, 1)
         self.switch = SettingsSwitch()
         self.switch.setObjectName('pluginSwitch_' + plugin.key)
@@ -88,30 +148,39 @@ class PluginCard(QFrame):
         box.addLayout(heading)
         description = QLabel(plugin.description, objectName='pluginDescription')
         description.setWordWrap(True)
-        description.setFont(ui_font(13, 400))
+        description.setFont(usage_ui_font(12.5, 400))
         box.addWidget(description)
         footer = QHBoxLayout()
         self.status = QLabel(objectName='pluginMuted')
-        self.status.setFont(ui_font(12, 400))
+        self.status.setFont(usage_ui_font(12, 400))
         footer.addWidget(self.status)
         footer.addStretch()
         if uninstall is not None and getattr(plugin, 'can_uninstall', False):
             self.uninstall_btn = button('卸载', lambda: uninstall(plugin.key), 'pluginDangerAction')
             self.uninstall_btn.setObjectName('pluginUninstall_' + plugin.key)
             self.uninstall_btn.setAccessibleName('卸载' + plugin.title)
-            self.uninstall_btn.setFont(ui_font(12, 500))
+            self.uninstall_btn.setFont(usage_ui_font(12, 500))
             footer.addWidget(self.uninstall_btn)
         self.action = button(plugin.action + '  ›', lambda: configure(plugin.key))
         self.action.setObjectName('pluginConfigure_' + plugin.key)
         self.action.setAccessibleName(plugin.action)
-        self.action.setFont(ui_font(13, 500))
+        self.action.setFont(usage_ui_font(12, 500))
         footer.addWidget(self.action)
         box.addLayout(footer)
 
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
     def paintEvent(self, event):
         with QPainter(self) as painter:
-            if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(12)):
-                theme.paint_surface(painter, self.rect(), ui_px(12), fill='wash', border='border')
+            paint_usage_card(self, painter, radius=12, hovered=self._hovered)
 
 
 class MarketplaceCard(QFrame):
@@ -120,41 +189,56 @@ class MarketplaceCard(QFrame):
         self.setObjectName('pluginCard')
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self._hovered = False
         self.entry = entry
         box = QVBoxLayout(self)
         box.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(12))
         box.setSpacing(ui_px(10))
         heading = QHBoxLayout()
-        heading.setSpacing(ui_px(10))
-        heading.addWidget(PluginIcon(accent_dark='#67c5df', accent_light='#0d9488'))
+        heading.setSpacing(ui_px(12))
+        m_sym, m_tone = _plugin_visual(entry.category, entry.id)
+        heading.addWidget(PluginIcon(symbol=m_sym, tone=m_tone))
         names = QVBoxLayout()
-        names.setSpacing(ui_px(2))
+        names.setSpacing(ui_px(3))
         title = QLabel(f'{entry.name}  v{entry.version}', objectName='pluginName')
-        title.setFont(ui_font(15, 600))
+        title.setFont(usage_ui_font(13.5, 500, tnum=True))
         names.addWidget(title)
-        meta_parts = [entry.category, entry.registry_name]
-        if entry.capabilities:
-            meta_parts.extend(entry.capabilities)
-        meta = QLabel(' · '.join(p for p in meta_parts if p), objectName='pluginMuted')
-        meta.setFont(ui_font(12, 400))
-        names.addWidget(meta)
+        pills_row = QHBoxLayout()
+        pills_row.setSpacing(ui_px(6))
+        for tag in [entry.category, entry.registry_name, *entry.capabilities[:2]]:
+            if tag:
+                p_lbl = QLabel(str(tag), objectName='pluginCapPill')
+                p_lbl.setFont(usage_ui_font(11, 400))
+                pills_row.addWidget(p_lbl, 0)
+        pills_row.addStretch(1)
+        names.addLayout(pills_row)
         heading.addLayout(names, 1)
         box.addLayout(heading)
         description = QLabel(entry.description, objectName='pluginDescription')
         description.setWordWrap(True)
-        description.setFont(ui_font(13, 400))
+        description.setFont(usage_ui_font(12.5, 400))
         box.addWidget(description)
         footer = QHBoxLayout()
         author = QLabel(entry.author or '社区贡献', objectName='pluginMuted')
-        author.setFont(ui_font(12, 400))
+        author.setFont(usage_ui_font(12, 400))
         footer.addWidget(author)
         footer.addStretch()
         self.install_btn = button('安装', lambda: install_cb(entry), 'pluginInstallAction')
         self.install_btn.setObjectName('marketInstall_' + entry.id)
         self.install_btn.setAccessibleName('安装' + entry.name)
-        self.install_btn.setFont(ui_font(13, 500))
+        self.install_btn.setFont(usage_ui_font(12, 500))
         footer.addWidget(self.install_btn)
         box.addLayout(footer)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def set_installed(self, installed: bool, *, installed_version: str | None = None):
         from codepulse.plugins.marketplace import is_newer_version
@@ -170,8 +254,7 @@ class MarketplaceCard(QFrame):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
-            if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(12)):
-                theme.paint_surface(painter, self.rect(), ui_px(12), fill='wash', border='border')
+            paint_usage_card(self, painter, radius=12, hovered=self._hovered)
 
 
 class PluginCatalog(QWidget):
@@ -206,9 +289,9 @@ class PluginCatalog(QWidget):
         self.scroll, canvas = scroll_page()
         outer.addWidget(self.scroll)
         canvas_layout = QVBoxLayout(canvas)
-        canvas_layout.setContentsMargins(ui_px(32), ui_px(36), ui_px(32), ui_px(32))
+        canvas_layout.setContentsMargins(ui_px(USAGE_MARGIN_H), ui_px(USAGE_MARGIN_TOP), ui_px(USAGE_MARGIN_H), ui_px(USAGE_MARGIN_BOTTOM))
         self.content = QWidget()
-        self.content.setMaximumWidth(ui_px(1040))
+        self.content.setMaximumWidth(usage_max_width())
         self.content.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         canvas_layout.addWidget(self.content, 0, Qt.AlignmentFlag.AlignHCenter)
         canvas_layout.addStretch()
@@ -216,90 +299,119 @@ class PluginCatalog(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
         self.header = QGridLayout()
-        self.header.setHorizontalSpacing(ui_px(24))
-        self.header.setVerticalSpacing(ui_px(8))
+        self.header.setHorizontalSpacing(ui_px(16))
+        self.header.setVerticalSpacing(0)
         title = QLabel('插件', objectName='pluginPageTitle')
-        title.setFont(ui_font(26, 600))
-        self.header.addWidget(title, 0, 0)
+        title.hide()
         intro = QLabel('按需扩展技能、子 Agent、Hooks、MCP 与外观主题。', objectName='pluginMuted')
-        intro.setFont(ui_font(13, 400))
+        intro.setFont(usage_ui_font(12, 400))
         intro.setWordWrap(True)
-        self.header.addWidget(intro, 1, 0)
+        self.header.addWidget(intro, 1, 0, Qt.AlignmentFlag.AlignVCenter)
         self.search = QLineEdit(objectName='pluginSearch')
         self.search.setPlaceholderText('搜索插件')
         self.search.setAccessibleName('搜索插件')
         self.search.setClearButtonEnabled(True)
-        self.search.setFont(ui_font(13, 400))
-        self.search.setMinimumWidth(ui_px(170))
+        self.search.setFont(usage_ui_font(12, 400))
+        self.search.setFixedHeight(ui_px(34))
+        self.search.setMinimumWidth(ui_px(180))
         self.search_icon = self.search.addAction(QIcon(), QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(self._relayout)
         self.header.setColumnStretch(0, 1)
         column.addLayout(self.header)
-        column.addSpacing(ui_px(26))
+        column.addSpacing(ui_px(14))
 
         self.toolbar_grid = QGridLayout()
         self.toolbar_grid.setContentsMargins(0, 0, 0, 0)
-        self.toolbar_grid.setHorizontalSpacing(ui_px(12))
+        self.toolbar_grid.setHorizontalSpacing(ui_px(10))
         self.toolbar_grid.setVerticalSpacing(ui_px(10))
 
         self.tabs_widget = QWidget()
         tabs_row = QHBoxLayout(self.tabs_widget)
         tabs_row.setContentsMargins(0, 0, 0, 0)
-        tabs_row.setSpacing(ui_px(6))
+        tabs_row.setSpacing(0)
+        self.seg_track = SegmentedTrack(self.tabs_widget)
         self.group = QButtonGroup(self)
-        self.all_tab = button('全部插件', lambda: self._relayout(), 'pluginFilter')
-        self.enabled_tab = button('已启用', lambda: self._relayout(), 'pluginFilter')
-        self.market_tab = button('发现市场', lambda: self._relayout(), 'pluginFilter')
+        self.all_tab = PillSegmentButton('全部插件', self.seg_track)
+        self.enabled_tab = PillSegmentButton('已启用', self.seg_track)
+        self.market_tab = PillSegmentButton('发现市场', self.seg_track)
         for tab in (self.all_tab, self.enabled_tab, self.market_tab):
-            tab.setFont(ui_font(13, 500))
-            tab.setCheckable(True)
+            tab.clicked.connect(lambda _c=False: self._relayout())
             self.group.addButton(tab)
-            tabs_row.addWidget(tab)
+            self.seg_track._row.addWidget(tab)
         self.all_tab.setChecked(True)
+        tabs_row.addWidget(self.seg_track, 0, Qt.AlignmentFlag.AlignVCenter)
         tabs_row.addStretch()
         self.toolbar_grid.addWidget(self.tabs_widget, 0, 0)
 
         self.actions_widget = QWidget()
         actions_row = QHBoxLayout(self.actions_widget)
         actions_row.setContentsMargins(0, 0, 0, 0)
-        actions_row.setSpacing(ui_px(6))
+        actions_row.setSpacing(ui_px(8))
         if import_zip is not None:
-            self.import_zip_btn = button('导入 .zip', import_zip, 'pluginImportZip')
-            self.import_zip_btn.setProperty('pluginToolbarAction', True)
-            self.import_zip_btn.setFont(ui_font(12, 500))
+            self.import_zip_btn = UsagePillButton('导入 .zip', height=34, parent=self.actions_widget)
+            self.import_zip_btn.setObjectName('pluginImportZip')
+            self.import_zip_btn.clicked.connect(import_zip)
             actions_row.addWidget(self.import_zip_btn)
         if install_url is not None:
-            self.install_url_btn = button('URL 安装', install_url, 'pluginInstallUrl')
-            self.install_url_btn.setProperty('pluginToolbarAction', True)
-            self.install_url_btn.setFont(ui_font(12, 500))
+            self.install_url_btn = UsagePillButton('URL 安装', height=34, parent=self.actions_widget)
+            self.install_url_btn.setObjectName('pluginInstallUrl')
+            self.install_url_btn.clicked.connect(install_url)
             actions_row.addWidget(self.install_url_btn)
         if add_registry is not None:
-            self.add_registry_btn = button('市场源', add_registry, 'pluginAddRegistry')
-            self.add_registry_btn.setProperty('pluginToolbarAction', True)
-            self.add_registry_btn.setFont(ui_font(12, 500))
+            self.add_registry_btn = UsagePillButton('市场源', height=34, parent=self.actions_widget)
+            self.add_registry_btn.setObjectName('pluginAddRegistry')
+            self.add_registry_btn.clicked.connect(add_registry)
             actions_row.addWidget(self.add_registry_btn)
         self.toolbar_grid.setColumnStretch(0, 1)
         self.toolbar_grid.addWidget(self.actions_widget, 0, 1, Qt.AlignmentFlag.AlignRight)
         column.addLayout(self.toolbar_grid)
-        column.addSpacing(ui_px(24))
+        column.addSpacing(ui_px(14))
+
+        # Usage-style 3-column interactive KPI summary strip
+        self.kpi_row = QGridLayout()
+        self.kpi_row.setContentsMargins(0, 0, 0, 0)
+        self.kpi_row.setHorizontalSpacing(ui_px(12))
+        self.kpi_row.setVerticalSpacing(ui_px(12))
+        self.kpi_installed = UsageKpiCard(
+            '已安装插件', str(len(self.plugins)), '查看全部本地与内置扩展', 'tool_plugin', 'blue',
+            on_click=lambda: self.all_tab.click(),
+            parent=self.content,
+        )
+        self.kpi_enabled = UsageKpiCard(
+            '已启用', '0', '点击筛选当前启用项', 'compact_check', 'ink',
+            on_click=lambda: self.enabled_tab.click(),
+            parent=self.content,
+        )
+        self.kpi_market = UsageKpiCard(
+            '发现市场', str(len(self.market_entries)), '官方精选与已订阅源', 'kit_bolt', 'blue',
+            on_click=lambda: self.market_tab.click(),
+            parent=self.content,
+        )
+        self.kpi_row.addWidget(self.kpi_installed, 0, 0)
+        self.kpi_row.addWidget(self.kpi_enabled, 0, 1)
+        self.kpi_row.addWidget(self.kpi_market, 0, 2)
+        for c_idx in range(3):
+            self.kpi_row.setColumnStretch(c_idx, 1)
+        column.addLayout(self.kpi_row)
+        column.addSpacing(ui_px(16))
         section = QHBoxLayout()
         self.section_title = QLabel('已安装插件', objectName='pluginSectionTitle')
-        self.section_title.setFont(ui_font(14, 600))
+        self.section_title.setFont(usage_ui_font(14, 500))
         section.addWidget(self.section_title)
         section.addStretch()
         self.count = QLabel(objectName='pluginMuted')
-        self.count.setFont(ui_font(12, 400))
+        self.count.setFont(usage_ui_font(12, 400, tnum=True))
         section.addWidget(self.count)
         column.addLayout(section)
         column.addSpacing(ui_px(8))
         self.busy_banner = QLabel(objectName='pluginMuted')
-        self.busy_banner.setFont(ui_font(12, 500))
+        self.busy_banner.setFont(usage_ui_font(12, 500))
         self.busy_banner.setWordWrap(True)
         self.busy_banner.hide()
         column.addWidget(self.busy_banner)
-        column.addSpacing(ui_px(6))
+        column.addSpacing(ui_px(4))
         self.grid = QGridLayout()
-        self.grid.setSpacing(ui_px(18))
+        self.grid.setSpacing(ui_px(12))
         column.addLayout(self.grid)
         self._build_installed_cards()
         self._build_market_cards()
@@ -317,6 +429,30 @@ class PluginCatalog(QWidget):
         self.reset_button = button('查看全部插件', self._reset, 'pluginReset')
         empty_box.addWidget(self.reset_button, 0, Qt.AlignmentFlag.AlignHCenter)
         column.addWidget(self.empty)
+
+        # Spotlight marketplace recommendations card shown on All tab when not searching
+        self.spotlight_section = QWidget(self.content)
+        spot_col = QVBoxLayout(self.spotlight_section)
+        spot_col.setContentsMargins(0, ui_px(18), 0, 0)
+        spot_col.setSpacing(ui_px(8))
+        spot_hdr = QHBoxLayout()
+        spot_title = QLabel('精选市场推荐', objectName='pluginSectionTitle')
+        spot_title.setFont(usage_ui_font(14, 500))
+        spot_hdr.addWidget(spot_title)
+        spot_hdr.addStretch(1)
+        spot_more = UsagePillButton('浏览全部市场 ›', height=26, parent=self.spotlight_section)
+        spot_more.clicked.connect(lambda: self.market_tab.click())
+        spot_hdr.addWidget(spot_more)
+        spot_col.addLayout(spot_hdr)
+        self.spotlight_card = UsageCard(self.spotlight_section, radius=12)
+        self.spotlight_layout = QVBoxLayout(self.spotlight_card)
+        self.spotlight_layout.setContentsMargins(ui_px(4), ui_px(2), ui_px(4), ui_px(2))
+        self.spotlight_layout.setSpacing(0)
+        self._spotlight_key = None
+        spot_col.addWidget(self.spotlight_card)
+        column.addWidget(self.spotlight_section)
+        self.spotlight_section.hide()
+
         self.error = QLabel(objectName='pluginError')
         self.error.setWordWrap(True)
         self.error.hide()
@@ -330,28 +466,32 @@ class PluginCatalog(QWidget):
             'QWidget#pluginCatalog, QFrame#pluginCard { background:transparent; border:0; }'
             'QLabel { color:@ink; background:transparent; border:0; }'
             'QLabel#pluginPageTitle { font-size:26px; font-weight:700; }'
-            'QLabel#pluginName { font-size:15px; font-weight:500; }'
-            'QLabel#pluginEmptyTitle { font-size:16px; font-weight:500; }'
+            'QLabel#pluginName { font-size:13.5px; font-weight:500; }'
+            'QLabel#pluginEmptyTitle { font-size:14px; font-weight:500; }'
             'QLabel#pluginSectionTitle { font-size:14px; font-weight:500; }'
             'QLabel#pluginMuted { color:@muted; font-size:12px; }'
-            'QLabel#pluginDescription { color:@muted; font-size:13px; }'
+            'QLabel#pluginCapPill { color:@muted; background:@hover; border-radius:5px; padding:1px 6px; font-size:11px; }'
+            'QFrame#pluginSpotRow { background:transparent; border-radius:8px; }'
+            'QFrame#pluginSpotRow:hover { background:@hover; }'
+            'QLabel#pluginDescription { color:@ink_soft; font-size:12.5px; }'
             'QLabel#pluginError { color:@danger; }'
-            'QLineEdit#pluginSearch { color:@ink; background:@field; border:1px solid @border;'
-            ' border-radius:10px; padding:9px 10px; font-size:13px; }'
+            'QLineEdit#pluginSearch { color:@ink; background:@sheet; border:1px solid @border;'
+            ' border-radius:17px; padding:4px 12px; font-size:12px; }'
             'QLineEdit#pluginSearch:focus { border-color:@focus; }'
-            'QPushButton { color:@ink; background:transparent; border:0; padding:8px 12px;'
-            ' border-radius:8px; font-size:13px; }'
+            'QPushButton { color:@ink; background:transparent; border:0; padding:6px 10px;'
+            ' border-radius:14px; font-size:12px; }'
             'QPushButton:hover { background:@hover; }'
-            'QFrame#pluginCard QPushButton { padding:4px 8px; }'
-            'QPushButton[pluginToolbarAction="true"] { border:1px solid @border; padding:6px 12px;'
-            ' border-radius:8px; font-size:12px; }'
-            'QPushButton#pluginInstallAction { color:@accent; border:1px solid @border;'
-            ' padding:4px 12px; border-radius:8px; }'
+            'QFrame#pluginCard QPushButton { padding:4px 10px; border-radius:12px; }'
+            'QPushButton#pluginImportZip, QPushButton#pluginImportZip:hover, QPushButton#pluginImportZip:disabled,'
+            'QPushButton#pluginInstallUrl, QPushButton#pluginInstallUrl:hover, QPushButton#pluginInstallUrl:disabled,'
+            'QPushButton#pluginAddRegistry, QPushButton#pluginAddRegistry:hover, QPushButton#pluginAddRegistry:disabled {'
+            ' background:transparent; border:0; padding:0; }'
+            'QPushButton#pluginInstallAction { color:@accent; border:1px solid @accent;'
+            ' background:transparent; padding:4px 14px; border-radius:13px; }'
+            'QPushButton#pluginInstallAction:hover { background:@hover; }'
             'QPushButton#pluginDangerAction { color:@danger; }'
             'QPushButton:disabled { color:@muted; }'
-            'QPushButton#pluginFilter { color:@muted; padding:8px 16px; border-radius:16px; }'
-            'QPushButton#pluginFilter:checked { color:@ink; background:@selected; }'
-            'QPushButton#pluginReset { margin-top:12px; border:1px solid @border; }',
+            'QPushButton#pluginReset { margin-top:12px; border:1px solid @border; border-radius:15px; padding:6px 16px; }',
         )
 
     def _clear_grid(self):
@@ -387,6 +527,8 @@ class PluginCatalog(QWidget):
         self.plugins = tuple(plugins)
         self._build_installed_cards()
         self._layout_key = None
+        self._spotlight_key = None
+        self._refresh_kpis()
         self._sync_market_installed_flags()
         self._relayout()
 
@@ -395,6 +537,8 @@ class PluginCatalog(QWidget):
         self.market_entries = tuple(entries)
         self._build_market_cards()
         self._layout_key = None
+        self._spotlight_key = None
+        self._refresh_kpis()
         self._sync_market_installed_flags()
         self._relayout()
 
@@ -421,9 +565,49 @@ class PluginCatalog(QWidget):
     def sizeHint(self):
         return QSize(ui_px(980), ui_px(580))
 
+    def _refresh_kpis(self):
+        total = len(self.plugins)
+        en = sum(self.enabled.values())
+        mkt = len(self.market_entries)
+        self.kpi_installed.set_data(str(total), '含内置与用户安装插件', tone='blue' if total else 'ink')
+        self.kpi_enabled.set_data(str(en), '点击筛选已启用项' if en else '开启开关即可立即生效', tone='green' if en else 'ink_soft')
+        self.kpi_market.set_data(str(mkt), '官方精选与已订阅源' if mkt else '点击「市场源」添加订阅', tone='blue' if mkt else 'ink_soft')
+
+    def _rebuild_spotlight(self, *, visible: bool):
+        if not visible or self._install_market is None:
+            self.spotlight_section.hide()
+            return
+        installed_ids = {p.key for p in self.plugins}
+        recs = [e for e in self.market_entries if e.id not in installed_ids][:4]
+        if not recs:
+            self.spotlight_section.hide()
+            return
+        key = tuple((e.id, e.version) for e in recs)
+        if key != self._spotlight_key:
+            self._spotlight_key = key
+            while self.spotlight_layout.count():
+                item = self.spotlight_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.hide()
+                    w.deleteLater()
+            for idx, entry in enumerate(recs):
+                row = _SpotlightRow(entry, self._install_market, show_rule=idx > 0, parent=self.spotlight_card)
+                self.spotlight_layout.addWidget(row)
+                row.show()
+        self.spotlight_section.show()
+        self.spotlight_card.updateGeometry()
+
+    def _refresh_theme_palette(self):
+        for kpi in (self.kpi_installed, self.kpi_enabled, self.kpi_market):
+            kpi.refresh_theme()
+        self.update()
+
     def sync(self, enabled):
         self.enabled = enabled
         self.enabled_tab.setText(f'已启用 {sum(enabled.values())}')
+        self.enabled_tab._sync_metrics()
+        self._refresh_kpis()
         self._sync_market_installed_flags()
         appearance = (theme.is_dark(), theme.animation_enabled(), theme.token('muted'))
         if self._appearance != appearance:
@@ -475,6 +659,7 @@ class PluginCatalog(QWidget):
             self.empty_title.setText('没有找到匹配的市场插件')
             self.empty_hint.setText('可以尝试其他关键词，或点击右上角「导入本地 (.zip)」/「从 URL 安装」。')
             self.reset_button.setVisible(bool(query))
+            self._rebuild_spotlight(visible=False)
         else:
             self.section_title.setText('已安装插件')
             keys = tuple(
@@ -508,6 +693,7 @@ class PluginCatalog(QWidget):
                 self.empty_title.setText('没有找到匹配的插件')
                 self.empty_hint.setText('试试其他关键词，或查看全部插件。' if query else '开启插件后，会显示在这里。')
                 self.reset_button.setVisible(True)
+            self._rebuild_spotlight(visible=(self.all_tab.isChecked() and not query))
 
         compact = width < ui_px(600)
         if getattr(self, '_compact', None) != compact:
@@ -521,7 +707,7 @@ class PluginCatalog(QWidget):
                 1 if compact else 2,
                 1,
             )
-        stacked_toolbar = width < ui_px(760)
+        stacked_toolbar = width < ui_px(620)
         if getattr(self, '_stacked_toolbar', None) != stacked_toolbar:
             self._stacked_toolbar = stacked_toolbar
             self.toolbar_grid.removeWidget(self.actions_widget)
@@ -532,7 +718,7 @@ class PluginCatalog(QWidget):
 
     def eventFilter(self, watched, event):
         if watched is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
-            width = max(1, min(ui_px(1040), self.scroll.viewport().width() - ui_px(64)))
+            width = max(1, min(usage_max_width(), self.scroll.viewport().width() - ui_px(USAGE_MARGIN_H * 2)))
             self.content.setFixedWidth(width)
         if watched is self.content and event.type() == QEvent.Type.Resize:
             self._relayout()

@@ -274,6 +274,34 @@ def test_configure_windows_webengine_sandbox_sets_env_when_acl_missing(monkeypat
     assert "QTWEBENGINE_DISABLE_SANDBOX" not in os.environ
 
 
+def test_configure_windows_webengine_gpu_workaround_respects_overrides(monkeypatch):
+    if os.name != "nt":
+        return
+    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
+    added = desktop_launch.configure_windows_webengine_gpu_workaround()
+    assert added == ("--disable-accelerated-2d-canvas", "--disable-gpu-compositing")
+    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == (
+        "--disable-accelerated-2d-canvas --disable-gpu-compositing"
+    )
+
+    # Preserves non-GPU flags such as --no-sandbox.
+    monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox")
+    desktop_launch.configure_windows_webengine_gpu_workaround()
+    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == (
+        "--no-sandbox --disable-accelerated-2d-canvas --disable-gpu-compositing"
+    )
+
+    # Leaves explicit GPU/ANGLE overrides untouched.
+    for override in (
+        "--disable-gpu --no-sandbox",
+        "--use-angle=d3d11",
+        "--enable-accelerated-2d-canvas",
+    ):
+        monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", override)
+        assert desktop_launch.configure_windows_webengine_gpu_workaround() == ()
+        assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == override
+
+
 def test_html_preview_freeze_and_unload_emit_no_visible_lifecycle_warning(qapp, tmp_path):
     from PySide6.QtCore import qInstallMessageHandler
     from PySide6.QtWebEngineCore import QWebEnginePage

@@ -86,7 +86,32 @@ def schedule_post_startup_warmup(
 
                     prewarm_mcp_catalog(project)
 
+        def _prewarm_usage_snapshot() -> None:
+            if getattr(window, "_closing", False) or os.environ.get("PYTEST_CURRENT_TEST"):
+                return
+            try:
+                from codepulse.desktop.shell.desktop_usage import collect_usage_projects, _snapshot_path
+                from codepulse.usage_stats import save_usage_snapshot, scan_usage_dataset
+
+                snap_path = _snapshot_path()
+                if snap_path is None:
+                    return
+                projects = collect_usage_projects(window)
+                if not projects:
+                    return
+                def _run_scan() -> None:
+                    if getattr(window, "_closing", False):
+                        return
+                    res = scan_usage_dataset(projects)
+                    if res is not None and res.changed and not getattr(window, "_closing", False):
+                        save_usage_snapshot(snap_path, res.dataset)
+
+                threading.Thread(target=_run_scan, name="codepulse-usage-prewarm", daemon=True).start()
+            except Exception:  # noqa: BLE001 - best-effort startup warmup
+                pass
+
         threading.Thread(target=_warm, name="codepulse-llm-prewarm", daemon=True).start()
+        _prewarm_usage_snapshot()
 
     def _warm_settings_page() -> None:
         """Prewarm the hidden WebEngine settings window once the app is idle."""

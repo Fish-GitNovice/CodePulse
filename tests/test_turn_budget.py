@@ -139,6 +139,14 @@ def test_stall_policy_is_immutable_injectable_and_keeps_default_behavior():
     assert progress.stalled and not default.stalled
     with pytest.raises(ValueError):
         StallPolicy(stale_rounds=2)
+    custom = StallPolicy.with_limits(stale_rounds=1)
+    assert custom.stale_rounds == 1 and custom.stale_warning == 1
+    p = ToolProgress(custom)
+    c = ToolCallComplete('r', 'read', {'path': 'a.txt'})
+    p.observe([c], [ToolResultBlock('r', 'same')])
+    assert not p.stalled
+    p.observe([c], [ToolResultBlock('r', 'same')])
+    assert p.stalled
 
 
 @pytest.mark.parametrize('values', [(2, 1, 0), (0, 0, 0), (1, float('inf'), 0), (1, 2, -1), (1, '2', 0), (False, 2, 0)])

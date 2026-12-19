@@ -67,22 +67,32 @@ def _source_xml(path):
     _check_package(path)
     with ZipFile(path) as archive:
         names = archive.namelist()
-        if any('vbaproject' in name.lower() or name.startswith('word/embeddings/') for name in names):
+        if any('vbaproject' in name.lower() or name.lower().startswith('word/embeddings/') for name in names):
             raise ValueError('含宏或嵌入对象，自动排版不执行这些内容；请先另存为静态 DOCX')
         parser = etree.XMLParser(resolve_entities=False, no_network=True)
         root = etree.fromstring(archive.read('word/document.xml'), parser)
         # Do not let a read-only renderer resolve arbitrary local files or remote images.
         for name in names:
-            if name.endswith('.rels'):
+            low = name.lower()
+            if low.endswith('.rels'):
                 relations = etree.fromstring(archive.read(name), parser)
                 for relation in relations:
-                    if relation.get('TargetMode', '').lower() == 'external' and not relation.get('Type', '').endswith('/hyperlink'):
+                    rel_type = relation.get('Type', '').lower()
+                    if rel_type.endswith('/afchunk'):
+                        raise ValueError('文档包含 altChunk 外部/嵌入片段，自动渲染未读取；请先将其转换成静态内容')
+                    if relation.get('TargetMode', '').lower() == 'external' and not rel_type.endswith('/hyperlink'):
                         raise ValueError('文档包含外部资源引用，自动渲染未读取外部内容；请先将图片等资源嵌入文档')
-            if name.startswith('word/') and name.endswith('.xml'):
+            if low.startswith('word/') and low.endswith('.xml'):
                 node = etree.fromstring(archive.read(name), parser)
-                instructions = list(node.iter(f'{W}instrText')) + list(node.iter(f'{W}fldSimple'))
-                text = ' '.join(''.join(item.itertext()) + ' ' + item.get(f'{W}instr', '') for item in instructions)
-                if re.search(r'\b(INCLUDETEXT|INCLUDEPICTURE|DDEAUTO|DDE|LINK|DATABASE)\b', text, re.I):
+                if next(node.iter(f'{W}altChunk'), None) is not None:
+                    raise ValueError('文档包含 altChunk 嵌入片段，自动渲染未读取；请先将其转换成静态内容')
+                # Concatenate consecutive w:instrText runs WITHOUT inserting spaces so split
+                # instructions like `<w:instrText>INCLUDE</w:instrText><w:instrText>TEXT</w:instrText>`
+                # cannot evade detection while LibreOffice joins them seamlessly.
+                joined_instr = ''.join(''.join(item.itertext()) for item in node.iter(f'{W}instrText'))
+                simple_instr = ' '.join(item.get(f'{W}instr', '') for item in node.iter(f'{W}fldSimple'))
+                combined = joined_instr + ' ' + simple_instr
+                if re.search(r'\b(INCLUDETEXT|INCLUDEPICTURE|DDEAUTO|DDE|LINK|DATABASE)\b', combined, re.I):
                     raise ValueError('文档包含外部数据域，自动渲染未读取外部内容；请先将其转换成静态内容')
         return root
 
@@ -106,12 +116,22 @@ def _profile_dir(root):
     profile = root / 'profile'
     (profile / 'user').mkdir(parents=True, exist_ok=True)
     settings = profile / 'user' / 'registrymodifications.xcu'
-    if not settings.is_file():
-        payload = '''<?xml version="1.0" encoding="UTF-8"?>
+    payload = '''<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry">
  <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
  <item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
 </oor:items>'''
+    needs_write = True
+    if settings.is_file():
+        try:
+            existing = settings.read_text(encoding='utf-8', errors='replace')
+            needs_write = not (
+                'MacroSecurityLevel' in existing and '<value>3</value>' in existing
+                and 'Content/Update' in existing and '<value>2</value>' in existing
+            )
+        except OSError:
+            needs_write = True
+    if needs_write:
         temporary = settings.with_suffix('.tmp')
         temporary.write_text(payload, encoding='utf-8')
         temporary.replace(settings)
@@ -123,11 +143,15 @@ def _convert(executable, source, output, cancelled=None, seconds=None):
     command = [str(executable), f'-env:UserInstallation={profile.as_uri()}', '--headless', '--nologo',
                '--nodefault', '--norestore', '--convert-to', 'pdf:writer_pdf_Export',
                '--outdir', str(output), str(source)]
-    options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
+    options = (
+        {'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == 'nt'
+        else {'start_new_session': True}
+    )
     with (output / 'conversion.log').open('wb') as log:
         # LibreOffice 是第三方可执行程序，没有理由读宿主凭据：白名单环境足够它
         # 找到自己的资源目录（HOME/TEMP/PATH），宏已在 profile 里禁到 3 级。
-        process = subprocess.Popen(command, cwd=output, stdout=log, stderr=log,
+        process = subprocess.Popen(command, cwd=output, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                    env=runtime_environment(), **options)
         try:
             seconds = CONVERT_SECONDS if seconds is None else seconds

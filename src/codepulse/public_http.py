@@ -56,7 +56,7 @@ def is_safe_markdown_href(href: str) -> bool:
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in href):
         return False
     stripped = href.lstrip()
-    if stripped.startswith(("//", "\\")):
+    if stripped.startswith(("//", "\\", "~/", "~\\")) or stripped == "~":
         return False
     compact = re.sub(r"\s+", "", stripped)
     scheme = _LINK_SCHEME_RE.match(compact)
@@ -205,6 +205,8 @@ def proxy_url_for(url: str) -> str | None:
         return None
     if host == "localhost" or host.endswith(".localhost"):
         return None
+    if "." not in host or host.endswith((".internal", ".local", ".lan", ".corp", ".home", ".arpa")):
+        return None
     if _is_literal_ip(host) and address_problem(host):
         return None
     try:
@@ -223,9 +225,9 @@ def proxy_url_for(url: str) -> str | None:
     return proxy
 
 
-def public_target(url: str, *, allow_fake_ip: bool = True) -> tuple[str, str]:
+def public_target(url: str, *, allow_custom_ports: bool = False, allow_fake_ip: bool = True) -> tuple[str, str]:
     """同步解析并校验目标，返回 (主机名, 已验证的 IP)。线程内下载用它。"""
-    parsed = urlsplit(http_url(url))
+    parsed = urlsplit(http_url(url, allow_custom_ports=allow_custom_ports))
     answers = socket.getaddrinfo(
         parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
     allow_domain_fake_ip = allow_fake_ip and not _is_literal_ip(parsed.hostname or "")
@@ -305,7 +307,7 @@ def open_public_stream(
     validated = http_url(url, allow_custom_ports=allow_custom_ports)
     proxy_fallback: str | None = None
     try:
-        host, address = public_target(validated)
+        host, address = public_target(validated, allow_custom_ports=allow_custom_ports)
     except OSError:
         proxy_fallback = proxy_url_for(validated)
         if not proxy_fallback:

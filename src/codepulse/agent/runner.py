@@ -211,6 +211,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         # 半途停顿自动续跑：避免模型做完一部分就发纯文本询问“要不要继续”或预告“下一步我先……”。
         self._continuation_recoveries = 0
         self._continuation_note = ''
+        self._initial_continuation_note = ''
         self._user_continued = False
         # 引导消息（Steer）：owner 归因到当前执行 ID，日志与恢复可按轮归档；
         # 结构化结果与投影包装见 .steering 模块（对齐 WorkBuddy 引导消息设计）。
@@ -228,6 +229,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._uncertain_calls: set[str] = set()
         self._uncertain_browser_opens: set[str] = set()
         self._nonzero_exit_runs: set[str] = set()
+        self._workspace_mutated: bool = False
         self._browser_was_closed = False
         self.file_history = file_history
         # 本轮任务范围契约（文档任务才激活）；每轮 _run 开头重设。
@@ -606,6 +608,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._untrusted_directive_seen = False
         self._injected_steering = set()
         self._steering_interrupted = []
+        self._workspace_mutated = False
         # 生成期被补充叫停的标记：由 `_stream_until_steering` 置位，请求收尾处消费。
         self._steering_cut_stream = False
         self.reply_review_status = 'disabled'
@@ -861,7 +864,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._spec_note = ''
         self._spec_repair_used = False
         self._continuation_recoveries = 0
-        self._continuation_note = ''
+        self._continuation_note = self._initial_continuation_note
+        self._initial_continuation_note = ''
         self._spec_baseline = (await asyncio.to_thread(snapshot_workspace_files, self.cwd)
                                if any(c.kind == 'forbid_ext' for c in self._spec_constraints())
                                else None)
@@ -1062,13 +1066,14 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         if task:
             conv.add_user(task)
         stop_reason = ""
-        async for event in self.run(conv, mode=PlanMode.NORMAL):
-            if events is not None:
-                self._forward_event(event, events)
-            if event.err is not None:
-                raise event.err
-            if event.done:
-                stop_reason = event.stop_reason
+        async with aclosing(self.run(conv, mode=PlanMode.NORMAL)) as stream:
+            async for event in stream:
+                if events is not None:
+                    self._forward_event(event, events)
+                if event.err is not None:
+                    raise event.err
+                if event.done:
+                    stop_reason = event.stop_reason
         text = self._final_text(conv)
         if stop_reason == "cancelled":
             # run 把取消转成了终态事件，这里还原成取消，让 TaskManager 记 cancelled。

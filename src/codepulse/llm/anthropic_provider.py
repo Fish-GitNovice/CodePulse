@@ -27,12 +27,14 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import anthropic as _anthropic
 from anthropic import AsyncAnthropic
+import httpx
 
 from ..config import ProviderConfig
 from . import (
     Request,
     StreamEnd,
     StreamEvent,
+    TextComplete,
     TextDelta,
     ThinkingComplete,
     ThinkingDelta,
@@ -162,6 +164,7 @@ class AnthropicProvider:
         self._name = cfg.name
         self._thinking = reasoning_active(cfg) and not cfg.model.lower().split('/')[-1].startswith('deepseek')
         self._max_output_tokens = output_budget(cfg)
+        self._explicit_output_budget = cfg.max_output_tokens is not None
         # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
         self._reasoning_active = reasoning_active(cfg)
         # 档位在构造期已经烘进 cfg（with_reasoning_level），这里只留个标签给环境块。
@@ -259,6 +262,7 @@ class AnthropicProvider:
         usage_available = cache_read_available = False
         stop_reason = "end_turn"
         in_thinking = False                # 当前 block 是否为 thinking
+        in_text = False                    # 当前 block 是否为 text
         thinking_acc: list[str] = []       # 思考全文累积（边 yield 边攒）
         signature_acc: list[str] = []      # 签名累积（只攒不 yield）
         tool_id: str | None = None
@@ -284,12 +288,17 @@ class AnthropicProvider:
                         cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
                     elif etype == "content_block_start":
                         block = event.content_block
+                        # Reset any unclosed prior block state cleanly on block boundaries.
                         in_thinking = block.type == "thinking"
+                        in_text = block.type == "text"
+                        thinking_acc, signature_acc = [], []
+                        tool_id, tool_name = None, None
+                        initial_input = {}
+                        json_accum = []
                         if block.type == "tool_use":
                             # 工具调用开始：名字先到，参数随后分片到达
                             tool_id, tool_name = block.id, block.name
                             initial_input = getattr(block, "input", {}) or {}
-                            json_accum = []
                             yield ToolCallStart(tool_id=tool_id, tool_name=tool_name)
                     elif etype == "content_block_delta":
                         delta = event.delta
@@ -325,11 +334,16 @@ class AnthropicProvider:
                             has_tool_calls = True
                             yield complete_tool_call(tool_id, tool_name or "", raw)
                             tool_id, tool_name = None, None
+                        elif in_text:
+                            yield TextComplete()
+                            in_text = False
                     elif etype == "message_delta":
                         # 消息级增量：停止原因 + 累计输出 token（output_tokens 同样可能为 null）
                         delta = getattr(event, "delta", None)
                         stop_reason = (getattr(delta, "stop_reason", None) or stop_reason) if delta is not None else stop_reason
-                        usage_out = getattr(event.usage, "output_tokens", None) or 0
+                        out_tokens = getattr(getattr(event, "usage", None), "output_tokens", None)
+                        if out_tokens is not None:
+                            usage_out = out_tokens
                     elif etype == "message_stop":
                         stopped = True
             if not stopped:
@@ -372,3 +386,14 @@ class AnthropicProvider:
                 # 「会自动重试」由 Agent 在决定重试时补，provider 只说清故障本身。
                 raise UpstreamError(f"Anthropic 上游返回 {status}：服务暂时不可用。") from e
             raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}") from e
+        except _anthropic.APIError as e:
+            if looks_like_prompt_too_long(e):
+                raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{safe_error_text(e)}") from e
+            text_lower = str(e).lower()
+            if "rate_limit" in text_lower or "rate limit" in text_lower or "429" in text_lower:
+                raise RateLimitError(f"Anthropic 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
+            if any(tok in text_lower for tok in ("overloaded", "api_error", "server_error", "internal", "temporarily", "timeout", "502", "503", "504", "529")):
+                raise UpstreamError(f"Anthropic 流式上游错误：{safe_error_text(e)}") from e
+            raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}") from e
+        except httpx.HTTPError as e:
+            raise NetworkError(f"Anthropic 流式传输中断：{safe_error_text(e)}") from e

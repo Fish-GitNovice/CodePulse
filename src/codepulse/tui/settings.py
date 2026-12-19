@@ -12,6 +12,7 @@ from textual.widgets import Button, Checkbox, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
 from ..permission.settings import MODE_DESCRIPTIONS, MODE_LABELS, PERMISSION_MODES
+from ..terminal_text import strip_terminal_escapes
 from ..tool_catalog import BUILTIN_TOOLS, tool_label
 from ..runtime_policy import MAX_AGENT_ITERATIONS
 from .view import ACCENT, DIM
@@ -440,6 +441,7 @@ class InlinePermission(Static):
         else:
             verb = {"read": "读取文件", "read_image": "读取图片", "write": "写入文件", "edit": "编辑文件"}.get(tool, tool)
             text = f"{verb} {args.get('path', '')}"
+        text = strip_terminal_escapes(text)
         if len(text) > 110:
             text = text[:110] + "…"
         return text
