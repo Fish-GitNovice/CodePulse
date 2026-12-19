@@ -1,0 +1,343 @@
+"""Tests for the far-left vertical activity rail and sidebar session search."""
+from __future__ import annotations
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+
+from codepulse.conversation import Conversation
+from codepulse.desktop.shell.desktop_activity_rail import LeftActivityRail
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.sessions import save_session
+from test_desktop_redesign import app, settle, window  # noqa: F401
+
+
+def _origin(widget, root):
+    return widget.mapTo(root, QPoint())
+
+
+def test_left_rail_layout_and_full_width_footer(window):
+    from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
+
+    rail = window.left_rail
+    sidebar = window.navigation_sidebar
+    footer = sidebar.account_footer
+    assert isinstance(rail, LeftActivityRail)
+    assert rail.isVisible()
+    # Total left panel width stays identical to the original default width (258px).
+    assert sidebar.width() == NavigationResizeHandle.DEFAULT_WIDTH == 258
+    assert _origin(sidebar, window).x() == 0
+    assert sidebar.isAncestorOf(rail)
+    assert _origin(rail, sidebar).x() == 0
+    assert rail.width() == LeftActivityRail.WIDTH
+    assert rail.isAncestorOf(window.schedules_button)
+    assert rail.isAncestorOf(window.plugins_button)
+    assert rail.isAncestorOf(window.usage_button)
+    for removed in (
+        "sessions_button",
+        "files_button",
+        "changes_button",
+        "terminal_button",
+        "overview_button",
+        "models_button",
+        "mcp_button",
+        "shortcuts_button",
+    ):
+        assert not hasattr(rail, removed)
+    # Bottom settings footer spans the full sidebar width across both rail and content column.
+    assert footer is not None
+    assert footer.x() == 0
+    assert footer.width() == sidebar.width()
+    assert rail.geometry().bottom() + 1 == footer.y()
+    assert footer.isAncestorOf(window.sidebar_navigation.settings_destination)
+    assert window.new_button.mapTo(sidebar, QPoint()).x() >= rail.width()
+
+    # Collapsing the sidebar collapses the entire left panel; toggling restores both columns.
+    window._toggle_sidebar()
+    settle(window)
+    assert sidebar.isHidden()
+    assert not rail.isVisible()
+
+    window._toggle_sidebar()
+    settle(window)
+    assert sidebar.isVisible()
+    assert rail.isVisible()
+
+
+def test_left_rail_destinations(window, monkeypatch):
+    from codepulse.desktop.automation import desktop_automation
+    from PySide6.QtCore import QThreadPool
+
+    monkeypatch.setattr(desktop_automation, "call", lambda *_a: {"tasks": [], "runs": []})
+    rail = window.left_rail
+
+    # Scheduled tasks destination
+    QTest.mouseClick(rail.schedules_button, Qt.MouseButton.LeftButton)
+    settle(window)
+    assert window._automation_active
+    assert rail.schedules_button.isChecked()
+    assert not rail.plugins_button.isChecked()
+
+    # Plugins destination
+    QTest.mouseClick(rail.plugins_button, Qt.MouseButton.LeftButton)
+    settle(window)
+    assert window._plugins_active
+    assert rail.plugins_button.isChecked()
+    assert not rail.schedules_button.isChecked()
+
+    # Clicking plugins again toggles back to chat
+    QTest.mouseClick(rail.plugins_button, Qt.MouseButton.LeftButton)
+    settle(window)
+    assert window.main_stack.currentWidget() is window.chat_panel
+    assert not rail.plugins_button.isChecked()
+
+    QThreadPool.globalInstance().waitForDone(3000)
+
+
+def test_session_search_filters_projects_and_recent_and_restores_state(window):
+    nav = window.sidebar_navigation
+    search = window.session_search
+    assert search.isVisible()
+    assert search.placeholderText() == "搜索会话"
+    assert search.mapTo(window.navigation_sidebar, QPoint()).y() > window.new_button.mapTo(window.navigation_sidebar, QPoint()).y()
+
+    alpha = window.project / "alpha_space"
+    beta = window.project / "beta_space"
+    alpha.mkdir()
+    beta.mkdir()
+    for folder, sid, title, msg in (
+        (alpha, "s-game", "二次元风格游戏设计", "我们来做一个角色立绘"),
+        (alpha, "s-api", "后端接口联调", "排查登录超时"),
+        (beta, "s-blog", "个人博客排版", "调整导航栏样式"),
+    ):
+        conv = Conversation()
+        conv.add_user(msg)
+        conv.add_assistant("收到")
+        save_session(str(folder), sid, conv, title=title)
+        window.project_registry.add(folder)
+
+    nav.expanded.clear()
+    window._refresh_sessions()
+    settle(window)
+
+    # Search by title filters both Spaces tree and Recent list and auto-expands matching space
+    search.setText("二次元")
+    settle(window)
+    assert window.recent_box.count() == 1
+    assert window.recent_box.item(0).text() == "二次元风格游戏设计"
+    assert alpha in window.project_buttons
+    assert beta not in window.project_buttons
+    assert nav.project_lists[alpha].count() == 1
+    assert nav.project_groups[alpha].reveal.expanded
+    # Persisted expanded set is untouched by temporary search expansion
+    assert alpha not in nav.expanded
+
+    # Search by project name matches all sessions in that space
+    search.setText("beta_space")
+    settle(window)
+    assert window.recent_box.count() == 1
+    assert window.recent_box.item(0).text() == "个人博客排版"
+
+    # Empty search result shows empty hints cleanly
+    search.setText("完全不存在的关键词xyz")
+    settle(window)
+    assert window.recent_box.count() == 0
+    assert window.recent_empty.isVisible()
+    assert "未找到" in window.recent_empty.text()
+
+    # Escape clears query and restores full list + collapsed space state
+    search.setFocus()
+    QTest.keyClick(search, Qt.Key.Key_Escape)
+    settle(window)
+    assert search.text() == ""
+    assert window.recent_box.count() >= 3
+    assert alpha in window.project_buttons and beta in window.project_buttons
+    assert not nav.project_groups[alpha].reveal.expanded
+
+    # Theme switching repaints rail & search cleanly
+    for mode in (theme.DARK, theme.LIGHT):
+        window.apply_theme(mode)
+        settle(window)
+        assert window.left_rail.isVisible()
+        assert window.session_search.isVisible()
+
+
+def test_left_rail_buttons_size_alignment_and_circle_fill(window):
+    from PySide6.QtGui import QImage, QPainter, QRegion
+    from PySide6.QtWidgets import QWidget
+
+    from codepulse.desktop.shell.desktop_activity_rail import RailIconButton
+
+    toggle = window.side_toggle
+    assert toggle.width() == toggle.height() == 28
+    assert toggle.iconSize().width() == 18
+    assert RailIconButton.BOX_SIZE == 32 > toggle.width()
+    assert RailIconButton.ICON_SIZE == 22 > toggle.iconSize().width()
+
+    toggle_center_x = _origin(toggle, window).x() + toggle.width() / 2.0
+    for btn in (window.schedules_button, window.plugins_button, window.usage_button):
+        btn_center_x = _origin(btn, window).x() + btn.width() / 2.0
+        assert btn_center_x == toggle_center_x
+        assert btn.height() == RailIconButton.BOX_SIZE
+
+    # Verify the active background is a 32x32 circle (no square corner fill at (3, 3) inside box).
+    btn = window.schedules_button
+    was_checked = btn.isChecked()
+    btn.setChecked(True)
+    try:
+        image = QImage(btn.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        try:
+            btn.render(painter, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+        finally:
+            painter.end()
+        box = btn._icon_box_rect()
+        assert image.pixelColor(int(box.left()) + 3, 3).alpha() == 0
+        assert image.pixelColor(int(box.left()) + 6, btn.height() // 2) == theme.token_color("session_selected")
+    finally:
+        btn.setChecked(was_checked)
+
+
+def test_left_rail_renders_as_layered_open_strip_with_clean_window_bar(window):
+    bar = window.window_bar
+    rail = window.left_rail
+    assert window.side_toggle.geometry().right() < rail.width() - 1
+    assert bar.menus.geometry().left() > rail.width()
+
+    window.showNormal()
+    settle(window)
+    card = rail.card_rect()
+    assert card.left() >= 6.0
+    assert card.top() == 0.0
+    assert card.bottom() == float(rail.height())
+    assert rail.width() - card.right() >= 2.0
+
+    for mode in (theme.LIGHT, theme.DARK):
+        window.apply_theme(mode, smooth=False)
+        settle(window)
+        bar_image = bar.grab().toImage()
+        bar_scale = bar_image.devicePixelRatio() or 1.0
+        # Top window command bar stays seamless without a vertical divider seam above the rail.
+        seam_x = round((rail.width() - 1) * bar_scale)
+        assert bar_image.pixelColor(seam_x, round((bar.height() // 2) * bar_scale)) == theme.token_color("window_bar")
+
+        sidebar_image = window.navigation_sidebar.grab().toImage()
+        sidebar_scale = sidebar_image.devicePixelRatio() or 1.0
+        mid_y = round((rail.height() // 2) * sidebar_scale)
+        # Outer left gutter shows the surrounding sidebar surface (extra layered depth).
+        gutter_px = sidebar_image.pixelColor(round(2 * sidebar_scale), mid_y)
+        assert gutter_px == theme.token_color("sidebar")
+        # Inside the middle vertical band (below buttons), surface uses the subtle rail_surface fill.
+        inside_x = round(card.center().x() * sidebar_scale)
+        assert sidebar_image.pixelColor(inside_x, mid_y) == theme.token_color("rail_surface")
+        # Left & right vertical edges use rail_border, while top end stays open (no horizontal cap line).
+        left_x = round(card.left() * sidebar_scale)
+        right_x = round(card.right() * sidebar_scale) - 1
+        assert sidebar_image.pixelColor(left_x, mid_y) == theme.token_color("rail_border")
+        assert sidebar_image.pixelColor(right_x, mid_y) == theme.token_color("rail_border")
+        assert sidebar_image.pixelColor(inside_x, 0) == theme.token_color("sidebar")
+
+
+def test_left_rail_inbox_runtime_home_and_badges(window):
+    from types import SimpleNamespace
+    from codepulse.desktop.shell.desktop_inbox import collect_inbox_items, inbox_badge_tone
+
+    rail = window.left_rail
+    # Ordering: inbox -> runtime -> divider -> schedules -> plugins -> usage
+    ys = [
+        rail.inbox_button.y(),
+        rail.runtime_button.y(),
+        rail.divider.y(),
+        rail.schedules_button.y(),
+        rail.plugins_button.y(),
+        rail.usage_button.y(),
+    ]
+    assert ys == sorted(ys) and len(set(ys)) == len(ys)
+    assert not hasattr(rail, "all_sessions_button")
+
+    assert window.active_destination() == "chat"
+
+    # Switching to Inbox & Runtime via rail buttons
+    QTest.mouseClick(rail.inbox_button, Qt.MouseButton.LeftButton)
+    settle(window)
+    assert window.active_destination() == "inbox"
+    assert window.destination_title.text() == "收件箱"
+    assert rail.inbox_button.isChecked()
+
+    QTest.mouseClick(rail.runtime_button, Qt.MouseButton.LeftButton)
+    settle(window)
+    assert window.active_destination() == "runtime"
+    assert window.destination_title.text() == "运行与诊断"
+    assert rail.runtime_button.isChecked()
+    assert not rail.inbox_button.isChecked()
+
+    # Returning to chat clears rail selection
+    window._open_home()
+    settle(window)
+    assert window.active_destination() == "chat"
+    assert window.main_stack.currentWidget() is window.chat_panel
+    assert not rail.runtime_button.isChecked()
+
+    # Inbox badge aggregates pending approval (danger) and finished run (accent)
+    fake_run_done = SimpleNamespace(
+        controller=SimpleNamespace(session_id="s-done", project=window.project),
+        title="完成任务",
+        waiting=False,
+        had_error=False,
+        running=False,
+        was_cancelled=False,
+        finished_at=1.0,
+    )
+    window.session_runs.runs[("done-key",)] = fake_run_done
+    try:
+        assert inbox_badge_tone(window) == "accent"
+        fake_run_wait = SimpleNamespace(
+            controller=SimpleNamespace(session_id="s-wait", project=window.project),
+            title="等待授权任务",
+            waiting=True,
+            had_error=False,
+            running=True,
+            was_cancelled=False,
+            finished_at=None,
+        )
+        window.session_runs.runs[("wait-key",)] = fake_run_wait
+        assert inbox_badge_tone(window) == "danger"
+        rail._refresh_badges(force=True)
+        assert rail.inbox_button.badge_tone() == "danger"
+
+        # Dismissing all clears items and badge
+        items = collect_inbox_items(window)
+        window._inbox_dismissed_keys = {it.key for it in items}
+        assert inbox_badge_tone(window) is None
+    finally:
+        window.session_runs.runs.pop(("done-key",), None)
+        window.session_runs.runs.pop(("wait-key",), None)
+        window._inbox_dismissed_keys = set()
+
+
+def test_inbox_reads_unseen_automation_runs_finished_column(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from codepulse.automation.store import Store
+    from codepulse.desktop.shell import desktop_inbox
+
+    auto_dir = tmp_path / "automation"
+    store = Store(auto_dir)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    resolved = str(proj.resolve())
+    store.put("t-1", resolved, {"name": "晨间巡检", "kind": "agent", "prompt": "check"}, state="active")
+    run_id = store.begin({"id": "t-1", "project": resolved, "spec": {"name": "晨间巡检"}})
+    store.finish(run_id, "completed", "一切正常")
+
+    monkeypatch.setattr(desktop_inbox, "automation_home", lambda: auto_dir)
+    rows = desktop_inbox.unseen_automation_runs(None, limit=10)
+    assert len(rows) == 1
+    assert rows[0]["id"] == run_id
+    assert rows[0]["ended_at"]
+
+    fake_win = SimpleNamespace(session_runs=SimpleNamespace(runs={}), _inbox_dismissed_keys=set())
+    items = desktop_inbox.collect_inbox_items(fake_win)
+    assert len(items) == 1
+    assert items[0].title == "晨间巡检"
+    assert items[0].subtitle == "一切正常"
+    assert items[0].kind == "schedule"

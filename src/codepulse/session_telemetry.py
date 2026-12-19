@@ -1,0 +1,607 @@
+"""Per-session live & historical model throughput, cache, latency, and cost telemetry."""
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import math
+import os
+from pathlib import Path
+import json
+import time
+
+from codepulse.conversation import text_units
+from codepulse.mutations import win_long_path
+from codepulse.usage_stats import estimate_event_cost_usd
+
+
+_MAX_ARCHIVE_CACHE = 64
+_ARCHIVE_CACHE: OrderedDict[tuple[str, int, int], "SessionTelemetry"] = OrderedDict()
+
+
+def _safe_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+        return int(value)
+    return 0
+
+
+def _safe_float(value: object) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+        return float(value)
+    return 0.0
+
+
+def format_speed_tps(tps: float, *, compact_zero: bool = False) -> str:
+    """Format model output throughput as e.g. ``267.0 tok/s`` or ``-- tok/s``."""
+    if not math.isfinite(tps) or tps <= 0.0:
+        return "-- tok/s" if not compact_zero else "0.0 tok/s"
+    return f"{tps:.1f} tok/s"
+
+
+def format_speed_recent(tps: float) -> str:
+    """Format recent speed concisely, stripping ``.0`` when near an integer."""
+    if not math.isfinite(tps) or tps <= 0.0:
+        return "-"
+    rounded = round(tps, 1)
+    if abs(rounded - round(rounded)) < 0.05:
+        return f"{int(round(rounded))} tok/s"
+    return f"{rounded:.1f} tok/s"
+
+
+def format_duration_cn(ms: float) -> str:
+    """Format elapsed duration in Chinese (e.g. ``8分7秒``, ``2.7秒``, ``0秒``)."""
+    val = _safe_float(ms)
+    if val <= 0.0:
+        return "0秒"
+    secs = val / 1000.0
+    if secs < 60.0:
+        if secs < 0.1:
+            return "<0.1秒"
+        return f"{secs:.1f}秒"
+    total_secs = int(round(secs))
+    hours, rem = divmod(total_secs, 3600)
+    minutes, sec = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}小时{minutes}分{sec}秒"
+    return f"{minutes}分{sec}秒"
+
+
+def format_ttft_cn(ms: float) -> str:
+    """Format Time-To-First-Token in Chinese seconds (e.g. ``2.6秒``) or ``-``."""
+    val = _safe_float(ms)
+    if val <= 0.0:
+        return "-"
+    secs = val / 1000.0
+    if secs < 0.1:
+        return "<0.1秒"
+    return f"{secs:.1f}秒"
+
+
+@dataclass(frozen=True)
+class StepSample:
+    """One completed model request step inside a session."""
+
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    cache_read: int
+    cache_write: int
+    elapsed_ms: float
+    ttft_ms: float = 0.0
+    tok_per_sec: float = 0.0
+    cache_hit_rate: float = 0.0
+    cost_usd: float | None = None
+    streaming: bool = True
+
+
+@dataclass(frozen=True)
+class TelemetrySummary:
+    """Immutable view consumed by SpeedMeter and SessionStatsPopup."""
+
+    turns: int = 0
+    steps: int = 0
+    actual_model: str = ""
+    total_tokens: int = 0
+    cost_usd: float | None = None
+    avg_tps: float = 0.0
+    peak_tps: float = 0.0
+    latest_tps: float = 0.0
+    recent_points: tuple[tuple[float, float, int, float], ...] = ()
+    recent_avg_tps: float = 0.0
+    last_output_tokens: int = 0
+    last_ttft_ms: float = 0.0
+    avg_ttft_ms: float = 0.0
+    cache_hit_rate: float | None = None
+    model_ms: float = 0.0
+    tool_ms: float = 0.0
+    is_streaming: bool = False
+    has_live_sample: bool = False
+
+
+class SessionTelemetry:
+    """Tracks live & historical throughput, latency, cache, and cost for one session."""
+
+    def __init__(self) -> None:
+        self.steps: list[StepSample] = []
+        self.actual_model: str = ""
+        self.model_ms: float = 0.0
+        self.tool_ms: float = 0.0
+        self.counted_tool_ids: set[str] = set()
+        self.total_fresh_input: int = 0
+        self.total_output: int = 0
+        self.total_cached: int = 0
+        self.total_cost_usd: float = 0.0
+        self.priced_requests: int = 0
+        self.request_count: int = 0
+
+        # Active in-flight model step state
+        self.in_flight: bool = False
+        self.active_started_mono: float = 0.0
+        self.active_first_output_mono: float | None = None
+        self.active_last_delta_mono: float = 0.0
+        self.active_ttft_ms: float = 0.0
+        self.active_stream_tokens: int = 0
+        self.active_stream_elapsed_ms: float = 0.0
+        self._fallback_units: int = 0
+
+    def clone(self) -> "SessionTelemetry":
+        copy = SessionTelemetry()
+        copy.steps = list(self.steps)
+        copy.actual_model = self.actual_model
+        copy.model_ms = self.model_ms
+        copy.tool_ms = self.tool_ms
+        copy.counted_tool_ids = set(self.counted_tool_ids)
+        copy.total_fresh_input = self.total_fresh_input
+        copy.total_output = self.total_output
+        copy.total_cached = self.total_cached
+        copy.total_cost_usd = self.total_cost_usd
+        copy.priced_requests = self.priced_requests
+        copy.request_count = self.request_count
+        copy.in_flight = self.in_flight
+        copy.active_started_mono = self.active_started_mono
+        copy.active_first_output_mono = self.active_first_output_mono
+        copy.active_last_delta_mono = self.active_last_delta_mono
+        copy.active_ttft_ms = self.active_ttft_ms
+        copy.active_stream_tokens = self.active_stream_tokens
+        copy.active_stream_elapsed_ms = self.active_stream_elapsed_ms
+        copy._fallback_units = self._fallback_units
+        return copy
+
+    def begin_step(self, *, started_mono: float | None = None) -> None:
+        now = time.monotonic() if started_mono is None else float(started_mono)
+        if self.in_flight and self.active_started_mono > 0.0:
+            # Guard against an unclosed step if a transport retry replaced it silently.
+            self.model_ms += max(0.0, (now - self.active_started_mono) * 1000.0)
+        self.in_flight = True
+        self.request_count = max(self.request_count, len(self.steps)) + 1
+        self.active_started_mono = now
+        self.active_first_output_mono = None
+        self.active_last_delta_mono = 0.0
+        self.active_ttft_ms = 0.0
+        self.active_stream_tokens = 0
+        self.active_stream_elapsed_ms = 0.0
+        self._fallback_units = 0
+
+    def reset_active_step(self) -> None:
+        """Reset live stream accumulators on mid-step retry (``reset_text``)."""
+        now = time.monotonic()
+        if self.in_flight and self.active_started_mono > 0.0:
+            self.model_ms += max(0.0, (now - self.active_started_mono) * 1000.0)
+        self.in_flight = True
+        self.active_started_mono = now
+        self.active_first_output_mono = None
+        self.active_last_delta_mono = 0.0
+        self.active_ttft_ms = 0.0
+        self.active_stream_tokens = 0
+        self.active_stream_elapsed_ms = 0.0
+        self._fallback_units = 0
+
+    def note_stream_delta(
+        self,
+        *,
+        text: str = "",
+        thinking: str = "",
+        has_tool: bool = False,
+        stream_output_tokens: int = 0,
+        stream_elapsed_ms: float = 0.0,
+        ttft_ms: float = 0.0,
+        now_mono: float | None = None,
+    ) -> bool:
+        """Record live streaming delta; returns True if visible speed metrics changed."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if not self.in_flight:
+            self.begin_step(started_mono=now)
+
+        changed = False
+        has_output = bool(text or thinking or has_tool or stream_output_tokens > 0)
+        if has_output and self.active_first_output_mono is None:
+            self.active_first_output_mono = now
+            if ttft_ms > 0.0:
+                self.active_ttft_ms = float(ttft_ms)
+            elif self.active_started_mono > 0.0:
+                self.active_ttft_ms = max(0.0, (now - self.active_started_mono) * 1000.0)
+            changed = True
+        elif ttft_ms > 0.0 and self.active_ttft_ms <= 0.0:
+            self.active_ttft_ms = float(ttft_ms)
+            changed = True
+
+        if text:
+            self._fallback_units += text_units(text)
+        if thinking:
+            self._fallback_units += text_units(thinking)
+
+        tokens = int(stream_output_tokens) if stream_output_tokens > 0 else self._fallback_units
+        if tokens > self.active_stream_tokens:
+            self.active_stream_tokens = tokens
+            self.active_last_delta_mono = now
+            changed = True
+        elif text or thinking or has_tool:
+            self.active_last_delta_mono = now
+
+        if stream_elapsed_ms > 0.0:
+            if stream_elapsed_ms > self.active_stream_elapsed_ms:
+                self.active_stream_elapsed_ms = float(stream_elapsed_ms)
+                changed = True
+        elif self.active_started_mono > 0.0:
+            elapsed = max(0.0, (now - self.active_started_mono) * 1000.0)
+            if elapsed > self.active_stream_elapsed_ms:
+                self.active_stream_elapsed_ms = elapsed
+                changed = True
+
+        return changed
+
+    def finish_step(
+        self,
+        *,
+        model: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        input_includes_cache: bool = False,
+        elapsed_ms: float = 0.0,
+        ttft_ms: float = 0.0,
+        now_mono: float | None = None,
+    ) -> None:
+        """Finalize one completed model step with authoritative usage & timing."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        eff_elapsed = _safe_float(elapsed_ms)
+        if eff_elapsed <= 0.0 and self.in_flight and self.active_started_mono > 0.0:
+            eff_elapsed = max(0.0, (now - self.active_started_mono) * 1000.0)
+        eff_ttft = _safe_float(ttft_ms) or self.active_ttft_ms
+
+        raw_in = _safe_int(input_tokens)
+        out = _safe_int(output_tokens)
+        if out <= 0 and self.active_stream_tokens > 0:
+            out = self.active_stream_tokens
+        c_read = _safe_int(cache_read)
+        c_write = _safe_int(cache_write)
+        cached = c_read + c_write
+        fresh_in = max(0, raw_in - cached) if input_includes_cache else raw_in
+
+        clean_model = (model or "").strip()
+        if clean_model:
+            self.actual_model = clean_model
+        eff_model = clean_model or self.actual_model
+
+        # Prefer pure token generation window (excluding TTFT) so short steps with
+        # normal network/prefill latency do not falsely report single-digit tok/s.
+        gen_ms = eff_elapsed - eff_ttft if (0.0 < eff_ttft < eff_elapsed) else eff_elapsed
+        tps = 0.0
+        if out > 0:
+            if gen_ms >= 80.0:
+                tps = out / (gen_ms / 1000.0)
+            elif eff_elapsed >= 80.0:
+                tps = out / (eff_elapsed / 1000.0)
+        in_pool = fresh_in + cached
+        hit_rate = (cached / in_pool) if in_pool > 0 else 0.0
+        cost = estimate_event_cost_usd(eff_model, fresh_in, out, cached) if eff_model else None
+
+        self.steps.append(
+            StepSample(
+                model=eff_model,
+                input_tokens=fresh_in,
+                output_tokens=out,
+                cached_tokens=cached,
+                cache_read=c_read,
+                cache_write=c_write,
+                elapsed_ms=eff_elapsed,
+                ttft_ms=eff_ttft,
+                tok_per_sec=tps,
+                cache_hit_rate=hit_rate,
+                cost_usd=cost,
+                streaming=True,
+            )
+        )
+        self.request_count = max(self.request_count, len(self.steps))
+        self.model_ms += eff_elapsed
+        self.total_fresh_input += fresh_in
+        self.total_output += out
+        self.total_cached += cached
+        if cost is not None:
+            self.total_cost_usd += cost
+            self.priced_requests += 1
+
+        self.in_flight = False
+        self.active_started_mono = 0.0
+        self.active_first_output_mono = None
+        self.active_last_delta_mono = 0.0
+        self.active_ttft_ms = 0.0
+        self.active_stream_tokens = 0
+        self.active_stream_elapsed_ms = 0.0
+        self._fallback_units = 0
+
+    def cancel_or_fail_step(self, *, elapsed_ms: float = 0.0, now_mono: float | None = None) -> None:
+        if not self.in_flight:
+            return
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        eff_elapsed = _safe_float(elapsed_ms)
+        if eff_elapsed <= 0.0 and self.active_started_mono > 0.0:
+            eff_elapsed = max(0.0, (now - self.active_started_mono) * 1000.0)
+        self.model_ms += eff_elapsed
+        self.in_flight = False
+        self.active_started_mono = 0.0
+        self.active_first_output_mono = None
+        self.active_last_delta_mono = 0.0
+        self.active_ttft_ms = 0.0
+        self.active_stream_tokens = 0
+        self.active_stream_elapsed_ms = 0.0
+        self._fallback_units = 0
+
+    def note_tool_end(self, tool_id: str, duration_ms: float | None) -> bool:
+        val = _safe_float(duration_ms)
+        if val <= 0.0:
+            return False
+        if tool_id:
+            if tool_id in self.counted_tool_ids:
+                return False
+            self.counted_tool_ids.add(tool_id)
+        self.tool_ms += val
+        return True
+
+    def seed_legacy_usage(self, usage: tuple[int, int, int, int], *, model: str = "") -> None:
+        """Seed aggregate totals from ``usage.json`` when ``requests.jsonl`` is absent."""
+        if self.steps or any((self.total_fresh_input, self.total_output, self.total_cached)):
+            return
+        in_tok, out_tok, c_read, c_write = (max(0, int(v or 0)) for v in usage)
+        cached = c_read + c_write
+        if not any((in_tok, out_tok, cached)):
+            return
+        fresh_in = max(0, in_tok - cached) if in_tok >= cached else in_tok
+        self.total_fresh_input = fresh_in
+        self.total_output = out_tok
+        self.total_cached = cached
+        clean_model = (model or "").strip()
+        if clean_model and not self.actual_model:
+            self.actual_model = clean_model
+        cost = estimate_event_cost_usd(self.actual_model, fresh_in, out_tok, cached) if self.actual_model else None
+        if cost is not None:
+            self.total_cost_usd = cost
+            self.priced_requests = 1
+
+    STREAM_STALL_SECONDS = 4.0
+
+    def is_streaming_stalled(self, *, threshold_sec: float | None = None, now_mono: float | None = None) -> bool:
+        """Return True while an in-flight step has stopped receiving new deltas past threshold."""
+        if not self.in_flight or self.active_last_delta_mono <= 0.0:
+            return False
+        limit = self.STREAM_STALL_SECONDS if threshold_sec is None else max(0.0, float(threshold_sec))
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        return (now - self.active_last_delta_mono) >= limit
+
+    def live_speed_tps(self, *, now_mono: float | None = None) -> float:
+        if not self.in_flight or self.active_stream_tokens < 2:
+            return 0.0
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if self.active_first_output_mono is not None:
+            # Stop diluting the displayed rate once no new delta has arrived past the stall window.
+            effective_now = (
+                self.active_last_delta_mono
+                if self.is_streaming_stalled(now_mono=now)
+                else now
+            )
+            gen_ms = max(0.0, (effective_now - self.active_first_output_mono) * 1000.0)
+            if self.active_stream_elapsed_ms > 0.0 and self.active_ttft_ms > 0.0:
+                stream_gen = self.active_stream_elapsed_ms - self.active_ttft_ms
+                if stream_gen > gen_ms:
+                    gen_ms = stream_gen
+        else:
+            elapsed = self.active_stream_elapsed_ms
+            if elapsed <= 0.0 and self.active_started_mono > 0.0:
+                elapsed = max(0.0, (now - self.active_started_mono) * 1000.0)
+            gen_ms = (elapsed - self.active_ttft_ms) if (0.0 < self.active_ttft_ms < elapsed) else elapsed
+        if gen_ms < 80.0:
+            return 0.0
+        return self.active_stream_tokens / (gen_ms / 1000.0)
+
+    def current_speed_tps(self, *, now_mono: float | None = None) -> float:
+        live = self.live_speed_tps(now_mono=now_mono)
+        if live > 0.0:
+            return live
+        for step in reversed(self.steps):
+            if step.tok_per_sec > 0.0:
+                return step.tok_per_sec
+        return 0.0
+
+    def is_streaming_live(self) -> bool:
+        return bool(self.in_flight and self.active_stream_tokens > 0)
+
+    def snapshot(
+        self,
+        *,
+        turns: int = 0,
+        fallback_model: str = "",
+        recent_limit: int = 20,
+        now_mono: float | None = None,
+    ) -> TelemetrySummary:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        timed_steps = [s for s in self.steps if s.output_tokens > 0 and s.tok_per_sec > 0.0]
+        total_out_timed = sum(s.output_tokens for s in timed_steps)
+        total_gen_sec = sum(
+            ((s.elapsed_ms - s.ttft_ms) if (0.0 < s.ttft_ms < s.elapsed_ms and (s.elapsed_ms - s.ttft_ms) >= 80.0) else s.elapsed_ms) / 1000.0
+            for s in timed_steps
+        )
+        avg_tps = (total_out_timed / total_gen_sec) if total_gen_sec > 0.0 else 0.0
+        peak_tps = max((s.tok_per_sec for s in timed_steps), default=0.0)
+
+        live_tps = self.live_speed_tps(now_mono=now)
+        latest_tps = live_tps if live_tps > 0.0 else next(
+            (s.tok_per_sec for s in reversed(self.steps) if s.tok_per_sec > 0.0),
+            0.0,
+        )
+        if live_tps > peak_tps:
+            peak_tps = live_tps
+
+        # Build recent chart samples: (tok_per_sec, cache_hit_pct, output_tokens, ttft_ms)
+        points: list[tuple[float, float, int, float]] = [
+            (s.tok_per_sec, s.cache_hit_rate * 100.0, s.output_tokens, s.ttft_ms)
+            for s in self.steps[-max(1, int(recent_limit)):]
+            if s.output_tokens > 0 or s.elapsed_ms > 0.0
+        ]
+        if live_tps > 0.0:
+            last_hit_pct = points[-1][1] if points else 0.0
+            points.append((live_tps, last_hit_pct, self.active_stream_tokens, self.active_ttft_ms))
+            if len(points) > recent_limit:
+                points = points[-recent_limit:]
+
+        speed_pts = [p[0] for p in points if p[0] > 0.0]
+        recent_avg_tps = (sum(speed_pts) / len(speed_pts)) if speed_pts else 0.0
+
+        last_out = self.active_stream_tokens if self.is_streaming_live() else (
+            self.steps[-1].output_tokens if self.steps else 0
+        )
+        last_ttft = self.active_ttft_ms if (self.in_flight and self.active_ttft_ms > 0.0) else (
+            self.steps[-1].ttft_ms if self.steps else 0.0
+        )
+        ttft_values = [s.ttft_ms for s in self.steps if s.ttft_ms > 0.0]
+        if self.in_flight and self.active_ttft_ms > 0.0:
+            ttft_values.append(self.active_ttft_ms)
+        avg_ttft = (sum(ttft_values) / len(ttft_values)) if ttft_values else 0.0
+
+        live_out = self.active_stream_tokens if self.in_flight else 0
+        total_tokens = self.total_fresh_input + self.total_output + self.total_cached + live_out
+        in_pool = self.total_fresh_input + self.total_cached
+        cache_hit = (self.total_cached / in_pool) if in_pool > 0 else None
+
+        live_model_ms = (
+            max(0.0, (now - self.active_started_mono) * 1000.0)
+            if (self.in_flight and self.active_started_mono > 0.0)
+            else 0.0
+        )
+
+        clean_model = self.actual_model or (fallback_model or "").strip()
+        if "/" in clean_model:
+            clean_model = clean_model.rsplit("/", 1)[-1]
+
+        return TelemetrySummary(
+            turns=max(0, int(turns)),
+            steps=max(len(self.steps), self.request_count),
+            actual_model=clean_model,
+            total_tokens=total_tokens,
+            cost_usd=(self.total_cost_usd if self.priced_requests > 0 else None),
+            avg_tps=avg_tps,
+            peak_tps=peak_tps,
+            latest_tps=latest_tps,
+            recent_points=tuple(points),
+            recent_avg_tps=recent_avg_tps,
+            last_output_tokens=last_out,
+            last_ttft_ms=last_ttft,
+            avg_ttft_ms=avg_ttft,
+            cache_hit_rate=cache_hit,
+            model_ms=self.model_ms + live_model_ms,
+            tool_ms=self.tool_ms,
+            is_streaming=self.is_streaming_live(),
+            has_live_sample=latest_tps > 0.0,
+        )
+
+
+def requests_file_stamp(session_dir: Path) -> tuple[int, int] | None:
+    req_path = win_long_path(session_dir / "requests.jsonl")
+    try:
+        st = req_path.stat()
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def load_session_telemetry(
+    session_dir: Path,
+    *,
+    fallback_usage: tuple[int, int, int, int] | None = None,
+    fallback_model: str = "",
+) -> SessionTelemetry:
+    """Parse ``<session_dir>/requests.jsonl`` into a :class:`SessionTelemetry`."""
+    req_path = win_long_path(session_dir / "requests.jsonl")
+    stamp = requests_file_stamp(session_dir)
+    if stamp is not None:
+        cache_key = (str(session_dir), stamp[0], stamp[1])
+        cached = _ARCHIVE_CACHE.get(cache_key)
+        if cached is not None:
+            _ARCHIVE_CACHE.move_to_end(cache_key)
+            return cached.clone()
+
+    telemetry = SessionTelemetry()
+    if stamp is not None:
+        first_output_by_req: dict[str, float] = {}
+        try:
+            with req_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if not line or line[0] != "{":
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    ev_type = rec.get("event")
+                    if ev_type == "first_output":
+                        req_id = str(rec.get("request_id") or "")
+                        if req_id and req_id not in first_output_by_req:
+                            first_output_by_req[req_id] = _safe_float(rec.get("elapsed_ms"))
+                    elif ev_type == "tool_timing":
+                        tool_id = str(rec.get("tool_id") or "")
+                        telemetry.note_tool_end(tool_id, _safe_float(rec.get("run_ms")))
+                    elif ev_type == "request_error":
+                        telemetry.request_count += 1
+                        telemetry.model_ms += _safe_float(rec.get("elapsed_ms"))
+                    elif ev_type == "response":
+                        req_id = str(rec.get("request_id") or "")
+                        ttft = first_output_by_req.pop(req_id, 0.0) if req_id else 0.0
+                        model = str(rec.get("response_model") or rec.get("model") or "").strip()
+                        elapsed = _safe_float(rec.get("elapsed_ms"))
+                        if rec.get("purpose") == "reply_review":
+                            telemetry.model_ms += elapsed
+                            continue
+                        if rec.get("usage_available") is False:
+                            telemetry.request_count += 1
+                            telemetry.model_ms += elapsed
+                            if model:
+                                telemetry.actual_model = model
+                            continue
+                        telemetry.finish_step(
+                            model=model,
+                            input_tokens=_safe_int(rec.get("input_tokens")),
+                            output_tokens=_safe_int(rec.get("output_tokens")),
+                            cache_read=_safe_int(rec.get("cache_read")),
+                            cache_write=_safe_int(rec.get("cache_write")),
+                            input_includes_cache=bool(rec.get("input_includes_cache") is True),
+                            elapsed_ms=elapsed,
+                            ttft_ms=ttft,
+                        )
+        except OSError:
+            pass
+
+    if not telemetry.steps and fallback_usage is not None:
+        telemetry.seed_legacy_usage(fallback_usage, model=fallback_model)
+
+    if stamp is not None and (telemetry.steps or telemetry.model_ms > 0.0 or telemetry.tool_ms > 0.0):
+        cache_key = (str(session_dir), stamp[0], stamp[1])
+        _ARCHIVE_CACHE[cache_key] = telemetry.clone()
+        while len(_ARCHIVE_CACHE) > _MAX_ARCHIVE_CACHE:
+            _ARCHIVE_CACHE.popitem(last=False)
+    return telemetry

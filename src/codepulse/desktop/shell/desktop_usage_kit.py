@@ -1,0 +1,495 @@
+"""Shared Usage-dashboard design system primitives for CodePulse auxiliary pages."""
+from __future__ import annotations
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolTip, QVBoxLayout, QWidget
+
+from codepulse.desktop.shell.desktop_usage import (
+    _PillSegmentButton as PillSegmentButton,
+    _RefreshIconButton as RefreshIconButton,
+    _SegmentedTrack as SegmentedTrack,
+    _blue_accent as blue_accent,
+    _green_accent as green_accent,
+    _paint_card as paint_card,
+    _red_accent as red_accent,
+)
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import apply_font_weight, control_font, ui_px
+
+
+USAGE_MARGIN_H = 28
+USAGE_MARGIN_TOP = 18
+USAGE_MARGIN_BOTTOM = 24
+USAGE_MAX_WIDTH = 1280
+
+
+def usage_max_width() -> int:
+    return min(1520, ui_px(USAGE_MAX_WIDTH))
+
+
+def usage_ui_font(size: float, weight: int = 400, *, tnum: bool = False):
+    """Exact font builder matching desktop_usage.py's Chinese/English scale."""
+    font = control_font(size)
+    apply_font_weight(font, weight)
+    if tnum:
+        try:
+            font.setFeature(font.Tag.fromString("tnum"), 1)
+        except Exception:
+            pass
+    return font
+
+
+def amber_accent() -> QColor:
+    return QColor("#e5a93c") if theme.is_dark() else QColor("#c7753d")
+
+
+def usage_tone_color(tone: str) -> QColor:
+    if tone in {"accent", "blue"}:
+        return blue_accent()
+    if tone in {"green", "ok"}:
+        return green_accent()
+    if tone in {"danger", "red", "error"}:
+        return red_accent()
+    if tone in {"warning", "amber"}:
+        return amber_accent()
+    if tone == "ink":
+        return theme.token_color("ink") if theme.is_dark() else QColor("#18181b")
+    if tone == "ink_soft":
+        return theme.token_color("ink_soft") if theme.is_dark() else QColor("#3f4451")
+    return theme.token_color("muted") if theme.is_dark() else QColor("#71717a")
+
+
+def ensure_kit_icons() -> None:
+    from codepulse.desktop.shell.desktop_aether import _ensure_icons_registered
+    from codepulse.desktop.theme.svg_icon import REFRESH_ICON_SVG
+    from codepulse.desktop.workspace.desktop_workspace import ICONS
+
+    _ensure_icons_registered()
+    extras = {
+        "refresh": REFRESH_ICON_SVG,
+        "compact_check": '<path d="m6.5 12.4 3.4 3.4 7.6-7.6"/>',
+        "kit_bell": (
+            '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>'
+            '<path d="M13.73 21a2 2 0 0 1-3.46 0"/>'
+        ),
+        "kit_alert": (
+            '<circle cx="12" cy="12" r="9"/>'
+            '<path d="M12 8v4.5M12 16h.01"/>'
+        ),
+        "kit_inbox": (
+            '<path d="M22 12h-6l-2 3h-4l-2-3H2"/>'
+            '<path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"/>'
+        ),
+        "kit_pulse": '<path d="M2.5 12h4.2l2.3-5.8 3.6 11.6 2.6-5.8h6.3"/>',
+        "kit_shield": (
+            '<path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.6 7.5 9.8 4.3-1.2 7.5-5.2 7.5-9.8V6L12 3Z"/>'
+            '<path d="m9 12 2.2 2.2 4-4.2"/>'
+        ),
+        "kit_doc": (
+            '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/>'
+            '<path d="M14 3v5h5M9 13h6M9 17h4"/>'
+        ),
+        "kit_cpu": (
+            '<rect x="6" y="6" width="12" height="12" rx="2"/>'
+            '<path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>'
+        ),
+        "kit_bolt": '<path d="M13 2 4.5 13h6.5l-1 9 8.5-11H12l1-9Z"/>',
+        "task_pulse": '<path d="M2.5 12h4.2l2.3-5.8 3.6 11.6 2.6-5.8h6.3"/>',
+        "task_shield": (
+            '<path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.6 7.5 9.8 4.3-1.2 7.5-5.2 7.5-9.8V6L12 3Z"/>'
+            '<path d="m9 12 2.2 2.2 4-4.2"/>'
+        ),
+        "task_doc": (
+            '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/>'
+            '<path d="M14 3v5h5M9 13h6M9 17h4"/>'
+        ),
+        "task_break": (
+            '<path d="M4 10h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5v-5Z"/>'
+            '<path d="M16 11h2.2a2.3 2.3 0 0 1 0 4.6H16M7 4.5c0 1.2 1 1.5 1 2.7M11 4.5c0 1.2 1 1.5 1 2.7"/>'
+        ),
+    }
+    for key, body in extras.items():
+        if key not in ICONS:
+            ICONS[key] = body
+
+
+def paint_usage_card(widget: QWidget, painter: QPainter, *, radius: int = 12, hovered: bool = False) -> None:
+    """Paint exact Usage card surface, with subtle hover border elevation and animation-theme support."""
+    if theme.animation_enabled():
+        if theme.paint_animation_surface(widget, painter, widget.rect(), ui_px(radius), hover=hovered):
+            return
+    if not hovered:
+        paint_card(widget, painter, radius=radius)
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    dark = theme.is_dark()
+    fill = QColor("#181a21") if dark else QColor("#fafbfc")
+    border = QColor("#323642") if dark else QColor("#cfd5e0")
+    rect = QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+    painter.setBrush(fill)
+    painter.setPen(QPen(border, 1.0))
+    painter.drawRoundedRect(rect, float(radius), float(radius))
+    painter.restore()
+
+
+class UsageCard(QFrame):
+    """QFrame painted with Usage dashboard's exact _paint_card (12px radius, #131418 / #23252d)."""
+
+    def __init__(self, parent=None, *, radius: int = 12, hoverable: bool = False) -> None:
+        super().__init__(parent)
+        self._radius = radius
+        self._hoverable = hoverable
+        self._hovered = False
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        if hoverable:
+            self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def enterEvent(self, event) -> None:
+        if self._hoverable:
+            self._hovered = True
+            self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hoverable:
+            self._hovered = False
+            self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        with QPainter(self) as p:
+            paint_usage_card(self, p, radius=self._radius, hovered=self._hoverable and self._hovered)
+        super().paintEvent(event)
+
+
+class UsageKpiCard(UsageCard):
+    """Shared Usage-dashboard-grade KPI card with top-right tinted rounded-square icon badge."""
+
+    def __init__(
+        self,
+        label: str,
+        value: str,
+        sub: str,
+        symbol: str,
+        tone: str = "blue",
+        on_click=None,
+        tooltip: str = "",
+        parent=None,
+    ) -> None:
+        super().__init__(parent, radius=12, hoverable=callable(on_click))
+        self._on_click = on_click
+        if callable(on_click):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+        col = QVBoxLayout(self)
+        col.setContentsMargins(ui_px(14), ui_px(10), ui_px(12), ui_px(9))
+        col.setSpacing(ui_px(1))
+
+        top = QHBoxLayout()
+        top.setSpacing(ui_px(6))
+        self._key_lbl = QLabel(label, self)
+        self._key_lbl.setFont(usage_ui_font(12, 400))
+        theme.style_widget(self._key_lbl, "QLabel { color:@muted; background:transparent; }")
+        top.addWidget(self._key_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._badge = UsageAccentBadge(
+            symbol,
+            tone=tone if tone not in {"ink", "ink_soft", "muted"} else "blue",
+            size=24,
+            icon_size=13,
+            radius=6.0,
+            parent=self,
+        )
+        top.addWidget(self._badge, 0)
+        col.addLayout(top)
+
+        self._val_lbl = QLabel(value, self)
+        self._val_lbl.setFont(usage_ui_font(18, 700, tnum=True))
+        self._val_tone = tone
+        self._sync_val_color()
+        col.addWidget(self._val_lbl)
+
+        self._sub_lbl = QLabel(sub, self)
+        self._sub_lbl.setFont(usage_ui_font(11.5, 400, tnum=True))
+        theme.style_widget(self._sub_lbl, "QLabel { color:@muted; background:transparent; }")
+        col.addWidget(self._sub_lbl)
+
+        for child in (self._key_lbl, self._val_lbl, self._sub_lbl):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def _sync_val_color(self) -> None:
+        self._val_lbl.setStyleSheet(f"QLabel {{ color:{usage_tone_color(self._val_tone).name()}; background:transparent; }}")
+
+    def set_data(self, value: str, sub: str, *, tone: str | None = None, symbol: str | None = None) -> None:
+        self._val_lbl.setText(value)
+        self._sub_lbl.setText(sub)
+        if tone is not None:
+            self._val_tone = tone
+            self._badge.set_tone(tone if tone not in {"ink", "ink_soft", "muted"} else "blue")
+            self._sync_val_color()
+        if symbol is not None:
+            self._badge.set_symbol(symbol)
+
+    def refresh_theme(self) -> None:
+        self._sync_val_color()
+        self._badge.update()
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if callable(self._on_click) and event.button() == Qt.MouseButton.LeftButton:
+            if self.rect().contains(event.position().toPoint()):
+                self._on_click()
+        super().mouseReleaseEvent(event)
+
+
+class UsageAccentBadge(QWidget):
+    """Exact Usage-dashboard tinted rounded-square icon badge (alpha=34 dark / 26 light)."""
+
+    def __init__(
+        self,
+        symbol: str,
+        *,
+        tone: str = "blue",
+        size: int = 28,
+        icon_size: int = 15,
+        radius: float = 7.0,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._symbol = symbol
+        self._tone = tone
+        self._icon_size = icon_size
+        self._radius = radius
+        px = ui_px(size)
+        self.setFixedSize(px, px)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_tone(self, tone: str) -> None:
+        if self._tone != tone:
+            self._tone = tone
+            self.update()
+
+    def set_symbol(self, symbol: str) -> None:
+        if self._symbol != symbol:
+            self._symbol = symbol
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        from codepulse.desktop.workspace.desktop_workspace import paint_icon
+
+        ensure_kit_icons()
+        accent = usage_tone_color(self._tone)
+        bg = QColor(accent)
+        bg.setAlpha(34 if theme.is_dark() else 26)
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(QRectF(self.rect()), self._radius, self._radius)
+            inset = (self.width() - ui_px(self._icon_size)) / 2.0
+            rect = QRectF(inset, inset, ui_px(self._icon_size), ui_px(self._icon_size))
+            try:
+                paint_icon(p, self._symbol, accent.name(), rect)
+            except KeyError:
+                paint_icon(p, "kit_bolt", accent.name(), rect)
+
+
+class UsagePillButton(QPushButton):
+    """Pill-rounded action button matching Usage dashboard's _RangePill / _RefreshIconButton."""
+
+    def __init__(self, text: str, *, height: int = 34, primary: bool = False, parent=None) -> None:
+        super().__init__(text, parent)
+        self._base_h = height
+        self._primary = primary
+        self._hovered = False
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QPushButton { background:transparent; border:none; padding:0; }")
+        self._sync_metrics()
+
+    def _sync_metrics(self) -> None:
+        font = usage_ui_font(12, 500)
+        self.setFont(font)
+        self.setFixedHeight(ui_px(self._base_h))
+        fm = QFontMetricsF(font)
+        pad = ui_px(26) if self._base_h >= 32 else ui_px(22)
+        self.setFixedWidth(max(ui_px(56), int(round(fm.horizontalAdvance(self.text()))) + pad))
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._sync_metrics()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            r = rect.height() / 2.0
+            active = self._hovered and self.isEnabled()
+            dark = theme.is_dark()
+            if self._primary and self.isEnabled():
+                accent = blue_accent()
+                fill = QColor(accent)
+                fill.setAlpha(46 if active else 34) if dark else fill.setAlpha(38 if active else 26)
+                border = QColor(accent)
+                border.setAlpha(150 if active else 110) if dark else border.setAlpha(140 if active else 96)
+                col = QColor("#dbe7ff") if dark else QColor("#1d4ed8")
+            elif dark:
+                fill = QColor("#1c1e26") if active else QColor("#131418")
+                border = QColor("#363a47") if active else QColor("#252832")
+                col = theme.token_color("ink" if active else "ink_soft") if self.isEnabled() else theme.token_color("faint")
+            else:
+                fill = QColor("#f1f3f7") if active else QColor("#ffffff")
+                border = QColor("#cbd1dc") if active else QColor("#dfe3eb")
+                col = (QColor("#18181b") if active else QColor("#3f4451")) if self.isEnabled() else theme.token_color("faint")
+            p.setBrush(fill)
+            p.setPen(QPen(border, 1.0))
+            p.drawRoundedRect(rect, r, r)
+            p.setFont(usage_ui_font(12, 500))
+            p.setPen(col)
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
+
+
+class UsageStatusDot(QWidget):
+    """Delicate 6px semantic indicator dot matching Usage dashboard accents."""
+
+    def __init__(self, tone: str, parent=None) -> None:
+        super().__init__(parent)
+        self._tone = tone
+        self.setFixedSize(ui_px(10), ui_px(10))
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event) -> None:
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(usage_tone_color(self._tone))
+            r = 3.0
+            p.drawEllipse(QRectF((self.width() - 2 * r) / 2.0, (self.height() - 2 * r) / 2.0, 2 * r, 2 * r))
+
+
+class UsageRowRule(QFrame):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(1)
+        self.setObjectName("usageRowRule")
+        theme.style_widget(self, "QFrame#usageRowRule { background:@divider; border:0; }")
+
+
+class UsageMiniSparkline(QWidget):
+    """Compact Usage-style blue/green sparkline with soft gradient fill and hover tooltip."""
+
+    def __init__(self, *, height: int = 34, tone: str = "blue", parent=None) -> None:
+        super().__init__(parent)
+        self._points: list[tuple[str, float, str]] = []
+        self._tone = tone
+        self._hover_idx = -1
+        self.setFixedHeight(ui_px(height))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMouseTracking(True)
+
+    def set_series(self, points: list[tuple[str, float, str]], *, tone: str | None = None) -> None:
+        self._points = list(points)
+        if tone is not None:
+            self._tone = tone
+        self._hover_idx = -1
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.update()
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        n = len(self._points)
+        if n < 1:
+            return
+        w = max(1.0, float(self.width()) - 4.0)
+        ratio = max(0.0, min(1.0, (event.position().x() - 2.0) / w))
+        idx = 0 if n == 1 else int(round(ratio * (n - 1)))
+        if idx != self._hover_idx:
+            self._hover_idx = idx
+            self.update()
+        lbl, _val, val_text = self._points[idx]
+        QToolTip.showText(event.globalPosition().toPoint(), f"{lbl}\n{val_text}", self)
+        super().mouseMoveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            w, h = float(self.width()), float(self.height())
+            if not self._points or w < 12:
+                return
+            vals = [v for _, v, _ in self._points]
+            peak = max(vals, default=0.0)
+            low = min(vals, default=0.0)
+            spread = peak - low
+            pad_x, pad_top, pad_bot = 2.0, 4.0, 3.0
+            usable_w = max(1.0, w - pad_x * 2.0)
+            usable_h = max(4.0, h - pad_top - pad_bot)
+            n = len(vals)
+            accent = usage_tone_color(self._tone)
+            if n == 1:
+                y = pad_top + usable_h * 0.5
+                p.setPen(QPen(accent, 1.5))
+                p.drawLine(QPointF(pad_x, y), QPointF(pad_x + usable_w, y))
+                return
+            if spread > 0:
+                floor = max(0.0, low - spread * 0.25)
+                span = max(1e-6, peak - floor)
+                coords = [
+                    QPointF(pad_x + usable_w * (i / (n - 1)), pad_top + usable_h * (1.0 - (v - floor) / span))
+                    for i, v in enumerate(vals)
+                ]
+            else:
+                y_mid = pad_top + usable_h * 0.5
+                coords = [QPointF(pad_x + usable_w * (i / (n - 1)), y_mid) for i in range(n)]
+            line = QPainterPath()
+            line.moveTo(coords[0])
+            for pt in coords[1:]:
+                line.lineTo(pt)
+            area = QPainterPath(line)
+            area.lineTo(QPointF(coords[-1].x(), h - pad_bot))
+            area.lineTo(QPointF(coords[0].x(), h - pad_bot))
+            area.closeSubpath()
+
+            grad = QLinearGradient(0.0, pad_top, 0.0, h)
+            top_c = QColor(accent)
+            top_c.setAlpha(68 if theme.is_dark() else 46)
+            bot_c = QColor(accent)
+            bot_c.setAlpha(2)
+            grad.setColorAt(0.0, top_c)
+            grad.setColorAt(1.0, bot_c)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(grad)
+            p.drawPath(area)
+
+            pen = QPen(accent, 1.55)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(line)
+
+            if 0 <= self._hover_idx < len(coords):
+                pt = coords[self._hover_idx]
+                card_bg = QColor("#131418") if theme.is_dark() else QColor("#ffffff")
+                p.setPen(QPen(card_bg, 1.5))
+                p.setBrush(accent)
+                p.drawEllipse(pt, 3.5, 3.5)

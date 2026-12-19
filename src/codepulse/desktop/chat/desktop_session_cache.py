@@ -71,6 +71,7 @@ class SessionState:
     activity_disclosures: tuple = ()
     pending_messages: tuple = ()
     last_input: int | None = None
+    telemetry: object = None
 
 
 @dataclass
@@ -91,6 +92,7 @@ class SessionPage:
     images: dict
     usage: tuple
     last_input: int | None = None
+    telemetry: object = None
 
 
 class SessionPageCache:

@@ -37,6 +37,8 @@ import zlib
 from functools import lru_cache
 from pathlib import Path
 
+from .mutations import win_long_path
+
 # Version 4 replays attachment-only messages using the updated validity rules.
 FORMAT_VERSION = 4
 # 偏移前用于校验「前缀没被原地改写」的字节数。档案是追加式的，读这点尾巴
@@ -117,7 +119,7 @@ def python_key() -> str:
 def fingerprint(path: Path) -> tuple[int, int, int] | None:
     """与 sessions._file_fingerprint 同口径；读取档案前先抓，用于判断"读取期间没变"。"""
     try:
-        stat = path.stat()
+        stat = win_long_path(path).stat()
     except OSError:
         return None
     return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
@@ -126,7 +128,7 @@ def fingerprint(path: Path) -> tuple[int, int, int] | None:
 def guard_digest(path: Path, offset: int, length: int = GUARD_BYTES) -> str | None:
     start = max(0, int(offset) - int(length))
     try:
-        with path.open("rb") as handle:
+        with win_long_path(path).open("rb") as handle:
             handle.seek(start)
             data = handle.read(int(offset) - start)
     except (OSError, ValueError):
@@ -193,9 +195,10 @@ def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
     if name == STATE:
         _drop_legacy_pickle(directory)
     path = _entry_file(directory, name)
+    io_path = win_long_path(path)
     if name == STATE_COMPACT:
         try:
-            raw = path.read_bytes()
+            raw = io_path.read_bytes()
             if len(raw) < 8 or raw[:4] != _COMPACT_MAGIC:
                 return None
             header_len = struct.unpack(">I", raw[4:8])[0]
@@ -212,7 +215,7 @@ def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
         except Exception:
             return None
     try:
-        payload = json.loads(path.read_bytes())
+        payload = json.loads(io_path.read_bytes())
     except Exception:
         return None
     validated = _validate_envelope(payload, archive)
@@ -224,7 +227,7 @@ def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
 def _drop_legacy_pickle(directory: Path) -> None:
     """FORMAT_VERSION 3 起缓存一律 JSON：旧版 state.pkl 只作废清理，绝不再反序列化。"""
     try:
-        (directory / "state.pkl").unlink(missing_ok=True)
+        win_long_path(directory / "state.pkl").unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -253,7 +256,7 @@ def write(project, session_id: str, name: str, payload: dict, position_entry: di
             raw_bytes = _COMPACT_MAGIC + struct.pack(">I", len(header_bytes)) + header_bytes + body_bytes
             if max_bytes is not None and len(raw_bytes) > max_bytes:
                 return False
-            directory.mkdir(parents=True, exist_ok=True)
+            win_long_path(directory).mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(path, raw_bytes, durable=False)
             written_bytes = len(raw_bytes)
         else:
@@ -262,16 +265,16 @@ def write(project, session_id: str, name: str, payload: dict, position_entry: di
             text = json.dumps(blob, ensure_ascii=False, separators=(",", ":"))
             if max_bytes is not None and len(text.encode("utf-8")) > max_bytes:
                 return False
-            directory.mkdir(parents=True, exist_ok=True)
+            win_long_path(directory).mkdir(parents=True, exist_ok=True)
             # Derived replay caches are validated by digest on read and can always be
             # rebuilt from source archives, so skip hardware fsync during directory scans.
             atomic_write(path, text, durable=False)
-            written_bytes = path.stat().st_size
+            written_bytes = win_long_path(path).stat().st_size
         if name in (STATE, STATE_COMPACT):
             _drop_legacy_pickle(directory)
             sibling = _entry_file(directory, STATE_COMPACT if name == STATE else STATE)
             try:
-                sibling.unlink(missing_ok=True)
+                win_long_path(sibling).unlink(missing_ok=True)
             except OSError:
                 pass
     except Exception:
@@ -329,7 +332,7 @@ def _schedule_prune(root: Path, written: int = 0) -> None:
 def forget(project, session_id: str) -> None:
     directory = entry_dir(project, session_id)
     if directory is not None:
-        shutil.rmtree(directory, ignore_errors=True)
+        shutil.rmtree(win_long_path(directory, force=True), ignore_errors=True)
 
 
 def prune_budget(*, root: Path | None = None) -> None:
@@ -341,18 +344,20 @@ def prune_budget(*, root: Path | None = None) -> None:
     entries: list[tuple[float, int, Path]] = []
     total = 0
     try:
-        with os.scandir(sessions) as proj_it:
+        with os.scandir(win_long_path(sessions)) as proj_it:
             for project_entry in proj_it:
                 if not project_entry.is_dir(follow_symlinks=False):
                     continue
+                proj_dir = sessions / project_entry.name
                 try:
-                    with os.scandir(project_entry.path) as sess_it:
+                    with os.scandir(win_long_path(proj_dir)) as sess_it:
                         for sess_entry in sess_it:
                             if not sess_entry.is_dir(follow_symlinks=False):
                                 continue
+                            sess_dir = proj_dir / sess_entry.name
                             size, newest = 0, 0.0
                             try:
-                                with os.scandir(sess_entry.path) as files_it:
+                                with os.scandir(win_long_path(sess_dir)) as files_it:
                                     for item in files_it:
                                         if item.is_file(follow_symlinks=False):
                                             stat = item.stat(follow_symlinks=False)
@@ -361,7 +366,7 @@ def prune_budget(*, root: Path | None = None) -> None:
                                                 newest = stat.st_mtime
                             except OSError:
                                 continue
-                            entries.append((newest, size, Path(sess_entry.path)))
+                            entries.append((newest, size, sess_dir))
                             total += size
                 except OSError:
                     continue
@@ -370,7 +375,7 @@ def prune_budget(*, root: Path | None = None) -> None:
         for _newest, size, entry in sorted(entries):
             if total <= BUDGET_BYTES:
                 break
-            shutil.rmtree(entry, ignore_errors=True)
+            shutil.rmtree(win_long_path(entry, force=True), ignore_errors=True)
             total -= size
     except OSError:
         return

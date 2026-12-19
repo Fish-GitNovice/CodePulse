@@ -633,7 +633,7 @@ def test_background_load_survives_active_turn_completion_and_cleans_stale_failur
     window, qapp, monkeypatch
 ):
     """1) 活跃会话流式结束导致 history 变长时，不误杀切向另一会话的后台加载；
-    2) 真正因会话上下文变化而丢弃时，必须清理「正在打开会话…」并回调 on_failure。"""
+    2) 打开会话时不弹「正在打开会话…」无用提示，真正因会话上下文变化而丢弃时回调 on_failure。"""
     _open(window, qapp, "small")
     entered, release = Event(), Event()
     original_load = desktop_conversations.load_session
@@ -661,7 +661,7 @@ def test_background_load_survives_active_turn_completion_and_cleans_stale_failur
         )
         assert accepted is True
         assert entered.wait(timeout=1)
-        assert window.status.text() == "正在打开会话…"
+        assert window.status.text() != "正在打开会话…"
 
         window.conversation.add_assistant("当前会话这一轮回复结束")
         window.busy = False
@@ -679,8 +679,8 @@ def test_background_load_survives_active_turn_completion_and_cleans_stale_failur
         release.set()
         window.busy = False
 
-    # 2) Genuine user activity while background load is in flight -> discards cleanly,
-    # clears "正在打开会话…" and invokes on_failure.
+    # 2) Genuine user activity while background load is in flight -> discards cleanly
+    # and invokes on_failure without flashing a loading toast.
     _open(window, qapp, "small")
     view.session_cache.take(window.project, "large")
     entered.clear()
@@ -694,7 +694,7 @@ def test_background_load_survives_active_turn_completion_and_cleans_stale_failur
             on_failure=stale_failed.append,
         )
         assert entered.wait(timeout=1)
-        assert window.status.text() == "正在打开会话…"
+        assert window.status.text() != "正在打开会话…"
         view.note_user_activity()
 
         release.set()
@@ -724,7 +724,7 @@ def test_background_load_survives_active_turn_completion_and_cleans_stale_failur
         qapp.processEvents()
         sleep(0.01)
     assert view._staged_restore is not None
-    assert window.status.text() == "正在打开会话…"
+    assert window.status.text() != "正在打开会话…"
     view.note_user_activity()
     deadline = monotonic() + 2
     while not staged_failed and monotonic() < deadline:

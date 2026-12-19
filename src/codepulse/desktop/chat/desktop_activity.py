@@ -408,6 +408,10 @@ class ActivityPanel(QWidget):
         self._response_iteration = 0
         self._response_kind = None
         self._answer_started = False
+        self._text_complete = False
+        self._last_stream_activity_mono = 0.0
+        self._live_hint_active = False
+        self._tool_progress_active = False
         self.elapsed = 0
         # 设置里的「显示耗时」开关（`Preferences.show_elapsed`）。计时口径只剩
         # 顶部这一份（运行中的「已处理 X」和收尾行的「用时 X」）；过程区内部
@@ -444,7 +448,9 @@ class ActivityPanel(QWidget):
         self.elapsed_label.hide()
         self.header = ProcessHeader(self)
         heading = QHBoxLayout(self.header)
-        heading.setContentsMargins(0, 0, 0, 12)
+        # 分隔线撤掉后，底部只留 2px：再叠列间距 6px，收尾行贴回正文上方，
+        # 不再像之前 12px 那样在两句之间空出一行。
+        heading.setContentsMargins(0, 0, 0, 2)
         heading.setSpacing(12)
         self.phase_label = PhaseBar('', self.header)
         self.phase_label.show_elapsed = False
@@ -564,12 +570,13 @@ class ActivityPanel(QWidget):
             recovered = recovered_tool_failures(self._deferred_stream.native_tools.values())
             return [event.name for event in self._deferred_stream.native_tools.values()
                     if event.tool_id not in recovered
-                    # 与就地记录同一条口径：失败的不进摘要（含只读尝试与真错误）。
-                    and not (event.result is not None and event.result.is_error)
+                    and event.phase == ToolPhase.END
+                    and event.result is not None
+                    and not event.result.is_error
                     and not quiet_tool_activity(event.name, event.arguments, event.phase.value,
-                                               failed=bool(event.result and event.result.is_error))]
+                                               failed=False)]
         return [record.name for record in self._records.values()
-                if not record.failed and not record._recovered_failure
+                if record.state == 'end' and not record.failed and not record._recovered_failure
                 and not quiet_tool_activity(record.name, record.arguments, record.state, failed=record.failed)]
 
     def _failure_rows(self, *, include_resolved_runs: bool = False):
@@ -813,9 +820,7 @@ class ActivityPanel(QWidget):
         if self.suppress_header:
             self.elapsed_label.setVisible(False)
             self.summary_toggle.setVisible(False)
-            self.header.setProperty('completed', self._finished)
             self.header.setVisible(False)
-            self.header.update()
             self._refresh_activities(names=names, details=own_details)
             self._refresh_aggregate_row()
             return
@@ -831,17 +836,6 @@ class ActivityPanel(QWidget):
         self.summary_toggle.setVisible(visible)
         live = (not self._paused_for_input) and self.running and not self._finished and self.show_elapsed
         self.elapsed_label.setVisible(live)
-        self.header.setProperty('completed', self._finished)
-        if self._outcome == "已停止":
-            owner = getattr(self, '_stream_owner', None)
-            has_body = bool(
-                owner is not None
-                and (owner._full_body_text or (not owner.body.document().isEmpty() and owner.body.toPlainText().strip()))
-            )
-            has_below = has_body or (own_details and self._history_expanded)
-            self.header.setProperty('show_divider', has_below)
-        else:
-            self.header.setProperty('show_divider', True)
         self.header.setVisible(live or visible)
         self.header.update()
         action = "收起过程" if self._history_expanded else "展开过程"
@@ -1161,9 +1155,27 @@ class ActivityPanel(QWidget):
         for run in self._runs:
             self._fit_run(run)
 
+    _STREAM_STALL_HINT_SECONDS = 3.0
+
     def tick(self):
         if self.running:
-            self.elapsed = time.monotonic()-self.started
+            now = time.monotonic()
+            self.elapsed = now - self.started
+            if (
+                not self._paused_for_input
+                and not self._waiting_tools
+                and self.phase_label.retry is None
+                and not self._text_complete
+                and self._response_kind == 'text'
+                and self._last_stream_activity_mono > 0.0
+                and self.phase_label.isHidden()
+                and (now - self._last_stream_activity_mono) >= self._STREAM_STALL_HINT_SECONDS
+            ):
+                owner = getattr(self, '_stream_owner', None)
+                if owner is None or not owner.suppress_footer:
+                    self._live_hint_active = True
+                    self.phase_label.start("等待模型继续输出…")
+                    self.changed.emit()
         text = f"已处理 {span_text(self.elapsed)}" if self.running else self._outcome+" "+duration(self.elapsed)
         if text != self.elapsed_label.text():
             self.elapsed_label.setText(text)
@@ -1181,27 +1193,66 @@ class ActivityPanel(QWidget):
         self._answer_started = False
         self._text_complete = False
         self._response_kind = None
+        self._last_stream_activity_mono = 0.0
+        self._live_hint_active = False
+        self._tool_progress_active = False
         self.set_phase("等待模型响应")
+
+    def note_text_queued(self):
+        """新正文已进入流缓冲：撤掉上一轮停顿或工具参数提示，避免误导。"""
+        if self.running:
+            self._last_stream_activity_mono = time.monotonic()
+            self._tool_progress_active = False
+            self._live_hint_active = False
 
     def response_started(self, kind='text'):
         if self.running:
             self._waiting_for_response = False
             self._streaming_response = not (kind == 'text' and getattr(self, '_text_complete', False))
             self._response_kind = kind
+            self._last_stream_activity_mono = time.monotonic()
             self.phase_label.phase = 'model_streaming'
             if kind == 'text':
                 self.complete_active_thought()
                 self._answer_started = True
             if kind == 'text':
-                self.phase_label.show_status('')
+                if not self._tool_progress_active:
+                    self._live_hint_active = False
+                    self.phase_label.show_status('')
             else:
+                self._tool_progress_active = False
+                self._live_hint_active = False
                 self.phase_label.start('思考中…')
+
+    def note_tool_stream_progress(self):
+        """模型正在流式生成工具参数分片（尚未形成可见工具行）时保持状态可见。"""
+        if (
+            not self.running
+            or self._paused_for_input
+            or self._waiting_tools
+            or self.phase_label.retry is not None
+            or self._response_kind == 'tool'
+        ):
+            return
+        owner = getattr(self, '_stream_owner', None)
+        if owner is not None and owner.suppress_footer:
+            return
+        self._last_stream_activity_mono = time.monotonic()
+        self._waiting_for_response = False
+        self._tool_progress_active = True
+        self._live_hint_active = True
+        text = "正在生成工具参数…"
+        if text != self.phase_label.text() or self.phase_label.isHidden():
+            self.phase_label.start(text)
+            self.changed.emit()
 
     def response_text_done(self):
         """文字块已结束，后续仍需等待协议最终状态，不能提前判为成功。"""
         if self.running:
             self._text_complete = True
             self._waiting_for_response = self._streaming_response = False
+            self._tool_progress_active = False
+            self._live_hint_active = False
             self._response_kind = 'text'
             self.phase_label.show_status('')
             self.changed.emit()
@@ -1251,6 +1302,9 @@ class ActivityPanel(QWidget):
             self._waiting_for_response = False
             self._streaming_response = False
             self._response_kind = 'tool'
+            self._tool_progress_active = False
+            self._live_hint_active = False
+            self._last_stream_activity_mono = time.monotonic()
             self.phase_label.start("正在执行工具…")
         if event.phase == ToolPhase.START:
             for previous in self._records.values():
@@ -1628,6 +1682,8 @@ class ActivityPanel(QWidget):
         self._outcome = "已完成"
         self.running = False
         self._waiting_for_response = self._streaming_response = False
+        self._tool_progress_active = False
+        self._live_hint_active = False
         self.tick()
         self.phase_label.show_status(note)   # 空串即隐藏，shimmer 定时器同时停
         for record in self._records.values():

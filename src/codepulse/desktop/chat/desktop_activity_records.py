@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QFontMetricsF,
     QPainter, QPainterPath, QTextCursor,
@@ -154,6 +155,13 @@ class ToolRecord(QFrame):
         self._card = None
         self._card_dirty = True
         self._card_output = ""
+        self._formatted_args_src = None
+        self._formatted_args_text = None
+        self._last_run_output_src = None
+        self._last_run_output_text = None
+        self._last_card_signature = None
+        self._last_card_sync_at = 0.0
+        self._card_sync_timer = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
@@ -321,8 +329,15 @@ class ToolRecord(QFrame):
         return budget <= 0
 
     def _format_arguments(self):
-        command = self.arguments.get("command")
-        return "$ "+str(command) if command is not None else json.dumps(self.arguments, ensure_ascii=False, indent=2) if self.arguments else "等待工具参数…"
+        args = self.arguments
+        cached_text = getattr(self, "_formatted_args_text", None)
+        if cached_text is not None and getattr(self, "_formatted_args_src", None) is args:
+            return cached_text
+        command = args.get("command")
+        text = "$ "+str(command) if command is not None else json.dumps(args, ensure_ascii=False, indent=2) if args else "等待工具参数…"
+        self._formatted_args_src = args
+        self._formatted_args_text = text
+        return text
 
     def _render_title(self):
         # Tool state changes here; RowTitle handles clipping on resize itself.
@@ -435,9 +450,11 @@ class ToolRecord(QFrame):
         self.toggle.set_inline_suffix(True)
 
     def update_event(self, event):
-        self._card_dirty = True
+        prev_sig = (self.state, self.failed, self.quiet_failure, self.arguments)
         if event.arguments:
             self.arguments = event.arguments
+            self._formatted_args_src = None
+            self._formatted_args_text = None
         self.state = event.phase.value
         result = event.result
         self.result = result
@@ -455,7 +472,9 @@ class ToolRecord(QFrame):
             # historical rows identical to the live row; defer only the details.
             self._stats_deferred = False
             self.added, self.removed = edit_stats(self.name, self.arguments)
-        output = self.output if result is not None else "等待执行结果…"
+        if (self.state, self.failed, self.quiet_failure, self.arguments) != prev_sig:
+            self._card_dirty = True
+        output = self.output if result is not None else (self.output or "等待执行结果…")
         if not self.toggle.isChecked() and (len(output) > 30_000 or self._arguments_are_large(self.arguments)):
             # Restored tool details are collapsed. Avoid parsing and laying out
             # a huge result until the reader opens this particular record.
@@ -484,8 +503,8 @@ class ToolRecord(QFrame):
         self._render_title()
 
     def _set_content(self, arguments, output):
-        self._card_dirty = True
-        if self.name == "generate_video":
+        looks_json = output != "等待执行结果…" and output.lstrip().startswith("{")
+        if self.name == "generate_video" and looks_json:
             try:
                 data = json.loads(output)
                 if isinstance(data, dict) and data.get("status") == "ok":
@@ -496,7 +515,7 @@ class ToolRecord(QFrame):
                               "可点击视频产物卡片预览，或打开所在文件夹。")
             except (ValueError, TypeError):
                 pass
-        if self.name == "generate_image":
+        if self.name == "generate_image" and looks_json:
             try:
                 data = json.loads(output)
                 if isinstance(data, dict) and data.get("status") == "ok":
@@ -506,7 +525,7 @@ class ToolRecord(QFrame):
                               "可在右侧文件预览中查看，并在页面中引用此素材。")
             except (ValueError, TypeError):
                 pass
-        if self.name == "get_weather" and output != "等待执行结果…":
+        if self.name == "get_weather" and looks_json:
             try:
                 data = json.loads(output)
                 if isinstance(data, dict) and data.get("status") == "ok":
@@ -517,7 +536,7 @@ class ToolRecord(QFrame):
                     output += "\n\n"+"\n".join(str(item.get('url', '')) for item in data.get('sources', []) if isinstance(item, dict))
             except (ValueError, TypeError):
                 pass
-        if self.name in {"web_search", "web_fetch"} and output != "等待执行结果…":
+        if self.name in {"web_search", "web_fetch"} and looks_json:
             try:
                 data = json.loads(output)
                 if isinstance(data, dict) and isinstance(data.get("results"), list):
@@ -544,16 +563,23 @@ class ToolRecord(QFrame):
                     output = f"{data.get('title', '')}\n{data.get('url', '')}\n\n{data['content']}"
             except (ValueError, TypeError):
                 pass
-        if self.name == "run" and output != "等待执行结果…":
-            try:
-                shell = json.loads(output)
-                if isinstance(shell, dict) and "stdout" in shell:
-                    output = str(shell.get("stdout", ""))
-                    if shell.get("stderr"):
-                        output += "\n"+str(shell["stderr"])
-                    output += f"\n退出码：{shell.get('exit_code', '未知')}"
-            except (ValueError, TypeError):
-                pass
+        if self.name == "run" and looks_json:
+            cached_src = getattr(self, "_last_run_output_src", None)
+            if cached_src is not None and output == cached_src:
+                output = getattr(self, "_last_run_output_text", output)
+            else:
+                raw_output = output
+                try:
+                    shell = json.loads(output)
+                    if isinstance(shell, dict) and "stdout" in shell:
+                        output = str(shell.get("stdout", ""))
+                        if shell.get("stderr"):
+                            output += "\n"+str(shell["stderr"])
+                        output += f"\n退出码：{shell.get('exit_code', '未知')}"
+                except (ValueError, TypeError):
+                    pass
+                self._last_run_output_src = raw_output
+                self._last_run_output_text = output
         content = arguments+"\n\n"+output
         if len(content) > 30_000:
             content = content[:30_000]+"\n\n[输出较长，界面显示前 30000 字符]"
@@ -580,7 +606,19 @@ class ToolRecord(QFrame):
         if editor is not None:
             editor.setFixedHeight(height)
         # Internal text consumers keep the result; the UI uses readable cards.
-        self._card_output = self.output if self.output else output
+        card_output = self.output if self.output else output
+        self._card_output = card_output
+        sig = (
+            self.name,
+            getattr(self, "state", None),
+            getattr(self, "failed", False),
+            getattr(self, "quiet_failure", False),
+            getattr(self, "arguments", None),
+            card_output,
+        )
+        if sig != getattr(self, "_last_card_signature", None):
+            self._last_card_signature = sig
+            self._card_dirty = True
         self._sync_card()
 
     def _build_card(self, output):
@@ -626,6 +664,22 @@ class ToolRecord(QFrame):
         """Build on first opening or changed data; folding keeps the reading state."""
         if not self.toggle.isChecked() or (self._card is not None and not self._card_dirty):
             return
+        if self._card is not None and self.state in {"requested", "start", "waiting"}:
+            now = time.monotonic()
+            elapsed = now - self._last_card_sync_at
+            if elapsed < 0.35:
+                timer = self._card_sync_timer
+                if timer is None:
+                    timer = QTimer(self)
+                    timer.setSingleShot(True)
+                    timer.timeout.connect(self._sync_card)
+                    self._card_sync_timer = timer
+                if not timer.isActive():
+                    timer.start(max(1, int((0.35 - elapsed) * 1000)))
+                return
+        if self._card_sync_timer is not None and self._card_sync_timer.isActive():
+            self._card_sync_timer.stop()
+        self._last_card_sync_at = time.monotonic()
         card = self._build_card(self._card_output)
         if card is not None:
             from codepulse.desktop.chat.desktop_tool_style import apply_tool_detail_style
@@ -686,17 +740,15 @@ class ProcessSummary(ui.KeyboardFocusMixin, QPushButton):
 
 
 class ProcessHeader(QWidget):
-    """The persistent completion disclosure, above the collapsible turn."""
+    """The persistent completion disclosure, above the collapsible turn.
+
+    收尾行与正文之间只靠留白分隔，不再画横向分隔线：那根线把
+    「已完成，用时 Xs」和紧接的回答切成两块互不相干的东西。
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-
-    def paintEvent(self, event):
-        if self.property('completed') and self.property('show_divider') is not False:
-            with QPainter(self) as painter:
-                ui.draw_hairline(painter, 0, self.height() - 1, self.width(),
-                                 color=theme.token('line_strong'))
 
 
 _THOUGHT_MD_PREFIX_RE = re.compile(r'^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s+)+')
