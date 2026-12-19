@@ -301,12 +301,13 @@ def test_shared_top_chrome_updates_sidebar_toggle(window, chosen):
     window.side_toggle.click()
     QApplication.processEvents()
     window._layout_stage()
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
+    assert window.left_rail.isVisible()
     assert window.side_toggle.isVisible()
     window.side_toggle.click()
     QApplication.processEvents()
     window._layout_stage()
-    assert not window.navigation_sidebar.isHidden()
+    assert not window.navigation_sidebar.is_collapsed()
 
 
 def test_header_theme_action_round_trips_while_settings_are_open(window):

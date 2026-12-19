@@ -55,23 +55,23 @@ FLAT_PILL_HEIGHT = 28
 # 默认档 27 盒 → 24 圆面 vs 24 胶囊；18 号档 35 盒 → 31 圆面 vs 31 胶囊。
 SEND_ROUND_BUTTON = FLAT_PILL_HEIGHT + 3
 
-# composer 卡片那一圈 1px 细线。深色档对齐参考图走纯中性灰 #333333，四边一致且无偏蓝渐变；
+# composer 卡片那一圈 1px 细线。深色档统一对齐左侧面板边框 #20222a（冷黑曜石色系），四边一致；
 # 浅色档取轻盈清晰的中性冷灰，勾出细腻的浮层轮廓。
-COMPOSER_OUTLINE_DARK = QColor("#333333")
-COMPOSER_OUTLINE_DARK_BOTTOM = QColor("#333333")
+COMPOSER_OUTLINE_DARK = QColor("#20222a")
+COMPOSER_OUTLINE_DARK_BOTTOM = QColor("#20222a")
 COMPOSER_OUTLINE_LIGHT = QColor("#dcdce1")
 COMPOSER_OUTLINE_LIGHT_BOTTOM = QColor("#d0d0d6")
 
 
 def composer_outline() -> QColor:
     """composer 卡片描边主色：跟着当前档位走。"""
-    return COMPOSER_OUTLINE_DARK if theme.is_dark() else COMPOSER_OUTLINE_LIGHT
+    return theme.token_color("sidebar_border") if theme.is_dark() else COMPOSER_OUTLINE_LIGHT
 
 
 def composer_outline_brush(rect: QRectF) -> QColor | QLinearGradient:
-    """composer 1px 轮廓画刷：深色档保持四边均匀的纯中性灰，浅色档保留柔和微光。"""
+    """composer 1px 轮廓画刷：深色档对齐左侧面板边框色，浅色档保留柔和微光。"""
     if theme.is_dark():
-        return COMPOSER_OUTLINE_DARK
+        return theme.token_color("sidebar_border")
     grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
     grad.setColorAt(0.0, COMPOSER_OUTLINE_LIGHT)
     grad.setColorAt(0.5, QColor("#d6d6dc"))
@@ -212,7 +212,7 @@ class LiquidPanel(QFrame):
         fill_path = QPainterPath()
         fill_path.addRoundedRect(outer, r, r)
         drop_active = bool(self.property("attachmentDropActive"))
-        fill = theme.token_color("selected" if drop_active else "sheet")
+        fill = theme.token_color("selected" if drop_active else ("sidebar" if theme.is_dark() else "sheet"))
         painter.fillPath(fill_path, fill)
 
         ring = QPainterPath()

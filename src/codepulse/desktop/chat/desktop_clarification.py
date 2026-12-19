@@ -272,7 +272,7 @@ class _ClarificationSurface(QFrame):
                     painter,
                     self.rect(),
                     radius,
-                    fill='sheet',
+                    fill='sidebar' if theme.is_dark() else 'sheet',
                     border=composer_outline_brush(QRectF(self.rect())),
                 )
 

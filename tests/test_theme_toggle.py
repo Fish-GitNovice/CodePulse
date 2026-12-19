@@ -351,7 +351,7 @@ def test_target_snapshot_renders_sidebar_and_child_widgets_without_holes(window,
     composer_center = window.composer.mapTo(window, window.composer.rect().center())
     composer_pixel = target_image.pixelColor(round(composer_center.x() * dpr),
                                              round(composer_center.y() * dpr))
-    assert composer_pixel == theme.token_color('sheet')
+    assert composer_pixel == theme.token_color('sidebar' if theme.is_dark() else 'sheet')
     complete(window, app)
     settle(window)
     settled = window.grab().toImage()

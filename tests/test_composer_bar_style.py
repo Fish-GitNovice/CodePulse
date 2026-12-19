@@ -140,9 +140,11 @@ def test_composer_outline_stays_uniform_at_half_pixel_origin_and_casts_soft_shad
     )
     right_border = image.pixelColor(right_x, int((tl.y() + composer.height() * 0.55) * dpr))
 
-    # Top and right borders must share the same crisp #333333 neutral gray (no subpixel dimming or blue tint).
-    assert abs(top_border.red() - 51) <= 2 and abs(right_border.red() - 51) <= 2
-    assert abs(top_border.red() - top_border.blue()) <= 2
+    # Top and right borders must share the crisp sidebar_border (#20222a) cool obsidian line.
+    expected = theme.token_color('sidebar_border')
+    assert abs(top_border.red() - expected.red()) <= 2 and abs(right_border.red() - expected.red()) <= 2
+    assert abs(top_border.green() - expected.green()) <= 2 and abs(right_border.green() - expected.green()) <= 2
+    assert abs(top_border.blue() - expected.blue()) <= 2 and abs(right_border.blue() - expected.blue()) <= 2
     assert abs(top_border.red() - right_border.red()) <= 2
 
     # Right outer edge must have a gentle drop shadow darker than the #111113 canvas without darkening above top.
