@@ -29,7 +29,8 @@ class NavigationResizeHandle(QWidget):
         super().__init__(window)
         self.host_window = window
         self.sidebar = window.navigation_sidebar
-        self.expanded_width = self.sidebar.width()
+        collapsed = self.sidebar.is_collapsed() if hasattr(self.sidebar, "is_collapsed") else self.sidebar.isHidden()
+        self.expanded_width = self.DEFAULT_WIDTH if collapsed else self.sidebar.width()
         self._drag = None
         self.setObjectName('navigationResizeHandle')
         self.setProperty('preserveEditorSelection', True)
@@ -66,8 +67,8 @@ class NavigationResizeHandle(QWidget):
             return
         bar = getattr(host, 'window_bar', None)
         top = bar.geometry().bottom() + 1 if bar is not None and isValid(bar) else sidebar.y()
-        hidden = sidebar.isHidden()
-        edge = (self.CLOSED_INSET if hidden else
+        hidden = sidebar.is_collapsed() if hasattr(sidebar, "is_collapsed") else sidebar.isHidden()
+        edge = (self.CLOSED_INSET if (hidden and sidebar.isHidden()) else
                 sidebar.mapTo(host, QPoint(sidebar.width(), 0)).x() - 1)
         rect = (edge, top, self.HIT_WIDTH, max(0, host.height() - top - 8))
         key = (rect, hidden)
@@ -106,7 +107,7 @@ class NavigationResizeHandle(QWidget):
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return super().mousePressEvent(event)
-        closed = self.sidebar.isHidden()
+        closed = self.sidebar.is_collapsed() if hasattr(self.sidebar, "is_collapsed") else self.sidebar.isHidden()
         width = self.expanded_width if closed else self.sidebar.width()
         x = event.globalPosition().x()
         offset = (self.HIT_WIDTH / 2 - 1 if closed else
@@ -186,8 +187,15 @@ class NavigationResizeHandle(QWidget):
         event.accept()
 
     def _present(self, closed, width):
-        self.sidebar.setFixedWidth(width)
-        self.sidebar.setVisible(not closed)
+        if hasattr(self.sidebar, "set_collapsed"):
+            from codepulse.desktop.shell.desktop_activity_rail import RAIL_WIDTH
+
+            self.sidebar.set_collapsed(closed)
+            self.sidebar.setFixedWidth(RAIL_WIDTH if closed else width)
+            self.sidebar.setVisible(True)
+        else:
+            self.sidebar.setFixedWidth(width)
+            self.sidebar.setVisible(not closed)
         self.host_window.layout().activate()
         layout_stage = getattr(self.host_window, '_layout_stage', None)
         if callable(layout_stage):
@@ -203,12 +211,19 @@ class NavigationResizeHandle(QWidget):
         opening = not drag.closed
         self.expanded_width = drag.width
         self._end_drag()
-        self.sidebar.setFixedWidth(self.expanded_width)
         if drag.closed != drag.initial_closed:
             self.host_window._set_sidebar_visible(opening)
         else:
             # Failed gestures preserve both visibility and the saved preference.
-            self.sidebar.setVisible(opening)
+            if hasattr(self.sidebar, "set_collapsed"):
+                from codepulse.desktop.shell.desktop_activity_rail import RAIL_WIDTH
+
+                self.sidebar.set_collapsed(not opening)
+                self.sidebar.setFixedWidth(self.expanded_width if opening else RAIL_WIDTH)
+                self.sidebar.setVisible(True)
+            else:
+                self.sidebar.setFixedWidth(self.expanded_width)
+                self.sidebar.setVisible(opening)
             QTimer.singleShot(0, self.host_window, self.host_window._layout_stage)
         self.host_window.layout().activate()
         self.sync_geometry()

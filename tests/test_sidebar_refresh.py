@@ -1079,9 +1079,11 @@ def test_sidebar_scroll_stops_above_account_footer(client, qapp, appearance, hei
         assert viewport.mapTo(sidebar, QPoint(0, viewport.height())).y() == footer_top
         assert bar.mapTo(sidebar, QPoint(0, bar.height())).y() == footer_top
         assert footer.mapTo(sidebar, QPoint()).y() == footer_top
+        from codepulse.desktop.shell.desktop_aether import FOOTER_BOTTOM_PAD, FOOTER_TOP_PAD
         btn = client.sidebar_navigation.settings_destination
         btn_y = btn.mapTo(sidebar, QPoint()).y()
-        assert btn_y - footer_top == sidebar.height() - btn_y - btn.height()
+        assert btn_y - footer_top == FOOTER_TOP_PAD
+        assert sidebar.height() - btn_y - btn.height() == FOOTER_BOTTOM_PAD
 
 
 @pytest.mark.parametrize('appearance', ['light', 'dark'])

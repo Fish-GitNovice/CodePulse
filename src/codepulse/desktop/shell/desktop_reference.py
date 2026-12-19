@@ -38,7 +38,8 @@ class ReferenceChrome:
         inbox = getattr(w, '_inbox_active', False)
         runtime = getattr(w, '_runtime_active', False)
         plugin_config = settings and bool(getattr(w._settings_dialog, '_plugin_id', None))
-        side_hidden = w.navigation_sidebar.isHidden()
+        sidebar = w.navigation_sidebar
+        side_hidden = sidebar.is_collapsed() if hasattr(sidebar, "is_collapsed") else sidebar.isHidden()
         if w.side_toggle.isChecked() != side_hidden:
             w.side_toggle.setChecked(side_hidden)
         navigation = getattr(w, "sidebar_navigation", None)

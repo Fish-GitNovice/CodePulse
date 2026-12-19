@@ -25,6 +25,12 @@ class ProjectSwitchController:
     def __init__(self, app) -> None:
         self._app = app
 
+    def _is_sidebar_collapsed(self) -> bool:
+        sidebar = self._app.navigation_sidebar
+        if hasattr(sidebar, "is_collapsed"):
+            return bool(sidebar.is_collapsed())
+        return bool(sidebar.isHidden())
+
     def _restore_sidebar_state(self):
         """启动时按上次记录恢复左栏开合；没有记录就默认展开。
 
@@ -33,8 +39,19 @@ class ProjectSwitchController:
         最后一次操作对不上。
         """
         collapsed = self._app._settings.value("navigation/collapsed", False, type=bool)
-        self._app.navigation_sidebar.setVisible(not collapsed)
+        sidebar = self._app.navigation_sidebar
         resize = getattr(self._app, 'navigation_resize', None)
+        if hasattr(sidebar, "set_collapsed"):
+            from codepulse.desktop.shell.desktop_activity_rail import RAIL_WIDTH
+
+            sidebar.set_collapsed(collapsed)
+            if collapsed:
+                sidebar.setFixedWidth(RAIL_WIDTH)
+            elif resize is not None:
+                sidebar.setFixedWidth(resize.expanded_width)
+            sidebar.setVisible(True)
+        else:
+            sidebar.setVisible(not collapsed)
         if resize is not None:
             resize.sync_geometry()
         self._sync_sidebar_toggle()
@@ -51,7 +68,7 @@ class ProjectSwitchController:
         toggle = getattr(self._app, 'side_toggle', None)
         if toggle is not None:
             with QSignalBlocker(toggle):
-                toggle.setChecked(self._app.navigation_sidebar.isHidden())
+                toggle.setChecked(self._is_sidebar_collapsed())
         rail = getattr(self._app, 'left_rail', None)
         if rail is not None:
             rail.sync_state()
@@ -60,18 +77,32 @@ class ProjectSwitchController:
         resize = getattr(self._app, 'navigation_resize', None)
         if resize is not None:
             resize.cancel_drag()
-        self._set_sidebar_visible(self._app.navigation_sidebar.isHidden())
+        self._set_sidebar_visible(self._is_sidebar_collapsed())
 
     def _set_sidebar_visible(self, opening):
+        sidebar = self._app.navigation_sidebar
         resize = getattr(self._app, 'navigation_resize', None)
         if resize is not None:
             resize.cancel_drag()
-            self._app.navigation_sidebar.setFixedWidth(resize.expanded_width)
         crowded_width = resize.crowded_width if resize is not None else 1150
         if opening and self._app.width() < crowded_width and self._app.file_workspace.requested_open:
             self._app.file_workspace.set_open(False)
-        self._app.navigation_sidebar.setVisible(opening)
-        self._app._settings.setValue("navigation/collapsed", self._app.navigation_sidebar.isHidden())
+        if hasattr(sidebar, "set_collapsed"):
+            from codepulse.desktop.shell.desktop_activity_rail import RAIL_WIDTH
+            from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
+
+            sidebar.set_collapsed(not opening)
+            if opening:
+                target_w = resize.expanded_width if resize is not None else NavigationResizeHandle.DEFAULT_WIDTH
+                sidebar.setFixedWidth(target_w)
+            else:
+                sidebar.setFixedWidth(RAIL_WIDTH)
+            sidebar.setVisible(True)
+        else:
+            if resize is not None:
+                sidebar.setFixedWidth(resize.expanded_width)
+            sidebar.setVisible(opening)
+        self._app._settings.setValue("navigation/collapsed", self._is_sidebar_collapsed())
         self._sync_sidebar_toggle()
         if resize is not None:
             resize.sync_geometry()

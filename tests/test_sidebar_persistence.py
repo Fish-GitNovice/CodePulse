@@ -68,9 +68,10 @@ def test_first_launch_opens_the_navigation(profile, qapp, tmp_path):
     """没有历史记录时左栏默认展开——启动不该是一片空白的聊天区。"""
     window = boot(qapp, tmp_path)
     try:
-        assert not window.navigation_sidebar.isHidden()
+        assert not window.navigation_sidebar.is_collapsed()
         assert window.navigation_sidebar.isVisible()
-        # 按钮「按下」代表已收起，开机状态必须与真实可见性一致。
+        assert window.left_rail.isVisible()
+        # 按钮「按下」代表已收起，开机状态必须与真实折叠态一致。
         assert window.side_toggle.isChecked() is False
     finally:
         shutdown(window, qapp)
@@ -81,7 +82,9 @@ def test_launch_restores_the_last_state(profile, qapp, tmp_path, collapsed):
     seed(profile, collapsed)
     window = boot(qapp, tmp_path)
     try:
-        assert window.navigation_sidebar.isHidden() is collapsed
+        assert window.navigation_sidebar.is_collapsed() is collapsed
+        assert window.navigation_sidebar.isVisible()
+        assert window.left_rail.isVisible()
         assert window.side_toggle.isChecked() is collapsed
     finally:
         shutdown(window, qapp)
@@ -95,7 +98,9 @@ def test_toggle_writes_through_immediately_and_survives_relaunch(
     try:
         window.side_toggle.click()
         qapp.processEvents()
-        assert window.navigation_sidebar.isHidden() is True
+        assert window.navigation_sidebar.is_collapsed() is True
+        assert window.navigation_sidebar.isVisible()
+        assert window.left_rail.isVisible()
         assert window.side_toggle.isChecked() is True
         # 不等待事件循环空闲：切换本身就是写入点。
         assert saved(profile) is True
@@ -104,17 +109,17 @@ def test_toggle_writes_through_immediately_and_survives_relaunch(
 
     window = boot(qapp, tmp_path)
     try:
-        assert window.navigation_sidebar.isHidden() is True
+        assert window.navigation_sidebar.is_collapsed() is True
         window.side_toggle.click()
         qapp.processEvents()
-        assert window.navigation_sidebar.isHidden() is False
+        assert window.navigation_sidebar.is_collapsed() is False
         assert saved(profile) is False
     finally:
         shutdown(window, qapp)
 
     window = boot(qapp, tmp_path)
     try:
-        assert window.navigation_sidebar.isHidden() is False
+        assert window.navigation_sidebar.is_collapsed() is False
     finally:
         shutdown(window, qapp)
 
@@ -127,7 +132,7 @@ def test_resume_without_a_session_opens_but_never_closes_the_navigation(
     try:
         window.conversation_view._resume_from_command("")
         qapp.processEvents()
-        assert window.navigation_sidebar.isHidden() is False
+        assert window.navigation_sidebar.is_collapsed() is False
         assert saved(profile) is False
     finally:
         shutdown(window, qapp)
@@ -137,6 +142,6 @@ def test_resume_without_a_session_opens_but_never_closes_the_navigation(
     try:
         window.conversation_view._resume_from_command("")
         qapp.processEvents()
-        assert window.navigation_sidebar.isHidden() is False
+        assert window.navigation_sidebar.is_collapsed() is False
     finally:
         shutdown(window, qapp)

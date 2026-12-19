@@ -599,11 +599,11 @@ def test_settings_page_keeps_the_navigation_sidebar_visible(window):
     # 打开设置期间用户自己收起侧栏：关闭设置不该把它又强行弹回来。
     window._toggle_sidebar()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
     window._settings_dialog.reject()
     QApplication.processEvents()
     assert window._settings_dialog is None
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
     window._toggle_sidebar()          # 还原，别影响同一进程里的后续用例
     QApplication.processEvents()
 
@@ -718,8 +718,13 @@ def test_settings_button_sits_at_the_bottom_footer(window):
     assert settings_button.parentWidget().parentWidget() is footer
     assert account_chip.parentWidget() is settings_button.parentWidget()
     chip_row = settings_button.parentWidget()
+    from codepulse.desktop.shell.desktop_account import FOOTER_ACCOUNT_HEIGHT
+    from codepulse.desktop.shell.desktop_aether import FOOTER_BOTTOM_PAD, FOOTER_TOP_PAD
+
     chip_margins = chip_row.layout().contentsMargins()
-    assert chip_margins.top() == chip_margins.bottom()
+    assert chip_margins.top() == FOOTER_TOP_PAD
+    assert chip_margins.bottom() == FOOTER_BOTTOM_PAD
+    assert chip_margins.bottom() < chip_margins.top()
     assert chip_margins.left() == 8 and chip_margins.right() == 8
     assert account_chip.mapTo(sidebar, QPoint()).x() == 8
     assert settings_button.x() + settings_button.width() == chip_row.width() - 8
@@ -730,9 +735,10 @@ def test_settings_button_sits_at_the_bottom_footer(window):
     assert footer_margins.top() == 0 and footer_margins.bottom() == 0
     btn_top = settings_button.mapTo(sidebar, QPoint()).y()
     assert btn_top == footer.mapTo(sidebar, QPoint()).y() + chip_margins.top()
-    # 底部账号胶囊与齿轮按钮都与顶部「新任务」行高保持一致。
-    assert account_chip.height() == window.new_button.height()
-    assert settings_button.height() == window.new_button.height()
+    # 底部账号胶囊与齿轮按钮等高，并留出比常规行稍高的空间给头像。
+    assert account_chip.height() == FOOTER_ACCOUNT_HEIGHT
+    assert settings_button.height() == account_chip.height()
+    assert account_chip.height() > window.new_button.height()
 
 
 def test_sidebar_account_footer_floats_without_divider(window):

@@ -38,9 +38,10 @@ def test_titlebar_menu_background_drags_without_intercepting_controls(window, mo
     assert bar.file_menu.isVisible()
     move.assert_not_called()
     bar.file_menu.close()
-    was_hidden = window.navigation_sidebar.isHidden()
+    was_hidden = window.navigation_sidebar.is_collapsed()
     QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
-    assert window.navigation_sidebar.isHidden() != was_hidden
+    assert window.navigation_sidebar.is_collapsed() != was_hidden
+    assert window.left_rail.isVisible()
     move.assert_not_called()
     QTest.mouseClick(bar, Qt.MouseButton.LeftButton,
                      pos=QPoint(bar.menus.geometry().right()+20, bar.height()//2))
@@ -150,7 +151,8 @@ def test_settings_remains_reachable_with_sidebar_collapsed_and_preserves_draft(w
     window.input.setPlainText('保留当前草稿')
     QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
     settle(window)
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
+    assert window.left_rail.isVisible()
     next(action for action in window.window_bar.file_menu.actions() if action.text().startswith('设置')).trigger()
     settle(window)
     assert window._settings_dialog is not None
@@ -176,7 +178,8 @@ def test_narrow_sidebar_toggle_keeps_open_files(window):
     assert window.navigation_sidebar.isVisible()
     QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
     settle(window)
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
+    assert window.left_rail.isVisible()
     QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
     settle(window)
     assert window.navigation_sidebar.isVisible()
@@ -431,10 +434,12 @@ def test_main_card_has_rounded_inset_frame_and_original_colors(window, mode):
     assert px(joined, card.width() - 2, 1) == theme.token_color('canvas_shell')
     assert px(joined, card.width() - 24, 80) == theme.token_color('canvas')
 
-    # Sidebar collapsed: left also gains MAIN_PANEL_MARGIN bezel.
+    # Sidebar collapsed: far-left rail stays visible, so main card remains flush against it.
     window._toggle_sidebar()
     settle(window)
-    assert card.x() == MAIN_PANEL_MARGIN
+    assert window.navigation_sidebar.is_collapsed()
+    assert window.left_rail.isVisible()
+    assert card.x() == 0
 
 
 @pytest.mark.parametrize('expanded_state', ['maximized', 'fullscreen'])
@@ -470,11 +475,13 @@ def test_expanded_window_keeps_main_card_rounded_inset_frame(window, expanded_st
 
     window._toggle_sidebar()
     settle(window)
-    assert card.x() == MAIN_PANEL_MARGIN
+    assert window.navigation_sidebar.is_collapsed()
+    assert window.left_rail.isVisible()
+    assert card.x() == 0
     assert shell.width() - (card.x() + card.width()) == MAIN_PANEL_MARGIN
     assert shell.height() - (card.y() + card.height()) == MAIN_PANEL_MARGIN
     collapsed = card.grab().toImage()
-    assert collapsed.pixelColor(round(1 * ratio), round(1 * ratio)) == theme.token_color('canvas_shell')
+    assert collapsed.pixelColor(round(1 * ratio), round(1 * ratio)) == theme.token_color('sidebar')
     window.showNormal()
     settle(window)
 

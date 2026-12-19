@@ -13,7 +13,7 @@ from PySide6.QtGui import (
     QPen, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
+    QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
 )
 
@@ -34,6 +34,8 @@ SETTINGS_TOOLS = (ASSETS / "settings-tools.svg").read_text(encoding="utf-8").spl
 
 # 侧栏底部设置栏的上下留白（保持上下对称，紧凑收边不显得厚重）。
 FOOTER_PAD = 5
+FOOTER_TOP_PAD = 8
+FOOTER_BOTTOM_PAD = 4
 
 # Reference model mark: preserve the open center at small navigation sizes.
 SETTINGS_MODELS = (ASSETS / "settings-models.svg").read_text(encoding="utf-8").split("\n")[1]
@@ -203,8 +205,59 @@ class SettingsButton(KeyboardFocusMixin, QPushButton):
 class NavigationSidebar(QFrame):
     # 悬浮账号栏（`AccountFooter`）：不进侧栏布局，由 resizeEvent 钉在底缘。
     account_footer = None
+    content_column = None
+    footer_layout = None
+    account_chip = None
+    settings_button = None
+    _collapsed = False
     # 首次悬停时惰性查找并缓存（见 `_set_scrollbar_hover`）。
     _navigation_scroll = None
+
+    def is_collapsed(self) -> bool:
+        return bool(self._collapsed)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        collapsed = bool(collapsed)
+        if collapsed == self._collapsed and (
+            self.content_column is None or self.content_column.isHidden() == collapsed
+        ):
+            return
+        self._collapsed = collapsed
+        if self.content_column is not None:
+            self.content_column.setVisible(not collapsed)
+        if self.account_chip is not None and hasattr(self.account_chip, "set_compact"):
+            self.account_chip.set_compact(collapsed)
+        if self.settings_button is not None and hasattr(self.settings_button, "set_compact"):
+            self.settings_button.set_compact(collapsed)
+        chip_layout = self.footer_layout
+        if chip_layout is not None:
+            from codepulse.desktop.shell.desktop_activity_rail import CARD_LEFT, CARD_RIGHT
+
+            if collapsed:
+                chip_layout.setDirection(QBoxLayout.Direction.BottomToTop)
+                chip_layout.setContentsMargins(CARD_LEFT, FOOTER_PAD, CARD_RIGHT, FOOTER_BOTTOM_PAD)
+                chip_layout.setSpacing(6)
+                if self.account_chip is not None:
+                    chip_layout.setStretchFactor(self.account_chip, 0)
+                    chip_layout.setAlignment(self.account_chip, Qt.AlignmentFlag.AlignHCenter)
+                if self.settings_button is not None:
+                    chip_layout.setStretchFactor(self.settings_button, 0)
+                    chip_layout.setAlignment(self.settings_button, Qt.AlignmentFlag.AlignHCenter)
+            else:
+                chip_layout.setDirection(QBoxLayout.Direction.LeftToRight)
+                chip_layout.setContentsMargins(CARD_LEFT, FOOTER_TOP_PAD, 8, FOOTER_BOTTOM_PAD)
+                chip_layout.setSpacing(4)
+                if self.account_chip is not None:
+                    chip_layout.setStretchFactor(self.account_chip, 1)
+                    chip_layout.setAlignment(self.account_chip, Qt.AlignmentFlag(0))
+                if self.settings_button is not None:
+                    chip_layout.setStretchFactor(self.settings_button, 0)
+                    chip_layout.setAlignment(self.settings_button, Qt.AlignmentFlag.AlignVCenter)
+            chip_layout.invalidate()
+            chip_layout.activate()
+        self._place_account_footer()
+        self.updateGeometry()
+        self.update()
 
     def _set_scrollbar_hover(self, hovered):
         # 缓存滚动区引用：进/出侧栏各查一次，不必每次都递归 findChild。
@@ -227,8 +280,13 @@ class NavigationSidebar(QFrame):
         footer = self.account_footer
         if footer is None:
             return
+        footer_layout = footer.layout()
+        if footer_layout is not None:
+            footer_layout.invalidate()
+            footer_layout.activate()
         footer.adjustSize()
-        height = max(1, footer.sizeHint().height())
+        hint_h = footer_layout.sizeHint().height() if footer_layout is not None else 0
+        height = max(1, footer.sizeHint().height(), hint_h)
         footer.setGeometry(0, max(0, self.height() - height), self.width(), height)
         # 滚动区（视口与滚动条）止于账号栏上缘：列表和滚动把手都不再伸到
         # 底部栏的背后——参考界面里把手到栏顶就停了。
@@ -1624,6 +1682,7 @@ def build_navigation(n):
     content_layout.setContentsMargins(0, 0, 0, 0)
     content_layout.setSpacing(0)
     side.addWidget(content_column, 1)
+    w.navigation_sidebar.content_column = content_column
 
     header = QWidget()
     header_layout = QVBoxLayout(header)
@@ -1828,8 +1887,8 @@ def build_navigation(n):
     footer_layout.setContentsMargins(0, 0, 0, 0)
     footer_layout.setSpacing(0)
     chip_row = QWidget()
-    chip_layout = QHBoxLayout(chip_row)
-    chip_layout.setContentsMargins(8, FOOTER_PAD, 8, FOOTER_PAD)
+    chip_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, chip_row)
+    chip_layout.setContentsMargins(8, FOOTER_TOP_PAD, 8, FOOTER_BOTTOM_PAD)
     chip_layout.setSpacing(4)
     chip_layout.addWidget(account_chip, 1)
     chip_layout.addWidget(settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1837,6 +1896,9 @@ def build_navigation(n):
     footer.setParent(w.navigation_sidebar)
     footer.raise_()
     w.navigation_sidebar.account_footer = footer
+    w.navigation_sidebar.footer_layout = chip_layout
+    w.navigation_sidebar.account_chip = account_chip
+    w.navigation_sidebar.settings_button = settings_button
     w.navigation_sidebar._place_account_footer()
     n.scope = QTabBar(w)
     n.scope.addTab("全部会话")

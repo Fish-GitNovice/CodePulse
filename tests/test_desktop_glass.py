@@ -1928,10 +1928,11 @@ def test_topbar_breadcrumb_removed_and_sidebar_toggle_remains_usable(window):
 
     window.side_toggle.click()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isHidden()   # 开关仍然有效
+    assert window.navigation_sidebar.is_collapsed()   # 开关仍然有效
+    assert window.left_rail.isVisible()
     window.side_toggle.click()
     QApplication.processEvents()
-    assert not window.navigation_sidebar.isHidden()
+    assert not window.navigation_sidebar.is_collapsed()
 
 
 def test_topbar_covers_only_the_right_column(window):
@@ -2042,25 +2043,25 @@ def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
     assert window.navigation_sidebar.width() == 258
     window._toggle_sidebar()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
     window._toggle_sidebar()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isVisible()
+    assert not window.navigation_sidebar.is_collapsed()
     window.file_workspace.set_open(True)
     window.resize(1000, 800)
     QApplication.processEvents()
     window._layout_stage()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isVisible()
+    assert not window.navigation_sidebar.is_collapsed()
     assert window.navigation_sidebar.width() == 258
     window._toggle_sidebar()
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
     window.resize(1420, 900)
     QApplication.processEvents()
     window._layout_stage()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isHidden()
-    assert window.navigation_sidebar.width() == 258
+    assert window.navigation_sidebar.is_collapsed()
+    assert window.navigation_sidebar.width() == 50
 
 
 def test_reference_message_footer_stays_visible_without_pin(window):
@@ -2415,11 +2416,11 @@ def test_small_window_keeps_composer_visible_when_sidebar_is_toggled(window):
     QTest.qWait(40)
     window.side_toggle.click()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
     assert_composer_visible(window)
     window.side_toggle.click()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isVisible()
+    assert not window.navigation_sidebar.is_collapsed()
     assert_composer_visible(window)
 
 

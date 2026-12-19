@@ -699,7 +699,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             # 没有可恢复的 id：确保侧栏打开，让用户自己挑一条会话。
             # 这里必须"确保展开"而不是 `_toggle_sidebar()`：侧栏本来就开着时
             # 切换会把用户刚看到的面板收起来，还会把收起状态写进设置。
-            if w.navigation_sidebar.isHidden():
+            sidebar = w.navigation_sidebar
+            if sidebar.is_collapsed() if hasattr(sidebar, "is_collapsed") else sidebar.isHidden():
                 w._set_sidebar_visible(True)
             if w.sessions_box.count():
                 w._set_status("在左侧空间中选择要恢复的会话", timeout_ms=3600)

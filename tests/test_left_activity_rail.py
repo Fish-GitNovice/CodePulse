@@ -51,16 +51,43 @@ def test_left_rail_layout_and_full_width_footer(window):
     assert footer.isAncestorOf(window.sidebar_navigation.settings_destination)
     assert window.new_button.mapTo(sidebar, QPoint()).x() >= rail.width()
 
-    # Collapsing the sidebar collapses the entire left panel; toggling restores both columns.
-    window._toggle_sidebar()
-    settle(window)
-    assert sidebar.isHidden()
-    assert not rail.isVisible()
+    # Collapsing the sidebar hides only the conversation column and keeps the far-left rail.
+    # At the bottom, settings stacks directly above the compact avatar-only account button.
+    account_chip = window.sidebar_navigation.account_chip
+    settings_button = window.sidebar_navigation.settings_destination
+    assert not account_chip.is_compact()
+    assert not settings_button.is_compact()
+    assert account_chip.y() == settings_button.y()
 
     window._toggle_sidebar()
     settle(window)
     assert sidebar.isVisible()
+    assert sidebar.is_collapsed()
+    assert sidebar.width() == LeftActivityRail.WIDTH
+    assert not sidebar.content_column.isVisible()
     assert rail.isVisible()
+    assert footer.width() == rail.width()
+    assert account_chip.is_compact()
+    assert settings_button.is_compact()
+    gear_pos = _origin(settings_button, window)
+    avatar_pos = _origin(account_chip, window)
+    toggle_cx = _origin(window.side_toggle, window).x() + window.side_toggle.width() / 2.0
+    assert gear_pos.x() + settings_button.width() / 2.0 == toggle_cx
+    assert avatar_pos.x() + account_chip.width() / 2.0 == toggle_cx
+    assert gear_pos.y() + settings_button.height() < avatar_pos.y()
+    assert rail.geometry().bottom() + 1 == footer.y()
+
+    window._toggle_sidebar()
+    settle(window)
+    assert sidebar.isVisible()
+    assert not sidebar.is_collapsed()
+    assert sidebar.width() == NavigationResizeHandle.DEFAULT_WIDTH == 258
+    assert sidebar.content_column.isVisible()
+    assert rail.isVisible()
+    assert footer.width() == sidebar.width()
+    assert not account_chip.is_compact()
+    assert not settings_button.is_compact()
+    assert account_chip.y() == settings_button.y()
 
 
 def test_left_rail_destinations(window, monkeypatch):

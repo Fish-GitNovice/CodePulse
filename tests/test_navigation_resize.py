@@ -8,6 +8,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell.desktop_activity_rail import RAIL_WIDTH
 from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
 
 
@@ -87,10 +88,11 @@ def test_default_width_live_resize_maximum_and_layout_alignment(window, qapp):
     assert window.right_column.x() == side.x() + side.width()
     # Toolbar toggles retain the chosen width, and the default is session local.
     window._toggle_sidebar()
-    assert side.isHidden() and handle.isVisible()
-    assert handle.x() == handle.CLOSED_INSET
+    assert side.is_collapsed() and side.isVisible() and window.left_rail.isVisible() and handle.isVisible()
+    assert side.width() == RAIL_WIDTH
+    assert handle.x() == RAIL_WIDTH - 1
     window._toggle_sidebar()
-    assert not side.isHidden() and side.width() == 400
+    assert not side.is_collapsed() and side.width() == 400
 
 
 @pytest.mark.parametrize('width', [350, 400])
@@ -124,10 +126,10 @@ def test_closing_requires_shrinking_to_default_then_strictly_more_than_half(wind
     set_width(window, width)
     minimum = NavigationResizeHandle.DEFAULT_WIDTH
     drag(window, -(width - minimum + minimum / 2 + past_half))
-    assert window.navigation_sidebar.isHidden() == (past_half > 0)
+    assert window.navigation_sidebar.is_collapsed() == (past_half > 0)
     assert window._settings.value('navigation/collapsed', False, type=bool) == (past_half > 0)
     assert not window.navigation_resize.dragging
-    assert window.navigation_sidebar.width() == minimum
+    assert window.navigation_sidebar.width() == (RAIL_WIDTH if past_half > 0 else minimum)
     assert window.navigation_resize.expanded_width == minimum
 
 
@@ -137,9 +139,9 @@ def test_reopening_requires_more_than_half_and_restores_previous_width(window, w
     set_width(window, width)
     window._toggle_sidebar()
     drag(window, width // 2 + past_half)
-    assert window.navigation_sidebar.isHidden() == (past_half <= 0)
+    assert window.navigation_sidebar.is_collapsed() == (past_half <= 0)
     assert window.navigation_resize.expanded_width == width
-    assert window.navigation_sidebar.width() == width
+    assert window.navigation_sidebar.width() == (RAIL_WIDTH if past_half <= 0 else width)
     assert window._settings.value('navigation/collapsed', False, type=bool) == (past_half <= 0)
 
 
@@ -154,8 +156,8 @@ def test_reversing_before_release_preserves_visibility(window, closed):
     assert window._settings.value('navigation/collapsed', False, type=bool) == closed
     window._layout_stage()
     pointer(window, origin, 20 if closed else -20, release=True)
-    assert window.navigation_sidebar.isHidden() == closed
-    assert window.navigation_sidebar.width() == 258
+    assert window.navigation_sidebar.is_collapsed() == closed
+    assert window.navigation_sidebar.width() == (RAIL_WIDTH if closed else 258)
 
 
 @pytest.mark.parametrize('closed', [False, True])
@@ -172,8 +174,8 @@ def test_escape_and_lost_mouse_grab_restore_the_start_state(window, closed):
         else:
             QApplication.sendEvent(window.navigation_resize, QEvent(QEvent.Type.UngrabMouse))
         assert not window.navigation_resize.dragging
-        assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == 350
+        assert window.navigation_sidebar.is_collapsed() == closed
+        assert window.navigation_sidebar.width() == (RAIL_WIDTH if closed else 350)
 
 
 def test_explicit_pull_open_makes_room_and_manual_collapse_stays_closed(window, qapp):
@@ -182,18 +184,18 @@ def test_explicit_pull_open_makes_room_and_manual_collapse_stays_closed(window, 
     window.resize(1000, 800)
     window.file_workspace.set_open(True)
     qapp.processEvents()
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
     drag(window, 210)
     qapp.processEvents()
     window._layout_stage()
-    assert not window.navigation_sidebar.isHidden()
+    assert not window.navigation_sidebar.is_collapsed()
     assert window.file_workspace.isHidden()
     assert window.navigation_sidebar.width() == 400
     drag(window, -272)
     window.resize(1600, 900)
     qapp.processEvents()
     window._layout_stage()
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
 
 
 def test_resizing_navigation_does_not_grow_a_small_window(window, qapp):
@@ -219,8 +221,8 @@ def test_window_changes_do_not_toggle_or_resize_navigation(window, qapp, width, 
         QTest.qWait(30)
         qapp.processEvents()
         window._layout_stage()
-        assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == width
+        assert window.navigation_sidebar.is_collapsed() == closed
+        assert window.navigation_sidebar.width() == (RAIL_WIDTH if closed else width)
         assert window.navigation_resize.expanded_width == width
         assert window._settings.value('navigation/collapsed', False, type=bool) == before
 
@@ -231,8 +233,8 @@ def test_failed_close_does_not_change_the_next_close_or_reopen_threshold(window)
     for delta, closed in ((-128, False), (-129, False), (-130, True),
                           (128, True), (129, True), (130, False)):
         drag(window, delta)
-        assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == 258
+        assert window.navigation_sidebar.is_collapsed() == closed
+        assert window.navigation_sidebar.width() == (RAIL_WIDTH if closed else 258)
         assert window.navigation_resize.expanded_width == 258
 
 
@@ -243,13 +245,13 @@ def test_close_pull_begins_at_default_width_for_any_starting_width(window, width
     limit = width - 258
     for delta, closed in ((-limit - 129, False), (-limit - 129.25, True)):
         pointer(window, origin, delta)
-        assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == 258
+        assert window.navigation_sidebar.is_collapsed() == closed
+        assert window.navigation_sidebar.width() == (RAIL_WIDTH if closed else 258)
     pointer(window, origin, -limit - 129.25, release=True)
     for amount, closed in ((129, True), (129.25, False)):
         drag(window, amount)
-        assert window.navigation_sidebar.isHidden() == closed
-        assert window.navigation_sidebar.width() == 258
+        assert window.navigation_sidebar.is_collapsed() == closed
+        assert window.navigation_sidebar.width() == (RAIL_WIDTH if closed else 258)
         assert window.navigation_resize.expanded_width == 258
 
 
@@ -267,15 +269,15 @@ def test_held_pointer_keeps_panel_still_until_half_then_snaps(window, width, clo
     pointer(window, origin, delta)
     # The switch belongs to the mouse move, not a timer or the release event.
     expected_closed = (not closed) if past_half > 0 else closed
-    assert window.navigation_sidebar.isHidden() == expected_closed
-    expected_width = width if closed else minimum
+    assert window.navigation_sidebar.is_collapsed() == expected_closed
+    expected_width = RAIL_WIDTH if expected_closed else (width if closed else minimum)
     assert window.navigation_sidebar.width() == expected_width
     QTest.qWait(25)
-    assert window.navigation_sidebar.isHidden() == expected_closed
+    assert window.navigation_sidebar.is_collapsed() == expected_closed
     assert window.navigation_sidebar.width() == expected_width
     assert window.navigation_resize.dragging
     pointer(window, origin, delta, release=True)
-    assert window.navigation_sidebar.isHidden() == expected_closed
+    assert window.navigation_sidebar.is_collapsed() == expected_closed
     assert window.navigation_sidebar.width() == expected_width
 
 
@@ -287,22 +289,22 @@ def test_held_drag_uses_a_fresh_half_width_threshold_when_reversing(window, clos
     origin = press(window)
     direction = 1 if closed else -1
     pointer(window, origin, direction * 130)
-    assert window.navigation_sidebar.isHidden() == (not closed)
+    assert window.navigation_sidebar.is_collapsed() == (not closed)
     # Continue well beyond the boundary, like the right workspace's snap.
     farthest = 200 if closed else 500
     pointer(window, origin, direction * farthest)
-    assert window.navigation_sidebar.isHidden() == (not closed)
+    assert window.navigation_sidebar.is_collapsed() == (not closed)
     # Reverse relative to the farthest held pointer, rather than retracing
     # the whole trip or flipping back at the original snap point.
     pointer(window, origin, direction * (farthest - 128.75))
-    assert window.navigation_sidebar.isHidden() == (not closed)
+    assert window.navigation_sidebar.is_collapsed() == (not closed)
     pointer(window, origin, direction * (farthest - 129))
-    assert window.navigation_sidebar.isHidden() == (not closed)
+    assert window.navigation_sidebar.is_collapsed() == (not closed)
     pointer(window, origin, direction * (farthest - 129.25))
-    assert window.navigation_sidebar.isHidden() == closed
+    assert window.navigation_sidebar.is_collapsed() == closed
     pointer(window, origin, direction * (farthest - 129.25), release=True)
-    assert window.navigation_sidebar.isHidden() == closed
-    assert window.navigation_sidebar.width() == 258
+    assert window.navigation_sidebar.is_collapsed() == closed
+    assert window.navigation_sidebar.width() == (RAIL_WIDTH if closed else 258)
 
 
 def test_reopened_panel_waits_for_pointer_to_rejoin_its_edge_before_resizing(window):
@@ -310,16 +312,16 @@ def test_reopened_panel_waits_for_pointer_to_rejoin_its_edge_before_resizing(win
     window._toggle_sidebar()
     origin = press(window)
     pointer(window, origin, 130)
-    assert not window.navigation_sidebar.isHidden()
+    assert not window.navigation_sidebar.is_collapsed()
     assert window.navigation_sidebar.width() == 258
     pointer(window, origin, 180)
     assert window.navigation_sidebar.width() == 258
-    pointer(window, origin, 220)
+    pointer(window, origin, 200)
     assert window.navigation_sidebar.width() == 258
-    # Once the pointer has caught up to the expanded edge, widening resumes.
-    pointer(window, origin, 290)
+    # Once the pointer has caught up to the expanded edge (from RAIL_WIDTH - 1 = 49), widening resumes.
+    pointer(window, origin, 240)
     assert window.navigation_sidebar.width() > 258
-    pointer(window, origin, 290, release=True)
+    pointer(window, origin, 240, release=True)
 
 
 def test_reopened_wide_panel_resizes_normally_after_pointer_rejoins(window):
@@ -327,20 +329,20 @@ def test_reopened_wide_panel_resizes_normally_after_pointer_rejoins(window):
     window._toggle_sidebar()
     origin = press(window)
     pointer(window, origin, 201)
-    assert window.navigation_sidebar.isVisible()
+    assert not window.navigation_sidebar.is_collapsed()
     # Before catching up, reversing does not close a wider-than-default panel.
     pointer(window, origin, 0)
-    assert window.navigation_sidebar.isVisible()
+    assert not window.navigation_sidebar.is_collapsed()
     assert window.navigation_sidebar.width() == 400
     edge = window.navigation_sidebar.mapToGlobal(QPoint(400, 0)).x()
     rejoin = edge + NavigationResizeHandle.HIT_WIDTH / 2 - 1 - origin.x()
     for delta, width in ((rejoin, 400), (rejoin - 40, 360), (rejoin - 142, 258),
                          (rejoin - 271, 258)):
         pointer(window, origin, delta)
-        assert window.navigation_sidebar.isVisible()
+        assert not window.navigation_sidebar.is_collapsed()
         assert window.navigation_sidebar.width() == width
     pointer(window, origin, rejoin - 271.25, release=True)
-    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.is_collapsed()
     assert window.navigation_resize.expanded_width == 258
 
 
@@ -352,5 +354,5 @@ def test_toolbar_toggle_during_preview_uses_the_original_state(window, closed):
     QTest.qWait(25)
     window._toggle_sidebar()
     assert not window.navigation_resize.dragging
-    assert window.navigation_sidebar.isHidden() == (not closed)
-    assert window.navigation_sidebar.width() == 258
+    assert window.navigation_sidebar.is_collapsed() == (not closed)
+    assert window.navigation_sidebar.width() == (RAIL_WIDTH if not closed else 258)
