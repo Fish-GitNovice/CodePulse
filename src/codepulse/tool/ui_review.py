@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import time
 
-from ..config import ConfigError, _config_project_root, load, resolve_config_path
+from ..config import ConfigError, _config_project_root, load, load_effective, resolve_config_path
 from ..llm import Message, Request, StreamEnd, System, TextDelta, new_provider
 from ..llm.errors import LLMError, NetworkError, RateLimitError
 from ..llm.output import OutputContract, OutputFormatError
@@ -45,10 +45,13 @@ class ReviewUI(BaseTool):
         self.trust_path = None
 
     def _select(self, requested: str) -> Any:
-        path = self.config_path or resolve_config_path(self.cwd, user_config=self.user_config)
-        if path is None:
-            raise ConfigError('尚未配置视觉审查模型。请在设置 → 模型中添加支持图片输入的模型。')
-        config = load(path, project_root=_config_project_root(Path(path), self.user_config), trust_path=self.trust_path)
+        if self.config_path:
+            path = Path(self.config_path)
+            config = load(path, project_root=_config_project_root(path, self.user_config), trust_path=self.trust_path)
+        else:
+            if resolve_config_path(self.cwd, user_config=self.user_config) is None:
+                raise ConfigError('尚未配置视觉审查模型。请在设置 → 模型中添加支持图片输入的模型。')
+            config = load_effective(self.cwd, user_config=self.user_config, trust_path=self.trust_path)
         all_vision = [cfg for cfg in config.providers if cfg.supports('vision')]
         candidates = all_vision
         if requested:

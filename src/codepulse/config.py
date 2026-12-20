@@ -8,6 +8,8 @@ key 会按原样写回本机 config.yaml（该文件默认不入库），推荐�
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import os
@@ -714,11 +716,20 @@ def merge_provider_configs(
 
     User-level entries remain visible in every workspace so personal keys never
     vanish when opening a repository with its own ``.codepulse/config.yaml``.
-    A project entry with the same non-empty ``name`` overrides the user entry,
-    mirroring how MCP server layering works.
+    A project entry overrides any user entry sharing the same ``name`` or
+    connection group (``connection_id or name``), matching how the settings UI
+    groups multi-model connections so one connection never splits across layers.
     """
     project_names = {p.name for p in project_providers if p.name}
-    merged = [p for p in user_providers if p.name not in project_names]
+    project_groups = {
+        (p.connection_id or p.name)
+        for p in project_providers
+        if (p.connection_id or p.name)
+    }
+    merged = [
+        p for p in user_providers
+        if p.name not in project_names and (p.connection_id or p.name) not in project_groups
+    ]
     merged.extend(project_providers)
     return merged
 
@@ -809,7 +820,9 @@ def _load_optional_layer(
         if data is None or (isinstance(data, dict) and not data.get("providers")):
             return None
     cfg = _config_from_mapping(data)
-    untrusted_indices = _untrusted_provider_indices(dropped) if project_root is not None else frozenset()
+    untrusted_indices: set[int] | frozenset[int] = (
+        _untrusted_provider_indices(dropped) if project_root is not None else frozenset()
+    )
     return _tag_config_origin(cfg, origin, untrusted_indices=untrusted_indices)
 
 
@@ -965,6 +978,46 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
     return data
 
 
+@contextmanager
+def provider_write_guard(versions: dict[Path, str | None]) -> Iterator[None]:
+    """Check all affected files before the first write, in a consistent lock order."""
+    from .mutations import file_lock
+
+    with ExitStack() as stack:
+        for path in sorted(versions, key=lambda p: os.path.normcase(str(p.resolve()))):
+            stack.enter_context(file_lock(path))
+            if config_version(path) != versions[path]:
+                raise ConfigChangedError("模型配置已被其他窗口或程序修改，请重新打开设置后再保存。")
+        yield
+
+
+def _retain_hidden_providers(
+    existing: list[dict[str, Any]], visible: list[ProviderConfig], edited: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Only rows originally shown in the editor can be removed by that editor."""
+    visible_names = {cfg.name for cfg in visible}
+    result = list(edited)
+
+    def name_of(row: dict[str, Any]) -> str:
+        name = str(row.get("name") or "")
+        if name.strip():
+            return name
+        preset = resolve_provider(str(row.get("use") or ""))
+        return preset.key if preset else ""
+
+    new_names = {name_of(row) for row in edited}
+    for index, original in enumerate(existing):
+        if not isinstance(original, dict):
+            raise ConfigError(f"providers[{index}] 应该是键值对")
+        name = name_of(original)
+        if name in visible_names:
+            continue
+        if name in new_names:
+            raise ConfigError(f"模型名称 {name} 已被隐藏的配置占用，请换一个名称。")
+        result.insert(index, original)
+    return result
+
+
 def save_providers(
     root: str | Path,
     providers: list[ProviderConfig],
@@ -977,6 +1030,8 @@ def save_providers(
     trust_path: str | Path | None = None,
     trusted_sections: tuple[str, ...] = ("providers",),
     allow_empty: bool = False,
+    original_providers: list[ProviderConfig] | None = None,
+    inherited_image_names: tuple[str, ...] = (),
 ) -> Path:
     """把 provider 列表写回生效的 config.yaml，返回写入的路径。
 
@@ -986,6 +1041,9 @@ def save_providers(
 
     ``config_path`` pins a catalogue borrowed by the desktop's default workspace;
     edits must go back to the file displayed in settings, not the launch folder.
+
+    When editing a merged catalogue, pass the original visible rows for this
+    file so project overrides cannot delete hidden user entries.
 
     ``allow_empty=True`` allows clearing the ``providers`` key from a secondary
     layer (e.g. removing the last project-level override when user-level
@@ -1010,6 +1068,8 @@ def save_providers(
             trust_path=trust_path,
             trusted_sections=trusted_sections,
             allow_empty=allow_empty,
+            original_providers=original_providers,
+            inherited_image_names=inherited_image_names,
         )
 
 
@@ -1024,6 +1084,8 @@ def _save_providers_locked(
     trust_path: str | Path | None = None,
     trusted_sections: tuple[str, ...] = ("providers",),
     allow_empty: bool = False,
+    original_providers: list[ProviderConfig] | None = None,
+    inherited_image_names: tuple[str, ...] = (),
 ) -> Path:
     if expected_version is not _UNSET_VERSION and config_version(path) != expected_version:
         raise ConfigChangedError("模型配置已被其他窗口或程序修改，请重新打开设置后再保存。")
@@ -1064,7 +1126,13 @@ def _save_providers_locked(
                     row.setdefault('headers', {})[key] = value
             rows.append(row)
         data["providers"] = rows
-    if image_provider is _UNSET_VERSION:
+    if original_providers is not None:
+        retained = _retain_hidden_providers(
+            before.get("providers") or [], original_providers, data.get("providers") or [],
+        )
+        if retained:
+            data["providers"] = retained
+    if image_provider is _UNSET_VERSION and original_providers is None:
         # Migrate the old role flag into a default-model reference, rather than
         # retaining a role that hides the model from one of the two callers.
         legacy_image = next((cfg.name for cfg in providers if cfg.purpose == "image"), None)
@@ -1074,7 +1142,8 @@ def _save_providers_locked(
     if image_provider is _UNSET_VERSION:
         pass
     else:
-        if image_provider is not None and image_provider not in {cfg.name for cfg in providers}:
+        if (image_provider is not None and image_provider not in inherited_image_names
+                and image_provider not in {cfg.name for cfg in providers}):
             raise ConfigError("所选图片生成模型不存在，请重新选择。")
         # A reference replaces legacy connection fields only after an explicit
         # models edit. Keep rendering defaults, never retain a second API key.

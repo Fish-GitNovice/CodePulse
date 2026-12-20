@@ -196,6 +196,38 @@ def borrow_connection(settings, path, fallbacks, *, trust_path=None):
     return False
 
 
+def _read_trusted_layer(path, *, project_root=None, trust_path=None, dropped=None):
+    from codepulse.config import _config_project_root
+
+    target = Path(path)
+    if not target.is_file():
+        return {}
+    data = read_mapping(target)
+    root = project_root if project_root is not None else _config_project_root(target, None)
+    return apply_config_trust(data, path=target, project_root=root, trust_path=trust_path, dropped=dropped)
+
+
+def _merge_provider_rows(lower_rows, higher_rows):
+    higher_names = {
+        str(item.get("name") or item.get("use") or "")
+        for item in higher_rows
+        if isinstance(item, dict) and (item.get("name") or item.get("use"))
+    }
+    higher_groups = {
+        str(item.get("connection_id") or item.get("name") or item.get("use") or "")
+        for item in higher_rows
+        if isinstance(item, dict) and (item.get("connection_id") or item.get("name") or item.get("use"))
+    }
+    merged = [
+        item for item in lower_rows
+        if isinstance(item, dict)
+        and str(item.get("name") or item.get("use") or "") not in higher_names
+        and str(item.get("connection_id") or item.get("name") or item.get("use") or "") not in higher_groups
+    ]
+    merged.extend(item for item in higher_rows if isinstance(item, dict))
+    return merged
+
+
 def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=()):
     dropped = []
     data = read_mapping(path)
@@ -204,6 +236,30 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
     raw = data.get("image_generation", {})
     if not isinstance(raw, dict):
         raise ConfigError("image_generation 需要为键值映射。")
+    raw = dict(raw)
+    rows = data.get("providers", [])
+    models = [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
+    for other in fallbacks:
+        if _same_file(other, path):
+            continue
+        try:
+            other_data = _read_trusted_layer(other, trust_path=trust_path)
+        except ConfigError:
+            continue
+        other_rows = other_data.get("providers", [])
+        if isinstance(other_rows, list) and other_rows:
+            models = _merge_provider_rows(other_rows, models)
+        other_raw = other_data.get("image_generation")
+        if isinstance(other_raw, dict):
+            # Inherit missing image_generation fields from lower-priority layers
+            # (e.g. project config sets size while user config provides backend/provider/comfyui).
+            for key, value in other_raw.items():
+                if key not in raw:
+                    raw[key] = value
+                elif key == "comfyui" and isinstance(raw.get("comfyui"), dict) and isinstance(value, dict):
+                    merged_comfy = dict(value)
+                    merged_comfy.update(raw["comfyui"])
+                    raw["comfyui"] = merged_comfy
     comfyui = raw.get("comfyui")
     if isinstance(comfyui, dict) and comfyui.get("workflow") and not comfyui.get("base_url"):
         borrow_connection(comfyui, path, fallbacks, trust_path=trust_path)
@@ -213,8 +269,6 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
             from .comfyui_image import missing_address_error
             raise missing_address_error(path, dropped, purpose="图片生成",
                                         section="image_generation.comfyui")
-    rows = data.get("providers", [])
-    models = [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
     # Legacy standalone connections remain usable until explicitly edited.
     # Otherwise every model is eligible without a separate capability switch.
     if raw.get("backend", "openai") != "comfyui" and ("provider" in raw or (models and not raw.get("model"))):

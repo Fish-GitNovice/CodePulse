@@ -1476,6 +1476,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             with hold_typography(models.parentWidget(), fonts=False):
                 candidate = ModelsPage(layout=models, card=section, setting_row=option,
                                        providers=list(w.providers), project=w.project,
+                                       user_config=getattr(w, "user_config_path", None),
                                        notify=models_saved, image_path=image_path, video_path=video_path,
                                        config_path=config_path, read_config=snapshot,
                                        scope=w.model_scope,

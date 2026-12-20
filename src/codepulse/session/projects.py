@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from ..config import Config, load, user_config_path
 from ..conversation import Conversation
-from ..model_scope import catalogue_path, same_path
+from ..model_scope import same_path
 
 
 # 项目路径的解析结果缓存。侧栏每刷一次会为**每一行**问一次项目名与置顶键，

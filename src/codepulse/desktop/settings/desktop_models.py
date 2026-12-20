@@ -16,7 +16,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
-from codepulse.config import ConfigError, ProviderConfig, config_version, provider_mapping
+from codepulse.config import ConfigError, ProviderConfig, config_version, provider_mapping, user_config_path
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
 from codepulse.llm.probe import probe_provider
 from codepulse.provider_catalog import infer_provider_key, model_display_name, resolve_provider
@@ -130,6 +130,7 @@ class ModelsPage:
         providers: list[ProviderConfig],
         config_path: Path,
         project: Path,
+        user_config: Path | None = None,
         notify: Callable[[], None] | None = None,
         image_path: Path | None = None,
         video_path: Path | None = None,
@@ -147,6 +148,8 @@ class ModelsPage:
         self._draft = [_as_provider_config(item) for item in providers]
         self._config_path = config_path
         self._source_version = config_version(config_path)
+        self._user_file = user_config_path(user_config)
+        self._user_version = config_version(self._user_file)
         self._project = project
         # 模型清单范围（见 model_scope）：决定图片/视频配置跟着工作区还是跟着全局。
         self._scope = scope
@@ -199,6 +202,10 @@ class ModelsPage:
                     if path == self._config_path:
                         if name in local_names:
                             continue
+                    elif path == self._user_file and name in local_names:
+                        # Already present in the merged catalogue. Importing it again
+                        # would create a second, renamed copy on the next save.
+                        continue
                     elif row.get("purpose") != "image" and (selected is None or name != selected):
                         continue
                     rows.append(row)
@@ -636,8 +643,9 @@ class ModelsPage:
 
     def _save_video_backend(self, values):
         from codepulse.media.comfyui_video import save_video_config
-        previous_version = config_version(self._config_path)
-        if self._video_path == self._config_path and previous_version != self._source_version:
+        previous_version = config_version(self._video_path)
+        if ((self._video_path == self._config_path and previous_version != self._source_version)
+                or (self._video_path == self._user_file and previous_version != self._user_version)):
             self.video_settings.status.setText("配置已被其他窗口修改，请重新打开设置后保存视频工作流。")
             return False
         try:
@@ -647,8 +655,10 @@ class ModelsPage:
             return False
         self.video_defaults = deepcopy(values["comfyui"])
         self._video_original = deepcopy(self.video_defaults)
-        if self._video_path == self._config_path and previous_version == self._source_version:
+        if self._video_path == self._config_path:
             self._source_version = config_version(self._config_path)
+        if self._video_path == self._user_file:
+            self._user_version = config_version(self._user_file)
         self._sync_shared_address()
         self._notify()
         return True
@@ -661,6 +671,9 @@ class ModelsPage:
 
     def _edit(self, index: int) -> None:
         provider = self._draft[index]
+        if getattr(provider, "origin", "") == "magpie":
+            self._status_hint("Magpie 托管模型不可修改")
+            return
         group = provider.connection_id or provider.name
         indices = [i for i, cfg in enumerate(self._draft) if (cfg.connection_id or cfg.name) == group]
         self._open_editor(indices)
@@ -737,12 +750,13 @@ class ModelsPage:
 
     def _credential_for(self, entries):
         """编辑已落盘连接时，尽量拿回 ``${环境变量}`` 原文而不是展开值。"""
-        if not entries or not self._config_path.exists():
+        if not entries:
             return None
+        path = self._user_file if entries[0].origin == "user" else self._config_path
         import os
         from codepulse.media.image_generation import read_mapping
         try:
-            data = read_mapping(self._config_path)
+            data = read_mapping(path)
             for raw in data.get('providers', []):
                 if (raw.get('name') or raw.get('use')) == entries[0].name:
                     value = raw.get('api_key', '')
@@ -773,6 +787,13 @@ class ModelsPage:
             self._editor._status.setText("尚未保存 · 图片模型配置无法读取：" + self._image_error)
             return False
         previous = list(self._draft)
+        if indices:
+            existing_origin = getattr(previous[indices[0]], "origin", "")
+            if existing_origin == "magpie":
+                self._editor._status.setText("Magpie 托管模型不可在此修改。")
+                return False
+            if existing_origin in {"user", "project"}:
+                entries = [replace(entry, origin=existing_origin) for entry in entries]
         generation = self._generation
         original_selection = selected = (
             self.active_combo.currentData(),
@@ -812,6 +833,9 @@ class ModelsPage:
             self._probe_status.setText("尚未保存 · 图片模型配置无法读取：" + self._image_error)
             return
         provider = self._draft[index]
+        if getattr(provider, "origin", "") == "magpie":
+            self._status_hint("Magpie 托管模型不可删除")
+            return
         group = provider.connection_id or provider.name
         indices = [i for i, cfg in enumerate(self._draft) if (cfg.connection_id or cfg.name) == group]
         if len(indices) == len(self._draft):
@@ -876,10 +900,13 @@ class ModelsPage:
             sections.append("image_generation")
         return tuple(sections)
 
-    def mark_saved(self) -> None:
+    def mark_saved(self, versions: dict[Path, str | None] | None = None) -> None:
         """成功落盘后，草稿成为新的比较基线。"""
         self._original = [_as_provider_config(item) for item in self._draft]
-        self._source_version = config_version(self._config_path)
+        if versions is None:
+            versions = {self._config_path: config_version(self._config_path)}
+        self._source_version = versions.get(self._config_path, self._source_version)
+        self._user_version = versions.get(self._user_file, self._user_version)
         self._original_image_provider = self._image_provider
         self._original_image_defaults = deepcopy(self.image_defaults)
         self._config_warnings_source = ()
@@ -894,13 +921,18 @@ class ModelsPage:
         self._close_editor()
         self._config_path = path
         self._source_version = config_version(path)
+        self._user_version = config_version(self._user_file)
         self._draft = [_as_provider_config(item) for item in providers]
-        self._image_path = path
+        from codepulse.media.image_generation import MappingSnapshot, image_config_path
+        self._read_config = MappingSnapshot()
+        self._image_path = image_config_path(
+            self._project, user_config=self._user_file, fallback=path,
+            read_config=self._read_config, scope=self._scope,
+        )
         self._image_error = None
         self._renamed_images = {}
         self._draft.extend(self._image_entries())
-        from codepulse.media.image_generation import read_mapping
-        raw = read_mapping(path).get("image_generation", {})
+        raw = self._read_config(self._image_path).get("image_generation", {})
         self._image_provider = raw.get("provider") if isinstance(raw, dict) else None
         self._image_provider = self._renamed_images.get(self._image_provider, self._image_provider)
         self.image_defaults = {key: value for key, value in raw.items()

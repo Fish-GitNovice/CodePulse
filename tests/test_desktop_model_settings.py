@@ -168,8 +168,11 @@ def test_adding_a_provider_appends_to_the_file(qapp, window):
     assert res["ok"] is True, res
     QApplication.processEvents()
 
-    written = yaml.safe_load(project_config_path(window.project).read_text(encoding="utf-8"))
-    assert len(written["providers"]) == 2
+    user_written = yaml.safe_load(window.user_config_path.read_text(encoding="utf-8"))
+    proj_written = yaml.safe_load(project_config_path(window.project).read_text(encoding="utf-8"))
+    assert [p["model"] for p in user_written["providers"]] == ["moonshot-v1-8k"]
+    assert [p["model"] for p in proj_written["providers"]] == ["deepseek-chat"]
+    assert len(window.providers) == 2
     assert any(p.model == "moonshot-v1-8k" for p in window.providers)
     dialog.done(QDialog.DialogCode.Rejected)
 
@@ -213,10 +216,11 @@ def test_active_model_selection_is_persisted(qapp, window):
         "models": [{"id": "moonshot-v1-8k"}],
     })))
     assert res["ok"] is True, res
-    window.provider_menu.setCurrentIndex(1)
+    moonshot_idx = next(i for i, p in enumerate(window.providers) if p.model == "moonshot-v1-8k")
+    window.provider_menu.setCurrentIndex(moonshot_idx)
     QApplication.processEvents()
 
-    assert window.provider_index == 1
+    assert window.provider_index == moonshot_idx
     assert window.providers[window.provider_index].model == "moonshot-v1-8k"
     dialog.done(QDialog.DialogCode.Rejected)
 

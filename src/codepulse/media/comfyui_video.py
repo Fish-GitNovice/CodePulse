@@ -334,6 +334,8 @@ def video_config_path(root, *, user_config=None, fallback=None, read_config=None
 
 
 def load_video_config(path, *, project_root=None, trust_path=None, fallbacks=()):
+    from .image_generation import _read_trusted_layer, _same_file
+
     dropped = []
     data = read_mapping(path)
     data = apply_config_trust(data, path=path, project_root=project_root,
@@ -342,6 +344,21 @@ def load_video_config(path, *, project_root=None, trust_path=None, fallbacks=())
     if not isinstance(raw, dict):
         raise ConfigError("video_generation 需要为键值映射。")
     settings = deepcopy(raw)
+    if not settings.get("workflow"):
+        for other in fallbacks:
+            if _same_file(other, path):
+                continue
+            try:
+                other_data = _read_trusted_layer(other, trust_path=trust_path)
+            except ConfigError:
+                continue
+            other_raw = other_data.get("video_generation")
+            if isinstance(other_raw, dict):
+                for key, value in other_raw.items():
+                    if key not in settings or settings[key] in ("", None):
+                        settings[key] = deepcopy(value)
+                if settings.get("workflow"):
+                    break
     if not settings.get("base_url"):
         # 同一份文件里的生图连接（视频默认复用它）。
         image = data.get("image_generation", {})

@@ -55,8 +55,11 @@ def test_text_edit_waits_for_the_save_button(qapp, window):
 
 
 def test_add_remove_and_readd_persist_without_duplicates(qapp, window):
+    from codepulse.config import load_effective
+
     dialog, bridge = _open_bridge(window)
     path = project_config_path(window.project)
+    user_path = window.user_config_path
 
     res = json.loads(bridge.saveProviderFull(json.dumps({
         "index": -1,
@@ -69,7 +72,9 @@ def test_add_remove_and_readd_persist_without_duplicates(qapp, window):
         "models": [{"id": "added-model"}, {"id": "second"}, {"id": "third"}],
     })))
     assert res["ok"] is True, res
-    assert [cfg.model for cfg in load(path).providers] == ["deepseek-chat", "added-model", "second", "third"]
+    merged = load_effective(window.project, user_config=user_path, trust_path=window.config_trust_path)
+    assert [cfg.model for cfg in merged.providers] == ["added-model", "second", "third", "deepseek-chat"]
+    assert [cfg.model for cfg in load(path).providers] == ["deepseek-chat"]
 
     groups = bridge._build_provider_groups()
     idx = next(i for i, g in enumerate(groups) if g["name"] == "CustomGW")
@@ -84,11 +89,12 @@ def test_add_remove_and_readd_persist_without_duplicates(qapp, window):
         "models": [{"id": "third"}],
     })))
     assert res2["ok"] is True, res2
-    assert [cfg.model for cfg in window.providers] == ["deepseek-chat", "third"]
+    assert [cfg.model for cfg in window.providers] == ["third", "deepseek-chat"]
 
     res_del = json.loads(bridge.deleteProvider(idx))
     assert res_del["ok"] is True
-    assert [cfg.model for cfg in load(path).providers] == ["deepseek-chat"]
+    merged_after_del = load_effective(window.project, user_config=user_path, trust_path=window.config_trust_path)
+    assert [cfg.model for cfg in merged_after_del.providers] == ["deepseek-chat"]
 
     res_readd = json.loads(bridge.saveProviderFull(json.dumps({
         "index": -1,
@@ -101,8 +107,9 @@ def test_add_remove_and_readd_persist_without_duplicates(qapp, window):
         "models": [{"id": "added-model"}],
     })))
     assert res_readd["ok"] is True, res_readd
-    assert [cfg.model for cfg in window.providers] == ["deepseek-chat", "added-model"]
-    assert len({cfg.name for cfg in load(path).providers}) == 2
+    assert [cfg.model for cfg in window.providers] == ["added-model", "deepseek-chat"]
+    merged_after_readd = load_effective(window.project, user_config=user_path, trust_path=window.config_trust_path)
+    assert len({cfg.name for cfg in merged_after_readd.providers}) == 2
     assert window.provider_menu.count() == 2
     dialog.reject()
 

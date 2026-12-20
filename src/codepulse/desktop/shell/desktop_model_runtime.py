@@ -183,11 +183,25 @@ class ModelRuntimeController:
         if not host.providers:
             return
         index = min(max(host.provider_index, 0), len(host.providers) - 1)
+        active = host.providers[index]
+        # 空闲态切换到不同模型时，旧回合遗留的 live_provider（含旧 _max_output_tokens）
+        # 不能继续主导新模型的压缩阈值计算。
+        live = getattr(host, "live_provider", None)
+        if not getattr(host, "busy", False) and live is not None:
+            live_model = str(getattr(live, "model", "") or "")
+            live_name = str(getattr(live, "name", "") or "")
+            active_model = str(getattr(active, "model", "") or "")
+            active_name = str(getattr(active, "name", "") or "")
+            if (live_model and active_model and live_model != active_model) or (
+                live_name and active_name and live_name != active_name
+            ):
+                host.live_provider = None
         executor = getattr(host, "skill_executor", None)
         if executor is not None:
-            executor.config = self.effective_provider_config(host.providers[index])
+            executor.config = self.effective_provider_config(active)
         self.sync_reasoning_picker(close_popup=close_popup)
         host.context_window = host._provider_window(index)
+        host.context_window_source = desktop_panels.resolve_window_info(active).source
         if not refresh_ring:
             return
         ring = host.context_ring
@@ -210,19 +224,85 @@ class ModelRuntimeController:
             path = self.model_config_path()
             if path != page.config_path():
                 raise ConfigChangedError("模型配置来源已改变，请重新打开设置后再保存。")
+            from codepulse.config import config_version, project_config_path, provider_mapping, provider_write_guard
             from codepulse.desktop import desktop_glass
 
-            path = desktop_glass.save_providers(
-                host.project, providers, user_config=host.user_config_path,
-                expected_version=page.source_version(), config_path=path,
-                image_provider=page.image_provider(), image_defaults=page.image_defaults,
-                trust_path=host.config_trust_path, trusted_sections=page.trusted_sections(),
+            non_magpie = [p for p in providers if getattr(p, "origin", "") != "magpie"]
+            orig_non_magpie = [
+                p for p in getattr(page, "_original", ()) if getattr(p, "origin", "") != "magpie"
+            ]
+            user_file = user_config_path(host.user_config_path)
+            proj_file = project_config_path(host.project)
+            single_layer_mode = bool(
+                self.source_override
+                or host.model_scope == model_scope.GLOBAL
+                or model_scope.same_path(proj_file, user_file)
             )
-            loaded = self.load_model_config_file(path)
-            host.config = (
-                replace(host.config, providers=loaded.providers, image_providers=loaded.image_providers)
-                if self.source_override else loaded
+            image_changed = (
+                page.image_defaults != page._original_image_defaults
+                or page._image_provider != page._original_image_provider
             )
+            if single_layer_mode:
+                layers = [(path, orig_non_magpie, non_magpie)]
+            else:
+                default_origin = (
+                    "project"
+                    if proj_file.is_file() and not user_file.is_file() and model_scope.same_path(path, proj_file)
+                    else "user"
+                )
+
+                def _bucket(items):
+                    by_origin = {"user": [], "project": []}
+                    for item in items:
+                        origin = getattr(item, "origin", "")
+                        if origin not in {"user", "project"}:
+                            origin = default_origin
+                        by_origin[origin].append(item)
+                    return by_origin
+
+                new_by_origin = _bucket(non_magpie)
+                old_by_origin = _bucket(orig_non_magpie)
+                layers = [
+                    (user_file, old_by_origin["user"], new_by_origin["user"]),
+                    (proj_file, old_by_origin["project"], new_by_origin["project"]),
+                ]
+
+            writes = {}
+            versions = {}
+            for layer_path, old, new in layers:
+                primary = model_scope.same_path(layer_path, path)
+                save_image = primary and image_changed
+                if not save_image and [provider_mapping(p) for p in old] == [provider_mapping(p) for p in new]:
+                    continue
+                versions[layer_path] = page.source_version() if primary else page._user_version
+                options = {}
+                # An implicit first model is only a display default. Do not
+                # write it (or an explicit null) while editing chat providers.
+                if save_image:
+                    options["image_provider"] = page._image_provider
+                    options["image_defaults"] = page.image_defaults
+                    if not single_layer_mode and model_scope.same_path(layer_path, proj_file):
+                        options["inherited_image_names"] = tuple(p.name for p in new_by_origin["user"])
+                writes[layer_path] = (old, new, options)
+
+            with provider_write_guard(versions):
+                for layer_path, (old, new, options) in writes.items():
+                    path = desktop_glass.save_providers(
+                        host.project, new, user_config=host.user_config_path,
+                        expected_version=versions[layer_path], config_path=layer_path,
+                        trust_path=host.config_trust_path, trusted_sections=page.trusted_sections(),
+                        allow_empty=not new and bool(providers), original_providers=old,
+                        **options,
+                    )
+                    versions[layer_path] = config_version(layer_path)
+            if single_layer_mode:
+                loaded = self.load_model_config_file(path)
+                host.config = (
+                    replace(host.config, providers=loaded.providers, image_providers=loaded.image_providers)
+                    if self.source_override else loaded
+                )
+            else:
+                host.config = self.load_merged_config()
         except ConfigChangedError as exc:
             latest = self.model_config_path()
             try:
@@ -230,7 +310,7 @@ class ModelRuntimeController:
                     host.providers[min(max(host.provider_index, 0), len(host.providers) - 1)]
                     if host.providers else None
                 )
-                loaded = self.load_model_config_file(latest)
+                loaded = self.load_model_config_file(latest) if self.source_override else self.load_merged_config()
                 host.config = (
                     replace(host.config, providers=loaded.providers, image_providers=loaded.image_providers)
                     if self.source_override else loaded
@@ -264,7 +344,7 @@ class ModelRuntimeController:
             if host.providers:
                 host.provider_menu.setCurrentIndex(host.provider_index)
         self.sync_provider_runtime()
-        page.mark_saved()
+        page.mark_saved(versions)
         if host._model_config_watch is not None:
             host._model_config_watch.reset()
         return path
@@ -297,6 +377,8 @@ class ModelRuntimeController:
         if origin == "magpie":
             return magpie_overlay_path()
         if origin == "project":
+            if self.source_override is not None:
+                return Path(self.source_override)
             return project_config_path(host.project)
         if origin == "user":
             return user_config_path(host.user_config_path)
@@ -412,8 +494,25 @@ class ModelRuntimeController:
                     raise
 
         if user_cfg is None and proj_cfg is None:
-            base = Config(providers=[], image_providers=[])
-            return config_mod._apply_magpie_overlay(base)
+            # 两层文件都不在磁盘上：仍然把「本该生效的那一份」交给加载器。真实加载器
+            # 照常报「配置文件不存在」并落到空清单；替换进来的加载器（内嵌宿主、测试
+            # 替身）不依赖磁盘文件，绕过它就等于把整份模型清单丢掉。
+            target = model_scope.catalogue_path(
+                host.project, host.model_scope, user_config=host.user_config_path,
+            ) or model_scope.save_path(
+                host.project, host.model_scope, user_config=host.user_config_path,
+            )
+            try:
+                return self.load_model_config_file(target)
+            except ConfigError as exc:
+                if not self._is_empty_or_missing_config(target, exc):
+                    raise
+                base = Config(providers=[], image_providers=[])
+                return config_mod._apply_magpie_overlay(base)
+        if not all(isinstance(cfg, Config) for cfg in (user_cfg, proj_cfg) if cfg is not None):
+            # 加载器给出的是自带的目录对象而不是 ``Config``：去重与叠加归它自己管，
+            # 原样透传（有项目层时沿用它，等价于旧的单文件口径）。
+            return proj_cfg if proj_cfg is not None else user_cfg
         return merge_configs(user_cfg, proj_cfg, include_magpie=True)
 
     def model_config_path(self):
@@ -462,7 +561,8 @@ class ModelRuntimeController:
         builder = host._settings_builder
         page = getattr(builder, "_models_page", None)
         if page is not None and page._editor is None and not page.providers_changed():
-            if page.config_path() != path or page.source_version() != config_version(path):
+            if (page.config_path() != path or page.source_version() != config_version(path)
+                    or page._user_version != config_version(user_config_path(host.user_config_path))):
                 page.replace_from_disk(host.providers, host.provider_index, path)
         web_bridge = getattr(builder, "_web_bridge", None)
         if web_bridge is not None:
@@ -504,7 +604,6 @@ class ModelRuntimeController:
         return False
 
     def load_project_context(self, config=None) -> None:
-        from codepulse.config import Config
         from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
 
         host = self.host
@@ -536,6 +635,10 @@ class ModelRuntimeController:
             active = host.providers[host.provider_index]
             host.preferences.reasoning_levels = {model_key(active): host.preferences.reasoning_level}
         host.context_window = host._provider_window()
+        host.context_window_source = (
+            desktop_panels.resolve_window_info(host.providers[host.provider_index]).source
+            if host.providers else "default"
+        )
         host.enabled_tools = set(host.preferences.enabled_tools)
         host.max_iterations = MAX_ITERATIONS
         host.show_usage = host.preferences.show_usage
@@ -579,6 +682,7 @@ class ModelRuntimeController:
             from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
 
             host.context_window = DEFAULT_CONTEXT_WINDOW
+            host.context_window_source = "default"
             selector = getattr(host, "reasoning_menu", None)
             if selector is not None:
                 with QSignalBlocker(selector):
