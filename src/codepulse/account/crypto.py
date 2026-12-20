@@ -35,6 +35,8 @@ SEALED_MARK = "$sealed"
 # ``~/.codepulse/account`` never collide with the v2 DPAPI entropy and format.
 KEYBLOB_NAME = "keyblob.v2"
 PROTECTOR_NAME = "protector.v2.bin"
+LEGACY_KEYBLOB_NAME = "keyblob"
+LEGACY_PROTECTOR_NAME = "protector.bin"
 PROTECTOR_PURPOSE = "codepulse-account-protector-v2"
 
 
@@ -120,7 +122,8 @@ else:
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(tmp), flags, 0o600)
     try:
         os.write(fd, data)
     finally:
@@ -164,6 +167,54 @@ class AccountKeyring:
         _atomic_write_bytes(path, _dpapi_protect(key))
         return key
 
+    def _write_keyblob(self, protector: bytes, data_key: bytes, key_id: str) -> None:
+        nonce = secrets.token_bytes(NONCE_BYTES)
+        aad = _make_aad("wrap", KEYBLOB_NAME, "data_key")
+        ct = AESGCM(protector).encrypt(nonce, data_key, aad)
+        payload = {
+            "suite": SUITE,
+            "key_id": key_id,
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "wrapped_key": base64.b64encode(ct).decode("ascii"),
+        }
+        _atomic_write_bytes(self.keyblob_path, json.dumps(payload, indent=2).encode("utf-8"))
+
+    def _try_migrate_legacy_keyblob(self) -> tuple[bytes, str] | None:
+        """Migrate pre-rename ``keyblob`` + ``protector.bin`` to v2 filenames without rotating the data key.
+
+        Incompatible older v1 files (e.g. ``slots`` format or different DPAPI entropy)
+        return ``None`` untouched so callers cleanly fall back to creating fresh v2 keys
+        or raising ``KeyMismatchError``.
+        """
+        legacy_blob = self.directory / LEGACY_KEYBLOB_NAME
+        legacy_protector_path = self.directory / LEGACY_PROTECTOR_NAME
+        if not legacy_blob.is_file() or not legacy_protector_path.is_file():
+            return None
+        try:
+            blob = json.loads(legacy_blob.read_text(encoding="utf-8"))
+            if not isinstance(blob, dict) or "wrapped_key" not in blob:
+                return None
+            protector = _dpapi_unprotect(legacy_protector_path.read_bytes())
+            if len(protector) != KEY_BYTES:
+                return None
+            nonce = base64.b64decode(blob["nonce"])
+            ct = base64.b64decode(blob["wrapped_key"])
+            expected_id = str(blob["key_id"])
+            aad = _make_aad("wrap", LEGACY_KEYBLOB_NAME, "data_key")
+            data_key = AESGCM(protector).decrypt(nonce, ct, aad)
+        except (KeyError, ValueError, TypeError, OSError, InvalidTag, KeyMismatchError):
+            return None
+        if len(data_key) != KEY_BYTES or derive_key_id(data_key) != expected_id:
+            return None
+        # Persist v2 files using the same data_key so existing sealed tokens stay valid,
+        # leaving legacy files intact on disk.
+        try:
+            v2_protector = self._load_or_create_protector(create=True)
+            self._write_keyblob(v2_protector, data_key, expected_id)
+        except OSError:
+            pass
+        return data_key, expected_id
+
     def _load_or_create_data_key(self, *, create: bool) -> tuple[bytes, str]:
         with self._lock:
             if self._data_key is not None and self._key_id is not None:
@@ -187,22 +238,18 @@ class AccountKeyring:
                 self._key_id = expected_id
                 return data_key, expected_id
 
+            migrated = self._try_migrate_legacy_keyblob()
+            if migrated is not None:
+                self._data_key, self._key_id = migrated
+                return migrated
+
             if not create:
                 raise KeyMismatchError("Account keyblob is missing")
 
             protector = self._load_or_create_protector(create=True)
             data_key = secrets.token_bytes(KEY_BYTES)
             key_id = derive_key_id(data_key)
-            nonce = secrets.token_bytes(NONCE_BYTES)
-            aad = _make_aad("wrap", KEYBLOB_NAME, "data_key")
-            ct = AESGCM(protector).encrypt(nonce, data_key, aad)
-            payload = {
-                "suite": SUITE,
-                "key_id": key_id,
-                "nonce": base64.b64encode(nonce).decode("ascii"),
-                "wrapped_key": base64.b64encode(ct).decode("ascii"),
-            }
-            _atomic_write_bytes(blob_path, json.dumps(payload, indent=2).encode("utf-8"))
+            self._write_keyblob(protector, data_key, key_id)
             self._data_key = data_key
             self._key_id = key_id
             return data_key, key_id

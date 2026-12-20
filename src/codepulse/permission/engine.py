@@ -516,6 +516,7 @@ class PermissionEngine:
                     return PermissionDecision("deny", "stat 必须为 max 或 min", "invalid_arguments")
                 continue
             if ((tool == "read" and key in {"force", "count_rows", "outline"})
+                    or (tool == "write" and key == "overwrite")
                     or (tool == "find" and key == "repo_map")
                     or (tool == "search" and key in {"symbols", "references"})
                     or (tool == "run" and key == "run_in_background")):

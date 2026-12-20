@@ -9,6 +9,18 @@ from codepulse.permission.blacklist import dangerous_command_reason
 from codepulse.permission.sandbox import PathSandbox
 
 
+@pytest.mark.parametrize('mode', ['default', 'plan', 'acceptEdits'])
+def test_write_overwrite_preserves_permission_decision(tmp_path, mode):
+    engine = PermissionEngine(tmp_path, user_dir=tmp_path/'home', mode=mode)
+    args = {'path': 'output.md', 'content': 'draft'}
+    baseline = engine.check('write', args)
+    assert baseline.code != 'invalid_arguments'
+    for flag in (True, False):
+        assert engine.check('write', dict(args, overwrite=flag)) == baseline
+    for invalid in (1, 'true', None):
+        assert engine.check('write', dict(args, overwrite=invalid)).code == 'invalid_arguments'
+
+
 @pytest.mark.parametrize('args', [{'path': 'data.csv', 'count_rows': True},
                                  {'path': 'data.csv', 'force': True},
                                  {'path': 'data.csv', 'stat': 'max', 'column': 'value'},

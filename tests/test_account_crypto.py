@@ -72,3 +72,52 @@ def test_keyring_ignores_legacy_v1_keyblob_and_protector(tmp_path):
     assert (tmp_path / "keyblob.v2").is_file()
     # Legacy files are left untouched.
     assert (tmp_path / "protector.bin").read_bytes() == b"legacy-dpapi-blob"
+
+
+def test_keyring_migrates_pre_rename_keyblob_preserving_existing_tokens(tmp_path):
+    """Upgrading from pre-rename ``keyblob`` + ``protector.bin`` keeps existing tokens readable."""
+    import base64
+    import secrets
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from codepulse.account import crypto
+
+    protector = secrets.token_bytes(crypto.KEY_BYTES)
+    data_key = secrets.token_bytes(crypto.KEY_BYTES)
+    key_id = crypto.derive_key_id(data_key)
+    nonce = secrets.token_bytes(crypto.NONCE_BYTES)
+    aad = crypto._make_aad("wrap", crypto.LEGACY_KEYBLOB_NAME, "data_key")
+    wrapped = AESGCM(protector).encrypt(nonce, data_key, aad)
+
+    (tmp_path / crypto.LEGACY_PROTECTOR_NAME).write_bytes(crypto._dpapi_protect(protector))
+    (tmp_path / crypto.LEGACY_KEYBLOB_NAME).write_text(
+        json.dumps({
+            "suite": crypto.SUITE,
+            "key_id": key_id,
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "wrapped_key": base64.b64encode(wrapped).decode("ascii"),
+        }),
+        encoding="utf-8",
+    )
+
+    # Seal a token directly with the old data_key (as an older build would have written to session.json).
+    tok_nonce = secrets.token_bytes(crypto.NONCE_BYTES)
+    tok_aad = crypto._make_aad("session", "session.json", "tokens.access_token")
+    sealed = {
+        SEALED_MARK: crypto.SUITE,
+        "key_id": key_id,
+        "nonce": base64.b64encode(tok_nonce).decode("ascii"),
+        "ct": base64.b64encode(AESGCM(data_key).encrypt(tok_nonce, b"pre-upgrade-token", tok_aad)).decode("ascii"),
+    }
+
+    ring = AccountKeyring(tmp_path)
+    assert ring.unseal_text(
+        sealed, purpose="session", resource="session.json", field_path="tokens.access_token"
+    ) == "pre-upgrade-token"
+    assert (tmp_path / crypto.PROTECTOR_NAME).is_file()
+    assert (tmp_path / crypto.KEYBLOB_NAME).is_file()
+
+    # Subsequent fresh instance loads directly from v2 files with the same key_id.
+    ring2 = AccountKeyring(tmp_path)
+    assert ring2.unseal_text(
+        sealed, purpose="session", resource="session.json", field_path="tokens.access_token"
+    ) == "pre-upgrade-token"
