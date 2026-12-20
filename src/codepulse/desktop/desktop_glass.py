@@ -1154,6 +1154,16 @@ class SilverDesktopApp(
                              timeout_ms=3200)
             return
         self._sync_provider_runtime()
+        ring = getattr(self, "context_ring", None)
+        pressure = getattr(ring, "pressure", None) if ring is not None else None
+        if pressure is not None and pressure.is_overflow and ring.used > 0:
+            active_name = model_display_name(self.providers[index])
+            used_txt = desktop_panels._format_compact_tokens(ring.used)
+            win_txt = desktop_panels._format_compact_tokens(ring.window_tokens)
+            self._set_status(
+                f"当前上下文约 {used_txt} 已超出 {active_name} 窗口（{win_txt}），下轮将先自动压缩，也可点用量胶囊手动压缩",
+                timeout_ms=5200,
+            )
 
     def _remember_session_model(self):
         """把当前模型记到当前会话上：下次打开这个会话还用它。

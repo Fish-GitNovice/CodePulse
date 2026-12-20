@@ -36,6 +36,7 @@ from rich.text import Text
 from rich.theme import Theme
 
 from ..capability import CAPABILITY_MODES, CAPABILITY_TITLES
+from ..compact.budget import evaluate_context_pressure
 from ..permission.settings import MODE_SHORT_LABELS, PERMISSION_MODES
 from ..tool import Result
 from ..toolnames import canonical_tool_name
@@ -390,22 +391,31 @@ def streaming_view(reply: str | ConsoleRenderable, elapsed_seconds: int, frame: 
 
 
 def context_meter(tokens: int, window: int, threshold: int = 0) -> Text | None:
-    """上下文窗口占用：``ctx 44% (132.1K/300.0K)``。
+    """上下文窗口占用：``ctx 44% (132.1K/300.0K)``，超窗时显式报 ``ctx 已超窗 (...)``。
 
-    对应桌面端模型名左侧的上下文圆环——终端没有圆环，就用同一份口径的百分比 +
-    已用/窗口数值做可视化。接近自动压缩阈值（80%）转琥珀色、达到阈值转红，和
-    桌面端圆环的变色规则一致，让"快满了"在两端同样一眼可辨。
+    对应桌面端模型名左侧的上下文圆环——终端没有圆环，就用同一份口径的状态 +
+    已用/窗口数值做可视化。接近自动压缩阈值（80%）转琥珀色、达到阈值或超窗转红，
+    绝不把跨模型超窗显示成反直觉的 ``112%``。
     """
     if window <= 0:
         return None
-    ratio = max(0.0, tokens / window)
-    if threshold and tokens >= threshold:
+    pressure = evaluate_context_pressure(tokens, window, threshold)
+    if pressure.is_overflow:
+        return Text(
+            f"ctx 已超窗 ({compact_count(pressure.used)}/{compact_count(pressure.window_tokens)},"
+            f" +{compact_count(pressure.overflow_tokens)})",
+            style=RED,
+        )
+    if threshold and pressure.used >= threshold:
         style = RED
-    elif threshold and tokens >= threshold * 0.8:
+    elif threshold and pressure.used >= threshold * 0.8:
         style = AMBER
     else:
         style = DIM
-    return Text(f"ctx {ratio * 100:.0f}% ({compact_count(tokens)}/{compact_count(window)})", style=style)
+    return Text(
+        f"ctx {pressure.clamped_ratio * 100:.0f}% ({compact_count(pressure.used)}/{compact_count(pressure.window_tokens)})",
+        style=style,
+    )
 
 
 _STATUS_SEP = "  |  "

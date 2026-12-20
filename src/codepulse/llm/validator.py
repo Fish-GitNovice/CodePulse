@@ -16,7 +16,20 @@
     resolve_context_window(500_000, 任意模型)            → 500_000（显式配置永远优先）
 """
 
+from dataclasses import dataclass
 import re
+from typing import Literal
+
+ContextWindowSource = Literal["explicit", "known", "default"]
+
+
+@dataclass(frozen=True)
+class ContextWindowInfo:
+    """Resolved context window together with where the number came from."""
+
+    tokens: int
+    source: ContextWindowSource
+
 
 # (匹配器, 窗口)。匹配器要么是子串，要么是带边界的正则——`1m` / `512k` 必须走后者。
 _MODEL_CONTEXT_WINDOWS: list[tuple[str | re.Pattern[str], int]] = [
@@ -40,6 +53,22 @@ DEFAULT_CONTEXT_WINDOW = 512_000
 _DEFAULT_CONTEXT_WINDOW = DEFAULT_CONTEXT_WINDOW
 
 
+def resolve_context_window_info(
+    explicit: int | None,
+    model: str,
+    protocol: str | None = None,
+) -> ContextWindowInfo:
+    """解析模型上下文窗口并标明来源：显式配置（explicit）> 内置规则（known）> 默认兜底（default）。"""
+    del protocol  # 保留参数兼容所有调用方，当前未知模型统一回退 512K。
+    if explicit:
+        return ContextWindowInfo(int(explicit), "explicit")
+    lowered = model.strip().lower()
+    for pattern, window in _MODEL_CONTEXT_WINDOWS:
+        if _matches(pattern, lowered):
+            return ContextWindowInfo(window, "known")
+    return ContextWindowInfo(_DEFAULT_CONTEXT_WINDOW, "default")
+
+
 def resolve_context_window(explicit: int | None, model: str, protocol: str | None = None) -> int:
     """解析模型上下文窗口：显式配置永远优先，第一条命中即生效。
 
@@ -49,13 +78,7 @@ def resolve_context_window(explicit: int | None, model: str, protocol: str | Non
     这类 id 会被误判成 1M 窗口。`protocol` 目前不影响结果（未知模型统一回退
     512K），保留给未来按协议区分的映射。
     """
-    if explicit:
-        return explicit
-    lowered = model.strip().lower()
-    for pattern, window in _MODEL_CONTEXT_WINDOWS:
-        if _matches(pattern, lowered):
-            return window
-    return _DEFAULT_CONTEXT_WINDOW
+    return resolve_context_window_info(explicit, model, protocol).tokens
 
 
 def _matches(pattern: str | re.Pattern[str], lowered: str) -> bool:
