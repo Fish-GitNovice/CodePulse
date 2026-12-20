@@ -14,7 +14,6 @@ from codepulse.desktop.settings.desktop_plugins import open_plugin_configuration
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.hook.loader import load_with_pending as load_hooks
 from codepulse.plugins import (
-    BUILTIN_MARKETPLACE_ENTRIES,
     PluginInstallError,
     PluginStore,
     inspect_archive_bytes,
@@ -187,15 +186,97 @@ def test_marketplace_parsing_and_starter_bundle_install(monkeypatch, tmp_path):
     assert entries[0].id == "remote-helper"
     assert entries[0].registry_name == "社区测试源"
 
+    from codepulse.plugins import installer as inst_mod
+
+    bundle_bytes = _make_zip(_full_bundle_files("remote-helper/"))
+    monkeypatch.setattr(inst_mod, "download_bytes", lambda _url, **_kw: bundle_bytes)
     store = PluginStore()
-    starter = next(e for e in BUILTIN_MARKETPLACE_ENTRIES if e.id == "code-review-kit")
-    installed = install_marketplace_entry(starter, store, enable=True)
-    assert installed.inspection.skill_names == ("pr-review",)
-    assert installed.inspection.agent_names == ("code-auditor",)
+    installed = install_marketplace_entry(entries[0], store, enable=True)
+    assert installed.inspection.skill_names == ("demo-check",)
+    assert installed.inspection.agent_names == ("demo-reviewer",)
 
 
 def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstall(window, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "cp_home"))
+    from codepulse.desktop.settings import desktop_plugins as dp_mod
+    from codepulse.plugins import marketplace as mp_mod
+
+    remote_skill_zip = _make_zip(
+        {
+            "remote-kit/plugin.json": json.dumps(
+                {
+                    "id": "remote-kit",
+                    "name": "远程审查测试包",
+                    "version": "1.0.0",
+                    "description": "测试远程市场安装的技能与子 Agent",
+                    "skills": "skills",
+                    "agents": "agents",
+                },
+                ensure_ascii=False,
+            ),
+            "remote-kit/skills/test-review/SKILL.md": (
+                "---\nname: test-review\ndescription: test review skill\n---\nReview steps.\n"
+            ),
+            "remote-kit/agents/test-auditor.md": (
+                "---\nname: test-auditor\ndescription: test auditor agent\n---\nAudit code.\n"
+            ),
+        }
+    )
+    remote_theme_zip = _make_zip(
+        {
+            "remote-theme/plugin.json": json.dumps(
+                {
+                    "id": "remote-theme",
+                    "name": "远程声明式主题",
+                    "version": "1.0.0",
+                    "description": "测试零代码声明式主题包",
+                    "theme": "theme.json",
+                },
+                ensure_ascii=False,
+            ),
+            "remote-theme/theme.json": json.dumps(
+                {
+                    "light": {"accent": "#0d9488"},
+                    "dark": {"accent": "#2dd4bf"},
+                }
+            ),
+        }
+    )
+    market_json = json.dumps(
+        {
+            "name": "测试订阅市场",
+            "plugins": [
+                {
+                    "id": "remote-kit",
+                    "name": "远程审查测试包",
+                    "version": "1.0.0",
+                    "description": "测试远程市场安装",
+                    "download_url": "https://example.com/remote-kit.zip",
+                },
+                {
+                    "id": "remote-theme",
+                    "name": "远程声明式主题",
+                    "version": "1.0.0",
+                    "description": "测试声明式主题",
+                    "download_url": "https://example.com/remote-theme.zip",
+                },
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    def _fake_download(url: str) -> bytes:
+        if url.endswith("marketplace.json"):
+            return market_json
+        if url.endswith("remote-kit.zip"):
+            return remote_skill_zip
+        if url.endswith("remote-theme.zip"):
+            return remote_theme_zip
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(dp_mod, "download_bytes", _fake_download)
+    monkeypatch.setattr(mp_mod, "download_bytes", _fake_download)
+
     try:
         reset_registry(discovered=False)
         reload_manifest_plugins()
@@ -204,36 +285,41 @@ def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstal
         page = window._plugins_page
         catalog = page.catalog
 
-        # Switch to Marketplace tab and install official code-review-kit
+        # Marketplace starts empty with no hardcoded starter bundles
         catalog.market_tab.click()
         settle(window)
-        assert "code-review-kit" in catalog.market_cards
-        install_btn = catalog.market_cards["code-review-kit"].install_btn
-        assert install_btn.isEnabled()
-        install_btn.click()
+        assert catalog.market_cards == {}
+        assert catalog.empty.isVisible()
+
+        # Load remote registry and install remote-kit
+        assert page.load_marketplace_registry("https://example.com/marketplace.json", async_mode=False) is True
+        settle(window)
+        assert "remote-kit" in catalog.market_cards
+        remote_kit_entry = next(e for e in catalog.market_entries if e.id == "remote-kit")
+        assert page.install_market_entry(remote_kit_entry, confirm_remote=False, async_mode=False) is True
         settle(window)
 
         # Installed immediately & reflected in both Marketplace badge and All Plugins tab
-        assert not catalog.market_cards["code-review-kit"].install_btn.isEnabled()
-        assert catalog.market_cards["code-review-kit"].install_btn.text() == "已安装"
+        assert not catalog.market_cards["remote-kit"].install_btn.isEnabled()
+        assert catalog.market_cards["remote-kit"].install_btn.text() == "已安装"
         catalog.all_tab.click()
         settle(window)
-        assert "code-review-kit" in catalog.cards
-        assert window.skills_catalog.get("pr-review") is not None
-        assert window.subagent_catalog.resolve("code-auditor") is not None
+        assert "remote-kit" in catalog.cards
+        assert window.skills_catalog.get("test-review") is not None
+        assert window.subagent_catalog.resolve("test-auditor") is not None
 
         # Open manifest plugin details page
-        open_plugin_configuration(window, "code-review-kit")
+        open_plugin_configuration(window, "remote-kit")
         settle(window)
         assert window._settings_dialog is not None
-        assert window._settings_dialog._plugin_id == "code-review-kit"
-        assert window.destination_title.text() == "插件 / 代码审查套件"
+        assert window._settings_dialog._plugin_id == "remote-kit"
+        assert window.destination_title.text() == "插件 / 远程审查测试包"
         window._settings_dialog.reject()
         settle(window)
 
         # Install zero-code declarative theme pack from Marketplace
-        aurora_entry = next(e for e in BUILTIN_MARKETPLACE_ENTRIES if e.id == "aurora-slate-theme")
-        assert page.install_market_entry(aurora_entry) is True
+        theme_entry = next(e for e in catalog.market_entries if e.id == "remote-theme")
+        assert page.install_market_entry(theme_entry, confirm_remote=False, async_mode=False) is True
         settle(window)
         assert theme.animation_enabled() is True
         expected_accent = "#2dd4bf" if theme.is_dark() else "#0d9488"
@@ -247,12 +333,12 @@ def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstal
         assert "demo-suite" in page.catalog.cards
 
         # Uninstall all user-installed plugins cleanly
-        for pid in ("demo-suite", "aurora-slate-theme", "code-review-kit"):
+        for pid in ("demo-suite", "remote-theme", "remote-kit"):
             assert page.uninstall_plugin(pid, confirm=False) is True
         settle(window)
-        assert "code-review-kit" not in page.catalog.cards
-        assert window.skills_catalog.get("pr-review") is None
-        assert window.subagent_catalog.resolve("code-auditor") is None
+        assert "remote-kit" not in page.catalog.cards
+        assert window.skills_catalog.get("test-review") is None
+        assert window.subagent_catalog.resolve("test-auditor") is None
         assert page.findChild(QPushButton, "pluginImportZip") is not None
     finally:
         reset_registry(discovered=False)
@@ -351,7 +437,6 @@ def test_async_url_install_version_update_and_registry_management(window, monkey
             version="2.1.0",
             description="升级版插件",
             download_url="https://example.com/demo-suite-v2.zip",
-            builtin_bundle=False,
         )
         assert page.install_market_entry(entry, confirm_remote=False, async_mode=True) is True
         _wait_tasks(page)

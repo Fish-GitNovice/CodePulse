@@ -62,7 +62,9 @@
     ctx.arcTo(x, y, x + w, y, r);
     ctx.closePath();
   };
+  const MINF = 7;
   const txt = (ctx, s, x, y, size, color, align = 'left', font = MONO, weight = 400) => {
+    size = Math.max(size, MINF);
     ctx.font = `${weight} ${size}px ${font}`;
     ctx.fillStyle = color;
     ctx.textAlign = align;
@@ -71,6 +73,7 @@
   };
   /* glass pill with text, centred on (x, y) unless align given */
   const pill = (ctx, s, x, y, size, fg, border, align = 'center', bg = 'rgba(12,13,17,0.86)') => {
+    size = Math.max(size, MINF);
     ctx.font = `400 ${size}px ${MONO}`;
     const tw = ctx.measureText(s).width;
     const ph = size * 2.1, pw = tw + size * 1.8;
@@ -193,8 +196,11 @@
   };
 
   const heroRender = (ctx, w, h, t) => {
-    const u = h / 680;
-    const cx = w * 0.62, cy = h * 0.46;
+    const mobile = w < 640;
+    const u = mobile ? w / 520 : h / 680;
+    const cx = mobile ? w * 0.5 : w * 0.62, cy = mobile ? h * 0.57 : h * 0.46;
+    const RX = (mobile ? 205 : 270) * u, RY = (mobile ? 170 : 200) * u;
+    const F = (n, min) => Math.max(n * u, min);
     const R0 = 30 * u;
 
     /* star dust */
@@ -206,7 +212,7 @@
 
     const nodePos = ([, deg, f]) => {
       const a = (deg * Math.PI) / 180;
-      const x = cx + Math.cos(a) * 270 * u * f, y = cy + Math.sin(a) * 200 * u * f;
+      const x = cx + Math.cos(a) * RX * f, y = cy + Math.sin(a) * RY * f;
       return { x, y, pa: Math.atan2(y - cy, x - cx), right: Math.cos(a) >= 0 };
     };
     const P = NODES.map(nodePos);
@@ -307,7 +313,7 @@
             if (t < 8.5) col = C.amber; else status = 'APPROVED';
           }
           const label = sa > 0 ? `${RING_LBL[i][0]}  ${status}` : RING_LBL[i][0];
-          pill(ctx, label, cx, ly, 8.6 * u, rgba(sa > 0 ? col : C.ink, (sa > 0 ? 0.95 : 0.55) * e3), rgba(sa > 0 ? col : C.ink, (sa > 0 ? 0.45 : 0.14) * e3), 'center', `rgba(10,11,14,${0.88 * e3})`);
+          pill(ctx, label, cx, ly, F(8.6, 7.5), rgba(sa > 0 ? col : C.ink, (sa > 0 ? 0.95 : 0.55) * e3), rgba(sa > 0 ? col : C.ink, (sa > 0 ? 0.45 : 0.14) * e3), 'center', `rgba(10,11,14,${0.88 * e3})`);
         }
       });
     }
@@ -316,7 +322,7 @@
     if (t > beamT0 - 0.1 && t < beamT1 + 0.45) {
       const ra = prog(t, beamT0 - 0.1, beamT0 + 0.2) * (1 - prog(t, beamT1, beamT1 + 0.45));
       const beam = -Math.PI / 2 + prog(t, beamT0, beamT1) * Math.PI * 2 * turns;
-      const R = 285 * u;
+      const R = (mobile ? 200 : 285) * u;
       if (ctx.createConicGradient) {
         const span = 0.95;
         const g = ctx.createConicGradient(beam - span, cx, cy);
@@ -349,12 +355,21 @@
         ctx.beginPath(); ctx.arc(x, y, 1.8 * u, 0, Math.PI * 2);
         ctx.fillStyle = rgba(accent === 'amber' ? C.amber : C.sageB, l * a); ctx.fill();
       }
-      txt(ctx, name, x + (right ? 11 : -11) * u, y, 10.5 * u, rgba(C.ink, (0.38 + 0.47 * l) * a), right ? 'left' : 'right');
+      if (name) {
+        const fs = F(10.5, 8.5);
+        ctx.font = `400 ${Math.max(fs, MINF)}px ${MONO}`;
+        const tw = ctx.measureText(name).width;
+        if (right && x + 11 * u + tw > w - 8) right = false;
+        else if (!right && x - 11 * u - tw < 8) right = true;
+        txt(ctx, name, x + (right ? 11 : -11) * u, y, fs, rgba(C.ink, (0.38 + 0.47 * l) * a), right ? 'left' : 'right');
+      }
     };
+    const KEY = new Set(['gateway_engine.py', 'test_gateway.py', 'CODEPULSE.md']);
+    const lbl = (n) => (!mobile || KEY.has(n) ? n : '');
     P.forEach((p, i) => {
       const dim = i === 0 ? 1 : 1 - 0.68 * e3;
       const target = i === 0 && t > 6.45 && t < 9.1;
-      drawNode(p.x, p.y, NODES[i][0], p.right, nodeIn[i] * dim, target ? 1 : lit[i], target ? 'amber' : 'sage');
+      drawNode(p.x, p.y, lbl(NODES[i][0]), p.right, nodeIn[i] * dim, target ? 1 : lit[i], target ? 'amber' : 'sage');
       if (target) {
         const pr = (9 + 5 * mod(t * 1.4, 1)) * u;
         ctx.strokeStyle = rgba(C.amber, 0.5 * (1 - mod(t * 1.4, 1)));
@@ -367,8 +382,8 @@
     /* diff badges after the split */
     const bA = prog(t, 9.7, 10.0);
     if (bA > 0) {
-      txt(ctx, 'M  +28 −14', G.x + 11 * u, G.y + 14 * u, 9 * u, rgba(C.amber, 0.85 * bA), 'left');
-      txt(ctx, 'A  +16', rx + 11 * u, ry + 14 * u, 9 * u, rgba(C.sageB, 0.85 * bA), 'left');
+      txt(ctx, 'M  +28 −14', G.x + 11 * u, G.y + F(14, 12), F(9, 7.5), rgba(C.amber, 0.85 * bA), 'left');
+      txt(ctx, 'A  +16', rx + 11 * u, ry + F(14, 12), F(9, 7.5), rgba(C.sageB, 0.85 * bA), 'left');
     }
     glow(ctx, 'white', G.x, G.y, 46 * u, 0.9 * bell(t, 9.1, 0.22));
 
@@ -417,7 +432,7 @@
       }
       ctx.lineCap = 'butt';
       const done = prog(t, 14.3, 14.6);
-      txt(ctx, done > 0 ? 'ALL TESTS PASSED' : 'RUNNING TESTS', cx, cy + tr + 24 * u, 9 * u, rgba(done > 0 ? C.sageB : C.ink, 0.75 * e5), 'center');
+      txt(ctx, done > 0 ? 'ALL TESTS PASSED' : 'RUNNING TESTS', cx, cy + tr + F(24, 18), F(9, 7.5), rgba(done > 0 ? C.sageB : C.ink, 0.75 * e5), 'center');
     }
 
     /* the pulse core */
@@ -455,7 +470,7 @@
 
     /* prompt → particles → core */
     if (t > 2.4 && t < 3.3) {
-      const bw = w * 0.4, bh = 64 * u;
+      const bw = mobile ? w * 0.8 : w * 0.4, bh = (mobile ? 90 : 64) * u;
       for (const p of PARTS) {
         const st = 2.45 + p.d * 0.4;
         const q = prog(t, st, st + 0.5);
@@ -471,9 +486,9 @@
     }
 
     /* FileHistory heartbeat timeline */
-    const ty = h * 0.925, x0 = w * 0.36, x1 = w * 0.955;
+    const ty = h * 0.925, x0 = mobile ? w * 0.08 : w * 0.36, x1 = mobile ? w * 0.92 : w * 0.955;
     const xp = lerp(x0, x1, t / HERO_DUR);
-    txt(ctx, 'FILEHISTORY  ·  CHECKPOINTS', x0, ty - 15 * u, 8.5 * u, rgba(C.ink, 0.32), 'left');
+    txt(ctx, 'FILEHISTORY  ·  CHECKPOINTS', x0, ty - F(15, 13), F(8.5, 7), rgba(C.ink, 0.32), 'left');
     ctx.strokeStyle = rgba(C.ink, 0.1);
     ctx.lineWidth = 1 * u;
     ctx.beginPath(); ctx.moveTo(xp, ty); ctx.lineTo(x1, ty); ctx.stroke();
@@ -503,7 +518,7 @@
       if (on) { ctx.fillStyle = rgba(C.sageB, drop); ctx.fillRect(-3 * u, -3 * u, 6 * u, 6 * u); }
       else { ctx.strokeStyle = rgba(C.ink, 0.18); ctx.lineWidth = 1 * u; ctx.strokeRect(-3 * u, -3 * u, 6 * u, 6 * u); }
       ctx.restore();
-      txt(ctx, label, x, ty + 13 * u, 8.5 * u, rgba(on ? C.sageB : C.ink, on ? 0.75 : 0.22), 'center');
+      txt(ctx, label, x, ty + F(13, 11), F(8.5, 7), rgba(on ? C.sageB : C.ink, on ? 0.75 : 0.22), 'center');
     });
 
     fadeCanvas(ctx, w, h, Math.min(prog(t, 0, 0.4), 1 - prog(t, 15.4, 16)));
@@ -717,7 +732,7 @@
 
       txt(ctx, NAMES[i][0], x + sk / 2, top - 40 * u, 8.5 * u, rgba(C.sage, 0.9), 'center');
       txt(ctx, NAMES[i][1], x + sk / 2, top - 25 * u, 11.5 * u, rgba(C.ink, 0.86), 'center', SANS, 520);
-      txt(ctx, NAMES[i][2], x, bot + 15 * u, 8 * u, rgba(C.ink, 0.38), 'center');
+      if (w > 520) txt(ctx, NAMES[i][2], x, bot + 15 * u, 8 * u, rgba(C.ink, 0.38), 'center');
     });
     flashes.forEach(([i, l, tc, col]) => {
       const f = bell(t, tc, 0.2);
@@ -1016,16 +1031,17 @@
     ctx.restore();
     rr(ctx, L.x, L.y, L.w, L.h, 9 * u);
     ctx.strokeStyle = rgba(C.ink, 0.16); ctx.lineWidth = 1; ctx.stroke();
+    const narrow = w < 520;
     txt(ctx, 'PySide6 · Desktop', L.x, L.y - 13 * u, 9.2 * u, rgba(C.ink, 0.7));
     const themeLbl = t >= 2.85 && t < 7.35 ? '浅色主题' : '深色主题';
-    txt(ctx, themeLbl, L.x + L.w, L.y - 13 * u, 8.6 * u, rgba(C.sageB, 0.8), 'right');
+    if (!narrow) txt(ctx, themeLbl, L.x + L.w, L.y - 13 * u, 8.6 * u, rgba(C.sageB, 0.8), 'right');
 
     /* terminal client */
     rr(ctx, R.x, R.y, R.w, R.h, 9 * u);
     ctx.fillStyle = '#060708'; ctx.fill();
     ctx.strokeStyle = rgba(C.ink, 0.16); ctx.lineWidth = 1; ctx.stroke();
-    txt(ctx, 'Textual · Terminal', R.x, R.y - 13 * u, 9.2 * u, rgba(C.ink, 0.7));
-    txt(ctx, 'acceptEdits', R.x + R.w, R.y - 13 * u, 8.6 * u, rgba(C.amber, 0.8), 'right');
+    txt(ctx, narrow ? 'Textual · TUI' : 'Textual · Terminal', R.x, R.y - 13 * u, 9.2 * u, rgba(C.ink, 0.7));
+    if (!narrow) txt(ctx, 'acceptEdits', R.x + R.w, R.y - 13 * u, 8.6 * u, rgba(C.amber, 0.8), 'right');
     txt(ctx, 'codepulse ›', R.x + 10 * u, R.y + 14 * u, 8.6 * u, rgba(C.sageB, 0.85));
     ctx.fillStyle = rgba(C.ink, 0.07); ctx.fillRect(R.x, R.y + 25 * u, R.w, 1);
     const loopA = 1 - prog(t, 9.2, 9.8);
@@ -1040,10 +1056,12 @@
         ctx.beginPath(); ctx.arc(R.x + 13 * u, y, 3.5 * u, t * 8, t * 8 + 4.2); ctx.stroke();
       }
       txt(ctx, name, R.x + 24 * u, y, 8.8 * u, rgba(C.ink, 0.9 * a));
-      ctx.save();
-      ctx.beginPath(); ctx.rect(R.x + 70 * u, y - 8 * u, R.w - 116 * u, 16 * u); ctx.clip();
-      txt(ctx, path, R.x + 70 * u, y, 8.4 * u, rgba(C.ink, 0.45 * a));
-      ctx.restore();
+      if (!narrow) {
+        ctx.save();
+        ctx.beginPath(); ctx.rect(R.x + 70 * u, y - 8 * u, R.w - 116 * u, 16 * u); ctx.clip();
+        txt(ctx, path, R.x + 70 * u, y, 8.4 * u, rgba(C.ink, 0.45 * a));
+        ctx.restore();
+      }
       const shown = done ? dur : (((t - lt) % 2) + 0.4).toFixed(1) + 's';
       txt(ctx, shown, R.x + R.w - 10 * u, y, 8.2 * u, rgba(C.ink, 0.4 * a), 'right');
     });
@@ -1051,8 +1069,9 @@
     txt(ctx, '/rewind · /doctor', R.x + 22 * u, R.y + R.h - 14 * u, 8.2 * u, rgba(C.ink, 0.3));
 
     /* orbit of extensions + core */
-    const orb = SATS.map((name, k) => {
-      const a = t * 0.45 + (k / SATS.length) * Math.PI * 2;
+    const sats = narrow ? SATS.slice(0, 4) : SATS;
+    const orb = sats.map((name, k) => {
+      const a = t * 0.45 + (k / sats.length) * Math.PI * 2;
       return { name, x: cx + Math.cos(a) * 72 * u, y: cy + Math.sin(a) * 24 * u - 2 * u, z: Math.sin(a) };
     });
     ctx.strokeStyle = rgba(C.ink, 0.08); ctx.lineWidth = 1 * u;
@@ -1084,7 +1103,7 @@
     orb.filter((s) => s.z >= 0).forEach(drawSat);
 
     txt(ctx, 'Shared Runtime', cx, cy + 52 * u, 11.5 * u, rgba(C.ink, 0.88), 'center', SANS, 520);
-    txt(ctx, 'tools · models · CODEPULSE.md', cx, cy + 67 * u, 8.4 * u, rgba(C.ink, 0.42), 'center');
+    if (!narrow) txt(ctx, 'tools · models · CODEPULSE.md', cx, cy + 67 * u, 8.4 * u, rgba(C.ink, 0.42), 'center');
     txt(ctx, '同一套运行时与模型配置  ·  会话按客户端分域隔离', w * 0.5, h * 0.92, 9 * u, rgba(C.ink, 0.42), 'center', SANS);
   };
 

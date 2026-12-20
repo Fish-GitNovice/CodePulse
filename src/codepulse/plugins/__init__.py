@@ -21,10 +21,8 @@ from codepulse.plugins.manifest import (
     parse_theme_file,
 )
 from codepulse.plugins.marketplace import (
-    BUILTIN_MARKETPLACE_ENTRIES,
     DEFAULT_MARKETPLACE_URL_ENV,
     MarketplaceEntry,
-    build_starter_zip,
     configured_registry_urls,
     fetch_all_registries,
     fetch_marketplace_index,
@@ -36,7 +34,6 @@ from codepulse.plugins.marketplace import (
 from codepulse.plugins.store import InstalledPlugin, PluginStore, default_plugins_dir
 
 __all__ = [
-    "BUILTIN_MARKETPLACE_ENTRIES",
     "DEFAULT_MARKETPLACE_URL_ENV",
     "InstalledPlugin",
     "MarketplaceEntry",
@@ -46,7 +43,6 @@ __all__ = [
     "PluginManifestError",
     "PluginStore",
     "ThemeSpec",
-    "build_starter_zip",
     "configured_registry_urls",
     "default_plugins_dir",
     "fetch_all_registries",
