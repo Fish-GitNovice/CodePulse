@@ -280,17 +280,21 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._deferred_cache_timer = QTimer(self._session_load_bridge)
         self._deferred_cache_timer.setSingleShot(True)
         self._deferred_cache_timer.timeout.connect(self._flush_deferred_cache_async)
-        self._request_extras: dict[int, tuple[dict[str, tuple[str, str]], list]] = {}
         self._project_metas_cache: dict[Path, list] = {}
         self._reuse_idle_projects_once: bool = False
+        self._turn_end_refresh_timer = QTimer(self._session_load_bridge)
+        self._turn_end_refresh_timer.setSingleShot(True)
+        self._turn_end_refresh_timer.setInterval(80)
+        self._turn_end_refresh_timer.timeout.connect(self._flush_turn_end_refresh)
+        self._turn_end_refresh_ticks = 0
 
     def close(self):
         self._closed = True
         self._session_load_generation += 1
         self._navigation_timer.stop()
         self._deferred_cache_timer.stop()
+        self._turn_end_refresh_timer.stop()
         self._pending_selection = None
-        self._request_extras.clear()
         self._loader.close()
         self._meta_warm_idle.set()
         with self._meta_warm_lock:
@@ -357,7 +361,12 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             {name: getattr(w, name) for name in _SKILL_WINDOW_ATTRS if hasattr(w, name)},
             tuple(expanded), signature,
             ring.used if ring is not None and getattr(ring, "conversation_signature", None) == signature else None,
-            (conversation._anchor_input_tokens, conversation._anchor_units),
+            (
+                conversation._anchor_input_tokens,
+                conversation._anchor_units,
+                getattr(conversation, "_anchor_model", ""),
+                getattr(conversation, "_anchor_provider", ""),
+            ),
             (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint,
             activity_disclosures=tuple(activity_disclosures), pending_messages=tuple(w._pending_prompt_queue),
             last_input=getattr(w, "last_input_tokens", None),
@@ -394,17 +403,23 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                                                               kind='pending', steering_id=message.steering_id,
                                                               created_at=message.created_at))
         w._sync_pending_messages()
-        valid = False
+        valid = stats_valid = False
         if state is not None:
             try:
                 version = archive_version(*state.key)
                 valid = bool(state.archive_version) and (version[0], version[2]) == (
                     state.archive_version[0], state.archive_version[2])
+                # Sidecar changes invalidate statistics, not runtime bindings.
+                stats_valid = valid and version[3:] == state.archive_version[3:]
             except (OSError, ValueError):
                 pass
         if valid:
             w.session_controller.restore_runtime(state.runtime)
-            w.conversation._anchor_input_tokens, w.conversation._anchor_units = state.token_anchor
+            anchor = state.token_anchor
+            w.conversation._anchor_input_tokens = anchor[0]
+            w.conversation._anchor_units = anchor[1]
+            w.conversation._anchor_model = anchor[2] if len(anchor) > 2 else ""
+            w.conversation._anchor_provider = anchor[3] if len(anchor) > 3 else ""
             if state.checkpoint is not None:
                 history = state.checkpoint[0]()
                 if history is not None:
@@ -472,9 +487,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._attached_files = dict(state.files)
             w._attached_images = dict(state.images)
             (w.total_input_tokens, w.total_output_tokens,
-             w.cache_read_tokens, w.cache_write_tokens) = state.usage if valid else _archived_usage(w)
-            w.last_input_tokens = state.last_input if valid else _archived_last_input(w)
-            if valid and getattr(state, "telemetry", None) is not None:
+             w.cache_read_tokens, w.cache_write_tokens) = state.usage if stats_valid else _archived_usage(w)
+            w.last_input_tokens = state.last_input if stats_valid else _archived_last_input(w)
+            if stats_valid and getattr(state, "telemetry", None) is not None:
                 w._session_telemetry = state.telemetry
             else:
                 self._hydrate_archived_telemetry()
@@ -744,17 +759,52 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             if callable(end_batch):
                 end_batch()
             if refresh_pending:
-                w._refresh_sessions()
+                self.schedule_turn_end_refresh()
             timer = getattr(w, "_drain_timer", None)
             if timer is not None and not getattr(w, "_closing", False):
                 runs = getattr(w, "session_runs", None)
                 has_backlog = (not w.messages.empty()) or bool(runs is not None and runs.replay)
                 if has_backlog:
                     timer.start(8)
-                elif w.busy or (runs is not None and runs.runs):
+                elif w.busy or (runs is not None and runs._any_running()):
                     timer.start(30)
                 else:
                     timer.stop()
+
+    # 轮次结束后等正文收尾动效走完，最多再等这么多个tick；到顶就照常刷新，
+    # 不让一个卡住的流把「最近」的重排永远压着。
+    TURN_END_REFRESH_MAX_TICKS = 150
+
+    def schedule_turn_end_refresh(self):
+        """一轮结束后排一次侧栏刷新：「最近」按轮次结束时刻排，这一下只是重排。
+
+        但它不必和回复收尾挤在同一帧：存档多的项目里这是整轮结束后最长的一次同步
+        停顿，放在逐字揭示还在走的时候，看到的就是动效刚起步卡一下。等正文不再有
+        待揭示的内容再刷；刷新本身只重扫本进程正在写的项目，空闲项目沿用上次清单。
+        """
+        self._turn_end_refresh_ticks = 0
+        self._turn_end_refresh_timer.start()
+
+    def _flush_turn_end_refresh(self):
+        w = self.window
+        if self._closed or getattr(w, "_closing", False):
+            return
+        self._turn_end_refresh_ticks += 1
+        row = getattr(w.transcript, "current", None)
+        stream = getattr(row, "stream", None) if row is not None else None
+        if (
+            self._turn_end_refresh_ticks < self.TURN_END_REFRESH_MAX_TICKS
+            and stream is not None
+            and getattr(stream, "finishing", False)
+            and stream.pending()
+        ):
+            self._turn_end_refresh_timer.start()
+            return
+        self._reuse_idle_projects_once = True
+        try:
+            w._refresh_sessions()
+        finally:
+            self._reuse_idle_projects_once = False
 
     def _drain_batch(self, deadline):
         w = self.window
@@ -1018,6 +1068,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             self._handle_steered_user_message(event)
         if getattr(event, 'outcome', ''):
             w._turn_outcome = event.outcome
+        elif getattr(event, 'stop_reason', '') == 'needs_input':
+            w._turn_outcome = 'needs_input'
         if getattr(event, 'plan', None) is not None:
             if w.transcript.current is not None:
                 w.transcript.current.stream.feed([event.plan.to_event()], immediate=True)
@@ -1031,6 +1083,12 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.total_input_tokens += event.input_tokens
         if getattr(event, "output_tokens", 0):
             w.total_output_tokens += event.output_tokens
+        if getattr(event, "usage_purpose", "") == "reply_review":
+            # Keep billable usage, but preserve the main model's last request
+            # and speed data exactly as archive replay does.
+            telemetry.model_ms += max(0.0, event.elapsed_ms)
+            w._refresh_usage()
+            return
         if has_input:
             step_cache_read = max(0, int(getattr(event, "cache_read", 0) or 0))
             step_cache_write = max(0, int(getattr(event, "cache_write", 0) or 0))
@@ -1092,7 +1150,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         thinking_delta = getattr(event, "thinking", "") or ""
         text_delta = "" if is_cancel_text else (getattr(event, "text", "") or "")
         tool_req = bool(event.tool is not None and event.tool.phase == ToolPhase.REQUESTED)
-        if thinking_delta or text_delta or tool_req or stream_toks > 0:
+        # Buffered final prose, local notices and tool completion events can
+        # arrive after StreamEnd. They must not reopen a finished model step.
+        if stream_toks > 0 or (telemetry.in_flight and (thinking_delta or text_delta or tool_req)):
             if telemetry.note_stream_delta(
                 text=text_delta,
                 thinking=thinking_delta,
@@ -1129,12 +1189,14 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             if activity is not None and hasattr(activity, "note_text_queued"):
                 activity.note_text_queued()
             w._append(text_delta)
-            w._stage("正在回复")
+            if not w._stopped:
+                w._stage("正在回复")
         if getattr(event, 'text_done', False):
             activity = w.transcript.activity()
             if activity is not None:
                 activity.response_text_done()
-            w._stage('等待模型结束确认')
+            if not w._stopped:
+                w._stage('等待模型结束确认')
         if event.tool:
             w.transcript.tool_event(event.tool)
             w.file_workspace.present_tool_output(event.tool)
@@ -1186,8 +1248,13 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             if hasattr(w, "_refresh_speed_meter"):
                 w._refresh_speed_meter()
             self._finish_reply()
-            w._stage('正在收尾')
-            w._set_status('回复已结束，正在收尾')
+            runs = getattr(w, 'session_runs', None)
+            run = runs.current() if runs is not None else None
+            if run is not None:
+                run.finalized_status = (w._turn_outcome, w._stopped, w._last_error)
+            if not w._stopped and not w._last_error and w._turn_outcome not in {'blocked', 'needs_input'}:
+                w._stage('正在收尾')
+                w._set_status('回复已结束，正在收尾')
 
     def _handle_terminal_error_or_cancel(self, item):
         w = self.window
@@ -1215,7 +1282,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         compacting = bool(getattr(w, "_compacting", False))
         w._compacting = False
         try:
-            if not compacting:
+            # The model's done event normally sealed this page. The worker
+            # still sends Finished after cleanup, including for early failures.
+            current = runs.current() if runs is not None else None
+            status = (w._turn_outcome, w._stopped, w._last_error)
+            if not compacting and getattr(current, 'finalized_status', None) != status:
                 self._finish_reply()
         finally:
             if runs is not None:
@@ -1242,9 +1313,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._sync_provider_runtime(close_popup=False)
         w.send_controls.setCurrentWidget(w.send_button)
         w._input_changed()
-        w._set_status("请求失败" if w._last_error else "已停止" if w._stopped else w._usage_text(),
-                      timeout_ms=4000 if (w._last_error or w._stopped) else 0)
-        w._refresh_sessions()
+        status = ("请求失败" if w._last_error else "已停止" if w._stopped else
+                  "任务未完成，请查看回复中的原因" if w._turn_outcome == 'blocked' else "")
+        w._set_status(status or w._usage_text(), timeout_ms=4000 if status else 0)
+        self.schedule_turn_end_refresh()
         ring = getattr(w, "context_ring", None)
         if ring is not None:
             ring.refresh()
@@ -1266,7 +1338,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._set_status('等待你补充信息，提交后继续执行', timeout_ms=4000)
             show_question(w)
         w._continue_pending_guidance()
-        if w._turn_outcome != 'needs_input':
+        if w._turn_outcome not in {'needs_input', 'blocked'}:
             w._flush_team_messages()
         w._flush_queued_prompts()
 
@@ -1275,6 +1347,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._sync_reply_timestamp()
         tail = w.transcript.current
         needs_input = w._turn_outcome == 'needs_input'
+        blocked = w._turn_outcome == 'blocked'
         if tail is not None and tail.role == 'assistant':
             head = tail.turn_head or tail
             end_time = getattr(w, '_turn_finished', None)
@@ -1287,16 +1360,16 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 seg.suppress_footer = seg is not tail
                 if seg.activity is not None:
                     seg.activity.finish(w._last_error, w._stopped,
-                                        elapsed_seconds=elapsed, needs_input=needs_input)
+                                        elapsed_seconds=elapsed, needs_input=needs_input, blocked=blocked)
                 seg.set_generating(False)
-                seg.stream.finish()
+                seg.stream.finish('cancel' if w._stopped and seg is tail else 'end')
                 seg.stream.flush()
                 seg.reveal_artifacts()
                 seg._refresh_footer()
         else:
             activity = w.transcript.activity()
             if activity is not None:
-                activity.finish(w._last_error, w._stopped, needs_input=needs_input)
+                activity.finish(w._last_error, w._stopped, needs_input=needs_input, blocked=blocked)
             if tail is not None:
                 tail.set_generating(False)
                 tail.stream.flush()
@@ -1384,6 +1457,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             # 点开的就是当前会话：只收掉状态栏提示。不再盖访问时间戳——
             # 「最近」按轮次结束时间排，点击不改变列表顺序。
             w._set_status("")
+            if on_opened is not None:
+                on_opened()
             return True
         runs = getattr(w, "session_runs", None)
         run = runs.find(project, session_id) if runs is not None else None
@@ -1424,6 +1499,13 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                         conv.units()
                         conv.unit_breakdown()
                         conv._history_features()
+                        # Warm the request timeline on the same background read.
+                        # Activation merges current usage totals into a cached copy.
+                        try:
+                            from codepulse.session_telemetry import load_session_telemetry
+                            load_session_telemetry(sessions.get_session_file_path(project, session_id).parent)
+                        except (OSError, ValueError, OverflowError):
+                            _LOG.debug("预读会话用量失败", exc_info=True)
                         try:
                             from codepulse.prompt import build_system_prompt, environment as prompt_env
 
@@ -1452,9 +1534,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 except Exception as exc:
                     metadata = conv = None
                     error = exc
-                if error is None and not self._closed:
-                    self._request_extras[request] = (predecoded_tools, pending_cache)
-                return metadata, conv, error
+                # The loader can hand this read to a newer request for the
+                # same session. Keep its decoded tools and cache with the result.
+                return metadata, conv, error, predecoded_tools, pending_cache
 
             def deliver(result):
                 bridge.completed.emit((request, origin, project, session_id, title,
@@ -1530,25 +1612,25 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             self._deferred_cache_active = True
 
         def worker():
-            try:
-                while not self._closed:
-                    with self._deferred_cache_lock:
-                        if not self._deferred_cache_queue:
-                            self._deferred_cache_active = False
-                            break
-                        batch = list(self._deferred_cache_queue)
-                        self._deferred_cache_queue.clear()
-                    sessions.flush_deferred_cache_writes(batch)
-            finally:
+            while True:
                 with self._deferred_cache_lock:
-                    self._deferred_cache_active = False
+                    if self._closed or not self._deferred_cache_queue:
+                        self._deferred_cache_active = False
+                        return
+                    batch, self._deferred_cache_queue = self._deferred_cache_queue, []
+                try:
+                    sessions.flush_deferred_cache_writes(batch)
+                except Exception:
+                    _LOG.warning("延迟写入会话缓存失败", exc_info=True)
 
         threading.Thread(target=worker, name="codepulse-cache-flush", daemon=True).start()
 
     def _complete_background_load(self, payload):
         (request, origin, project, session_id, title, from_sidebar, announce, on_opened, on_failure,
-         metadata, conv, error) = payload
-        predecoded, pending_cache = self._request_extras.pop(request, ({}, []))
+         metadata, conv, error, *extras) = payload
+        predecoded, pending_cache = extras or ({}, [])
+        if extras:
+            payload = payload[:-2]
         state = self._open_request_state(request, origin)
         if state != "valid":
             self._sync_meta_warm_gate()

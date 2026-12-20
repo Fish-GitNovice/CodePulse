@@ -206,8 +206,8 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
         '若目录残留旧版文件，全新复刻须重定视觉架构。'
         '固定战场/棋盘类游戏必须用 Math.min（contain）等比完整适配，严禁 Math.max（cover）裁切窄屏或分栏预览中的网格列与左右边界；'
         '每个绘制函数严格配对 ctx.save()/ctx.restore()，实体路径补齐 fill() 与同色系柔和描边（禁粗黑贴纸线框、硬边斑马投影与整只惨白受击穿帮），用 dt<=0.05 驱动。'
-        '必须在真实浏览器进入实战状态（含场上角色、敌人、弹道与 HUD）验收，按正常玩法测试关键操作与重开，并用 read_image 核对桌面与窄屏关键图：'
-        '点数完整网格列数与左右地标未裁切、构图无大片空天空/HUD 撞背景道具、零控制台/页面报错。\n'
+        '必须在真实浏览器进入实战状态（含场上角色、敌人、弹道、HUD 及 Boss/特殊绘制阶段）验收，按正常玩法测试关键操作与重开，并用 read_image 核对桌面与窄屏关键图：'
+        '点数完整网格列数与左右地标未裁切、构图无大片空天空/HUD 撞背景道具、零控制台/页面报错与零 Canvas 状态栈泄漏（ui_test 自动检测）。\n'
         if game else ''
     )
     if tested:
@@ -266,6 +266,19 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。'
             '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。'
             + ('（角色/插画可直接跑 1 次 `ui_test` 看整屏与窄屏图确认，无需自写额外裁图脚本，无硬伤即 1 轮交付。）' if figure else ''))
+
+
+def probe_ui_content(path: Path, data: bytes) -> tuple[bool, bool]:
+    """Classify already published bytes in the mutation worker. Keep no source text."""
+    suffix = path.suffix.lower()
+    if suffix not in _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | _STYLE_SHADER_SUFFIXES:
+        return False, False
+    if len(data) > 4_000_000:
+        return suffix in _UI_SUFFIXES, False
+    sample = data if len(data) <= 512_000 else data[:256_000] + b'\n' + data[-256_000:]
+    text = sample.decode('utf-8', errors='ignore')
+    return (suffix in _UI_SUFFIXES and UIQuality._has_render_or_vector_art(text),
+            suffix not in {'.css', '.scss'} and bool(_PRODUCT_GRAPHICS.search(text)))
 
 
 class UIQuality:
@@ -447,32 +460,15 @@ class UIQuality:
             return None
         return (head + b'\n' + tail).decode('utf-8', errors='ignore')
 
-    def _renders(self, content, path):
-        """True when this write/edit produces a page that actually renders or reacts.
-
-        ``edit`` only carries a fragment, so fall back to the file on disk:
-        writing a skeleton first and filling it in later must not escape the gate.
-        """
-        if self._has_render_or_vector_art(content or ''):
-            return True
-        target = self._path(path) if path else ''
-        if not target or not Path(target).is_file():
-            return False
-        try:
-            if Path(target).stat().st_size > 4_000_000:
-                return True
-        except OSError:
-            return False
+    def _fallback_probe(self, path: str, suffix: str) -> tuple[bool, bool]:
+        # Older callers may not provide the mutation worker's summary.
+        if suffix not in _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | {'.glsl', '.vert', '.frag', '.wgsl'}:
+            return False, False
         sample = self._read_probe_slices(path)
-        return bool(sample and self._has_render_or_vector_art(sample))
-
-    def _has_graphics(self, content: str, path: str) -> bool:
-        if _PRODUCT_GRAPHICS.search(content or ''):
-            return True
-        if Path(path).suffix.lower() not in _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | {'.glsl', '.vert', '.frag', '.wgsl'}:
-            return False
-        sample = self._read_probe_slices(path)
-        return bool(sample and _PRODUCT_GRAPHICS.search(sample))
+        if sample is None:
+            stamp = self._stamp(self._path(path))
+            return bool(suffix in _UI_SUFFIXES and stamp and stamp[1] > 4_000_000), False
+        return self._has_render_or_vector_art(sample), bool(_PRODUCT_GRAPHICS.search(sample))
 
     def _path(self, path):
         return str((self.project / path).resolve())
@@ -616,11 +612,16 @@ class UIQuality:
             # 产物驱动激活：写/改一个真正在渲染或交互的页面就进入工作流。
             # 不看字数、也不看用户第一句里有没有"网页"——分块写文件同样会进来。
             # 静态报告（无 canvas/script/事件绑定）仍然不激活。
-            if suffix in _UI_SUFFIXES and (self.active or self._renders(content, path)):
+            graphics = bool(_PRODUCT_GRAPHICS.search(content))
+            renders = suffix in _UI_SUFFIXES and self._has_render_or_vector_art(content)
+            probe = getattr(result, 'ui_probe', None)
+            if probe is None and not graphics and (not self.graphics or not (self.active or renders)):
+                probe = self._fallback_probe(path, suffix)
+            if suffix in _UI_SUFFIXES and (self.active or renders or (probe and probe[0])):
                 self.active = True
             elif suffix in _SCRIPT_UI_SUFFIXES and not self.active and _JS_RENDER_MARKUP.search(content):
                 self.active = True
-            if _PRODUCT_GRAPHICS.search(content) or (not self.graphics and self._has_graphics(content, path)):
+            if graphics or (probe and probe[1]):
                 self.active = True
                 self.graphics = True
             # 写出来的就是一个 SVG 场景时，造型口径自动生效，不等用户事后纠正。

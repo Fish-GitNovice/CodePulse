@@ -14,13 +14,14 @@ def session_key(project, session_id):
 
 def archive_version(project, session_id):
     path = sessions.get_session_file_path(project, session_id)
-    paths = (path, path.with_name("metadata.json"), path.parent.parent / f"{session_id}.json")
+    paths = (path, path.with_name("metadata.json"), path.parent.parent / f"{session_id}.json",
+             path.with_name(sessions.USAGE_FILE_NAME), path.with_name("requests.jsonl"))
     return tuple(sessions._file_fingerprint(item) for item in paths)
 
 
 def history_version(conversation):
     history = conversation.history
-    return id(history), len(history), id(history[-1]) if history else None
+    return id(history), len(history), id(history[-1]) if history else None, getattr(conversation, "version", 0)
 
 
 def page_cost(conversation, message_count: int) -> int:
@@ -29,6 +30,8 @@ def page_cost(conversation, message_count: int) -> int:
     history = getattr(conversation, "history", ()) or ()
     for msg in history:
         total += len(getattr(msg, "content", "") or "") + len(getattr(msg, "attachment_context", "") or "") + 256
+        for image in getattr(msg, "images", ()) or ():
+            total += len(getattr(image, "data", "") or "")
         for tu in getattr(msg, "tool_uses", ()) or ():
             raw = getattr(tu, "raw_arguments", None)
             if raw:
@@ -43,7 +46,7 @@ def page_cost(conversation, message_count: int) -> int:
             if img is not None and getattr(img, "data", None):
                 total += len(img.data)
         for tb in getattr(msg, "thinking_blocks", ()) or ():
-            total += len(getattr(tb, "thinking", "") or "")
+            total += len(getattr(tb, "thinking", "") or "") + len(getattr(tb, "signature", "") or "")
     return total
 
 

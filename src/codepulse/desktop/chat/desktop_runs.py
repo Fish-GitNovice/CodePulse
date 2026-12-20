@@ -18,11 +18,15 @@ from types import MethodType
 from PySide6.QtCore import QSignalBlocker, QTimer
 
 from codepulse.agent.contracts import ToolPhase
+from codepulse.conversation import Conversation
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.shell.desktop_loop import TurnRunner
 from codepulse.desktop.chat.desktop_session_cache import history_version, session_key
 from codepulse.session.controller import SessionController, SessionHost
 
+
+# Bound the amount of previous output copied per delta during a background run.
+_COALESCE_CHARS = 8192
 
 _MODEL_EVENT_OTHER_FIELDS = (
     "commit", "done", "err", "iteration", "input_tokens", "output_tokens",
@@ -171,6 +175,11 @@ class SessionRun:
     finished_at: float | None = None
     had_error: bool = False
     was_cancelled: bool = False
+    # 常驻资源（页面、内存里的对话、待回放事件、档案句柄）已回收，只剩收件箱记录。
+    released: bool = False
+    needs_input: bool = False
+    blocked: bool = False
+    finalized_status: tuple[str, bool, str] | None = None
 
     @property
     def controller(self):
@@ -178,6 +187,11 @@ class SessionRun:
 
 
 class DesktopRuns:
+    # 跑完仍被切走的会话会一直列在收件箱里，直到用户看过或忽略，所以运行轮本身不删；
+    # 但「切回去时原样秒开」靠的那几样重东西只给最近这几份保留。更早的回收掉，
+    # 切回去时照常从档案恢复（与任何没在跑的历史会话走同一条路）。
+    FINISHED_RETAINED = 4
+
     def __init__(self, window):
         self.window = window
         self.runs = {}
@@ -189,8 +203,43 @@ class DesktopRuns:
         run = self.runs.get(session_key(controller.project, controller.session_id))
         return run if run is not None and run.controller is controller else None
 
+    def _any_running(self):
+        return any(
+            bool(getattr(run, "running", False)) and not getattr(run, "released", False)
+            for run in self.runs.values()
+        )
+
     def find(self, project, session_id):
-        return self.runs.get(session_key(project, session_id))
+        run = self.runs.get(session_key(project, session_id))
+        # 资源已回收的轮只代表一条收件箱记录，不能再当「可原样恢复的运行轮」用。
+        if run is not None and getattr(run, "released", False):
+            return None
+        return run
+
+    def _trim_finished_runs(self):
+        finished = sorted(
+            (run for run in self.runs.values()
+             if isinstance(run, SessionRun) and not run.running and not run.waiting and not run.released),
+            key=lambda run: run.finished_at or 0.0,
+            reverse=True,
+        )
+        for run in finished[self.FINISHED_RETAINED:]:
+            self._release_run(run)
+
+    def _release_run(self, run: SessionRun):
+        """回收一个已结束后台轮的常驻资源，只留收件箱记录。"""
+        self._persist_finished_usage(run)
+        if run.page is not None:
+            run.page.transcript.deleteLater()
+            run.page = None
+        run.pending.clear()
+        controller = run.controller
+        controller.close()
+        # 整段对话从内存里让出来；会话身份（project / session_id）留着给收件箱用。
+        controller.conversation = Conversation()
+        run.fields.clear()
+        run.state = None
+        run.released = True
 
     def release(self, project, session_id):
         """丢弃一个**已结束**的运行轮，并关掉它攥着的会话档案句柄。
@@ -545,7 +594,8 @@ class DesktopRuns:
             last = run.pending[-1]
             if isinstance(last, events.ModelEvent):
                 prev_ev, curr_ev = last.event, item.event
-                if _is_plain_text_event(prev_ev) and _is_plain_text_event(curr_ev):
+                if (_is_plain_text_event(prev_ev) and _is_plain_text_event(curr_ev)
+                        and len(prev_ev.text) + len(curr_ev.text) <= _COALESCE_CHARS):
                     run.pending[-1] = events.ModelEvent(
                         replace(
                             prev_ev,
@@ -557,7 +607,8 @@ class DesktopRuns:
                         scope=item.scope,
                     )
                     return
-                if _is_plain_thinking_event(prev_ev) and _is_plain_thinking_event(curr_ev):
+                if (_is_plain_thinking_event(prev_ev) and _is_plain_thinking_event(curr_ev)
+                        and len(prev_ev.thinking) + len(curr_ev.thinking) <= _COALESCE_CHARS):
                     run.pending[-1] = events.ModelEvent(
                         replace(
                             prev_ev,
@@ -623,12 +674,17 @@ class DesktopRuns:
                 run.had_error = True
             if getattr(ev, "stop_reason", None) == "cancelled":
                 run.was_cancelled = True
+            if getattr(ev, "outcome", "") == "needs_input" or getattr(ev, "stop_reason", "") == "needs_input":
+                run.needs_input = True
+            if getattr(ev, "outcome", "") == "blocked":
+                run.blocked = True
         self._append_pending(run, item)
         if isinstance(item, events.PermissionNeeded) and not run.waiting:
             run.waiting = True
             self.window._set_status(f"会话需要授权：{run.title}", timeout_ms=5000)
         if isinstance(item, events.Finished):
             run.running = False
+            run.waiting = False
             if getattr(run, "finished_at", None) is None:
                 run.finished_at = time.monotonic()
             # 「最近」按轮次结束时间排：后台会话跑完这一刻盖时间戳，随后的刷新
@@ -640,14 +696,23 @@ class DesktopRuns:
             if view is not None and getattr(view, "_draining", False):
                 view._sync_running_rows()
                 view._refresh_pending = True
+            elif view is not None:
+                view.schedule_turn_end_refresh()
             else:
                 self.window._refresh_sessions()
             if run.had_error:
                 self.window._set_status(f"会话请求失败：{run.title}", timeout_ms=4200)
             elif run.was_cancelled:
                 self.window._set_status(f"会话已停止：{run.title}", timeout_ms=3500)
+            elif run.blocked:
+                self.window._set_status(f"会话任务未完成：{run.title}", timeout_ms=5000)
+            elif run.needs_input:
+                self.window._set_status(f"会话等待你补充信息：{run.title}", timeout_ms=5000)
             else:
                 self.window._set_status(f"会话已完成：{run.title}", timeout_ms=3500)
+        if not run.running:
+            # 这一轮到此为止：超出保留数的「已结束后台轮」把常驻资源让出来。
+            self._trim_finished_runs()
         return True
 
     def _filter_pending_after_history_render(self, run):
@@ -820,54 +885,64 @@ class DesktopRuns:
 
     def close(self):
         for run in self.runs.values():
+            if getattr(run, "released", False):
+                continue  # 常驻资源与用量在回收时已经落定
             if not run.running and run.controller.session_id is not None:
-                state = getattr(run, "state", None)
-                fields = getattr(run, "fields", None) or {}
-                if state is not None and getattr(state, "usage", None) is not None:
-                    base_in, base_out, base_cr, base_cw = state.usage
-                    total_in = int(base_in or 0)
-                    total_out = int(base_out or 0)
-                    cache_read = int(base_cr or 0)
-                    cache_write = int(base_cw or 0)
-                    last_input = getattr(state, "last_input", None)
-                else:
-                    total_in = int(fields.get("total_input_tokens", 0) or 0)
-                    total_out = int(fields.get("total_output_tokens", 0) or 0)
-                    cache_read = int(fields.get("cache_read_tokens", 0) or 0)
-                    cache_write = int(fields.get("cache_write_tokens", 0) or 0)
-                    last_input = fields.get("last_input_tokens")
-                for item in getattr(run, "pending", ()) or ():
-                    if isinstance(item, events.Usage):
-                        total_in += int(getattr(item, "input_tokens", 0) or 0)
-                        total_out += int(getattr(item, "output_tokens", 0) or 0)
-                    elif isinstance(item, events.ModelEvent):
-                        ev = item.event
-                        has_input = bool(
-                            getattr(ev, "input_tokens", 0)
-                            or getattr(ev, "cache_read", 0)
-                            or getattr(ev, "cache_write", 0)
-                        )
-                        total_in += int(getattr(ev, "input_tokens", 0) or 0)
-                        total_out += int(getattr(ev, "output_tokens", 0) or 0)
-                        if has_input:
-                            step_cr = max(0, int(getattr(ev, "cache_read", 0) or 0))
-                            step_cw = max(0, int(getattr(ev, "cache_write", 0) or 0))
-                            step_in = max(0, int(getattr(ev, "input_tokens", 0) or 0))
-                            last_input = (
-                                max(0, step_in - step_cr)
-                                if getattr(ev, "input_includes_cache", False)
-                                else max(0, step_in + step_cw)
-                            )
-                            cache_read = step_cr
-                            cache_write = step_cw
-                usage = (total_in, total_out, cache_read, cache_write)
-                if any(usage):
-                    run.controller.save_stats(
-                        usage=usage,
-                        last_input=last_input,
-                    )
+                self._persist_finished_usage(run)
             run.controller.close()
             if run.page is not None:
                 run.page.transcript.deleteLater()
         self.runs.clear()
         self.replay.clear()
+
+    def _persist_finished_usage(self, run):
+        """把后台轮攒下的用量写进档案。
+
+        前台轮收尾时就落盘了；在后台跑完的轮没有那一刻，只有这里（回收时）与
+        ``close()`` 两个机会。总量 = 切走时会话已有的用量 + 后台这一轮各条事件带来的增量。
+        """
+        state = getattr(run, "state", None)
+        fields = getattr(run, "fields", None) or {}
+        if state is not None and getattr(state, "usage", None) is not None:
+            base_in, base_out, base_cr, base_cw = state.usage
+            total_in = int(base_in or 0)
+            total_out = int(base_out or 0)
+            cache_read = int(base_cr or 0)
+            cache_write = int(base_cw or 0)
+            last_input = getattr(state, "last_input", None)
+        else:
+            total_in = int(fields.get("total_input_tokens", 0) or 0)
+            total_out = int(fields.get("total_output_tokens", 0) or 0)
+            cache_read = int(fields.get("cache_read_tokens", 0) or 0)
+            cache_write = int(fields.get("cache_write_tokens", 0) or 0)
+            last_input = fields.get("last_input_tokens")
+        for item in getattr(run, "pending", ()) or ():
+            if isinstance(item, events.Usage):
+                total_in += int(getattr(item, "input_tokens", 0) or 0)
+                total_out += int(getattr(item, "output_tokens", 0) or 0)
+            elif isinstance(item, events.ModelEvent):
+                ev = item.event
+                has_input = bool(
+                    getattr(ev, "input_tokens", 0)
+                    or getattr(ev, "cache_read", 0)
+                    or getattr(ev, "cache_write", 0)
+                )
+                total_in += int(getattr(ev, "input_tokens", 0) or 0)
+                total_out += int(getattr(ev, "output_tokens", 0) or 0)
+                if has_input and getattr(ev, "usage_purpose", "") != "reply_review":
+                    step_cr = max(0, int(getattr(ev, "cache_read", 0) or 0))
+                    step_cw = max(0, int(getattr(ev, "cache_write", 0) or 0))
+                    step_in = max(0, int(getattr(ev, "input_tokens", 0) or 0))
+                    last_input = (
+                        max(0, step_in - step_cr)
+                        if getattr(ev, "input_includes_cache", False)
+                        else max(0, step_in + step_cw)
+                    )
+                    cache_read = step_cr
+                    cache_write = step_cw
+        usage = (total_in, total_out, cache_read, cache_write)
+        if any(usage):
+            run.controller.save_stats(
+                usage=usage,
+                last_input=last_input,
+            )

@@ -405,7 +405,8 @@ class WriteFile(BaseTool):
             staged = prepare_backup(history, path)
             operation.publish(path, data, original)
             commit_backup(history, staged)
-            return Result(f"已写入 {path}（{len(data)} 字节）")
+            from ..ui_quality import probe_ui_content
+            return Result(f"已写入 {path}（{len(data)} 字节）", ui_probe=probe_ui_content(path, data))
         try:
             return await run_mutation(self.cwd, path, write)
         except SandboxViolation:
@@ -588,7 +589,8 @@ class EditFile(BaseTool):
             staged = prepare_backup(history, path)
             operation.publish(path, data, raw)
             commit_backup(history, staged)
-            return Result(f"已编辑 {path}（唯一匹配替换 {len(spans)} 处）")
+            from ..ui_quality import probe_ui_content
+            return Result(f"已编辑 {path}（唯一匹配替换 {len(spans)} 处）", ui_probe=probe_ui_content(path, data))
         try:
             return await run_mutation(self.cwd, path, edit)
         except SandboxViolation:

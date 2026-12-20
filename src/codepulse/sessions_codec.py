@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar, cast
@@ -54,6 +54,7 @@ class SessionMeta:
     explicitly_created: bool = False
     # Latest assistant prose, kept short for the sidebar's hover preview.
     preview: str = ""
+    needs_recovery: bool = False
 
 def _preview_text(content: str) -> str:
     """Flatten assistant markdown into a quiet one-paragraph card preview."""
@@ -172,6 +173,8 @@ def flush_deferred_cache_writes(pending: list[Any]) -> None:
     """Persist replay cache entries collected under `defer_cache_writes`."""
     for store, session_id, path, replay, before in pending:
         try:
+            if before is None or session_cache.fingerprint(path) != before:
+                continue  # Never publish an old view against a newer archive.
             _store_replay(store, session_id, path, replay, before)
         except OSError:
             _LOG.debug("延后写入会话缓存失败", exc_info=True)
@@ -212,6 +215,7 @@ def _recall_loaded_meta(path: Path, session_id: str, fingerprint: tuple[Any, ...
         meta.size_bytes,
         meta.explicitly_created,
         meta.preview,
+        meta.needs_recovery,
     )
 
 _CACHE_REWRITE_BYTES = 1024 * 1024
@@ -238,7 +242,7 @@ def _cached_replay(store: str, session_id: str, name: str, path: Path) -> tuple[
         return None
     try:
         replay = _ArchiveReplay.from_cache(hit.payload, keep_messages=(name == session_cache.STATE))
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return None
     replay.offset = hit.offset
     return replay, hit.exact
@@ -394,6 +398,9 @@ class _ArchiveReplay:
 
     def __init__(self, *, keep_messages: bool = True) -> None:
         self.keep_messages = keep_messages
+        self._reset()
+
+    def _reset(self) -> None:
         self.messages: list[Message] = []
         self.result_tail: list[Message] = []
         self.count = 0
@@ -403,7 +410,9 @@ class _ArchiveReplay:
         self.saved_title: str | None = None
         self.fallback_title: str | None = None
         self.active_title: str | None = None
-        self.preview = ""
+        self._preview = ""
+        self._preview_content: str | None = None
+        self.pending_preview: str | None = None
         self.original_seen = False
         self.updated = 0.0
         self.model = ""
@@ -466,12 +475,18 @@ class _ArchiveReplay:
                             skipped_pos += len(raw)
                             self._feed_skipped_meta(raw)
                     handle.seek(last_replace_pos)
-                    consumed = last_replace_pos
-                    for raw in handle:
-                        consumed += len(raw)
-                        self.feed(raw)
-                    self.offset = consumed
-                    return consumed
+                    raw = handle.readline()
+                    if self.feed(raw):
+                        consumed = last_replace_pos + len(raw)
+                        for raw in handle:
+                            consumed += len(raw)
+                            self.feed(raw)
+                        self.offset = consumed
+                        return consumed
+                    # A syntactically valid marker can contain a malformed
+                    # message. Nothing before it may be discarded in that case.
+                    self._reset()
+                    self.last_replace_pos = -1
                 for raw in prefix_raws:
                     self.feed(raw)
                 consumed = prefix_end
@@ -520,11 +535,12 @@ class _ArchiveReplay:
         except (ValueError, TypeError, KeyError, AttributeError):
             return
 
-    def feed(self, raw: bytes) -> None:
+    def feed(self, raw: bytes) -> bool:
+        """Apply one record, reporting whether it actually replaced history."""
         try:
             record = json.loads(raw.decode("utf-8", errors="replace"))
             if not isinstance(record, dict):
-                return
+                return False
             if record.get("type") == "metadata" and record.get("explicitly_created") is True:
                 self.explicitly_created = True
             raw_ts = record.get("ts")
@@ -533,7 +549,11 @@ class _ArchiveReplay:
                 timestamp = 0.0
             kind = record.get("type")
             if kind in {"compact", "compact_boundary", "snapshot"}:
-                replacement = [_sessions_symbol('_valid_message', _valid_message)(item) for item in record["messages"]] if "messages" in record else []
+                entries = record.get("messages", [] if kind == "compact_boundary" else None)
+                if not isinstance(entries, list):
+                    return False
+                validate = _sessions_symbol('_valid_message', _valid_message)
+                replacement = [validate(item) for item in entries]
                 # compact/snapshot 是"一批消息共用一条记录"的载体：旧版本压缩
                 # 写出的 <context-summary> 没有 created_at，桌面端重放会把这行
                 # 画成 "--:--"。与普通消息同口径，用记录 ts 给缺失者兜底。
@@ -547,6 +567,22 @@ class _ArchiveReplay:
                     if raw_title in PLACEHOLDER_TITLES:
                         # 回滚到空会话会写入占位标题快照；清掉回滚前遗留的首句回退标题。
                         self.fallback_title = None
+            elif kind == "metadata" and self.keep_messages and "patch" in record:
+                index = record.get("index")
+                patch = record["patch"]
+                # A resumed controller sees only the verified prefix until all
+                # tool results arrive. A patch to that prefix remains valid.
+                count = record.get("count")
+                if (isinstance(count, int) and count in (self.count, self.last_valid)
+                        and isinstance(index, int) and 0 <= index < count
+                        and isinstance(patch, dict) and patch.keys() <= {"turn_status", "turn_error", "completion_report"}
+                        and isinstance(patch.get("turn_status", ""), str)
+                        and isinstance(patch.get("turn_error", ""), str)
+                        and isinstance(patch.get("completion_report", {}), dict)):
+                    target = self.messages if index < self.last_valid else self.result_tail
+                    pos = index if index < self.last_valid else index - self.last_valid
+                    if pos < len(target) and target[pos].role == record.get("target_role"):
+                        target[pos] = replace(target[pos], **patch)
             elif kind != "metadata":
                 message = _sessions_symbol('_valid_message', _valid_message)(record)
                 if message.created_at is None and timestamp > 0:
@@ -556,17 +592,21 @@ class _ArchiveReplay:
             self.updated = max(self.updated, timestamp)
             self.model = record.get("model", "") or self.model
             self.provider = record.get("provider", "") or self.provider
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return
+            return kind in {"compact", "compact_boundary", "snapshot"}
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return False
 
     def _replace(self, replacement: list[Message]) -> None:
         self.messages = []
+        self.unit_entries = None
         self.result_tail = []
         self.count = 0
         self.last_valid = 0
         self.pending = set()
         self.stopped = False
-        self.preview = ""
+        self._preview = ""
+        self._preview_content = None
+        self.pending_preview = None
         self.active_title = None
         for message in replacement:
             self._accept(message)
@@ -598,14 +638,31 @@ class _ArchiveReplay:
             if candidate:
                 self.active_title = candidate
         if message.role == "assistant" and message.content.strip():
-            self.preview = _preview_text(message.content)
+            # Most of a transcript is never shown in a hover card. Keep one
+            # candidate by reference and format only the final committed one.
+            if self.pending:
+                self.pending_preview = _preview_text(message.content)
+            else:
+                self._preview_content = message.content
+                self.pending_preview = None
         if self.keep_messages:
             self.result_tail.append(message)
         if not self.pending:
             self.last_valid = self.count
+            if self.pending_preview is not None:
+                self._preview_content = None
+                self._preview, self.pending_preview = self.pending_preview, None
             if self.keep_messages:
+                self.unit_entries = None
                 self.messages.extend(self.result_tail)
                 self.result_tail.clear()
+
+    @property
+    def preview(self) -> str:
+        if self._preview_content is not None:
+            self._preview = _preview_text(self._preview_content)
+            self._preview_content = None
+        return self._preview
 
     def _remember_original(self, message: Message) -> None:
         """标题回退口径：原始流里第一条有正文的用户消息（`title_from_messages`）。"""
@@ -625,9 +682,14 @@ class _ArchiveReplay:
                  or "未命名会话")
         return SessionMeta(session_id, title, self.updated or stat.st_mtime, self.last_valid,
                            self.model, self.provider, stat.st_size, self.explicitly_created,
-                           self.preview)
+                           self.preview, bool(self.pending or self.stopped))
 
     # ── 缓存往返 ────────────────────────────────────────────────────────
+
+    def detach_for_cache(self) -> None:
+        # Conversation appends and patches its list in place while the desktop
+        # worker is queued. Keep cache entries paired with the original offset.
+        self.messages = list(self.messages)
 
     def cache_payload(self, position: dict[str, Any], *, with_messages: bool) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -645,6 +707,7 @@ class _ArchiveReplay:
             "provider": self.provider,
             "explicitly_created": self.explicitly_created,
             "preview": self.preview,
+            "pending_preview": self.pending_preview,
             **({"replace_pos": self.last_replace_pos} if self.last_replace_pos is not None else {}),
         }
         if with_messages:
@@ -654,8 +717,12 @@ class _ArchiveReplay:
             payload["result_tail"] = [_message_to_dict(m, include_tool_calls=False) for m in self.result_tail]
             unit_source = self.unit_source
             if unit_source is not None and not self.result_tail:
-                unit_source.units()
-                exported = unit_source._export_unit_cache()
+                # Desktop loads already warmed the live token estimates. A
+                # deferred write must neither recompute them nor attach estimates
+                # for a newer, equally sized conversation.
+                if unit_source.history is self.messages:
+                    unit_source.units()
+                exported = unit_source._export_unit_cache(expected=self.messages)
                 if exported is not None and len(exported) == len(self.messages):
                     payload["unit_entries"] = exported
                 self.unit_source = None
@@ -686,6 +753,11 @@ class _ArchiveReplay:
                     replay.unit_entries = parsed_units
         replay.count = int(payload["count"])
         replay.last_valid = int(payload["last_valid"])
+        if not 0 <= replay.last_valid <= replay.count or (keep_messages and (
+            len(replay.messages) != replay.last_valid
+            or len(replay.result_tail) != replay.count - replay.last_valid
+        )):
+            raise ValueError("会话缓存消息计数不一致")
         replay.pending = set(payload["pending"])
         replay.stopped = bool(payload["stopped"])
         replay.saved_title = payload["saved_title"]
@@ -696,7 +768,9 @@ class _ArchiveReplay:
         replay.model = payload["model"] or ""
         replay.provider = payload["provider"] or ""
         replay.explicitly_created = bool(payload["explicitly_created"])
-        replay.preview = str(payload.get("preview", ""))
+        replay._preview = str(payload.get("preview", ""))
+        pending_preview = payload.get("pending_preview")
+        replay.pending_preview = pending_preview if isinstance(pending_preview, str) else None
         replay.offset = int(payload["position"]["offset"])
         return replay
 
@@ -745,9 +819,12 @@ def _valid_count(value: object) -> int | None:
 
 USAGE_FILE_NAME = "usage.json"
 
-def read_usage(directory: str | Path) -> tuple[int, int, int, int]:
-    """读会话目录记着的累计用量；文件缺失或损坏都回 (0, 0, 0, 0)。"""
-    usage = _valid_usage(_read_stats(directory).get("usage"))
+def read_usage(directory: str | Path, *, strict: bool = False) -> tuple[int, int, int, int]:
+    """默认容忍统计文件损坏。预算计算可要求报告读取错误。"""
+    stats = _read_stats(directory, strict=strict)
+    usage = _valid_usage(stats.get("usage"))
+    if strict and "usage" in stats and usage is None:
+        raise ValueError("会话用量字段无效")
     return usage if usage is not None else (0, 0, 0, 0)
 
 def read_compactions(directory: str | Path) -> int:
@@ -771,12 +848,18 @@ def write_compactions(directory: str | Path, count: object) -> None:
     if clean is not None:
         _write_stats(directory, compactions=clean)
 
-def _read_stats(directory: str | Path) -> dict[str, Any]:
+def _read_stats(directory: str | Path, *, strict: bool = False) -> dict[str, Any]:
     """旁挂统计原样读出来；不是合法对象就当空。"""
     try:
         payload = json.loads(win_long_path(Path(directory) / USAGE_FILE_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError, TypeError):
+        if strict:
+            raise
+        return {}
+    if strict and not isinstance(payload, dict):
+        raise ValueError("会话统计文件格式无效")
     return payload if isinstance(payload, dict) else {}
 
 def _write_stats(

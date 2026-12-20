@@ -462,6 +462,117 @@ _VECTOR_FACTS = r'''() => {
 }'''
 
 
+_CANVAS_STATE_STACK_INIT_SCRIPT = r'''(() => {
+    if (window.__codepulseCanvasStackGuard) return;
+    const proto = typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype;
+    if (!proto || typeof proto.save !== 'function' || typeof proto.restore !== 'function') return;
+
+    const tracked = new Set();
+    const stateMap = new WeakMap();
+    const ensureEntry = ctx => {
+        let entry = stateMap.get(ctx);
+        if (!entry) {
+            entry = {ctx, depth: 0, leakedFrames: 0, netDelta: 0, lastTransform: null};
+            stateMap.set(ctx, entry);
+            tracked.add(entry);
+        }
+        return entry;
+    };
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    if (typeof origGetContext === 'function') {
+        HTMLCanvasElement.prototype.getContext = function(type, ...rest) {
+            const ctx = origGetContext.call(this, type, ...rest);
+            if (ctx && type === '2d') ensureEntry(ctx);
+            return ctx;
+        };
+    }
+
+    const origSave = proto.save;
+    const origRestore = proto.restore;
+    proto.save = function() {
+        ensureEntry(this).depth += 1;
+        return origSave.apply(this, arguments);
+    };
+    proto.restore = function() {
+        const entry = ensureEntry(this);
+        if (entry.depth > 0) entry.depth -= 1;
+        return origRestore.apply(this, arguments);
+    };
+
+    let rafNesting = 0;
+    const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+    if (origRaf) {
+        window.requestAnimationFrame = function(cb) {
+            if (typeof cb !== 'function') return origRaf(cb);
+            return origRaf(ts => {
+                const outermost = rafNesting === 0;
+                const before = outermost ? [] : null;
+                if (outermost) {
+                    for (const entry of tracked) {
+                        const c = entry.ctx && entry.ctx.canvas;
+                        if (c && c.isConnected) before.push([entry, entry.depth]);
+                    }
+                }
+                rafNesting += 1;
+                try {
+                    return cb(ts);
+                } finally {
+                    rafNesting -= 1;
+                    if (outermost && before) {
+                        for (const [entry, d0] of before) {
+                            const delta = entry.depth - d0;
+                            if (delta > 0) {
+                                entry.leakedFrames += 1;
+                                entry.netDelta += delta;
+                                try {
+                                    const m = entry.ctx.getTransform();
+                                    entry.lastTransform = {
+                                        a: +m.a.toFixed(2), b: +m.b.toFixed(2),
+                                        c: +m.c.toFixed(2), d: +m.d.toFixed(2),
+                                        e: +m.e.toFixed(1), f: +m.f.toFixed(1),
+                                    };
+                                } catch (_err) {}
+                            }
+                        }
+                    }
+                }
+            });
+        };
+    }
+
+    window.__codepulseCanvasStackGuard = {
+        report() {
+            const leaks = [];
+            for (const entry of tracked) {
+                const c = entry.ctx && entry.ctx.canvas;
+                if (!c || !c.isConnected) continue;
+                if (entry.leakedFrames >= 2 && entry.netDelta >= 2) {
+                    const sel = c.id ? '#' + c.id : 'canvas';
+                    leaks.push({
+                        selector: sel,
+                        leaked_frames: entry.leakedFrames,
+                        net_delta: entry.netDelta,
+                        depth: entry.depth,
+                        transform: entry.lastTransform,
+                    });
+                }
+            }
+            return leaks;
+        },
+    };
+})();'''
+
+
+def _check_canvas_state_stack(page):
+    """Return Canvas 2D contexts that leaked ctx.save() across animation frames."""
+    try:
+        res = page.evaluate('() => window.__codepulseCanvasStackGuard ? window.__codepulseCanvasStackGuard.report() : []')
+        return res if isinstance(res, list) else []
+    except Exception:
+        return []
+
+
 def canvas_facts(page):
     """Canvas backbuffer vs CSS size; the direct evidence for a blurry render."""
     try:
@@ -602,6 +713,7 @@ def run_plan(url, plan, output):
                     context.route('**/*', _offline_route)
                 try:
                     page = context.new_page()
+                    page.add_init_script(_CANVAS_STATE_STACK_INIT_SCRIPT)
                     page.set_default_timeout(5000)
                     errors, blocked_external = [], []
                     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -761,6 +873,19 @@ def run_plan(url, plan, output):
                                 logging.getLogger(__name__).debug("自动截取主图形区域失败", exc_info=True)
                     if errors:
                         raise AssertionError('浏览器运行错误：' + _format_browser_errors(errors, blocked_external))
+                    stack_leaks = _check_canvas_state_stack(page)
+                    if stack_leaks:
+                        first = stack_leaks[0]
+                        tr = first.get('transform') or {}
+                        tr_desc = (
+                            f"，末帧 transform=({tr.get('a')}, {tr.get('b')}, {tr.get('c')}, {tr.get('d')}, {tr.get('e')}, {tr.get('f')})"
+                            if tr else ''
+                        )
+                        raise AssertionError(
+                            f'{width}px 视口 Canvas 2D 状态栈泄漏：{first.get("selector", "canvas")} '
+                            f'在 {first.get("leaked_frames")} 帧动画中净多出 {first.get("net_delta")} 次 ctx.save(){tr_desc}；'
+                            '请检查所有绘制函数（含 Boss/特效分支）是否严格配对 ctx.save()/ctx.restore()，避免后续实体坐标偏移与鼠标错位'
+                        )
                     # 纯展示的 canvas 或 SVG 场景没有两处可交互，画面指标可以顶替交互断言；
                     # 省略 plan 的默认静态 HTML 冒烟测试同样允许零交互检查。
                     if len(checks) < 2 and not plan.get('smoke') and not (wants_visual and (facts or v_facts)):

@@ -89,7 +89,8 @@ class ReferenceChrome:
             show_overview = (not show_dest) and bool(getattr(w, "showing_chat", False))
             if overview_ctrl.topbar_button.isVisible() != show_overview:
                 overview_ctrl.topbar_button.setVisible(show_overview)
-            if not show_overview and overview_ctrl.is_floating_visible():
+            # 欢迎页也可从后台任务胶囊打开浮窗。返回欢迎页时由 sync_chat_mode 收起旧面板。
+            if show_dest and overview_ctrl.is_floating_visible():
                 overview_ctrl.hide_floating()
         # 面板打开时顶栏那枚开关让位给面板自己的标题栏按钮。
         w.file_workspace.sync_toggle_visibility()

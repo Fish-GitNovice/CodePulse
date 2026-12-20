@@ -1205,3 +1205,44 @@ def test_duplicate_ids_and_mega_pipe_strokes_blocked_in_figure_mode(tmp_path):
     with _serve_local_html(pipe_html) as url:
         with pytest.raises(AssertionError, match='超粗圆头空心管线'):
             run_plan(url, {**_default_smoke_plan(), 'figure': True}, tmp_path / 'out-pipe')
+
+
+def test_ui_test_blocks_canvas_2d_save_restore_stack_leak(tmp_path):
+    from codepulse.ui_test import _default_smoke_plan, _serve_local_html, run_plan
+
+    def _make_canvas_html(*, leak: bool) -> str:
+        extra_restore = '' if leak else 'ctx.restore();'
+        return (
+            '<!doctype html><html><body style="margin:0;overflow:hidden;background:#050816">'
+            '<canvas id="game" style="display:block;width:100vw;height:100vh"></canvas>'
+            '<script>'
+            'const c = document.getElementById("game");'
+            'const ctx = c.getContext("2d");'
+            'function resize(){ c.width = innerWidth; c.height = innerHeight; }'
+            'resize(); addEventListener("resize", resize);'
+            'function loop(){'
+            '  ctx.setTransform(1,0,0,1,0,0);'
+            '  ctx.fillStyle = "#0b1a36"; ctx.fillRect(0,0,c.width,c.height * 0.55);'
+            '  ctx.fillStyle = "#f4e285"; ctx.fillRect(0,c.height * 0.55,c.width,c.height * 0.45);'
+            '  ctx.save(); ctx.translate(220, 120);'
+            '  ctx.save(); ctx.fillStyle = "#ff4570"; ctx.fillRect(-80,-40,160,80);'
+            f'  {extra_restore}'
+            '  ctx.restore();'
+            '  ctx.fillStyle = "#38efff"; ctx.fillRect(80, 160, 140, 140);'
+            '  requestAnimationFrame(loop);'
+            '}'
+            'requestAnimationFrame(loop);'
+            '</script></body></html>'
+        )
+
+    leaking = tmp_path / 'leak_game.html'
+    leaking.write_text(_make_canvas_html(leak=True), encoding='utf-8')
+    with _serve_local_html(leaking) as url:
+        with pytest.raises(AssertionError, match='Canvas 2D 状态栈泄漏'):
+            run_plan(url, _default_smoke_plan(), tmp_path / 'out-leak')
+
+    clean = tmp_path / 'clean_game.html'
+    clean.write_text(_make_canvas_html(leak=False), encoding='utf-8')
+    with _serve_local_html(clean) as url:
+        report = run_plan(url, _default_smoke_plan(), tmp_path / 'out-clean')
+        assert len(report['viewports']) == 2

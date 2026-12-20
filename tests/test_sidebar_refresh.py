@@ -1450,8 +1450,8 @@ def test_expanding_recent_keeps_project_tree_and_heading_in_place(client, qapp, 
         assert settings.geometry() == settings_geometry
         chip_row = settings.parentWidget()
         margins = chip_row.layout().contentsMargins()
-        # The settings button fills its footer row container.
-        assert settings.width() == chip_row.width() - margins.left() - margins.right()
+        # The compact gear settings button stays right-aligned in the account/settings footer bar.
+        assert settings.width() > 0 and settings.x() >= margins.left()
         assert settings.x() + settings.width() == chip_row.width() - margins.right()
         assert recent.height() == recent.maximumHeight()
         assert recent.verticalScrollBar().maximum() == 0
@@ -2037,6 +2037,58 @@ def test_reentering_the_same_row_after_leave_shows_the_hover_card_again(client, 
     qapp.processEvents()
     assert navigation.hover_card.isVisible()
     assert navigation.hover_card.title.text() == item.text()
+
+
+def test_session_hover_card_has_fixed_width_and_stays_clear_of_conversation(client, qapp):
+    """侧栏会话悬浮卡保持固定宽度（短标题不缩窄），并留在左侧留白内不遮挡对话内容。"""
+    from codepulse.desktop.shell.desktop_navigation import TIP_ROLE
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_popup import CARD_GUTTER_GAP, POPUP_MARGIN
+
+    client.show()
+    client._set_chat_mode(True)
+    listing = client.recent_box
+    navigation = client.sidebar_navigation
+    assert listing.count() >= 2
+    short_item = listing.item(0)
+    long_item = listing.item(1)
+    short_item.setData(TIP_ROLE, ("你知道一人之下吗？", 1_700_000_000.0, "默认工作区", ""))
+    long_item.setData(
+        TIP_ROLE,
+        ("你是一位资深 HTML5 游戏开发工程师与视觉设计师。请帮我制作一款高完成度、具有视觉冲击力的飞机大战游戏",
+         1_700_000_000.0, "飞机大战", ""),
+    )
+
+    previous_size = typography._ui_font_size
+    try:
+        for font_size in (14, 15, 16, 18):
+            typography.set_ui_font_size(font_size)
+            for win_w in (1440, 1536, 1680, 1707, 1920):
+                client.resize(win_w, 900)
+                client._layout_stage()
+                qapp.processEvents()
+                conv_left = client.transcript.viewport().mapTo(client, QPoint(0, 0)).x()
+
+                _, short_anchor = _row_anchor(client, listing, 0)
+                listing.rowHovered.emit(short_item, short_anchor)
+                qapp.processEvents()
+                card = navigation.hover_card
+                assert card.isVisible()
+                short_width = card.width()
+                short_visual_right = card.x() + card.width() - POPUP_MARGIN
+                assert short_visual_right <= conv_left - CARD_GUTTER_GAP
+
+                _, long_anchor = _row_anchor(client, listing, 1)
+                listing.rowHovered.emit(long_item, long_anchor)
+                qapp.processEvents()
+                assert card.isVisible()
+                long_width = card.width()
+                long_visual_right = card.x() + card.width() - POPUP_MARGIN
+                assert long_width == short_width
+                assert long_visual_right <= conv_left - CARD_GUTTER_GAP
+                navigation._hide_session_card()
+    finally:
+        typography.set_ui_font_size(previous_size)
 
 
 # ── 侧栏项目树：项目行 + 缩进在下面的会话 ──────────────────────

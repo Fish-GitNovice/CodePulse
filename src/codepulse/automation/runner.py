@@ -29,7 +29,12 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
     lock_path.parent.mkdir(exist_ok=True)
     try:
         with FileLock(str(lock_path), timeout=0):
-            task = store.get(task_id)
+            try:
+                task = store.get(task_id)
+            except ValueError:
+                return
+            if scheduled and task['state'] != 'active':
+                return
             if revision is not None and task['spec'].get('revision') != revision:
                 return
             spec = task['spec']
@@ -51,7 +56,9 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                         end_at = end_at.replace(tzinfo=timezone.utc)
                     if end_at < datetime.now(timezone.utc):
                         return
-            run_id = store.begin(task)
+            run_id = store.begin(task, scheduled=scheduled)
+            if run_id is None:
+                return
             if spec['kind'] == 'reminder':
                 store.finish(run_id, 'completed', spec['prompt'])
             else:
@@ -115,12 +122,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                 except Exception as exc:
                     logging.getLogger(__name__).exception("后台任务调度执行失败 (%s)", run_id)
                     store.finish(run_id, 'failed', f'{type(exc).__name__}：后台任务运行异常；请检查工作目录和运行日志 {logfile}。')
-            try:
-                current = store.get(task_id)
-                if scheduled and current['spec'].get('revision') == spec.get('revision') and spec['trigger'] == 'date':
-                    store.state(task_id, 'completed')
-            except ValueError:
-                pass
+            if scheduled and spec['trigger'] == 'date':
+                store.complete_once(task)
             notification = spec.get('notifications', 'all')
             with store.connect() as db:
                 row = db.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()
@@ -128,7 +131,9 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
             if notification == 'all' or (notification == 'important' and status != 'completed'):
                 notify(store.home, run_id)
     except Timeout:
-        run_id = store.begin(task)
+        run_id = store.begin(task, scheduled=scheduled)
+        if run_id is None:
+            return
         store.finish(run_id, 'skipped', '此任务仍在执行，本次触发已跳过，避免重复副作用。')
 
 

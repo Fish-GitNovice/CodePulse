@@ -348,6 +348,41 @@ def test_an_appended_archive_replays_only_the_tail(tmp_path, monkeypatch):
     assert meta.title == "原始标题"
 
 
+def _link_directory(target, link) -> bool:
+    """把 ``link`` 指向 ``target``：Windows 用 junction（不需要特权），其余用符号链接。"""
+    try:
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        return False
+    return True
+
+
+def test_listing_skips_session_dirs_linked_from_outside(tmp_path):
+    """会话目录里指向外部的链接（junction / 符号链接）不能被列出来。
+
+    列表改用目录扫描带回的属性判定，不再逐条 ``Path.resolve()``；实现换了，
+    「不跟着链接走出项目」的防护口径不能跟着松。
+    """
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    save_session(str(project), "real0001", _make_conversation())
+    save_session(str(outside), "linked01", _make_conversation())
+    link = sessions_module.sessions_dir(str(project)) / "linked01"
+    if not _link_directory(sessions_module.sessions_dir(str(outside)) / "linked01", link):
+        pytest.skip("当前系统创建不了目录链接")
+    try:
+        listed = [meta.session_id for meta in list_sessions(str(project))]
+    finally:
+        # 只摘掉链接本身，不动它指向的目录。
+        link.rmdir()
+
+    assert listed == ["real0001"]
+
+
 def test_a_rewritten_archive_is_rescanned(tmp_path, monkeypatch):
     """对照：档案被原地改写（非追加）时，位置校验不过，必须退回整档重扫。"""
     conversation = _make_conversation()

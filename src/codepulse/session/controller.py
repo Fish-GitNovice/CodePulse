@@ -64,10 +64,11 @@ class SessionController:
             raise RuntimeError("不能在回复生成期间替换会话")
         old = getattr(self, "_conversation", None)
         if old is not None:
-            old.on_append = old.on_replace = None
+            old.on_append = old.on_replace = old.on_patch = None
         self._conversation = conversation
         conversation.on_append = self.append
         conversation.on_replace = self.replace
+        conversation.on_patch = self.patch
 
     @property
     def identity(self) -> SessionIdentity:
@@ -194,6 +195,13 @@ class SessionController:
         writer.mark_created()
         assert self.session_id is not None
         return self.session_id
+
+    def patch(self, update: tuple[int, int, str, dict[str, Any]]) -> None:
+        try:
+            self.ensure_writer().patch(update)
+        except Exception as exc:
+            self.persistence_error = exc
+            raise
 
     def replace(self, messages: list[Message]) -> None:
         try:

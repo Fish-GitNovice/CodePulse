@@ -31,6 +31,7 @@ import time
 import uuid
 import re
 import shutil
+import stat
 import threading
 from collections import deque
 from dataclasses import replace
@@ -222,6 +223,28 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     return io_path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(io_path))
 
 
+# Windows 重解析点里「名字替代」这一类的标志位：符号链接、junction/挂载点、WSL 链接。
+# 这类条目的名字只是指向别处的入口，不是它自己的数据；云文件占位、去重等重解析点
+# 没有这一位，仍按普通文件对待。
+_REPARSE_NAME_SURROGATE = 0x20000000
+
+
+def _scanned_entry_is_link(entry: os.DirEntry[str]) -> bool:
+    """:func:`_is_reparse_or_symlink` 的目录扫描版，不额外解析路径。
+
+    ``list_sessions`` 每次刷新都要过一遍整个会话目录，逐条 ``Path.resolve()`` 是这段
+    最贵的一步（约占单条开销的三分之二）。Windows 上 ``DirEntry.stat`` 直接复用
+    ``FindNextFile`` 已经带回的属性，判定不多花一次系统调用。
+    """
+    if os.name != "nt":
+        return entry.is_symlink()
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return True
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0) & _REPARSE_NAME_SURROGATE)
+
+
 def get_session_file_path(cwd: str | Path, session_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         raise ValueError("无效的会话 ID")
@@ -289,7 +312,7 @@ def forget_session_meta(cwd: str | Path, session_id: str) -> None:
             _LOADED_META_CACHE.pop((str(archive), session_id), None)
     with _META_CACHE_LOCK:
         for base in {str(cwd), str(Path(cwd).resolve())}:
-            key = (base, session_id)
+            key = (current_client(), base, session_id)
             _LAST_META.pop(key, None)
             _LAST_META_FINGERPRINT.pop(key, None)
 
@@ -343,7 +366,10 @@ class Writer:
         if legacy is not None:
             metadata, conversation = legacy
             self.had_records = True
+            self._needs_recovery = False
             try:
+                if self._recorded_usage is None and any(conversation.usage):
+                    self.save_usage(conversation.usage)
                 self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in conversation.messages()],
                              "title": metadata.title, "model": metadata.model, "provider": metadata.provider},
                             timestamp=max(time.time(), metadata.updated_at + .000001))
@@ -365,6 +391,10 @@ class Writer:
         self._recorded_model = stored.model if stored is not None else ""
         self._recorded_provider = stored.provider if stored is not None else ""
         self._explicitly_created = stored.explicitly_created if stored is not None else False
+        self._needs_recovery = bool(stored and stored.needs_recovery)
+        # A long-lived writer may outlive a cancelled tool call. Track new
+        # chains locally so successful tools never require an archive reload.
+        self._chain = _ArchiveReplay(keep_messages=False)
         # A truncated crash tail must not consume the first record appended on resume.
         if size:
             with io_path.open("rb") as handle:
@@ -374,13 +404,14 @@ class Writer:
                     self._file.flush()
                     os.fsync(self._file.fileno())
 
-    def _write(self, record: dict[str, Any], *, timestamp: float | None = None, sync: bool = True) -> None:
+    def _write(self, record: dict[str, Any], *, timestamp: float | None = None, sync: bool = True) -> bytes | None:
         with self._lock:
             if self._file.closed:
-                return
+                return None
             stamp = max(time.time() if timestamp is None else timestamp, self._timestamp_floor + .000001)
             record = {"model": self.model, "provider": self.provider, **record, "ts": stamp}
-            self._file.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+            encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+            self._file.write(encoded)
             # Flush Python/stdio buffer to OS cache immediately so concurrent
             # readers see every appended record; defer costly NTFS fsync on hot
             # streaming appends until flush()/replace_all()/save()/close().
@@ -392,20 +423,57 @@ class Writer:
             self._timestamp_floor = stamp
             self._recorded_model = record.get("model", "") or self._recorded_model
             self._recorded_provider = record.get("provider", "") or self._recorded_provider
+            return encoded
 
     def append(self, message: Message, model: str | None = None, is_first: bool = False, *, sync: bool = False) -> None:
         if model is not None:
             self.model = model
-        record = _message_to_dict(message)
-        self._write(record, sync=sync)
+        with self._lock:
+            if (self._needs_recovery or self._chain.pending or self._chain.stopped) and not message.tool_results:
+                # A partial set of tool results may still leave an incomplete chain.
+                # Keep the raw log intact and commit a clean boundary on resume.
+                before = session_cache.fingerprint(self.path)
+                meta, recovered = _load_jsonl(self.path, self.session_id, cache_write=False)
+                if before is None or before != session_cache.fingerprint(self.path):
+                    raise OSError("恢复期间会话已变化，请重新加载")
+                if meta.needs_recovery:
+                    self.replace_all(recovered.messages())
+                self._needs_recovery = False
+            self._write(_message_to_dict(message), sync=sync)
+            if message.tool_uses or message.tool_results:
+                self._chain._accept(message)
+
+    def patch(self, update: tuple[int, int, str, dict[str, Any]]) -> None:
+        index, count, role, changes = update
+        self._write({"type": "metadata", "index": index, "count": count,
+                     "target_role": role, "patch": changes})
 
     def replace_all(self, messages: list[Message]) -> None:
         # Unlike marker + N writes, a crash cannot restore a half-written replacement.
-        self._write({"type": "compact", "messages": [_message_to_dict(m) for m in messages]})
+        with self._lock:
+            self._write({"type": "compact", "messages": [_message_to_dict(m) for m in messages]})
+            self._reset_chain(messages)
 
-    def snapshot(self, messages: list[Message], title: str) -> None:
+    def _reset_chain(self, messages: list[Message]) -> None:
+        self._needs_recovery = False
+        self._chain = _ArchiveReplay(keep_messages=False)
+        for message in messages:
+            if self._chain.pending or message.tool_uses or message.tool_results:
+                self._chain._accept(message)
+                if self._chain.stopped:
+                    break
+
+    def snapshot(self, messages: list[Message], title: str, *, replay: _ArchiveReplay | None = None) -> None:
         """One durable record replaces the view without truncating the log."""
-        self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title})
+        with self._lock:
+            start = self._file.tell() if replay is not None else 0
+            encoded = self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title})
+            self._reset_chain(messages)
+            if replay is not None and encoded is not None:
+                # Validate the exact serialized bytes without re-opening a large archive.
+                replay.feed(encoded)
+                replay.offset = start + len(encoded)
+                replay.last_replace_pos = start
 
     def save_metadata(self) -> None:
         if ((self.model and self.model != self._recorded_model)
@@ -514,51 +582,40 @@ def _load_jsonl(path: Path, session_id: str, *, cache_write: bool = True) -> tup
     defer = bool(getattr(_DEFERRED_CACHE_LOCAL, "defer", False))
     pending = getattr(_DEFERRED_CACHE_LOCAL, "pending", None)
     store = _store_root(path)
+    # Associate a parsed view only with the revision observed before reading.
+    # A concurrent append must invalidate the view, even if stats load slowly.
+    before = session_cache.fingerprint(path)
     cached = _cached_replay(store, session_id, session_cache.STATE, path) if store is not None else None
     if cached is not None:
         replay, exact = cached
+        start = replay.offset
         if not exact:
-            start = replay.offset
-            before = session_cache.fingerprint(path)
             replay.feed_file(path, start)
-            conv = Conversation(replay.messages)
-            replay.unit_source = conv
-            # 每次打开都重写大缓存会拖慢命中路径；只有尾部攒到一定量才回写，
-            # 平时的重复打开只是重放这点新增记录。
-            if cache_write and replay.offset - start >= _CACHE_REWRITE_BYTES and store is not None:
-                if defer and pending is not None:
-                    pending.append((store, session_id, path, replay, before))
-                else:
-                    _store_replay(store, session_id, path, replay, before)
-        else:
-            before = session_cache.fingerprint(path)
-            conv = Conversation(replay.messages)
-            if replay.unit_entries is not None:
-                conv._hydrate_unit_cache(replay.unit_entries)
-        meta = replay.meta(path, session_id)
-        _remember_loaded_meta(path, session_id, session_cache.fingerprint(path) or before, meta)
-        return meta, conv
-    before = session_cache.fingerprint(path)
-    replay = _ArchiveReplay()
-    if store is not None:
-        meta_hit = session_cache.read(store, session_id, session_cache.META, path)
-        if meta_hit is not None and "replace_pos" in meta_hit.payload:
-            raw_rpos = meta_hit.payload.get("replace_pos")
-            if isinstance(raw_rpos, int):
-                replay._known_replace_pos = raw_rpos
-                replay._known_replace_upto = meta_hit.offset
-    replay.feed_file(path)
+        should_cache = not exact and replay.offset - start >= _CACHE_REWRITE_BYTES
+    else:
+        replay = _ArchiveReplay()
+        if store is not None:
+            meta_hit = session_cache.read(store, session_id, session_cache.META, path)
+            if meta_hit is not None:
+                raw_rpos = meta_hit.payload.get("replace_pos")
+                if isinstance(raw_rpos, int) and -1 <= raw_rpos < meta_hit.offset:
+                    replay._known_replace_pos = raw_rpos
+                    replay._known_replace_upto = meta_hit.offset
+        replay.feed_file(path)
+        should_cache = True
     conv = Conversation(replay.messages)
-    replay.unit_source = conv
-    if store is not None and cache_write:
+    if replay.unit_entries is not None:
+        conv._hydrate_unit_cache(replay.unit_entries)
+    if should_cache and store is not None and cache_write:
+        replay.unit_source = conv
         if defer and pending is not None:
+            replay.detach_for_cache()
             pending.append((store, session_id, path, replay, before))
         else:
             _store_replay(store, session_id, path, replay, before)
     meta = replay.meta(path, session_id)
-    _remember_loaded_meta(path, session_id, session_cache.fingerprint(path) or before, meta)
+    _remember_loaded_meta(path, session_id, before, meta)
     return meta, conv
-
 
 # 尾部攒到这个字节数才回写磁盘缓存：小追加不值得每次打开都重写大缓存。
 
@@ -655,51 +712,26 @@ def save_session(
                 saved_title = previous["title"]
         except (OSError, ValueError, AttributeError):
             pass
-    meta = SessionMeta(
-        session_id=session_id,
-        title=title if title is not None else saved_title if saved_title is not None else title_from_messages(messages),
-        updated_at=time.time(),
-        message_count=len(messages),
-        model=model,
-        provider=provider,
-        preview=_last_assistant_preview(messages),
-    )
+    override = title if title is not None else saved_title
+    snapshot_title = override if override is not None else title_from_messages(messages)
     with Writer(cwd, session_id, model=model, provider=provider) as writer:
-        if title is not None or saved_title is not None:
-            _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": meta.title})
-        writer.snapshot(messages, meta.title)
-        recorded_ts = writer._timestamp_floor
-        recorded_model = writer._recorded_model
-        recorded_provider = writer._recorded_provider
-        explicitly_created = writer._explicitly_created
+        if override is not None:
+            _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": override})
+        replay = _ArchiveReplay()
+        replay.model, replay.provider = writer._recorded_model, writer._recorded_provider
+        replay.explicitly_created = writer._explicitly_created
+        writer.snapshot(messages, snapshot_title, replay=replay)
+    before = session_cache.fingerprint(jsonl_path)
+    if before is None or replay.offset != before[2] or not replay.updated:
+        return _load_jsonl(jsonl_path, session_id)[0]
     store = _store_root(jsonl_path)
     if store is not None:
-        try:
-            file_size = win_long_path(jsonl_path).stat().st_size
-            replay = _ArchiveReplay(keep_messages=True)
-            replay.messages = list(messages)
-            replay.count = len(messages)
-            replay.last_valid = len(messages)
-            replay.saved_title = meta.title
-            replay.preview = meta.preview
-            replay.updated = recorded_ts or meta.updated_at
-            replay.model = recorded_model
-            replay.provider = recorded_provider
-            replay.explicitly_created = explicitly_created
-            replay.offset = file_size
-            _store_replay(store, session_id, jsonl_path, replay)
-        except OSError:
-            pass
-    return SessionMeta(
-        session_id=meta.session_id,
-        title=meta.title,
-        updated_at=recorded_ts or meta.updated_at,
-        message_count=meta.message_count,
-        model=recorded_model,
-        provider=recorded_provider,
-        preview=meta.preview,
-        explicitly_created=explicitly_created,
-    )
+        _store_replay(store, session_id, jsonl_path, replay, before)
+    saved = replay.meta(jsonl_path, session_id)
+    if current_client() == CLIENT_DESKTOP and before == session_cache.fingerprint(jsonl_path) and not io_legacy.exists():
+        fingerprint = (before, _stat_fingerprint(jsonl_path.with_name("metadata.json")), None)
+        _remember_meta(cwd, session_id, replace(saved), (str(session_cache.cache_root() or ""), fingerprint))
+    return saved
 
 
 def rename_session(cwd: str | Path, session_id: str, title: str) -> str:
@@ -713,7 +745,14 @@ def rename_session(cwd: str | Path, session_id: str, title: str) -> str:
     if not io_jsonl.is_file() and not io_json.is_file():
         raise FileNotFoundError("会话不存在")
     if io_jsonl.is_file():
-        _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": title})
+        title_path = _title_metadata_path(cwd, session_id)
+        archive_fp = _stat_fingerprint(jsonl_path)
+        root = str(session_cache.cache_root() or "")
+        previous = _get_remembered_meta(str(cwd), session_id, (root, (archive_fp, _stat_fingerprint(title_path), None)))
+        _write_json_atomic(title_path, {"title": title})
+        if previous is not None and not io_json.exists():
+            _remember_meta(str(cwd), session_id, replace(previous, title=title),
+                           (root, (archive_fp, _stat_fingerprint(title_path), None)))
         with _META_MEMO_LOCK:
             _LOADED_META_CACHE.pop((str(jsonl_path), session_id), None)
     if io_json.is_file():
@@ -865,19 +904,21 @@ def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
     """按 id 恢复会话。消息体完整还原，token 锚点置空（首轮估算稍偏，之后自校准）。"""
     jsonl_path = get_session_file_path(cwd, session_id)
     path = _session_json_path(cwd, session_id)
+    archive_fp = _stat_fingerprint(jsonl_path)
+    if archive_fp is not None:
+        meta_fp = _stat_fingerprint(jsonl_path.with_name("metadata.json"))
+        legacy_fp = _stat_fingerprint(path)
     meta, conversation = _read_session_archive(jsonl_path, path, session_id)
     # 累计用量是旁挂文件：老会话没有就保持 0，界面按「暂无缓存统计」处理。
     # 用 jsonl 的目录而不是旧版 `<id>.json` 的父目录——后者是 sessions 根。
     stats = _read_stats(jsonl_path.parent)
     usage = _valid_usage(stats.get("usage"))
-    conversation.usage = usage if usage is not None else (0, 0, 0, 0)
+    if usage is not None:
+        conversation.usage = usage
     compactions = _valid_count(stats.get("compactions"))
     conversation.compactions = compactions if compactions is not None else 0
     conversation.last_input_tokens = _valid_count(stats.get("last_input"))
-    archive_fp = _stat_fingerprint(jsonl_path)
     if archive_fp is not None:
-        meta_fp = _stat_fingerprint(jsonl_path.with_name("metadata.json"))
-        legacy_fp = _stat_fingerprint(path)
         mem_fp = (str(session_cache.cache_root() or ""), (archive_fp, meta_fp, legacy_fp))
         _remember_meta(cwd, session_id, replace(meta), mem_fp)
     return meta, conversation
@@ -1142,7 +1183,7 @@ def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> Sessio
     )
 
 
-# Last full summary per session, keyed by ``(cwd, session_id)``.
+# Last full summary per session, keyed by ``(client, cwd, session_id)``.
 #
 # The listing cache above is keyed by the archive's *file fingerprint*, so it
 # misses whenever the file changes — and the conversation that is open right now
@@ -1156,18 +1197,22 @@ def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> Sessio
 # produced, so the sidebar reads exactly as it did before. The title is the one
 # exception — see ``_live_title``.
 _META_CACHE_LOCK = threading.RLock()
-_LAST_META: dict[tuple[str, str], SessionMeta] = {}
-_LAST_META_FINGERPRINT: dict[tuple[str, str], tuple[Any, ...]] = {}
-_LAST_META_LIMIT = 4096
+_LAST_META: dict[tuple[str, str, str], SessionMeta] = {}
+_LAST_META_FINGERPRINT: dict[tuple[str, str, str], tuple[Any, ...]] = {}
+# 跨所有项目的总上限，淘汰是「超一条丢最旧一条」：存档总数一旦超过它，每次列出都是
+# 整轮未命中再整轮插入（实测 5000 个会话时每次刷新都把全部档案重扫一遍，以秒计）。
+# 单条 SessionMeta 连指纹约 1 KiB，留到两万条也只占约 20 MiB，比让重度用户的侧栏
+# 每次刷新卡住几秒划算。
+_LAST_META_LIMIT = 20000
 
 
 def _remember_meta(cwd: str, session_id: str, meta: SessionMeta, fingerprint: tuple[Any, ...] | None = None) -> SessionMeta:
-    key = (str(cwd), session_id)
+    key = (current_client(), str(cwd), session_id)
     with _META_CACHE_LOCK:
         _LAST_META.pop(key, None)
         _LAST_META[key] = meta
+        _LAST_META_FINGERPRINT.pop(key, None)
         if fingerprint is not None:
-            _LAST_META_FINGERPRINT.pop(key, None)
             _LAST_META_FINGERPRINT[key] = fingerprint
         while len(_LAST_META) > _LAST_META_LIMIT:
             oldest = next(iter(_LAST_META))
@@ -1177,7 +1222,7 @@ def _remember_meta(cwd: str, session_id: str, meta: SessionMeta, fingerprint: tu
 
 
 def _get_remembered_meta(cwd: str, session_id: str, fingerprint: tuple[Any, ...] | None = None) -> SessionMeta | None:
-    key = (str(cwd), session_id)
+    key = (current_client(), str(cwd), session_id)
     with _META_CACHE_LOCK:
         meta = _LAST_META.get(key)
         if meta is None:
@@ -1257,7 +1302,7 @@ def _live_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMet
                 explicitly_created=bool(messages),
             )
     updated = max((float(m.created_at) for m in messages if m.created_at), default=0.0)
-    preview = _last_assistant_preview(messages) or meta.preview
+    preview = _last_assistant_preview(messages)
     return _remember_meta(cwd, session_id, replace(
         meta, title=_live_title(cwd, session_id, messages, meta.title),
         message_count=len(messages), updated_at=updated or meta.updated_at,
@@ -1366,6 +1411,7 @@ def list_sessions(
     live: dict[str, list[Message]] | None = None,
     fast_uncached_bytes: int | None = None,
     deferred: list[tuple[Path, str, tuple[Any, ...]]] | None = None,
+    preview_deadline: float | None = None,
 ) -> list[SessionMeta]:
     """列出**本客户端**在当前项目下的会话，updated_at 从新到旧；坏文件静默跳过。
 
@@ -1377,7 +1423,6 @@ def list_sessions(
     ``sessions/desktop/``，两端的记录因此互不出现。
     """
     directory = sessions_dir(cwd)
-    resolved_dir = directory.resolve()
     try:
         scanner = os.scandir(win_long_path(directory))
     except (FileNotFoundError, NotADirectoryError, OSError):
@@ -1388,9 +1433,10 @@ def list_sessions(
         for entry in scanner:
             name = entry.name
             try:
-                entry_path = directory / name
-                if _is_reparse_or_symlink(entry_path) or not entry_path.resolve().is_relative_to(resolved_dir):
+                if _scanned_entry_is_link(entry):
+                    # 链接与 junction 一律不跟：它们可能把会话目录指到项目之外。
                     continue
+                entry_path = directory / name
                 if entry.is_dir(follow_symlinks=False) and re.fullmatch(r"[A-Za-z0-9_-]+", name):
                     session_dirs.append((name, str(entry_path)))
                 elif name.endswith(".json") and entry.is_file(follow_symlinks=False):
@@ -1408,6 +1454,8 @@ def list_sessions(
     store_root = _store_root(directory / "__" / "conversation.jsonl")
     cache_dir_key = str(session_cache.cache_root() or "")
     metas: list[SessionMeta] = []
+    if deferred is not None and fast_uncached_bytes is not None and preview_deadline is None:
+        preview_deadline = time.monotonic() + .016
     for session_id, dir_path in session_dirs:
         archive_str = os.path.join(dir_path, "conversation.jsonl")
         try:
@@ -1418,6 +1466,14 @@ def list_sessions(
             meta_str = os.path.join(dir_path, "metadata.json")
             meta_fp: tuple[int, int, int] | None = None
             if messages is not None:
+                if (deferred is not None and preview_deadline is not None
+                        and _get_remembered_meta(cwd, session_id) is None):
+                    # Even the first refresh of a live conversation must not
+                    # synchronously replay a potentially multi-MB archive.
+                    seed_live_meta(cwd, session_id, messages, size_bytes=archive_fp[2])
+                    legacy = legacy_files.get(session_id)
+                    live_fp = (archive_fp, _stat_fingerprint(meta_str), legacy[1] if legacy else None)
+                    deferred.append((Path(archive_str), session_id, live_fp))
                 meta = _live_meta(cwd, session_id, messages)
             else:
                 meta_fp = _stat_fingerprint(meta_str)
@@ -1430,7 +1486,12 @@ def list_sessions(
                     meta = replace(remembered)
                 else:
                     archive_path = Path(archive_str)
-                    if fast_uncached_bytes is not None and archive_fp[2] >= fast_uncached_bytes:
+                    if (deferred is not None and preview_deadline is not None
+                            and time.monotonic() >= preview_deadline and archive_fp[2] > 0):
+                        # No archive or cache I/O after this frame's preview budget.
+                        meta = SessionMeta(session_id, "正在加载…", archive_fp[0] / 1e9, 1, "", "", archive_fp[2])
+                        deferred.append((archive_path, session_id, fingerprint))
+                    elif fast_uncached_bytes is not None and archive_fp[2] >= fast_uncached_bytes:
                         hit = (
                             session_cache.read(store_root, session_id, session_cache.META, archive_path)
                             if store_root is not None
@@ -1445,6 +1506,10 @@ def list_sessions(
                             if built is None:
                                 built = replace(_listed_jsonl_meta(archive_path, session_id, fingerprint))
                             meta = _remember_meta(cwd, session_id, built, mem_fingerprint)
+                    elif deferred is not None and preview_deadline is not None and legacy_entry is None:
+                        # Small files need no synchronous derived-cache write.
+                        built = _load_jsonl_meta_only(archive_path, session_id)
+                        meta = _remember_meta(cwd, session_id, built, mem_fingerprint)
                     else:
                         meta = _remember_meta(
                             cwd,
@@ -1519,7 +1584,7 @@ def delete_session(cwd: str, session_id: str) -> bool:
     with _META_MEMO_LOCK:
         _LOADED_META_CACHE.pop((str(directory / "conversation.jsonl"), session_id), None)
     with _META_CACHE_LOCK:
-        key = (str(cwd), session_id)
+        key = (current_client(), str(cwd), session_id)
         _LAST_META.pop(key, None)
         _LAST_META_FINGERPRINT.pop(key, None)
     try:

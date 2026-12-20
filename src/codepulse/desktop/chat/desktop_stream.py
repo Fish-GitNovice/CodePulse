@@ -14,8 +14,7 @@ from PySide6.QtGui import QTextDocument, QTextFormat
 from codepulse.stream_contract import initialState, reduce
 from codepulse.stream_markdown import (
     UTF8Stream, _is_nested_fence_closer, _match_nested_fence_opener, ensure_table_blank_line,
-    fence_tail, has_link_reference_definition, prepare_cjk_markdown, prepare_table_line_breaks,
-    stable_cut,
+    stream_tail, has_link_reference_definition, prepare_cjk_markdown, prepare_table_line_breaks,
 )
 from codepulse.stream.adapt import adapt
 from codepulse.render.batcher import FrameBatcher
@@ -274,7 +273,8 @@ class MarkdownStream:
             row._md_end = row.body.document().characterCount() - 1
             return False
         self._ref_done_source = None
-        cut = self.frozen+stable_cut(source[self.frozen:])
+        advance_by, fence = stream_tail(source[self.frozen:], self.tail, self.code)
+        cut = self.frozen + advance_by
         froze = cut > self.frozen
         if froze:
             cursor = self._remove_tail()
@@ -285,7 +285,6 @@ class MarkdownStream:
             self.tail = ''
             self.code = None
         tail = source[self.frozen:]
-        fence = fence_tail(tail)
         # Plain append never reparses any existing content, including long
         # unterminated paragraphs. Code closure changes ink only, not geometry.
         incremental = live and not done and tail.startswith(self.tail) and self.code is None and fence is None
@@ -568,6 +567,22 @@ class StreamRenderer(QObject):
         while i < n:
             event = events[i]
             t = event.get('t')
+            # A completed receipt can be buffered behind normal turn completion.
+            # Commit the pair atomically, never publishing a running block after
+            # the turn has closed. Interrupted or failed turns ignore both events.
+            if t == 'tool.start' and state.phase == 'done' and i + 1 < n:
+                receipt = events[i + 1]
+                if (receipt.get('t') == 'tool.update' and receipt.get('id') == event['id']
+                        and receipt.get('status') in {'completed', 'failed'}
+                        and not any(b.id == event['id'] for b in state.blocks)):
+                    tool = reduce(initialState, event, track_delivery=False)
+                    tool = reduce(tool, receipt, track_delivery=False)
+                    deliveries = state.deliveries
+                    if track_deliveries:
+                        deliveries = deliveries.add(event).add(receipt)
+                    state = replace(state, blocks=state.blocks + tool.blocks, deliveries=deliveries)
+                    i += 2
+                    continue
             if t in {'text.delta', 'thought.delta'}:
                 item_id = event.get('itemId')
                 j = i + 1
@@ -578,7 +593,13 @@ class StreamRenderer(QObject):
                         j += 1
                     merged = dict(event)
                     merged['text'] = ''.join(parts)
-                    state = reduce(state, merged, track_delivery=track_deliveries)
+                    updated = reduce(state, merged, track_delivery=False)
+                    if track_deliveries and updated is not state:
+                        deliveries = state.deliveries
+                        for original in events[i:j]:
+                            deliveries = deliveries.add(original)
+                        updated = replace(updated, deliveries=deliveries)
+                    state = updated
                     i = j
                     continue
             state = reduce(state, event, track_delivery=track_deliveries)
@@ -905,19 +926,18 @@ class StreamRenderer(QObject):
                         row.body.show()
                         self.rendered[block.id] = block
                         continue
+                    live_reveal = self.live() or (animate and not block.done)
                     if self.active_text != block.id:
                         if previous is None and row._md_text and block.buf and not row._md_text.endswith('\n\n') and not block.buf.startswith('\n\n'):
-                            row._render_text('\n\n', live=self.live())
+                            row._render_text('\n\n', live=live_reveal)
                         self.active_text = block.id
                     before = previous.buf if previous else ''
-                    row._render_text(block.buf[len(before):], done=block.done, live=self.live())
+                    row._render_text(block.buf[len(before):], done=block.done, live=live_reveal)
                 elif block.kind == 'thinking':
                     before = previous.buf if previous else ''
                     if len(block.buf) > len(before):
                         activity = row.add_activity()
-                        activity._render_reasoning(block.buf[len(before):],
-                                                   preview_limit=getattr(activity, '_stream_preview_limit', None),
-                                                   block_id=block.id)
+                        activity._render_reasoning(block.buf[len(before):], block_id=block.id)
                     if block.done and row.activity is not None:
                         thought = row.activity._thought_rows.get(block.id)
                         if thought is not None:

@@ -959,6 +959,26 @@ def fence_tail(source: str):
     return language, joined, False
 
 
+def stream_tail(source: str, previous: str = "", code: tuple[str, str, bool] | None = None
+                ) -> tuple[int, tuple[str, str, bool] | None]:
+    """Reuse an open top-level fence, falling back on edits or possible closers.
+
+    Only the unfinished line can combine with the new suffix to form a closing
+    delimiter. Indented fences require per-line dedenting by the full parser.
+    """
+    if code is not None and not code[2] and previous.startswith(("```", "~~~")) and source.startswith(previous):
+        first = previous.find("\n")
+        if first >= 0:
+            start = previous.rfind("\n") + 1
+            marker = previous[0] * 3
+            if marker not in source[start:]:
+                body = source[first + 1:]
+                body = body[:-2] if body.endswith("\r\n") else body.removesuffix("\n")
+                return 0, (code[0], body, False)
+    cut = stable_cut(source)
+    return cut, fence_tail(source[cut:])
+
+
 def stable_cut(source: str, *, done=False) -> int:
     """Freeze completed paragraphs/fences, retaining the ambiguous last block.
 

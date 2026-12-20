@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
-import os
 from pathlib import Path
 import json
+import threading
 import time
 
 from codepulse.conversation import text_units
@@ -15,7 +15,8 @@ from codepulse.usage_stats import estimate_event_cost_usd
 
 
 _MAX_ARCHIVE_CACHE = 64
-_ARCHIVE_CACHE: OrderedDict[tuple[str, int, int], "SessionTelemetry"] = OrderedDict()
+_ARCHIVE_CACHE: OrderedDict[str, tuple[tuple[int, int], "SessionTelemetry"]] = OrderedDict()
+_ARCHIVE_LOCK = threading.Lock()
 
 
 def _safe_int(value: object) -> int:
@@ -317,6 +318,10 @@ class SessionTelemetry:
                 streaming=True,
             )
         )
+        # Live steps were counted on begin_step. Historical responses arrive
+        # without a begin event and must count even after errors or missing usage.
+        if not self.in_flight:
+            self.request_count += 1
         self.request_count = max(self.request_count, len(self.steps))
         self.model_ms += eff_elapsed
         self.total_fresh_input += fresh_in
@@ -537,12 +542,17 @@ def load_session_telemetry(
     """Parse ``<session_dir>/requests.jsonl`` into a :class:`SessionTelemetry`."""
     req_path = win_long_path(session_dir / "requests.jsonl")
     stamp = requests_file_stamp(session_dir)
+    cache_key = str(session_dir)
     if stamp is not None:
-        cache_key = (str(session_dir), stamp[0], stamp[1])
-        cached = _ARCHIVE_CACHE.get(cache_key)
-        if cached is not None:
-            _ARCHIVE_CACHE.move_to_end(cache_key)
-            return cached.clone()
+        with _ARCHIVE_LOCK:
+            cached = _ARCHIVE_CACHE.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                _ARCHIVE_CACHE.move_to_end(cache_key)
+        if cached is not None and cached[0] == stamp:
+            telemetry = cached[1].clone()
+            if fallback_usage is not None:
+                telemetry.seed_legacy_usage(fallback_usage, model=fallback_model)
+            return telemetry
 
     telemetry = SessionTelemetry()
     if stamp is not None:
@@ -550,7 +560,7 @@ def load_session_telemetry(
         try:
             with req_path.open("r", encoding="utf-8", errors="ignore") as fh:
                 for line in fh:
-                    if not line or line[0] != "{":
+                    if not line.lstrip().startswith("{"):
                         continue
                     try:
                         rec = json.loads(line)
@@ -567,7 +577,9 @@ def load_session_telemetry(
                         tool_id = str(rec.get("tool_id") or "")
                         telemetry.note_tool_end(tool_id, _safe_float(rec.get("run_ms")))
                     elif ev_type == "request_error":
-                        telemetry.request_count += 1
+                        first_output_by_req.pop(str(rec.get("request_id") or ""), None)
+                        if rec.get("purpose") != "reply_review":
+                            telemetry.request_count += 1
                         telemetry.model_ms += _safe_float(rec.get("elapsed_ms"))
                     elif ev_type == "response":
                         req_id = str(rec.get("request_id") or "")
@@ -594,14 +606,17 @@ def load_session_telemetry(
                             ttft_ms=ttft,
                         )
         except OSError:
-            pass
+            stamp = None
 
-    if not telemetry.steps and fallback_usage is not None:
+    # Cache only the source log. Sidecar usage and the current model may
+    # change without any new line in requests.jsonl.
+    if stamp is not None and requests_file_stamp(session_dir) == stamp:
+        snapshot = telemetry.clone()
+        with _ARCHIVE_LOCK:
+            _ARCHIVE_CACHE[cache_key] = (stamp, snapshot)
+            _ARCHIVE_CACHE.move_to_end(cache_key)
+            while len(_ARCHIVE_CACHE) > _MAX_ARCHIVE_CACHE:
+                _ARCHIVE_CACHE.popitem(last=False)
+    if fallback_usage is not None:
         telemetry.seed_legacy_usage(fallback_usage, model=fallback_model)
-
-    if stamp is not None and (telemetry.steps or telemetry.model_ms > 0.0 or telemetry.tool_ms > 0.0):
-        cache_key = (str(session_dir), stamp[0], stamp[1])
-        _ARCHIVE_CACHE[cache_key] = telemetry.clone()
-        while len(_ARCHIVE_CACHE) > _MAX_ARCHIVE_CACHE:
-            _ARCHIVE_CACHE.popitem(last=False)
     return telemetry

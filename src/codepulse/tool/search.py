@@ -10,8 +10,9 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
 from collections import Counter, deque
-from collections.abc import Iterator, Iterable
+from collections.abc import Generator, Iterator, Iterable
 from typing import Any
 from dataclasses import dataclass, field
 from time import monotonic
@@ -466,11 +467,89 @@ def _can_use_rg(args: dict[str, Any], root_is_dir: bool, file_count: int, budget
     return _rg_executable() is not None
 
 
+def _match_excerpt(line: str, start: int) -> str:
+    """Bound rendered output, retaining context around a late match."""
+    if len(line) <= 2000 or start < 1000:
+        return line[:2000]
+    offset = min(start - 100, len(line) - 1999)
+    return "…" + line[offset:offset + 1999]
+
+
+class _NativeFallback(Exception):
+    """Run the existing isolated Python worker with the same candidates."""
+
+
+def _rg_lines(executable: str, pattern: str, root: Path, paths: list[str],
+              budget: ScanBudget, cancelled: threading.Event) -> Generator[bytes, None, None]:
+    # Batch explicit filenames below the Windows command-line limit. Never
+    # reinterpret a filtered list as a new recursive search starting at ".".
+    options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    index = 0
+    while index < len(paths) and budget.available() and not cancelled.is_set():
+        cmd = [executable, "--json", "--no-config", "--encoding=none", "--", pattern]
+        size = 0
+        while index < len(paths):
+            name = "./" + Path(paths[index]).relative_to(root).as_posix()
+            cost = len(name.encode("utf-16-le")) // 2 + 4
+            if size and size + cost > 24000:
+                break
+            cmd.append(name)
+            size += cost
+            index += 1
+        proc = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=inspection_environment(), **options)
+        done = threading.Event()
+        expired = threading.Event()
+
+        def watchdog(process: subprocess.Popen[bytes] = proc, finished: threading.Event = done,
+                     timed_out: threading.Event = expired) -> None:
+            while not finished.wait(min(0.05, max(0, budget.deadline - monotonic()))):
+                if cancelled.is_set() or monotonic() >= budget.deadline:
+                    timed_out.set()
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    return
+
+        watcher = threading.Thread(target=watchdog, name="search-deadline", daemon=True)
+        watcher.start()
+        try:
+            assert proc.stdout is not None
+            yield from proc.stdout
+            try:
+                code = proc.wait(timeout=max(.01, budget.deadline - monotonic()))
+            except subprocess.TimeoutExpired:
+                expired.set()
+                code = -1
+        finally:
+            done.set()
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            if proc.stdout is not None:
+                proc.stdout.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            watcher.join(timeout=.2)
+        if expired.is_set():
+            budget.reasons.add("搜索已取消" if cancelled.is_set() else "扫描时间预算")
+            return
+        if code not in (0, 1):
+            raise _NativeFallback
+
+
 def _grep_with_rg(
     args: dict[str, Any],
     root: Path,
     base: Path | None,
     budget: ScanBudget,
+    files: list[str] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> Result | None:
     """Fast-path regex search using native ripgrep, returning None to fall back on unsupported syntax."""
     rg_exe = _rg_executable()
@@ -484,38 +563,22 @@ def _grep_with_rg(
     except re.error as exc:
         return Result(f"正则表达式错误：{exc}", True, "invalid_regex")
 
-    cmd: list[str] = [
-        rg_exe,
-        "--json",
-        "--hidden",
-        "--no-ignore-messages",
-        f"--max-filesize={MAX_CONTENT}",
-    ]
-    for ignored_dir in sorted(IGNORED_DIRS):
-        cmd.append(f"--glob=!{ignored_dir}/**")
     glob_pattern = args.get("glob")
-    if glob_pattern not in (None, "", "**/*"):
-        cleaned_glob = str(glob_pattern).replace("\\", "/").removeprefix("./")
-        if cleaned_glob:
-            cmd.extend(["--glob", cleaned_glob])
-    cmd.extend(["--", raw_pattern, "."])
-
-    timeout_s = max(0.5, budget.deadline - monotonic())
-    options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-    # 流式逐行读取 rg 输出并设字节上限与结果数早停，避免大仓库高频命中时 capture_output OOM。
-    rg_byte_limit = 8 * 1024 * 1024
+    if files is None:
+        files = [str(p) for p in iter_files(root, budget=budget)
+                 if not glob_pattern or matches(p.relative_to(root).as_posix(), str(glob_pattern))]
+    # rg silently omits oversized files. The isolated worker can search their
+    # bounded prefixes and accurately report partial coverage.
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=inspection_environment(),
-            **options,
-        )
+        for filename in files:
+            if not budget.available():
+                return Result("未找到匹配内容", truncated=True)
+            if os.stat(filename, follow_symlinks=False).st_size > MAX_CONTENT:
+                return None
     except OSError:
         return None
-
+    rg_byte_limit = 8 * 1024 * 1024
+    lines = _rg_lines(rg_exe, raw_pattern, root, files, budget, cancelled or threading.Event())
     sandbox = PathSandbox(root)
     root_str, root_prefix = _root_prefix_pair(root)
     results: list[str] = []
@@ -524,19 +587,14 @@ def _grep_with_rg(
     seen_bad_files: set[str] = set()
     decode_errors = 0
     clipped = False
-    early_stopped = False
     read_bytes = 0
-    deadline = monotonic() + timeout_s
     try:
-        assert proc.stdout is not None
-        for raw_bytes in proc.stdout:
-            if monotonic() > deadline:
-                early_stopped = True
+        for raw_bytes in lines:
+            if not budget.available():
                 clipped = True
                 break
             read_bytes += len(raw_bytes)
             if read_bytes > rg_byte_limit:
-                early_stopped = True
                 clipped = True
                 break
             raw_line = raw_bytes.decode("utf-8", errors="replace")
@@ -554,7 +612,7 @@ def _grep_with_rg(
             if not isinstance(rel_raw, str) or not rel_raw:
                 continue
             rel_clean = rel_raw.replace("\\", "/").removeprefix("./")
-            if not rel_clean:
+            if not rel_clean or (glob_pattern and not matches(rel_clean, str(glob_pattern))):
                 continue
             if any(part in IGNORED_DIRS for part in rel_clean.split("/")[:-1]):
                 continue
@@ -579,7 +637,7 @@ def _grep_with_rg(
             shown_path = display_path(candidate_path, base)
             lines_obj = data.get("lines") or {}
             line_text = lines_obj.get("text")
-            if not isinstance(line_text, str) or "\ufffd" in line_text:
+            if not isinstance(line_text, str):
                 if shown_path not in seen_bad_files:
                     seen_bad_files.add(shown_path)
                     decode_errors += 1
@@ -591,34 +649,20 @@ def _grep_with_rg(
                 clipped = True
             if len(results) == MAX_RESULTS:
                 clipped = True
-                early_stopped = True
                 break
             line_number = int(data.get("line_number") or 0)
-            results.append(f"{shown_path}:{line_number}:{stripped_line[:2000]}")
+            start = 0
+            if len(stripped_line) > 2000 and data.get("submatches"):
+                # ripgrep reports byte offsets, not Unicode character indices.
+                byte_offset = data["submatches"][0]["start"]
+                start = len(stripped_line.encode("utf-8")[:byte_offset].decode("utf-8", "ignore"))
+            results.append(f"{shown_path}:{line_number}:{_match_excerpt(stripped_line, start)}")
             matched_paths.append(shown_path)
-    finally:
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if early_stopped and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=max(0.2, min(2.0, deadline - monotonic())))
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-    if not early_stopped and proc.returncode not in (0, 1):
-        # Exit code 2+ indicates unsupported regex syntax (e.g. lookaround) or invalid glob;
-        # fall back seamlessly to the Python regex worker.
+    except (OSError, ValueError, _NativeFallback):
         return None
+    finally:
+        lines.close()
+    clipped = clipped or bool(budget.reasons)
 
     content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
     if clipped and matched_paths:
@@ -685,11 +729,13 @@ class Grep(BaseTool):
             except Exception as exc:
                 return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
             if _can_use_rg(args, root_is_dir, len(files), budget):
-                rg_result = await asyncio.to_thread(_grep_with_rg, args, root, self.cwd, budget)
+                cancel = threading.Event()
+                try:
+                    rg_result = await asyncio.to_thread(_grep_with_rg, args, root, self.cwd, budget, files, cancel)
+                except asyncio.CancelledError:
+                    cancel.set()
+                    raise
                 if rg_result is not None:
-                    # Native rg scanned the directory directly without stopping at MAX_SCAN_FILES.
-                    budget.reasons.discard('文件数量上限')
-                    budget.reasons.discard('目录数量上限')
                     rg_result = budget.annotate(rg_result)
                     rg_result.content = redact_with_notice(rg_result.content)
                     return rg_result
@@ -804,8 +850,6 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                                 data[:MAX_CONTENT], final=not content_clipped,
                             )
                         except UnicodeDecodeError:
-                            text = "\ufffd"
-                        if "\ufffd" in text:
                             decode_errors += 1
                             if len(bad_encoding_files) < 5:
                                 shown = rel_posix if (same_base and rel_posix is not None) else display_path(Path(file_str), base)
@@ -820,11 +864,12 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                             if symbols_only and not def_lines:
                                 continue
                         for line_number, line in enumerate(text.splitlines(), 1):
-                            if len(line) > 2000:
-                                clipped = True
                             if symbols_only and def_lines is not None and line_number not in def_lines:
                                 continue
-                            if expression.search(line[:2000]):
+                            match = expression.search(line)
+                            if match:
+                                clipped = clipped or len(line) > 2000
+                                excerpt = _match_excerpt(line, match.start())
                                 if len(results) == MAX_RESULTS and not references_mode:
                                     clipped = True
                                     break
@@ -837,9 +882,9 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                                     tag = classify_reference_line(
                                         line[:2000], is_def=(def_lines is not None and line_number in def_lines)
                                     )
-                                    ref_buckets[tag].append(f"{shown_path}:{line_number}: [{tag}] {line[:2000]}")
+                                    ref_buckets[tag].append(f"{shown_path}:{line_number}: [{tag}] {excerpt}")
                                 else:
-                                    results.append(f"{shown_path}:{line_number}:{line[:2000]}")
+                                    results.append(f"{shown_path}:{line_number}:{excerpt}")
                         if len(results) == MAX_RESULTS and not references_mode:
                             clipped = True
                             break

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import math
 import os
@@ -40,7 +40,7 @@ _MODEL_PRICING_PER_M: tuple[tuple[tuple[str, ...], tuple[float, float, float]], 
     (("gemini-4-neon", "gemini-2.5-flash", "gemini-3-flash", "gemini-flash"), (0.3, 2.5, 0.03)),
     (("gemini-4-argon",), (0.6, 4.0, 0.06)),
     (("deepseek-r1", "deepseek-reasoner"), (0.55, 2.19, 0.14)),
-    (("deepseek",), (0.28, 0.42, 0.028)),
+    (("deepseek-chat", "deepseek-v3"), (0.28, 0.42, 0.028)),
     (("qwen3", "qwen-max", "qwen-plus", "qwen"), (0.25, 0.8, 0.05)),
     (("glm-5", "glm-4"), (0.35, 1.2, 0.07)),
 )
@@ -56,25 +56,74 @@ def _model_matches_pattern(low: str, pattern: str) -> bool:
     return True
 
 
+# https://api-docs.deepseek.com/{zh-cn/,}quick_start/pricing/ (2026-12)
+# Peak (uncached input, output, cached input) per million. USD is a separate tariff.
+_DEEPSEEK_PEAK = {
+    "flash": {"CNY": (2.0, 8.0, 0.04), "USD": (0.30, 1.20, 0.006)},
+    "pro": {"CNY": (9.0, 27.0, 0.30), "USD": (1.32, 3.96, 0.044)},
+}
+# State Council public holiday schedules, inclusive MMDD ranges. Weekends are always off-peak.
+_CN_HOLIDAYS = {
+    2026: ((101, 103), (215, 223), (404, 406), (501, 505), (619, 621), (925, 927), (1001, 1007)),
+    2027: ((101, 103), (205, 213), (403, 405), (501, 505), (609, 609), (915, 915), (1001, 1007)),
+}
+_APPROX_CNY_PER_USD = 7.2
+
+
+@dataclass(frozen=True)
+class ModelPrice:
+    fresh: float
+    output: float
+    cached: float
+    basis: str
+
+    def cost(self, fresh: int, output: int, cached: int) -> float:
+        return (max(0, fresh) * self.fresh + max(0, output) * self.output + max(0, cached) * self.cached) / 1_000_000
+
+
+def model_price(model: str, currency: str, timestamp: float | None = None) -> ModelPrice | None:
+    low = (model or "").strip().lower()
+    if currency not in {"USD", "CNY"} or not low:
+        return None
+    name = low.rsplit("/", 1)[-1]
+    series = ""
+    if name in {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214"}:
+        series = "flash"
+    elif name in {"deepseek-v4-pro", "deepseek-v4-pro-0813"}:
+        series = "pro"
+    if series:
+        try:
+            dt = datetime.fromtimestamp(timestamp if timestamp is not None else time.time(), timezone(timedelta(hours=8)))
+        except (ValueError, OverflowError, OSError):
+            return None
+        mmdd = dt.month * 100 + dt.day
+        holiday = any(start <= mmdd <= end for start, end in _CN_HOLIDAYS.get(dt.year, ()))
+        peak = dt.weekday() < 5 and not holiday and (9 <= dt.hour < 12 or 14 <= dt.hour < 18)
+        scale = 1.0 if peak else 0.5
+        basis = "高峰" if peak else "空闲"
+        if dt.year not in _CN_HOLIDAYS:
+            basis += "（未校正节假日）"
+        fresh, output, cached = _DEEPSEEK_PEAK[series][currency]
+        return ModelPrice(fresh * scale, output * scale, cached * scale, basis)
+    for patterns, (fresh, output, cached) in _MODEL_PRICING_PER_M:
+        if any(_model_matches_pattern(low, pat) for pat in patterns):
+            scale = _APPROX_CNY_PER_USD if currency == "CNY" else 1.0
+            basis = f"参考价 · 美元兑人民币约 {scale:g}" if currency == "CNY" else "参考价"
+            return ModelPrice(fresh * scale, output * scale, cached * scale, basis)
+    return None
+
+
 def estimate_event_cost_usd(
     model: str,
     input_tokens: int,
     output_tokens: int,
     cached_tokens: int,
+    *,
+    timestamp: float | None = None,
 ) -> float | None:
     """Estimate reference API cost in USD from public per-1M token rates, or None if unknown."""
-    low = (model or "").strip().lower()
-    if not low or low == "未知模型":
-        return None
-    for patterns, (p_in, p_out, p_cache) in _MODEL_PRICING_PER_M:
-        if any(_model_matches_pattern(low, pat) for pat in patterns):
-            cost = (
-                max(0, input_tokens) * p_in
-                + max(0, output_tokens) * p_out
-                + max(0, cached_tokens) * p_cache
-            ) / 1_000_000.0
-            return cost
-    return None
+    price = model_price(model, "USD", timestamp)
+    return price.cost(input_tokens, output_tokens, cached_tokens) if price else None
 
 
 @dataclass(frozen=True)
@@ -283,13 +332,16 @@ def provider_usage_rows(
     name, catalogue key (``provider``), protocol or model id (case-insensitive).
     Configured providers with no recorded usage still appear with zero tokens.
     """
-    totals = provider_token_totals(events)
-    lowered = {label.casefold(): label for label in totals}
+    totals: dict[str, int] = defaultdict(int)
     requests: dict[str, int] = defaultdict(int)
     for ev in events:
         label = (ev.provider or "").strip()
         if label:
             requests[label] += ev.requests
+            totals[label] += ev.total_tokens
+    lowered: dict[str, list[str]] = defaultdict(list)
+    for label in totals:
+        lowered[label.casefold()].append(label)
 
     rows: list[ProviderTokenRow] = []
     claimed: set[str] = set()
@@ -308,17 +360,12 @@ def provider_usage_rows(
             if not candidate:
                 continue
             key = candidate.casefold()
-            label = lowered.get(key)
-            if label is None or label in matched:
-                continue
-            # A shared protocol/model label (e.g. "anthropic") may describe
-            # several entries; attribute it to the first matching entry only so
-            # totals are not double-counted across the list.
-            if label in claimed:
-                continue
-            matched.append(label)
-        for label in matched:
-            claimed.add(label)
+            # Several spellings may share one normalized label. Attribute
+            # each recorded spelling once, even across config aliases.
+            for label in lowered.get(key, ()):
+                if label not in claimed:
+                    claimed.add(label)
+                    matched.append(label)
         rows.append(
             ProviderTokenRow(
                 name=name or model or "未命名提供商",
@@ -388,6 +435,14 @@ def _local_day_hour(ts: float) -> tuple[str, int]:
 
 def _read_session_title(session_dir: Path) -> str:
     """Best-effort lightweight session title lookup without reading full transcripts."""
+    from codepulse.sessions_codec import _read_title_override
+
+    try:
+        title = _read_title_override(session_dir / "metadata.json")
+        if title:
+            return title
+    except OSError:
+        pass
     title_file = win_long_path(session_dir / "title.json")
     try:
         if title_file.is_file():
@@ -443,7 +498,7 @@ def _session_model_hint(session_dir: Path) -> tuple[str, str, float]:
     return model, provider, header_ts or mtime_ts or time.time()
 
 
-def _iter_session_dirs(project: Path) -> list[Path]:
+def _iter_session_dirs(project: Path, *, strict: bool = False) -> list[Path]:
     """Find session directories under <project>/.codepulse/sessions (desktop + legacy/tui)."""
     sessions_root = project / ".codepulse" / "sessions"
     if not win_long_path(sessions_root).is_dir():
@@ -469,6 +524,8 @@ def _iter_session_dirs(project: Path) -> list[Path]:
                         seen.add(key)
                         found.append(candidate)
         except OSError:
+            if strict:
+                raise
             continue
     return found
 
@@ -498,6 +555,7 @@ def _session_fingerprint(session_dir: Path) -> tuple[tuple[int, int] | None, ...
         _stat_stamp(session_dir / USAGE_FILE_NAME),
         _stat_stamp(session_dir / "conversation.jsonl"),
         _stat_stamp(session_dir / "title.json"),
+        _stat_stamp(session_dir / "metadata.json"),
     )
 
 
@@ -507,8 +565,10 @@ def _scan_session(
     project_name: str,
     *,
     cancelled: object = None,
+    strict: bool = False,
+    scoped_id: str | None = None,
 ) -> list[UsageEvent] | None:
-    session_id = session_dir.name
+    session_id = scoped_id or session_dir.name
     events: list[UsageEvent] = []
     has_response = False
     req_path = win_long_path(session_dir / "requests.jsonl")
@@ -528,6 +588,8 @@ def _scan_session(
                     try:
                         rec = json.loads(line)
                     except ValueError:
+                        if strict:
+                            raise
                         continue
                     if not isinstance(rec, dict):
                         continue
@@ -561,8 +623,9 @@ def _scan_session(
                         continue
                     if ev_type != "response":
                         continue
-                    if rec.get("usage_available") is False:
-                        continue
+                    available = rec.get("usage_available") is not False and any(
+                        rec.get(field) is not None for field in ("input_tokens", "output_tokens", "cache_read", "cache_write")
+                    )
                     raw_in = _safe_int(rec.get("input_tokens"))
                     out = _safe_int(rec.get("output_tokens"))
                     c_read = _safe_int(rec.get("cache_read"))
@@ -573,9 +636,9 @@ def _scan_session(
                         fresh_in = max(0, raw_in - cached)
                     else:
                         fresh_in = raw_in
-                    if fresh_in == 0 and out == 0 and cached == 0:
-                        continue
-                    has_response = True
+                    if not available:
+                        fresh_in = out = cached = reasoning = 0
+                    has_response |= bool(fresh_in or out or cached)
                     ts = _safe_float(rec.get("time")) or req_mtime or time.time()
                     day_str, hour = _local_day_hour(ts)
                     model = str(rec.get("response_model") or rec.get("model") or "").strip() or "未知模型"
@@ -597,16 +660,18 @@ def _scan_session(
                             requests=1,
                             elapsed_ms=_safe_float(rec.get("elapsed_ms")),
                             is_error=False,
-                            cost_usd=estimate_event_cost_usd(model, fresh_in, out, cached),
+                            cost_usd=estimate_event_cost_usd(model, fresh_in, out, cached, timestamp=ts) if available else None,
                         )
                     )
         except OSError:
-            pass
+            if strict:
+                raise
     if has_response:
         return events
 
-    # Fallback for sessions without requests.jsonl response records: read sidecar usage.json
-    raw_in, out, c_read, c_write = read_usage(session_dir)
+    # Use sidecar totals only if no response supplied token counts.
+    # Count each successful response once, including those with unknown usage.
+    raw_in, out, c_read, c_write = read_usage(session_dir, strict=strict)
     cached = max(0, c_read) + max(0, c_write)
     out = max(0, out)
     model, provider, ts = _session_model_hint(session_dir)
@@ -632,10 +697,10 @@ def _scan_session(
             output_tokens=out,
             cached_tokens=cached,
             reasoning_tokens=0,
-            requests=1,
+            requests=0 if any(not ev.is_error for ev in events) else 1,
             elapsed_ms=0.0,
             is_error=False,
-            cost_usd=estimate_event_cost_usd(m_name, fresh_in, out, cached),
+            cost_usd=estimate_event_cost_usd(m_name, fresh_in, out, cached, timestamp=ts),
         )
     )
     return events
@@ -696,9 +761,9 @@ def _build_dataset(
         heatmap[ev.day] += tot
         if ev.day == today_str:
             today_tok += tot
-        if ev.day >= week_cutoff:
+        if week_cutoff <= ev.day <= today_str:
             week_tok += tot
-        if ev.day >= month_cutoff:
+        if month_cutoff <= ev.day <= today_str:
             month_tok += tot
 
     active_day_keys = {d for d, v in heatmap.items() if v > 0}
@@ -732,6 +797,7 @@ def scan_usage_dataset(
     ] | None = None,
     now: float | None = None,
     cancelled: object = None,
+    strict: bool = False,
 ) -> UsageScanResult | None:
     """Scan supplied workspaces with (mtime_ns, size) fingerprinting and per-session reuse."""
     if _is_cancelled(cancelled):
@@ -741,7 +807,7 @@ def scan_usage_dataset(
     today_str = today.isoformat()
 
     seen_projects: set[str] = set()
-    discovered: list[tuple[str, str, Path, tuple[str, tuple[tuple[int, int] | None, ...]]]] = []
+    discovered: list[tuple[str, str, Path, str, tuple[str, tuple[tuple[int, int] | None, ...]]]] = []
     fp_entries: list[tuple[str, str, tuple[tuple[str, tuple[tuple[int, int] | None, ...]], ...]]] = []
 
     for raw_path, display_name in projects:
@@ -754,14 +820,23 @@ def scan_usage_dataset(
         seen_projects.add(key)
         p_str = str(path)
         p_name = display_name or path.name or p_str
-        s_dirs = sorted(_iter_session_dirs(path), key=lambda d: str(d).casefold())
+        if strict and not win_long_path(path).is_dir():
+            raise FileNotFoundError(path)
+        s_dirs = sorted(_iter_session_dirs(path, strict=strict), key=lambda d: str(d).casefold())
         sess_fps: list[tuple[str, tuple[tuple[int, int] | None, ...]]] = []
+        desktop_ids = {d.name for d in s_dirs if d.parent.name == "desktop"}
         for session_dir in s_dirs:
             if _is_cancelled(cancelled):
                 return None
             stamp = _session_fingerprint(session_dir)
-            sess_fps.append((session_dir.name, stamp))
-            discovered.append((p_str, p_name, session_dir, (p_name, stamp)))
+            # Desktop and terminal use independent ID spaces. Preserve normal
+            # display IDs and disambiguate only actual collisions.
+            sid = session_dir.name
+            client = "desktop" if session_dir.parent.name == "desktop" else "terminal"
+            if client == "terminal" and sid in desktop_ids:
+                sid = "terminal/" + sid
+            sess_fps.append((client + "/" + sid, stamp))
+            discovered.append((p_str, p_name, session_dir, sid, (p_name, stamp)))
         fp_entries.append((p_str, p_name, tuple(sess_fps)))
 
     fingerprint: tuple[object, ...] = (today_str, tuple(fp_entries))
@@ -781,19 +856,20 @@ def scan_usage_dataset(
     events: list[UsageEvent] = []
     session_titles: dict[tuple[str, str], str] = {}
 
-    for p_str, p_name, session_dir, sess_key_stamp in discovered:
+    for p_str, p_name, session_dir, sid, sess_key_stamp in discovered:
         if _is_cancelled(cancelled):
             return None
-        s_key = (p_str, session_dir.name)
-        cached_entry = prior_cache.get(s_key)
+        s_key = (p_str, sid)
+        cache_key = (str(session_dir), sid)
+        cached_entry = prior_cache.get(cache_key)
         if cached_entry is not None and cached_entry[0] == sess_key_stamp:
             _, cached_evs, cached_title = cached_entry
             if cached_evs:
                 events.extend(cached_evs)
                 session_titles[s_key] = cached_title
-            new_cache[s_key] = cached_entry
+            new_cache[cache_key] = cached_entry
             continue
-        scanned = _scan_session(session_dir, p_str, p_name, cancelled=cancelled)
+        scanned = _scan_session(session_dir, p_str, p_name, cancelled=cancelled, strict=strict, scoped_id=sid)
         if scanned is None:
             return None
         evs_tuple = tuple(scanned)
@@ -801,7 +877,7 @@ def scan_usage_dataset(
         if evs_tuple:
             events.extend(evs_tuple)
             session_titles[s_key] = title
-        new_cache[s_key] = (sess_key_stamp, evs_tuple, title)
+        new_cache[cache_key] = (sess_key_stamp, evs_tuple, title)
 
     dataset = _build_dataset(events, session_titles, now_ts, today)
     return UsageScanResult(
@@ -816,9 +892,10 @@ def collect_usage_dataset(
     projects: Iterable[tuple[Path, str]],
     *,
     now: float | None = None,
+    strict: bool = False,
 ) -> UsageDataset:
     """Scan all supplied (project_path, display_name) workspaces for local token usage."""
-    result = scan_usage_dataset(projects, now=now)
+    result = scan_usage_dataset(projects, now=now, strict=strict)
     assert result is not None
     return result.dataset
 
@@ -836,6 +913,7 @@ def summarize_usage(
     """Aggregate a scanned UsageDataset for PowerTools ranges & custom intervals."""
     now_ts = dataset.scanned_at if now is None else float(now)
     today = datetime.fromtimestamp(now_ts).date()
+    today_key = today.isoformat()
     days_map = {key: days for key, _label, days in RANGE_CHOICES}
     days_map.setdefault("week", 7)
     days_map.setdefault("month", 30)
@@ -871,23 +949,17 @@ def summarize_usage(
         trend_is_hourly = True
         trend_day = yday
         anchor_end_date = yday
-    elif range_key == "this_week":
+    elif range_key in {"this_week", "this_month"}:
+        first = today - timedelta(days=today.weekday()) if range_key == "this_week" else today.replace(day=1)
         lo_ts = hi_ts = 0.0
-        monday = today - timedelta(days=today.weekday())
-        cutoff_day = monday.isoformat()
-        filtered = [ev for ev in dataset.events if ev.day >= cutoff_day]
-        trend_is_hourly = False
-        anchor_end_date = today
-    elif range_key == "this_month":
-        lo_ts = hi_ts = 0.0
-        cutoff_day = today.replace(day=1).isoformat()
-        filtered = [ev for ev in dataset.events if ev.day >= cutoff_day]
+        cutoff_day = first.isoformat()
+        filtered = [ev for ev in dataset.events if cutoff_day <= ev.day <= today_key]
         trend_is_hourly = False
         anchor_end_date = today
     else:
         lo_ts = hi_ts = 0.0
         cutoff_day = (today - timedelta(days=span - 1)).isoformat() if span is not None else ""
-        filtered = [ev for ev in dataset.events if (not cutoff_day) or ev.day >= cutoff_day]
+        filtered = [ev for ev in dataset.events if not cutoff_day or cutoff_day <= ev.day <= today_key]
         trend_is_hourly = range_key == "day"
         anchor_end_date = today
 
@@ -1207,10 +1279,12 @@ def summarize_usage(
             eff_hi = max(lo_ts, hi_ts - 1.0) if hi_ts > lo_ts else hi_ts
             start_date = datetime.fromtimestamp(lo_ts).date()
             end_date = datetime.fromtimestamp(eff_hi).date()
-            chart_days = min(29, max(7, (end_date - start_date).days + 1))
+            chart_days = min(31, max(7, (end_date - start_date).days + 1))
             start_date = end_date - timedelta(days=chart_days - 1)
         elif span is not None:
-            chart_days = min(29, max(7, span))
+            # The activity heatmap has 29 columns, but a 30-day or calendar
+            # month trend must include every day represented in its totals.
+            chart_days = max(7, today.day if range_key == "this_month" else span)
             start_date = today - timedelta(days=chart_days - 1)
         else:
             chart_days = 29

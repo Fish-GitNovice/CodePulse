@@ -20,7 +20,7 @@ import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
 
@@ -117,6 +117,7 @@ class Conversation:
     history: list[Message] = field(default_factory=list)
     on_append: Callable[[Message], None] | None = field(default=None, repr=False)
     on_replace: Callable[[list[Message]], None] | None = field(default=None, repr=False)
+    on_patch: Callable[[tuple[int, int, str, dict[str, Any]]], None] | None = field(default=None, init=False, repr=False)
     # 估算锚点：上一轮 provider 报的 usage 总量 + 当时的估算单位量。
     # 只需这两个值：estimate_tokens() 用「锚点 token + 单位增量」外推。
     # （原先还存了 output / cache_read / cache_creation 三个分量，但全仓无读取方，
@@ -124,6 +125,8 @@ class Conversation:
     _anchor_input_tokens: int | None = field(default=None, repr=False)
     _anchor_units: int = field(default=0, repr=False)
     _anchor_overhead_tokens: int = field(default=0, repr=False)
+    _anchor_model: str = field(default="", repr=False)
+    _anchor_provider: str = field(default="", repr=False)
     # 估算单位总量的增量缓存。按「列表身份 + 已计入条数」校验：直接整体替换
     # history（加载旧档案、压缩）时自动失效重算，append 时只加新消息这一条。
     # 冷启动扫一遍长历史要 100~3000 ms，切换会话时这一次不能落在 GUI 线程上。
@@ -269,15 +272,19 @@ class Conversation:
             self._breakdown_cache = (id(history), len(history), self.version, (b0, b1, b2, b3))
             return True
 
-    def _export_unit_cache(self) -> list[list[int]] | None:
+    def _export_unit_cache(self, expected: list[Message] | None = None) -> list[list[int]] | None:
         """Export compact per-message unit & breakdown entries when cache matches current history."""
         with self._lock:
             history = self.history
             if self._units_list != id(history) or self._units_count != len(history):
                 return None
+            if expected is not None and len(expected) != len(history):
+                return None
             out: list[list[int]] = []
             by_id = self._unit_by_id
-            for m in history:
+            for i, m in enumerate(history):
+                if expected is not None and expected[i] is not m:
+                    return None
                 entry = by_id.get(id(m))
                 if entry is None or entry[0] is not m:
                     return None
@@ -413,6 +420,8 @@ class Conversation:
         input_includes_cache: bool = False,
         messages: list[Message] | None = None,
         request_overhead_tokens: int = 0,
+        model: str = "",
+        provider: str = "",
     ) -> None:
         """保存上一轮完整 usage，作为下一轮估算锚点。
 
@@ -423,6 +432,24 @@ class Conversation:
         self._anchor_units = (self.units() if messages is None
                               else self._sum_units(messages))
         self._anchor_overhead_tokens = request_overhead_tokens
+        self._anchor_model = str(model or "").strip()
+        self._anchor_provider = str(provider or "").strip()
+
+    def anchor_matches(self, model: str = "", provider: str = "") -> bool:
+        """判断当前 usage 锚点是否来自目标模型；无锚点或未记录来源时视作匹配。"""
+        if self._anchor_input_tokens is None:
+            return True
+        anchor_model = str(self._anchor_model or "").strip().lower()
+        target_model = str(model or "").strip().lower()
+        if not anchor_model or not target_model:
+            return True
+        if anchor_model != target_model:
+            return False
+        anchor_provider = str(self._anchor_provider or "").strip().lower()
+        target_provider = str(provider or "").strip().lower()
+        if anchor_provider and target_provider and anchor_provider != target_provider:
+            return False
+        return True
 
     def estimate_tokens(self, messages: list[Message] | None = None, *, overhead_tokens: int | None = None) -> int:
         """按真实 usage 锚点和估算单位变化推算当前请求的上下文量。"""
@@ -470,6 +497,8 @@ class Conversation:
             self._anchor_input_tokens = None
             self._anchor_units = 0
             self._anchor_overhead_tokens = 0
+            self._anchor_model = ""
+            self._anchor_provider = ""
             self.version += 1
             self._breakdown_cache = (id(self.history), len(self.history), self.version, (b0, b1, b2, b3))
             self._feature_cache = None
@@ -489,14 +518,18 @@ class Conversation:
         with self._lock:
             old = self.history[index]
             new = replace(old, **changes)
-            patched = list(self.history)
-            patched[index] = new
-            self._notify(self.on_replace, patched)
+            metadata_only = changes.keys() <= {"turn_status", "turn_error", "completion_report"}
+            if self.on_patch and metadata_only:
+                self._notify(self.on_patch, (index % len(self.history), len(self.history), old.role, changes))
+            else:
+                patched = list(self.history)
+                patched[index] = new
+                self._notify(self.on_replace, patched)
             was_warm = self._units_list == id(self.history) and self._units_count == len(self.history)
             self.history[index] = new
             old_entry = self._unit_by_id.pop(id(old), None)
             if was_warm and old_entry is not None and old_entry[0] is old:
-                new_u, new_breakdown = _message_units_detailed(new)
+                new_u, new_breakdown = old_entry[1:] if metadata_only else _message_units_detailed(new)
                 self._unit_by_id[id(new)] = (new, new_u, new_breakdown)
                 self._units += new_u - old_entry[1]
             else:

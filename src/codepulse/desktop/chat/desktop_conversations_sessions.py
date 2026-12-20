@@ -5,6 +5,7 @@ import logging
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
@@ -40,6 +41,11 @@ def _dc_list_sessions(cwd: str, *args, **kwargs):
     mod = sys.modules.get("codepulse.desktop.chat.desktop_conversations")
     fn = getattr(mod, "list_sessions", list_sessions) if mod is not None else list_sessions
     return fn(cwd, *args, **kwargs)
+
+
+def _sidebar_signature(meta):
+    return (meta.title, meta.updated_at, meta.message_count, meta.model,
+            meta.provider, meta.preview, meta.explicitly_created)
 
 
 class _ConversationSessionsMixin:
@@ -150,6 +156,7 @@ class _ConversationSessionsMixin:
                     live_projects.add(run_controller.project)
         reuse_idle = bool(getattr(self, "_reuse_idle_projects_once", False))
         cache = getattr(self, "_project_metas_cache", None)
+        preview_deadline = time.monotonic() + .016
         for project in w.project_registry.session_paths:
             deferred = []
             if reuse_idle and project not in live_projects and cache is not None and project in cache:
@@ -162,18 +169,19 @@ class _ConversationSessionsMixin:
                     live=live,
                     fast_uncached_bytes=64 * 1024,
                     deferred=deferred,
+                    preview_deadline=preview_deadline,
                 )
-                if cache is not None and not deferred:
-                    cache[project] = list(project_metas)
+                if cache is not None:
+                    if deferred:
+                        cache.pop(project, None)
+                    else:
+                        cache[project] = list(project_metas)
             by_id = {session.session_id: session for session in project_metas}
             for session in project_metas:
                 entries.append((session, project))
             for archive_path, sid, fp in deferred:
                 preview = by_id.get(sid)
-                sig = (
-                    (preview.title, int(preview.updated_at or 0), bool(preview.message_count), preview.model)
-                    if preview is not None else ()
-                )
+                sig = _sidebar_signature(preview) if preview is not None else ()
                 warm_requests.append((project, archive_path, sid, fp, sig))
         if warm_requests:
             self._schedule_meta_warm(warm_requests)
@@ -207,11 +215,13 @@ class _ConversationSessionsMixin:
         bridge = self._session_load_bridge
 
         def worker():
+            released = False
             try:
                 while not self._closed:
                     with self._meta_warm_lock:
                         if not self._meta_warm_pending:
                             self._meta_warm_active = False
+                            released = True
                             break
                         batch = list(self._meta_warm_pending)
                         self._meta_warm_pending.clear()
@@ -227,8 +237,13 @@ class _ConversationSessionsMixin:
                             meta = sessions.warm_jsonl_meta(str(project), archive_path, sid, fp)
                         except (OSError, ValueError):
                             continue
-                        warmed_sig = (meta.title, int(meta.updated_at or 0), bool(meta.message_count), meta.model)
-                        if warmed_sig != preview_sig:
+                        except Exception:
+                            _LOG.warning("预热会话摘要失败", exc_info=True)
+                            continue
+                        finally:
+                            with self._meta_warm_lock:
+                                self._meta_warm_seen.discard((archive_path, sid, fp))
+                        if _sidebar_signature(meta) != preview_sig:
                             changed.append((project, meta))
                     if not self._closed and changed:
                         try:
@@ -236,8 +251,9 @@ class _ConversationSessionsMixin:
                         except RuntimeError:
                             break
             finally:
-                with self._meta_warm_lock:
-                    self._meta_warm_active = False
+                if not released:
+                    with self._meta_warm_lock:
+                        self._meta_warm_active = False
 
         threading.Thread(target=worker, name="codepulse-meta-warm", daemon=True).start()
 

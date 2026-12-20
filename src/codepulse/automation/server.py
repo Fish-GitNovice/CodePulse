@@ -87,10 +87,17 @@ class AutomationService:
             task = self.store.get(task_id)
         except ValueError:
             return
-        run_id = self.store.begin(task)
+        scheduled = ':' not in event.job_id
+        once = scheduled and task['spec']['trigger'] == 'date'
+        if once and self._parse_utc(task['spec'].get('run_at')) != event.scheduled_run_time:
+            # A queued callback for the old date must not end a rescheduled task.
+            return
+        run_id = self.store.begin(task, scheduled=scheduled)
+        if run_id is None:
+            return
         self.store.finish(run_id, 'missed', f'错过执行时间 {event.scheduled_run_time.isoformat()}，超过五分钟宽限期，未重放操作。')
-        if ':' not in event.job_id and task['spec']['trigger'] == 'date':
-            self.store.state(task_id, 'missed')
+        if once:
+            self.store.complete_once(task, missed=True)
 
     def _add(self, task_id, spec, *, paused=False):
         kwargs = {'next_run_time': None} if paused else {}

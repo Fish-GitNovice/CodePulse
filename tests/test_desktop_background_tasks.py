@@ -75,6 +75,8 @@ def test_panel_lists_tasks_and_caps_height(window, hub):
     assert pump(window, lambda: len(content._bg_rows) == 2)
 
     ctrl.show_floating()
+    # The welcome screen has no topbar button, but its live task capsule opens this panel.
+    window.reference_chrome.sync()
     QApplication.processEvents()
     assert ctrl.is_floating_visible()
     assert content.bg_section.isVisible()
@@ -144,6 +146,20 @@ def test_cancelled_task_keeps_output_and_status(window, hub):
     assert pump(window, lambda: hub.get(view.terminal_id).status == "killed")
     assert pump(window, lambda: "已取消" in detail.status.text())
     assert "bye" in detail.output.toPlainText()
+
+
+def test_board_cancel_returns_before_the_process_exits(window, hub):
+    """界面上的取消只发请求：终止与等待在后台线程，不让点击之后的那几帧卡住。"""
+    source = "import time\nprint('go', flush=True)\ntime.sleep(30)\n"
+    view = start_task(hub, window, description="慢退出", source=source)
+    window.file_workspace.open_background_task(view.terminal_id)
+    QApplication.processEvents()
+    detail = window.file_workspace._background_pages[view.terminal_id]
+    assert pump(window, lambda: "go" in detail.output.toPlainText(), timeout=20)
+
+    assert window.background_board.cancel(view.terminal_id) == "cancelling"
+    assert pump(window, lambda: hub.get(view.terminal_id).status == "killed")
+    assert pump(window, lambda: "已取消" in detail.status.text())
 
 
 def test_closing_detail_tab_keeps_process_running(window, hub):

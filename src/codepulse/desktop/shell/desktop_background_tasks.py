@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+import threading
 import time
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
@@ -206,6 +207,8 @@ class BackgroundTaskBoard(QObject):
     """注册表与界面之间唯一的桥：跨线程唤醒、按会话取快照、统一取消。"""
 
     wake = Signal()
+    # 取消在工作线程里收尾之后的结果 (terminal_id, outcome)：跨线程收敛回界面线程。
+    cancel_settled = Signal(str, str)
 
     def __init__(self, window):
         super().__init__(window)
@@ -223,6 +226,7 @@ class BackgroundTaskBoard(QObject):
         self._preview_unsubscribe = previews.subscribe(self._hub_changed)
         # 工作线程 emit → 队列投递到 GUI 线程；合并成一帧再读快照。
         self.wake.connect(self._schedule, Qt.ConnectionType.QueuedConnection)
+        self.cancel_settled.connect(self._on_cancel_settled, Qt.ConnectionType.QueuedConnection)
         self._coalesce = QTimer(self)
         self._coalesce.setSingleShot(True)
         self._coalesce.setInterval(40)
@@ -342,16 +346,36 @@ class BackgroundTaskBoard(QObject):
         workspace.open_background_task(terminal_id)
 
     def cancel(self, terminal_id: str) -> str:
+        """请求取消并立刻返回；终止与等待不占界面线程。
+
+        ``hub.cancel`` 要等进程退出（最长 2 s，外加 taskkill 自身的开销），关预览
+        服务要等 HTTP 服务器收尾——两者都曾直接跑在界面线程上，点完取消之后的那几帧
+        就卡在那里。这里只做判定，收尾结果经 ``cancel_settled`` 回到界面线程再提示。
+        """
         if not self.cancel_supported:
             return "unsupported"
         if terminal_id.startswith("preview:"):
-            outcome = previews.stop_service(terminal_id)
+            outcome = "cancelling"
+
+            def stop_preview() -> None:
+                try:
+                    self.cancel_settled.emit(terminal_id, previews.stop_service(terminal_id))
+                except Exception:  # noqa: BLE001 - 收尾线程不能被服务器的异常带死
+                    logging.getLogger(__name__).debug("停止预览服务失败", exc_info=True)
+
+            threading.Thread(target=stop_preview, daemon=True, name="bg-cancel-preview").start()
         else:
-            outcome = self._hub.cancel(terminal_id)
+            outcome = self._hub.cancel_async(
+                terminal_id, lambda result: self.cancel_settled.emit(terminal_id, result))
         if outcome == "cancel_failed":
             self.window._set_status("后台任务取消失败，它可能仍在运行", timeout_ms=4200)
         self.refresh()
         return outcome
+
+    def _on_cancel_settled(self, terminal_id: str, outcome: str) -> None:
+        if outcome == "cancel_failed":
+            self.window._set_status("后台任务取消失败，它可能仍在运行", timeout_ms=4200)
+        self.refresh()
 
     def shutdown(self) -> None:
         self._poller.stop()

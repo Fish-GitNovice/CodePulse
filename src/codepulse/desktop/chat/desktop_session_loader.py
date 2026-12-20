@@ -59,6 +59,9 @@ class LatestSessionLoader:
                     deliver(result)
                 except RuntimeError:
                     pass  # The window may already have been destroyed.
+                except Exception:
+                    # Keep this worker available for the next queued request.
+                    _LOG.exception("会话加载结果投递失败")
             if post_deliver is not None and not self._closed:
                 try:
                     post_deliver()

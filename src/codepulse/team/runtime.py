@@ -164,6 +164,7 @@ class TeamRuntime:
         self.writers[member.agent_id] = writer
         conv.on_append = writer.append
         conv.on_replace = writer.replace_all
+        conv.on_patch = writer.patch
         return conv
 
     async def spawn(self, team: str, name: str, task: str, subagent_type: str = "general-purpose", model: str = "inherit", isolation: str = "", plan_mode_required: bool = False) -> dict:

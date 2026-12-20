@@ -197,10 +197,64 @@ def test_sidebar_rows_mark_running_sessions(window, agents):
     assert not row.data(RUNNING_ROLE)
 
 
+def test_finished_background_runs_release_resources_beyond_the_retained_window(window, agents):
+    """跑完的后台会话只给最近几份保留「原样秒开」的重资源，其余只留收件箱记录。
+
+    页面、内存里的整段对话、待回放事件都按会话长度计，不设上限的话，一天里切来切去
+    跑后台任务，它们就一直在内存里堆着。被回收的会话切回去照常从档案恢复，内容不丢。
+    """
+    from codepulse.desktop.shell.desktop_inbox import collect_inbox_items
+
+    keep = window.session_runs.FINISHED_RETAINED
+    sessions = []
+    for index in range(keep + 3):
+        if index:
+            window.sidebar_navigation.new_chat()
+        sessions.append(begin(window, agents, f"后台{index}")[0])
+    # 最后一个留在前台，其余都已切走。按起跑顺序依次放行：最先跑完的两份最旧。
+    for index, session_id in enumerate(sessions):
+        agents.releases[f"后台{index}"].set()
+        if index == len(sessions) - 1:
+            pump(window, lambda: not window.busy)
+        else:
+            pump(window, lambda: not window.session_runs.find(window.project, session_id).running)
+    parked = sessions[:-1]
+
+    runs = window.session_runs
+    assert [s for s in parked if runs.find(window.project, s) is None] == parked[:2]
+    by_session = {run.controller.session_id: run for run in runs.runs.values()}
+    for session_id in parked[:2]:
+        run = by_session[session_id]
+        assert run.released and run.page is None and not run.pending
+        assert run.controller.writer is None and not run.controller.conversation.history
+    for session_id in parked[2:]:
+        run = by_session[session_id]
+        assert not run.released and run.page is not None
+
+    done = {item.session_id for item in collect_inbox_items(window) if item.kind == "done"}
+    assert set(parked) <= done, "回收资源不该让「已完成」从收件箱里消失"
+
+    window._open_session_by_id(sessions[0])
+    pump(window, lambda: window.session_id == sessions[0] and not window.busy
+         and "后台0完成" in window.transcript.toPlainText())
+    assert "后台0完成" in window.transcript.toPlainText()
+    assert window.session_runs.find(window.project, sessions[0]) is None
+
+
 def recent_order(window):
     """「最近」列表自上而下的会话 id。"""
     return [window.recent_box.item(row).data(Qt.ItemDataRole.UserRole)
             for row in range(window.recent_box.count())]
+
+
+def pump_turn_end(window, *leading):
+    """等这一轮结束，且「最近」已按结束时刻重排（最前面依次是 ``leading``）。
+
+    轮次结束后的侧栏刷新不再和回复收尾挤在同一帧：它等正文的逐字揭示走完再做，
+    所以「谁先跑完谁置顶」要等那次刷新落下来才能断言。
+    """
+    pump(window, lambda: (not window.busy)
+         and recent_order(window)[:len(leading)] == list(leading))
 
 
 def test_background_turn_finishing_moves_its_row_to_the_top(window, agents):
@@ -213,12 +267,12 @@ def test_background_turn_finishing_moves_its_row_to_the_top(window, agents):
     window.sidebar_navigation.new_chat()
     second, _, _ = begin(window, agents, "会话乙")
     agents.releases["会话乙"].set()
-    pump(window, lambda: not window.busy)
+    pump_turn_end(window, second)
     order = recent_order(window)
     assert order.index(second) < order.index(jia), order
 
     agents.releases["会话甲"].set()
-    pump(window, lambda: not window.session_runs.find(window.project, jia).running)
+    pump_turn_end(window, jia)
     order = recent_order(window)
     assert order[0] == jia, order
     assert order.index(jia) < order.index(second), order
@@ -231,11 +285,11 @@ def test_foreground_turn_finishing_moves_its_row_to_the_top(window, agents):
     """
     first, _, _ = begin(window, agents, "会话乙")
     agents.releases["会话乙"].set()
-    pump(window, lambda: not window.busy)
+    pump_turn_end(window, first)
     window.sidebar_navigation.new_chat()
     second, _, _ = begin(window, agents, "会话丙")
     agents.releases["会话丙"].set()
-    pump(window, lambda: not window.busy)
+    pump_turn_end(window, second)
     assert recent_order(window)[0] == second, recent_order(window)
 
     window._open_session_by_id(first)
@@ -243,5 +297,5 @@ def test_foreground_turn_finishing_moves_its_row_to_the_top(window, agents):
 
     begin(window, agents, "乙的第二轮")
     agents.releases["乙的第二轮"].set()
-    pump(window, lambda: not window.busy)
+    pump_turn_end(window, first)
     assert recent_order(window)[0] == first, recent_order(window)

@@ -152,6 +152,8 @@ def _reduce(s, e):
             blocks = s.blocks+(Block(key, kind, buf=delta_text),)
         return replace(s, blocks=blocks, phase='streaming', agent_phase='model_streaming', error=None)
     if t == 'tool.start':
+        if s.phase in {'done', 'cancelled', 'error'}:
+            return s
         if any(b.id == e['id'] for b in s.blocks):
             return s
         blocks = tuple(replace(b, done=True) if b.kind in {'text', 'thinking'} and not b.done else b for b in s.blocks)

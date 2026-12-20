@@ -653,9 +653,9 @@ def test_usage_scan_fingerprint_cache_and_cancellation(tmp_path, monkeypatch):
     scanned_dirs: list[str] = []
     orig_scan = usage_stats._scan_session
 
-    def tracked_scan(session_dir, project_path, project_name, *, cancelled=None):
+    def tracked_scan(session_dir, project_path, project_name, **kwargs):
         scanned_dirs.append(session_dir.name)
-        return orig_scan(session_dir, project_path, project_name, cancelled=cancelled)
+        return orig_scan(session_dir, project_path, project_name, **kwargs)
 
     monkeypatch.setattr(usage_stats, "_scan_session", tracked_scan)
 
@@ -766,9 +766,9 @@ def test_usage_page_skips_hidden_refresh_and_caches_summary(window, monkeypatch)
     scanned: list[str] = []
     orig_scan = usage_stats._scan_session
 
-    def tracked_scan(session_dir, project_path, project_name, *, cancelled=None):
+    def tracked_scan(session_dir, project_path, project_name, **kwargs):
         scanned.append(session_dir.name)
-        return orig_scan(session_dir, project_path, project_name, cancelled=cancelled)
+        return orig_scan(session_dir, project_path, project_name, **kwargs)
 
     monkeypatch.setattr(usage_stats, "_scan_session", tracked_scan)
     QTest.mouseClick(window.left_rail.usage_button, Qt.MouseButton.LeftButton)

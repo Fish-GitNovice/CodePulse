@@ -16,7 +16,7 @@
 命中口径（位置校验在 `read` 里）：
 
 * 格式版本、`Message` 数据类字段签名、Python 主次版本一致；
-* 档案大小不小于缓存记录的偏移，且偏移前 `GUARD_BYTES` 字节摘要一致——
+* 档案大于缓存记录的偏移，偏移在完整行末，且之前 `GUARD_BYTES` 字节摘要一致——
   追加式档案的正常增长只解析新增尾部；
 * 偏移等于档案大小且文件指纹一致时视为完全未改动，连摘要都不用读。
 """
@@ -40,7 +40,7 @@ from pathlib import Path
 from .mutations import win_long_path
 
 # Version 4 replays attachment-only messages using the updated validity rules.
-FORMAT_VERSION = 4
+FORMAT_VERSION = 6
 # 偏移前用于校验「前缀没被原地改写」的字节数。档案是追加式的，读这点尾巴
 # 就能拦住截断和一般的原地改写；再靠数量级更小的成本兜住大档案的缓存校验。
 GUARD_BYTES = 64 * 1024
@@ -133,6 +133,10 @@ def guard_digest(path: Path, offset: int, length: int = GUARD_BYTES) -> str | No
             data = handle.read(int(offset) - start)
     except (OSError, ValueError):
         return None
+    if offset and (not data.endswith(b"\n") or len(data) != offset - start):
+        # A later append can complete a torn JSON line. Never resume in
+        # its middle, even when the bytes at the cached position match.
+        return None
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
@@ -181,8 +185,10 @@ def _validate_envelope(meta_obj: object, archive: Path) -> tuple[int, bool] | No
         return None
     if current == stored and offset == current[2]:
         return offset, True
-    if current[2] < offset:
-        return None  # 档案被截断：偏移之后的内容已经对不上
+    if current[2] <= offset:
+        # A timestamp change with identical size is a rewrite, not an
+        # append. The trailing guard cannot detect edits near the start.
+        return None
     if guard_digest(archive, offset) != guard:
         return None  # 前缀被原地改写：整档标准解析
     return offset, False

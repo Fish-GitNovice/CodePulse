@@ -122,7 +122,8 @@ class MessageStore:
                     message_key = node["message"]
                     parent_key = node["parent"]
                 except (OSError, ValueError, KeyError, TypeError):
-                    break
+                    # A partial traversal cannot prove that any object is orphaned.
+                    return
                 keep.update((tail, message_key))
                 tail = parent_key
         io_dir = win_long_path(self.directory)

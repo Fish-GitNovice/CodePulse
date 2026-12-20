@@ -136,9 +136,19 @@ def adapt(notification: dict[str, Any], state: Any = None, *, decoded_output: st
         if handle is None:
             return []
         exit_status: ToolStatus = 'completed' if p.get('exitCode') == 0 else 'failed'
-        return [ToolUpdate(t='tool.update', id=str(handle),
-                           status=exit_status,
-                           output=(p.get('stdout') or '') + (p.get('stderr') or ''))]
+        key_str = str(handle)
+        events_exit: list[CanonicalEvent] = []
+        previous = next((b for b in state.blocks if b.id == key_str), None) if state else None
+        output = str(p.get('stdout') or '') + str(p.get('stderr') or '')
+        if previous is None:
+            events_exit.append(ToolStart(t='tool.start', id=key_str, title=key_str,
+                                         kind='execute', status='in_progress' if output else exit_status))
+            if not output:
+                return events_exit
+        if previous and output.startswith(previous.buf):
+            output = output[len(previous.buf):]
+        events_exit.append(ToolUpdate(t='tool.update', id=key_str, status=exit_status, output=output))
+        return events_exit
     if method == 'item/mcpToolCall/progress':
         item_id = p.get('itemId')
         return [ToolUpdate(t='tool.update', id=str(item_id), title=str(p.get('message') or ''))] if item_id is not None else []

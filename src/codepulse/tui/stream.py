@@ -106,19 +106,22 @@ async def consume_stream(app) -> None:
                         app.cur_reply = ""
                         app.query_one("#log", Transcript).reset_typing()
                         app.refresh_streaming_view()
+                    review_usage = getattr(event, "usage_purpose", "") == "reply_review"
                     if event.input_tokens:
-                        app.input_tokens = event.input_tokens
                         app.total_input_tokens += event.input_tokens
                         app.turn_input_tokens += event.input_tokens
+                    if event.input_tokens and not review_usage:
+                        app.input_tokens = event.input_tokens
                         # usage 锚点更新后重算上下文占用（状态栏的 ctx 百分比）。
                         app._update_context_meter()
                     if event.output_tokens:
-                        app.output_tokens += event.output_tokens
+                        if not review_usage:
+                            app.output_tokens += event.output_tokens
                         app.total_output_tokens += event.output_tokens
                         app.turn_output_tokens += event.output_tokens
-                    if event.cache_read:
+                    if event.cache_read and not review_usage:
                         app.cache_read = event.cache_read
-                    if event.cache_write:
+                    if event.cache_write and not review_usage:
                         app.cache_write = event.cache_write
                     if getattr(event, "thinking", ""):
                         app.append_thinking(event.thinking)

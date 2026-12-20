@@ -46,6 +46,7 @@ class Result:
     returned_size: int | None = field(default=None, repr=False)
     archive_path: str = field(default="", repr=False)
     data_version: str = field(default="", repr=False)
+    ui_probe: tuple[bool, bool] | None = field(default=None, repr=False, compare=False)
 
     def to_content(self) -> str:
         """发给模型的统一结果；失败标记在三个协议下均不会丢失。

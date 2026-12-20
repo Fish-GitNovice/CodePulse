@@ -154,7 +154,8 @@ def test_grep_with_rg_fast_path_mocked_process(tmp_path, monkeypatch):
     many_events = [
         _ev(".env", 1, "needle"),
         _ev(".git/config", 1, "needle"),
-        _ev("a/f.py", 1, "bad\ufffdline"),
+        json.dumps({"type": "match", "data": {"path": {"text": "a/f.py"},
+                       "lines": {"bytes": "/w=="}, "line_number": 1}}).encode(),
     ] + [_ev("a/f.py", i + 2, f"needle {i}") for i in range(105)]
 
     orig_popen = search.subprocess.Popen

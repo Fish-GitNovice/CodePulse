@@ -6,7 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -14,7 +14,7 @@ from codepulse.agent.runner import Agent
 from codepulse.agent.types import Event
 from codepulse.conversation import Conversation
 from codepulse.desktop import desktop_glass
-from codepulse.llm import Request, StreamEnd, TextDelta, ThinkingDelta, ToolCallDelta, ToolCallStart
+from codepulse.llm import StreamEnd, TextDelta, ThinkingDelta, ToolCallDelta, ToolCallStart
 from codepulse.session_telemetry import (
     SessionTelemetry,
     format_duration_cn,

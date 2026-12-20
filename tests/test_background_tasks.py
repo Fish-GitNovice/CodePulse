@@ -153,6 +153,52 @@ def test_snapshot_is_scoped_and_lists_running_first(tmp_path):
     hub.cancel(other.terminal_id)  # 测试自己起的进程要自己收，别留给下一个测试
 
 
+def test_cancel_async_returns_before_the_process_exits(tmp_path):
+    """非阻塞取消：立刻返回，终止与等待在线程里，结束后在工作线程回调。"""
+    hub = BackgroundTasks()
+    view = spawn(hub, "import time\nprint('up', flush=True)\ntime.sleep(60)\n", cwd=tmp_path)
+    assert wait_for(lambda: "up" in hub.full_output(view.terminal_id))
+    settled: list[str] = []
+    assert hub.cancel_async(view.terminal_id, settled.append) == "cancelling"
+    assert hub.cancel_async(view.terminal_id, settled.append) == "cancelling"  # 进行中不重复起线程
+    assert wait_for(lambda: settled == ["cancelled"])
+    assert hub.get(view.terminal_id).status == "killed"
+    assert hub.cancel_async(view.terminal_id, settled.append) == "already_exited"
+    assert hub.cancel_async("term_missing", settled.append) == "not_found"
+    assert settled == ["cancelled"]
+
+
+def test_finished_tasks_are_capped_across_sessions(tmp_path, monkeypatch):
+    """已结束任务除了单会话上限，还有跨会话的总账。
+
+    单会话上限只管自己那一栏：会话切得多了，每个会话都留一份「最近 24 条」
+    （每条最多 2 MiB 输出）就没人回收了。超账时从最早的起丢，仍在跑的不受影响。
+    """
+    monkeypatch.setattr(background, "_MAX_FINISHED", 24)
+    monkeypatch.setattr(background, "_MAX_FINISHED_TOTAL", 4)
+    monkeypatch.setattr(background, "_FINISHED_OUTPUT_BUDGET", 1 << 30)
+    hub = BackgroundTasks()
+    views = [spawn(hub, "print('x', flush=True)\n", cwd=tmp_path, scope=("proj", f"s{index % 3}"))
+             for index in range(5)]
+    # No additional process should be necessary to trigger retention.
+    assert wait_for(lambda: not hub.has_active_tasks() and hub.get(views[0].terminal_id) is None)
+    assert [hub.get(view.terminal_id).status for view in views[1:]] == ["completed"] * 4
+
+
+def test_finished_task_output_is_capped_across_sessions(tmp_path, monkeypatch):
+    """已结束任务攥着的输出总量有预算：超了就从最早的起丢，不按条数算。"""
+    monkeypatch.setattr(background, "_MAX_FINISHED", 24)
+    monkeypatch.setattr(background, "_MAX_FINISHED_TOTAL", 64)
+    monkeypatch.setattr(background, "_FINISHED_OUTPUT_BUDGET", 30)
+    hub = BackgroundTasks()
+    views = [spawn(hub, "print('y' * 20, flush=True)\n", cwd=tmp_path, scope=("proj", f"s{index}"))
+             for index in range(3)]
+    assert wait_for(lambda: not hub.has_active_tasks() and hub.get(views[1].terminal_id) is None)
+    assert [hub.get(view.terminal_id) is not None for view in views] == [False, False, True]
+    assert hub.get(views[2].terminal_id).status == "completed"
+    assert hub.get(views[2].terminal_id).output_bytes <= 30
+
+
 def test_kill_all_terminates_every_session_not_just_one(tmp_path):
     """关窗走的是全量清理：别的会话的后台进程也不能活下来。
 
@@ -178,6 +224,8 @@ def test_kill_all_is_concurrent_and_budgeted(tmp_path, monkeypatch):
     的是"点了关闭没反应"。这里把单次终止拖慢到 0.8s 并让它失败，验证总耗时被
     budget 截断而不是叠加。
     """
+    # 模拟没有 Windows Job 的进程，确保进程树终止和兜底都能被替身接管。
+    monkeypatch.setattr(background, "create_run_job", lambda **_kwargs: None)
     hub = BackgroundTasks()
     views = []
     for index in range(3):
@@ -209,6 +257,25 @@ def test_kill_all_is_concurrent_and_budgeted(tmp_path, monkeypatch):
         for view in views:
             hub.cancel(view.terminal_id)
         assert all(hub.get(view.terminal_id).ended_at is not None for view in views)
+
+
+def test_kill_all_counts_exit_during_fallback(monkeypatch):
+    from types import SimpleNamespace
+
+    hub = BackgroundTasks()
+    task = background._Task("term_test", "test", ".", "", ("proj", "s1"))
+    process = SimpleNamespace(pid=123, returncode=None)
+    process.poll = lambda: process.returncode
+    task.process = process
+    hub._tasks[task.terminal_id] = task
+    monkeypatch.setattr(background, "_terminate", lambda _process: False)
+    monkeypatch.setattr(background, "_force_kill_async", lambda p: setattr(p, "returncode", 1))
+    forgotten = []
+    monkeypatch.setattr(background.background_registry, "forget", forgotten.append)
+
+    assert hub.kill_all(budget=0) == 1
+    assert forgotten == [process.pid]
+    assert task.ended_at is not None and task.exit_code == 1
 
 
 def test_force_kill_signals_before_it_returns(tmp_path):

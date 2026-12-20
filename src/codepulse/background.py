@@ -47,6 +47,10 @@ _READ_CHUNK = 65536
 _NOTIFY_INTERVAL = 0.05
 # 单个会话保留的已结束任务数：超出后淘汰最早的，避免长会话累积。
 _MAX_FINISHED = 24
+# 已结束任务跨会话的两道总账。上面的单会话上限只管自己那一栏：会话切得多了，
+# 每个会话都留一份「最近 24 条已结束任务」（每条最多 OUTPUT_LIMIT）就没人回收了。
+_MAX_FINISHED_TOTAL = 64
+_FINISHED_OUTPUT_BUDGET = 64 * 1024 * 1024
 
 running = "running"
 completed = "completed"
@@ -199,32 +203,30 @@ def _terminate(process: subprocess.Popen) -> bool:
     return kill_process_tree_sync(process, grace_seconds=1.5)
 
 
-def _signal_tree(process: subprocess.Popen) -> None:
+def _signal_tree(process: subprocess.Popen) -> subprocess.Popen | None:
     """**同步**发出整树终止信号，但不等进程退出。
 
     这一步刻意不放进后台线程：关窗流程最后会调 ``kill_all``，随后 Qt 事件循环
     返回、解释器开始退出，daemon 线程会被直接掐掉。如果"发信号"也排在线程里，
     最需要它的那一刻（用户点关闭）恰好可能还没轮到它执行，进程就成了孤儿。
-    ``taskkill`` 是一次独立的短命进程调用（几十毫秒），同步做完最稳。
+    Windows 只同步启动 taskkill，等待交给回收线程，避免逐个等待拖长关窗时间。
 
-    这里不判断是否已退出：``taskkill`` 对已死 pid 只是返回非零，无害；调用方
-    后面还会用 ``poll()`` 拿真实状态。
+    若进程已经退出则跳过发信号，调用方最后用 ``poll()`` 确认退出状态。
     """
     pid = getattr(process, "pid", None)
-    if not pid:
-        return
+    if not pid or process.poll() is not None:
+        return None
     if os.name == "nt":
         try:
-            subprocess.run(
+            return subprocess.Popen(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True,
-                timeout=2.0,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=runtime_environment(),
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         except (OSError, subprocess.SubprocessError):
             logging.getLogger(__name__).debug("taskkill 失败 pid=%s", pid, exc_info=True)
-        return
+        return None
     try:
         pgid = os.getpgid(pid)
         if pgid == pid and pgid != os.getpgrp():
@@ -236,6 +238,7 @@ def _signal_tree(process: subprocess.Popen) -> None:
             os.kill(pid, signal.SIGKILL)
         except (OSError, ProcessLookupError, PermissionError):
             logging.getLogger(__name__).debug("SIGKILL 失败 pid=%s", pid, exc_info=True)
+    return None
 
 
 def _force_kill_async(process: subprocess.Popen) -> None:
@@ -247,10 +250,18 @@ def _force_kill_async(process: subprocess.Popen) -> None:
     可能在下一毫秒就退出，daemon 线程来不及跑。所以拆成两段：信号同步发，
     等待交给后台线程，剩下的由 Job Object 与下次启动对账兜底。
     """
-    _signal_tree(process)
+    killer = _signal_tree(process)
 
     def run() -> None:
         try:
+            if killer is not None:
+                try:
+                    killer.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    killer.kill()
+                    killer.wait()
+                if process.poll() is not None:
+                    return
             kill_process_tree_sync(process, grace_seconds=0, timeout=2.0)
         except (OSError, ValueError, subprocess.SubprocessError):
             logging.getLogger(__name__).debug("兜底硬杀失败 pid=%s", process.pid, exc_info=True)
@@ -282,6 +293,8 @@ class BackgroundTasks:
     def _notify(self, task: _Task, *, force: bool = False) -> None:
         now = time.monotonic()
         with self._lock:
+            if force and task.ended_at is not None:
+                self._prune(task.scope)
             if not force and now - task.notified_at < _NOTIFY_INTERVAL:
                 return
             task.notified_at = now
@@ -344,11 +357,27 @@ class BackgroundTasks:
         return f"term_{number}_{os.urandom(4).hex()}"
 
     def _prune(self, scope: tuple[str, str]) -> None:
-        """淘汰最早的已结束任务，只保留最近 _MAX_FINISHED 条。"""
-        idle = [tid for tid in self._order
-                if (task := self._tasks.get(tid)) is not None
-                and task.scope == scope and task.ended_at is not None]
-        for tid in (idle[:-_MAX_FINISHED] if len(idle) > _MAX_FINISHED else []):
+        """淘汰最早的已结束任务。
+
+        本会话只留最近 ``_MAX_FINISHED`` 条；所有会话合计不超过 ``_MAX_FINISHED_TOTAL``
+        条、已结束任务攥着的输出不超过 ``_FINISHED_OUTPUT_BUDGET``，超出的从最早的起丢。
+        """
+        finished = [task for tid in self._order
+                    if (task := self._tasks.get(tid)) is not None and task.ended_at is not None]
+        same_scope = [task for task in finished if task.scope == scope]
+        doomed = {task.terminal_id for task in same_scope[:-_MAX_FINISHED]}
+        kept = [task for task in finished if task.terminal_id not in doomed]
+        over = len(kept) - _MAX_FINISHED_TOTAL
+        if over > 0:
+            doomed.update(task.terminal_id for task in kept[:over])
+            kept = kept[over:]
+        held = sum(len(task.output) for task in kept)
+        for task in kept:
+            if held <= _FINISHED_OUTPUT_BUDGET:
+                break
+            held -= len(task.output)
+            doomed.add(task.terminal_id)
+        for tid in doomed:
             self._order.remove(tid)
             self._tasks.pop(tid, None)
 
@@ -442,10 +471,15 @@ class BackgroundTasks:
         if task is None:
             return "", 0
         with task.lock:
-            data = bytes(task.output)
-        if offset >= len(data):
-            return "", len(data)
-        text, consumed = decode_prefix(data[offset:])
+            offset = max(0, offset)
+            if offset >= len(task.output):
+                return "", len(task.output)
+            data = bytes(memoryview(task.output)[offset:])
+            final = task.truncated or task.drained.is_set()
+        if final:
+            # An incomplete UTF-8 suffix cannot acquire more bytes at EOF.
+            return data.decode("utf-8", "replace"), offset + len(data)
+        text, consumed = decode_prefix(data)
         return text, offset + consumed
 
     def full_output(self, terminal_id: str) -> str:
@@ -455,7 +489,8 @@ class BackgroundTasks:
             return ""
         with task.lock:
             data = bytes(task.output)
-        return decode_prefix(data)[0]
+            final = task.truncated or task.drained.is_set()
+        return data.decode("utf-8", "replace") if final else decode_prefix(data)[0]
 
     # ── 取消与清理 ────────────────────────────────────────────────
     def cancel(self, terminal_id: str) -> str:
@@ -464,13 +499,49 @@ class BackgroundTasks:
             task = self._tasks.get(terminal_id)
         if task is None:
             return "not_found"
-        process = task.process
         with task.lock:
             # 进程自己刚好退出的情况必须先判：否则会把它记成"被用户取消"。
-            if task.ended_at is not None or (process is not None and process.poll() is not None):
+            if task.ended_at is not None or (task.process is not None and task.process.poll() is not None):
                 return "already_exited"
             task.interrupted = True
             task.signal_name = "SIGTERM"
+        return self._terminate_and_wait(task)
+
+    def cancel_async(self, terminal_id: str, on_done: Callable[[str], None] | None = None) -> str:
+        """非阻塞版 :meth:`cancel`：终止与等待交给后台线程，立刻返回。
+
+        ``cancel`` 要等进程真的退出（最长 2 s；Windows 上 ``taskkill`` 自己还要再花
+        几十到几百毫秒），在界面线程上调它，点完取消之后的那几帧就卡在那里。这里
+        只在调用线程做廉价的判定（``not_found`` / ``already_exited``），其余原样搬进
+        线程；已有一次取消在进行时返回 ``cancelling``，不重复起线程。结束后在工作
+        线程里回调 ``on_done(outcome)``，切回调用方自己的线程由调用方负责。
+        """
+        with self._lock:
+            task = self._tasks.get(terminal_id)
+        if task is None:
+            return "not_found"
+        with task.lock:
+            if task.ended_at is not None or (task.process is not None and task.process.poll() is not None):
+                return "already_exited"
+            if task.interrupted:
+                return "cancelling"
+            task.interrupted = True
+            task.signal_name = "SIGTERM"
+
+        def run() -> None:
+            outcome = self._terminate_and_wait(task)
+            if on_done is not None:
+                try:
+                    on_done(outcome)
+                except Exception:  # noqa: BLE001 - 回调异常不能带死收尾线程
+                    logging.getLogger(__name__).debug("cancel_async 回调失败", exc_info=True)
+
+        threading.Thread(target=run, daemon=True, name=f"bg-cancel-{terminal_id}").start()
+        return "cancelling"
+
+    def _terminate_and_wait(self, task: _Task) -> str:
+        """``task.interrupted`` 已置位之后的部分：发终止信号、等退出、落账。"""
+        process = task.process
         if process is None or not _terminate(process):
             with task.lock:
                 job = task.job
@@ -532,6 +603,7 @@ class BackgroundTasks:
 
     def _terminate_many(self, targets: list[str], *, budget: float) -> int:
         """并发终止一批任务，总耗时不超过 ``budget`` 秒；返回已收掉的数量。"""
+        deadline = time.monotonic() + max(0.0, budget)
         settled = 0
         pending: list[tuple[_Task, subprocess.Popen]] = []
         for tid in targets:
@@ -552,35 +624,40 @@ class BackgroundTasks:
         if not pending:
             return settled
 
-        # 发信号必须并发：Windows 上一次 taskkill、POSIX 上还有 1.5s 优雅期，
-        # 串行会让总时长随任务数线性增长。daemon 线程保证关窗时不会拖住解释器退出。
+        # 已绑定 Job 的 Windows 进程整组终止，不必再为每个任务启动 taskkill。
+        # 持有任务锁，避免等待线程在 terminate 与 close 之间回收同一句柄。
         for task, process in pending:
+            with task.lock:
+                if task.job is not None and task.job.terminate():
+                    task.job.close()
+                    task.job = None
+                    continue
             threading.Thread(target=_terminate, args=(process,), daemon=True,
                              name=f"bg-kill-{task.terminal_id}").start()
 
-        deadline = time.monotonic() + max(0.0, budget)
-        while time.monotonic() < deadline and any(p.poll() is None for _, p in pending):
-            time.sleep(0.02)
+        def wait_until(limit: float) -> None:
+            while any(p.poll() is None for _, p in pending):
+                remaining = limit - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.02, remaining))
 
-        survivors = 0
+        # 在同一预算内给兜底信号留出确认时间，最后一次轮询决定实际退出数。
+        wait_until(deadline - min(0.2, max(0.0, budget) / 4))
+        for _, process in pending:
+            if process.poll() is None:
+                _force_kill_async(process)
+        wait_until(deadline)
         for task, process in pending:
             code = process.poll()
             if code is None:
-                # 预算到点还没退出：不能落账。标成 ended 等于放弃——后续任何
-                # 清理（再次 kill_all、面板关闭）都会因为它"已结束"而跳过，
-                # 进程就成了没人认领的孤儿。保持 running，让事实说话。
-                survivors += 1
-                # 也**不能**用 process.kill()：那只杀直接子进程（通常是 shell），
-                # 它拉起的真进程在 Windows 上不会跟着死，反而制造孤儿。按进程树
-                # 硬杀，与前面的 _terminate 同一口径——但必须异步，见函数注释。
-                _force_kill_async(process)
+                # 真正存活的任务继续交给 _await 跟踪，后续清理仍可重试。
                 with task.lock:
-                    job = task.job
-                    task.job = None
-                if job is not None:
-                    job.terminate()
-                    job.close()
+                    if task.ended_at is None:
+                        task.interrupted = False
+                        task.signal_name = ""
                 continue
+            settled += 1
             # 确认退出就立刻摘掉落盘记录：否则关窗后磁盘上会留一批
             # 指向已死 pid 的条目，只能等下次启动对账清理。
             background_registry.forget(process.pid)
@@ -595,7 +672,7 @@ class BackgroundTasks:
             if job is not None:
                 job.close()
             self._notify(task, force=True)
-        return settled + len(pending) - survivors
+        return settled
 
     def clear(self) -> None:
         """测试用：终止全部并清空登记。"""

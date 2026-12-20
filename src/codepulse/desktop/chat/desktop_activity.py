@@ -1082,22 +1082,21 @@ class ActivityPanel(QWidget):
             f'font-size:{font.pixelSize()}px; font-weight:400; '
             f'color:@ink; background:transparent; border:0; padding:{top}px 0 14px 0;')
 
-    def add_reasoning(self, text, *, preview_limit=None):
+    def add_reasoning(self, text):
         owner = getattr(self, '_stream_owner', None)
         if owner is not None:
-            self._stream_preview_limit = preview_limit
             owner.stream.thinking(text)
             if not owner._generating:
                 owner.stream.flush()
             return
-        self._render_reasoning(text, preview_limit=preview_limit)
+        self._render_reasoning(text)
 
-    def _render_reasoning(self, text, *, preview_limit=None, block_id=None):
+    def _render_reasoning(self, text, *, block_id=None):
         """追加一段模型推理，就地长在时间线里；增量插入，避免每帧全量重排。
 
         每个 thinking 块各占一个 ``ActivityThought``，插进 ``self.tools`` 的
         当前位置——读到的顺序就是「思考 → 工具 → 思考 → …」。当前思考展开，
-        该块结束后收起；已经结束的块仍可由用户主动展开。
+        该块结束后收起；历史恢复默认收起、惰性建框，展开时在有界视口内滚动阅读完整原文。
         """
         if not text:
             return
@@ -1115,10 +1114,7 @@ class ActivityPanel(QWidget):
         self._active_thought = key
         thought.setVisible(True)
         thought.set_streaming(self.running and not thought.completed)
-        # 首屏预算按「每块」计：恢复长会话时每个思考块各自截断，不会出现前几块
-        # 吃光总预算、后面全部空着的情况。
-        allow = None if preview_limit is None else max(0, preview_limit-len(thought.shown))
-        thought.append(text, live=self.running and not self._finished, allow=allow)
+        thought.append(text, live=self.running and not self._finished)
         if self.running:
             self.process_content.show()
             self.show()
@@ -1595,11 +1591,11 @@ class ActivityPanel(QWidget):
             return False
         return True
 
-    def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False):
+    def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False, blocked=False):
         was_finished = self._finished
         self._finished = True
         self._paused_for_input = bool(needs_input and not error and not stopped)
-        self._outcome = "请求失败" if error else "已停止" if stopped else "已完成"
+        self._outcome = "请求失败" if error else "已停止" if stopped else "未完成" if blocked else "已完成"
         owner = getattr(self, '_stream_owner', None)
         if owner is not None and not owner.stream.adapter.stopped:
             owner.stream.finish('error' if error else 'cancel' if stopped else 'end',

@@ -9,7 +9,7 @@ import platform
 import time
 
 from PySide6.QtCore import QThread, QUrl, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPainter
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -28,9 +28,7 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     PillSegmentButton as _PillSegmentButton,
     RefreshIconButton as _RefreshIconButton,
     SegmentedTrack as _SegmentedTrack,
-    USAGE_MARGIN_BOTTOM,
     USAGE_MARGIN_H,
-    USAGE_MARGIN_TOP,
     UsageAccentBadge,
     UsageCard as _UsageCard,
     UsageMiniSparkline,

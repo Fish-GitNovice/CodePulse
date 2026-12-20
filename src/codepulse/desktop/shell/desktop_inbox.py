@@ -9,7 +9,7 @@ import sqlite3
 import time
 
 from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -32,14 +32,8 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     UsageCard as _UsageCard,
     UsagePillButton as _UsagePillButton,
     UsageRowRule,
-    UsageStatusDot as _StatusDot,
-    amber_accent as _amber_accent,
-    blue_accent as _blue_accent,
     ensure_kit_icons as _ensure_compact_icons,
-    green_accent as _green_accent,
-    red_accent as _red_accent,
     usage_max_width,
-    usage_tone_color as _usage_tone_color,
     usage_ui_font,
 )
 from codepulse.desktop.theme import desktop_theme as theme
@@ -179,16 +173,26 @@ def collect_inbox_items(window) -> list[InboxItem]:
         finished_mono = getattr(run, "finished_at", None)
         ts = (now - max(0.0, mono_now - float(finished_mono))) if finished_mono is not None else now
 
+        identity = getattr(ctrl, 'identity', None)
+        turn = getattr(identity, 'turn_id', '') or id(run)
+        source = (str(proj), sid, turn)
         if getattr(run, "waiting", False):
-            key = f"run:waiting:{sid or id(run)}"
+            key = f"run:waiting:{source}"
             if key not in dismissed:
                 items.append(InboxItem(key, "waiting", title, "等待你的授权", space, ts, "去授权", sid, Path(proj) if proj else None))
-        elif getattr(run, "had_error", False):
-            key = f"run:error:{sid or id(run)}"
+        elif getattr(run, "had_error", False) or getattr(run, 'blocked', False):
+            key = f"run:error:{source}"
             if key not in dismissed:
-                items.append(InboxItem(key, "error", title, "执行失败或请求中断", space, ts, "查看", sid, Path(proj) if proj else None))
+                reason = "执行失败或请求中断" if getattr(run, 'had_error', False) else "任务未完成，查看原因"
+                items.append(InboxItem(key, "error", title, reason, space, ts, "查看", sid, Path(proj) if proj else None))
         elif not getattr(run, "running", True) and not getattr(run, "was_cancelled", False):
-            key = f"run:done:{sid or id(run)}"
+            if getattr(run, "needs_input", False):
+                key = f"run:question:{source}"
+                if key not in dismissed:
+                    items.append(InboxItem(key, "waiting", title, "等待你补充信息", space, ts,
+                                           "去回答", sid, Path(proj) if proj else None))
+                continue
+            key = f"run:done:{source}"
             if key not in dismissed:
                 items.append(InboxItem(key, "done", title, "后台任务已完成", space, ts, "查看", sid, Path(proj) if proj else None))
 
@@ -335,8 +339,8 @@ class InboxPage(QWidget):
 
     FILTERS = (
         ("all", "全部"),
-        ("waiting", "待授权"),
-        ("error", "失败"),
+        ("waiting", "待回应"),
+        ("error", "未完成"),
         ("done", "已完成"),
     )
 
@@ -475,9 +479,15 @@ class InboxPage(QWidget):
             self.w._open_automation()
             return
         if item.session_id and hasattr(self.w, "conversation_view"):
-            self._dismiss_store().add(item.key)
             self.w._show_chat()
-            self.w.conversation_view._open_session_by_id(item.session_id)
+            view = self.w.conversation_view
+            opened = lambda: self._dismiss_store().add(item.key)
+            if item.project is None:
+                view._open_session_by_id(item.session_id)
+                opened()
+            else:
+                view._request_session_open(item.project, item.session_id, title=item.title,
+                                           from_sidebar=True, interactive=True, on_opened=opened)
             return
         self.w._show_chat()
 
@@ -530,7 +540,7 @@ class InboxPage(QWidget):
             theme.style_widget(empty_t, "QLabel { color:@ink; background:transparent; }")
             ec.addWidget(empty_t, 0, Qt.AlignmentFlag.AlignHCenter)
 
-            hint_t = QLabel("跨会话的授权请求、执行异常和定时任务结果都会自动汇总在这里。", empty_wrap)
+            hint_t = QLabel("各会话中需要你回答的问题、授权请求、执行异常和定时任务结果都会汇总在这里。", empty_wrap)
             hint_t.setFont(usage_ui_font(12.5, 400))
             theme.style_widget(hint_t, "QLabel { color:@muted; background:transparent; }")
             ec.addWidget(hint_t, 0, Qt.AlignmentFlag.AlignHCenter)

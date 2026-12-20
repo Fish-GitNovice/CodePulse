@@ -51,3 +51,24 @@ def test_switch_off_shows_everything_received_without_reveal(qapp):
     assert len(animated.body.toPlainText().strip()) < len(text)
     # 关掉动效：收到的内容当帧全量显示。
     assert instant.body.toPlainText().strip() == text
+
+
+def test_detached_notice_catchup_does_not_reparse_tail_every_frame(qapp):
+    """外挂说明行（set_generating(False) + finish()）追帧期间不能每帧重解析整段尾段。"""
+    row = ChatMessage("assistant", "10:00")
+    row._generating = True
+    row.stream_animation = True
+    text = "一段不包含换行的较长技能分支说明结果" * 15
+    row.stream.text(text)
+    row.set_generating(False)
+    row.stream.finish()
+
+    frames = 0
+    while row.stream.pending() and frames < 60:
+        row.stream.flush(animate=True)
+        frames += 1
+
+    assert frames > 2
+    assert row.body.toPlainText().strip() == text
+    # 追帧中间帧走纯文本增量追加，只在最后一帧 done=True 时做一次富文本解析。
+    assert row._markdown_stream.parses <= 1

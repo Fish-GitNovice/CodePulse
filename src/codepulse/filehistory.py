@@ -9,6 +9,7 @@ import re
 import secrets
 from contextlib import ExitStack
 import threading
+import time
 from pathlib import Path
 
 from .llm import Message
@@ -22,9 +23,10 @@ MAX_SNAPSHOTS = 100
 
 
 class Snapshot:
-    def __init__(self, label, messages=None, backups=None, *, message_ref=None, message_count=None, store=None, compacted=False):
+    def __init__(self, label, messages=None, backups=None, *, message_ref=None, message_count=None, store=None, compacted=False, skipped=()):
         self.label = label
         self.backups = dict(backups or {})
+        self.skipped = set(skipped)
         self._messages = messages
         self.message_ref = message_ref
         # 快照创建时的消息条数：桌面端“编辑消息 → 弹文件改动确认框”靠它定位
@@ -47,39 +49,82 @@ class FileHistory:
         self._lock = threading.RLock()
         self.store = MessageStore(self.directory)
         self._resolved_dir = self.directory.resolve()
-        self._backup_stat_cache: dict[str, tuple[int, int, str]] = {}
+        self._index_error = False
         self.snapshots: list[Snapshot] = []
         self.tracked: dict[str, str | None] = {}
         # 旧快照延迟补数的缓存：{message_ref: 该引用起的消息条数}。同一会话的
         # 快照共享消息链前缀，走一遍最新链即可顺带回答更早的快照。
         self._ref_counts: dict[str, int] = {}
+        self._indexed = False
+        # A built-in write holds this same lock from staging to commit. Do
+        # not run startup cleanup in the middle of another view's write.
+        with path_lock(self.root):
+            self._load_index()
+
+    def _load_index(self) -> None:
         checkpoints_path = self.directory / "checkpoints.json"
         try:
             data = json.loads(win_long_path(checkpoints_path).read_text(encoding="utf-8"))
         except FileNotFoundError:
-            data = None
-        except (OSError, ValueError) as exc:
-            logging.getLogger(__name__).warning("读取检查点索引失败，已跳过损坏文件：%s", exc)
-            data = None
-        if isinstance(data, dict):
-            raw_snaps = data.get("snapshots", [])
-            if isinstance(raw_snaps, list):
-                loaded: list[Snapshot] = []
-                for item in raw_snaps:
-                    if not isinstance(item, dict):
-                        logging.getLogger(__name__).warning("跳过格式损坏的检查点条目")
-                        continue
-                    try:
-                        loaded.append(Snapshot(**item, store=self.store))
-                    except (TypeError, ValueError, KeyError) as exc:
-                        logging.getLogger(__name__).warning("跳过损坏的检查点条目：%s", exc)
-                self.snapshots = loaded[-MAX_SNAPSHOTS:]
-            raw = data.get("tracked", {})
-            if isinstance(raw, dict):
-                self.tracked = {str(k): (v if isinstance(v, str) or v is None else None) for k, v in raw.items()}
-            elif isinstance(raw, list):
-                self.tracked = {str(name): None for name in raw}
+            # A missing index gives no authority to discard existing backups.
+            try:
+                self._index_error = any(win_long_path(self.directory).glob("*.bak"))
+            except OSError:
+                self._index_error = True
+            return
+        except (OSError, ValueError):
+            self._index_error = True
+            logging.getLogger(__name__).warning("检查点索引不可读，已保留原件与备份", exc_info=True)
+            return
+        try:
+            if not isinstance(data, dict) or data.get("version", 1) not in (1, 2):
+                raise ValueError("未知检查点格式")
+            raw = data["tracked"]
+            if isinstance(raw, list):
+                raw = dict.fromkeys(raw)
+            self._validate_backups(raw)
+            entries = data["snapshots"]
+            if not isinstance(entries, list):
+                raise ValueError("检查点列表无效")
+            loaded = []
+            for item in entries:
+                self._validate_backups(item["backups"])
+                if (not isinstance(item.get("label"), str)
+                        or not isinstance(item.get("skipped", []), list)
+                        or not all(isinstance(name, str) for name in item.get("skipped", []))
+                        or (item.get("messages") is not None and not isinstance(item["messages"], list))):
+                    raise ValueError("检查点内容无效")
+                count = item.get("message_count")
+                if (count is not None and (type(count) is not int or count < 0)
+                        or (item.get("messages") is None and "message_ref" not in item)
+                        or (item.get("messages") is None and item.get("message_ref") is None and count)
+                        or set(item.get("skipped", ())).intersection(item["backups"])):
+                    raise ValueError("检查点消息计数或文件状态无效")
+                snapshot = Snapshot(**item, store=self.store)
+                if snapshot.message_ref is not None and not re.fullmatch(r"[0-9a-f]{64}", snapshot.message_ref):
+                    raise ValueError("消息引用无效")
+                loaded.append(snapshot)
+        except (KeyError, TypeError, ValueError):
+            self._index_error = True
+            logging.getLogger(__name__).warning("检查点索引不完整，已保留原件与备份", exc_info=True)
+            return
+        self._indexed = True
+        self.snapshots = loaded[-MAX_SNAPSHOTS:]
+        self.tracked = dict(raw)
         self._purge_credential_backups()
+
+    @staticmethod
+    def _validate_backups(entries):
+        if not isinstance(entries, dict) or any(
+            not isinstance(name, str) or not name or
+            (value is not None and (not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", value)))
+            for name, value in entries.items()
+        ):
+            raise ValueError("检查点备份索引无效")
+
+    def _require_index(self):
+        if self._index_error:
+            raise ValueError("检查点索引损坏或暂时不可读，已停止更新，请保留原文件并检查后重试")
 
     def _is_secret_name(self, name: str) -> bool:
         try:
@@ -100,6 +145,7 @@ class FileHistory:
         referenced: set[str] = set()
         changed = False
         secret_cache: dict[str, bool] = {}
+        removed: set[str] = set()
 
         def _secret(name: str) -> bool:
             cached = secret_cache.get(name)
@@ -112,29 +158,31 @@ class FileHistory:
             kept = {name: bak for name, bak in snapshot.backups.items()
                     if not _secret(name)}
             if len(kept) != len(snapshot.backups):
+                removed.update(bak for name, bak in snapshot.backups.items() if name not in kept and bak)
                 snapshot.backups = kept
                 changed = True
             referenced.update(value for value in kept.values() if value)
         kept_tracked = {name: bak for name, bak in self.tracked.items()
                         if not _secret(name)}
         if len(kept_tracked) != len(self.tracked):
+            removed.update(bak for name, bak in self.tracked.items() if name not in kept_tracked and bak)
             self.tracked = kept_tracked
             changed = True
         referenced.update(value for value in self.tracked.values() if value)
-        io_dir = win_long_path(self.directory)
-        if io_dir.exists():
-            try:
-                with os.scandir(io_dir) as entries:
-                    names = [entry.name for entry in entries if entry.name.endswith(".bak")]
-                for name in names:
-                    if name not in referenced:
-                        win_long_path(self.directory / name).unlink(missing_ok=True)
-                        changed = True
-            except OSError:
-                logging.getLogger(__name__).warning("清理检查点孤儿备份失败", exc_info=True)
-                changed = False
         if changed:
             self.save()
+        # Remove known retired entries immediately. An unreferenced blob may
+        # belong to an edit staged by another process; give it a grace period.
+        cutoff = time.time() - 86400
+        try:
+            with os.scandir(win_long_path(self.directory)) as entries:
+                for entry in entries:
+                    if entry.name in referenced or not re.fullmatch(r"[0-9a-f]{64}\.bak", entry.name):
+                        continue
+                    if entry.name in removed or entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        win_long_path(self.directory / entry.name).unlink(missing_ok=True)
+        except OSError:
+            logging.getLogger(__name__).warning("清理检查点孤儿备份失败", exc_info=True)
 
     def _path(self, path: str | Path) -> Path:
         path = Path(path)
@@ -147,17 +195,9 @@ class FileHistory:
         io_path = win_long_path(path)
         try:
             st = io_path.stat()
-        except OSError:
+        except FileNotFoundError:
             return None
-        key = str(path)
-        cached = self._backup_stat_cache.get(key)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            cached_backup = win_long_path(self.directory / cached[2])
-            try:
-                if cached_backup.is_file() and cached_backup.stat().st_size == st.st_size:
-                    return cached[2]
-            except OSError:
-                pass
+        # 同长度写入可以保留 mtime，备份必须以实际内容为准。
         if st.st_size > MAX_EDIT_BYTES:
             raise ValueError("检查点文件超过 16 MiB 上限")
         with io_path.open("rb") as handle:
@@ -172,16 +212,14 @@ class FileHistory:
         io_backup = win_long_path(backup)
         try:
             if io_backup.stat().st_size == len(content) and io_backup.read_bytes() == content:
-                if len(self._backup_stat_cache) >= 512:
-                    self._backup_stat_cache.pop(next(iter(self._backup_stat_cache)))
-                self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
                 return name
-        except OSError:
+        except FileNotFoundError:
             pass
+        # On the very first staged edit, cancellation after the backup must
+        # not leave a .bak with no index and block every subsequent edit.
+        if not self._indexed:
+            self.save()
         atomic_write_bytes(backup, content)
-        if len(self._backup_stat_cache) >= 512:
-            self._backup_stat_cache.pop(next(iter(self._backup_stat_cache)))
-        self._backup_stat_cache[key] = (st.st_mtime_ns, st.st_size, name)
         return name
 
     def make_snapshot(self, messages: list[Message], user_text: str) -> None:
@@ -189,13 +227,17 @@ class FileHistory:
             self._make_snapshot(messages, user_text)
 
     def _make_snapshot(self, messages, user_text):
+        self._require_index()
         # A new user turn starts from the current disk contents. ``tracked``
         # still contains pre-edit bytes from the preceding turn.
         # 单个文件读不动（>16 MiB 或被占用）只跳过它自己：整轮一起失败会让
         # 这一个文件把之后所有检查点都拖死，而撤销网就此静默消失。
         backups: dict[str, str | None] = {}
         skipped: list[str] = []
-        for name in self.tracked:
+        # Retry transient failures on a later turn, without backfilling an
+        # earlier snapshot with bytes from a different point in time.
+        retry = self.snapshots[-1].skipped if self.snapshots else set()
+        for name in dict.fromkeys((*self.tracked, *sorted(retry))):
             if self._is_secret_name(name):
                 # 凭据文件从此不进检查点：明文备份等于把密钥复制到会话目录。
                 # 从 tracked 摘除（见下方 tracked 赋值），撤销动作不会碰它。
@@ -210,21 +252,27 @@ class FileHistory:
         messages_list = list(messages)
         reference = self._save_message_chain(messages_list)
         self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), backups=backups,
-                                       message_ref=reference, message_count=len(messages), store=self.store))
-        dropped = len(self.snapshots) > MAX_SNAPSHOTS
+                                       message_ref=reference, message_count=len(messages), store=self.store, skipped=skipped))
+        evicted = self.snapshots[0] if len(self.snapshots) > MAX_SNAPSHOTS else None
         self.snapshots = self.snapshots[-MAX_SNAPSHOTS:]
-        # 跳过的文件同时摘出 tracked：下一轮不再在同一处反复失败；之后一旦
-        # 被编辑，_track_edit 会带着新的备份把它重新纳入跟踪。
         self.tracked = dict(backups)
         self.save()
         if skipped:
             logging.getLogger(__name__).warning(
                 "检查点本轮未覆盖 %d 个文件：%s", len(skipped), ", ".join(skipped))
-        if dropped:
-            self.store.collect(s.message_ref for s in self.snapshots)
-            self._collect_orphan_backups()
+        if evicted is not None:
+            # A retained prefix is reachable through the latest tail. Compare
+            # one node at its known depth, falling back to GC for legacy chains.
+            chain = self._chain_prefix[1]
+            depth = evicted.message_count
+            if evicted.message_ref and not (
+                isinstance(depth, int) and 0 < depth <= len(chain) and chain[depth - 1][1] == evicted.message_ref
+            ):
+                self.store.collect(s.message_ref for s in self.snapshots)
+            if any(evicted.backups.values()):
+                self._collect_orphan_backups(evicted.backups.values())
 
-    def _collect_orphan_backups(self) -> None:
+    def _collect_orphan_backups(self, candidates) -> None:
         with self._lock:
             referenced = {
                 value
@@ -233,16 +281,12 @@ class FileHistory:
                 if value
             }
             referenced.update(value for value in self.tracked.values() if value)
-            io_dir = win_long_path(self.directory)
-            if io_dir.exists():
-                try:
-                    with os.scandir(io_dir) as entries:
-                        names = [entry.name for entry in entries if entry.name.endswith(".bak")]
-                    for name in names:
-                        if name not in referenced:
-                            win_long_path(self.directory / name).unlink(missing_ok=True)
-                except OSError:
-                    logging.getLogger(__name__).debug("清理检查点孤儿备份失败", exc_info=True)
+            for name in set(candidates) - referenced:
+                if name:
+                    try:
+                        win_long_path(self.directory / name).unlink(missing_ok=True)
+                    except OSError:
+                        logging.getLogger(__name__).debug("清理检查点孤儿备份失败", exc_info=True)
 
     def _save_message_chain(self, messages: list) -> str | None:
         """增量构建检查点消息哈希链：共享前缀跳过 `_message_to_dict` 与 SHA-256。"""
@@ -265,6 +309,7 @@ class FileHistory:
     def prepare_edit(self, value: str) -> tuple[str, str | None, bool]:
         """Stage file backup without mutating snapshots/tracked until publish succeeds."""
         with path_lock(self.root), self._lock:
+            self._require_index()
             path = self._path(value)
             name = str(path.relative_to(self.root))
             if secret_file_name(str(path)) is not None:
@@ -284,7 +329,8 @@ class FileHistory:
             # Checkpoints are created before a user turn. Files first touched later
             # were unchanged at all earlier checkpoints, so fill their baselines.
             for snapshot in self.snapshots:
-                snapshot.backups.setdefault(name, backup_name)
+                if name not in snapshot.skipped:
+                    snapshot.backups.setdefault(name, backup_name)
             self.tracked[name] = backup_name
             self.save()
             if self.session_id:
@@ -299,6 +345,7 @@ class FileHistory:
             self._track_edit(value)
 
     def _track_edit(self, value):
+        self._require_index()
         path = self._path(value)
         name = str(path.relative_to(self.root))
         if secret_file_name(str(path)) is not None:
@@ -311,7 +358,8 @@ class FileHistory:
         # Checkpoints are created before a user turn. Files first touched later
         # were unchanged at all earlier checkpoints, so fill their baselines.
         for snapshot in self.snapshots:
-            snapshot.backups.setdefault(name, backup)
+            if name not in snapshot.skipped:
+                snapshot.backups.setdefault(name, backup)
         self.tracked[name] = backup
         self.save()
         if self.session_id:
@@ -420,7 +468,10 @@ class FileHistory:
 
     def rewind(self, index: int, *, restore_files: bool = True) -> tuple[list[str], list[Message]]:
         with path_lock(self.root), self._lock, ExitStack() as locks:
+            self._require_index()
             if restore_files:
+                if self.snapshots[index].skipped:
+                    logging.getLogger(__name__).warning("回滚保留未备份文件：%s", "、".join(sorted(self.snapshots[index].skipped)))
                 for name in sorted(self.snapshots[index].backups):
                     locks.enter_context(file_lock(self._path(name)))
             return self._rewind(index, restore_files=restore_files)
@@ -428,6 +479,8 @@ class FileHistory:
     def _rewind(self, index, *, restore_files):
         snapshot = self.snapshots[index]
         messages = [_message_from_dict(d) for d in snapshot.messages]
+        if snapshot.message_count is not None and len(messages) != snapshot.message_count:
+            raise ValueError("检查点消息数量不一致，未恢复任何文件")
         changes = []
         prepared: list[tuple[Path, bytes | None]] = []
         if restore_files:
@@ -469,16 +522,21 @@ class FileHistory:
                     finally:
                         temp.unlink(missing_ok=True)
                     changes.append(str(path.relative_to(self.root)))
+        if index < 0:
+            index += len(self.snapshots)
+        retired = {bak for item in self.snapshots[index + 1:] for bak in item.backups.values() if bak}
+        retired.update(bak for bak in self.tracked.values() if bak)
         self.snapshots = self.snapshots[:index + 1]
         self.tracked = dict(snapshot.backups)
         self._chain_prefix = ([], [])
         self.save()
         self.store.collect(s.message_ref for s in self.snapshots)
-        self._collect_orphan_backups()
+        self._collect_orphan_backups(retired)
         return changes, messages
 
     def save(self) -> None:
         with self._lock:
+            self._require_index()
             records = []
             for snapshot in self.snapshots:
                 # Migrate legacy inline histories on the next successful save.
@@ -487,8 +545,11 @@ class FileHistory:
                     snapshot._messages = None
                 record = {"label": snapshot.label, "message_ref": snapshot.message_ref,
                           "message_count": snapshot.message_count, "backups": snapshot.backups}
+                if snapshot.skipped:
+                    record["skipped"] = sorted(snapshot.skipped)
                 if snapshot.compacted:
                     record["compacted"] = True
                 records.append(record)
             atomic_write(self.directory / "checkpoints.json", json.dumps(
                 {"version": 2, "tracked": self.tracked, "snapshots": records}, ensure_ascii=False))
+            self._indexed = True

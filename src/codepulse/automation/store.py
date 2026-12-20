@@ -119,14 +119,27 @@ class Store:
         with self.connect() as db:
             db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
 
-    def begin(self, task):
+    def begin(self, task, *, scheduled=False):
         run_id = uuid.uuid4().hex
         name = str(task['spec'].get('name') or '定时任务')
         with self.connect() as db:
+            if scheduled:
+                # Serialize claiming the run with pause, delete and reschedule.
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute('SELECT state,spec FROM tasks WHERE id=?', (task['id'],)).fetchone()
+                if (current is None or current['state'] != 'active'
+                        or json.loads(current['spec']).get('revision') != task['spec'].get('revision')):
+                    return None
             db.execute('INSERT INTO runs(id,task_id,project,name,started,status) VALUES (?,?,?,?,?,?)',
                        (run_id, task['id'], task['project'], name, utc_now(), 'running'))
             db.execute('INSERT INTO run_specs VALUES (?,?)', (run_id, json.dumps(task['spec'], ensure_ascii=False)))
         return run_id
+
+    def complete_once(self, task, *, missed=False):
+        with self.connect() as db:
+            db.execute("UPDATE tasks SET state=?, updated=? WHERE id=? AND state='active' AND spec=?",
+                       ('missed' if missed else 'completed', utc_now(), task['id'],
+                        json.dumps(task['spec'], ensure_ascii=False)))
 
     def run_spec(self, run_id):
         with self.connect() as db:
