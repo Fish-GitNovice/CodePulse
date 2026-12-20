@@ -1,6 +1,15 @@
 from codepulse.preferences import Preferences, load_preferences, save_preferences
 
 
+def test_typography_defaults_and_explicit_linked_size(tmp_path):
+    path = tmp_path / 'preferences.yaml'
+    defaults = load_preferences(path, 1)
+    assert (defaults.chat_font_size, defaults.ui_font_size, defaults.code_font_size) == (16, 14, 14)
+    save_preferences(path, Preferences(chat_font_size=18, ui_font_size=0, code_font_size=12))
+    saved = load_preferences(path, 1)
+    assert (saved.chat_font_size, saved.ui_font_size, saved.code_font_size) == (18, 0, 12)
+
+
 def test_git_tools_migrate_old_defaults_and_preserve_opt_out(tmp_path):
     from codepulse.git_specs import GIT_TOOL_NAMES
     from codepulse.preferences import preferences_from_mapping
@@ -259,3 +268,24 @@ def test_startup_animation_defaults_on_and_round_trips(tmp_path):
     path = tmp_path / "settings.yaml"
     save_preferences(path, Preferences(startup_animation=False))
     assert load_preferences(path, 1).startup_animation is False
+
+
+def test_provider_quota_enabled_defaults_off_and_round_trips(tmp_path):
+    """提供商额度插件开关：默认关闭，True/False 经 YAML 完整往返，非法值回落 base。"""
+    from codepulse.preferences import preferences_from_mapping
+
+    assert Preferences().provider_quota_enabled is False
+    assert preferences_from_mapping({}, 1).provider_quota_enabled is False
+    assert preferences_from_mapping({"provider_quota_enabled": True}, 1).provider_quota_enabled is True
+    assert preferences_from_mapping({"provider_quota_enabled": "true"}, 1).provider_quota_enabled is False
+    assert preferences_from_mapping(
+        {"provider_quota_enabled": "bad"},
+        1,
+        fallback=Preferences(provider_quota_enabled=True),
+    ).provider_quota_enabled is True
+
+    path = tmp_path / "settings.yaml"
+    save_preferences(path, Preferences(provider_quota_enabled=True))
+    assert load_preferences(path, 1).provider_quota_enabled is True
+    save_preferences(path, Preferences(provider_quota_enabled=False))
+    assert load_preferences(path, 1).provider_quota_enabled is False

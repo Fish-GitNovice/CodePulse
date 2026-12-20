@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.account import AuthAccount
+from codepulse.desktop.shell.desktop_activity_rail import CARD_LEFT, CARD_RIGHT, RAIL_WIDTH
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup
 from codepulse.desktop.theme.desktop_ui import (
@@ -34,6 +35,10 @@ from codepulse.desktop.theme.desktop_typography import (
 
 FOOTER_ACCOUNT_HEIGHT = 36
 FOOTER_AVATAR_MAX = 30.0
+AVATAR_TEXT_GAP = 8
+# 侧栏顶部品牌标题 "CodePulse" 相对侧栏左缘的起点：左导航轨 + header 左边距(7) + brand 行左边距(2)。
+# 账号胶囊自身从侧栏 x=CARD_LEFT 起，所以胶囊内用户名左缘 = 两者之差，与品牌标题同一对齐列。
+SIDEBAR_BRAND_TEXT_LEFT = RAIL_WIDTH + 7 + 2
 
 AVATAR_COLORS = (
     "#3b82f6",
@@ -164,12 +169,7 @@ class AccountChip(KeyboardFocusMixin, QPushButton):
             return
         self._compact = compact
         if compact:
-            from codepulse.desktop.shell.desktop_activity_rail import (
-                CARD_LEFT,
-                CARD_RIGHT,
-                RAIL_WIDTH,
-                RailIconButton,
-            )
+            from codepulse.desktop.shell.desktop_activity_rail import RailIconButton
 
             self.setProperty("_typographyControlWidth", None)
             self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -248,8 +248,6 @@ class AccountChip(KeyboardFocusMixin, QPushButton):
                 painter.setBrush(theme.token_color("session_selected" if self.isDown() else "sidebar_hover"))
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, area, 0.0), 7, 7)
 
-            from codepulse.desktop.shell.desktop_activity_rail import CARD_LEFT, CARD_RIGHT, RAIL_WIDTH
-
             avatar_size = min(FOOTER_AVATAR_MAX, max(20.0, area.height() - 4.0))
             # Pin the avatar center to the exact same far-left rail axis used in collapsed mode
             # so toggling the sidebar causes zero horizontal jump.
@@ -258,7 +256,9 @@ class AccountChip(KeyboardFocusMixin, QPushButton):
             avatar_rect = QRectF(left_pad, area.center().y() - avatar_size / 2.0, avatar_size, avatar_size)
             paint_avatar(painter, avatar_rect, self._account, pixmap=self._pixmap)
 
-            text_left = left_pad + avatar_size + 8
+            # 用户名左缘与上方 "CodePulse" 品牌标题同列（换算到胶囊坐标系）。
+            brand_text_left = SIDEBAR_BRAND_TEXT_LEFT - CARD_LEFT
+            text_left = max(brand_text_left, left_pad + avatar_size + AVATAR_TEXT_GAP)
             right_pad = 8
             avail = max(1, int(self.width() - text_left - right_pad))
             label = self._status_override or (self._account.display_name if self._account is not None else "未登录")
@@ -299,12 +299,7 @@ class GearSettingsButton(KeyboardFocusMixin, QPushButton):
             return
         self._compact = compact
         if compact:
-            from codepulse.desktop.shell.desktop_activity_rail import (
-                CARD_LEFT,
-                CARD_RIGHT,
-                RAIL_WIDTH,
-                RailIconButton,
-            )
+            from codepulse.desktop.shell.desktop_activity_rail import RailIconButton
 
             self.setProperty("_typographyControlWidth", None)
             self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -409,7 +404,8 @@ class _PopupMenuRow(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
         set_ui_height(self, 34)
-        font_px = ui_px(12)
+        # 样式表里写设计态字号：全局 TypographyController 会按当前字号档统一缩放一次，
+        # 这里若先 ui_px() 再交给样式表会被二次放大。
         self.setFont(control_font(12))
         if danger:
             ink = "#ef4444"
@@ -420,7 +416,7 @@ class _PopupMenuRow(QPushButton):
         hover_bg = "rgba(239,68,68,0.12)" if danger else theme.token("sidebar_hover")
         self.setStyleSheet(
             f"QPushButton {{ text-align:left; padding:0 10px; border:0; border-radius:7px;"
-            f" font-size:{font_px}px; font-weight:500;"
+            f" font-size:12px; font-weight:500;"
             f" background:transparent; color:{ink}; }}"
             f"QPushButton:hover {{ background:{hover_bg}; }}"
         )
@@ -468,12 +464,11 @@ class AccountPopup(WhitePopup):
         meta.addStretch(1)
         card_w = max(224, ui_px(232))
         text_w = max(60, card_w - inner_pad * 2 - header_pad_x * 2 - ui_px(avatar_size) - header_gap)
-        name_px = ui_px(13)
-        sub_px = ui_px(11)
+        # 样式表字号保持设计态（13/11px），缩放由全局排版控制器统一完成一次。
         name_label = QLabel()
         name_label.setFont(navigation_font(13, 600))
         name_label.setStyleSheet(
-            f"color:{theme.token('ink')}; font-size:{name_px}px; font-weight:600; background:transparent;"
+            f"color:{theme.token('ink')}; font-size:13px; font-weight:500; background:transparent;"
         )
         # 账号没有邮箱时不显示 @username 副标题行，避免重复昵称
         sub_text = (account.email or "") if account else "本地游客模式"
@@ -483,7 +478,7 @@ class AccountPopup(WhitePopup):
             sub_label = QLabel()
             sub_label.setFont(control_font(11))
             sub_label.setStyleSheet(
-                f"color:{theme.token('muted')}; font-size:{sub_px}px; font-weight:400; background:transparent;"
+                f"color:{theme.token('muted')}; font-size:11px; font-weight:400; background:transparent;"
             )
             sub_label.setText(elide(sub_text, sub_label.font(), text_w))
             meta.addWidget(sub_label)
@@ -498,7 +493,7 @@ class AccountPopup(WhitePopup):
             status_lbl.setFont(control_font(11))
             status_lbl.setWordWrap(True)
             status_lbl.setStyleSheet(
-                f"color:{theme.token('accent')}; font-size:{sub_px}px; font-weight:400;"
+                f"color:{theme.token('accent')}; font-size:11px; font-weight:400;"
                 f" padding:1px 6px; background:transparent;"
             )
             root.addWidget(status_lbl)

@@ -15,8 +15,17 @@ def check(directory: Path) -> None:
     with tarfile.open(sources[0]) as archive:
         names = {PurePosixPath(*PurePosixPath(item.name).parts[1:]).as_posix()
                  for item in archive.getmembers() if item.isfile()}
+    quota_modules = {
+        'codepulse/quota_feature.py',
+        'codepulse/provider_quota.py',
+        'codepulse/provider_quota_cookie.py',
+        'codepulse/desktop/plugins/builtin_quota.py',
+        'codepulse/desktop/settings/desktop_quota_login.py',
+        'codepulse/desktop/settings/quota_picker.py',
+    }
     required = {'pyproject.toml', 'uv.lock', 'src/codepulse/cli.py', 'tests/conftest.py',
                 'evals/selftest.py', 'scripts/check_distributions.py'}
+    required.update(f'src/{module}' for module in quota_modules)
     if missing := required - names:
         raise ValueError(f'Source archive is missing: {sorted(missing)}')
     forbidden = {'output', '.codepulse', '__pycache__', '.venv', '.selftest', '.compare', '.recheck-config'}
@@ -37,7 +46,7 @@ def check(directory: Path) -> None:
               'codepulse/skills/builtin/commit/SKILL.md',
               'codepulse/subagent/builtin/explore.md',
               'codepulse/desktop/settings/settings_panel.html'}
-    if missing := assets - packaged:
+    if missing := (assets | quota_modules) - packaged:
         raise ValueError(f'Wheel is missing assets: {sorted(missing)}')
     print(f'Distributions verified: {len(names)} source files, {len(packaged)} wheel entries; '
           f'sdist {sources[0].stat().st_size / 1024**2:.1f} MiB')

@@ -65,7 +65,7 @@
 
 :root {
   --font-ui: 'Rounded Optical', 'Inter', 'PingFang SC', 'YaHei Optical', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', Consolas, monospace;
+  --font-mono: 'Google Sans Code', 'Cascadia Mono', Consolas, 'Rounded Optical', monospace;
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --dur: 150ms;
 }
@@ -297,7 +297,9 @@ input:focus-visible, textarea:focus-visible {
   width: 224px; flex: 0 0 224px;
   background: var(--sidebar-bg);
   border-right: 1px solid var(--sidebar-border);
-  padding: 14px 12px 12px;
+  border-radius: 13px 0 0 13px;
+  overflow: hidden;
+  padding: 14px 12px 14px;
   display: flex; flex-direction: column; gap: 12px; min-height: 0;
 }
 
@@ -335,6 +337,7 @@ input:focus-visible, textarea:focus-visible {
 
 #navlist {
   flex: 1; overflow-y: auto; overflow-x: hidden;
+  padding-bottom: 10px;
   scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; min-height: 0;
 }
 .nav-header {
@@ -375,12 +378,14 @@ input:focus-visible, textarea:focus-visible {
 #rightPane {
   flex: 1; min-width: 0; min-height: 0;
   position: relative; display: flex; flex-direction: column;
+  border-radius: 0 13px 13px 0;
   background: var(--content-bg); overflow: hidden;
 }
 #rightChrome {
   flex: 0 0 40px; height: 40px;
   display: flex; align-items: center; justify-content: flex-end;
   padding: 8px 12px 0;
+  border-radius: 0 13px 0 0;
   background: var(--content-bg);
   position: relative; z-index: 15;
 }
@@ -468,12 +473,14 @@ input:focus-visible, textarea:focus-visible {
 }
 .typo-preview-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px; color: var(--faint);
 }
 .typo-prose {
-  font-family: var(--font-ui);
-  font-size: var(--preview-font-size, 15px);
-  line-height: 1.65;
+  font-family: var(--preview-font, var(--font-ui));
+  font-weight: var(--preview-weight, 500);
+  font-size: var(--preview-font-size, 16px);
+  line-height: 1.45;
   color: var(--ink);
   transition: font-size var(--dur) var(--ease);
 }
@@ -483,7 +490,7 @@ input:focus-visible, textarea:focus-visible {
   background: var(--card-bg);
   padding: 9px 12px;
   font-family: var(--font-mono);
-  font-size: var(--preview-code-size, 13px);
+  font-size: var(--preview-code-size, 14px);
   line-height: 1.55;
   color: var(--ink-soft);
   overflow-x: auto;
@@ -1002,36 +1009,453 @@ mark.hl {
   background: var(--hover-bg); color: var(--ink); border: 1px solid var(--card-border);
 }
 .acct-banner.err { color: #ef4444; border-color: rgba(239, 68, 68, 0.28); background: rgba(239, 68, 68, 0.08); }
-.quota-head-meta { display: inline-flex; align-items: center; gap: 10px; }
-.quota-updated { font-size: 12px; color: var(--faint); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+/* ── 提供商额度面板（Redesigned Architectural Telemetry Deck） ───────────── */
+.quota-sec-title {
+  display: inline-flex; align-items: center; gap: 8px; min-width: 0;
+}
+.quota-head-meta {
+  display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto;
+}
+.quota-updated {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; color: var(--faint);
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  padding: 0 2px;
+}
+.quota-updated:empty { display: none; }
+.quota-updated::before {
+  content: ""; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--ok); opacity: 0.72; flex: 0 0 5px;
+}
+.quota-refresh-all {
+  padding: 0 13px; gap: 5px;
+}
+.quota-refresh-all span { transform: translateY(0.5px); }
+.quota-refresh-all svg { width: 13px; height: 13px; transition: transform 320ms var(--ease); }
+.quota-refresh-all.is-spinning svg { animation: quota-spin 700ms linear infinite; }
+
+.quota-summary-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap; min-height: 0;
+}
+.quota-summary-bar:empty { display: none; }
+.quota-summary {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+}
+.quota-summary:empty { display: none; }
+.qsum-chip {
+  height: 24px; padding: 0 9px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; font-weight: 500; line-height: 1;
+  color: var(--muted); background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  transition: background var(--dur), border-color var(--dur), color var(--dur);
+}
+.qsum-chip:hover {
+  background: var(--hover-bg); border-color: var(--ctl-border-hover); color: var(--ink-soft);
+}
+.qsum-chip.is-active {
+  background: var(--nav-active-bg); border-color: var(--ctl-border-open); color: var(--ink);
+}
+.qsum-chip.is-danger {
+  color: var(--danger); background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+.qsum-chip.is-danger:hover {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+}
+.qsum-chip.is-danger.is-active {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  border-color: var(--danger);
+}
+.qsum-chip.is-warn {
+  color: var(--amber); background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 30%, transparent);
+}
+.qsum-chip.is-warn:hover {
+  border-color: var(--amber-border);
+}
+.qsum-chip.is-warn.is-active {
+  border-color: var(--amber);
+}
+.qsum-chip.is-ok .qsum-dot { background: var(--ok); }
+.qsum-chip.is-warn .qsum-dot { background: var(--amber); }
+.qsum-chip.is-danger .qsum-dot { background: var(--danger); }
+.qsum-chip.is-local .qsum-dot { background: var(--faint); }
+.qsum-dot {
+  width: 5px; height: 5px; border-radius: 50%; flex: 0 0 5px; background: var(--faint);
+}
+.qsum-reset {
+  height: 24px; padding: 0 8px; border-radius: 999px;
+  font-size: 11px; color: var(--muted); background: transparent;
+  border: 1px dashed var(--ctl-border);
+  transition: color var(--dur), border-color var(--dur), background var(--dur);
+}
+.qsum-reset:hover { color: var(--ink); border-color: var(--ctl-border-hover); background: var(--hover-bg); }
+
+#quotaSec {
+  container-type: inline-size;
+}
+.quota-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border-radius: 13px;
+  overflow: hidden;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-shadow);
+}
 .quota-row {
-  display: flex; align-items: center; gap: 14px;
-  min-height: 60px; padding: 12px 18px;
-  transition: background var(--dur);
+  position: relative; min-width: 0;
+  height: 74px;
+  padding: 0 18px 0 16px;
+  background: transparent;
+  border-bottom: 1px solid var(--hairline);
+  display: grid; align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto 14px;
+  gap: 0 14px;
+  cursor: pointer;
+  transition: background var(--dur), opacity var(--dur);
 }
-.quota-row + .quota-row { border-top: 1px solid var(--hairline); }
-.quota-row:hover { background: var(--hover-bg); }
-.quota-row.is-disabled { opacity: 0.62; }
-.quota-id { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.quota-title-row { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
-.quota-name { font-size: 14px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.quota-sub { font-size: 12px; color: var(--faint); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.quota-val { flex: 0 0 auto; min-width: 112px; max-width: 280px; text-align: right; display: flex; flex-direction: column; gap: 2px; }
-.quota-headline { font-size: 13.5px; font-weight: 600; color: var(--ink); font-family: var(--font-mono); font-variant-numeric: tabular-nums; line-height: 1.3; }
+.quota-row:last-child { border-bottom: none; }
+.quota-row::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+  background: transparent; transition: background var(--dur);
+}
+.quota-row:hover {
+  background: var(--hover-bg);
+}
+.quota-row.is-error {
+  background: color-mix(in srgb, var(--danger) 4.5%, transparent);
+}
+.quota-row.is-error::before { background: var(--danger); }
+.quota-row.is-error:hover {
+  background: color-mix(in srgb, var(--danger) 8%, var(--hover-bg));
+}
+.quota-row.is-local {
+  background: color-mix(in srgb, var(--content-bg) 28%, transparent);
+}
+:root[data-theme="light"] .quota-row.is-local {
+  background: #fafbfc;
+}
+.quota-row.is-local:hover {
+  background: var(--hover-bg);
+}
+.quota-row.is-disabled { opacity: 0.5; }
+.quota-row.is-filtered-out { display: none; }
+
+.quota-left {
+  display: flex; align-items: center; gap: 13px; min-width: 0;
+}
+.quota-avatar-wrap {
+  position: relative; width: 38px; height: 38px; flex: 0 0 38px;
+}
+.quota-avatar {
+  width: 38px; height: 38px; border-radius: 10px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 14px; font-weight: 650; letter-spacing: -0.02em; line-height: 1;
+  border: 1px solid transparent; user-select: none;
+  transition: border-color var(--dur), background var(--dur);
+}
+.quota-avatar.is-latin {
+  font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: -0.03em;
+}
+:root[data-theme="dark"] .quota-avatar.tone-blue    { background: rgba(91, 141, 239, 0.14); color: #8ab4f8; border-color: rgba(91, 141, 239, 0.24); }
+:root[data-theme="dark"] .quota-avatar.tone-indigo  { background: rgba(129, 140, 248, 0.14); color: #a5b4fc; border-color: rgba(129, 140, 248, 0.24); }
+:root[data-theme="dark"] .quota-avatar.tone-emerald { background: rgba(34, 197, 94, 0.13); color: #6ee7b7; border-color: rgba(34, 197, 94, 0.24); }
+:root[data-theme="dark"] .quota-avatar.tone-amber   { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-color: rgba(245, 158, 11, 0.24); }
+:root[data-theme="dark"] .quota-avatar.tone-violet  { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border-color: rgba(167, 139, 250, 0.24); }
+:root[data-theme="dark"] .quota-avatar.tone-cyan    { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.24); }
+:root[data-theme="dark"] .quota-avatar.tone-neutral { background: rgba(255, 255, 255, 0.05); color: var(--muted); border-color: var(--card-border); }
+
+:root[data-theme="light"] .quota-avatar.tone-blue    { background: rgba(59, 105, 218, 0.10); color: #2554c7; border-color: rgba(59, 105, 218, 0.20); }
+:root[data-theme="light"] .quota-avatar.tone-indigo  { background: rgba(99, 102, 241, 0.10); color: #4338ca; border-color: rgba(99, 102, 241, 0.20); }
+:root[data-theme="light"] .quota-avatar.tone-emerald { background: rgba(22, 163, 74, 0.10); color: #15803d; border-color: rgba(22, 163, 74, 0.20); }
+:root[data-theme="light"] .quota-avatar.tone-amber   { background: rgba(217, 119, 6, 0.10); color: #b45309; border-color: rgba(217, 119, 6, 0.22); }
+:root[data-theme="light"] .quota-avatar.tone-violet  { background: rgba(124, 58, 237, 0.10); color: #6d28d9; border-color: rgba(124, 58, 237, 0.20); }
+:root[data-theme="light"] .quota-avatar.tone-cyan    { background: rgba(2, 132, 199, 0.10); color: #0369a1; border-color: rgba(2, 132, 199, 0.20); }
+:root[data-theme="light"] .quota-avatar.tone-neutral { background: #f3f4f6; color: var(--muted); border-color: var(--card-border); }
+
+.quota-status-dot.dot-s {
+  position: absolute; right: -2px; bottom: -2px;
+  width: 10px; height: 10px; flex: 0 0 10px;
+  border: 2px solid var(--card-bg);
+  box-sizing: border-box;
+  transition: border-color var(--dur), background var(--dur);
+}
+.quota-row:hover .quota-status-dot.dot-s { border-color: var(--hover-bg); }
+.quota-row.is-error .quota-status-dot.dot-s { border-color: color-mix(in srgb, var(--danger) 4.5%, var(--card-bg)); }
+.quota-row.is-error:hover .quota-status-dot.dot-s { border-color: color-mix(in srgb, var(--danger) 8%, var(--hover-bg)); }
+@keyframes quota-dot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+.quota-row.is-loading .quota-status-dot.dot-s { animation: quota-dot-pulse 1.1s ease-in-out infinite; }
+
+.quota-info {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1;
+}
+.quota-title-line {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+}
+.quota-name {
+  font-size: 14.5px; font-weight: 600; color: var(--ink); line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* 仅在悬停单行时于名称旁轻柔浮现的快捷操作（常态完全隐身，零占位零位移） */
+.quota-hover-tools {
+  display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto;
+  opacity: 0; pointer-events: none;
+  transition: opacity 140ms var(--ease);
+}
+.quota-row:hover .quota-hover-tools,
+.quota-row:focus-within .quota-hover-tools,
+.quota-row.is-loading .quota-hover-tools {
+  opacity: 1; pointer-events: auto;
+}
+.quota-ico-btn {
+  width: 24px; height: 24px; border-radius: 6px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); background: transparent; border: 1px solid transparent;
+  transition: background var(--dur), color var(--dur), border-color var(--dur);
+}
+.quota-ico-btn svg { width: 13px; height: 13px; }
+.quota-ico-btn:hover:not(:disabled) {
+  background: var(--well-bg); color: var(--ink); border-color: var(--ctl-border);
+}
+.quota-ico-btn:disabled { opacity: 0.3; cursor: default; }
+.quota-ico-btn.is-placeholder { display: none; }
+@keyframes quota-spin { to { transform: rotate(360deg); } }
+.quota-ico-btn.is-spinning { color: var(--ink-soft); }
+.quota-ico-btn.is-spinning svg { animation: quota-spin 700ms linear infinite; }
+
+.quota-pill-btn {
+  height: 22px; padding: 0 8px; border-radius: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 550; line-height: 1; white-space: nowrap;
+  color: var(--ink-soft); background: var(--well-bg); border: 1px solid var(--ctl-border);
+  transition: background var(--dur), color var(--dur), border-color var(--dur);
+}
+.quota-pill-btn:hover:not(:disabled) {
+  color: var(--ink); background: var(--card-bg); border-color: var(--ctl-border-hover);
+}
+.quota-row.is-error .quota-pill-btn {
+  color: var(--danger); background: var(--danger-soft); border-color: var(--danger-border);
+}
+.quota-row.is-error .quota-pill-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+}
+.quota-pill-btn.is-hidden { display: none; }
+.quota-pill-btn:disabled { opacity: 0.35; cursor: default; }
+
+.quota-detail {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  font-size: 12px; line-height: 1.35; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.quota-detail:empty { display: none; }
+.quota-detail .qd-src {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px;
+  border-radius: 4px; font-size: 10.5px; font-weight: 500; line-height: 1;
+  color: var(--muted); background: var(--well-bg); border: 1px solid var(--hairline);
+  white-space: nowrap; flex: 0 0 auto;
+}
+.quota-detail .qd-time {
+  font-family: var(--font-mono); font-size: 11px; color: var(--faint);
+  white-space: nowrap; flex: 0 0 auto;
+}
+.quota-detail .qd-text {
+  color: var(--muted); min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.quota-row.is-error .quota-detail .qd-text {
+  color: color-mix(in srgb, var(--danger) 85%, var(--ink-soft));
+}
+.quota-detail .qd-est {
+  font-family: var(--font-mono); font-size: 11px; color: var(--faint);
+  white-space: nowrap; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis;
+}
+
+.quota-val-wrap {
+  display: flex; flex-direction: column; align-items: flex-end; justify-content: center;
+  gap: 5px; flex: 0 0 auto; min-width: 116px;
+}
+.quota-headline {
+  font-size: 17.5px; font-weight: 650; letter-spacing: -0.02em; color: var(--ink);
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums; line-height: 1.15;
+  white-space: nowrap;
+}
 .quota-headline.ok { color: var(--ok-text); }
-.quota-headline.window, .quota-headline.local_budget { color: var(--accent); }
-.quota-headline.error { color: var(--danger); font-weight: 500; font-family: var(--font-ui); }
-.quota-headline.unsupported, .quota-headline.disabled, .quota-headline.idle, .quota-headline.no_key { color: var(--muted); font-weight: 500; font-family: var(--font-ui); font-size: 12.5px; }
-.quota-headline.loading { color: var(--muted); font-weight: 500; font-family: var(--font-ui); font-size: 12.5px; }
-.quota-detail { font-size: 11.5px; color: var(--faint); line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.quota-actions { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; }
-.quota-foot-note { padding: 9px 18px 11px; border-top: 1px solid var(--hairline); font-size: 12px; color: var(--faint); line-height: 1.45; }
-.quota-select {
-  height: 36px; border-radius: 9px; border: 1px solid var(--ctl-border);
-  background: var(--well-bg); color: var(--ink); font-size: 13px; padding: 0 10px; width: 100%;
-  outline: none;
+.quota-headline.window, .quota-headline.local_budget { color: var(--ok-text); font-size: 17px; }
+.quota-headline.window.tone-warn, .quota-headline.local_budget.tone-warn { color: var(--amber); }
+.quota-headline.window.tone-low, .quota-headline.local_budget.tone-low { color: var(--danger); }
+.quota-headline.local_usage { color: var(--ink-soft); font-size: 16px; font-weight: 600; }
+.quota-headline.error {
+  color: var(--danger); font-size: 14.5px; font-weight: 600;
+  font-family: var(--font-ui); letter-spacing: 0; line-height: 1.2;
 }
-.quota-select:focus { border-color: var(--ctl-border-open); background: var(--ctl-bg); }
+.quota-headline.unsupported, .quota-headline.disabled, .quota-headline.idle,
+.quota-headline.no_key, .quota-headline.loading {
+  color: var(--faint); font-size: 13.5px; font-weight: 500; font-family: var(--font-ui);
+}
+
+.quota-metric-sub {
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 7px;
+  min-height: 14px;
+}
+.quota-tag {
+  font-size: 11.5px; font-weight: 500; color: var(--faint); line-height: 1;
+  white-space: nowrap; font-feature-settings: "halt" 1;
+}
+.quota-tag.is-warn { color: var(--amber); }
+.quota-tag.is-danger { color: color-mix(in srgb, var(--danger) 85%, var(--muted)); }
+.quota-bar {
+  width: 76px; height: 4px; border-radius: 999px;
+  background: var(--hairline); overflow: hidden; flex: 0 0 auto;
+}
+:root[data-theme="dark"] .quota-bar { background: rgba(255, 255, 255, 0.09); }
+:root[data-theme="light"] .quota-bar { background: rgba(0, 0, 0, 0.08); }
+.quota-bar-fill {
+  height: 100%; border-radius: 999px;
+  background: var(--accent); transition: width 260ms var(--ease), background var(--dur);
+}
+.quota-bar-fill.ok { background: var(--ok); }
+.quota-bar-fill.warn { background: var(--amber); }
+.quota-bar-fill.low { background: var(--danger); }
+
+.quota-chevron {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 14px; color: var(--faint); opacity: 0.45;
+  transition: transform var(--dur) var(--ease), color var(--dur), opacity var(--dur);
+}
+.quota-row:hover .quota-chevron {
+  color: var(--ink-soft); opacity: 0.9; transform: translateX(2px);
+}
+.quota-row.is-error .quota-chevron {
+  color: var(--danger); opacity: 0.7;
+}
+.quota-row:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+
+@container (max-width: 500px) {
+  .quota-row {
+    height: auto; min-height: 82px;
+    padding: 12px 14px;
+    grid-template-columns: minmax(0, 1fr) 14px;
+    gap: 8px 10px;
+  }
+  .quota-left { grid-column: 1; grid-row: 1; }
+  .quota-chevron { grid-column: 2; grid-row: 1; }
+  .quota-val-wrap {
+    grid-column: 1 / -1; grid-row: 2;
+    flex-direction: row; align-items: center; justify-content: space-between;
+    padding-left: 51px; min-width: 0; gap: 10px;
+  }
+}
+
+/* ── 额度设置弹窗：高级折叠面板 ─────────────────────────────────────────── */
+.qd-adv {
+  margin-top: 10px; border-radius: 10px;
+  background: var(--well-bg); border: 1px solid var(--card-border);
+  overflow: hidden;
+}
+.qd-adv summary {
+  list-style: none; cursor: pointer; user-select: none;
+  padding: 11px 14px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 13px; font-weight: 550; color: var(--ink-soft);
+  transition: background var(--dur), color var(--dur);
+}
+.qd-adv summary::-webkit-details-marker { display: none; }
+.qd-adv summary:hover { background: var(--hover-bg); color: var(--ink); }
+.qd-adv-chevron {
+  width: 14px; height: 14px; color: var(--muted); flex: 0 0 auto;
+  transition: transform 180ms var(--ease);
+}
+.qd-adv[open] .qd-adv-chevron { transform: rotate(90deg); }
+.qd-adv-body {
+  padding: 10px 14px 14px; border-top: 1px solid var(--hairline);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.qd-adv-body input[type="text"] {
+  background: var(--card-bg); height: 34px; font-size: 13px; border-radius: 8px;
+}
+
+/* ── 额度设置弹窗（Redesigned Config Dialog） ──────────────────────────── */
+.qd-status-strip {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 12px 14px; border-radius: 10px; margin-bottom: 10px;
+  background: var(--well-bg); border: 1px solid var(--card-border);
+}
+.qd-status-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;
+}
+.qd-status-actions {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding-top: 9px; border-top: 1px solid var(--hairline);
+}
+.qd-status-actions .abtn.xs { height: 27px; padding: 0 11px; gap: 5px; }
+.qd-status-actions .abtn.xs svg { width: 12.5px; height: 12.5px; }
+.qd-status-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.qd-status-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.qd-status-host {
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.qd-status-val {
+  font-family: var(--font-mono); font-size: 13.5px; font-weight: 650; color: var(--ink);
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.qd-status-val.ok, .qd-status-val.window, .qd-status-val.local_budget { color: var(--ok-text); }
+.qd-status-val.tone-warn { color: var(--amber); }
+.qd-status-val.error, .qd-status-val.tone-low { color: var(--danger); }
+.qd-status-val.local_usage { color: var(--ink-soft); }
+.qd-card {
+  padding: 12px 14px 14px; border-radius: 10px;
+  background: var(--well-bg); border: 1px solid var(--card-border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.qd-card + .qd-card { margin-top: 10px; }
+.qd-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.qd-card-title {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 13px; font-weight: 600; color: var(--ink);
+}
+.qd-card-title svg { color: var(--muted); flex: 0 0 auto; }
+.qd-card-sub {
+  font-size: 11.5px; color: var(--faint); line-height: 1.4;
+}
+.qd-field-label {
+  font-size: 11.5px; font-weight: 500; color: var(--muted); margin-bottom: 4px;
+}
+.qd-card input[type="text"] {
+  background: var(--card-bg); height: 34px; font-size: 13px; border-radius: 8px;
+}
+.qd-card input[type="text"]:focus { background: var(--card-bg); }
+.quota-select {
+  height: 34px; border-radius: 8px; border: 1px solid var(--ctl-border);
+  background: var(--card-bg); color: var(--ink); font-size: 13px; padding: 0 28px 0 10px; width: 100%;
+  outline: none; appearance: none; -webkit-appearance: none; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%238e8e93' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 9px center;
+  transition: border-color var(--dur), background-color var(--dur);
+}
+.quota-select:hover { border-color: var(--ctl-border-hover); }
+.quota-select:focus { border-color: var(--ctl-border-open); }
+.quota-select option { background: var(--card-bg); color: var(--ink); }
+.qd-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.qd-budget-grid { display: grid; grid-template-columns: minmax(0, 1fr) 108px 90px; gap: 8px; }
+.qd-cookie-badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 22px; padding: 0 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 500;
+  color: var(--ok-text); background: var(--ok-soft);
+  white-space: nowrap;
+}
+.qd-cookie-badge .dot-s { width: 6px; height: 6px; flex: 0 0 6px; }
 
 /* ── CodePulse 桌面端嵌入模式（100% 铺满 Qt 悬浮窗口，由宿主提供外部遮罩） ── */
 :root[data-embedded="1"], :root[data-embedded="1"] body {
@@ -1491,8 +1915,9 @@ const DEFAULT_STATE = {
   // 2. 外观
   theme: "dark",
   font: "Resource Han Rounded CN",
-  fontSize: 15,
-  codeSize: 13,
+  fontSize: 16,
+  uiFontSize: 14,
+  codeSize: 14,
   codeWordWrap: true,
   glassOpacity: 40,
   wallpaper: { path: "", name: "", hasImage: false, effectsEnabled: false },
@@ -1672,6 +2097,7 @@ const DEFAULT_STATE = {
   mcpStatusFilter: "all",
   mcpOriginFilter: "all",
   providerOriginFilter: "all",
+  quotaEnabled: false,
   providerQuotas: {},
 
   // 8. 权限与安全
@@ -1738,6 +2164,7 @@ function loadInitialState() {
     base.projectPolicy = { ...DEFAULT_STATE.projectPolicy, ...(init.projectPolicy || {}) };
     base.shortcuts = normalizeShortcuts(init.shortcuts);
     if (Array.isArray(init.providers)) base.providers = init.providers.map(p => ({ enabled: true, ...p }));
+    base.quotaEnabled = init.quotaEnabled === true;
     base.providerQuotas = init.providerQuotas && typeof init.providerQuotas === "object" ? { ...init.providerQuotas } : {};
     if (Array.isArray(init.mcp)) base.mcp = init.mcp.map(m => ({ ...m, tools: Array.isArray(m.tools) ? m.tools : [] }));
     if (Array.isArray(init.trustDirs)) base.trustDirs = [...init.trustDirs];
@@ -1840,8 +2267,12 @@ const pendingModelFetches = new Map();
 const pendingMcpProbes = new Map();
 const pendingComfyProbes = new Map();
 const quotaLoadingIds = new Set();
+const quotaLatestSeqByPid = new Map();
+const quotaLatestLoginTsByPid = new Map();
+const quotaLatestRefreshAtByPid = new Map();
+const quotaAutoRefreshByPid = new Map();
 let quotaReqSeq = 0;
-let quotaAutoRefreshedAt = 0;
+let quotaActiveFilter = "all";
 let probeReqSeq = 0;
 
 function bridgeCall(method, ...args) {
@@ -1881,6 +2312,7 @@ function currentPrefsPayload() {
     theme: S.theme,
     font: S.font,
     fontSize: S.fontSize,
+    uiFontSize: S.uiFontSize,
     codeSize: S.codeSize,
     codeWordWrap: S.codeWordWrap,
     glassOpacity: S.glassOpacity,
@@ -1945,6 +2377,12 @@ function resetTransientUI() {
   pendingModelFetches.clear();
   pendingMcpProbes.clear();
   pendingComfyProbes.clear();
+  quotaLoadingIds.clear();
+  quotaLatestSeqByPid.clear();
+  quotaLatestLoginTsByPid.clear();
+  quotaLatestRefreshAtByPid.clear();
+  quotaAutoRefreshByPid.clear();
+  quotaActiveFilter = "all";
   mcpBatchState = null;
   searchInput.value = "";
   searchInput.blur();
@@ -1981,6 +2419,7 @@ function initQtBridge() {
           const prevTheme = S.theme;
           const prevResolved = document.documentElement.dataset.theme;
           const prevFont = S.font;
+          const prevQuotaEnabled = !!S.quotaEnabled;
           const themeOrigin = patch.themeOrigin || null;
           const themeRevealSync = Boolean(patch.themeRevealSync);
           const resolvedTheme = patch.resolvedTheme || null;
@@ -2009,6 +2448,17 @@ function initQtBridge() {
               const nextIdx = S.mcp.findIndex(x => x.name === openMcpName);
               if (nextIdx >= 0) openMcpDrawer(nextIdx, true);
               else closeMcpDrawer();
+            }
+            if (!prevQuotaEnabled && S.quotaEnabled) {
+              quotaAutoRefreshByPid.clear();
+              if (CATEGORIES[currentCat]?.id === "account") maybeAutoRefreshQuotas();
+            } else if (prevQuotaEnabled && !S.quotaEnabled) {
+              quotaLoadingIds.clear();
+              quotaLatestSeqByPid.clear();
+              quotaLatestLoginTsByPid.clear();
+              quotaLatestRefreshAtByPid.clear();
+              quotaAutoRefreshByPid.clear();
+              if (document.querySelector("#qdBudgetLimit")) closeModal();
             }
           };
           if (nextTheme !== prevTheme || (resolvedTheme && nextResolved !== prevResolved)) {
@@ -2058,6 +2508,12 @@ function initQtBridge() {
           }
           Object.assign(S, state);
           delete S.defaultModel;
+          S.quotaEnabled = state.quotaEnabled === true;
+          quotaLoadingIds.clear();
+          quotaLatestSeqByPid.clear();
+          quotaLatestLoginTsByPid.clear();
+          quotaLatestRefreshAtByPid.clear();
+          quotaAutoRefreshByPid.clear();
           S.comfyui = { ...DEFAULT_STATE.comfyui, ...(state.comfyui || {}) };
           S.wallpaper = { ...DEFAULT_STATE.wallpaper, ...(state.wallpaper || {}) };
           S.projectPolicy = { ...DEFAULT_STATE.projectPolicy, ...(state.projectPolicy || {}) };
@@ -2196,12 +2652,43 @@ function initQtBridge() {
       });
     }
     if (cpBridge.providerQuotaDone?.connect) {
-      cpBridge.providerQuotaDone.connect((_reqId, raw) => {
+      cpBridge.providerQuotaDone.connect((reqId, raw) => {
         try {
+          if (!S.quotaEnabled) return;
           const res = JSON.parse(raw || "{}");
           if (!res || !res.providerId) return;
           const pid = String(res.providerId);
-          quotaLoadingIds.delete(pid);
+          const rid = String(reqId || "");
+          const exists = (S.providers || []).some((p, i) => quotaProviderId(p, i) === pid);
+          if (!exists) {
+            quotaLoadingIds.delete(pid);
+            quotaLatestSeqByPid.delete(pid);
+            quotaLatestLoginTsByPid.delete(pid);
+            quotaLatestRefreshAtByPid.delete(pid);
+            quotaAutoRefreshByPid.delete(pid);
+            return;
+          }
+          const seqMatch = /^(?:q|qall)_(\d+)$/.exec(rid);
+          const loginMatch = /^qlogin_(\d+)$/.exec(rid);
+          const latestSeq = quotaLatestSeqByPid.get(pid) || 0;
+          if (seqMatch) {
+            const seq = Number(seqMatch[1]);
+            if (seq !== latestSeq || !quotaLoadingIds.has(pid)) return;
+            quotaLatestSeqByPid.set(pid, seq);
+            quotaLoadingIds.delete(pid);
+          } else if (loginMatch) {
+            const loginTs = Number(loginMatch[1]);
+            const prevLoginTs = quotaLatestLoginTsByPid.get(pid) || 0;
+            const lastRefreshAt = quotaLatestRefreshAtByPid.get(pid) || 0;
+            if (loginTs < prevLoginTs || loginTs < lastRefreshAt) return;
+            quotaLatestLoginTsByPid.set(pid, loginTs);
+            quotaLatestSeqByPid.set(pid, ++quotaReqSeq);
+            quotaLoadingIds.delete(pid);
+          } else {
+            // Backend-pushed refresh supersedes any older in-flight query
+            quotaLatestSeqByPid.set(pid, ++quotaReqSeq);
+            quotaLoadingIds.delete(pid);
+          }
           if (!S.providerQuotas || typeof S.providerQuotas !== "object") S.providerQuotas = {};
           S.providerQuotas[pid] = res;
           syncProviderQuotaRow(pid);
@@ -2477,11 +2964,14 @@ function buildAppearanceInner() {
   h += `<div class="sec"><div class="sec-h">主题模式</div><div class="theme-grid">${themeCards}</div></div>`;
 
   h += `<div class="sec"><div class="sec-h">字体与排版</div><div class="card">
-    ${row("正文字体", "界面与正文首选字体",
+    ${row("正文字体", "用于对话、输入框和文档预览",
       combo("fontCombo", FONT_CHOICES.map(f => [f, f]), S.font, { w: 214, scope: "appearance" }), fontKw)}
     ${row("正文字号", "调整正文阅读字号",
       `<div class="stepper"><button data-step="fontSize:-1" ${S.fontSize <= 13 ? "disabled" : ""}>−</button><span id="fontSizeVal">${S.fontSize} px</span><button data-step="fontSize:1" ${S.fontSize >= 18 ? "disabled" : ""}>+</button></div>`, "font size 字号")}
-    ${row("代码与终端字号", "调整代码与终端等宽字号（11–20 px）",
+    ${row("界面字号", "侧栏、按钮和菜单可独立设置",
+      combo("uiFontSizeCombo", [["跟随正文", "0"], ...[13, 14, 15, 16, 17, 18].map(n => [n + " px", String(n)])],
+            String(S.uiFontSize), { scope: "appearance" }), "界面字号 侧栏 菜单 缩放")}
+    ${row("代码与终端字号", "用于代码编辑、差异对比和终端（11–20 px）",
       `<div class="stepper"><button data-step="codeSize:-1" ${S.codeSize <= 11 ? "disabled" : ""}>−</button><span id="codeSizeVal">${S.codeSize} px</span><button data-step="codeSize:1" ${S.codeSize >= 20 ? "disabled" : ""}>+</button></div>`, "code terminal 字号")}
     ${row("代码视图自动换行", "关闭后长代码行支持横向滚动", sw("swCodeWordWrap", S.codeWordWrap !== false), "代码 自动换行 word wrap 横向滚动")}
     <div class="typo-preview" data-kw="实时排版预览 font preview">
@@ -2489,7 +2979,7 @@ function buildAppearanceInner() {
         <span>实时排版预览</span>
         <span class="mono" id="typoPreviewMeta">${esc(S.font)} · ${S.fontSize}px / ${S.codeSize}px</span>
       </div>
-      <div class="typo-prose">已为您定位到工作区配置差异，以下函数采用增量流式校验以降低首字响应延迟（TTFT）：</div>
+      <div class="typo-prose">在 1440×900 分辨率下，平均帧率从 38.3 FPS 提升到 <strong>60 FPS</strong>。<br>共测试 12 个场景，耗时 2.4 秒。</div>
       <pre class="typo-code-box"><span class="tok-kw">export async function</span> <span class="tok-fn">streamProbe</span>(endpoint: string) {
   <span class="tok-cm">// 实时预览等宽字体与行高比例</span>
   <span class="tok-kw">return await</span> fetch(endpoint, { method: <span class="tok-fn">"HEAD"</span> });
@@ -3130,7 +3620,7 @@ function buildAccountInner() {
     ${banner}
   </div></div>`;
 
-  h += buildProviderQuotaSectionHtml();
+  if (S.quotaEnabled) h += buildProviderQuotaSectionHtml();
 
   if (signedIn) {
     h += `<div class="sec"><div class="sec-h">个人资料</div><div class="card">
@@ -3168,7 +3658,10 @@ function quotaFormatTime(ts) {
   const d = new Date(+ts * 1000);
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+  if (!Number.isFinite(d.getTime()) || +ts <= 0) return "";
+  const date = d.toDateString() === new Date().toDateString() ? "" :
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} `;
+  return `${date}${hh}:${mm}`;
 }
 function quotaFormatTokens(n) {
   const num = Number(n) || 0;
@@ -3193,288 +3686,928 @@ function quotaLatestCheckedAt() {
   const map = S.providerQuotas || {};
   let latest = 0;
   Object.values(map).forEach(item => {
-    const ts = Number(item && item.checkedAt) || 0;
+    if (!item || !["ok", "window", "local_budget"].includes(item.status)) return;
+    const ts = Number(item.checkedAt) || 0;
     if (ts > latest) latest = ts;
   });
   return latest;
 }
+const QUOTA_ICO_REFRESH = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/><path d="M13.5 2.75v3.25h-3.25" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const QUOTA_ICO_GEAR = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 5h6M11.5 5h2M2.5 11h2M7.5 11h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="5" r="1.5" stroke="currentColor" stroke-width="1.45"/><circle cx="6" cy="11" r="1.5" stroke="currentColor" stroke-width="1.45"/></svg>';
+const QUOTA_ICO_EXT = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M9.5 2.75h3.75V6.5M13 3L7.25 8.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.75 3.5H4.25A1.5 1.5 0 0 0 2.75 5v6.75a1.5 1.5 0 0 0 1.5 1.5H11a1.5 1.5 0 0 0 1.5-1.5V9.25" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const QUOTA_ICO_BUDGET = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="2.25" y="3.25" width="11.5" height="9.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 6.5h11M10.25 9.75h1.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+const QUOTA_ICO_ENDPOINT = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6.5 9.5l3-3M5.75 11.75l-1 1a2.12 2.12 0 0 1-3-3l1-1M10.25 4.25l1-1a2.12 2.12 0 1 1 3 3l-1 1" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function quotaBrandMeta(p, isQuiet) {
+  const name = String((p && p.name) || "").trim();
+  const host = quotaHostLabel(p).toLowerCase();
+  const hay = `${name.toLowerCase()} ${host}`;
+  let glyph = "";
+  let isLatin = false;
+  if (name) {
+    const first = Array.from(name)[0] || "";
+    if (/[\u4e00-\u9fff]/.test(first)) {
+      glyph = first;
+    } else {
+      isLatin = true;
+      const tokens = name.replace(/[^a-zA-Z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean);
+      if (/^scnet/i.test(name)) glyph = "SC";
+      else if (/^deepseek/i.test(name)) glyph = "DS";
+      else if (/^openrouter/i.test(name)) glyph = "OR";
+      else if (/^openai/i.test(name)) glyph = "OA";
+      else if (/^silicon/i.test(name)) glyph = "SF";
+      else if (tokens.length >= 2) glyph = (tokens[0][0] + tokens[1][0]).toUpperCase();
+      else glyph = name.replace(/[^a-zA-Z0-9]/g, "").slice(0, 2).toUpperCase() || first.toUpperCase();
+    }
+  } else {
+    isLatin = true;
+    glyph = (host.slice(0, 2) || "AI").toUpperCase();
+  }
+  let tone = "tone-blue";
+  if (isQuiet) {
+    tone = "tone-neutral";
+  } else if (/aliyun|dashscope|通义|百炼|阿里|anthropic|claude|minimax/.test(hay)) {
+    tone = "tone-amber";
+  } else if (/zhipu|bigmodel|glm|智谱/.test(hay)) {
+    tone = "tone-indigo";
+  } else if (/kimi|moonshot|openai/.test(hay)) {
+    tone = "tone-emerald";
+  } else if (/magpie|silicon|openrouter/.test(hay)) {
+    tone = "tone-violet";
+  } else if (/scnet|gemini|google|tencent|腾讯/.test(hay)) {
+    tone = "tone-cyan";
+  } else if (/蚂蚁|ant|deepseek/.test(hay)) {
+    tone = "tone-blue";
+  } else {
+    const palette = ["tone-blue", "tone-indigo", "tone-emerald", "tone-amber", "tone-violet", "tone-cyan"];
+    let h = 0;
+    for (let i = 0; i < hay.length; i++) h = (h * 31 + hay.charCodeAt(i)) >>> 0;
+    tone = palette[h % palette.length];
+  }
+  return { glyph, isLatin, tone };
+}
+
+function quotaFormatCompactTok(n) {
+  const num = Number(n) || 0;
+  if (num >= 1e9) return `${(num / 1e9).toFixed(2)}B`.replace(/\.00B$/, "B");
+  if (num >= 1e6) return `${(num / 1e6).toFixed(num >= 1e7 ? 1 : 2)}M`.replace(/\.0M$/, "M");
+  if (num >= 1e3) return `${(num / 1e3).toFixed(1)}K`.replace(/\.0K$/, "K");
+  return String(Math.round(num));
+}
+function isLiveQuotaResult(q) {
+  if (!q) return false;
+  const st = String(q.status || "");
+  const src = String(q.source || "");
+  return !q.cached && ((st === "ok" && ["builtin", "custom", "cookie", "auto_cookie"].includes(src))
+    || (st === "window" && src === "builtin"));
+}
+function quotaCategoryOf(p, q) {
+  if (!p || p.enabled === false || !q) return "other";
+  if (q.status === "error") return "error";
+  if (q.source === "relay" && q.status === "ok") return "snapshot";
+  if (q.status === "window" && q.source === "headers") return "snapshot";
+  if (isLiveQuotaResult(q)) return "live";
+  if (q.status === "ok" && q.source === "cookie_snapshot") return "snapshot";
+  if (q.cached && ["ok", "window"].includes(q.status)) return "snapshot";
+  if (q.status === "local_budget" || (q.status === "unsupported" && Number(q.used) > 0)) return "local";
+  return "other";
+}
+function syncProviderQuotasAfterMutation(affectedPids, nextQuotas, { removed = false } = {}) {
+  const pids = (affectedPids || []).filter(Boolean).map(String);
+  pids.forEach(pid => {
+    quotaLoadingIds.delete(pid);
+    quotaAutoRefreshByPid.delete(pid);
+    if (removed) {
+      quotaLatestSeqByPid.delete(pid);
+      quotaLatestLoginTsByPid.delete(pid);
+      quotaLatestRefreshAtByPid.delete(pid);
+    } else {
+      quotaLatestSeqByPid.set(pid, ++quotaReqSeq);
+      quotaLatestRefreshAtByPid.set(pid, Date.now());
+    }
+  });
+  if (nextQuotas && typeof nextQuotas === "object") {
+    S.providerQuotas = { ...nextQuotas };
+  } else if (S.providerQuotas && typeof S.providerQuotas === "object") {
+    pids.forEach(pid => { delete S.providerQuotas[pid]; });
+  }
+  renderCategory("account");
+}
+function quotaSubMetaText(p) {
+  const parts = [];
+  const pName = String((p && p.name) || "").trim().toLowerCase();
+  if (p && p.origin === "project") parts.push("项目级");
+  else if (p && p.origin === "magpie" && !pName.includes("magpie")) parts.push("Magpie");
+  const list = Array.isArray(p && p.customModels) && p.customModels.length
+    ? p.customModels
+    : (Array.isArray(p && p.models) ? p.models.filter(m => m && m !== "auto-fetched") : []);
+  if (list.length > 0) parts.push(`${list.length} 个模型`);
+  const host = quotaHostLabel(p);
+  if (host) parts.push(host);
+  return parts.join(" · ");
+}
+
 function quotaDisplayFor(p, pid) {
   const isLoading = quotaLoadingIds.has(pid);
   const q = (S.providerQuotas && S.providerQuotas[pid]) || null;
+  const cm = (q && q.cookieMeta) || null;
+  const hasCookieAuth = Boolean(cm && (cm.hasCookie || cm.hasSnapshot));
+  if (p.enabled === false) {
+    return {
+      dotCls: "off",
+      headCls: "disabled",
+      rowStateCls: "is-disabled",
+      headline: "已停用",
+      tag: "",
+      tagCls: "",
+      sourceBadge: "",
+      stamp: "",
+      bodyDetail: "启用后再查询额度",
+      estText: "",
+      footHint: "当前已停用",
+      detail: "启用后再查询额度",
+      detailTitle: "启用后再查询额度",
+      consoleUrl: (q && q.consoleUrl) || "",
+      hasCookieAuth,
+      barPct: null,
+      barCls: "",
+      showLoginBtn: false,
+      loginProminent: false,
+      loginLabel: hasCookieAuth ? "重选额度" : "选择额度",
+      isQuiet: true,
+    };
+  }
   if (isLoading) {
     return {
       dotCls: "amber",
       headCls: "loading",
+      rowStateCls: "is-loading",
       headline: "查询中…",
+      tag: "",
+      tagCls: "",
+      sourceBadge: "",
+      stamp: "",
+      bodyDetail: "正在请求额度信息",
+      estText: "",
+      footHint: "正在同步最新额度…",
       detail: "正在请求额度信息",
+      detailTitle: "正在请求额度信息",
       consoleUrl: (q && q.consoleUrl) || "",
+      hasCookieAuth,
+      barPct: null,
+      barCls: "",
+      showLoginBtn: false,
+      loginProminent: false,
+      loginLabel: hasCookieAuth ? "重选额度" : "选择额度",
+      isQuiet: false,
     };
   }
   if (!q) {
-    if (p.enabled === false) {
-      return { dotCls: "off", headCls: "disabled", headline: "已停用", detail: "启用后再查询额度", consoleUrl: "" };
-    }
-    return { dotCls: "off", headCls: "idle", headline: "未查询", detail: "点击刷新查询余额", consoleUrl: "" };
+    return {
+      dotCls: "off",
+      headCls: "idle",
+      rowStateCls: "is-local",
+      headline: "未查询",
+      tag: "",
+      tagCls: "",
+      sourceBadge: "",
+      stamp: "",
+      bodyDetail: "点击右上角刷新或登录控制台获取余额",
+      estText: "",
+      footHint: "尚未采集额度",
+      detail: "点击右上角刷新",
+      detailTitle: "点击右上角刷新",
+      consoleUrl: "",
+      hasCookieAuth,
+      barPct: null,
+      barCls: "",
+      showLoginBtn: true,
+      loginProminent: false,
+      loginLabel: hasCookieAuth ? "重选额度" : "选择额度",
+      isQuiet: true,
+    };
   }
   const st = String(q.status || "idle");
   let dotCls = "off";
-  if (st === "ok") dotCls = "";
-  else if (st === "window" || st === "local_budget") dotCls = "amber";
-  else if (st === "error") dotCls = "fail";
+  let headCls = st;
+  let rowStateCls = "";
+  let headline = String(q.headline || "未查询");
+  let tag = "";
+  let tagCls = "";
+  let barPct = null;
+  let barCls = "";
+  let isQuiet = false;
+
   const detailParts = [];
-  if (q.detail) detailParts.push(String(q.detail));
-  if (q.estimatedTokens && Number(q.estimatedTokens) > 0) {
-    detailParts.push(`≈ ${quotaFormatTokens(q.estimatedTokens)} tok（估算）`);
+  if (q.refreshWarning) detailParts.push("未刷新 · " + q.refreshWarning);
+  const sources = {
+    builtin: "服务商接口", custom: "自定义接口", cookie: "控制台", auto_cookie: "控制台字段",
+    cookie_snapshot: "控制台快照", relay: "中转接口", headers: "响应头", local_budget: "本地统计",
+  };
+  if (st === "ok" || st === "window" || st === "local_budget") {
+    tag = q.scope || ({
+      builtin: st === "window" ? "套餐额度" : "账户余额", headers: "速率窗口",
+      local_budget: "本地预算", relay: "中转限额", cookie_snapshot: "快照",
+      custom: "自定义", auto_cookie: "读取值", cookie: q.unit === "tokens" ? "模型额度" : "账户余额",
+    }[q.source] || "");
   }
+  if (["window", "local_budget", "ok"].includes(st)) {
+    const rem = q.remaining, tot = q.total;
+    if (Number.isFinite(rem) && Number.isFinite(tot) && tot > 0) {
+      barPct = Math.max(0, Math.min(100, rem / tot * 100));
+    } else if (Number.isFinite(q.remainingPct) && q.remainingPct >= 0 && q.remainingPct <= 100) {
+      barPct = q.remainingPct;
+    }
+    if (barPct !== null) barCls = barPct >= 40 ? "ok" : (barPct >= 15 ? "warn" : "low");
+  }
+  if (st === "ok") {
+    dotCls = q.available === false ? "fail" : (["cookie_snapshot", "relay"].includes(q.source) ? "amber" : "");
+    if (q.available === false) {
+      headCls = "error";
+      rowStateCls = "is-error";
+    }
+    if (q.source === "cookie_snapshot" || q.source === "relay") tagCls = "is-warn";
+    if (q.detail) detailParts.push(String(q.detail));
+  } else if (st === "window" || st === "local_budget") {
+    dotCls = barCls === "low" ? "fail" : (barCls === "warn" ? "amber" : "");
+    if (barCls === "warn") headCls = `${st} tone-warn`;
+    else if (barCls === "low") headCls = `${st} tone-low`;
+    if (q.detail) detailParts.push(String(q.detail));
+  } else if (st === "error") {
+    dotCls = "fail";
+    rowStateCls = "is-error";
+    tag = q.headline === "登录已过期" ? "点击重新登录" : "点击查看与重试";
+    tagCls = "is-danger";
+    if (q.detail) detailParts.push(String(q.detail));
+  } else if (st === "unsupported" && Number(q.used) > 0) {
+    dotCls = "off";
+    headCls = "local_usage";
+    rowStateCls = "is-local";
+    isQuiet = true;
+    headline = `${quotaFormatCompactTok(q.used)} tok`;
+    tag = "本月";
+    detailParts.push(q.headline === "接口已下线" ? "接口已下线 · 本月本地已用" : "无余额接口 · 本月本地已用");
+  } else {
+    dotCls = "off";
+    rowStateCls = "is-local";
+    isQuiet = true;
+    if (q.detail) detailParts.push(String(q.detail));
+  }
+
+  const stamp = quotaFormatTime(q.checkedAt) || (q.source === "cookie_snapshot" ? "采集时间未知" : "");
+  const srcName = (q.source === "auto_cookie" && tag === "控制台字段")
+    ? "控制台"
+    : (sources[q.source] || (headCls === "local_usage" ? "本地统计" : ""));
+  const sourceBadge = srcName ? (q.cached && q.source !== "cookie_snapshot" ? `${srcName} · 缓存` : srcName) : "";
+  // 去掉与主数值完全重复的片段（如「点数 4,811.72 点 · 已锁定字段」→「已锁定字段」）
+  const rawBody = detailParts.join(" · ");
+  const cleanSegs = rawBody
+    .split(/\s*·\s*/)
+    .map(s => s.trim())
+    .filter(s => s && !(headline && headline.length >= 3 && s.includes(headline)));
+  const bodyDetail = cleanSegs.length ? cleanSegs.join(" · ") : rawBody;
+  const estText = (st === "ok" && Number(q.estimatedTokens) > 0)
+    ? `≈ ${quotaFormatTokens(q.estimatedTokens)} tok（估算）${q.estimateBasis || ""}`
+    : "";
+  const info = [sources[q.source], q.cached && q.source !== "cookie_snapshot" ? "缓存" : "", stamp].filter(Boolean);
+  let detailText = [...info, ...detailParts].join(" · ");
+  if (estText) detailText += `\n${estText}`;
+  const detailTitle = q.provenance ? (detailText ? `${detailText}\n来源：${q.provenance}` : `来源：${q.provenance}`) : detailText;
+
+  // 官方 API 自动查询正常的提供商无需在行内显示「登录」按钮；需要重登或无接口读取时才展示
+  const expired = st === "error" && q.headline === "登录已过期";
+  const isHealthyAutoApi = (st === "ok" || st === "window" || st === "local_budget")
+    && ["builtin", "custom", "local_budget", "relay", "headers"].includes(q.source)
+    && q.available !== false
+    && !hasCookieAuth;
+  const showLoginBtn = !isHealthyAutoApi;
+  const loginProminent = st === "error" || (st === "ok" && q.available === false);
+  const loginLabel = expired ? "重新登录" : (hasCookieAuth ? "重选额度" : "选择额度");
+
   return {
     dotCls,
-    headCls: st,
-    headline: String(q.headline || "未查询"),
-    detail: detailParts.join(" · "),
+    headCls,
+    rowStateCls,
+    headline,
+    tag,
+    tagCls,
+    sourceBadge,
+    stamp,
+    bodyDetail,
+    estText,
+    detail: detailText,
+    detailTitle,
     consoleUrl: String(q.consoleUrl || ""),
+    hasCookieAuth,
+    barPct,
+    barCls,
+    showLoginBtn,
+    loginProminent,
+    loginLabel,
+    isQuiet,
   };
 }
+function renderQuotaDetailHtml(d) {
+  const parts = [];
+  if (d.sourceBadge) parts.push(`<span class="qd-src">${esc(d.sourceBadge)}</span>`);
+  if (d.stamp) parts.push(`<span class="qd-time">${esc(d.stamp)}</span>`);
+  if (d.bodyDetail) parts.push(`<span class="qd-text">${esc(d.bodyDetail)}</span>`);
+  if (d.estText) parts.push(`<span class="qd-est">${esc(d.estText)}</span>`);
+  return parts.join("");
+}
+function quotaSummaryText(list) {
+  let liveCount = 0;
+  let snapshotCount = 0;
+  let localCount = 0;
+  let cachedCount = 0;
+  let estimateCount = 0;
+  let errorCount = 0;
+  list.forEach((p, i) => {
+    if (p.enabled === false) return;
+    const q = S.providerQuotas && S.providerQuotas[quotaProviderId(p, i)];
+    if (!q) return;
+    if (q.status === "error") errorCount++;
+    else if (q.source === "relay" && q.status === "ok") estimateCount++;
+    else if (q.status === "window" && q.source === "headers") snapshotCount++;
+    else if (isLiveQuotaResult(q)) liveCount++;
+    else if (q.status === "ok" && q.source === "cookie_snapshot") snapshotCount++;
+    else if (q.cached && ["ok", "window"].includes(q.status)) cachedCount++;
+    else if (q.status === "local_budget" || (q.status === "unsupported" && Number(q.used) > 0)) localCount++;
+  });
+  const parts = [];
+  if (liveCount > 0) parts.push(`${liveCount} 接口`);
+  if (cachedCount > 0) parts.push(`${cachedCount} 缓存`);
+  if (estimateCount > 0) parts.push(`${estimateCount} 中转`);
+  if (errorCount > 0) parts.push(`${errorCount} 失败`);
+  if (snapshotCount > 0) parts.push(`${snapshotCount} 快照`);
+  if (localCount > 0) parts.push(`${localCount} 本地`);
+  return parts.join(" · ");
+}
+function quotaSummaryStats(list) {
+  let liveCount = 0;
+  let snapshotCount = 0;
+  let localCount = 0;
+  let cachedCount = 0;
+  let estimateCount = 0;
+  let errorCount = 0;
+  list.forEach((p, i) => {
+    if (p.enabled === false) return;
+    const q = S.providerQuotas && S.providerQuotas[quotaProviderId(p, i)];
+    if (!q) return;
+    if (q.status === "error") errorCount++;
+    else if (q.source === "relay" && q.status === "ok") estimateCount++;
+    else if (q.status === "window" && q.source === "headers") snapshotCount++;
+    else if (isLiveQuotaResult(q)) liveCount++;
+    else if (q.status === "ok" && q.source === "cookie_snapshot") snapshotCount++;
+    else if (q.cached && ["ok", "window"].includes(q.status)) cachedCount++;
+    else if (q.status === "local_budget" || (q.status === "unsupported" && Number(q.used) > 0)) localCount++;
+  });
+  return { liveCount, cachedCount, estimateCount, errorCount, snapshotCount, localCount };
+}
+function buildQuotaSummaryHtml(list) {
+  const s = quotaSummaryStats(list);
+  const chips = [];
+  const mkChip = (key, cls, label) => {
+    const active = quotaActiveFilter === key ? " is-active" : "";
+    return `<button class="qsum-chip ${cls}${active}" data-act="quotaFilter" data-qfilter="${key}" type="button"><span class="qsum-dot"></span><span>${esc(label)}</span></button>`;
+  };
+  if (s.liveCount > 0) chips.push(mkChip("live", "is-ok", `${s.liveCount} 接口`));
+  if (s.errorCount > 0) chips.push(mkChip("error", "is-danger", `${s.errorCount} 失败`));
+  const snapTotal = s.snapshotCount + s.cachedCount + s.estimateCount;
+  if (snapTotal > 0) {
+    const lbl = s.snapshotCount === snapTotal
+      ? `${snapTotal} 快照`
+      : (s.cachedCount === snapTotal ? `${snapTotal} 缓存` : (s.estimateCount === snapTotal ? `${snapTotal} 中转` : `${snapTotal} 快照/缓存`));
+    chips.push(mkChip("snapshot", "is-warn", lbl));
+  }
+  if (s.localCount > 0) chips.push(mkChip("local", "is-local", `${s.localCount} 本地`));
+  if (!chips.length) return "";
+  if (quotaActiveFilter !== "all") {
+    chips.push('<button class="qsum-reset" data-act="quotaFilter" data-qfilter="all" type="button">显示全部</button>');
+  }
+  return chips.join("");
+}
+function applyQuotaFilterVisibility() {
+  const list = Array.isArray(S.providers) ? S.providers : [];
+  const rows = document.querySelectorAll(".quota-row");
+  let visibleCount = 0;
+  rows.forEach(rowEl => {
+    const pid = rowEl.dataset.quotaRow || "";
+    const idx = list.findIndex((p, i) => quotaProviderId(p, i) === pid);
+    const p = idx >= 0 ? list[idx] : null;
+    const q = (S.providerQuotas && S.providerQuotas[pid]) || null;
+    const cat = quotaCategoryOf(p, q);
+    const hide = quotaActiveFilter !== "all" && cat !== quotaActiveFilter;
+    rowEl.classList.toggle("is-filtered-out", hide);
+    if (!hide) visibleCount++;
+  });
+  if (quotaActiveFilter !== "all" && visibleCount === 0 && rows.length > 0) {
+    quotaActiveFilter = "all";
+    rows.forEach(r => r.classList.remove("is-filtered-out"));
+    const sumEl = document.getElementById("quotaSummary");
+    if (sumEl) sumEl.innerHTML = buildQuotaSummaryHtml(list);
+  }
+}
+function quotaSortRank(p, pid) {
+  const q = S.providerQuotas && S.providerQuotas[pid];
+  if (p.enabled === false) return 5;
+  if (!q) return 4;
+  if (q.status === "ok") return 0;
+  if (q.status === "window" || q.status === "local_budget") return 1;
+  if (q.status === "error") return 2;
+  if (q.status === "unsupported" && Number(q.used) > 0) return 3;
+  return 4;
+}
+const QUOTA_ICO_CHEVRON = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
 function buildProviderQuotaRowHtml(p, idx) {
   const pid = quotaProviderId(p, idx);
   const d = quotaDisplayFor(p, pid);
+  const q = (S.providerQuotas && S.providerQuotas[pid]) || null;
+  const isDisabled = p.enabled === false;
   const isLoading = quotaLoadingIds.has(pid);
-  const originLbl = quotaOriginLabel(p.origin);
   const host = quotaHostLabel(p);
-  const kw = `额度 余额 token quota ${p.name || ""} ${host} ${originLbl}`;
-  return `<div class="quota-row${p.enabled === false ? " is-disabled" : ""}" data-quota-row="${esc(pid)}" data-kw="${esc(kw)}">
-    <div class="quota-id">
-      <div class="quota-title-row">
-        <span class="dot-s ${d.dotCls}" data-quota-dot></span>
-        <span class="quota-name">${esc(p.name || host)}</span>
-        <span class="pill">${originLbl}</span>
+  const kw = `额度 余额 token quota ${p.name || ""} ${host} ${quotaOriginLabel(p.origin)}`;
+  const brand = typeof quotaBrandMeta === "function"
+    ? quotaBrandMeta(p, d.isQuiet)
+    : { glyph: "", isLatin: false, tone: "tone-neutral" };
+  const detailHtml = typeof renderQuotaDetailHtml === "function"
+    ? renderQuotaDetailHtml(d)
+    : esc(d.detail);
+  const barStyle = d.barPct === null ? ' style="display:none"' : "";
+  const barFillStyle = d.barPct === null ? "width:0%" : `width:${d.barPct.toFixed(1)}%`;
+  const hasSub = Boolean(d.tag || d.barPct !== null);
+  const loginCls = [
+    "quota-pill-btn",
+    d.showLoginBtn ? "" : "is-hidden",
+  ].filter(Boolean).join(" ");
+  const rowTitle = d.detailTitle || d.detail || host;
+  const nameTitle = host ? `${p.name || host} (${host})` : (p.name || "");
+  const consoleCls = d.consoleUrl ? "quota-ico-btn" : "quota-ico-btn is-placeholder";
+  const activeFilter = typeof quotaActiveFilter === "string" ? quotaActiveFilter : "all";
+  const cat = typeof quotaCategoryOf === "function" ? quotaCategoryOf(p, q) : "other";
+  const filteredCls = (activeFilter !== "all" && cat !== activeFilter) ? " is-filtered-out" : "";
+  const rowCls = ["quota-row", d.rowStateCls, isDisabled ? "is-disabled" : "", isLoading ? "is-loading" : "", filteredCls]
+    .filter(Boolean).join(" ");
+  const chevronSvg = typeof QUOTA_ICO_CHEVRON === "string" ? QUOTA_ICO_CHEVRON : "›";
+  return `<div class="${rowCls}" data-quota-row="${esc(pid)}" data-act="quotaRowOpen" data-pid="${esc(pid)}" data-kw="${esc(kw)}" tabindex="0" role="button" title="${esc(rowTitle)}">
+    <div class="quota-left">
+      <div class="quota-avatar-wrap">
+        <span class="quota-avatar ${brand.tone}${brand.isLatin ? " is-latin" : ""}" data-quota-avatar aria-hidden="true">${esc(brand.glyph)}</span>
+        <span class="dot-s ${d.dotCls} quota-status-dot" data-quota-dot></span>
       </div>
-      <div class="quota-sub" title="${esc(p.url || p.protocol || "")}">${esc(host)}</div>
+      <div class="quota-info">
+        <div class="quota-title-line">
+          <span class="quota-name" title="${esc(nameTitle)}">${esc(p.name || host)}</span>
+          <div class="quota-hover-tools">
+            <button class="quota-ico-btn${isLoading ? " is-spinning" : ""}" data-act="quotaRefreshOne" data-pid="${esc(pid)}" title="刷新额度" aria-label="刷新"${isLoading || isDisabled ? " disabled" : ""}>${QUOTA_ICO_REFRESH}</button>
+            <button class="${consoleCls}" data-act="quotaConsole" data-url="${esc(d.consoleUrl)}" title="打开控制台" aria-label="打开控制台">${QUOTA_ICO_EXT}</button>
+            <button class="${loginCls}" data-act="quotaLogin" data-pid="${esc(pid)}" title="登录控制台读取余额"${isDisabled ? " disabled" : ""}>${esc(d.loginLabel)}</button>
+            <button class="quota-ico-btn" data-act="quotaConfig" data-pid="${esc(pid)}" title="额度设置" aria-label="额度设置">${QUOTA_ICO_GEAR}</button>
+          </div>
+        </div>
+        <div class="quota-detail" data-quota-detail>${detailHtml}</div>
+      </div>
     </div>
-    <div class="quota-val">
-      <div class="quota-headline ${d.headCls}" data-quota-headline>${esc(d.headline)}</div>
-      <div class="quota-detail" data-quota-detail title="${esc(d.detail)}">${esc(d.detail)}</div>
+    <div class="quota-val-wrap">
+      <span class="quota-headline ${d.headCls}" data-quota-headline>${esc(d.headline)}</span>
+      <div class="quota-metric-sub" data-quota-sub${hasSub ? "" : ' style="display:none"'}>
+        <div class="quota-bar" data-quota-bar${barStyle}><div class="quota-bar-fill ${d.barCls}" data-quota-bar-fill style="${barFillStyle}"></div></div>
+        <span class="quota-tag${d.tagCls ? " " + d.tagCls : ""}" data-quota-tag${d.tag ? "" : ' style="display:none"'}>${esc(d.tag)}</span>
+      </div>
     </div>
-    <div class="quota-actions">
-      <button class="qbtn" data-act="quotaConfig" data-pid="${esc(pid)}" title="设置本地预算或自定义余额接口">设置</button>
-      <button class="qbtn" data-act="quotaConsole" data-url="${esc(d.consoleUrl)}"${d.consoleUrl ? "" : ' style="display:none"'}>控制台</button>
-      <button class="qbtn" data-act="quotaRefreshOne" data-pid="${esc(pid)}"${isLoading ? " disabled" : ""}>${isLoading ? "查询中" : "刷新"}</button>
-    </div>
+    <span class="quota-chevron" aria-hidden="true">${chevronSvg}</span>
   </div>`;
 }
 function buildProviderQuotaSectionHtml() {
   const list = Array.isArray(S.providers) ? S.providers : [];
   const latest = quotaLatestCheckedAt();
-  const timeText = latest ? `上次更新 ${quotaFormatTime(latest)}` : "仅在手动或打开本页时查询";
+  const timeText = latest ? `${quotaFormatTime(latest)}` : "";
+  const summaryHtml = buildQuotaSummaryHtml(list);
+  const anyLoading = quotaLoadingIds.size > 0;
+  const sorted = list
+    .map((p, i) => ({
+      p,
+      i,
+      rank: quotaSortRank(p, quotaProviderId(p, i)),
+      used: Number((S.providerQuotas && S.providerQuotas[quotaProviderId(p, i)] && S.providerQuotas[quotaProviderId(p, i)].used) || 0),
+    }))
+    .sort((a, b) => (a.rank - b.rank) || (b.used - a.used));
   const bodyHtml = list.length
-    ? `${list.map((p, i) => buildProviderQuotaRowHtml(p, i)).join("")}
-       <div class="quota-foot-note">自动识别 DeepSeek、Kimi、硅基流动、OpenRouter 与常见中转站余额接口；未开放查询的服务可点「设置」填写本地预算或自定义接口。</div>`
-    : `<div class="row">
+    ? `<div class="quota-list" id="quotaList">${sorted.map(({ p, i }) => buildProviderQuotaRowHtml(p, i)).join("")}</div>`
+    : `<div class="card"><div class="row">
          <div class="row-copy">
            <div class="row-title" style="color:var(--muted);font-weight:400">尚未添加模型提供商</div>
            <div class="row-desc">在「模型与服务」中添加提供商后，可在此查看余额或额度</div>
          </div>
          <div class="row-ctl">${btn("前往配置", "quotaGotoModels", "xs")}</div>
-       </div>`;
+       </div></div>`;
+  const refreshAllBtn = list.length
+    ? `<button class="abtn xs quota-refresh-all${anyLoading ? " is-spinning" : ""}" id="quotaRefreshAllBtn" data-act="quotaRefreshAll" type="button"${anyLoading ? " disabled" : ""}>${QUOTA_ICO_REFRESH}<span>全部刷新</span></button>`
+    : "";
   return `<div class="sec" id="quotaSec">
     <div class="sec-head">
-      <span class="sec-h">提供商额度</span>
+      <div class="quota-sec-title">
+        <span class="sec-h">提供商额度</span>
+      </div>
       <div class="quota-head-meta">
-        <span class="quota-updated" id="quotaLastUpdated">${esc(timeText)}</span>
-        ${list.length ? btn("全部刷新", "quotaRefreshAll", "xs") : ""}
+        <span class="quota-updated" title="最近一次成功采集" id="quotaLastUpdated">${esc(timeText)}</span>
+        ${refreshAllBtn}
       </div>
     </div>
-    <div class="card" id="quotaCard">${bodyHtml}</div>
+    ${list.length ? `<div class="quota-summary-bar"><div class="quota-summary" id="quotaSummary">${summaryHtml}</div></div>` : ""}
+    ${bodyHtml}
   </div>`;
 }
 function syncProviderQuotaRow(pid) {
   const rowEl = Array.from(document.querySelectorAll(".quota-row")).find(el => el.dataset.quotaRow === pid) || null;
   const idx = (S.providers || []).findIndex((p, i) => quotaProviderId(p, i) === pid);
   const p = idx >= 0 ? S.providers[idx] : null;
+  const strip = document.querySelector(".qd-status-strip");
+  if (p && strip?.dataset.quotaPid === pid) {
+    const info = quotaDisplayFor(p, pid);
+    const value = strip.querySelector(".qd-status-val");
+    value.className = "qd-status-val " + info.headCls;
+    value.textContent = info.headline;
+    value.title = info.detailTitle || info.detail || "";
+    strip.querySelector(".quota-status-dot").className = "dot-s " + info.dotCls + " quota-status-dot";
+    const button = strip.querySelector('[data-act="quotaRefreshOne"]');
+    if (button) button.disabled = quotaLoadingIds.has(pid);
+    const login = strip.querySelector('[data-act="quotaLogin"]');
+    if (login) login.textContent = info.loginLabel;
+    const badge = strip.querySelector(".qd-cookie-badge");
+    if (badge) badge.lastChild.textContent = quotaCookieLabel(S.providerQuotas?.[pid] || {});
+  }
   if (rowEl && p) {
     const d = quotaDisplayFor(p, pid);
     const isLoading = quotaLoadingIds.has(pid);
+    const brand = quotaBrandMeta(p, d.isQuiet);
     rowEl.classList.toggle("is-disabled", p.enabled === false);
+    rowEl.classList.toggle("is-error", d.rowStateCls === "is-error");
+    rowEl.classList.toggle("is-local", d.rowStateCls === "is-local");
+    rowEl.classList.toggle("is-loading", isLoading);
+    rowEl.title = d.detailTitle || d.detail || quotaHostLabel(p);
+    const avatarEl = rowEl.querySelector("[data-quota-avatar]");
+    if (avatarEl) {
+      avatarEl.className = `quota-avatar ${brand.tone}${brand.isLatin ? " is-latin" : ""}`;
+      avatarEl.textContent = brand.glyph;
+    }
     const dotEl = rowEl.querySelector("[data-quota-dot]");
-    if (dotEl) dotEl.className = `dot-s ${d.dotCls}`;
+    if (dotEl) dotEl.className = `dot-s ${d.dotCls} quota-status-dot`;
     const headEl = rowEl.querySelector("[data-quota-headline]");
     if (headEl) {
       headEl.className = `quota-headline ${d.headCls}`;
       headEl.textContent = d.headline;
     }
+    const subEl = rowEl.querySelector("[data-quota-sub]");
+    const tagEl = rowEl.querySelector("[data-quota-tag]");
+    if (tagEl) {
+      tagEl.className = `quota-tag${d.tagCls ? " " + d.tagCls : ""}`;
+      tagEl.textContent = d.tag || "";
+      tagEl.style.display = d.tag ? "" : "none";
+    }
+    const barEl = rowEl.querySelector("[data-quota-bar]");
+    const fillEl = rowEl.querySelector("[data-quota-bar-fill]");
+    if (barEl && fillEl) {
+      if (d.barPct === null) {
+        barEl.style.display = "none";
+      } else {
+        barEl.style.display = "";
+        fillEl.className = `quota-bar-fill ${d.barCls}`;
+        fillEl.style.width = `${d.barPct.toFixed(1)}%`;
+      }
+    }
+    if (subEl) subEl.style.display = (d.tag || d.barPct !== null) ? "" : "none";
     const detailEl = rowEl.querySelector("[data-quota-detail]");
     if (detailEl) {
-      detailEl.textContent = d.detail;
-      detailEl.title = d.detail;
+      detailEl.innerHTML = renderQuotaDetailHtml(d);
+      detailEl.title = d.detailTitle || d.detail;
     }
     const consoleBtn = rowEl.querySelector('[data-act="quotaConsole"]');
     if (consoleBtn) {
       consoleBtn.dataset.url = d.consoleUrl || "";
-      consoleBtn.style.display = d.consoleUrl ? "" : "none";
+      consoleBtn.classList.toggle("is-placeholder", !d.consoleUrl);
+    }
+    const loginBtn = rowEl.querySelector('[data-act="quotaLogin"]');
+    if (loginBtn) {
+      loginBtn.className = [
+        "quota-pill-btn",
+        d.showLoginBtn ? "" : "is-hidden",
+      ].filter(Boolean).join(" ");
+      loginBtn.textContent = d.loginLabel;
+      loginBtn.disabled = p.enabled === false;
     }
     const refreshBtn = rowEl.querySelector('[data-act="quotaRefreshOne"]');
     if (refreshBtn) {
-      refreshBtn.disabled = isLoading;
-      refreshBtn.textContent = isLoading ? "查询中" : "刷新";
+      refreshBtn.disabled = isLoading || p.enabled === false;
+      refreshBtn.classList.toggle("is-spinning", isLoading);
     }
   }
+  const list = Array.isArray(S.providers) ? S.providers : [];
+  const sumEl = document.getElementById("quotaSummary");
+  if (sumEl) sumEl.innerHTML = buildQuotaSummaryHtml(list);
   const tsEl = document.getElementById("quotaLastUpdated");
   if (tsEl) {
     const latest = quotaLatestCheckedAt();
-    if (latest) tsEl.textContent = `上次更新 ${quotaFormatTime(latest)}`;
+    tsEl.textContent = latest ? quotaFormatTime(latest) : "";
   }
+  const allBtn = document.getElementById("quotaRefreshAllBtn");
+  if (allBtn) {
+    allBtn.disabled = quotaLoadingIds.size > 0;
+    allBtn.classList.toggle("is-spinning", allBtn.disabled);
+  }
+  applyQuotaFilterVisibility();
 }
-function triggerQuotaRefreshOne(pid, force = true) {
-  if (!pid || !IS_EMBEDDED) return;
-  const reqId = `q_${++quotaReqSeq}`;
+function markQuotaPending(pid, seq) {
+  quotaLatestSeqByPid.set(pid, seq);
+  quotaLatestRefreshAtByPid.set(pid, Date.now());
   quotaLoadingIds.add(pid);
   syncProviderQuotaRow(pid);
+  // A cancelled worker or a lost bridge message should never leave the row disabled.
+  setTimeout(() => {
+    if (!S.quotaEnabled || !quotaLoadingIds.has(pid) || quotaLatestSeqByPid.get(pid) !== seq) return;
+    quotaLoadingIds.delete(pid);
+    const previous = S.providerQuotas?.[pid] || {};
+    if (!S.providerQuotas) S.providerQuotas = {};
+    S.providerQuotas[pid] = {
+      providerId: pid, status: "error", headline: "查询超时", detail: "请稍后刷新重试",
+      checkedAt: Date.now() / 1000, transient: true, consoleUrl: previous.consoleUrl,
+      cookieMeta: previous.cookieMeta, budget: previous.budget, customEndpoint: previous.customEndpoint,
+    };
+    syncProviderQuotaRow(pid);
+  }, 45000);
+}
+function triggerQuotaRefreshOne(pid, force = true) {
+  if (!pid || !IS_EMBEDDED || !S.quotaEnabled) return;
+  const seq = ++quotaReqSeq;
+  const reqId = `q_${seq}`;
+  markQuotaPending(pid, seq);
   bridgeCall("refreshProviderQuota", pid, !!force, reqId);
 }
 function triggerQuotaRefreshAll(force = true) {
+  if (!S.quotaEnabled) return;
   const list = Array.isArray(S.providers) ? S.providers : [];
   if (!list.length || !IS_EMBEDDED) return;
-  const reqId = `qall_${++quotaReqSeq}`;
+  const seq = ++quotaReqSeq;
+  const reqId = `qall_${seq}`;
   list.forEach((p, i) => {
     if (!force && p.enabled === false) return;
     const pid = quotaProviderId(p, i);
-    quotaLoadingIds.add(pid);
-    syncProviderQuotaRow(pid);
+    markQuotaPending(pid, seq);
   });
   bridgeCall("refreshAllProviderQuotas", !!force, reqId);
 }
+function isQuotaStale(q, nowSec) {
+  if (!q) return true;
+  const st = String(q.status || "idle");
+  if (st === "idle") return true;
+  if (q.source === "cookie_snapshot") return true;
+  const checkedAt = Number(q.checkedAt || 0);
+  if (st === "ok" || st === "window" || st === "local_budget") {
+    return !checkedAt || (nowSec - checkedAt) > 60;
+  }
+  if (st === "error" && q.transient) {
+    return !checkedAt || (nowSec - checkedAt) > 30;
+  }
+  return false;
+}
 function maybeAutoRefreshQuotas() {
-  if (!IS_EMBEDDED) return;
-  const now = Date.now();
-  if (now - quotaAutoRefreshedAt < 60000) return;
-  quotaAutoRefreshedAt = now;
+  if (!IS_EMBEDDED || !S.quotaEnabled) return;
+  const nowMs = Date.now();
+  const nowSec = nowMs / 1000;
   const list = Array.isArray(S.providers) ? S.providers : [];
   if (!list.length) return;
-  const hasAnyStale = list.some((p, i) => {
-    if (p.enabled === false) return false;
+  list.forEach((p, i) => {
+    if (p.enabled === false) return;
     const pid = quotaProviderId(p, i);
+    if (quotaLoadingIds.has(pid)) return;
+    const lastTry = quotaAutoRefreshByPid.get(pid) || 0;
+    if (nowMs - lastTry < 60000) return;
     const q = S.providerQuotas && S.providerQuotas[pid];
-    return !q || q.status === "idle";
+    if (!isQuotaStale(q, nowSec)) return;
+    quotaAutoRefreshByPid.set(pid, nowMs);
+    triggerQuotaRefreshOne(pid, false);
   });
-  if (hasAnyStale) triggerQuotaRefreshAll(false);
+}
+function quotaCookieLabel(q) {
+  const cm = q.cookieMeta || {};
+  return q.headline === "登录已过期" ? "登录已过期" : cm.hasAutoRecipes ? "已选字段" : cm.hasSnapshot ? "已存快照" : "已保存登录";
 }
 function openProviderQuotaDialog(pid) {
+  if (!S.quotaEnabled) return;
   const idx = (S.providers || []).findIndex((p, i) => quotaProviderId(p, i) === pid);
   const p = idx >= 0 ? S.providers[idx] : null;
   if (!p) return;
   const q = (S.providerQuotas && S.providerQuotas[pid]) || {};
   const b = q.budget || {};
   const c = q.customEndpoint || {};
+  const cm = q.cookieMeta || {};
+  const hasCookieAuth = Boolean(cm.hasCookie || cm.hasSnapshot);
+  const customCur = c.currency != null ? String(c.currency) : "USD";
+  const extraCurOpt = (customCur !== "USD" && customCur !== "CNY" && customCur !== "")
+    ? `<option value="${esc(customCur)}" selected>${esc(customCur)}</option>`
+    : "";
+  const footerBtns = [
+    { label: "清除设置", cls: "danger", onClick(d) {
+      if (!IS_EMBEDDED) { d.close(); return; }
+      bridgeInvokeJson("saveProviderQuotaConfig", [JSON.stringify({ providerId: pid, budget: null, customEndpoint: null })], res => {
+        if (res?.ok) {
+          quotaAutoRefreshByPid.delete(pid);
+          if (res.providerQuotas) S.providerQuotas = res.providerQuotas;
+          d.close();
+          syncProviderQuotaRow(pid);
+          if (p.enabled !== false) triggerQuotaRefreshOne(pid, true);
+          showToast("已清除自定义额度设置", "ok");
+        } else {
+          d.err(res?.error || "清除失败");
+        }
+      });
+    }},
+  ];
+  if (hasCookieAuth) {
+    let clearArmedUntil = 0;
+    footerBtns.push({ label: "清除登录", cls: "danger", onClick(d) {
+      if (Date.now() > clearArmedUntil) {
+        clearArmedUntil = Date.now() + 5000;
+        d.err("会移除本账号的登录状态和已选额度。请在 5 秒内再次点击「清除登录」确认。");
+        return;
+      }
+      clearArmedUntil = 0;
+      if (!IS_EMBEDDED) { d.close(); return; }
+      bridgeInvokeJson("clearQuotaLogin", [pid], res => {
+        if (res?.ok) {
+          quotaAutoRefreshByPid.delete(pid);
+          if (res.providerQuotas) S.providerQuotas = res.providerQuotas;
+          d.close();
+          syncProviderQuotaRow(pid);
+          if (p.enabled !== false) triggerQuotaRefreshOne(pid, true);
+          showToast("已清除登录状态和已选额度", "ok");
+        } else {
+          d.err(res?.error || "清除失败");
+        }
+      });
+    }});
+  }
+  footerBtns.push(
+    { stretch: true },
+    { label: "取消", cls: "ghost", close: true },
+    { label: "保存并刷新", cls: "primary", onClick(d) {
+      const limitRaw = (document.getElementById("qdBudgetLimit")?.value || "").trim();
+      const customUrl = (document.getElementById("qdCustomUrl")?.value || "").trim();
+      const payload = { providerId: pid };
+      if (limitRaw) {
+        const num = Number(limitRaw);
+        if (!Number.isFinite(num) || num <= 0) {
+          d.err("本地预算必须是大于 0 的数字");
+          return;
+        }
+        payload.budget = {
+          limit: num,
+          unit: document.getElementById("qdBudgetUnit")?.value || "tokens",
+          period: document.getElementById("qdBudgetPeriod")?.value || "month",
+        };
+      } else {
+        payload.budget = null;
+      }
+      if (customUrl) {
+        payload.customEndpoint = {
+          url: customUrl,
+          jsonPath: (document.getElementById("qdCustomPath")?.value || "").trim() || "data.balance",
+          currency: document.getElementById("qdCustomCurrency")?.value ?? "USD",
+          header: (document.getElementById("qdCustomHeader")?.value || "").trim() || "Authorization",
+          prefix: document.getElementById("qdCustomPrefix")?.value ?? "Bearer ",
+        };
+      } else {
+        payload.customEndpoint = null;
+      }
+      if (!IS_EMBEDDED) { d.close(); return; }
+      bridgeInvokeJson("saveProviderQuotaConfig", [JSON.stringify(payload)], res => {
+        if (res?.ok) {
+          quotaAutoRefreshByPid.delete(pid);
+          if (res.providerQuotas) S.providerQuotas = res.providerQuotas;
+          d.close();
+          syncProviderQuotaRow(pid);
+          if (p.enabled !== false) triggerQuotaRefreshOne(pid, true);
+          showToast("额度设置已保存", "ok");
+        } else {
+          d.err(res?.error || "保存失败");
+        }
+      });
+    }},
+  );
+  const dInfo = quotaDisplayFor(p, pid);
+  const brand = quotaBrandMeta(p, dInfo.isQuiet);
+  const host = quotaHostLabel(p);
+  const cookieBadgeHtml = hasCookieAuth
+    ? `<span class="qd-cookie-badge"><span class="dot-s"></span>${quotaCookieLabel(q)}</span>`
+    : "";
+  const refreshShortcutHtml = p.enabled !== false
+    ? `<button class="abtn xs" type="button" data-act="quotaRefreshOne" data-pid="${esc(pid)}"${quotaLoadingIds.has(pid) ? " disabled" : ""}>${QUOTA_ICO_REFRESH}<span>立即刷新</span></button>`
+    : "";
+  const consoleShortcutHtml = dInfo.consoleUrl
+    ? `<button class="abtn xs" type="button" data-act="quotaConsole" data-url="${esc(dInfo.consoleUrl)}" title="打开官方控制台">${QUOTA_ICO_EXT}<span>打开控制台</span></button>`
+    : "";
+  const loginShortcutHtml = p.enabled !== false
+    ? `<button class="abtn xs" type="button" data-act="quotaLogin" data-pid="${esc(pid)}">${esc(dInfo.loginLabel)}</button>`
+    : "";
+  const hasQuickActions = Boolean(refreshShortcutHtml || consoleShortcutHtml || loginShortcutHtml);
   openDialog({
     title: `额度设置 · ${p.name}`,
-    hint: "可为未开放 API 查询的提供商设置本地预算（基于本地用量统计），或填写自定义余额接口实现零改代码接入。",
-    width: 480,
+    hint: "可设置本地预算或自定义接口。手动选择的额度优先展示，清除登录后恢复默认查询。",
+    width: 520,
     body: `
-      <div class="dlg-label"><span>本地预算（可选，留空表示不启用）</span></div>
-      <div class="dlg-row">
-        <div>
-          <input type="text" id="qdBudgetLimit" value="${esc(b.limit != null ? String(b.limit) : "")}" placeholder="例如 5000000 或 50" />
+      <div class="qd-status-strip" data-quota-pid="${esc(pid)}">
+        <div class="qd-status-top">
+          <div class="qd-status-left">
+            <div class="quota-avatar-wrap">
+              <span class="quota-avatar ${brand.tone}${brand.isLatin ? " is-latin" : ""}" aria-hidden="true">${esc(brand.glyph)}</span>
+              <span class="dot-s ${dInfo.dotCls} quota-status-dot"></span>
+            </div>
+            <div class="qd-status-meta">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                <span class="quota-name">${esc(p.name || host)}</span>
+                ${cookieBadgeHtml}
+              </div>
+              <span class="qd-status-host">${esc(host)}</span>
+            </div>
+          </div>
+          <span class="qd-status-val ${dInfo.headCls}">${esc(dInfo.headline)}</span>
         </div>
-        <div style="flex:0 0 110px">
-          <select class="quota-select" id="qdBudgetUnit">
-            <option value="tokens"${(b.unit || "tokens") === "tokens" ? " selected" : ""}>Tokens</option>
-            <option value="cny"${b.unit === "cny" ? " selected" : ""}>CNY (¥)</option>
-            <option value="usd"${b.unit === "usd" ? " selected" : ""}>USD ($)</option>
-          </select>
+        ${hasQuickActions ? `<div class="qd-status-actions">${refreshShortcutHtml}${loginShortcutHtml}${consoleShortcutHtml}</div>` : ""}
+      </div>
+
+      <div class="qd-card">
+        <div class="qd-card-head">
+          <span class="qd-card-title">${QUOTA_ICO_BUDGET}<span>本地预算</span></span>
+          <span class="qd-card-sub">留空表示不启用</span>
         </div>
-        <div style="flex:0 0 96px">
-          <select class="quota-select" id="qdBudgetPeriod">
-            <option value="month"${(b.period || "month") === "month" ? " selected" : ""}>本月</option>
-            <option value="total"${b.period === "total" ? " selected" : ""}>累计</option>
-          </select>
+        <div class="qd-card-sub">基于本地已采集的项目用量统计剩余额度，适合未开放余额 API 的提供商。</div>
+        <div class="qd-budget-grid" style="margin-top:2px">
+          <div>
+            <div class="qd-field-label">预算上限</div>
+            <input type="text" id="qdBudgetLimit" value="${esc(b.limit != null ? String(b.limit) : "")}" placeholder="例如 5000000 或 50" />
+          </div>
+          <div>
+            <div class="qd-field-label">单位</div>
+            <select class="quota-select" id="qdBudgetUnit">
+              <option value="tokens"${(b.unit || "tokens") === "tokens" ? " selected" : ""}>Tokens</option>
+              <option value="cny"${b.unit === "cny" ? " selected" : ""}>CNY (¥)</option>
+              <option value="usd"${b.unit === "usd" ? " selected" : ""}>USD ($)</option>
+            </select>
+          </div>
+          <div>
+            <div class="qd-field-label">周期</div>
+            <select class="quota-select" id="qdBudgetPeriod">
+              <option value="month"${(b.period || "month") === "month" ? " selected" : ""}>本月</option>
+              <option value="total"${b.period === "total" ? " selected" : ""}>累计</option>
+            </select>
+          </div>
         </div>
       </div>
-      <div class="dlg-label" style="margin-top:14px"><span>自定义余额查询接口（可选，优先于自动探测）</span></div>
-      <input type="text" id="qdCustomUrl" class="mono" value="${esc(c.url || "")}" placeholder="https://example.com/api/balance" />
-      <div class="dlg-row" style="margin-top:8px">
-        <div>
-          <div class="dlg-label" style="margin-top:0"><span>JSON 字段路径</span></div>
-          <input type="text" id="qdCustomPath" class="mono" value="${esc(c.jsonPath || "data.balance")}" placeholder="data.balance" />
+
+      <details class="qd-adv"${c.url ? " open" : ""}>
+        <summary>
+          <span class="qd-card-title">${QUOTA_ICO_ENDPOINT}<span>高级：自定义余额查询接口</span></span>
+          <span style="display:inline-flex;align-items:center;gap:6px">
+            <span class="qd-card-sub">${c.url ? "已配置" : "可选"}</span>
+            <svg class="qd-adv-chevron" viewBox="0 0 16 16" fill="none"><path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+        </summary>
+        <div class="qd-adv-body">
+          <div class="qd-card-sub">仅在官方接口与控制台自动抓取均不可用时填写，优先于自动探测。</div>
+          <div>
+            <div class="qd-field-label">接口地址</div>
+            <input type="text" id="qdCustomUrl" class="mono" value="${esc(c.url || "")}" placeholder="https://example.com/api/balance" />
+          </div>
+          <div class="qd-grid-2">
+            <div>
+              <div class="qd-field-label">JSON 字段路径</div>
+              <input type="text" id="qdCustomPath" class="mono" value="${esc(c.jsonPath || "data.balance")}" placeholder="data.balance" />
+            </div>
+            <div>
+              <div class="qd-field-label">币种</div>
+              <select class="quota-select" id="qdCustomCurrency">
+                <option value="USD"${customCur === "USD" ? " selected" : ""}>USD ($)</option>
+                <option value="CNY"${customCur === "CNY" ? " selected" : ""}>CNY (¥)</option>
+                <option value=""${customCur === "" ? " selected" : ""}>纯数值</option>
+                ${extraCurOpt}
+              </select>
+            </div>
+          </div>
+          <div class="qd-grid-2">
+            <div>
+              <div class="qd-field-label">鉴权请求头</div>
+              <input type="text" id="qdCustomHeader" class="mono" value="${esc(c.header || "Authorization")}" placeholder="Authorization" />
+            </div>
+            <div>
+              <div class="qd-field-label">值前缀</div>
+              <input type="text" id="qdCustomPrefix" class="mono" value="${esc(c.prefix != null ? c.prefix : "Bearer ")}" placeholder="Bearer " />
+            </div>
+          </div>
         </div>
-        <div style="flex:0 0 104px">
-          <div class="dlg-label" style="margin-top:0"><span>币种</span></div>
-          <select class="quota-select" id="qdCustomCurrency">
-            <option value="USD"${(c.currency || "USD") === "USD" ? " selected" : ""}>USD ($)</option>
-            <option value="CNY"${c.currency === "CNY" ? " selected" : ""}>CNY (¥)</option>
-            <option value=""${c.currency === "" ? " selected" : ""}>纯数值</option>
-          </select>
-        </div>
-      </div>
-      <div class="dlg-row" style="margin-top:8px">
-        <div>
-          <div class="dlg-label" style="margin-top:0"><span>鉴权请求头</span></div>
-          <input type="text" id="qdCustomHeader" class="mono" value="${esc(c.header || "Authorization")}" placeholder="Authorization" />
-        </div>
-        <div>
-          <div class="dlg-label" style="margin-top:0"><span>值前缀</span></div>
-          <input type="text" id="qdCustomPrefix" class="mono" value="${esc(c.prefix != null ? c.prefix : "Bearer ")}" placeholder="Bearer " />
-        </div>
-      </div>
+      </details>
     `,
-    footer: [
-      { label: "清除设置", cls: "danger", onClick(d) {
-        if (!IS_EMBEDDED) { d.close(); return; }
-        bridgeInvokeJson("saveProviderQuotaConfig", [JSON.stringify({ providerId: pid, budget: null, customEndpoint: null })], res => {
-          if (res?.ok) {
-            if (res.providerQuotas) S.providerQuotas = res.providerQuotas;
-            d.close();
-            syncProviderQuotaRow(pid);
-            triggerQuotaRefreshOne(pid, true);
-            showToast("已清除自定义额度设置", "ok");
-          } else {
-            d.err(res?.error || "清除失败");
-          }
-        });
-      }},
-      { stretch: true },
-      { label: "取消", cls: "ghost", close: true },
-      { label: "保存并刷新", cls: "primary", onClick(d) {
-        const limitRaw = (document.getElementById("qdBudgetLimit")?.value || "").trim();
-        const customUrl = (document.getElementById("qdCustomUrl")?.value || "").trim();
-        const payload = { providerId: pid };
-        if (limitRaw) {
-          const num = Number(limitRaw);
-          if (!Number.isFinite(num) || num <= 0) {
-            d.err("本地预算必须是大于 0 的数字");
-            return;
-          }
-          payload.budget = {
-            limit: num,
-            unit: document.getElementById("qdBudgetUnit")?.value || "tokens",
-            period: document.getElementById("qdBudgetPeriod")?.value || "month",
-          };
-        } else {
-          payload.budget = null;
-        }
-        if (customUrl) {
-          payload.customEndpoint = {
-            url: customUrl,
-            jsonPath: (document.getElementById("qdCustomPath")?.value || "").trim() || "data.balance",
-            currency: document.getElementById("qdCustomCurrency")?.value ?? "USD",
-            header: (document.getElementById("qdCustomHeader")?.value || "").trim() || "Authorization",
-            prefix: document.getElementById("qdCustomPrefix")?.value ?? "Bearer ",
-          };
-        } else {
-          payload.customEndpoint = null;
-        }
-        if (!IS_EMBEDDED) { d.close(); return; }
-        bridgeInvokeJson("saveProviderQuotaConfig", [JSON.stringify(payload)], res => {
-          if (res?.ok) {
-            if (res.providerQuotas) S.providerQuotas = res.providerQuotas;
-            d.close();
-            syncProviderQuotaRow(pid);
-            triggerQuotaRefreshOne(pid, true);
-            showToast("额度设置已保存", "ok");
-          } else {
-            d.err(res?.error || "保存失败");
-          }
-        });
-      }},
-    ],
+    footer: footerBtns,
   });
 }
 
@@ -3907,7 +5040,7 @@ function showCategory(i, keepScroll = false) {
   const page = document.querySelector(`.page[data-cat="${CATEGORIES[i].id}"]`);
   if (page && !keepScroll) page.scrollTop = 0;
   closeComboPopup();
-  if (CATEGORIES[i].id === "account") maybeAutoRefreshQuotas();
+  if (CATEGORIES[i].id === "account" && S.quotaEnabled) maybeAutoRefreshQuotas();
 }
 
 function pulseFirstSearchMatch(catIdx) {
@@ -3979,6 +5112,11 @@ function selectComboOption(btnEl, reg, val) {
     const prev = S.defaultReasoningLevel;
     S.defaultReasoningLevel = val;
     markSaved("prefs", () => { S.defaultReasoningLevel = prev; renderCategory("models"); });
+  }
+  if (btnEl.id === "uiFontSizeCombo") {
+    const prev = S.uiFontSize;
+    S.uiFontSize = Number(val);
+    markSaved("prefs", () => { S.uiFontSize = prev; renderCategory("appearance"); });
   }
   if (btnEl.id === "fontCombo") {
     const prev = S.font;
@@ -4163,21 +5301,26 @@ document.addEventListener("click", e => {
       const idx = +id.slice(7);
       const p = S.providers[idx];
       if (!p) return;
+      const pid = quotaProviderId(p, idx);
       const nextEnabled = !(p.enabled !== false);
       p.enabled = nextEnabled;
       renderCategory("models");
+      renderCategory("account");
       if (IS_EMBEDDED) {
         bridgeInvokeJson("toggleProvider", [idx, nextEnabled], res => {
           if (res && res.ok) {
             if (Array.isArray(res.providers)) S.providers = res.providers;
+            syncProviderQuotasAfterMutation([pid], res.providerQuotas);
             renderCategory("models");
           } else {
             p.enabled = !nextEnabled;
             renderCategory("models");
+            renderCategory("account");
             showToast(res?.error || "切换提供商状态失败", "fail");
           }
         });
       } else {
+        syncProviderQuotasAfterMutation([pid], null);
         markSaved("providers");
       }
       showToast(nextEnabled ? `已启用提供商：${p.name}` : `已停用提供商：${p.name}`, "ok");
@@ -4453,11 +5596,13 @@ function handleAction(b) {
       showToast("Magpie 提供商由 ~/.codepulse/magpie.yaml 托管，请在 Magpie 中断开。", "warn");
       return;
     }
+    const removedPid = quotaProviderId(p, idx);
     openConfirm("删除模型提供商", `将删除「${p.name}」的连接配置与模型清单。`, "删除", () => {
       if (IS_EMBEDDED) {
         bridgeInvokeJson("deleteProvider", [idx], res => {
           if (res && res.ok) {
             if (Array.isArray(res.providers)) S.providers = res.providers;
+            syncProviderQuotasAfterMutation([removedPid], res.providerQuotas, { removed: true });
             renderCategory("models");
             showToast(`已删除提供商：${p.name}`, "ok");
           } else {
@@ -4467,6 +5612,7 @@ function handleAction(b) {
         return;
       }
       S.providers.splice(S.providers.indexOf(p), 1);
+      syncProviderQuotasAfterMutation([removedPid], null, { removed: true });
       renderCategory("models"); markSaved("providers"); showToast(`已删除提供商：${p.name}`, "ok");
     });
     return;
@@ -5202,15 +6348,54 @@ function handleAction(b) {
   }
   if (act === "openConfigPath") { openLocalPath(S.configPath); return; }
   if (act === "copyConfigPath") { copyText(S.configPath); showToast(`已复制路径：${S.configPath}`, "ok"); return; }
-  if (act === "quotaRefreshAll") { triggerQuotaRefreshAll(true); return; }
-  if (act === "quotaRefreshOne") { triggerQuotaRefreshOne(b.dataset.pid, true); return; }
-  if (act === "quotaConfig") { openProviderQuotaDialog(b.dataset.pid); return; }
+  if (act === "quotaFilter") {
+    if (!S.quotaEnabled) return;
+    const next = b.dataset.qfilter || "all";
+    quotaActiveFilter = (next !== "all" && quotaActiveFilter === next) ? "all" : next;
+    const list = Array.isArray(S.providers) ? S.providers : [];
+    const sumEl = document.getElementById("quotaSummary");
+    if (sumEl) sumEl.innerHTML = buildQuotaSummaryHtml(list);
+    applyQuotaFilterVisibility();
+    return;
+  }
+  if (act === "quotaRefreshAll") { if (!S.quotaEnabled) return; triggerQuotaRefreshAll(true); return; }
+  if (act === "quotaRefreshOne") {
+    if (!S.quotaEnabled) return;
+    triggerQuotaRefreshOne(b.dataset.pid, true);
+    return;
+  }
+  if (act === "quotaLogin") {
+    if (!S.quotaEnabled) return;
+    const pid = b.dataset.pid || "";
+    if (!pid || !IS_EMBEDDED) return;
+    if (b.closest("#dlgLayer")) closeModal();
+    bridgeInvokeJson("openQuotaLogin", [pid], res => {
+      if (!res?.ok) showToast(res?.error || "打开登录窗口失败", "fail");
+    });
+    return;
+  }
+  if (act === "quotaRowOpen") {
+    if (!S.quotaEnabled) return;
+    const pid = b.dataset.pid || "";
+    if (!pid) return;
+    const q = (S.providerQuotas && S.providerQuotas[pid]) || null;
+    if (q && q.status === "error" && q.headline === "登录已过期" && IS_EMBEDDED) {
+      bridgeInvokeJson("openQuotaLogin", [pid], res => {
+        if (!res?.ok) showToast(res?.error || "打开登录窗口失败", "fail");
+      });
+      return;
+    }
+    openProviderQuotaDialog(pid);
+    return;
+  }
+  if (act === "quotaConfig") { if (!S.quotaEnabled) return; openProviderQuotaDialog(b.dataset.pid); return; }
   if (act === "quotaGotoModels") {
     const idx = CATEGORIES.findIndex(c => c.id === "models");
     if (idx >= 0) showCategory(idx);
     return;
   }
   if (act === "quotaConsole") {
+    if (!S.quotaEnabled) return;
     const url = b.dataset.url || "";
     if (!url || !IS_EMBEDDED) return;
     bridgeInvokeJson("openQuotaConsole", [url], res => {
@@ -5360,7 +6545,7 @@ function handleAction(b) {
 
           const scalarKeys = [
             "capabilityMode", "queue", "sendKey", "notify", "nosleep", "replyReview", "autoCheckpoints",
-            "theme", "font", "fontSize", "codeSize", "codeWordWrap", "glassOpacity",
+            "theme", "font", "fontSize", "uiFontSize", "codeSize", "codeWordWrap", "glassOpacity",
             "startupAnimation", "streamAnimation", "autoScroll", "smoothScroll", "scrollbarWidth",
             "usage", "thinking", "expand", "customInstructions", "autoMemory",
             "defaultReasoningLevel", "autoCompact", "perm", "confirmFull", "sandbox",
@@ -5482,7 +6667,7 @@ function handleAction(b) {
         capabilityMode: "balanced",
         queue: "immediate", sendKey: "enter", notify: true, nosleep: false,
         replyReview: false, autoCheckpoints: true,
-        theme: "dark", font: "Resource Han Rounded CN", fontSize: 15, codeSize: 13,
+        theme: "dark", font: "Resource Han Rounded CN", fontSize: 16, uiFontSize: 14, codeSize: 14,
         codeWordWrap: true, glassOpacity: 24,
         startupAnimation: true, streamAnimation: true,
         autoScroll: true, smoothScroll: true, scrollbarWidth: 8,
@@ -6521,12 +7706,17 @@ function providerDialog(existing) {
         reasoningEffortsModified: JSON.stringify([...m.reasoningEfforts].sort()) !== JSON.stringify([...m.baseReasoningEfforts].sort()),
       })),
     };
+    const prevPid = isEdit ? quotaProviderId(p, editIdx) : "";
     if (IS_EMBEDDED) {
       $("#peSaveBtn").disabled = true;
       bridgeInvokeJson("saveProviderFull", [JSON.stringify(payload)], res => {
         if ($("#peSaveBtn")) $("#peSaveBtn").disabled = false;
         if (res && res.ok) {
           if (Array.isArray(res.providers)) S.providers = res.providers;
+          const nextPid = (isEdit && S.providers[editIdx])
+            ? quotaProviderId(S.providers[editIdx], editIdx)
+            : (payload.providerId || "");
+          syncProviderQuotasAfterMutation([prevPid, nextPid], res.providerQuotas);
           closeModal();
           renderCategory("models");
           showToast(isEdit ? "已更新模型提供商" : "已添加模型提供商", "ok");
@@ -6554,6 +7744,7 @@ function providerDialog(existing) {
     };
     if (isEdit) S.providers[editIdx] = entry;
     else S.providers.push(entry);
+    syncProviderQuotasAfterMutation([prevPid, entry.id], null);
     closeModal();
     renderCategory("models");
     markSaved("providers");
@@ -7212,15 +8403,17 @@ function applyThemeWithReveal(nextTheme, origin, afterApply, opts = {}) {
 }
 function applyFont() {
   const map = {
-    "Resource Han Rounded CN": null,
+    "Resource Han Rounded CN": "'Rounded Optical', 'Inter'",
     "Noto Sans SC": "'Noto Optical', 'Noto Sans SC'",
     "Microsoft YaHei UI": "'YaHei Optical', 'Microsoft YaHei UI'",
     "PingFang SC": "'PingFang SC'",
+    "PingFang SC Medium": "'PingFang SC Medium', 'PingFang SC'",
     "Segoe UI": "'Segoe UI', 'YaHei Optical'",
   };
-  const f = map[S.font];
-  if (f) document.documentElement.style.setProperty("--font-ui", `${f}, 'Inter', 'YaHei Optical', sans-serif`);
-  else document.documentElement.style.removeProperty("--font-ui");
+  const rounded = S.font === "Resource Han Rounded CN";
+  const f = rounded ? map[S.font] : `'Inter', ${map[S.font] || "'Rounded Optical'"}`;
+  document.documentElement.style.setProperty("--preview-font", `${f}, 'Rounded Optical', 'YaHei Optical', sans-serif`);
+  document.documentElement.style.setProperty("--preview-weight", rounded ? "500" : "400");
 }
 function applyTypographyVars() {
   document.documentElement.style.setProperty("--preview-font-size", `${S.fontSize}px`);

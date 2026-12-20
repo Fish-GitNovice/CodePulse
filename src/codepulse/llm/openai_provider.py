@@ -75,6 +75,7 @@ class OpenAIProvider:
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
+        self._connection_id = str(getattr(cfg, "connection_id", "") or cfg.name or "")
         self._max_output_tokens = output_budget(cfg)
         self._explicit_output_budget = cfg.max_output_tokens is not None
         # 选了档位（或参数里有 effort）就是在推理，跟“显式打开思考”同等对待：
@@ -175,8 +176,8 @@ class OpenAIProvider:
             # create(stream=True) 返回 AsyncStream，逐个吐"带语义类型名"的事件
             stream = await client.responses.create(**kwargs)
             async with stream:
-                from ..provider_quota import record_stream_response_headers
-                record_stream_response_headers(stream, self._name)
+                from ..quota_feature import record_stream_headers_if_enabled
+                record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
                 async for event in stream:
                     etype = event.type
                     if etype == "response.output_text.delta":

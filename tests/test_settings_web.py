@@ -255,6 +255,36 @@ def test_web_settings_dom_interaction_updates_real_preferences(window):
     QApplication.processEvents()
 
 
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_appearance_font_preview_and_ui_size_combo(window):
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    try:
+        view = dialog.web_view
+        assert _wait_web_ready(view) == (True, True)
+        assert window._settings_builder.show_named_category("appearance")
+        loop = QEventLoop()
+        QTimer.singleShot(160, loop.quit)
+        loop.exec()
+        result = _run_js(view, """(() => {
+            const preview = getComputedStyle(document.querySelector('.typo-prose'));
+            const code = getComputedStyle(document.querySelector('.typo-code-box'));
+            document.querySelector('#uiFontSizeCombo').click();
+            document.querySelector('.combo-popup .opt[data-v="13"]').click();
+            return JSON.stringify([parseFloat(preview.lineHeight) / parseFloat(preview.fontSize),
+                                   code.fontFamily, S.uiFontSize]);
+        })()""")
+        line_height, mono, ui = json.loads(result)
+        assert line_height == pytest.approx(1.45, abs=.01)
+        assert 'Google Sans Code' in mono
+        assert ui == 13
+        QTimer.singleShot(450, loop.quit)
+        loop.exec()
+        assert window.preferences.ui_font_size == 13
+    finally:
+        dialog.reject()
+
+
 def test_native_provider_editor_dialog_adds_and_edits_providers(window):
     window._open_settings_now()
     QApplication.processEvents()
@@ -1684,6 +1714,13 @@ def test_mcp_switch_toggle_updates_in_place_without_replacing_dom(window):
 
 def test_account_page_renders_provider_quota_panel_and_updates_in_place(window):
     """「账号与资料」页在「账号状态」下方展示提供商额度面板，异步返回时就地更新对应行。"""
+    from dataclasses import replace
+
+    window._apply_settings(
+        replace(window.preferences, provider_quota_enabled=True),
+        changed_fields={"provider_quota_enabled"},
+        announce=False,
+    )
     window._open_settings_now()
     QApplication.processEvents()
     dialog = window._settings_dialog
@@ -1736,14 +1773,18 @@ def test_account_page_renders_provider_quota_panel_and_updates_in_place(window):
       return JSON.stringify({{
         sameNode: row === window.__cpQuotaRow,
         headline: row?.querySelector('[data-quota-headline]')?.textContent || '',
-        detail: row?.querySelector('[data-quota-detail]')?.textContent || '',
-        consoleVisible: row?.querySelector('[data-act="quotaConsole"]')?.style.display !== 'none',
+        detailTitle: row?.title || '',
+        visibleDetail: row?.querySelector('[data-quota-detail]')?.innerText || '',
+        scope: row?.querySelector('[data-quota-tag]')?.innerText || '',
+        consoleVisible: !(row?.querySelector('[data-act="quotaConsole"]')?.classList.contains('is-placeholder')),
       }});
     }})()"""))
     assert after["sameNode"] is True
     assert after["headline"] == "¥88.50"
-    assert "充值 ¥88.50" in after["detail"]
-    assert "估算" in after["detail"]
+    assert "充值 ¥88.50" in after["detailTitle"]
+    assert "服务商接口" in after["visibleDetail"] and "估算" in after["visibleDetail"]
+    assert after["scope"] == "账户余额"
+    assert "估算" in after["detailTitle"]
     assert after["consoleVisible"] is True
 
     # 打开额度设置弹窗，确认本地预算与自定义接口输入项存在
@@ -1753,5 +1794,14 @@ def test_account_page_renders_provider_quota_panel_and_updates_in_place(window):
       return ok;
     }})()""")
     assert dlg_ok is True
+    # Keep the open settings form in sync without overwriting unsaved edits.
+    _run_js(view, "document.querySelector('#qdBudgetLimit').value = '4321';")
+    bridge.providerQuotaDone.emit("q_test", json.dumps({**payload, "headline": "¥77.25"}, ensure_ascii=False))
+    assert _wait_until(lambda: _run_js(view, """(() => {
+      const strip = document.querySelector('.qd-status-strip');
+      return strip?.querySelector('.qd-status-val')?.textContent === '¥77.25'
+        && document.querySelector('#qdBudgetLimit')?.value === '4321'
+        && !strip.querySelector('[data-act="quotaRefreshOne"]').disabled;
+    })()"""))
 
     dialog.reject()

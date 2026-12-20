@@ -69,6 +69,7 @@ class OpenAICompatProvider:
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
+        self._connection_id = str(getattr(cfg, "connection_id", "") or cfg.name or "")
         self._max_output_tokens = output_budget(cfg)
         self._explicit_output_budget = cfg.max_output_tokens is not None
         # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
@@ -182,8 +183,8 @@ class OpenAICompatProvider:
                 record_transport(req, kwargs, 'openai-compat')
                 stream = await client.chat.completions.create(**kwargs)
             async with stream:
-                from ..provider_quota import record_stream_response_headers
-                record_stream_response_headers(stream, self._name)
+                from ..quota_feature import record_stream_headers_if_enabled
+                record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
                 async for chunk in stream:
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
@@ -251,18 +252,22 @@ class OpenAICompatProvider:
                         if delta.function:
                             if delta.function.name:
                                 state["name"] += delta.function.name
-                            if delta.function.arguments:
-                                state["args"].append(delta.function.arguments)
-                            if state["name"] and not state["started"] and state["args"]:
-                                # Emit as soon as name and first argument fragment exist, even if
-                                # a relay defers or omits delta.id; reuse the same emitted_id through completion.
-                                emitted_id = state["id"] or f"call_{call_namespace}_{call_index}"
-                                state["emitted_id"] = emitted_id
+                            fragment = delta.function.arguments or ""
+                            if not state["started"] and state["name"] and state["id"] and state["args"]:
+                                # Open the call once the upstream id is known and something is
+                                # already buffered, flushing it first: every event then carries
+                                # the id the model actually assigned. A relay that defers
+                                # delta.id is buffered until it arrives; one that omits it
+                                # entirely is emitted at completion with a response-scoped
+                                # synthetic id.
+                                state["emitted_id"] = state["id"]
                                 state["started"] = True
-                                yield ToolCallStart(emitted_id, state["name"])
-                                yield ToolCallDelta("".join(state["args"]), emitted_id)
-                            elif state["started"] and delta.function.arguments:
-                                yield ToolCallDelta(delta.function.arguments, state["emitted_id"] or state["id"])
+                                yield ToolCallStart(state["id"], state["name"])
+                                yield ToolCallDelta("".join(state["args"]), state["id"])
+                            if fragment:
+                                state["args"].append(fragment)
+                                if state["started"]:
+                                    yield ToolCallDelta(fragment, state["emitted_id"])
             if stop_reason is None:
                 raise UpstreamError("Chat Completions 异常断流，未收到 finish_reason")
             if stop_reason == "length":

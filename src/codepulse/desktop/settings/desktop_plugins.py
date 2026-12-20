@@ -42,12 +42,10 @@ from codepulse.plugins.installer import (
     install_from_bytes,
 )
 from codepulse.plugins.marketplace import (
-    BUILTIN_MARKETPLACE_ENTRIES,
     MarketplaceEntry,
     configured_registry_urls,
     fetch_all_registries,
     fetch_marketplace_index,
-    install_marketplace_entry,
 )
 from codepulse.plugins.store import PluginStore
 
@@ -279,10 +277,7 @@ class PluginsPage(QWidget):
             self.refresh_remote_registries(async_mode=True)
 
     def _all_market_entries(self) -> tuple[MarketplaceEntry, ...]:
-        seen: dict[str, MarketplaceEntry] = {entry.id: entry for entry in BUILTIN_MARKETPLACE_ENTRIES}
-        for entry in self._remote_market_entries:
-            seen[entry.id] = entry
-        return tuple(seen.values())
+        return tuple(self._remote_market_entries)
 
     def _reload_catalog(self, *, affected_mcp_names: tuple[str, ...] = ()):
         reload_manifest_plugins()
@@ -421,20 +416,6 @@ class PluginsPage(QWidget):
         async_mode: bool = True,
     ) -> bool:
         self.error.hide()
-        if entry.builtin_bundle:
-            existing = self.store.get(entry.id)
-            preserve_enabled = existing.enabled if existing is not None else True
-            try:
-                installed = install_marketplace_entry(entry, self.store, enable=preserve_enabled)
-            except (PluginInstallError, OSError, ValueError) as exc:
-                self.error.setText(f"安装「{entry.name}」失败：{exc}")
-                self.error.show()
-                return False
-            self._reload_catalog(affected_mcp_names=installed.inspection.mcp_names)
-            verb = "已更新" if existing is not None else "已安装并启用"
-            if hasattr(self.host, "_set_status"):
-                self.host._set_status(f"{verb}插件「{installed.manifest.name}」v{installed.manifest.version}")
-            return True
 
         def _fetch():
             data = download_bytes(entry.download_url)

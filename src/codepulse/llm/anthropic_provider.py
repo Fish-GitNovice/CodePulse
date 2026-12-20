@@ -162,6 +162,7 @@ class AnthropicProvider:
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
+        self._connection_id = str(getattr(cfg, "connection_id", "") or cfg.name or "")
         self._thinking = reasoning_active(cfg) and not cfg.model.lower().split('/')[-1].startswith('deepseek')
         self._max_output_tokens = output_budget(cfg)
         self._explicit_output_budget = cfg.max_output_tokens is not None
@@ -275,8 +276,8 @@ class AnthropicProvider:
         try:
             # async with：流结束 / 异常 / 取消时连接都由 SDK 自动释放
             async with client.messages.stream(**kwargs) as stream:
-                from ..provider_quota import record_stream_response_headers
-                record_stream_response_headers(stream, self._name)
+                from ..quota_feature import record_stream_headers_if_enabled
+                record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
                 async for event in stream:
                     etype = event.type
                     if etype == "message_start":

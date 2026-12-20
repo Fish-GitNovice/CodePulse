@@ -134,6 +134,9 @@ def ensure_discovered() -> None:
                     _entry_plugins.setdefault(plugin.key, plugin)
             except ImportError:
                 pass
+        from codepulse.desktop.plugins.builtin_quota import ProviderQuotaPlugin
+
+        _entry_plugins.setdefault(ProviderQuotaPlugin.key, ProviderQuotaPlugin())
     from codepulse.plugins.store import default_plugins_dir
 
     if not _manifest_loaded or (_manifest_discovery_enabled and _manifest_root != default_plugins_dir()):

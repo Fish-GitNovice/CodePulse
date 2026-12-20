@@ -6,6 +6,7 @@ import base64
 from copy import deepcopy
 from dataclasses import replace
 from functools import lru_cache
+import hashlib
 import ipaddress
 import json
 import logging
@@ -14,7 +15,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -51,6 +54,7 @@ from codepulse.config import (
     config_version,
     magpie_overlay_path,
     project_config_path,
+    provider_write_guard,
     remove_mcp_server,
     save_providers,
     set_mcp_disabled_tools,
@@ -113,12 +117,7 @@ from codepulse.preferences import (
     APPEARANCE_BOUNDS,
     TERMINAL_SCROLLBACK_CHOICES,
     Preferences,
-)
-from codepulse.provider_quota import (
-    build_cached_quota_overview,
-    query_provider_quota,
-    save_provider_budget,
-    save_provider_custom_endpoint,
+    appearance_value,
 )
 from codepulse.provider_catalog import (
     PROVIDERS,
@@ -140,6 +139,7 @@ from codepulse.reasoning import (
 )
 
 _LOG = logging.getLogger(__name__)
+_QUOTA_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="settings-provider-quota")
 
 SETTINGS_HTML_PATH = Path(__file__).resolve().with_name("settings_panel.html")
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
@@ -543,6 +543,21 @@ def _build_provider_catalog_payload() -> dict[str, Any]:
     }
 
 
+def _quota_configs(window: Any, groups: list[dict[str, Any]]) -> dict[str, list[Any]]:
+    """Use the selected model for its account, otherwise the first configured model."""
+    providers = getattr(window, "providers", ())
+    index = getattr(window, "provider_index", -1)
+    current = providers[index] if providers and isinstance(index, int) and 0 <= index < len(providers) else None
+    result = {}
+    for group in groups:
+        entries = list(group.get("items") or ())
+        if entries:
+            if current is not None:
+                entries.sort(key=lambda item: item != current)
+            result[str(group["id"])] = entries
+    return result
+
+
 class SettingsWebBridge(QObject):
     """Qt WebChannel bridge exposing real CodePulse settings operations to JS."""
 
@@ -570,6 +585,7 @@ class SettingsWebBridge(QObject):
         self._window = builder.app_window
         self._preferences: Preferences = replace(self._window.preferences)
         self._provider_groups: list[dict[str, Any]] = []
+        self._provider_versions: dict[Path, str | None] = {}
         self._provider_latencies: dict[str, int] = {}
         self._state_lock = threading.Lock()
         self._alive = True
@@ -639,6 +655,7 @@ class SettingsWebBridge(QObject):
         """Reset per-open transient state on a cached page before showing it again."""
         self._preferences = replace(self._window.preferences)
         self._provider_groups = []
+        self._provider_versions.clear()
         with self._state_lock:
             self._provider_latencies = {}
         self._pending_category = None
@@ -806,13 +823,26 @@ class SettingsWebBridge(QObject):
             os.environ.pop("NO_PROXY", None)
             os.environ.pop("no_proxy", None)
 
+    def _project_provider_file(self) -> Path:
+        """Return the active project-layer config file, honoring borrowed workspace overrides."""
+        from codepulse import model_scope
+
+        w = self._window
+        override = getattr(getattr(w, "_model_runtime", None), "source_override", None)
+        if override is not None:
+            override_path = Path(override)
+            user_file = user_config_path(getattr(w, "user_config_path", None))
+            if not model_scope.same_path(override_path, user_file):
+                return override_path
+        return project_config_path(w.project)
+
     def _provider_file_for_origin(self, origin: str | None) -> Path:
         w = self._window
         norm = str(origin or "").strip().lower()
         if norm == "magpie":
             return magpie_overlay_path()
         if norm == "project":
-            return project_config_path(w.project)
+            return self._project_provider_file()
         return user_config_path(getattr(w, "user_config_path", None))
 
     def _raw_provider_credentials(self, origin: str | None = None) -> dict[str, str]:
@@ -823,7 +853,7 @@ class SettingsWebBridge(QObject):
             if origin
             else [
                 user_config_path(getattr(self._window, "user_config_path", None)),
-                project_config_path(self._window.project),
+                self._project_provider_file(),
             ]
         )
         for path in paths:
@@ -840,8 +870,26 @@ class SettingsWebBridge(QObject):
                 pass
         return creds
 
+    @staticmethod
+    def _provider_version(path: Path) -> str:
+        # MCP and media settings share this YAML file and save independently.
+        # Compare the raw provider section, including entries hidden by overrides.
+        rows = read_mapping(path).get("providers") or []
+        raw = json.dumps(rows, default=str, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
     def _build_provider_groups(self) -> list[dict[str, Any]]:
         """Group flat ProviderConfig items into provider rows matching the HTML UI."""
+        # Rebuilding rows for quota or latency changes must not silently rebase
+        # an open editor onto a different on-disk catalogue.
+        if not self._provider_versions:
+            for origin in ("user", "project"):
+                path = self._provider_file_for_origin(origin)
+                try:
+                    self._provider_versions[path] = self._provider_version(path)
+                except (ConfigError, OSError, TypeError, ValueError):
+                    # An unreadable existing file cannot safely be overwritten.
+                    self._provider_versions[path] = None
         raw_creds_by_origin = {
             "user": self._raw_provider_credentials("user"),
             "project": self._raw_provider_credentials("project"),
@@ -1284,6 +1332,7 @@ class SettingsWebBridge(QObject):
             "font": prefs.chat_font_family,
             "fontChoices": self._font_choices(),
             "fontSize": max(font_lo, min(font_hi, int(prefs.chat_font_size))),
+            "uiFontSize": prefs.ui_font_size,
             "codeSize": max(code_lo, min(code_hi, int(prefs.code_font_size))),
             "codeWordWrap": bool(prefs.code_word_wrap),
             "glassOpacity": max(glass_lo, min(glass_hi, int(prefs.glass_opacity))),
@@ -1303,7 +1352,11 @@ class SettingsWebBridge(QObject):
             "memoryNotes": self._build_memory_notes(),
             "shortcuts": self._load_shortcuts(),
             "providers": provider_rows,
-            "providerQuotas": self._build_provider_quotas_state(provider_rows),
+            "quotaEnabled": bool(prefs.provider_quota_enabled),
+            "providerQuotas": self._build_provider_quotas_state(
+                provider_rows,
+                enabled_override=bool(prefs.provider_quota_enabled),
+            ),
             "providerOriginFilter": "all",
             "providerCatalog": _build_provider_catalog_payload(),
             "defaultReasoningLevel": prefs.default_reasoning_level if prefs.default_reasoning_level in REASONING_LEVELS else "",
@@ -1391,6 +1444,7 @@ class SettingsWebBridge(QObject):
             theme=preferences.theme,
             chat_font_family=preferences.chat_font_family,
             chat_font_size=preferences.chat_font_size,
+            ui_font_size=preferences.ui_font_size,
             code_font_size=preferences.code_font_size,
             glass_opacity=preferences.glass_opacity,
             scrollbar_width=preferences.scrollbar_width,
@@ -1407,6 +1461,7 @@ class SettingsWebBridge(QObject):
             "font": preferences.chat_font_family,
             "fontChoices": self._font_choices(),
             "fontSize": max(font_lo, min(font_hi, int(preferences.chat_font_size))),
+            "uiFontSize": preferences.ui_font_size,
             "codeSize": max(code_lo, min(code_hi, int(preferences.code_font_size))),
             "glassOpacity": max(glass_lo, min(glass_hi, int(preferences.glass_opacity))),
             "scrollbarWidth": max(sb_lo, min(sb_hi, int(preferences.scrollbar_width))),
@@ -1426,11 +1481,38 @@ class SettingsWebBridge(QObject):
         provider_rows = self._build_provider_groups()
         patch = {
             "providers": provider_rows,
+            "quotaEnabled": self._quota_enabled(),
             "providerQuotas": self._build_provider_quotas_state(provider_rows),
             "comfyui": self._build_comfyui_state(),
             "mcp": self._build_mcp_state(),
         }
         self._emit_or_queue_external_patch(patch)
+
+    def push_external_quota_state(self) -> None:
+        """Push provider-quota plugin enablement and overview into an open settings window."""
+        if not self._alive:
+            return
+        provider_rows = self._build_provider_groups()
+        self._emit_or_queue_external_patch({
+            "quotaEnabled": self._quota_enabled(),
+            "providerQuotas": self._build_provider_quotas_state(provider_rows),
+        })
+
+    def on_provider_quota_toggled(self, enabled: bool) -> None:
+        """Sync bridge snapshot, close login dialogs when disabled, and hot-update HTML."""
+        flag = bool(enabled)
+        self._preferences = replace(self._preferences, provider_quota_enabled=flag)
+        if not flag:
+            open_dialogs = getattr(self, "_open_quota_dialogs", None)
+            if isinstance(open_dialogs, dict):
+                for dlg in list(open_dialogs.values()):
+                    if dlg is not None and isValid(dlg):
+                        try:
+                            dlg.close()
+                        except Exception:
+                            pass
+                open_dialogs.clear()
+        self.push_external_quota_state()
 
     def _sync_webview_background(self, theme_name: str) -> None:
         if self._web_view is None or not isValid(self._web_view):
@@ -1531,6 +1613,10 @@ class SettingsWebBridge(QObject):
         except (TypeError, ValueError):
             font_size = cur.chat_font_size
         try:
+            ui_size = appearance_value("ui_font_size", int(data.get("uiFontSize", cur.ui_font_size)))
+        except (TypeError, ValueError, OverflowError):
+            ui_size = cur.ui_font_size
+        try:
             code_size = max(code_lo, min(code_hi, int(data.get("codeSize", cur.code_font_size))))
         except (TypeError, ValueError):
             code_size = cur.code_font_size
@@ -1589,6 +1675,7 @@ class SettingsWebBridge(QObject):
             theme=new_theme,
             chat_font_family=new_font,
             chat_font_size=font_size,
+            ui_font_size=ui_size,
             code_font_size=code_size,
             code_word_wrap=bool(data.get("codeWordWrap", cur.code_word_wrap)),
             glass_opacity=glass_opacity,
@@ -1791,16 +1878,45 @@ class SettingsWebBridge(QObject):
             return [(p, p.name or str(p))]
         return []
 
-    def _build_provider_quotas_state(self, provider_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _quota_enabled(self) -> bool:
+        prefs = getattr(self._window, "preferences", None)
+        return bool(getattr(prefs, "provider_quota_enabled", False))
+
+    def _invalidate_quota_if_loaded(
+        self,
+        provider_id: str | None = None,
+        *,
+        extra_rate_limit_keys: tuple[str, ...] | list[str] = (),
+    ) -> None:
+        """Invalidate in-memory quota cache only when the plugin is on or module already loaded."""
+        if not self._quota_enabled() and "codepulse.provider_quota" not in sys.modules:
+            return
+        from codepulse.provider_quota import invalidate_quota_cache
+
+        invalidate_quota_cache(provider_id, extra_rate_limit_keys=extra_rate_limit_keys)
+
+    def _build_provider_quotas_state(
+        self,
+        provider_rows: list[dict[str, Any]],
+        *,
+        enabled_override: bool | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        enabled = self._quota_enabled() if enabled_override is None else bool(enabled_override)
+        if not enabled:
+            return {}
         try:
-            cfgs = {
-                str(grp["id"]): list(grp["items"])
+            from codepulse.provider_quota import build_cached_quota_overview
+
+            cfgs = _quota_configs(self._window, self._provider_groups)
+            api_keys = {
+                str(grp["id"]): self._resolve_quota_api_key(grp, cfgs[str(grp["id"])][0])
                 for grp in self._provider_groups
                 if grp.get("items")
             }
             return build_cached_quota_overview(
                 provider_rows,
                 provider_cfgs=cfgs,
+                api_keys=api_keys,
                 project=self._usage_projects_for_quota(),
             )
         except Exception:
@@ -1816,13 +1932,50 @@ class SettingsWebBridge(QObject):
                 return grp
         return None
 
-    def _spawn_quota_query(self, grp: dict[str, Any], *, force: bool, req_id: str) -> None:
+    @staticmethod
+    def _resolve_quota_api_key(grp: dict[str, Any], first: Any) -> str:
+        """Return an expanded runtime API key for quota queries (never literal ``${ENV_VAR}``)."""
+        expanded = str(getattr(first, "api_key", "") or "").strip()
+        if expanded and not expanded.startswith("${"):
+            return expanded
+        raw_key = str(grp.get("raw_key") or expanded or "").strip()
+        if not raw_key:
+            return ""
+        if raw_key.startswith("${"):
+            try:
+                return str(_expand_api_key(raw_key, 0) or "").strip()
+            except ConfigError:
+                return ""
+        return raw_key
+
+    def _spawn_quota_query(self, grp: dict[str, Any], *, force: bool, req_id: str,
+                           refresh_started: float | None = None) -> None:
+        if not self._quota_enabled():
+            return
+        group_id = str(grp.get("id") or "")
         items = grp.get("items") or []
         if not items:
+            payload = {
+                "providerId": group_id,
+                "status": "error",
+                "source": "none",
+                "headline": "配置为空",
+                "detail": "该提供商未配置模型",
+                "error": "该提供商未配置模型",
+                "checkedAt": time.time(),
+                "cached": False,
+            }
+            self._emit_if_alive(
+                self.providerQuotaDone,
+                req_id,
+                json.dumps(payload, ensure_ascii=False),
+            )
             return
-        first = items[0]
-        group_id = str(grp["id"])
-        raw_key = str(grp.get("raw_key") or getattr(first, "api_key", "") or "")
+        from codepulse.provider_quota import begin_quota_query, is_current_quota_query, query_provider_quota
+
+        groups = _quota_configs(getattr(self, "_window", None), getattr(self, "_provider_groups", [grp]))
+        first = groups.get(group_id, items)[0]
+        api_key = self._resolve_quota_api_key(grp, first)
         disabled_ids = self._load_disabled_providers()
         enabled = group_id not in disabled_ids
         provider_key = str(getattr(first, "provider", "") or "")
@@ -1830,25 +1983,31 @@ class SettingsWebBridge(QObject):
         base_url = str(getattr(first, "base_url", "") or "")
         model = str(getattr(first, "model", "") or "")
         projects = self._usage_projects_for_quota()
+        ticket = begin_quota_query(group_id)
 
         def worker() -> None:
+            if not is_current_quota_query(group_id, ticket):
+                return
             try:
                 res = query_provider_quota(
                     group_id,
+                    ticket=ticket,
+                    refresh_started=refresh_started,
                     provider_key=provider_key,
                     protocol=protocol,
                     base_url=base_url,
-                    api_key=raw_key,
+                    api_key=api_key,
                     model=model,
                     enabled=enabled,
                     provider_cfg=list(items),
+                    groups=groups,
                     project=projects,
                     force=bool(force),
                 )
             except Exception as exc:
                 msg = str(exc)
-                if raw_key and raw_key != "local":
-                    msg = msg.replace(raw_key, "••••")
+                if api_key and api_key != "local":
+                    msg = msg.replace(api_key, "••••")
                 res = {
                     "providerId": group_id,
                     "status": "error",
@@ -1859,16 +2018,20 @@ class SettingsWebBridge(QObject):
                     "checkedAt": time.time(),
                     "cached": False,
                 }
+            if not is_current_quota_query(group_id, ticket) or not self._quota_enabled():
+                return
             self._emit_if_alive(
                 self.providerQuotaDone,
                 req_id,
                 json.dumps(res, ensure_ascii=False),
             )
 
-        threading.Thread(target=worker, daemon=True, name="settings-provider-quota").start()
+        _QUOTA_POOL.submit(worker)
 
     @Slot(str, bool, str)
     def refreshProviderQuota(self, provider_id: str, force: bool, req_id: str) -> None:
+        if not self._quota_enabled():
+            return
         if not self._provider_groups:
             self._build_provider_groups()
         grp = self._provider_group_by_id(provider_id)
@@ -1886,45 +2049,36 @@ class SettingsWebBridge(QObject):
 
     @Slot(bool, str)
     def refreshAllProviderQuotas(self, force: bool, req_id: str) -> None:
+        if not self._quota_enabled():
+            return
         if not self._provider_groups:
             self._build_provider_groups()
         groups = list(self._provider_groups)
         disabled_ids = self._load_disabled_providers()
+        refresh_started = time.monotonic()
         for grp in groups:
             if grp.get("id") in disabled_ids and not force:
                 continue
-            self._spawn_quota_query(grp, force=bool(force), req_id=req_id)
+            self._spawn_quota_query(grp, force=bool(force), req_id=req_id, refresh_started=refresh_started)
 
     @Slot(str, result=str)
     def saveProviderQuotaConfig(self, payload_json: str) -> str:
+        if not self._quota_enabled():
+            return json.dumps({"ok": False, "error": "提供商额度插件未启用"}, ensure_ascii=False)
+        from codepulse.provider_quota import save_provider_quota_config
+
         try:
             data = json.loads(payload_json or "{}")
             pid = str(data.get("providerId") or "").strip()
             if not pid:
                 return json.dumps({"ok": False, "error": "缺少提供商标识"}, ensure_ascii=False)
-            budget_raw = data.get("budget")
-            if isinstance(budget_raw, dict) and budget_raw.get("limit") not in (None, "", 0, "0"):
-                limit = float(budget_raw.get("limit"))
-                save_provider_budget(
-                    pid,
-                    limit,
-                    unit=str(budget_raw.get("unit") or "tokens"),
-                    period=str(budget_raw.get("period") or "month"),
-                )
-            elif "budget" in data:
-                save_provider_budget(pid, None)
-            custom_raw = data.get("customEndpoint")
-            if isinstance(custom_raw, dict) and str(custom_raw.get("url") or "").strip():
-                save_provider_custom_endpoint(
-                    pid,
-                    str(custom_raw.get("url") or ""),
-                    json_path=str(custom_raw.get("jsonPath") or "data.balance"),
-                    currency=str(custom_raw.get("currency") or "USD"),
-                    header=str(custom_raw.get("header") or "Authorization"),
-                    prefix=str(custom_raw.get("prefix") if custom_raw.get("prefix") is not None else "Bearer "),
-                )
-            elif "customEndpoint" in data:
-                save_provider_custom_endpoint(pid, "")
+            save_provider_quota_config(
+                pid,
+                has_budget="budget" in data,
+                budget=data.get("budget") if isinstance(data.get("budget"), dict) else None,
+                has_custom_endpoint="customEndpoint" in data,
+                custom_endpoint=data.get("customEndpoint") if isinstance(data.get("customEndpoint"), dict) else None,
+            )
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
         except OSError as exc:
@@ -1936,13 +2090,109 @@ class SettingsWebBridge(QObject):
 
     @Slot(str, result=str)
     def openQuotaConsole(self, url: str) -> str:
+        if not self._quota_enabled():
+            return json.dumps({"ok": False, "error": "提供商额度插件未启用"}, ensure_ascii=False)
         from urllib.parse import urlsplit
         clean = str(url or "").strip()
         parts = urlsplit(clean)
         if parts.scheme not in {"http", "https"} or not parts.netloc:
             return json.dumps({"ok": False, "error": "无效的控制台地址"}, ensure_ascii=False)
-        QDesktopServices.openUrl(QUrl(clean))
+        if not QDesktopServices.openUrl(QUrl(clean)):
+            return json.dumps({"ok": False, "error": "无法打开控制台，请检查默认浏览器"}, ensure_ascii=False)
         return json.dumps({"ok": True}, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def openQuotaLogin(self, provider_id: str) -> str:
+        if not self._quota_enabled():
+            return json.dumps({"ok": False, "error": "提供商额度插件未启用"}, ensure_ascii=False)
+        if not self._provider_groups:
+            self._build_provider_groups()
+        grp = self._provider_group_by_id(provider_id)
+        if grp is None or not grp.get("items"):
+            return json.dumps({"ok": False, "error": "未找到对应模型提供商"}, ensure_ascii=False)
+        from codepulse.provider_quota import _console_url_for
+        from codepulse.provider_quota_cookie import console_profile_for
+
+        first = _quota_configs(self._window, [grp])[str(grp["id"])][0]
+        provider_key = str(getattr(first, "provider", "") or "")
+        base_url = str(getattr(first, "base_url", "") or "")
+        display_name = str(getattr(first, "display_name", "") or getattr(first, "name", "") or provider_id)
+        profile_cfg = console_profile_for(
+            provider_key,
+            base_url,
+            _console_url_for(provider_key, base_url),
+        )
+        if profile_cfg is None:
+            return json.dumps({"ok": False, "error": "未能识别该提供商的控制台地址"}, ensure_ascii=False)
+        pid = str(grp["id"])
+        open_dialogs = getattr(self, "_open_quota_dialogs", None)
+        if not isinstance(open_dialogs, dict):
+            open_dialogs = {}
+            self._open_quota_dialogs = open_dialogs
+        existing = open_dialogs.get(pid)
+        if existing is not None and isValid(existing):
+            existing.raise_()
+            existing.activateWindow()
+            return json.dumps({"ok": True}, ensure_ascii=False)
+        try:
+            from codepulse.desktop.settings.desktop_quota_login import QuotaLoginDialog
+
+            dlg = QuotaLoginDialog(
+                self._dialog or self._window,
+                provider_id=pid,
+                provider_name=display_name,
+                profile_cfg=profile_cfg,
+                model=str(getattr(first, "model", "") or ""),
+            )
+            open_dialogs[pid] = dlg
+            dlg.destroyed.connect(lambda *_args, _pid=pid: open_dialogs.pop(_pid, None))
+
+            def _on_done(done_pid: str) -> None:
+                if not self._quota_enabled():
+                    return
+                g = self._provider_group_by_id(done_pid)
+                if g is not None:
+                    self._spawn_quota_query(g, force=True, req_id=f"qlogin_{int(time.time() * 1000)}")
+
+            dlg.completed.connect(_on_done)
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception as exc:
+            _LOG.debug("打开内置登录窗口失败", exc_info=True)
+            return json.dumps({"ok": False, "error": f"打开登录窗口失败：{exc}"}, ensure_ascii=False)
+        return json.dumps({"ok": True}, ensure_ascii=False)
+
+    def _close_quota_login_dialog(self, provider_id: str, *, clear_profile: bool = False) -> None:
+        open_dialogs = getattr(self, "_open_quota_dialogs", None)
+        if not isinstance(open_dialogs, dict):
+            return
+        existing_dlg = open_dialogs.pop(str(provider_id or "").strip(), None)
+        if existing_dlg is not None and isValid(existing_dlg):
+            try:
+                if clear_profile:
+                    existing_dlg._clear_profile_on_close = True
+                existing_dlg.close()
+            except Exception:
+                pass
+
+    @Slot(str, result=str)
+    def clearQuotaLogin(self, provider_id: str) -> str:
+        if not self._quota_enabled():
+            return json.dumps({"ok": False, "error": "提供商额度插件未启用"}, ensure_ascii=False)
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return json.dumps({"ok": False, "error": "缺少提供商标识"}, ensure_ascii=False)
+        from codepulse.provider_quota import invalidate_quota_cache
+        from codepulse.provider_quota_cookie import clear_provider_browser_profile, clear_provider_cookies
+
+        self._close_quota_login_dialog(pid, clear_profile=True)
+        clear_provider_cookies(pid)
+        clear_provider_browser_profile(pid)
+        invalidate_quota_cache(pid)
+        rows = self._build_provider_groups()
+        overview = self._build_provider_quotas_state(rows)
+        return json.dumps({"ok": True, "providerQuotas": overview}, ensure_ascii=False)
 
     # ── Providers ───────────────────────────────────────────────────────
 
@@ -2345,6 +2595,7 @@ class SettingsWebBridge(QObject):
                     raise ConfigError(f"模型 {model_id} 不支持关闭思考，请选择使用模型默认或开启。")
                 result_items.append(updated)
 
+            old_connection_id = str(groups[idx].get("id") or "") if is_edit else ""
             if is_edit:
                 groups[idx] = {**groups[idx], "id": connection_id, "items": result_items, "raw_key": api_key, "origin": target_origin, "untrusted": False}
             else:
@@ -2356,7 +2607,12 @@ class SettingsWebBridge(QObject):
         except (ConfigError, ValueError) as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
-        return json.dumps({"ok": True, "providers": self._build_provider_groups()}, ensure_ascii=False)
+        self._invalidate_quota_if_loaded(connection_id)
+        if old_connection_id and old_connection_id != connection_id:
+            self._invalidate_quota_if_loaded(old_connection_id)
+        rows = self._build_provider_groups()
+        overview = self._build_provider_quotas_state(rows)
+        return json.dumps({"ok": True, "providers": rows, "providerQuotas": overview}, ensure_ascii=False)
 
     def _persist_all_provider_groups(
         self,
@@ -2377,51 +2633,39 @@ class SettingsWebBridge(QObject):
             return False, "请至少保留一个模型提供商"
 
         target_origins = list(dict.fromkeys(origins)) if origins else ["user", "project"]
-        user_file = user_config_path(getattr(w, "user_config_path", None))
-        proj_file = project_config_path(w.project)
-
+        writes = {}
+        versions = {}
         try:
             for origin in target_origins:
                 if origin == "magpie":
                     continue
                 if origin not in {"user", "project"}:
                     origin = "user"
-                path = proj_file if origin == "project" else user_file
-                flat: list[ProviderConfig] = []
-                for grp in groups:
-                    grp_origin = str(grp.get("origin") or "user")
-                    if grp_origin == "magpie":
-                        continue
-                    if grp_origin not in {"user", "project"}:
-                        grp_origin = "user"
-                    if grp_origin == origin:
-                        flat.extend(grp["items"])
-                # Preserve dedicated purpose=="image" providers belonging to this file.
-                existing_names = {cfg.name for cfg in flat}
-                for img_cfg in list(getattr(getattr(w, "config", None), "image_providers", ()) or ()):
-                    img_origin = str(getattr(img_cfg, "origin", "") or "user")
-                    if (
-                        getattr(img_cfg, "purpose", "") == "image"
-                        and img_origin == origin
-                        and getattr(img_cfg, "name", "") not in existing_names
-                    ):
-                        flat.append(img_cfg)
-                if not flat and not path.is_file():
+                path = self._provider_file_for_origin(origin)
+                flat = [cfg for grp in groups if (grp.get("origin") or "user") == origin
+                        for cfg in grp["items"]]
+                original = [cfg for grp in self._provider_groups if (grp.get("origin") or "user") == origin
+                            for cfg in grp["items"]]
+                if not flat and not original and not path.is_file():
                     continue
-                if not flat and origin == "user":
-                    # Only refuse clearing user providers if nothing else remains on disk.
-                    if total_remaining == 0:
-                        return False, "请至少保留一个模型提供商"
-                expected = config_version(path)
-                save_providers(
-                    w.project,
-                    flat,
-                    user_config=getattr(w, "user_config_path", None),
-                    expected_version=expected,
-                    config_path=path,
-                    trust_path=getattr(w, "config_trust_path", None),
-                    allow_empty=(not flat and total_remaining > 0),
-                )
+                if path not in self._provider_versions:
+                    return False, "模型配置来源已改变，请重新打开设置后再保存。"
+                versions[path] = config_version(path)
+                writes[path] = (original, flat)
+
+            with provider_write_guard(versions):
+                for path in writes:
+                    if self._provider_versions[path] is None or self._provider_version(path) != self._provider_versions[path]:
+                        return False, "模型配置已被其他窗口或程序修改，请重新打开设置后再保存。"
+                for path, (original, flat) in writes.items():
+                    save_providers(
+                        w.project, flat,
+                        user_config=getattr(w, "user_config_path", None),
+                        expected_version=versions[path], config_path=path,
+                        trust_path=getattr(w, "config_trust_path", None),
+                        allow_empty=not flat, original_providers=original,
+                    )
+                    self._provider_versions[path] = self._provider_version(path)
             w._reload_model_config()
             if getattr(w, "_model_config_watch", None) is not None:
                 w._model_config_watch.reset()
@@ -2668,7 +2912,10 @@ class SettingsWebBridge(QObject):
         ok, err = self._persist_all_provider_groups(groups, origins=(target_origin,))
         if not ok:
             return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
-        return json.dumps({"ok": True, "providers": self._build_provider_groups()}, ensure_ascii=False)
+        self._invalidate_quota_if_loaded(conn_id)
+        rows = self._build_provider_groups()
+        overview = self._build_provider_quotas_state(rows)
+        return json.dumps({"ok": True, "providers": rows, "providerQuotas": overview}, ensure_ascii=False)
 
     @Slot(int, bool, result=str)
     def toggleProvider(self, index: int, enabled: bool) -> str:
@@ -2681,10 +2928,13 @@ class SettingsWebBridge(QObject):
         else:
             disabled.add(conn_id)
         self._save_disabled_providers(disabled)
+        self._invalidate_quota_if_loaded(conn_id)
         runtime = getattr(self._window, "_model_runtime", None)
         if runtime is not None and hasattr(runtime, "sync_disabled_providers"):
             runtime.sync_disabled_providers()
-        return json.dumps({"ok": True, "providers": self._build_provider_groups()}, ensure_ascii=False)
+        rows = self._build_provider_groups()
+        overview = self._build_provider_quotas_state(rows)
+        return json.dumps({"ok": True, "providers": rows, "providerQuotas": overview}, ensure_ascii=False)
 
     @Slot(int, result=str)
     def deleteProvider(self, index: int) -> str:
@@ -2697,10 +2947,25 @@ class SettingsWebBridge(QObject):
         if len(self._provider_groups) <= 1:
             return json.dumps({"ok": False, "error": "请至少保留一个模型提供商"}, ensure_ascii=False)
         removed_id = str(removed_grp["id"])
+        extra_rl_keys = [
+            str(getattr(cfg, "name", "") or "")
+            for cfg in (removed_grp.get("items") or ())
+            if getattr(cfg, "name", "")
+        ]
         groups = [dict(g, items=list(g["items"])) for i, g in enumerate(self._provider_groups) if i != index]
         ok, err = self._persist_all_provider_groups(groups, origins=(removed_origin,))
         if not ok:
             return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        self._close_quota_login_dialog(removed_id, clear_profile=True)
+        # Deletion semantics: always purge orphaned quota assets even when the plugin is off
+        # so re-adding a provider with the same id/host can never inherit stale cookies or budgets.
+        from codepulse.provider_quota import clear_provider_quota_settings
+        from codepulse.provider_quota_cookie import clear_provider_browser_profile, clear_provider_cookies
+
+        clear_provider_cookies(removed_id)
+        clear_provider_browser_profile(removed_id)
+        clear_provider_quota_settings(removed_id)
+        self._invalidate_quota_if_loaded(removed_id, extra_rate_limit_keys=extra_rl_keys)
         disabled = self._load_disabled_providers()
         if removed_id in disabled:
             disabled.discard(removed_id)
@@ -2708,7 +2973,9 @@ class SettingsWebBridge(QObject):
             runtime = getattr(self._window, "_model_runtime", None)
             if runtime is not None and hasattr(runtime, "sync_disabled_providers"):
                 runtime.sync_disabled_providers()
-        return json.dumps({"ok": True, "providers": self._build_provider_groups()}, ensure_ascii=False)
+        rows = self._build_provider_groups()
+        overview = self._build_provider_quotas_state(rows)
+        return json.dumps({"ok": True, "providers": rows, "providerQuotas": overview}, ensure_ascii=False)
 
     # ── ComfyUI ─────────────────────────────────────────────────────────
 
@@ -3662,6 +3929,7 @@ class SettingsWebBridge(QObject):
             theme=defaults.theme,
             chat_font_family=defaults.chat_font_family,
             chat_font_size=defaults.chat_font_size,
+            ui_font_size=defaults.ui_font_size,
             code_font_size=defaults.code_font_size,
             code_word_wrap=defaults.code_word_wrap,
             glass_opacity=defaults.glass_opacity,

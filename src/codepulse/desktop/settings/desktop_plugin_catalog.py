@@ -1,8 +1,8 @@
 """Responsive, searchable catalog for installed plugins and the plugin marketplace."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter
+from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtGui import QIcon, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -28,7 +28,6 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     UsageKpiCard,
     UsagePillButton,
     UsageRowRule,
-    UsageStatusDot,
     paint_usage_card,
     usage_max_width,
     usage_ui_font,
@@ -571,7 +570,7 @@ class PluginCatalog(QWidget):
         mkt = len(self.market_entries)
         self.kpi_installed.set_data(str(total), '含内置与用户安装插件', tone='blue' if total else 'ink')
         self.kpi_enabled.set_data(str(en), '点击筛选已启用项' if en else '开启开关即可立即生效', tone='green' if en else 'ink_soft')
-        self.kpi_market.set_data(str(mkt), '官方精选与已订阅源' if mkt else '点击「市场源」添加订阅', tone='blue' if mkt else 'ink_soft')
+        self.kpi_market.set_data(str(mkt), '已订阅市场源插件' if mkt else '点击「市场源」添加订阅', tone='blue' if mkt else 'ink_soft')
 
     def _rebuild_spotlight(self, *, visible: bool):
         if not visible or self._install_market is None:
@@ -656,8 +655,12 @@ class PluginCatalog(QWidget):
                 self.grid.setColumnStretch(1, 1 if columns == 2 else 0)
             self.count.setText(f'{len(keys)} 个可安装插件')
             self.empty.setVisible(not keys)
-            self.empty_title.setText('没有找到匹配的市场插件')
-            self.empty_hint.setText('可以尝试其他关键词，或点击右上角「导入本地 (.zip)」/「从 URL 安装」。')
+            if query:
+                self.empty_title.setText('没有找到匹配的市场插件')
+                self.empty_hint.setText('可以尝试其他关键词，或点击右上角「导入本地 (.zip)」/「从 URL 安装」。')
+            else:
+                self.empty_title.setText('暂无可安装的市场插件')
+                self.empty_hint.setText('点击右上角「市场源」订阅插件市场，或通过「导入本地 (.zip)」/「从 URL 安装」添加插件。')
             self.reset_button.setVisible(bool(query))
             self._rebuild_spotlight(visible=False)
         else:

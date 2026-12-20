@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 
 import yaml
-from .font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, CHAT_FONT_CHOICES, LEGACY_FONT_FAMILY
+from .font_catalog import CHAT_FONT_BOUNDS, CHAT_FONT_CHOICES, LEGACY_FONT_FAMILY, UI_SIZE
 from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
 # 老配置里存的是改名前（read_file / bash / glob…）的工具名，读回来先映射，
 # 否则会被下面的"未知工具"过滤全部丢掉——用户看到的是一夜之间所有工具被关掉。
@@ -36,6 +36,8 @@ class Preferences:
     startup_animation: bool = True
     # Optional visual layer; never replaces the saved light/dark theme.
     wallpaper_effects_enabled: bool = False
+    # Built-in optional provider-quota plugin (default off; migrated on for legacy data).
+    provider_quota_enabled: bool = False
     # direct skips introductory branding and authorization screens.
     startup_animation_style: str = "direct"
     auto_expand_artifacts: bool = AUTO_EXPAND_ARTIFACTS
@@ -71,7 +73,7 @@ class Preferences:
     auto_compact_enabled: bool = True
     auto_checkpoints_enabled: bool = True
     custom_instructions: str = ""
-    code_font_size: int = 13
+    code_font_size: int = 14
     code_word_wrap: bool = True
     terminal_shell: str = "auto"
     terminal_scrollback: int = 2000
@@ -85,7 +87,8 @@ class Preferences:
     # 已废弃：用户消息的底框（气泡）已经移除，这个值不再参与任何绘制。
     # 保留字段只为兼容旧配置文件——读进来会被忽略，写回时按默认值落盘。
     bubble_opacity: int = 50
-    chat_font_size: int = BODY_SIZE
+    chat_font_size: int = 16
+    ui_font_size: int = UI_SIZE  # 0 explicitly links the UI to the reading size.
     chat_font_family: str = CHAT_FONT_CHOICES[0]
     scrollbar_width: int = 10
 
@@ -96,6 +99,7 @@ class Preferences:
 APPEARANCE_BOUNDS = {
     "glass_opacity": (0, 80),
     "chat_font_size": CHAT_FONT_BOUNDS,
+    "ui_font_size": (0, CHAT_FONT_BOUNDS[1]),
     "code_font_size": (11, 20),
     "scrollbar_width": (6, 16),
     # 气泡不透明度曾经游离在钳制表外：存得进、读不回（每次加载都静默回落默认值）。
@@ -104,6 +108,15 @@ APPEARANCE_BOUNDS = {
 }
 APPEARANCE_FIELDS = ("theme", "chat_font_family", *APPEARANCE_BOUNDS)
 
+
+def appearance_value(name: str, value: int) -> int:
+    """The UI size can follow chat (0) or use an independent 13–18 px size."""
+    low, high = APPEARANCE_BOUNDS[name]
+    if name == "ui_font_size" and value > 0:
+        low = CHAT_FONT_BOUNDS[0]
+    return max(low, min(high, value))
+
+
 # 用户可设置的字段（不含兼容运行字段）。桌面端把这些当**应用级**偏好存（换会话/换项目都不该动它们）：
 # 它们是"用户怎么用这个应用"，不是"这个文件夹是什么"。项目目录里只留会话、记忆、
 # hook、skill 这些真正的项目数据。
@@ -111,6 +124,7 @@ PREFERENCE_FIELDS = (
     "provider_index", "provider_key", "provider_source", "show_usage", "theme", "show_elapsed",
     "show_thinking", "stream_animation", "startup_animation", "startup_animation_style",
     "wallpaper_effects_enabled",
+    "provider_quota_enabled",
     "enabled_tools", "permission_mode",
     "capability_mode", "queue_send_mode", "send_shortcut", "expand_activity_details",
     "auto_scroll_chat", "notify_on_complete", "confirm_full_access", "smooth_scroll",
@@ -118,7 +132,7 @@ PREFERENCE_FIELDS = (
     "auto_compact_enabled", "auto_checkpoints_enabled", "custom_instructions",
     "code_font_size", "code_word_wrap", "terminal_shell", "terminal_scrollback",
     "auto_memory_enabled", "default_reasoning_level", "proxy_url",
-    "reasoning_level", "reasoning_levels", "glass_opacity", "bubble_opacity", "chat_font_size",
+    "reasoning_level", "reasoning_levels", "glass_opacity", "bubble_opacity", "chat_font_size", "ui_font_size",
     "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version", "ui_tools_version", "terminal_tools_version", "git_tools_version",
 )
 
@@ -215,6 +229,7 @@ def preferences_from_mapping(
         stream_animation = value("stream_animation")
         startup_animation = value("startup_animation")
         wallpaper_effects_enabled = value("wallpaper_effects_enabled")
+        provider_quota_enabled = value("provider_quota_enabled")
         startup_animation_style = value("startup_animation_style")
         raw_tools = data.get("enabled_tools")
         if isinstance(raw_tools, str):
@@ -304,8 +319,7 @@ def preferences_from_mapping(
         )
         appearance = {}
         for name in APPEARANCE_BOUNDS:
-            low, high = APPEARANCE_BOUNDS[name]
-            appearance[name] = max(low, min(high, integer(value(name), getattr(base, name))))
+            appearance[name] = appearance_value(name, integer(value(name), getattr(base, name)))
         family = value("chat_font_family")
         # Move the previous default to the unified desktop face, including
         # unversioned application settings. Other explicit choices still round-trip.
@@ -335,6 +349,8 @@ def preferences_from_mapping(
         startup_animation = True
     if not isinstance(wallpaper_effects_enabled, bool):
         wallpaper_effects_enabled = False
+    if not isinstance(provider_quota_enabled, bool):
+        provider_quota_enabled = base.provider_quota_enabled
     if startup_animation_style not in _VALID_BOOT_STYLES:
         startup_animation_style = "direct"
     valid_tools = set(BUILTIN_TOOLS)
@@ -387,6 +403,7 @@ def preferences_from_mapping(
         stream_animation=stream_animation,
         startup_animation=startup_animation,
         wallpaper_effects_enabled=wallpaper_effects_enabled,
+        provider_quota_enabled=provider_quota_enabled,
         startup_animation_style=startup_animation_style,
         auto_expand_artifacts=AUTO_EXPAND_ARTIFACTS,
         enabled_tools=enabled_tools,
@@ -434,6 +451,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "stream_animation": preferences.stream_animation,
         "startup_animation": preferences.startup_animation,
         "wallpaper_effects_enabled": preferences.wallpaper_effects_enabled,
+        "provider_quota_enabled": preferences.provider_quota_enabled,
         "startup_animation_style": preferences.startup_animation_style,
         "enabled_tools": list(preferences.enabled_tools),
         "network_tools_version": preferences.network_tools_version,
@@ -469,6 +487,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "glass_opacity": preferences.glass_opacity,
         "bubble_opacity": preferences.bubble_opacity,
         "chat_font_size": preferences.chat_font_size,
+        "ui_font_size": preferences.ui_font_size,
         "chat_font_family": preferences.chat_font_family,
         "scrollbar_width": preferences.scrollbar_width,
     }

@@ -16,7 +16,7 @@ def test_schedules_and_plugins_are_independent_destinations(window, monkeypatch)
     assert window.plugins_button is not window.schedules_button
     assert window.schedules_button.text() == '定时任务'
     pytest.importorskip('codepulse_transparent_theme')
-    assert {plugin.key for plugin in installed_plugins()} == {'transparent-theme'}
+    assert {plugin.key for plugin in installed_plugins()} == {'transparent-theme', 'provider-quota'}
     window.input.setPlainText('保留草稿')
     window.schedules_button.click()
     settle(window)
