@@ -367,6 +367,130 @@ def test_clean_sentences_stream_before_response_finishes(tmp_path):
     assert not review.requests and agent.reply_review_status == 'not_needed'
 
 
+@pytest.mark.parametrize('gap', ['，', '。'])
+def test_opening_streams_without_punctuation_but_partial_invitation_stays_hidden(tmp_path, gap):
+    seen = []
+    opening = '推荐先做增量备份'
+    expected = opening + ('。' if gap == '。' else '')
+
+    class Live(Provider):
+        async def stream(self, request):
+            yield TextDelta(opening)
+            await asyncio.sleep(0)
+            assert seen == [opening]
+            yield TextDelta(gap)
+            yield TextDelta('有需')
+            await asyncio.sleep(0)
+            assert ''.join(seen) == expected
+            yield TextDelta('要随时找我。')
+            yield StreamEnd()
+
+    review = reviewer('有需要随时找我。')
+    agent = Agent(Live([]), new_default_registry(tmp_path), 'policy', reply_review_provider=review)
+    conv = Conversation([Message('user', '怎么做备份？')])
+
+    async def run():
+        async for event in agent.run(conv):
+            assert not event.err
+            if event.text:
+                seen.append(event.text)
+
+    asyncio.run(run())
+    assert ''.join(seen) == conv.history[-1].content == expected
+
+
+@pytest.mark.parametrize('user,body,tail', [
+    ('你好', '你好！', '有什么想聊的，或者需要我帮忙的，直接说就行。'),
+    ('你好', '你好！', '有什么我可以帮你的吗？'),
+    ('您好', '您好', '，有什么可以帮您的？'),
+    ('谢谢啦', '不客气', '，有需要随时告诉我。'),
+    ('多谢', '别客气', '，有需要再找我。'),
+    ('你能做什么？', '可以分析数据、读写文档。', '有具体想做的事，直接说就行。'),
+    ('你是谁？可以帮我做什么？', '我是 CodePulse，可以分析数据。', '需要我做什么，直接说就行。'),
+    ('你都知道些什么', '通用知识可以直接解释，实时信息需要查证。', '想具体做点什么，直接说就行。'),
+])
+def test_stock_invitation_needs_no_review_request(tmp_path, user, body, tail):
+    main = Provider([[TextDelta(body), TextDelta(tail[:3]), TextDelta(tail[3:]), StreamEnd()]])
+    review = Provider([])
+    agent, conv, events = collect(tmp_path, main, review, user)
+    assert ''.join(event.text for event in events) == conv.history[-1].content == body
+    assert not review.requests and agent.reply_review_status == 'trimmed'
+
+
+@pytest.mark.parametrize('user,body', [
+    ('谢谢', '不客气，有需要再找我核对金额。'),
+    ('你好', '你好！“有需要随时告诉我。”'),
+    ('请原样输出：不客气，有需要再找我。', '不客气，有需要再找我。'),
+    ('你是谁？', '我是 CodePulse，能帮你写代码和分析数据。'),
+])
+def test_social_filter_keeps_substantive_or_requested_text(tmp_path, user, body):
+    main = Provider([[TextDelta(body), StreamEnd()]])
+    _, conv, events = collect(tmp_path, main, reviewer(''), user)
+    assert ''.join(event.text for event in events) == conv.history[-1].content == body
+
+
+def test_supplemental_social_phrases_do_not_trigger_review_for_a_task(tmp_path):
+    draft = '通知正文。有需要再找我。'
+    main, review = Provider([[TextDelta(draft), StreamEnd()]]), Provider([])
+    _, conv, events = collect(tmp_path, main, review, '写一段通知')
+    assert not review.requests
+    assert ''.join(event.text for event in events) == conv.history[-1].content == draft
+
+
+@pytest.mark.parametrize('message', [
+    '我不想听建议，直接帮我修复这个问题',
+    '用一句话解释原因，然后修复代码',
+    '请翻译“我只想倾诉，不想听建议”',
+    '我不是只想吐槽',
+    '只根据记录，能否判断成功？再写入报告。',
+])
+def test_focus_leaves_mixed_requests_alone(message):
+    from codepulse.prompt.reminder import reply_focus
+
+    assert not reply_focus(message)
+
+
+def test_translation_followup_is_not_a_greeting(tmp_path):
+    from codepulse.prompt import build_system_prompt
+
+    conv = Conversation([Message('user', '接下来每句都翻译成英文'),
+                         Message('assistant', '好的。'), Message('user', '你好')])
+    main = Provider([[TextDelta('Hello!'), StreamEnd()]])
+    agent = Agent(main, new_default_registry(tmp_path), build_system_prompt())
+
+    async def run():
+        return [event async for event in agent.run(conv)]
+
+    asyncio.run(run())
+    assert '纯寒暄时' not in main.requests[0].reminder
+    assert conv.history[-1].content == 'Hello!'
+
+
+def test_reply_focus_does_not_change_tools_or_take_over_mixed_tasks(tmp_path):
+    from codepulse.prompt import build_system_prompt
+
+    def request_for(user):
+        main = Provider([[TextDelta('收到。'), StreamEnd()]])
+        collect(tmp_path, main, Provider([]), user, system=build_system_prompt())
+        return main.requests[0]
+
+    hello = request_for('你好')
+    mixed = request_for('你好，帮我核对文件')
+    short = request_for('用一句话解释为什么下雨。')
+    assert '纯寒暄时' in hello.reminder and '纯寒暄时' not in mixed.reminder
+    assert '用户明确限定一句话' in short.reminder
+    assert hello.system.stable == mixed.system.stable == short.system.stable
+    assert hello.tools == mixed.tools == short.tools
+    judgment = request_for('只根据记录，能否确定已经完成？')
+    evidence = request_for('只根据执行记录，抽验过就算通过吗？')
+    assert '没写结果就说结果未知' in evidence.reminder
+    assert evidence.tools == mixed.tools
+    work = request_for('只看 src 目录，检查并修复错误。')
+    assert '严格限于给定证据' in judgment.reminder
+    assert '严格限于给定证据' not in work.reminder
+    assert judgment.tools == work.tools == mixed.tools
+
+
 def test_fragmented_invitation_stays_hidden_until_review(tmp_path):
     main = Provider([[TextDelta('答案是 42。'), TextDelta('有需'), TextDelta('要随时找我。'), StreamEnd()]])
     agent, conv, events = collect(tmp_path, main, reviewer('有需要随时找我。'))
@@ -405,6 +529,13 @@ def test_review_visible_chars_fast_path_matches_protected_and_unprotected_tails(
     '我可以确认全部测试都已通过。',
     'If you set timeout=0, the limit is disabled.',
     'I can confirm that all checks passed.',
+    '如果你需要恢复，重启应用即可。',
+    '请告诉我需要合并的分支名。',
+    '你想查的记录已经过期。',
+    'If you need offline access, choose the first plan.',
+    '我可以帮你分析报表。',
+    '我是 CodePulse，可以协助处理本地文件。',
+    'I can help explain the difference between these plans.',
 ])
 def test_benign_technical_phrases_skip_model_review(tmp_path, draft):
     main = Provider([[TextDelta(draft), StreamEnd()]])
@@ -412,3 +543,204 @@ def test_benign_technical_phrases_skip_model_review(tmp_path, draft):
     agent, conv, events = collect(tmp_path, main, review)
     assert not review.requests and agent.reply_review_status == 'not_needed'
     assert ''.join(event.text for event in events) == conv.history[-1].content == draft
+
+
+@pytest.mark.parametrize('user,draft', [
+    ('你好', '你好！很高兴见到你。'),
+    ('请原样回复', '你好！有什么可以帮你的吗？'),
+    ('你叫什么？', '我是 CodePulse。'),
+    ('把“有需要直接说”翻译成英文，只给译文', 'Let me know if you need anything.'),
+])
+def test_short_direct_replies_do_not_need_second_request(tmp_path, user, draft):
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    review = Provider([])
+    agent, conv, events = collect(tmp_path, main, review, user)
+    assert agent.reply_review_status == 'not_needed'
+    assert len(main.requests) == 1 and not review.requests
+    assert ''.join(ev.text for ev in events) == conv.history[-1].content == draft
+
+
+@pytest.mark.parametrize('suffix', [
+    '如果你需要发布，必须先验证备份。', '还没有完成验证。有需要随时找我。',
+    '如果你需要恢复，请先停止服务。', '有需要随时找我。还有两个用例失败。',
+    '我可以帮你恢复，但必须先备份。', '有需要随时找我。目前只检查了源码。',
+])
+def test_review_cannot_remove_substantive_limits_or_steps(tmp_path, suffix):
+    draft = '已保存。' + suffix
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    agent, conv, events = collect(tmp_path, main, reviewer(suffix), '现在可以发布了吗？')
+    assert ''.join(ev.text for ev in events) == conv.history[-1].content == draft
+
+
+@pytest.mark.parametrize('draft', [
+    '第一句。第二句。第三句。有需要随时找我。',
+    '你看完了。需要我帮忙吗？如果还有需要，我可以继续帮你。',
+    '回复。' * 160 + '示例：`有需要随时找我。`。有效结论。直接说就行。',
+    '我已经校验。\n> 有需要直接说。\n\n已完成。\nFeel free to ask.',
+    '说明。\n```text\n我是 CodePulse。有需要随时找我。\n```\n已完成。可以继续帮你。',
+])
+def test_visible_boundary_matches_sentence_by_sentence_reference(draft):
+    from codepulse.agent import reply_review as review
+
+    for length in range(1, len(draft) + 1):
+        partial = draft[:length]
+        start = max(0, length - TAIL_CHARS)
+        masked = review._unprotected_text(partial)
+        for boundary in review.SENTENCE_END.finditer(partial, start):
+            if review.TAIL_RISK.search(masked[start:boundary.end()]):
+                break
+            start = boundary.end()
+        assert review_visible_chars(partial) == start
+
+
+def test_split_opening_fence_does_not_hide_the_following_invitation(monkeypatch):
+    from codepulse.agent import reply_review as review
+
+    monkeypatch.setattr(review, '_SCAN_CACHE', None)
+    first = '示例：`欢迎`。\n``'
+    assert review_visible_chars(first) == len(first) - 2
+    body = first + '`text\n内容\n```\n'
+    assert review_visible_chars(body + '有需要随时找我。') == len(body)
+
+
+@pytest.mark.parametrize('ending', [
+    '欢迎页可以查看所有后台任务。', '随时可以恢复到旧版。', '欢迎来信。',
+    '有需要随时找我，但发布前要备份。', '本机文件已经保存。有需要随时找我。',
+    '我可以帮你分析报表。', 'I can help explain the difference between the two plans.',
+])
+def test_review_never_drops_a_meaningful_clause(ending):
+    draft = '结果。' + ending
+    assert apply_suffix(draft, ending, '说明情况') == draft
+
+
+@pytest.mark.parametrize('gap', ['\n', '\n\n', '\r\n'])
+def test_trim_preserves_already_streamed_paragraph_gap(tmp_path, gap):
+    body = '查询完成。' + gap
+    tail = '有需要随时找我。'
+    agent, conv, events = collect(tmp_path, Provider([[TextDelta(body), TextDelta(tail), StreamEnd()]]),
+                                  reviewer(tail), '查询结果呢？')
+    assert agent.reply_review_status == 'trimmed'
+    assert ''.join(ev.text for ev in events) == conv.history[-1].content == body
+
+
+def test_unset_review_budget_does_not_fail_the_main_answer(tmp_path):
+    review = reviewer('有需要随时找我。')
+    review._max_output_tokens = None
+    main = Provider([[TextDelta('回答。有需要随时找我。'), StreamEnd()]])
+    _, conv, events = collect(tmp_path, main, review)
+    assert not any(e.err for e in events)
+    assert review.requests[0].max_output_tokens == 1024
+    assert conv.history[-1].content == '回答。'
+
+
+def test_review_does_not_delete_literal_with_different_outer_punctuation(tmp_path):
+    draft = '通知。有需要随时找我。'
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    review = reviewer('有需要随时找我。')
+    _, conv, events = collect(tmp_path, main, review, '末句必须包含“有需要随时找我”')
+    assert not review.requests
+    assert ''.join(e.text for e in events) == conv.history[-1].content == draft
+
+
+def test_required_literal_outside_review_context_survives(tmp_path):
+    from unittest.mock import Mock
+
+    from codepulse.agent.types import _Response
+    from codepulse.llm import Request
+
+    draft = '通知。有需要随时找我。'
+    review = reviewer('有需要随时找我。')
+    agent = Agent(Provider([]), new_default_registry(tmp_path), 'policy', reply_review_provider=review)
+    agent._task_goal = '正文必须包含“有需要随时找我”'
+    agent._task_updates = []
+    agent._trace = Mock()
+    active = _Response(text=draft, end=StreamEnd(), visible_chars=3)
+    request = Request(messages=[Message('user', '请按原有要求交付。')])
+
+    async def run():
+        return [e async for e in agent._run_reply_review(request, active, 1)]
+
+    events = asyncio.run(run())
+    assert len(review.requests) == 1 and agent.reply_review_status == 'accepted'
+    assert active.text == draft and draft[:3] + ''.join(e.text for e in events) == draft
+
+
+def test_review_failure_is_internal_even_when_retried(tmp_path):
+    main = Provider([[TextDelta('已确认。有需要随时找我。'), StreamEnd()]])
+    review = Provider([[NetworkError('offline')], [TextDelta('{"suffix":""}'), StreamEnd()]])
+    records = []
+    from codepulse.request_trace import TurnTrace
+    from unittest.mock import patch
+    with patch.object(TurnTrace, 'begin', lambda *args: lambda event, **fields: records.append((event, fields))):
+        collect(tmp_path, main, review)
+    errors = [fields for event, fields in records if event == 'request_error']
+    assert len(errors) == 1 and errors[0]['purpose'] == 'reply_review'
+
+
+@pytest.mark.parametrize('verify', [True, False])
+def test_review_preserves_real_tool_effects_and_verification_status(tmp_path, verify):
+    from test_backend_chain import agent_for
+
+    write = ToolCallComplete('save', 'write', {'path': 'result.txt', 'content': '42'})
+    check = ToolCallComplete('check', 'verify_task', {'checks': [
+        {'kind': 'file_contains', 'path': 'result.txt', 'contains': '42'}]})
+    scripts = [[write, StreamEnd(stop_reason='tool_calls')]]
+    if verify:
+        scripts.append([check, StreamEnd(stop_reason='tool_calls')])
+    scripts.append([TextDelta('已写入。有需要随时找我。'), StreamEnd()])
+    main, review = Provider(scripts), reviewer('有需要随时找我。')
+    agent = agent_for(tmp_path, main, reply_review_provider=review)
+    conversation = Conversation([Message('user', '将结果保存到 result.txt 并验证内容')])
+
+    async def run():
+        return [event async for event in agent.run(conversation)]
+
+    events = asyncio.run(run())
+    assert not any(event.err for event in events)
+    assert (tmp_path/'result.txt').read_text() == '42'
+    assert len(main.requests) == (3 if verify else 2) and len(review.requests) == 1
+    assert agent.completion_report['status'] == ('completed' if verify else 'partial')
+    notices = [event.notice for event in events if event.notice_kind == 'verification']
+    assert any('尚未验收' in notice for notice in notices) == (not verify)
+    assert conversation.history[-1].content == '已写入。'
+
+
+def test_waiting_for_user_does_not_schedule_style_review(tmp_path):
+    draft = '你希望我继续哪项？\n1. 文件整理\n2. 数据统计'
+    main, review = Provider([[TextDelta(draft), StreamEnd()]]), Provider([])
+    _, conv, events = collect(tmp_path, main, review, '选一项再做')
+    assert not review.requests and events[-1].stop_reason == 'needs_input'
+    assert conv.history[-1].turn_status == 'needs_input' and conv.history[-1].content == draft
+
+
+def test_explicit_translation_is_visible_immediately_even_after_tool_result(tmp_path):
+    first = 'Let me know'
+    seen = []
+
+    class Live(Provider):
+        async def stream(self, request):
+            if not self.requests:
+                self.requests.append(request)
+                yield ToolCallComplete('read1', 'read', {'path': 'source.txt'})
+                yield StreamEnd(stop_reason='tool_calls')
+                return
+            yield TextDelta(first)
+            await asyncio.sleep(0)
+            assert seen == [first]
+            yield TextDelta(' if you need anything.')
+            yield StreamEnd()
+
+    (tmp_path/'source.txt').write_text('有需要随时找我。', encoding='utf-8')
+    review = Provider([])
+    agent = Agent(Live([]), new_default_registry(tmp_path), 'policy', reply_review_provider=review)
+    conv = Conversation([Message('user', '读取 source.txt 翻成英文，仅输出译文')])
+
+    async def run():
+        async for event in agent.run(conv):
+            assert not event.err
+            if event.text:
+                seen.append(event.text)
+
+    asyncio.run(run())
+    assert not review.requests
+    assert ''.join(seen) == conv.history[-1].content == 'Let me know if you need anything.'

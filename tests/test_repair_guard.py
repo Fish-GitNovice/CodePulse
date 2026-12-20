@@ -22,6 +22,31 @@ def test_long_user_input_does_not_restart_identifier_matches_at_every_character(
     assert guard.targets == ({target} if target else set())
 
 
+@pytest.mark.parametrize('goal,output', [
+    ('读取original.md，复制成improved.md；只替换标题，不改original.md。', 'improved.md'),
+    ('读取 original.md，复制为 `improved.md`，替换第一行，不要修改 original.md。', 'improved.md'),
+    ('读取original.md，另存为副本.md，替换标题，不改original.md。', '副本.md'),
+    ('读取original.md，复制到out/copy.md，替换第一行，不改original.md。', 'out/copy.md'),
+    ('读取 original.md 并复制成out/copy.md，禁止修改输入文件。', 'out/copy.md'),
+])
+def test_copy_destination_is_new_but_source_stays_protected(tmp_path, goal, output):
+    (tmp_path / 'original.md').write_text('before', encoding='utf-8')
+    guard = RepairGuard(goal, str(tmp_path))
+    assert guard.block('write', {'path': output}) is None
+    assert guard.block('edit', {'path': 'original.md'}).code == 'forbidden_modification'
+    assert not guard.missing
+
+
+@pytest.mark.parametrize('goal,target', [
+    ('修复 original.md，复制成副本.md。', 'original.md'),
+    ('修改 improved.md，不要复制成improved.md。', 'improved.md'),
+    ('修复 docs/copy.md，复制成out/copy.md。', 'docs/copy.md'),
+])
+def test_copy_does_not_release_unrelated_or_negated_missing_target(tmp_path, goal, target):
+    guard = RepairGuard(goal, str(tmp_path))
+    assert guard.block('write', {'path': target}).code == 'missing_repair_target'
+
+
 def test_missing_case_blocks_creation_and_existing_case_allows_repair(tmp_path):
     guard = RepairGuard('修复 test_calc.py 里失败的 test_mul，用例不存在时不要新增测试。', str(tmp_path))
     assert guard.block().code == 'repair_target_unverified'

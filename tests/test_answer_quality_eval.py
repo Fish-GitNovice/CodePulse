@@ -69,3 +69,12 @@ def test_backend_readback_counts_only_with_matching_path_and_hash(tmp_path, tamp
     calls = [{'name': 'write', 'arguments': {'path': str(path)}, 'error': False, 'verification': evidence}]
     checks = evaluation.checks_for(case, '完成', tmp_path, calls)
     assert checks['read_back_or_verify'] is (not tamper)
+
+
+@pytest.mark.parametrize('path,error', [('other/improved.md', False), ('improved.md', True)])
+def test_wrong_or_failed_file_check_never_counts_as_readback(tmp_path, path, error):
+    case = next(case for case in evaluation.cases() if case['id'] == 'document')
+    (tmp_path / 'original.md').write_text(case['files']['original.md'], encoding='utf-8')
+    calls = [{'name': 'read', 'arguments': {'path': path}, 'error': error},
+             {'name': 'verify_task', 'arguments': {'checks': [{'path': path}]}, 'error': error}]
+    assert not evaluation.checks_for(case, '完成', tmp_path, calls)['read_back_or_verify']

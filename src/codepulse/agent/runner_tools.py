@@ -473,7 +473,10 @@ class _AgentToolsMixin:
                         file_tool = self.registry.get(call.tool_name)
                         if not isinstance(file_tool, BaseTool):
                             return False
-                        current = file_tool.path(call.arguments['path']).read_bytes()
+                        from ..ui_quality import probe_ui_content
+                        path = file_tool.path(call.arguments['path'])
+                        current = path.read_bytes()
+                        result.ui_probe = probe_ui_content(path, current)
                         digest = (result.verification or {}).get('sha256')
                         return bool(hashlib.sha256(current).hexdigest() == digest if digest else
                                     current == call.arguments['content'].encode('utf-8') if call.tool_name == 'write'
@@ -562,6 +565,10 @@ class _AgentToolsMixin:
                     else:
                         passed = _present(call.arguments['new_string'])
                         detail = '落盘内容包含目标替换文本'
+                if passed and result.ui_probe is None:
+                    # Legacy tools can reuse the verification read as well.
+                    from ..ui_quality import probe_ui_content
+                    result.ui_probe = probe_ui_content(path, content)
                 syntax_note = _syntax_check_note(path, content) if passed else ''
                 return {'status': 'passed' if passed else 'failed', 'path': str(path),
                         'sha256': hashlib.sha256(content).hexdigest(), 'scope': 'written_content',

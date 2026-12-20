@@ -170,7 +170,7 @@ class _GlassTurnsMixin:
 
     @staticmethod
     def _truncation_retry_note(error_code: str, error_text: str) -> str:
-        from codepulse.agent.types import truncation_retry_guidance
+        from codepulse.agent.contracts import truncation_retry_guidance
 
         low_code = str(error_code or "").lower()
         low_text = str(error_text or "").lower()
@@ -627,7 +627,7 @@ class _GlassTurnsMixin:
 
     def _flush_team_messages(self):
         if (self.busy or self._stopped or getattr(self, "_deferred_message_action", None) is not None
-                or self._turn_outcome == 'needs_input' or not self._pending_team_messages):
+                or self._turn_outcome in {'needs_input', 'blocked'} or not self._pending_team_messages):
             return
         text = "\n".join(self._pending_team_messages)
         self._pending_team_messages.clear()

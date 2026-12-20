@@ -39,6 +39,10 @@ class UpstreamError(NetworkError):
     再单独判它。把 503 说成"网络错误"会把用户带去查代理/DNS，方向是错的。
     """
 
+    @property
+    def retry_after(self) -> float | None:
+        return parse_retry_after(self.__cause__)
+
 
 class PromptTooLongError(LLMError):
     """Provider rejected a request because it exceeded the context window."""
@@ -52,6 +56,14 @@ class ResponseIncompleteError(LLMError):
     输出预算放大后重试。压缩摘要属于"必须一次写完整"的请求，此前只能把它当成
     普通失败计入熔断，连续三次就把整个会话的自动压缩停掉。
     """
+
+    # 截断原因（"thinking_exhausted" / "tool_args_truncated"，未归类为空串）。
+    # 由 agent 层包装终态错误时填上，界面据此给出针对性的重试建议。
+    truncation_cause: str = ""
+
+    def __init__(self, message: str, *, truncation_cause: str = "") -> None:
+        super().__init__(message)
+        self.truncation_cause = truncation_cause
 
 
 # 上下文超限的识别词：三家协议、各家 SDK、以及中转站的措辞都不一样，判定

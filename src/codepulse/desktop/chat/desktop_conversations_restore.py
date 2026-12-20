@@ -794,7 +794,7 @@ class _ConversationRestoreMixin:
         turn_ended = None
         needs_input = False
         turn_error = ''
-        failed = stopped = False
+        failed = stopped = blocked = False
         earlier_calls = None
 
         def flush_segment_body(row):
@@ -828,7 +828,8 @@ class _ConversationRestoreMixin:
                 seg.suppress_footer = seg is not tail
                 if seg.activity is not None:
                     seg.activity.finish(error=turn_error or ('请求失败' if failed else ''),
-                                        stopped=stopped, elapsed_seconds=elapsed, needs_input=needs_input)
+                                        stopped=stopped, elapsed_seconds=elapsed, needs_input=needs_input,
+                                        blocked=blocked)
                     # 验收记录和实时路径落在同一个位置：过程区末尾的旁注，不是正文的一段。
                     # 它要等这一轮的工具都还原完才加，否则会排在失败行前面。
                     notice = getattr(seg, '_history_notice', '')
@@ -858,7 +859,7 @@ class _ConversationRestoreMixin:
                     finish_turn()
                     needs_input = False
                     turn_error = ''
-                    failed = stopped = False
+                    failed = stopped = blocked = False
                     turn_head = None
                     assistant_row = None
                     assistant_body_parts = []
@@ -880,6 +881,7 @@ class _ConversationRestoreMixin:
                 # imported via contracts
                 cancelled_notices = {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}
                 needs_input = message.turn_status == 'needs_input'
+                blocked = message.turn_status == 'blocked'
                 failed = failed or message.turn_status == 'failed' or message.content == ERROR_NOTICE
                 stopped = stopped or message.turn_status == 'cancelled' or message.content in cancelled_notices
                 turn_error = message.turn_error or turn_error

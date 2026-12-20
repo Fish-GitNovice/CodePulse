@@ -26,6 +26,7 @@ from ..llm.errors import PromptTooLongError
 from ..llm.output import OutputContract, infer_output_contract
 from ..llm.serialization import sanitize_request_messages
 from ..prompt import gather_environment, render_capabilities, system_reminder
+from ..prompt.reminder import reply_focus
 from ..prompt.projection import is_builtin_system_prompt, project_system_prompt, render_tool_guidance
 from ..secret_guard import redact
 from ..tool import Result
@@ -33,7 +34,7 @@ from ..toolnames import BUILTIN_TOOL_NAMES
 from .events import ToolEvent, ToolPhase
 from .plan import PlanDoc, PlanStore
 from .repair_guard import RepairGuard
-from .reply_review import review_reply
+from .reply_review import ReviewResult, allows_style_hint, review_reply
 from .runner_helpers import DEFAULT_ESTIMATE_REQUEST, _TurnRunState, dynamic_tool_prompt_tokens, pkg_symbol
 from .types import (
     ERROR_NOTICE,
@@ -170,8 +171,7 @@ class _AgentPhasesMixin:
             turn_error: str = "",
             completion_report: dict[str, object] | None = None,
         ) -> None: ...
-        @staticmethod
-        def _usage(conv: Conversation, response: _Response, request: Request) -> None: ...
+        def _usage(self, conv: Conversation, response: _Response, request: Request) -> None: ...
         def _execute(
             self,
             calls: list[ToolCallComplete],
@@ -413,20 +413,36 @@ class _AgentPhasesMixin:
     ) -> AsyncGenerator[Event, None]:
         assert self.reply_review_provider is not None
         assert self._trace is not None
-        review = await review_reply(
-            self.reply_review_provider, request.messages, active_response.text,
-            trace=self._trace, iteration=iteration, screen=True,
-        )
+        if active_response.end is None or active_response.end.stop_reason not in {'stop', 'end_turn', 'stop_sequence'}:
+            review = ReviewResult(active_response.text, 'skipped')
+        else:
+            review = await review_reply(
+                self.reply_review_provider, request.messages, active_response.text,
+                trace=self._trace, iteration=iteration, screen=True, visible_chars=active_response.visible_chars,
+            )
         self.reply_review_status = review.status
         self.reply_review_elapsed_ms = review.elapsed_ms
         # The reviewer cannot retract already streamed text.
-        if review.text.startswith(active_response.text[:active_response.visible_chars]):
-            if review.text != active_response.text:
-                active_response.text = review.text
+        visible = active_response.text[:active_response.visible_chars]
+        revised = review.text
+        if len(revised) < len(visible) and visible.rstrip() == revised:
+            # Paragraph separators were already sent before the closing arrived.
+            # Preserve the exact bytes in both history and the live transcript.
+            revised = visible
+        if not revised.startswith(visible):
+            self.reply_review_status = 'invalid'
+        elif revised != active_response.text:
+            # Keep literals required by the original goal or a later user update,
+            # even when that instruction fell outside the reviewer's short context.
+            compact = revised.replace(' ', '')
+            constraints = await asyncio.to_thread(self._spec_constraints)
+            if any(item.kind == 'require' and item.literal.replace(' ', '') not in compact
+                   for item in constraints):
+                self.reply_review_status = 'accepted'
+            else:
+                active_response.text = revised
                 if active_response.end is not None:
                     active_response.end = replace(active_response.end, response_items=[])
-        else:
-            self.reply_review_status = 'invalid'
         if review.end is not None:
             # Account for the extra call without changing the
             # main conversation's context estimation anchor.
@@ -435,6 +451,9 @@ class _AgentPhasesMixin:
                 output_tokens=review.end.output_tokens,
                 cache_read=review.end.cache_read,
                 cache_write=review.end.cache_write or review.end.cache_creation,
+                input_includes_cache=review.end.input_includes_cache,
+                usage_purpose='reply_review',
+                elapsed_ms=review.elapsed_ms,
             )
         if self.reply_review_status in {'unavailable', 'invalid'}:
             yield Event(notice='本次回复的语气检查未完成，已保留原文。', notice_kind='reply_review')
@@ -839,6 +858,15 @@ class _AgentPhasesMixin:
             mode, iteration, budget=state.budget, deadline_closing=state.budget.closing,
             turn_contract=state.turn_contract, progress=state.progress, stalled=state.stalled, completion=completion,
         )
+        if (iteration == 1 and mode is PlanMode.NORMAL and not state.turn_contract
+                and not self._task_updates and conv.history and self.plan is None):
+            last = conv.history[-1]
+            if (last.role == 'user' and not last.tool_results and not last.images
+                    and not last.attachment_context and not last.steering_id
+                    and (len(conv.history) == 1 or conv.history[-2].turn_status != 'needs_input')):
+                focus = reply_focus(last.content)
+                if focus and allows_style_hint(conv.history) and is_builtin_system_prompt(self.system):
+                    reminder += '\n' + system_reminder(focus)
         if completion.ui.changed and self._tool_loading is not None and not final_round:
             preloads = {'start_preview', 'open_preview', 'deliver'}
             if 'read_image' not in {d['name'] for d in self._available_tool_definitions(mode)}:

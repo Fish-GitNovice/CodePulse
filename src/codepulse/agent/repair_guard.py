@@ -28,9 +28,10 @@ _NAME = r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*'
 # 「写 diagnosis.md」这类交付物措辞本身就是创建授权：用户点名要一个还不存在的
 # 文件时，把它当成"缺失需保护"的目标会让模型连它都写不出来（评测里连续三次
 # 被 missing_repair_target 挡下，最后只能把答案贴在聊天里）。
+_COPY_DEST = re.compile(r'复制[成到为至]|另存为')
 _CREATION = re.compile(
     r'新增|新建|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|移到|移至|移动到|迁移到'
-    r'|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|另存为|生成|落盘'
+    r'|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|复制[成到为至]|另存为|生成|落盘'
     r'|\b(?:add|create|implement|write|save|output|generate)\b', re.I)
 _MODIFY = re.compile(r'修复|修好|挂了|失败|优化|修改|改成|改为|只改|加一行|更新|替换|删除|\b(?:fix|repair|failing|fails|optimize|change|update|replace|delete)\b', re.I)
 _NEGATED_MODIFY = re.compile(
@@ -55,6 +56,7 @@ _INLINE_WRITE = re.compile(
     re.I,
 )
 _FORBID_MOD_START = re.compile(
+    r'不改(?!成|为|变)动?|'
     r'(?:绝对)?(?:不要|不许|禁止|严禁|绝不|不得|切勿|勿|不可|不允许|不能|不准|without|never|'
     r'(?:do|must|should)\s+not|don[\'’]t)\s*(?:再|去|对)?\s*'
     r'(?:修改|改动|更改|编辑|重写|覆盖|删除|移除|删改|'
@@ -102,7 +104,7 @@ def _path_token(value: str) -> str:
 
 
 def _creation_clauses(text: str) -> list[str]:
-    text = re.sub(r"(?:不要|不许|禁止|无需|无须|不需要|不允许|不能|不可|切勿|勿|不必|不用|不是|并非|不|避免|别|(?:do|must|should)\s+not|don.t|never|without)\s*(?:新建|新增|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|移到|移至|移动到|迁移到|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|另存为|生成|落盘|creat(?:e|ing)|add(?:ing)?|implement(?:ing)?|writ(?:e|ing)|sav(?:e|ing)|output|generat(?:e|ing))[^，,。;；\n]*", '', text, flags=re.I)
+    text = re.sub(r"(?:不要|不许|禁止|无需|无须|不需要|不允许|不能|不可|不得|不准|切勿|勿|不必|不用|不是|并非|不|避免|别|(?:do|must|should)\s+not|don.t|never|without)\s*(?:新建|新增|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|移到|移至|移动到|迁移到|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|复制[成到为至]|另存为|生成|落盘|creat(?:e|ing)|add(?:ing)?|implement(?:ing)?|writ(?:e|ing)|sav(?:e|ing)|output|generat(?:e|ing))[^，,。;；\n]*", '', text, flags=re.I)
     return [part for part in re.split(r'[，,。;；\n]', text) if _CREATION.search(part)]
 
 
@@ -110,6 +112,13 @@ def _authorized(target: _Target, clauses: list[str]) -> bool:
     for part in clauses:
         action = _CREATION.search(part)
         tail = part[action.end():] if action else ''
+        # A copy authorizes only its named destination, never a source or
+        # another file sharing its basename. No symbol creation is implied.
+        if action and _COPY_DEST.fullmatch(action.group()):
+            destination = _PATH.match(tail.lstrip(" \t\x60'\"“"))
+            if destination and target.kind == 'file' and Path(destination.group()) in (Path(target.name), target.path):
+                return True
+            continue
         tail = re.split(r'(?:并且?|同时|然后|再|\band\b)\s*(?:修复|修好|修改|优化|fix\b|repair\b|update\b)', tail, maxsplit=1, flags=re.I)[0]
         if re.search(r'(?<![A-Za-z0-9_])' + re.escape(target.name) + r'(?![A-Za-z0-9_])', tail):
             return True
@@ -138,6 +147,11 @@ def _split_clauses(text: str) -> list[str]:
 
 class RepairGuard:
     def __init__(self, goal: str, cwd: str) -> None:
+        # Chinese verbs and file names are both \w. Split action prefixes
+        # before matching paths, keeping the original message untouched.
+        if '复制' in goal or '另存为' in goal or '不改' in goal:
+            goal = re.sub(r'''(?<![A-Za-z0-9_/'"“\x60\\.-])(复制[成到为至]|另存为|不改(?!成|为|变)动?)(?=[\w./\\-])''',
+                          r'\1 ', goal)
         self._state: dict[_Target, str] = {}
         root = Path(cwd).resolve()
         self._root = root
@@ -263,14 +277,17 @@ class RepairGuard:
         if not goal or not (_FORBID_MOD_START.search(goal) or _STANDALONE_FORBID.search(goal)):
             return
         for part in creation_parts:
-            offset = 0
-            while (pos := goal.find(part, offset)) >= 0:
-                offset = pos + len(part)
-                for match in _PATH.finditer(part):
-                    path = resolve_target(match.group(), pos + match.start())
-                    if path.is_relative_to(root):
-                        self._deliverable_paths.add(path)
-                break
+            pos = goal.find(part)
+            if pos < 0:
+                continue
+            action = _CREATION.search(part)
+            copy = action and _COPY_DEST.fullmatch(action.group())
+            for match in _PATH.finditer(part, action.end() if action and copy else 0):
+                path = resolve_target(match.group(), pos + match.start())
+                if path.is_relative_to(root):
+                    self._deliverable_paths.add(path)
+                if copy:
+                    break
 
         def collect_dirs(segment: str) -> set[Path]:
             dirs: set[Path] = set()

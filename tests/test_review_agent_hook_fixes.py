@@ -155,6 +155,7 @@ def test_unknown_tool_limit_still_wins_over_the_wrap_up_round(tmp_path):
 
     assert len(provider.requests) == 1
     assert events[-1].stop_reason == "unknown_tool_limit"
+    assert conv.history[-1].turn_status == events[-1].outcome == "blocked"
 
 
 def test_subagent_final_text_carries_the_last_round_output(tmp_path):

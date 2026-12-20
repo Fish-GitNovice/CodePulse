@@ -26,6 +26,7 @@ from .types import (
     MAX_ITERATIONS,
     Event,
     PlanMode,
+    truncation_retry_guidance,
 )
 
 __all__ = [
@@ -51,4 +52,5 @@ __all__ = [
     "make_hook_subagent_runner",
     "pending_choice",
     "run_hook_subagent",
+    "truncation_retry_guidance",
 ]

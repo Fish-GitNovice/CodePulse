@@ -295,7 +295,6 @@ def test_resume_cached_run_warns_instead_of_stale_ok_and_runs_after_write(tmp_pa
         executed1.append(args)
         return Result('NEW OUTPUT')
 
-    import types
     agent1.registry.get('run').execute = exec_run1
     conv1 = Conversation()
     conv1.add_user('继续')

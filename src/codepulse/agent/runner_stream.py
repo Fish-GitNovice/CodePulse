@@ -41,7 +41,7 @@ from ..prompt import system_reminder
 from ..reasoning import DISCOVERED_THINKING_OUTPUT_BUDGET
 from ..tool import Result
 from .events import ToolEvent, ToolPhase
-from .reply_review import review_visible_chars
+from .reply_review import streaming_boundary, verbatim_reply
 from .runner_helpers import _TurnRunState, pkg_symbol
 from .types import (
     MALFORMED_TOOL_CALL_MAX_RETRIES,
@@ -124,6 +124,15 @@ def detect_leaked_tool_markup(
     return None
 
 
+def _remaining_backoff(delay: float, elapsed: float, error: Exception, emitted: bool) -> float:
+    """Count slow connection setup toward retry spacing, never a server cooldown."""
+    if elapsed < 1.0 or emitted or not isinstance(error, NetworkError) or isinstance(error, UpstreamError):
+        return delay
+    # Space attempt starts, not the end of a slow handshake and the next start.
+    # Keep a jittered pause even when the failed attempt consumed the interval.
+    return min(delay, max(0.1, delay / 8, delay - elapsed))
+
+
 def _compute_retry_delay(
     attempt: int,
     *,
@@ -173,6 +182,7 @@ class _AgentStreamMixin:
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncGenerator[Event, None]:
         record = self._trace.begin(request, self._trace_iteration)
         review_tail = self._reply_review_active() and request.output_contract is None
+        buffer_tail = review_tail and not verbatim_reply(request.messages)
         first = set()
         # Tool args arrive as JSON fragments. Keep the latest preview per call so
         # the UI can show path/query/command while the model is still streaming,
@@ -225,7 +235,7 @@ class _AgentStreamMixin:
                     if request.output_contract is None:
                         # Clean completed sentences stream immediately. Only a
                         # possible optional suffix waits for semantic review.
-                        visible = review_visible_chars(response.text) if review_tail else len(response.text)
+                        visible = streaming_boundary(response.text, response.visible_chars) if buffer_tail else len(response.text)
                         if visible > response.visible_chars:
                             chunk = response.text[response.visible_chars:visible]
                             response.visible_chars = visible
@@ -745,7 +755,6 @@ class _AgentStreamMixin:
                 request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(guidance)
             except (RateLimitError, NetworkError) as exc:
                 consecutive_retries += 1
-                state.total_retries += 1
                 if consecutive_retries > STREAM_MAX_RETRIES:
                     for tool_id, (name, arguments) in state.pending_tools.items():
                         yield Event(tool=ToolEvent(
@@ -758,7 +767,7 @@ class _AgentStreamMixin:
                 retry_max_delay = pkg_symbol('STREAM_RETRY_MAX_DELAY', STREAM_RETRY_MAX_DELAY)
                 retry_after_cap = pkg_symbol('STREAM_RETRY_AFTER_MAX_DELAY', STREAM_RETRY_AFTER_MAX_DELAY)
                 retry_jitter = pkg_symbol('STREAM_RETRY_JITTER', STREAM_RETRY_JITTER)
-                server_delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after is not None else None
+                server_delay = exc.retry_after if isinstance(exc, (RateLimitError, UpstreamError)) else None
                 if server_delay is not None:
                     if server_delay > retry_after_cap:
                         for tool_id, (name, arguments) in state.pending_tools.items():
@@ -776,6 +785,10 @@ class _AgentStreamMixin:
                         max_delay=retry_max_delay,
                         jitter=retry_jitter,
                     )
+                    response = state.active_response
+                    started = emitted or bool(response.text or response.calls or response.thinking_units
+                                              or response.tool_arg_units or response.thinking)
+                    delay = _remaining_backoff(delay, time.monotonic() - attempt_started, exc, started)
                 if emitted:
                     for tool_id, (name, arguments) in state.pending_tools.items():
                         yield Event(tool=ToolEvent(
@@ -786,14 +799,15 @@ class _AgentStreamMixin:
                     yield Event(reset_text=True)
                 state.active_response = _Response()
                 retry = RetryStatus(_retry_reason(exc), consecutive_retries, STREAM_MAX_RETRIES, time.monotonic() + delay)
-                display_secs = max(1, round(delay))
+                wait_label = f"{max(1, round(delay))} 秒后" if delay >= 0.5 else "即将"
                 yield Event(
-                    notice=f"{retry.reason}，{display_secs} 秒后自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…",
+                    notice=f"{retry.reason}，{wait_label}自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…",
                     notice_kind="retry",
                     retry=retry,
                 )
                 await asyncio.sleep(delay)
                 yield Event(retry=replace(retry, retry_at=None))
+                state.total_retries += 1
             except Exception:
                 for tool_id, (name, arguments) in state.pending_tools.items():
                     yield Event(tool=ToolEvent(

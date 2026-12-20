@@ -130,6 +130,8 @@ def _retry_too_long(exc: Exception, delay: float, max_delay: float = STREAM_RETR
     """
     message = (f"{exc}（接口要求等待 {delay:.0f} 秒，超过自动重试上限 "
                f"{max_delay:.0f} 秒，已停止本轮自动重试，请稍后再试）")
+    if isinstance(exc, UpstreamError):
+        return UpstreamError(message)
     return RateLimitError(message, retry_after=getattr(exc, "retry_after", None))
 
 
@@ -223,11 +225,9 @@ def _truncation_exhausted(
             f"{exc}。本轮输出上限是 {budget:,} tokens，已经是可用上限；"
             f"这个体量需要分次完成：{hint}，或把能力档位切到「极致」后重试。"
         )
-    terminal = ResponseIncompleteError(message)
+    terminal = ResponseIncompleteError(message, truncation_cause=cause)
     if attempts > 0:
         terminal.retries = attempts
-    if cause:
-        terminal.truncation_cause = cause
     return terminal
 
 
@@ -299,6 +299,7 @@ class Event:
     response_model: str = field(default="", compare=False)
     stream_output_tokens: int = field(default=0, compare=False)
     stream_elapsed_ms: float = field(default=0.0, compare=False)
+    usage_purpose: str = field(default="", compare=False)
 
 
 @dataclass

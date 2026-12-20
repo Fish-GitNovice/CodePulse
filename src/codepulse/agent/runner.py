@@ -508,9 +508,15 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
               completion_report: dict[str, object] | None = None) -> None:
         save_assistant_turn(conv, response, turn_status=turn_status, turn_error=turn_error, completion_report=completion_report)
 
-    @staticmethod
-    def _usage(conv: Conversation, response: _Response, request: Request) -> None:
-        record_turn_usage(conv, response, request)
+    def _usage(self, conv: Conversation, response: _Response, request: Request) -> None:
+        provider = getattr(self, "provider", None)
+        record_turn_usage(
+            conv,
+            response,
+            request,
+            model=str(getattr(provider, "model", "") or ""),
+            provider=str(getattr(provider, "name", "") or ""),
+        )
 
     @staticmethod
     def _cancel_results(calls: list[ToolCallComplete], notice: str = CANCELLED_NOTICE, code: str = "cancelled") -> list[ToolResultBlock]:
@@ -834,7 +840,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         all_unknown = bool(results) and all(item.is_error and self._result_code(item.content) == "unknown_tool" for item in results)
         state.unknown_rounds = state.unknown_rounds + 1 if all_unknown else 0
         if state.unknown_rounds >= self.max_unknown_tool_rounds:
-            conv.add_assistant(UNKNOWN_TOOL_NOTICE)
+            conv.add_assistant(UNKNOWN_TOOL_NOTICE, turn_status='blocked')
             await self._dispatch_hook(HookEvent.STOP, iter=iteration)
             state.outcome = 'blocked'
             yield Event(text=UNKNOWN_TOOL_NOTICE, done=True, outcome=state.outcome, stop_reason="unknown_tool_limit")

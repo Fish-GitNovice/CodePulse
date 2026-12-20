@@ -90,6 +90,17 @@ TOOL_ROUND = [TextDelta("准备读取"),
               StreamEnd(stop_reason="tool_calls")]
 
 
+def test_write_with_boolean_option_is_not_replayed_after_disconnect(tmp_path):
+    write = [ToolCallStart('w', 'write'),
+             ToolCallComplete('w', 'write', {'path': 'draft.md', 'content': 'test', 'overwrite': True}),
+             StreamEnd(stop_reason='tool_calls')]
+    events, provider = run(tmp_path, [write, [NetworkError('offline')], [TextDelta('完成'), StreamEnd()]])
+    results = [e.tool.result for e in events if e.tool and e.tool.result is not None]
+    assert len(results) == 1 and not results[0].is_error
+    assert (tmp_path/'draft.md').read_text(encoding='utf-8') == 'test'
+    assert provider.calls == 3 and error_of(events) is None
+
+
 def test_scattered_transient_errors_across_iterations_recover_independently(tmp_path):
     """长任务分散在多轮里的偶发抖动互不连累：单步恢复后连续计数清零。"""
     blip = NetworkError("OpenAI 连接失败：Connection error.")
@@ -254,6 +265,31 @@ def test_mid_stream_disconnect_rolls_back_and_recovers_cleanly(tmp_path):
     assert len(notices(events)) == 1
 
 
+def test_only_slow_network_failures_before_output_get_backoff_credit():
+    from codepulse.agent.runner_stream import _remaining_backoff
+
+    assert _remaining_backoff(4, 5, NetworkError('offline'), False) == 0.5
+    assert _remaining_backoff(1, 5, NetworkError('offline'), False) == 0.125
+    assert _remaining_backoff(8, 5, NetworkError('offline'), False) == 3
+    assert _remaining_backoff(16, 5, NetworkError('offline'), False) == 11
+    assert _remaining_backoff(16, 60, NetworkError('offline'), False) == 2
+    assert _remaining_backoff(4, 0, NetworkError('offline'), False) == 4
+    assert _remaining_backoff(4, 0.75, NetworkError('offline'), False) == 4
+    assert _remaining_backoff(4, 5, NetworkError('partial'), True) == 4
+    assert _remaining_backoff(4, 5, UpstreamError('503'), False) == 4
+    assert _remaining_backoff(4, 5, RateLimitError('429'), False) == 4
+
+
+def test_slow_connections_keep_exponential_start_spacing():
+    from codepulse.agent.runner_stream import _remaining_backoff
+
+    for interval in (0.75, 1, 2, 4, 8, 16, 30):
+        for elapsed in (1, 1.5, 5, 30):
+            pause = _remaining_backoff(interval, elapsed, NetworkError('offline'), False)
+            assert 0 < pause <= interval
+            assert elapsed + pause >= interval
+
+
 def test_jittered_backoff_stays_within_bounds_and_grows(tmp_path, backoff_delays):
     """退避按指数增长并带 ±25% 抖动，避免多子 Agent 同时重试产生惊群。"""
     events, provider = run(tmp_path, [[UpstreamError("503")] for _ in range(STREAM_MAX_RETRIES + 1)])
@@ -262,6 +298,31 @@ def test_jittered_backoff_stays_within_bounds_and_grows(tmp_path, backoff_delays
     expected_bases = [1.0, 2.0, 4.0, 8.0, 16.0]
     for delay, base in zip(backoff_delays, expected_bases):
         assert max(0.5, base * 0.75) <= delay <= min(30.0, base * 1.25)
+
+
+@pytest.mark.parametrize('seconds', [7, 600])
+def test_upstream_retry_after_and_actual_reconnects(tmp_path, monkeypatch, backoff_delays, seconds):
+    from types import SimpleNamespace
+
+    totals = []
+    original = Agent._finalize_turn_epilogue
+
+    async def record(self, *args, **kwargs):
+        totals.append(args[5])
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Agent, '_finalize_turn_epilogue', record)
+    cause = Exception('503')
+    cause.response = SimpleNamespace(headers={'retry-after': str(seconds)})
+    error = UpstreamError('503')
+    error.__cause__ = cause
+    events, provider = run(tmp_path, [[error], [TextDelta('恢复'), StreamEnd()]])
+    if seconds == 7:
+        assert backoff_delays == [7.0] and error_of(events) is None
+        assert provider.calls == 2 and totals == [1]
+    else:
+        assert not backoff_delays and isinstance(error_of(events), UpstreamError)
+        assert provider.calls == 1 and totals == [0]
 
 
 def test_parse_retry_after_supports_ms_numeric_and_http_date():

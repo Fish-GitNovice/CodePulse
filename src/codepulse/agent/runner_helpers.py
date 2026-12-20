@@ -116,7 +116,14 @@ def save_assistant_turn(
     )
 
 
-def record_turn_usage(conv: Conversation, response: _Response, request: Request) -> None:
+def record_turn_usage(
+    conv: Conversation,
+    response: _Response,
+    request: Request,
+    *,
+    model: str = "",
+    provider: str = "",
+) -> None:
     end = response.end
     if end is not None and (
         end.usage_available or end.input_tokens or end.cache_read or end.cache_creation or end.cache_write
@@ -129,6 +136,8 @@ def record_turn_usage(conv: Conversation, response: _Response, request: Request)
             input_includes_cache=end.input_includes_cache,
             messages=request.messages + [conv.history[-1]],
             request_overhead_tokens=request_overhead(request),
+            model=model,
+            provider=provider,
         )
 
 

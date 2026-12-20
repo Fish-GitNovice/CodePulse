@@ -376,7 +376,7 @@ class DesktopPendingQueue:
 
     def flush_queued_prompts(self) -> None:
         w = self.window
-        if w.busy or w._last_error or w._stopped:
+        if w.busy or w._last_error or w._stopped or getattr(w, '_turn_outcome', '') in {'needs_input', 'blocked'}:
             return
         message = next((item for item in w._pending_prompt_queue if item.kind == "queued"), None)
         if message is not None:
@@ -404,7 +404,8 @@ class DesktopPendingQueue:
                 w._pending_prompt_queue.remove(message)
                 w._remove_pending_row(message)
         w._sync_pending_messages()
-        if resume and not w.busy and not w._last_error and not w._stopped:
+        if (resume and not w.busy and not w._last_error and not w._stopped
+                and getattr(w, '_turn_outcome', '') not in {'needs_input', 'blocked'}):
             provisional = next(
                 (seg for seg in w._steering_rows.values()
                  if seg in w.transcript.messages and seg.is_blank()),

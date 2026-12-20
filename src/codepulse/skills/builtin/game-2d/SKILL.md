@@ -19,7 +19,7 @@ mode: inline
 3. **经典复刻查图与防漂移**：
    - 需要对照原版视觉时，先通过 `web_search` / `web_fetch` 获取清晰、无大黑边且场景一致的原版参考图；验收实战截图时同回合重新 `read_image` 参考图并排对照，避免长轮次后偏离原版构图、透视与配色。
 4. **实机实战双视口验收**：
-   - 使用 `python -m codepulse.ui_test <HTML路径或URL> --plan plan.json --output shots`（结合 `eval`/`wait`/`screenshot` 进入满场实战态），按正常玩法测试关键操作与重开，确认 0 控制台/页面报错、布局无溢出、双轴画布清晰。
+   - 使用 `python -m codepulse.ui_test <HTML路径或URL> --plan plan.json --output shots`（结合 `eval`/`wait`/`screenshot` 进入满场实战态，并覆盖 Boss/特殊技能等复杂绘制分支），按正常玩法测试关键操作与重开，确认 0 控制台/页面报错、0 Canvas 2D `ctx.save()/restore()` 状态栈泄漏（`ui_test` 会自动拦截帧间矩阵泄漏）、布局无溢出、双轴画布清晰。
    - 用 `read_image` 逐项核对**桌面与 `390×844` 窄屏**关键截图：亲点数完整网格列数与左右地标未裁切、单位数量齐全且实心着色、前景与背景画风融合一致、无大片空天空/硬边斑马投影/惨白受击穿帮/HUD 压字；集中修清阻塞缺陷与明显视觉差距（通常 2~3 轮内收敛）。
    - 验收通过后，调用 `deliver` 登记游戏主入口 HTML 文件（如 `index.html`，不要登记零散 JS/CSS 或截图），让回复底部直接展示可一键预览的产物卡片。
 
