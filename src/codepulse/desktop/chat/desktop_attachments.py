@@ -1177,7 +1177,7 @@ class SentFileChip(HoverTrackMixin, QWidget):
         return QSize(hint.width(), SENT_CHIP_HEIGHT)
 
     def refresh_theme(self) -> None:
-        family_css = typography.font_css(typography.UI_FONT_FAMILY)
+        family_css = typography.font_css(typography.UI_FONT_STACK)
         theme.style_widget(
             self.name_label,
             f'QLabel {{ color: @ink; background: transparent; border: none; padding: 0; margin: 0;'

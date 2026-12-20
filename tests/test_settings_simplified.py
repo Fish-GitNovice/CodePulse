@@ -77,6 +77,31 @@ def test_size_dropdown_follows_into_input_and_persists(window):
     page2.reject()
 
 
+def test_independent_ui_reading_and_code_sizes_round_trip(window):
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    page, bridge = _open_bridge(window)
+    ws = window.file_workspace
+    message = window._start_message("assistant", "正文 60 FPS")
+    try:
+        for reading, ui, code in [(18, 13, 17), (16, 13, 11), (16, 18, 11), (14, 0, 13)]:
+            data = {"fontSize": reading, "uiFontSize": ui, "codeSize": code}
+            assert json.loads(bridge.savePreferencesWithAck(json.dumps(data)))["ok"]
+            settle(window)
+            assert bridge.build_initial_state()["uiFontSize"] == ui
+            assert window.preferences.ui_font_size == ui
+            assert int(window._settings.value("preferences/ui_font_size")) == ui
+            assert typography.ui_px(14) == (ui or reading)
+            assert window.input.font().pixelSize() == reading
+            assert message.body.font().pixelSize() == reading
+            assert ws.document_text.font().pixelSize() == reading
+            for editor in (ws.text, ws.diff, ws.terminal_page.output):
+                editor.ensurePolished()
+                assert editor.document().defaultFont().pixelSize() == code
+    finally:
+        page.reject()
+
+
 def test_expanded_general_and_permission_controls_drive_runtime_behavior(window):
     page, bridge = _open_bridge(window)
 

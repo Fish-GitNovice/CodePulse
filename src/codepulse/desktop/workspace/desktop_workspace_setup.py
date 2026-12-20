@@ -592,14 +592,13 @@ class _WorkspaceSetupMixin:
         self.document_preview.setOpenLinks(False)
         self.document_preview.setOpenExternalLinks(False)
         self.document_preview.anchorClicked.connect(lambda url: self.open_url(url.toString()))
-        self.document_preview.setFont(text_font(16))
         self.document_preview.setContentsMargins(0, 0, 0, 0)
         self.document_preview.document().setDocumentMargin(16)
         self.pages.addWidget(self.document_preview)
         self.document_text = RevealPlainTextEdit()
         self.document_text.setObjectName('workspaceDocumentText')
         self.document_text.setReadOnly(True)
-        self.document_text.setFont(text_font(16))
+        self.sync_reading_preferences(typography.BODY_SIZE, typography.FONT_FAMILY)
         self.pages.addWidget(self.document_text)
         self.home = WorkbenchHome(self, self._action_icon)
         self.pages.addWidget(self.home)
@@ -653,6 +652,20 @@ class _WorkspaceSetupMixin:
         self.divider = WorkspaceEdge(self)
         self.divider.setObjectName('workspaceDivider')
         self.divider.raise_()
+
+    def sync_reading_preferences(self, size, family):
+        """Keep both reading surfaces independent of sidebar and toolbar scaling."""
+        if (size, family) == getattr(self, "_reading_preferences", None):
+            return
+        self._reading_preferences = (size, family)
+        font = text_font(size, family=family, scaled=False)
+        sheet = (f"font-family:{typography.font_css(family)}; font-size:{size}px;"
+                 f" font-weight:{typography.font_weight(family)};")
+        for widget in (self.document_preview, self.document_text):
+            widget.setProperty("codepulseAbsoluteTypography", True)
+            widget.setFont(font)
+            widget.setStyleSheet(sheet)
+        self.document_preview.set_reading_font(size, family)
 
     def apply_palette(self):
         self._palette_pending = False

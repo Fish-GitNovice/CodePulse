@@ -106,7 +106,7 @@ class _GlassAppearanceMixin:
         workspace = getattr(self, "file_workspace", None)
         if workspace is not None and hasattr(workspace, "sync_code_preferences"):
             workspace.sync_code_preferences(
-                font_size=getattr(appearance, "code_font_size", 13),
+                font_size=getattr(appearance, "code_font_size", 14),
                 word_wrap=getattr(preferences, "code_word_wrap", True),
                 terminal_shell=getattr(preferences, "terminal_shell", "auto"),
                 terminal_scrollback=getattr(preferences, "terminal_scrollback", 2000),
@@ -128,6 +128,8 @@ class _GlassAppearanceMixin:
                     or (transcript is not None and getattr(transcript, "appearance", None) is None)):
                 self._apply_appearance(appearance, fields=None)
         visual_shell.sync_visual_effects(self)
+        from codepulse.quota_feature import set_enabled as set_provider_quota_flag
+        set_provider_quota_flag(bool(getattr(preferences, "provider_quota_enabled", False)))
 
     def _sync_proxy_env(self, proxy_url: str):
         """将设置中的网络代理实时同步到进程环境，留空时恢复初始环境变量。"""
@@ -490,9 +492,11 @@ class _GlassAppearanceMixin:
             return
         full = fields is None or "theme" in fields
         fonts_changed = fields is None or bool(fields & {"chat_font_size", "chat_font_family"})
-        if fonts_changed:
+        if fonts_changed or "ui_font_size" in fields:
             from codepulse.desktop.theme.desktop_scaling import apply_font_size
-            apply_font_size(self, preferences.chat_font_size)
+            apply_font_size(self, preferences.ui_font_size or preferences.chat_font_size)
+        if fonts_changed:
+            self.file_workspace.sync_reading_preferences(preferences.chat_font_size, preferences.chat_font_family)
         # 容器部分（滚动条、边距）永远当场生效；逐条重排消息由 `live` 决定。
         # smooth 与 apply_theme 同一份判断：对话进行中时逐条重贴也切片，别把
         # 圆环/忙线堵在事件队列里。
@@ -503,7 +507,7 @@ class _GlassAppearanceMixin:
             self.file_workspace.sync_scrollbars(preferences.scrollbar_width)
             self._sync_transcript_right_chrome()
         if (full or 'code_font_size' in fields) and hasattr(self.file_workspace, "sync_code_preferences"):
-            self.file_workspace.sync_code_preferences(font_size=getattr(preferences, "code_font_size", 13))
+            self.file_workspace.sync_code_preferences(font_size=getattr(preferences, "code_font_size", 14))
         automation = self._automation_page
         if automation is not None:
             automation.detail.apply_appearance(

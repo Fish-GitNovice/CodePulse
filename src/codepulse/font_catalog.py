@@ -11,8 +11,8 @@ FONT_FAMILY = BUNDLED_FAMILY
 LEGACY_FONT_FAMILY = "Noto Sans SC"
 # Native UI styles use 400/500/700. Intermediate weights must go through
 # desktop_typography.apply_font_weight; Windows can misrender inferred VF faces.
-# Inter covers Latin/ASCII/digits for prose and UI, while CJK falls back cleanly;
-# code, inline code, terminal, and diff stacks lead with Google Sans Code.
+# Inter leads the interface and general fallback stack. Chat explicitly
+# requests its reading family so the default face can supply its own digits.
 FONT_STACK = (
     LATIN_FONT_FAMILY,
     FONT_FAMILY,
@@ -22,8 +22,7 @@ FONT_STACK = (
     "PingFang SC",
     "Segoe UI",
 )
-# Interface controls and navigation share the bundled native Medium face.
-# Reading and controls have separate entry points but now share one default.
+# Controls and navigation keep Inter first and use the rounded face for CJK.
 UI_FONT_FAMILY = BUNDLED_FAMILY
 UI_FONT_STACK = tuple(dict.fromkeys((
     LATIN_FONT_FAMILY, BUNDLED_FAMILY, "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", *FONT_STACK,
@@ -65,11 +64,13 @@ def font_weight(family=None, *, mono=False):
 def font_families(family=None, *, mono=False):
     if mono:
         return list(dict.fromkeys((CODE_FONT_FAMILY, "Consolas", *FONT_STACK)))
-    if isinstance(family, (list, tuple)):
-        return list(dict.fromkeys((LATIN_FONT_FAMILY, *family, *FONT_STACK)))
-    if family:
-        return list(dict.fromkeys((LATIN_FONT_FAMILY, family, *FONT_STACK)))
-    return list(FONT_STACK)
+    # Keep the rounded face's Latin, digits and CJK on the same metrics.
+    # Reusing an already resolved chat stack must preserve its leading face.
+    if not family:
+        return list(FONT_STACK)
+    choices = family if isinstance(family, (list, tuple)) else (family,)
+    primary = BUNDLED_FAMILY if choices[0] == BUNDLED_FAMILY else LATIN_FONT_FAMILY
+    return list(dict.fromkeys((primary, *choices, *FONT_STACK)))
 
 
 def font_css(family=None, *, mono=False):

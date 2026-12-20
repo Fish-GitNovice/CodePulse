@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.font_catalog import UI_FONT_STACK_CSS, WORKSPACE_MONO_FONT_STACK_CSS
 
 
@@ -36,8 +35,7 @@ def build_workspace_stylesheet(
             QWidget#fileWorkspace {{ background:transparent; color:{ink}; border:0; font-family:{ui_sans_css}; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-family:{ui_sans_css}; font-size:12.5px; font-weight:500; border:0; }}
             #fileWorkspace QPlainTextEdit {{ font-family:{code_mono_css}; font-size:13px; font-weight:400; }}
-            #fileWorkspace QTextBrowser {{ background:transparent; color:{ink}; selection-background-color:{text_selection}; selection-color:{text_selection_ink}; padding:0; font-size:16px; }}
-            #fileWorkspace QPlainTextEdit#workspaceDocumentText {{ font-family:{typography.font_css()}; font-size:16px; }}
+            #fileWorkspace QTextBrowser {{ background:transparent; color:{ink}; selection-background-color:{text_selection}; selection-color:{text_selection_ink}; padding:0; }}
             #fileWorkspace QTabBar#artifactViewModes::tab {{ border:0; padding:4px 10px 6px 10px; min-width:24px; color:{muted}; background:transparent; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:selected {{ background:{elevated}; color:{ink}; border-radius:6px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:disabled {{ color:{theme.token('faint')}; }}
@@ -57,7 +55,6 @@ def build_workspace_stylesheet(
             #fileWorkspace #workspaceBrowserUrl {{ background:transparent; border:0; border-radius:0; padding:0; color:{ink}; }}
             #fileWorkspace #workspaceBrowserUrl:focus {{ background:transparent; }}
             #fileWorkspace #workspaceBrowserBody {{ background:transparent; }}
-            #fileWorkspace #workspaceTerminalOutput {{ font-family:{code_mono_css}; background:transparent; padding:0; font-size:14px; }}
             #fileWorkspace #workspaceTerminalShell {{ font-family:{code_mono_css}; font-size:11px; }}
             #fileWorkspace #workspaceTerminalWhere {{ color:{muted}; font-size:12px; }}
             #fileWorkspace #workspaceTerminalMark {{ color:{muted}; }}
@@ -156,6 +153,6 @@ def build_workspace_stylesheet(
             #fileWorkspace #workspaceChangePrompt {{ color:{theme.token('muted')}; font-size:13px; padding:24px; }}
             #fileWorkspace #workspaceChangeToolbar {{ padding:0; }}
             #fileWorkspace QPlainTextEdit#workspaceDiff {{ border:0; border-radius:0; padding:0; }}
-            #fileWorkspace #workspaceTerminalOutput {{ font-family:{code_mono_css}; padding:0; font-size:14px; background:transparent; }}
+            #fileWorkspace #workspaceTerminalOutput {{ font-family:{code_mono_css}; padding:0; background:transparent; }}
         """
     return qss, ink, muted, ui_sans_css, code_mono_css

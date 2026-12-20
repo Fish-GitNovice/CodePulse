@@ -24,7 +24,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
 from codepulse.font_catalog import (
     BODY_SIZE, CHAT_FONT_BOUNDS, CODE_FONT_FAMILY, FONT_FAMILY, FONT_STACK as FONT_STACK,
     FONT_STACK_CSS as FONT_STACK_CSS, LATIN_FONT_FAMILY, UI_SIZE,
-    WORKSPACE_MONO_FONT_STACK, font_css as font_css, font_families, font_weight,
+    WORKSPACE_MONO_FONT_STACK, WORKSPACE_MONO_FONT_STACK_CSS, font_css as font_css, font_families, font_weight,
 )
 from codepulse.font_catalog import BUNDLED_FAMILY, UI_FONT_FAMILY, UI_FONT_STACK
 
@@ -46,16 +46,9 @@ CHAT_HEADING_DROP_RATIO = .28
 CHAT_LIST_ITEM_GAP_RATIO = .34
 CHAT_NESTED_LIST_GAP_RATIO = .18
 CHAT_QUOTE_GAP_RATIO = .34
-# 正文标题相对正文字号的倍数（h1/h2/h3；h4 及以下统一取 tail）。
-#
-# 克制阶梯（参考成熟桌面工作区排版）：章节层级主要靠 700 字重、上方 LIFT 留白
-# 与适度字号差一起成立，不靠巨幅放大抢占整屏——14px 正文下 h3=16 / h2=17 / h1=18，
-# 15px 正文下 h3=17 / h2=18 / h1=20，既清晰起块又不把列表/长回复撑散。
-CHAT_HEADING_SCALES = {1: 1.32, 2: 1.22, 3: 1.12}
-CHAT_HEADING_TAIL_SCALE = 1.05
 # 行内代码芯片（`permissions.yaml`、`index.html`）相对正文的缩放。
 #
-# 正文拉丁字形使用 Inter，行内代码使用 Google Sans Code；取 1.0 保持二者字号一致，
+# 行内代码使用 Google Sans Code，取 1.0 保持与正文字号一致，
 # 避免同一句里的 `index.html` 比紧邻的裸文件名 `styles.css` 小一圈。
 INLINE_CODE_SCALE = 1.0
 # 侧栏会话行的标题字号。会话悬浮卡（`HoverCard`）的标题也是**同一段文字**，
@@ -111,6 +104,23 @@ def font_base(font, fallback=None):
 
 def chat_line_height(size):
     return round(size * CHAT_LINE_HEIGHT_RATIO)
+
+
+def chat_heading_size(size, level):
+    """Keep adjacent levels distinct even at 13px and limit growth at 18px."""
+    return size + {1: 3, 2: 2, 3: 1}.get(level, 0)
+
+
+def text_brush(color: QColor) -> QBrush:
+    """Keep Windows text edges grayscale even on opaque table and code fills."""
+    # DirectWrite can use LCD masks for a solid pen despite NoSubpixelAntialias.
+    # A constant gradient selects grayscale masks. Preserve color() as well
+    # because theme changes and emphasis detection read it back from the brush.
+    gradient = QLinearGradient(0, 0, 0, 1)
+    gradient.setStops([(0, color), (1, color)])
+    brush = QBrush(gradient)
+    brush.setColor(color)
+    return brush
 
 
 def chat_heading_lift_ratio(level):
@@ -592,6 +602,16 @@ def workspace_mono_font(size=BODY_SIZE, *, scaled=True):
     # Match inline code/file preview crispness (PreferFullHinting + greyscale AA).
     font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
     return font
+
+
+def apply_workspace_code_font(editor, size):
+    """Pin the requested editor/terminal pixels through parent QSS repolishing."""
+    editor.setProperty("codepulseAbsoluteTypography", True)
+    sheet = (f"QPlainTextEdit {{ font-family:{WORKSPACE_MONO_FONT_STACK_CSS};"
+             f" font-size:{size}px; font-weight:400; }}")
+    if editor.styleSheet() != sheet:
+        editor.setStyleSheet(sheet)
+    editor.setFont(workspace_mono_font(size, scaled=False))
 
 
 def control_font(size=UI_SIZE, *, mono=False, scaled=True):

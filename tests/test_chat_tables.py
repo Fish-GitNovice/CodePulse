@@ -4,7 +4,7 @@ import time
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QContextMenuEvent
+from PySide6.QtGui import QContextMenuEvent, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -191,6 +191,8 @@ def test_table_reflows_on_font_and_width_changes_without_clipping(app, streamed)
     ('| 参数 | 说明 |\n|---|---|\n| 模型 | 当前项目默认模型 |\n| 超时 | 请求超过时限后重试 |', 'description', None),
     ('| 维度 | 方案 A | 方案 B |\n|---|---|---|\n| 场景 | 本地调试 | 线上服务 |\n| 特点 | 易于启动 | 支持团队协作 |', 'comparison', None),
     ('| 版本 | 耗时 | 成功率 |\n|---|---|---|\n| 基线 | 1,240 ms | 92% |\n| 优化后 | 860 ms | 99% |', 'data', 1),
+    ('| 场景 | 优化前 | 优化后 |\n|---|---|---|\n| 菜单 | 11.7 FPS | 44.7 FPS |\n| 第一波 | 20.4 fps | 60 FPS |', 'data', 2),
+    ('| 设备 | 刷新率 | 吞吐量 |\n|---|---|---|\n| A | 120 Hz | 4.5 MB/s |\n| B | 60 Hz | 3 MiB/s |', 'data', 1),
 ])
 def test_real_content_selects_presentation_and_preserves_copy(app, source, kind, numeric_column):
     row = ChatMessage('assistant', '')
@@ -354,6 +356,46 @@ def test_table_cells_stay_vertically_centered_for_inline_code_and_wrapped_rows(a
     row.deleteLater()
 
 
+@pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
+def test_mixed_table_text_has_no_lcd_fringes_after_theme_switch(app, ratio):
+    before = theme.current()
+    theme.set_theme('dark')
+    row = ChatMessage('assistant', '')
+    try:
+        row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        row.set_width(400)
+        row.show()
+        row.apply_appearance(Preferences(theme='dark', chat_font_size=16))
+        row.append('| 场景 | 优化后（DPR 1） |\n| --- | ---: |\n| 约 339 发弹幕 | 38.3 FPS |')
+        row.stream.finish()
+        for mode in ('dark', 'light', 'dark'):
+            theme.set_theme(mode)
+            row.apply_appearance(Preferences(theme=mode, chat_font_size=16))
+            settle(app)
+            browser = row.body
+            viewport = browser.viewport().rect()
+            image = QImage(round(viewport.width() * ratio), round(viewport.height() * ratio),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(ratio)
+            image.fill(Qt.GlobalColor.transparent)
+            with QPainter(image) as painter:
+                browser._paint_layers_onto(painter, viewport, draw_document=True)
+            table, = tables(browser.document())
+            rect, columns, rows = table_geometry(browser.document(), table)
+            # Both right-hand cells contain only neutral inks on a slightly
+            # blue-tinted surface. LCD masks introduce much wider RGB splits.
+            for top, bottom in ((rect.top(), rows[0]), (rows[0], rect.bottom())):
+                pixels = [image.pixelColor(x, y).getRgb()[:3]
+                          for y in range(round((top + 4) * ratio), round((bottom - 4) * ratio))
+                          for x in range(round((columns[0] + 5) * ratio), round((rect.right() - 6) * ratio))]
+                assert max(p[0] for p in pixels) - min(p[0] for p in pixels) > 100
+                assert max(max(p) - min(p) for p in pixels) <= 8
+    finally:
+        row.close()
+        row.deleteLater()
+        theme.set_theme(before)
+
+
 @pytest.mark.parametrize('palette', ['light', 'dark'], indirect=True)
 def test_minimalist_table_paints_clean_header_row_and_inline_code_pills(app, palette):
     row = ChatMessage('assistant', '')
@@ -370,7 +412,7 @@ def test_minimalist_table_paints_clean_header_row_and_inline_code_pills(app, pal
     settle(app)
     table, = tables(row.body.document())
     header_fmt = table.cellAt(0, 0).firstCursorPosition().block().begin().fragment().charFormat()
-    assert header_fmt.fontWeight() == 600
+    assert header_fmt.fontWeight() == 700
     assert header_fmt.foreground().color() == theme.token_color('ink_soft')
 
     capture = row.body.viewport().grab().toImage()

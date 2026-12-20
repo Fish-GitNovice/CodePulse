@@ -785,7 +785,7 @@ class ChatMessage(CodeCardMixin, QWidget):
     def _body_stylesheet(self) -> str:
         return (
             f"font-family:{typography.font_css(self.font_family)};"
-            " font-weight:400;"
+            f" font-weight:{typography.font_weight(self.font_family)};"
             f" font-size:{self.font_size}px; color:{self._ink()};"
             " background:transparent; border:none;"
         )
@@ -903,7 +903,7 @@ class ChatMessage(CodeCardMixin, QWidget):
                     merge.setPosition(start)
                     merge.setPosition(start + length, QTextCursor.MoveMode.KeepAnchor)
                     style = QTextCharFormat()
-                    style.setForeground(QColor(target))
+                    style.setForeground(typography.text_brush(QColor(target)))
                     merge.mergeCharFormat(style)
             finally:
                 merge.endEditBlock()

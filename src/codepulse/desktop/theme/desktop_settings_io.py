@@ -39,7 +39,7 @@ def settings_for_write(settings):
 def audit_path(settings) -> Path:
     filename = settings.fileName()
     if filename.startswith("\\HKEY_") or Path(filename).resolve() == desktop_settings_path().resolve():
-        return Path.home() / ".codepulse" / "logs" / f"appearance-{os.getpid()}.jsonl"
+        return user_path("logs") / f"appearance-{os.getpid()}.jsonl"
     return Path(filename).with_name(Path(filename).name + f".appearance-{os.getpid()}.jsonl")
 
 

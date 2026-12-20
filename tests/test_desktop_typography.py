@@ -26,12 +26,12 @@ def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
     assert set(QFontDatabase.styles(CODE_FONT_FAMILY)) >= {"Regular", "Medium", "Bold"}
     font = typography.text_font(family=BUNDLED_FAMILY)
     info = QFontInfo(font)
-    assert info.family() == LATIN_FONT_FAMILY and info.styleName() == "Medium"
-    assert font.families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
+    assert info.family() == BUNDLED_FAMILY and info.styleName() == "Medium"
+    assert font.families()[:2] == [BUNDLED_FAMILY, LATIN_FONT_FAMILY]
     font.setWeight(QFont.Weight.Bold)
     assert QFontInfo(font).styleName() == "Bold"
-    latin_raw = QRawFont.fromFont(font)
-    assert all(latin_raw.supportsCharacter(ord(character)) for character in "CodePulse0123")
+    rounded_raw = QRawFont.fromFont(font)
+    assert all(rounded_raw.supportsCharacter(ord(character)) for character in "帧率1440×900 38.3 FPS")
     code_font = typography.text_font(family=BUNDLED_FAMILY, mono=True)
     assert QFontInfo(code_font).family() == CODE_FONT_FAMILY
     cjk_font = QFont(BUNDLED_FAMILY)
@@ -69,7 +69,7 @@ def test_sidebar_uses_bundled_medium_without_changing_reading_fonts(qapp):
     assert typography.text_font(13).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
 
 
-def test_all_project_fonts_render_ui_in_inter_code_in_google_sans_code_and_chinese_in_bundled_cjk(qapp):
+def test_default_chat_keeps_mixed_text_in_one_face_and_preserves_ui_and_code_fonts(qapp):
     from PySide6.QtGui import QTextLayout
     from codepulse.desktop.theme.desktop_ui import display_font, mono_font, navigation_font, ui_font
 
@@ -81,6 +81,11 @@ def test_all_project_fonts_render_ui_in_inter_code_in_google_sans_code_and_chine
         layout.endLayout()
         return {run.rawFont().familyName() for run in layout.glyphRuns()}
 
+    for size in (13, 16, 18):
+        for factory in (typography.text_font, typography.emphasis_font):
+            font = factory(size, family=FONT_FAMILY)
+            assert families_for("实测帧率 1440×900 共 339 发 38.3 FPS", font) == {BUNDLED_FAMILY}
+            assert typography.font_families(font.families()) == font.families()
     for font in (
         typography.text_font(14),
         typography.control_font(14),

@@ -8,7 +8,7 @@ from shiboken6 import isValid
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QCursor, QFont, QFontMetrics, QFontMetricsF,
+    QCursor, QFont, QFontMetrics, QFontMetricsF,
     QPainter, QPainterPath, QPen, QTextLayout, QTextOption,
 )
 from PySide6.QtWidgets import (
@@ -204,6 +204,16 @@ def _split_status_badge(verb: str) -> tuple[str, str, str]:
     return '', '', verb
 
 
+def paint_activity_row_pill(painter: QPainter, rect: QRectF, radius: float = 6.0) -> None:
+    """Activity 行悬停/聚焦底框：实色抬起面 + 1 物理像素描边。
+
+    旧画法拿通用 `hover` 叠 alpha 140：压在 #08090c 页底上实测只剩 RGB(19,20,26)，
+    与背景仅差 11 级亮度，肉眼几乎看不见。改用 `composer_hover` 实色并补一圈
+    `border_strong`，底框边界在冷黑曜石底上清楚可辨。
+    """
+    theme.paint_surface(painter, rect, radius, fill="composer_hover", border="border_strong")
+
+
 class RowTitle(ContentHitButton):
     """工具行标题：动作与目标分层排版，异常状态以柔和胶囊提示。
 
@@ -242,7 +252,7 @@ class RowTitle(ContentHitButton):
         from codepulse.desktop.chat.desktop_chat import ChatMessage
         while owner is not None and not isinstance(owner, ChatMessage):
             owner = owner.parentWidget()
-        family = owner.font_family if owner is not None else typography.FONT_FAMILY
+        family = owner.font_family if owner is not None else None
         base_size = owner.font_size if owner is not None else typography.ui_px(BODY_SIZE)
         size = max(12, base_size - 1)
         typo_key = (family, size)
@@ -462,11 +472,7 @@ class RowTitle(ContentHitButton):
             if hover:
                 pill = self.interactive_rect().adjusted(-3, 2, 2, -2).intersected(self.rect())
                 if pill.width() > 4 and pill.height() > 4:
-                    fill = QColor(theme.token_color('hover'))
-                    fill.setAlpha(140 if theme.is_dark() else 160)
-                    path = QPainterPath()
-                    path.addRoundedRect(QRectF(pill), 6.0, 6.0)
-                    painter.fillPath(path, fill)
+                    paint_activity_row_pill(painter, QRectF(pill))
 
             if badge_label and badge_w > 0:
                 bg_token, fg_token = {

@@ -1,6 +1,7 @@
 # Bundled fonts
 
-Surface UI and reading Latin/English text across the project uses the unmodified
+The default chat and composer use Resource Han Rounded CN for Chinese,
+Latin text and numbers together. Interface controls and general Latin text use the unmodified
 Inter variable TrueType fonts (`Inter-Variable.ttf` and `Inter-Italic-Variable.ttf`,
 SIL OFL 1.1 in `Inter-OFL.txt`, [Google Fonts source](https://github.com/google/fonts/tree/main/ofl/inter)),
 falling back to CJK families for Chinese characters.

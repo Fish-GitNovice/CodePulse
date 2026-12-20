@@ -27,9 +27,9 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.chat.desktop_stream import MarkdownStream, set_prepared_markdown
 from codepulse.desktop.workspace.desktop_tables import (
-    TABLE_CELL_BLOCK, reflow_tables, strip_leading_empty_header_blocks, style_tables,
+    TABLE_CELL_BLOCK, is_quantity, reflow_tables, strip_leading_empty_header_blocks, style_tables,
 )
-from codepulse.desktop.theme.desktop_typography import BODY_SIZE, text_font
+from codepulse.desktop.theme.desktop_typography import BODY_SIZE, text_brush, text_font
 from codepulse.stream_markdown import (
     PlainLabelStream, _fence_closer, _is_nested_fence_closer, _match_fence_opener_indent,
     _match_nested_fence_opener, _strip_fence_indent, fence_blocks,
@@ -132,7 +132,7 @@ def _is_between_code_fragments(items, index):
 BOLD_HEADING_MAX_CHARS = 30
 # 以这些收尾的是句子/标签，不是标题。
 BOLD_HEADING_TAIL = '。！？.!?；;，,、：:'
-_NUMBERED_ITEM_PREFIX = re.compile(r'^(?:\d+[.)、．]\s*|[（(]\d+[)）]\s*)')
+_NUMBERED_ITEM_PREFIX = re.compile(r'^(?:\d+(?:\.(?!\d)|[)、．])|[（(]\d+[)）])')
 
 
 def _standalone_bold(block):
@@ -143,6 +143,10 @@ def _standalone_bold(block):
     if text[-1] in BOLD_HEADING_TAIL:
         return False
     if _NUMBERED_ITEM_PREFIX.match(text):
+        return False
+    # Keep bold measurements at body size, including labels such as 约 44.7 FPS.
+    result = re.search(r'[¥￥$€£+−-]?\d[\d.,\u202f]*\s*[^\s\d]*$', text)
+    if result and is_quantity(result.group()) and (not result.start() or not text[-1].isdigit()):
         return False
     visible = 0
     bold = 0
@@ -612,7 +616,7 @@ class CodeCardMixin:
         cursor.setPosition(0)
         cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         ink = QTextCharFormat()
-        ink.setForeground(theme.color(typography.INK))
+        ink.setForeground(text_brush(theme.color(typography.INK)))
         cursor.mergeCharFormat(ink)
         self._normalize_text_fonts(0, end, document=scratch)
         code_ranges = self._code_block_ranges(document=scratch)
@@ -724,11 +728,7 @@ class CodeCardMixin:
             if in_code:
                 line_height = self.font_size+10
             if level:
-                # 倍数而不是固定偏移：见 `typography.CHAT_HEADING_SCALES` 的说明。
-                min_bump = 2 if level <= 3 else 1
-                size = max(self.font_size + min_bump, round(
-                    self.font_size * typography.CHAT_HEADING_SCALES.get(
-                        level, typography.CHAT_HEADING_TAIL_SCALE)))
+                size = typography.chat_heading_size(self.font_size, level)
                 gap = round(self.font_size * typography.chat_heading_lift_ratio(level))
                 layout.setTopMargin(0 if at_start and block.position() == start else gap)
                 layout.setBottomMargin(round(self.font_size * typography.CHAT_HEADING_DROP_RATIO))
@@ -760,7 +760,7 @@ class CodeCardMixin:
                         if (not emphasis.hasProperty(QTextFormat.Property.ForegroundBrush)
                                 or fg in {typography.LIGHT_INK, typography.DARK_INK,
                                           typography.LIGHT_STRONG_INK, typography.DARK_STRONG_INK}):
-                            emphasis.setForeground(theme.color(typography.STRONG_INK))
+                            emphasis.setForeground(text_brush(theme.color(typography.STRONG_INK)))
                     cursor.setPosition(position)
                     cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(emphasis)
@@ -798,7 +798,7 @@ class CodeCardMixin:
                             runs.append((fragment.position(), fragment.length(), fmt))
                     iterator += 1
                 for position, length, fmt in runs:
-                    fmt.setForeground(quote_ink)
+                    fmt.setForeground(text_brush(quote_ink))
                     cursor.setPosition(position)
                     cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(fmt)
@@ -992,10 +992,10 @@ class CodeCardMixin:
                 if len(highlighted) >= budget:
                     break
         accent_style = QTextCharFormat()
-        accent_style.setForeground(theme.token_color("inline_code_accent"))
+        accent_style.setForeground(text_brush(theme.token_color("inline_code_accent")))
         accent_style.setBackground(QBrush(Qt.BrushStyle.NoBrush))
         normal_style = QTextCharFormat()
-        normal_style.setForeground(theme.token_color("inline_code"))
+        normal_style.setForeground(text_brush(theme.token_color("inline_code")))
         normal_style.setBackground(QBrush(Qt.BrushStyle.NoBrush))
         cursor = QTextCursor(document)
         for position, length, _, _, _ in spans:
@@ -1152,7 +1152,7 @@ class CodeCardMixin:
             block = block.next()
         if not spans:
             return
-        color = theme.token_color('link')
+        color = text_brush(theme.token_color('link'))
         plain_link = QTextCharFormat()
         plain_link.setForeground(color)
         cursor = QTextCursor(document)
@@ -1256,7 +1256,7 @@ class CodeCardMixin:
             cursor.mergeCharFormat(style)
         if strong_ranges:
             strong_style = QTextCharFormat()
-            strong_style.setForeground(strong_ink)
+            strong_style.setForeground(text_brush(strong_ink))
             for begin, finish in strong_ranges:
                 cursor.setPosition(begin)
                 cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
@@ -1672,10 +1672,10 @@ class CodeCardMixin:
         formats = {}
         for kind in ("comment", "key", "string", "number", "keyword", "method", "type"):
             fmt = QTextCharFormat()
-            fmt.setForeground(theme.token_color("code_" + kind))
+            fmt.setForeground(text_brush(theme.token_color("code_" + kind)))
             formats[kind] = fmt
         ink = QTextCharFormat()
-        ink.setForeground(theme.token_color("code_ink"))
+        ink.setForeground(text_brush(theme.token_color("code_ink")))
         cursor = QTextCursor(document)
         for begin, finish in ranges:
             cursor.setPosition(begin)

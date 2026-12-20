@@ -17,6 +17,9 @@ from codepulse.desktop.workspace.desktop_tables import strip_leading_empty_heade
 
 READING_WIDTH = 960
 CODE_RADIUS = 4
+# A 1px collapsed border can split across adjacent pixels at fractional DPR,
+# leaving vertical strokes almost invisible on the white reading surface.
+GRID_WIDTH = 4 / 3
 CODE_FRAME = QTextFormat.Property.UserProperty + 104
 RULE_BLOCK = QTextFormat.Property.UserProperty + 105
 
@@ -129,17 +132,16 @@ def code_block(block):
             or QTextCursor(block).currentFrame().frameFormat().boolProperty(CODE_FRAME))
 
 
-def style_markdown(document):
+def style_markdown(document, *, family=typography.FONT_FAMILY, size=None):
     """Qt's Markdown importer ignores CSS for code and relative heading sizes."""
     cursor = QTextCursor(document)
     cursor.beginEditBlock()
     try:
-        document.setIndentWidth(typography.list_indent_width(text_font(16).pixelSize()))
         # The native importer can leave a spare paragraph in the first header cell
         # after a fenced block. It shifts that heading below the rest of the row.
         strip_leading_empty_header_blocks(document)
         frame_code_blocks(document)
-        refresh_markdown_typography(document)
+        refresh_markdown_typography(document, family=family, size=size)
     finally:
         cursor.endEditBlock()
 
@@ -177,24 +179,21 @@ def _apply_font_attrs(char, attrs, fixed, pixel_size, *, bold=False,
         char.setFontWeight(700)
 
 
-def refresh_markdown_typography(document):
+def refresh_markdown_typography(document, *, family=typography.FONT_FAMILY, size=None):
     """Reflow existing native blocks without reparsing or nesting code frames."""
-    body, mono = text_font(16), workspace_mono_font(15)
+    unit = size if size is not None else typography.ui_px(typography.BODY_SIZE)
+    body = text_font(unit, family=family, scaled=False)
+    mono = workspace_mono_font(unit, scaled=False)
     body_attrs = _font_attrs(body)
     mono_attrs = _font_attrs(mono)
-    unit = body.pixelSize()
     mono_px = mono.pixelSize()
+    code_offset = None
     code_top_margin = round(mono_px * .45)
     para_bottom = round(unit * typography.CHAT_PARAGRAPH_GAP_RATIO)
     heading_drop = round(unit * typography.CHAT_HEADING_DROP_RATIO)
     fixed_height_mode = QTextBlockFormat.LineHeightTypes.FixedHeight.value
     min_height_mode = QTextBlockFormat.LineHeightTypes.MinimumHeight.value
     single_height_mode = QTextBlockFormat.LineHeightTypes.SingleHeight.value
-    heading_sizes = {
-        h: max(unit + (2 if h <= 3 else 1),
-               round(unit * typography.CHAT_HEADING_SCALES.get(h, typography.CHAT_HEADING_TAIL_SCALE)))
-        for h in range(1, 7)
-    }
     heading_lifts = {h: round(unit * typography.chat_heading_lift_ratio(h)) for h in range(1, 7)}
 
     cursor = QTextCursor(document)
@@ -222,9 +221,7 @@ def refresh_markdown_typography(document):
             listing = block.textList()
             text = block.text()
             table = cursor.currentTable() if has_tables else None
-            # 表格单元格里的加粗是**表头**，不是「整行加粗的小节标题」。
-            # 不排除的话表头会被当成 h3 放大到 unit*1.12，同一行里
-            # 命中与未命中的单元格字号还不一样（16 vs 18）。
+            # Table headers have their own weight and never count as section headings.
             if (not heading and listing is None and not code and not quote_level
                     and table is None and _standalone_bold(block)):
                 heading = 3
@@ -235,10 +232,7 @@ def refresh_markdown_typography(document):
                 style.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
                 style.setProperty(RULE_BLOCK, True)
             if heading:
-                size = heading_sizes.get(heading) or max(
-                    unit + (2 if heading <= 3 else 1),
-                    round(unit * typography.CHAT_HEADING_SCALES.get(heading, typography.CHAT_HEADING_TAIL_SCALE)),
-                )
+                size = typography.chat_heading_size(unit, heading)
                 top_margin = (heading_lifts.get(heading)
                               or round(unit * typography.chat_heading_lift_ratio(heading))) if pos else 0
                 bottom_margin = heading_drop
@@ -273,14 +267,14 @@ def refresh_markdown_typography(document):
                 unordered = listing.format().style() in typography.UNORDERED_LIST_STYLES
                 if heading:
                     marker_font = (
-                        text_font(size, scaled=False)
+                        text_font(size, family=family, scaled=False)
                         if unordered
                         else typography.ordered_marker_font(size, bold=True)
                     )
                     if unordered:
                         typography.apply_font_weight(marker_font, 700)
                 elif unordered:
-                    marker_font = typography.unordered_marker_font(unit)
+                    marker_font = typography.unordered_marker_font(unit, family=family)
                 else:
                     marker_font = typography.ordered_marker_font(unit)
                 if identity not in seen_lists:
@@ -347,6 +341,12 @@ def refresh_markdown_typography(document):
                     size if heading else (mono_px if fixed else size),
                     bold=bold_block,
                 )
+                if not bold_block and char.fontWeight() < 600:
+                    char.setFontWeight(mono.weight() if code else body.weight())
+                if code:
+                    if code_offset is None:
+                        code_offset = 100 * typography.visual_centre_shift(mono) / mono_px
+                    char.setBaselineOffset(code_offset)
                 cursor.setPosition(frag_pos)
                 cursor.setPosition(frag_pos + frag_len, QTextCursor.MoveMode.KeepAnchor)
                 cursor.setCharFormat(char)
@@ -374,7 +374,7 @@ def _refresh_markdown_frames_inner(frame, avail_width, border_color, border_styl
                 target_constraints = []
             brush = style.borderBrush()
             changed = (
-                style.border() != 1
+                style.border() != GRID_WIDTH
                 or style.borderStyle() != border_style
                 or brush.style() != Qt.BrushStyle.SolidPattern
                 or brush.color() != border_color
@@ -385,7 +385,7 @@ def _refresh_markdown_frames_inner(frame, avail_width, border_color, border_styl
                 or style.columnWidthConstraints() != target_constraints
             )
             if changed:
-                style.setBorder(1)
+                style.setBorder(GRID_WIDTH)
                 # Qt defaults to an outset grid, whose bright edges nearly vanish
                 # on white paper. Use one flat, theme-aware color on every edge.
                 style.setBorderStyle(border_style)
@@ -448,11 +448,11 @@ def markdown_selections(document):
     code_ranges.sort()
     range_idx = 0
     quote_fmt = QTextCharFormat()
-    quote_fmt.setForeground(theme.token_color('muted'))
+    quote_fmt.setForeground(typography.text_brush(theme.token_color('muted')))
     strong_fmt = QTextCharFormat()
-    strong_fmt.setForeground(theme.color(typography.STRONG_INK))
+    strong_fmt.setForeground(typography.text_brush(theme.color(typography.STRONG_INK)))
     inline_fmt = QTextCharFormat()
-    inline_fmt.setForeground(theme.token_color('inline_code'))
+    inline_fmt.setForeground(typography.text_brush(theme.token_color('inline_code')))
     inline_fmt.setBackground(theme.token_color('field'))
     base_cursor = QTextCursor(document)
     block = document.firstBlock()

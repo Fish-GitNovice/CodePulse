@@ -1485,11 +1485,11 @@ def test_composer_stays_centered_after_sidebar_toggle(window, width, chat):
     window._set_chat_mode(chat)
     QApplication.processEvents()
     for visible in (True, False):
-        if window.navigation_sidebar.isHidden() == visible:
+        if window.navigation_sidebar.is_collapsed() == visible:
             window._toggle_sidebar()
             QApplication.processEvents()
         QTest.qWait(40)
-        assert window.navigation_sidebar.isVisible() is visible
+        assert (not window.navigation_sidebar.is_collapsed()) is visible
         left = window.composer.mapTo(window, QPoint()).x()
         right = left + window.composer.width()
         stage_left = window.stage.mapTo(window, QPoint()).x()
@@ -2666,34 +2666,29 @@ def test_messages_are_right_and_left_with_regular_sans_font(window):
     assert found["回复第一段"] & Qt.AlignmentFlag.AlignLeft
     assert found["回复第二段"] & Qt.AlignmentFlag.AlignLeft
     style = window.transcript.current.body.textCursor().charFormat()
-    # 字族断言打在这一个常量上：换字体（如现在换成苹方）时不必再改测试。
-    assert style.font().families()[:2] == [typography.LATIN_FONT_FAMILY, typography.FONT_FAMILY]
+    assert style.font().families()[:2] == [typography.FONT_FAMILY, typography.LATIN_FONT_FAMILY]
     assert style.font().weight() == typography.font_weight()
     assert style.font().pixelSize() == window.preferences.chat_font_size
     assert style.font().hintingPreference() == QFont.HintingPreference.PreferFullHinting
     assert style.foreground().color().name() == typography.LIGHT_INK
     assert style.foreground().color().alpha() == 255
     assert window.input.font().pixelSize() == window.preferences.chat_font_size
-    # QFontInfo 报告的是"实际解析到的字体"：英文主字族固定解析到随包 Google Sans Code。
-    if sys.platform == "win32" and typography.LATIN_FONT_FAMILY in QFontDatabase.families():
+    if sys.platform == "win32" and typography.FONT_FAMILY in QFontDatabase.families():
         resolved = QFontInfo(style.font())
-        assert resolved.family() == typography.LATIN_FONT_FAMILY
+        assert resolved.family() == typography.FONT_FAMILY
     assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == typography.chat_line_height(window.preferences.chat_font_size)
     assert window.navigation_sidebar.geometry().top() == window.window_bar.height()
 
 
-def test_the_default_reading_face_is_shared_by_ui_and_chat():
-    """UI controls and chat preferences share the clear default reading face."""
+def test_default_chat_uses_rounded_digits_and_preserves_other_font_choices():
     from codepulse import preferences
 
     assert typography.LATIN_FONT_FAMILY == typography.FONT_STACK[0]
     assert typography.FONT_FAMILY == typography.FONT_STACK[1]
     assert preferences.CHAT_FONT_CHOICES[0] == typography.FONT_FAMILY
-    # 默认中文字面排在英文主字族之后，且是设置里能选到的第一项。
-    assert typography.FONT_FAMILY in preferences.CHAT_FONT_CHOICES
+    assert typography.font_families(typography.FONT_FAMILY)[:2] == [typography.FONT_FAMILY, typography.LATIN_FONT_FAMILY]
     assert typography.font_weight() == 500   # 随包圆体正文使用原生 Medium。
-    # 英文主字族始终排在首位，选中的中文字面紧随其后。
-    for name in preferences.CHAT_FONT_CHOICES:
+    for name in preferences.CHAT_FONT_CHOICES[1:]:
         assert typography.font_families(name)[:2] == [typography.LATIN_FONT_FAMILY, name], f"{name} 没有紧随英文主字族"
         assert typography.FONT_STACK[-1] in typography.font_families(name), "回退链尾部丢了"
 
@@ -4280,8 +4275,9 @@ def test_composer_and_controls_follow_the_theme(window):
         window.apply_theme(mode)
         QApplication.processEvents()
         image = window.composer.grab().toImage()
+        expected_surface = theme.token_color("sidebar" if mode == theme.DARK else "sheet")
         assert image.pixelColor(image.width() // 2,
-                                round(5 * window.composer.devicePixelRatioF())) == theme.token_color("sheet")
+                                round(5 * window.composer.devicePixelRatioF())) == expected_surface
         assert window.input.palette().color(QPalette.ColorRole.Text) == theme.token_color("ink")
         assert window.input.palette().color(QPalette.ColorRole.PlaceholderText) == theme.token_color("faint")
         assert not window.input.property("_codepulseLightSurface")

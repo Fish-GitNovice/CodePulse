@@ -49,7 +49,7 @@ def code_token_formats():
     formats = {}
     for kind in ('comment', 'string', 'key', 'number', 'keyword', 'method', 'type'):
         style = QTextCharFormat()
-        style.setForeground(theme.token_color('code_' + kind))
+        style.setForeground(typography.text_brush(theme.token_color('code_' + kind)))
         formats[kind] = style
     return mode, formats
 

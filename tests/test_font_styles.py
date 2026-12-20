@@ -87,8 +87,7 @@ def test_markdown_render_flags_survive_stream_deltas_without_losing_emphasis(win
             expected = typography.emphasis_font(18, family=family)
         assert fmt.fontHintingPreference() == expected.hintingPreference()
         assert fmt.fontStyleStrategy() == expected.styleStrategy()
-        assert fmt.fontFamilies()[:2] == [(typography.CODE_FONT_FAMILY if code else typography.LATIN_FONT_FAMILY),
-                                          ("Consolas" if code else family)]
+        assert fmt.fontFamilies() == expected.families()
         if inline_code:
             assert fmt.fontWeight() == typography.font_weight(family, mono=False)
             assert fmt.font().pixelSize() == 18
@@ -153,11 +152,12 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
                 widget.ensurePolished()
                 assert QFontInfo(widget.font()).family() == typography.LATIN_FONT_FAMILY
                 assert widget.font().families()[:2] == [typography.LATIN_FONT_FAMILY, UI_FONT_FAMILY]
-            assert window.input.font().families()[:2] == [typography.LATIN_FONT_FAMILY, family]
+            reading = typography.font_families(family)
+            assert window.input.font().families() == reading
+            assert message.body.font().families() == reading
             assert window.input.font().pixelSize() == size
             fragments = list(text_fragments(message.body))
-            assert all(fmt.fontFamilies()[:2] == [(typography.CODE_FONT_FAMILY if fmt.fontFixedPitch() else typography.LATIN_FONT_FAMILY),
-                                                  ('Consolas' if fmt.fontFixedPitch() else family)]
+            assert all(fmt.fontFamilies() == typography.font_families(family, mono=fmt.fontFixedPitch())
                        for _, fmt in fragments)
             assert any(fmt.fontFixedPitch() for _, fmt in fragments)
             assert any(fmt.fontWeight() == 700 for _, fmt in fragments)

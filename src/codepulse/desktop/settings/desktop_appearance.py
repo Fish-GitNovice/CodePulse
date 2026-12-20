@@ -8,7 +8,7 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.preferences import APPEARANCE_BOUNDS, APPEARANCE_FIELDS, CHAT_FONT_CHOICES
+from codepulse.preferences import APPEARANCE_FIELDS, CHAT_FONT_CHOICES, appearance_value
 from codepulse.desktop.theme.desktop_background_state import background_signature
 
 
@@ -229,8 +229,7 @@ class AppearanceCoordinator(QObject):
                     value = int(raw)
                 except (TypeError, ValueError, OverflowError):
                     continue
-                low, high = APPEARANCE_BOUNDS[name]
-                updates[name] = max(low, min(high, value))
+                updates[name] = appearance_value(name, value)
         updated = replace(self.committed, **updates)
         changed = any(getattr(updated, name) != getattr(self.committed, name)
                       for name in APPEARANCE_FIELDS)

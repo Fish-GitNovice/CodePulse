@@ -15,6 +15,7 @@ from PySide6.QtGui import (
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import BUNDLED_FAMILY, text_brush
 
 _ROUNDED_TABLE = QTextFormat.Property.UserProperty + 38
 _TABLE_KIND = QTextFormat.Property.UserProperty + 39
@@ -26,7 +27,15 @@ _COLUMN_MAX_WIDTHS = QTextFormat.Property.UserProperty + 44
 _EXTRA_RIGHT_COLUMNS = QTextFormat.Property.UserProperty + 45
 _EXPLICIT_ALIGNMENTS = QTextFormat.Property.UserProperty + 46
 _INDEX_HEADERS = {'#', '序号', '编号', '序', 'no', 'no.', 'index'}
-_NUMBER = re.compile(r'^[¥￥$€£]?[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:%|％|ms|s|秒|分|分钟|h|小时|天|元|万|亿|KB|MB|GB|TB|次|个|人)?$', re.I)
+_NUMBER = re.compile(
+    r'[¥￥$€£]?[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*'
+    r'(?:%|％|fps|[kmg]?hz|[kmgt]?i?b(?:/s|ps)?|[nμµm]?s|秒|分|分钟|h|小时|天|元|万|亿|次|个|人)?',
+    re.I,
+)
+
+
+def is_quantity(value: str) -> bool:
+    return bool(_NUMBER.fullmatch(value.strip().replace('\u202f', '')))
 
 
 @dataclass(frozen=True)
@@ -85,7 +94,7 @@ def table_profile(table, metrics):
     max_widths = []
     for column, values in enumerate(columns):
         populated = [value for value in values[1:] if value not in {'', '-', '—', '–', 'N/A'}]
-        if populated and sum(bool(_NUMBER.fullmatch(value.replace('\u202f', ''))) for value in populated) / len(populated) >= .8:
+        if populated and sum(map(is_quantity, populated)) / len(populated) >= .8:
             numeric.append(column)
         advances = [_cell_line_width(table.cellAt(row, column), metrics) for row in range(table.rows())]
         max_widths.append(max(advances, default=0.0))
@@ -316,6 +325,8 @@ def style_tables(document, font, width=None):
     metrics = QFontMetricsF(font)
     base_px = font.pixelSize() if font.pixelSize() > 0 else max(12, round(metrics.height() * .7))
     header_px = max(11, round(base_px * .93))
+    header_weight = 700 if font.family() == BUNDLED_FAMILY else 600
+    header_ink = text_brush(theme.token_color('ink_soft'))
     align_map = {
         'left': Qt.AlignmentFlag.AlignLeft,
         'center': Qt.AlignmentFlag.AlignHCenter,
@@ -339,7 +350,9 @@ def style_tables(document, font, width=None):
         fmt.setProperty(_COLUMN_MAX_WIDTHS, profile.max_widths)
         fmt.setProperty(_EXTRA_RIGHT_COLUMNS, extra_right_columns)
         fmt.setProperty(_EXPLICIT_ALIGNMENTS, explicit)
-        padding = max(11, round(metrics.height() * .58))
+        # CJK faces already include more leading in the line box. Keep the
+        # surrounding padding tied to the chosen size across font changes.
+        padding = max(11, round(base_px * .72))
         h_padding = _horizontal_padding(padding)
         extra_right = _extra_right_padding(h_padding)
         fmt.setProperty(_BASE_PADDING, padding)
@@ -396,8 +409,8 @@ def style_tables(document, font, width=None):
                         if runs:
                             hc = QTextCursor(document)
                             hfmt = QTextCharFormat()
-                            hfmt.setForeground(theme.token_color('ink_soft'))
-                            hfmt.setFontWeight(600)
+                            hfmt.setForeground(header_ink)
+                            hfmt.setFontWeight(header_weight)
                             hfmt.clearProperty(QTextFormat.Property.FontSizeAdjustment)
                             hfmt.clearProperty(QTextFormat.Property.FontPointSize)
                             hfmt.setProperty(QTextFormat.Property.FontPixelSize, header_px)

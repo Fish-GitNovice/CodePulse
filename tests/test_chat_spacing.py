@@ -60,7 +60,7 @@ def test_section_gaps_remain_compact_after_streaming_and_font_changes(streamed):
 def test_heading_levels_step_clearly_above_the_body(size):
     """正文标题保持克制、逐级分明的阶梯，且随字号档缩放。
 
-    h3 只比正文大一档（+2px 左右），依靠 700 字重与段落留白起块，
+    h3 只比正文大一档（+1px 左右），依靠 700 字重与段落留白起块，
     不因标题过大把对话撑散。
     """
     app = QApplication.instance() or QApplication([])
@@ -92,7 +92,7 @@ def test_heading_levels_step_clearly_above_the_body(size):
 
     body = sizes['body']
     assert body == size, "正文字号没按档位落下来"
-    assert body + 2 <= sizes[3] <= round(body * 1.2), "h3 应保持克制阶梯（既不与正文同号，也不过大）"
+    assert sizes[3] == body + 1, "h3 应保持克制阶梯（既不与正文同号，也不过大）"
     assert sizes[1] <= round(body * 1.4), "h1 过于庞大，挤压对话阅读区"
     assert sizes[3] < sizes[2] < sizes[1], "标题阶梯必须保持 h1 > h2 > h3"
     row.close()
@@ -138,7 +138,7 @@ def test_a_fully_bold_line_reads_as_a_section_heading(size):
 
     # 键是段落前 10 个字；markdown 的 `**` 不进正文文本。
     heading_px, heading_top = look('他的身份和内容方向')
-    assert size + 2 <= heading_px <= round(size * 1.2), "短小节名应适度升档且不过大"
+    assert heading_px == size + 1, "短小节名应适度升档且不过大"
     assert heading_top > 0, "伪标题上面没有留白，会和上一段粘在一起"
     assert look('2. 修复编辑图书会')[0] == size, "编号加粗条目不应被放大成大标题"
     assert look('他是 B 站综合生活')[0] == size, "正文被连坐放大了"
@@ -248,6 +248,36 @@ def test_nested_ordered_list_starting_after_two_stays_nested():
     row.deleteLater()
 
 
+@pytest.mark.parametrize("size", [13, 16, 18])
+def test_bold_measurements_keep_body_size_in_chat_and_markdown(size):
+    from PySide6.QtGui import QTextDocument
+    from codepulse.desktop.chat.desktop_markdown import style_markdown
+
+    app = QApplication.instance() or QApplication([])
+    values = ['60 FPS', '60.0 FPS', '约 44.7 FPS', '帧率提升 35%', '120 Hz', '1,024 MB/s']
+    source = '\n\n'.join([*(f'**{v}**' for v in values), '### 实测 60 FPS', '**实测帧率**'])
+    row = ChatMessage('assistant', '')
+    try:
+        row.set_width(710)
+        row.apply_appearance(Preferences(chat_font_size=size))
+        row.append(source)
+        row.stream.finish()
+        app.processEvents()
+        preview = QTextDocument()
+        preview.setMarkdown(source)
+        style_markdown(preview, size=size)
+        for doc in (row.body.document(), preview):
+            for value in values:
+                fmt = doc.find(value).charFormat()
+                assert fmt.font().pixelSize() == size
+                assert fmt.fontWeight() == 700
+            for heading in ('实测 60 FPS', '实测帧率'):
+                assert doc.find(heading).charFormat().font().pixelSize() == size + 1
+    finally:
+        row.close()
+        row.deleteLater()
+
+
 def test_isolated_priority_heading_and_fenced_code_stay_literal():
     from codepulse.stream_markdown import plain_response_labels
     from codepulse.prompt import build_system_prompt
@@ -259,8 +289,8 @@ def test_isolated_priority_heading_and_fenced_code_stay_literal():
     assert plain_response_labels(fenced) == fenced
 
     prompt = build_system_prompt()
-    assert '不要把每一条改动都拆成带编号的标题' in prompt
-    assert '严禁跨小节延续序号' in prompt
+    assert '并列要点用无序列表' in prompt
+    assert '有先后依赖的步骤才编号，各节从 1 开始' in prompt
 
 
 @pytest.mark.parametrize('streamed', [False, True])

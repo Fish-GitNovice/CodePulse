@@ -391,7 +391,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
     def sync_code_preferences(self, *, font_size=None, word_wrap=None,
                               terminal_shell=None, terminal_scrollback=None):
         """同步代码区、Diff 预览与内置终端的字号、换行与终端参数。"""
-        from codepulse.desktop.theme.desktop_typography import workspace_mono_font
+        from codepulse.desktop.theme.desktop_typography import apply_workspace_code_font
         from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
         from codepulse.desktop.workspace.desktop_workspace_terminal import TerminalView, configure_terminal
 
@@ -407,9 +407,8 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
 
         configure_terminal(shell=terminal_shell, scrollback=terminal_scrollback, font_size=font_size)
         if font_size is not None:
-            mono = workspace_mono_font(int(font_size))
             for tv in self.findChildren(TerminalView):
-                tv.setFont(mono)
+                apply_workspace_code_font(tv, int(font_size))
                 term = getattr(tv, "terminal", None)
                 if term is not None and hasattr(term, "_resize_pty"):
                     term._resize_pty()
@@ -1381,7 +1380,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             return
         # Theme colors come from the browser's palette. Baking them into the
         # document forced a full Markdown/HTML parse on every theme change.
-        default_css = f"body {{ font-size:16px; }} pre, code {{ font-family:{WORKSPACE_MONO_FONT_STACK_CSS}; }}"
+        default_css = f"pre, code {{ font-family:{WORKSPACE_MONO_FONT_STACK_CSS}; }}"
         if self.document_preview.document().defaultStyleSheet() != default_css:
             self.document_preview.document().setDefaultStyleSheet(default_css)
         preview_source, self._markdown_preview_truncated = _bounded_markdown_preview(source)

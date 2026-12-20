@@ -1118,14 +1118,14 @@ def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, 
         pixels = window.grab().toImage()
         scale = pixels.devicePixelRatio()
 
-        def pixel(x, y):
-            return pixels.pixelColor(round((origin.x() + x - preview.horizontalScrollBar().value()) * scale),
-                                     round((origin.y() + y - preview.verticalScrollBar().value()) * scale))
-
+        # Round the viewport origin once. At 150% scaling, rounding each
+        # translated coordinate separately can skip every other physical pixel.
+        ox = round((origin.x() - preview.horizontalScrollBar().value()) * scale)
+        oy = round((origin.y() - preview.verticalScrollBar().value()) * scale)
         table_rect, _, _ = table_geometry(document, table)
-        horizontal = [pixel(x / scale, cell.top() - 4)
+        horizontal = [pixels.pixelColor(ox + x, oy + round((cell.top() - 4) * scale))
                       for x in range(round((cell.left() - padding - 4) * scale), round(table_rect.right() * scale) + 2)]
-        vertical = [pixel(cell.left() - 4, y / scale)
+        vertical = [pixels.pixelColor(ox + round((cell.left() - 4) * scale), oy + y)
                     for y in range(round((cell.top() - padding - 4) * scale), round(table_rect.bottom() * scale) + 2)]
         assert visible_lines(horizontal) == table.columns() + 1
         assert visible_lines(vertical) == table.rows() + 1
@@ -1145,7 +1145,7 @@ def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, q
     workspace.open_file(path)
     wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
     document = workspace.document_preview.document()
-    assert workspace.text.font().pixelSize() == typography.ui_px(workspace.text.CODE_FONT_SIZE)
+    assert workspace.text.font().pixelSize() == workspace.text.CODE_FONT_SIZE
     assert workspace.text.font().styleStrategy() == typography.TEXT_STRATEGY
     for appearance in ('light', 'dark'):
         window.apply_theme(appearance)
@@ -1153,7 +1153,9 @@ def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, q
         for text, mono in [('正文', False), ('加粗', False), ('斜体', False),
                            ('inline_code', True), ('status', True), ('确认预约', True)]:
             style = document.find(text).charFormat()
-            expected = typography.workspace_mono_font(15) if mono else typography.text_font(16)
+            expected = (typography.workspace_mono_font(window.preferences.chat_font_size, scaled=False) if mono
+                        else typography.text_font(window.preferences.chat_font_size,
+                                                  family=window.preferences.chat_font_family, scaled=False))
             assert style.font().families() == expected.families()
             assert style.fontStyleStrategy() == expected.styleStrategy()
             assert style.fontHintingPreference() == expected.hintingPreference()
@@ -1167,7 +1169,6 @@ def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, q
 
 def test_markdown_panel_font_size_updates_without_rebuilding_frames(window, qapp):
     from dataclasses import replace
-    from codepulse.desktop.theme import desktop_typography as typography
     from codepulse.desktop.chat.desktop_markdown import markdown_code_frames
 
     source = '# 标题\n\n正文 `inline_code`\n\n```text\n代码内容\n```\n\n---\n\n结尾\n'
@@ -1186,9 +1187,9 @@ def test_markdown_panel_font_size_updates_without_rebuilding_frames(window, qapp
         for size in (18, 12, 24, 14):
             window._apply_appearance(replace(preferences, chat_font_size=size), fields={'chat_font_size'})
             qapp.processEvents()
-            assert document.find('正文').charFormat().font().pixelSize() == typography.ui_px(16)
-            assert document.find('inline_code').charFormat().font().pixelSize() == typography.ui_px(15)
-            assert document.find('代码内容').charFormat().font().pixelSize() == typography.ui_px(15)
+            assert document.find('正文').charFormat().font().pixelSize() == size
+            assert document.find('inline_code').charFormat().font().pixelSize() == size
+            assert document.find('代码内容').charFormat().font().pixelSize() == size
             assert tuple(markdown_code_frames(document.rootFrame())) == frames
             from codepulse.desktop.chat.desktop_markdown import RULE_BLOCK
             rule = document.firstBlock()

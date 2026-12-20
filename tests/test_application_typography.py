@@ -15,7 +15,8 @@ from test_font_styles import text_fragments
 
 
 def change_size(window, size):
-    window._apply_appearance(replace(window.preferences, chat_font_size=size), fields={"chat_font_size"})
+    window._apply_appearance(replace(window.preferences, chat_font_size=size, ui_font_size=0),
+                             fields={"chat_font_size", "ui_font_size"})
     QApplication.processEvents()
 
 
@@ -245,8 +246,8 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
         tip.ensurePolished()
         qapp.processEvents()
         tip.adjustSize()
-        assert tip.usage.font().pixelSize() == typography.ui_px(13)
-        assert tip._fraction.font().pixelSize() == typography.ui_px(12)
+        assert tip.usage.font().pixelSize() == typography.ui_px(11)
+        assert tip._fraction.font().pixelSize() == typography.ui_px(11)
         assert tip.height() >= tip.usage.fontMetrics().height()
         tip.deleteLater()
 

@@ -21,7 +21,7 @@ from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_typography import draw_text_centred, ui_px, workspace_mono_font
+from codepulse.desktop.theme.desktop_typography import apply_workspace_code_font, draw_text_centred, ui_px, workspace_mono_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
 
 
@@ -94,7 +94,7 @@ def ensure_hidden_console() -> bool:
 
 _TERMINAL_SHELL = "auto"
 _TERMINAL_SCROLLBACK = 2000
-_TERMINAL_FONT_SIZE = 13
+_TERMINAL_FONT_SIZE = 14
 
 
 def configure_terminal(*, shell: str | None = None, scrollback: int | None = None,
@@ -443,7 +443,7 @@ class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
         self.terminal = terminal
         self.setObjectName('workspaceTerminalOutput')
         self.setReadOnly(True)
-        self.setFont(workspace_mono_font(_TERMINAL_FONT_SIZE))
+        apply_workspace_code_font(self, _TERMINAL_FONT_SIZE)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
         self.document().setDocumentMargin(0)

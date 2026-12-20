@@ -10,7 +10,7 @@ import time
 
 from PySide6.QtCore import (QDir, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                             QTimer, QUrl)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPixmap,
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
                            QTextFormat, QTextOption, QTextTable)
 from PySide6.QtWidgets import (
@@ -683,8 +683,16 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._reading_size = None
+        self._reading_family = typography.FONT_FAMILY
         self.document().setUndoRedoEnabled(False)
         self._code_highlighter = _MarkdownCodeHighlighter(self.document(), self)
+
+    def set_reading_font(self, size, family):
+        if (self._reading_size, self._reading_family) == (size, family):
+            return
+        self._reading_size, self._reading_family = size, family
+        self.refresh_typography()
 
     def _scan_markdown_features(self):
         doc = self.document()
@@ -776,7 +784,7 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         cursor = QTextCursor(doc)
         cursor.beginEditBlock()
         try:
-            style_markdown(doc)
+            style_markdown(doc, size=self._reading_size, family=self._reading_family)
             self._code_frames = tuple(markdown_code_frames(doc.rootFrame()))
             self._code_frame_ends = tuple(frame.lastPosition() for frame in self._code_frames)
             self._code_frame_blocks = tuple(
@@ -811,7 +819,7 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         self._code_frame_rect_cache = None
         self.setExtraSelections([])
         self.document().setDocumentMargin(16)
-        self.document().setDefaultFont(text_font(16))
+        self.document().setDefaultFont(self.font())
         super().setHtml(source)
 
     def refresh_typography(self):
@@ -819,7 +827,7 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
             from codepulse.desktop.chat.desktop_markdown import refresh_markdown_typography
             cursor = self.textCursor()
             vertical, horizontal = self.verticalScrollBar().value(), self.horizontalScrollBar().value()
-            refresh_markdown_typography(self.document())
+            refresh_markdown_typography(self.document(), size=self._reading_size, family=self._reading_family)
             self._code_frame_rect_cache = None
             self._scan_markdown_features()
             self.refresh_markdown_colors()
@@ -827,7 +835,7 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
             self.verticalScrollBar().setValue(vertical)
             self.horizontalScrollBar().setValue(horizontal)
         else:
-            self.document().setDefaultFont(text_font(16))
+            self.document().setDefaultFont(self.font())
 
     def _fit_markdown_images(self, available_width):
         """Scale Markdown document images down so narrow side panels do not overflow horizontally."""
@@ -2029,7 +2037,7 @@ class WorkbenchTabs(QTabBar):
                     if not theme.paint_animation_surface(self, painter, rect, radius,
                                                           hover=hovered, pressed=selected):
                         painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(QColor('#2d2d2e' if theme.is_dark() else theme.token('selected'))
+                        painter.setBrush(theme.token_color('selected')
                                          if selected else theme.token_color('hover'))
                         painter.drawRoundedRect(rect, radius, radius)
                 close = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
@@ -2084,14 +2092,8 @@ def _diff_band_token_formats():
 
     formats = {}
     for kind, color in colors.items():
-        # On opaque diff bands, Qt's Windows rasterizer can use LCD masks despite
-        # NoSubpixelAntialias. A uniform gradient brush selects grayscale masks.
-        gradient = QLinearGradient(0, 0, 0, 1)
-        gradient.setStops([(0, color), (1, color)])
-        brush = QBrush(gradient)
-        brush.setColor(color)
         style = QTextCharFormat()
-        style.setForeground(brush)
+        style.setForeground(typography.text_brush(color))
         formats[kind] = style
     return formats
 

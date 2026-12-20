@@ -11,13 +11,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from codepulse.font_catalog import DIFF_FONT_STACK, DIFF_FONT_STACK_CSS, UI_FONT_STACK
+from codepulse.font_catalog import UI_FONT_STACK
 from codepulse.desktop.workspace.desktop_file_preview import NumberedCode
 from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, SectionHeading, draw_chevron, enable_item_view_hover, navigation_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealListWidget, RevealScrollAreaMixin
-from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 from codepulse.desktop.theme.desktop_typography import (
-    apply_font_weight, draw_sidebar_text, draw_text_centred, text_font, workspace_mono_font,
+    apply_font_weight, apply_workspace_code_font, draw_sidebar_text, draw_text_centred, text_font,
 )
 from codepulse.desktop.theme import desktop_theme as theme
 
@@ -42,8 +41,8 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
     """Scrollable code with a native gutter; no fixed snippet height."""
 
     DIFF_CODE_LEFT_PAD = 8
-    CODE_FONT_SIZE = 13
-    DIFF_FONT_SIZE = 13
+    CODE_FONT_SIZE = 14
+    DIFF_FONT_SIZE = 14
     CODE_WORD_WRAP = True
     DIFF_ROW_PAD_TOP = 2
     DIFF_ROW_PAD_BOTTOM = 2
@@ -63,7 +62,6 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self.document().setDocumentLayout(_DiffDocumentLayout(self.document(), self))
         self.highlighter.setDocument(self.document())
         self.highlighter.visible_blocks = (0, 0)
-        self.setFont(workspace_mono_font(self.CODE_FONT_SIZE))
         self.apply_code_preferences()
         self.blockCountChanged.connect(self._sync_lines)
         # 只在构造时连一次：apply_code_preferences 每次换主题/改字号都会重跑，
@@ -80,19 +78,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff if wrap else Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
         size = self.DIFF_FONT_SIZE if self._diff_bands else self.CODE_FONT_SIZE
-        font = workspace_mono_font(size, scaled=not self._diff_bands)
-        sheet = ''
-        if self._diff_bands:
-            font.setFamilies(list(DIFF_FONT_STACK))
-            font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
-            sheet = (
-                f'QPlainTextEdit {{ font-family:{DIFF_FONT_STACK_CSS}; '
-                f'font-size:{self.DIFF_FONT_SIZE}px; font-weight:400; }}'
-            )
-        # 同样的样式表再设一次也会触发整棵子树重新 polish，换主题时能省则省。
-        if self.styleSheet() != sheet:
-            self.setStyleSheet(sheet)
-        self.setFont(font)
+        apply_workspace_code_font(self, size)
         self._sync_gutter_metrics()
         self.viewport().update()
         self._sync_lines()
@@ -107,19 +93,8 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         layout = self.document().documentLayout()
         if isinstance(layout, _DiffDocumentLayout):
             layout._extra_pad = (self.DIFF_ROW_PAD_TOP + self.DIFF_ROW_PAD_BOTTOM) if self._diff_bands else 0.0
-        self.setProperty(ABSOLUTE_TEXT, self._diff_bands)
         size = self.DIFF_FONT_SIZE if self._diff_bands else self.CODE_FONT_SIZE
-        font = workspace_mono_font(size, scaled=not self._diff_bands)
-        if self._diff_bands:
-            font.setFamilies(list(DIFF_FONT_STACK))
-            font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
-            self.setStyleSheet(
-                f'QPlainTextEdit {{ font-family:{DIFF_FONT_STACK_CSS}; '
-                f'font-size:{self.DIFF_FONT_SIZE}px; font-weight:400; }}'
-            )
-        else:
-            self.setStyleSheet('')
-        self.setFont(font)
+        apply_workspace_code_font(self, size)
         self.document().setDocumentMargin(0.0 if self._diff_bands else 4.0)
         self._sync_gutter_metrics()
         self.viewport().update()

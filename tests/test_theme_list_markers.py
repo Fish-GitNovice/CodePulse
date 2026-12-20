@@ -277,7 +277,7 @@ def test_rich_text_styles_and_semantic_code_colors_survive_theme_changes(window,
         assert document.find("重点说明").charFormat().fontWeight() >= 600
         assert document.find("补充说明").charFormat().fontItalic()
         assert document.find("查看文档").charFormat().anchorHref() == "https://example.com"
-        for text, color in [("验证结果", typography.INK), ("查询", typography.INK),
+        for text, color in [("验证结果", typography.STRONG_INK), ("查询", typography.INK),
                             ("backend/run.py", theme.token("inline_code_accent")),
                             ('"confirmation_id"', theme.token("code_key")),
                             ('"abc"', theme.token("code_string")),

@@ -35,12 +35,17 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSlider,
     QVBoxLayout,
     QWidget,
 )
 
-from codepulse.compact.budget import compaction_threshold
+from codepulse.compact.budget import (
+    ContextPressure,
+    compaction_threshold,
+    evaluate_context_pressure,
+)
 from codepulse.desktop.desktop_tools import BUILTIN_TOOLS, tool_label as tool_label
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
@@ -51,7 +56,11 @@ from codepulse.desktop.theme.desktop_theme_prefs import (  # noqa: F401
 from codepulse.desktop.theme.desktop_typography import text_font
 from codepulse.desktop.settings.desktop_settings_window import FloatingSettingsWindow
 from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas
-from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW, resolve_context_window
+from codepulse.llm.validator import (
+    ContextWindowInfo,
+    DEFAULT_CONTEXT_WINDOW,
+    resolve_context_window_info,
+)
 from codepulse.preferences import (
     APPEARANCE_FIELDS,
     PREFERENCE_FIELDS,
@@ -131,7 +140,8 @@ class _SegmentedBar(QWidget):
             painter.fillRect(rect, track)
             if not self._segments:
                 return
-            total_ratio = min(1.0, sum(r for r, _ in self._segments))
+            raw_total = sum(r for r, _ in self._segments)
+            total_ratio = min(1.0, raw_total)
             avail_w = rect.width() * total_ratio
             gap = 1.5
             n = len(self._segments)
@@ -146,7 +156,9 @@ class _SegmentedBar(QWidget):
                     break
                 if idx > 0 and gap > 0 and x + gap < rect.right():
                     x += gap
-                share = (ratio / total_ratio) if total_ratio > 0 else 0.0
+                # 分段占比必须按未截断总和 raw_total 归一化：当上下文超过 100% 时，
+                # 整条铺满 100% 宽度，同时所有构成项按真实比例完整呈现，不裁掉右侧分段。
+                share = (ratio / raw_total) if raw_total > 0 else 0.0
                 seg_w = max(1.0 if draw_budget >= n else 0.0, draw_budget * share)
                 draw_w = min(seg_w, rect.right() - x)
                 if draw_w > 0:
@@ -248,7 +260,7 @@ class _CountPill(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._text = ""
-        self._font = typography.control_font(11)
+        self._font = typography.control_font(10)
         # 纯展示：按压该落到卡片上（卡面要能圈选、也不该被这枚小胶囊挡住）。
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
@@ -907,7 +919,12 @@ class ContextPopup(QWidget):
 
     RADIUS = 14
     TAIL = 0
-    CARD_WIDTH = 296
+    CARD_WIDTH = 264
+    # 排版与「会话统计」卡（SessionStatsPopup）保持同一套：标题 10px muted、
+    # 标签 11px muted/400、数值 11px ink/500 并启用等宽数字，卡片内边距与行距同档。
+    TITLE_PX = 10
+    ROW_PX = 11
+    COMPACT_ROW_PX = 10.5
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -920,8 +937,8 @@ class ContextPopup(QWidget):
         self.setFixedWidth(self.CARD_WIDTH)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(13, 10, 13, 10)
+        root.setSpacing(5)
 
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
@@ -950,7 +967,7 @@ class ContextPopup(QWidget):
 
         self._rows_box = QVBoxLayout()
         self._rows_box.setContentsMargins(0, 2, 0, 0)
-        self._rows_box.setSpacing(7)
+        self._rows_box.setSpacing(5)
         root.addLayout(self._rows_box)
 
         self._cache_divider = QFrame(self)
@@ -962,17 +979,52 @@ class ContextPopup(QWidget):
 
         self._cache_rows_box = QVBoxLayout()
         self._cache_rows_box.setContentsMargins(0, 2, 0, 0)
-        self._cache_rows_box.setSpacing(6)
+        self._cache_rows_box.setSpacing(5)
         root.addLayout(self._cache_rows_box)
+
+        self._notice_divider = QFrame(self)
+        self._notice_divider.setFixedHeight(1)
+        self._notice_divider.hide()
+        root.addWidget(self._notice_divider)
+
+        self._notice_box = QWidget(self)
+        notice_layout = QVBoxLayout(self._notice_box)
+        notice_layout.setContentsMargins(0, 2, 0, 0)
+        notice_layout.setSpacing(6)
+        self._notice_label = QLabel("", self._notice_box)
+        self._notice_label.setWordWrap(True)
+        self._notice_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._selectable(self._notice_label)
+        notice_layout.addWidget(self._notice_label)
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(6)
+        action_row.addStretch(1)
+        self._compact_action = QPushButton("立即压缩", self._notice_box)
+        self._compact_action.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._compact_action.setFixedHeight(24)
+        self._compact_action.clicked.connect(self._handle_compact_click)
+        self._compact_action.hide()
+        action_row.addWidget(self._compact_action)
+        notice_layout.addLayout(action_row)
+        self._notice_box.hide()
+        root.addWidget(self._notice_box)
 
         self._row_widgets: list[QWidget] = []
         self._sub_containers: list[QWidget] = []
         self._cache_widgets: list[QWidget] = []
         self._expanded_groups: set[str] = set()
         self._last_anchor: QPoint | None = None
+        self._on_compact_cb = None
+        self._usage_is_overflow = False
         self._sync_ink()
         for label in (self._title, self.usage, self._fraction):
             self._selectable(label)
+
+    def _handle_compact_click(self) -> None:
+        cb = self._on_compact_cb
+        if callable(cb):
+            cb()
 
     @staticmethod
     def _selectable(label: QLabel) -> QLabel:
@@ -988,14 +1040,23 @@ class ContextPopup(QWidget):
             w.setParent(None)
             w.deleteLater()
 
+    @staticmethod
+    def _tabular_font(size: float, weight: int = 500):
+        """界面字体 + 等宽数字，与「会话统计」卡的数值列同款。"""
+        font = typography.control_font(size)
+        typography.apply_font_weight(font, weight)
+        try:
+            font.setFeature(font.Tag.fromString("tnum"), 1)
+        except Exception:
+            pass
+        return font
+
     def _pct_column_width(self) -> int:
-        pct_font = text_font(12, scaled=False)
-        typography.apply_font_weight(pct_font, 500)
-        pct_fm = QFontMetricsF(pct_font)
+        pct_fm = QFontMetricsF(self._tabular_font(self.ROW_PX, 500))
         # 为 "100.0%" 在 Google Sans Code 等偏宽等宽/混合字体下按真实字体度量留出余量，
         # 避免右对齐百分比末尾 `%` 被固定列宽裁掉右侧几像素。
         return max(
-            52,
+            48,
             math.ceil(max(pct_fm.horizontalAdvance("100.0%"), pct_fm.boundingRect("100.0%").width())) + 6,
         )
 
@@ -1088,12 +1149,11 @@ class ContextPopup(QWidget):
         layout.addWidget(swatch, 0, Qt.AlignmentFlag.AlignVCenter)
 
         ink = theme.token("ink")
-        ink_soft = theme.token("ink_soft")
         muted = theme.token("muted")
         font_css = typography.font_css()
 
-        name_colour = ink_soft if compact else ink
-        name_size = 11.5 if compact else 12.5
+        name_colour = muted
+        name_size = self.COMPACT_ROW_PX if compact else self.ROW_PX
         lbl = QLabel(name, row)
         lbl.setStyleSheet(
             f"background:transparent; border:none; color:{name_colour}; font-size:{name_size}px;"
@@ -1117,8 +1177,9 @@ class ContextPopup(QWidget):
             layout.addWidget(lbl, 1)
 
         if show_tokens:
-            tok_size = 11.5 if compact else 12
+            tok_size = self.COMPACT_ROW_PX if compact else self.ROW_PX
             tok = QLabel(_format_compact_tokens(tokens), row)
+            tok.setFont(self._tabular_font(tok_size, 400))
             tok.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             tok.setStyleSheet(
                 f"background:transparent; border:none; color:{muted}; font-size:{tok_size}px;"
@@ -1126,16 +1187,13 @@ class ContextPopup(QWidget):
             )
             layout.addWidget(self._selectable(tok))
 
-        pct_font = text_font(12, scaled=False)
-        typography.apply_font_weight(pct_font, 500)
+        pct_size = self.COMPACT_ROW_PX if compact else self.ROW_PX
         pct_lbl = QLabel(f"{pct:.1f}%", row)
-        pct_lbl.setFont(pct_font)
+        pct_lbl.setFont(self._tabular_font(pct_size, 500))
         pct_lbl.setFixedWidth(self._pct_column_width())
         pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        pct_colour = ink_soft if compact else ink
-        pct_size = 11.5 if compact else 12
         pct_lbl.setStyleSheet(
-            f"background:transparent; border:none; color:{pct_colour}; font-size:{pct_size}px;"
+            f"background:transparent; border:none; color:{ink}; font-size:{pct_size}px;"
             f" font-weight:500; font-family:{font_css};"
         )
         layout.addWidget(self._selectable(pct_lbl))
@@ -1184,11 +1242,28 @@ class ContextPopup(QWidget):
             if self._last_anchor is not None and self.isVisible():
                 self.show_at(self._last_anchor)
 
-    def set_values(self, used: int, window_tokens: int, threshold: int, hit: int,
-                   show_usage: bool = True, *, breakdown=None, cache_stats=None,
-                   compactions: int = 0) -> None:
+    def set_values(
+        self,
+        used: int,
+        window_tokens: int,
+        threshold: int,
+        hit: int,
+        show_usage: bool = True,
+        *,
+        breakdown=None,
+        cache_stats=None,
+        compactions: int = 0,
+        window_source: str = "explicit",
+        cross_model_anchor: bool = False,
+        anchor_model: str = "",
+        on_compact=None,
+        can_compact: bool = False,
+    ) -> None:
         used = max(0, int(used))
         window_tokens = max(1, int(window_tokens))
+        pressure = evaluate_context_pressure(used, window_tokens, threshold)
+        self._usage_is_overflow = pressure.is_overflow
+        self._on_compact_cb = on_compact if callable(on_compact) else None
         self._sync_ink()
         # 次数即本会话真正生效过的压缩次数（见 ContextManager.acompact）。
         self._compact_pill.set_count(int(compactions or 0))
@@ -1196,6 +1271,12 @@ class ContextPopup(QWidget):
         if used <= 0:
             self.usage.setText("上下文尚未使用")
             self._fraction.setText(_format_compact_tokens(window_tokens) if show_usage else "")
+        elif pressure.is_overflow:
+            overflow_txt = _format_compact_tokens(pressure.overflow_tokens)
+            self.usage.setText(f"已超出窗口 +{overflow_txt}")
+            self._fraction.setText(
+                f"{_format_compact_tokens(used)} / {_format_compact_tokens(window_tokens)}" if show_usage else ""
+            )
         else:
             used_tenths = round(used * 1000 / window_tokens)
             suffix = " · 已达压缩阈值" if (threshold and used >= threshold) else ""
@@ -1216,15 +1297,23 @@ class ContextPopup(QWidget):
             (entry[0], entry[1], entry[2], entry[3], list(entry[4]) if len(entry) > 4 else [])
             for entry in breakdown
         ]
+        # 超窗态没有剩余空间：隐藏「剩余空间 0 / 0.0%」，各已用分类按当前已用总量归一化至 100.0%，
+        # 既与上方铺满的彩色分段条 1:1 对应，又杜绝出现「总和 112.1% / 2500.0%」裁剪错乱。
         visible_rows = [
             (name, tokens, colour, is_rem, children)
             for name, tokens, colour, is_rem, children in normalised
-            if is_rem or tokens > 0
+            if (not is_rem and tokens > 0) or (is_rem and not pressure.is_overflow)
         ]
         used_items = [i for i, (_, _, _, is_rem, _) in enumerate(visible_rows) if not is_rem]
         used_sum = sum(visible_rows[i][1] for i in used_items)
         if used <= 0:
             row_tenths = [1000 if visible_rows[i][3] else 0 for i in range(len(visible_rows))]
+        elif pressure.is_overflow:
+            used_pct_alloc = _allocate_largest_remainder(
+                1000, [visible_rows[i][1] for i in used_items]
+            ) if used_sum > 0 else [0] * len(used_items)
+            alloc_iter = iter(used_pct_alloc)
+            row_tenths = [0 if visible_rows[i][3] else next(alloc_iter) for i in range(len(visible_rows))]
         else:
             header_tenths = round(used * 1000 / window_tokens)
             used_pct_alloc = _allocate_largest_remainder(
@@ -1238,11 +1327,12 @@ class ContextPopup(QWidget):
                 else:
                     row_tenths.append(next(alloc_iter))
 
+        seg_denom = float(used_sum if (pressure.is_overflow and used_sum > 0) else window_tokens)
         segments: list[tuple[float, QColor]] = []
         for idx, (name, tokens, colour, is_rem, children) in enumerate(visible_rows):
             pct = row_tenths[idx] / 10.0
-            if not is_rem and tokens > 0:
-                segments.append((tokens / window_tokens, QColor(colour)))
+            if not is_rem and tokens > 0 and seg_denom > 0:
+                segments.append((tokens / seg_denom, QColor(colour)))
             has_children = bool(children) and not is_rem
             expanded = has_children and (name in self._expanded_groups)
 
@@ -1293,7 +1383,8 @@ class ContextPopup(QWidget):
         self._main_bar.set_segments(segments)
 
         self._clear_box(self._cache_rows_box, self._cache_widgets)
-        has_cache = bool(cache_stats) and show_usage
+        # 切换到不同模型且尚未发起请求时，旧模型的 KV 缓存命中不代表新模型状态，先隐藏以免误导。
+        has_cache = bool(cache_stats) and show_usage and not cross_model_anchor
         self._cache_divider.setVisible(has_cache)
         self._cache_bar.setVisible(has_cache)
         if has_cache:
@@ -1309,7 +1400,50 @@ class ContextPopup(QWidget):
                 self._cache_widgets.append(w)
             self._cache_bar.set_segments(c_segs)
 
+        notes: list[str] = []
+        if pressure.is_overflow:
+            notes.append("明细按已用总量占比，下轮发送将先自动压缩。")
+            if window_source == "default":
+                notes.append(
+                    f"{_format_compact_tokens(window_tokens)} 为默认窗口，可在「设置 → 模型」调整。"
+                )
+        if cross_model_anchor:
+            anchor_label = anchor_model
+            if anchor_label:
+                try:
+                    from codepulse.provider_catalog import humanize_model_id
+                    anchor_label = humanize_model_id(anchor_label) or anchor_label
+                except Exception:
+                    pass
+                notes.append(f"当前按 {anchor_label} 用量估算，下轮重算。")
+            else:
+                notes.append("当前按上一模型用量估算，下轮重算。")
+        show_action = bool(
+            can_compact
+            and self._on_compact_cb is not None
+            and (pressure.is_overflow or pressure.is_over_threshold)
+        )
+        has_footer = bool(notes) or show_action
+        self._notice_divider.setVisible(has_footer)
+        self._notice_box.setVisible(has_footer)
+        self._notice_label.setText("\n".join(notes))
+        self._notice_label.setVisible(bool(notes))
+        self._sync_notice_geometry()
+        self._compact_action.setVisible(show_action)
+        self._compact_action.setEnabled(show_action)
+
         self._relayout_after_rebuild()
+
+    def _sync_notice_geometry(self) -> None:
+        """为固定宽卡片内的折行 QLabel 锁定真实内容高度，防止 adjustSize 裁掉末行。"""
+        inner_w = self.CARD_WIDTH - 26
+        self._notice_label.setFixedWidth(inner_w)
+        if self._notice_label.isVisible() and self._notice_label.text():
+            needed_h = self._notice_label.heightForWidth(inner_w)
+            if needed_h > 0:
+                self._notice_label.setMinimumHeight(needed_h + 2)
+        else:
+            self._notice_label.setMinimumHeight(0)
 
     def _relayout_after_rebuild(self) -> None:
         """重建行之后先让新行真正「可见」，再量卡片尺寸。"""
@@ -1318,6 +1452,9 @@ class ContextPopup(QWidget):
         for sub_box in self._sub_containers:
             for child in sub_box.findChildren(QWidget):
                 child.show()
+        self._sync_notice_geometry()
+        if self._notice_box.layout() is not None:
+            self._notice_box.layout().activate()
         layout = self.layout()
         if layout is not None:
             layout.activate()
@@ -1343,17 +1480,36 @@ class ContextPopup(QWidget):
         ink = theme.token("ink")
         muted = theme.token("muted")
         border = theme.token("border")
+        danger = theme.token("danger")
+        hover = theme.token("composer_hover")
         font_css = typography.font_css()
         self._title.setStyleSheet(
-            f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:500; font-family:{font_css};"
+            f"background:transparent; border:none; color:{muted}; font-size:{self.TITLE_PX}px;"
+            f" font-weight:500; font-family:{font_css};"
         )
+        usage_color = danger if self._usage_is_overflow else ink
+        self.usage.setFont(self._tabular_font(self.ROW_PX, 500))
         self.usage.setStyleSheet(
-            f"background:transparent; border:none; color:{ink}; font-size:13px; font-weight:500; font-family:{font_css};"
+            f"background:transparent; border:none; color:{usage_color}; font-size:{self.ROW_PX}px;"
+            f" font-weight:500; font-family:{font_css};"
         )
+        self._fraction.setFont(self._tabular_font(self.ROW_PX, 400))
         self._fraction.setStyleSheet(
-            f"background:transparent; border:none; color:{muted}; font-size:12px; font-weight:400; font-family:{font_css};"
+            f"background:transparent; border:none; color:{muted}; font-size:{self.ROW_PX}px;"
+            f" font-weight:400; font-family:{font_css};"
         )
         self._cache_divider.setStyleSheet(f"background:{border}; border:none;")
+        self._notice_divider.setStyleSheet(f"background:{border}; border:none;")
+        self._notice_label.setStyleSheet(
+            f"background:transparent; border:none; color:{muted}; font-size:{self.COMPACT_ROW_PX}px;"
+            f" font-weight:400; font-family:{font_css};"
+        )
+        self._compact_action.setStyleSheet(
+            f"QPushButton {{ background:{hover}; border:1px solid {border}; border-radius:7px;"
+            f" color:{ink}; font-size:{self.COMPACT_ROW_PX}px; font-weight:500; font-family:{font_css};"
+            f" padding:2px 10px; }}"
+            f" QPushButton:hover {{ border-color:{danger if self._usage_is_overflow else ink}; }}"
+        )
         # 胶囊的底色 / 字色在 paintEvent 里按 token 取，换主题后重画一次即可。
         self._compact_pill.update()
 
@@ -1405,6 +1561,10 @@ class ContextRing(QWidget):
         self.used = 0
         self.window_tokens = DEFAULT_CONTEXT_WINDOW
         self.threshold = compaction_threshold(DEFAULT_CONTEXT_WINDOW)
+        self.pressure: ContextPressure = evaluate_context_pressure(0, DEFAULT_CONTEXT_WINDOW, self.threshold)
+        self.window_source: str = "default"
+        self.cross_model_anchor: bool = False
+        self.anchor_model: str = ""
         self.hit = 0
         self._text_ref = None
         self._overhead_job_key = None
@@ -1461,6 +1621,24 @@ class ContextRing(QWidget):
         self._compact_offset_cache = (cache_key, offset)
         return offset
 
+    def _active_provider_config(self):
+        providers = getattr(self.app_window, "providers", None) or ()
+        p_idx = int(getattr(self.app_window, "provider_index", 0) or 0)
+        if not (0 <= p_idx < len(providers)):
+            return None
+        return providers[p_idx]
+
+    def _effective_active_provider_config(self, provider_cfg):
+        if provider_cfg is None:
+            return None
+        resolver = getattr(self.app_window, "_effective_provider_config", None)
+        if callable(resolver):
+            try:
+                return resolver(provider_cfg)
+            except Exception:
+                return provider_cfg
+        return provider_cfg
+
     def _numbers(self, used=None, *, defer_overhead: bool = False):
         conversation = self.app_window.conversation
         deferred_pending = False
@@ -1484,18 +1662,26 @@ class ContextRing(QWidget):
             else:
                 used = conversation.estimate_tokens(projected)
         total = int(getattr(self.app_window, "context_window", DEFAULT_CONTEXT_WINDOW))
+        provider_cfg = self._active_provider_config()
         live_provider = getattr(self.app_window, "live_provider", None)
-        live_out = getattr(live_provider, "_max_output_tokens", None) if live_provider is not None else None
+        use_live_provider = live_provider is not None
+        if use_live_provider and provider_cfg is not None and not getattr(self.app_window, "busy", False):
+            live_model = str(getattr(live_provider, "model", "") or "")
+            live_name = str(getattr(live_provider, "name", "") or "")
+            cfg_model = str(getattr(provider_cfg, "model", "") or "")
+            cfg_name = str(getattr(provider_cfg, "name", "") or "")
+            if (live_model and cfg_model and live_model != cfg_model) or (
+                live_name and cfg_name and live_name != cfg_name
+            ):
+                use_live_provider = False
+        live_out = getattr(live_provider, "_max_output_tokens", None) if use_live_provider else None
         output_tokens: int | None = int(live_out) if isinstance(live_out, int) and live_out > 0 else None
-        if output_tokens is None:
-            providers = getattr(self.app_window, "providers", None) or ()
-            p_idx = int(getattr(self.app_window, "provider_index", 0) or 0)
-            provider_cfg = providers[p_idx] if 0 <= p_idx < len(providers) else None
-            if provider_cfg is not None:
-                from codepulse.reasoning import output_budget
-                raw_out = output_budget(provider_cfg)
-                if isinstance(raw_out, int) and raw_out > 0:
-                    output_tokens = raw_out
+        if output_tokens is None and provider_cfg is not None:
+            from codepulse.reasoning import output_budget
+            effective_cfg = self._effective_active_provider_config(provider_cfg)
+            raw_out = output_budget(effective_cfg)
+            if isinstance(raw_out, int) and raw_out > 0:
+                output_tokens = raw_out
         cache, incoming = _step_cache_numbers(self.app_window, used, total)
         hit = round(cache / (incoming + cache) * 100) if (incoming + cache) else 0
         return used, total, compaction_threshold(total, output_tokens), hit, deferred_pending
@@ -1556,7 +1742,26 @@ class ContextRing(QWidget):
         self.used, self.window_tokens, self.threshold, self.hit, deferred_pending = self._numbers(
             used, defer_overhead=defer_overhead
         )
+        self.pressure = evaluate_context_pressure(self.used, self.window_tokens, self.threshold)
         conversation = self.app_window.conversation
+        provider_cfg = self._active_provider_config()
+        if provider_cfg is not None:
+            info = resolve_window_info(provider_cfg)
+            self.window_source = (
+                info.source
+                if info.tokens == self.window_tokens
+                else str(getattr(self.app_window, "context_window_source", "explicit") or "explicit")
+            )
+            active_model = str(getattr(provider_cfg, "model", "") or "")
+            active_provider = str(getattr(provider_cfg, "name", "") or "")
+        else:
+            self.window_source = str(getattr(self.app_window, "context_window_source", "default") or "default")
+            active_model = active_provider = ""
+        anchor_matches = getattr(conversation, "anchor_matches", None)
+        self.cross_model_anchor = bool(
+            callable(anchor_matches) and active_model and not anchor_matches(active_model, active_provider)
+        )
+        self.anchor_model = str(getattr(conversation, "_anchor_model", "") or "") if self.cross_model_anchor else ""
         self._conversation_ref = weakref.ref(conversation)
         history = getattr(conversation, "history", None)
         self.conversation_signature = (
@@ -1565,12 +1770,16 @@ class ContextRing(QWidget):
         ) if history is not None else None
         self.setToolTip("")  # Only the custom tooltip should appear on hover.
         self.setAccessibleName("上下文用量")
-        self.setAccessibleDescription(
-            f"上下文 {self.used / self.window_tokens * 100:.1f}%" if self.window_tokens else "上下文 0.0%"
-        )
-        self.setAccessibleDescription(self.accessibleDescription() +
-            f"（{tokens_text(self.used)} / {tokens_text(self.window_tokens)}）"
-        )
+        if self.pressure.is_overflow:
+            self.setAccessibleDescription(
+                f"上下文已超出窗口（{tokens_text(self.used)} / {tokens_text(self.window_tokens)}，"
+                f"超出 {tokens_text(self.pressure.overflow_tokens)}）"
+            )
+        else:
+            pct_desc = f"上下文 {self.used / self.window_tokens * 100:.1f}%" if self.window_tokens else "上下文 0.0%"
+            self.setAccessibleDescription(
+                pct_desc + f"（{tokens_text(self.used)} / {tokens_text(self.window_tokens)}）"
+            )
         self._sync_capsule_width()
         if repaint:
             self.update()
@@ -1580,6 +1789,8 @@ class ContextRing(QWidget):
     def _percent_text(self) -> str:
         if self.used <= 0 or not self.window_tokens:
             return ""
+        if self.used > self.window_tokens:
+            return "已超窗"
         return f"{self.used / self.window_tokens * 100:.1f}%"
 
     def _ring_font(self):
@@ -1623,13 +1834,13 @@ class ContextRing(QWidget):
         return min(1.0, self.used / self.window_tokens) if self.window_tokens else 0.0
 
     def _colour(self) -> QColor:
-        ratio = self.ratio()
+        pressure = evaluate_context_pressure(self.used, self.window_tokens, self.threshold)
         dark = theme.is_dark()
-        if ratio >= 0.95:
+        if pressure.is_overflow or pressure.raw_ratio >= 0.95:
             return theme.token_color("danger")
-        if ratio >= 0.75:
+        if pressure.level in ("threshold", "warning") or pressure.raw_ratio >= 0.75:
             return QColor("#e0ad2b") if dark else QColor("#ac830b")
-        if ratio >= 0.50:
+        if pressure.level == "elevated" or pressure.raw_ratio >= 0.50:
             return QColor("#60a5fa") if dark else QColor("#2563eb")
         if self.property("composerCompact"):
             # 低占用态保持中性墨色，不抢模型名与权限色的注意力。
@@ -1637,7 +1848,8 @@ class ContextRing(QWidget):
         return theme.token_color("accent")
 
     def _is_tinted_level(self) -> bool:
-        return self.ratio() >= 0.50
+        pressure = evaluate_context_pressure(self.used, self.window_tokens, self.threshold)
+        return pressure.level != "normal" or pressure.raw_ratio >= 0.50
 
     def _device_y_phase(self, device_dy: float | None = None) -> float:
         if device_dy is None:
@@ -1773,6 +1985,12 @@ class ContextRing(QWidget):
                 painter.drawText(QPointF(rect.right() + 6.0, baseline_y), text)
 
     # ── 点击弹窗 ────────────────────────────────────────────────
+    def _trigger_compact(self) -> None:
+        self.hide_popup()
+        starter = getattr(self.app_window, "_start_compact", None)
+        if callable(starter):
+            starter()
+
     def show_popup(self):
         """点击圆环弹上下文窗口分解卡片；空会话不弹。"""
         from codepulse.desktop.theme.desktop_tooltip import hide_active_tooltip
@@ -1785,12 +2003,22 @@ class ContextRing(QWidget):
             self.hide_popup()
             return
         breakdown, cache_stats = _context_breakdown_grouped(self.app_window, self.used, self.window_tokens)
+        can_compact = bool(
+            not getattr(self.app_window, "busy", False)
+            and getattr(self.app_window.conversation, "history", None)
+            and callable(getattr(self.app_window, "_start_compact", None))
+        )
         self.popup.set_values(
             self.used, self.window_tokens, self.threshold, self.hit,
             getattr(self.app_window, "show_usage", True),
             breakdown=breakdown,
             cache_stats=cache_stats,
             compactions=getattr(self.app_window.conversation, "compactions", 0),
+            window_source=self.window_source,
+            cross_model_anchor=self.cross_model_anchor,
+            anchor_model=self.anchor_model,
+            on_compact=self._trigger_compact,
+            can_compact=can_compact,
         )
         self.popup.show_at(self.mapTo(
             self.app_window,
@@ -2258,11 +2486,18 @@ def _spin_style(light: bool = False) -> str:
     )
 
 
+def resolve_window_info(cfg) -> ContextWindowInfo:
+    """The window the agent actually uses together with its resolution source."""
+    return resolve_context_window_info(
+        getattr(cfg, "context_window", None),
+        getattr(cfg, "model", ""),
+        getattr(cfg, "protocol", ""),
+    )
+
+
 def resolve_window_tokens(cfg) -> int:
     """The window the agent actually uses, from the provider configuration."""
-    return int(resolve_context_window(getattr(cfg, "context_window", None),
-                                      getattr(cfg, "model", ""),
-                                      getattr(cfg, "protocol", "")))
+    return int(resolve_window_info(cfg).tokens)
 
 
 def preferences_path(project: Path) -> Path:
@@ -2598,19 +2833,31 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
     from codepulse.runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
     applied = replace(preferences, **values, max_iterations=MAX_AGENT_ITERATIONS,
                       auto_expand_artifacts=AUTO_EXPAND_ARTIFACTS)
+    migrated_quota = False
+    if "provider_quota_enabled" not in present:
+        from codepulse.quota_feature import has_legacy_quota_data
+        if has_legacy_quota_data():
+            migrated_quota = True
+            applied = replace(applied, provider_quota_enabled=True)
     migration_fields = tuple(
         name for name in PREFERENCE_FIELDS if
         not settings.contains(_preference_key(name)) or
-        not _stored_value_matches(settings.value(_preference_key(name), None), values[name])
+        not _stored_value_matches(settings.value(_preference_key(name), None), values[name]) or
+        (name == "provider_quota_enabled" and migrated_quota)
     )
     # `present` 为空 = 应用级存储从没被配置过。这种情况下**只有**手上这份偏好确实来自
     # 一份项目设置文件（`seed`）才允许把它写进去当初始值；否则那就是一整套默认值，
-    # 写进去等于把用户真正的偏好抹掉。存储已经配置过时照常修复缺失 / 非法的字段。
-    if persist and migration_fields and (present or seed):
+    # 写进去等于把用户真正的偏好抹掉。若仅有老版本额度数据迁移，也只落盘该单字段。
+    persist_fields = (
+        migration_fields
+        if (present or seed)
+        else (("provider_quota_enabled",) if migrated_quota else ())
+    )
+    if persist and persist_fields:
         try:
             # Repair only missing / invalid fields. Do not rewrite a valid
             # theme when normalising an unrelated setting from an old reader.
-            _store_preferences(settings, applied, fields=migration_fields,
+            _store_preferences(settings, applied, fields=persist_fields,
                                source="preferences-migration")
         except OSError:
             import logging

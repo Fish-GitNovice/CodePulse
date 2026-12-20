@@ -9,8 +9,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QFont, QFontMetrics, QFontMetricsF,
-    QPainter, QPainterPath, QTextCursor,
+    QFont, QFontMetrics, QFontMetricsF,
+    QPainter, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -69,6 +69,7 @@ from codepulse.desktop.chat.desktop_activity_items import (
     weather_card,
     search_card,
     ToolGlyph,
+    paint_activity_row_pill,
 )
 
 def _is_absolute_path(path: str) -> bool:
@@ -897,11 +898,7 @@ class ActivityDisclosure(ContentHitButton):
                 if self.leading_symbol:
                     pill = self.interactive_rect().adjusted(0, 2, 2, -2).intersected(self.rect())
                 if pill.width() > 4 and pill.height() > 4:
-                    fill = QColor(theme.token_color('hover'))
-                    fill.setAlpha(140 if theme.is_dark() else 160)
-                    path = QPainterPath()
-                    path.addRoundedRect(QRectF(pill), 6.0, 6.0)
-                    painter.fillPath(path, fill)
+                    paint_activity_row_pill(painter, QRectF(pill))
             if self.leading_symbol == 'timeline_dot':
                 painter.save()
                 dot_color = theme.token_color('activity_ink' if hover else 'faint')
@@ -1030,7 +1027,7 @@ class ActivityThought(QFrame):
             self.browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._fit()
 
-    def append(self, text, *, live=False, allow=None):
+    def append(self, text, *, live=False):
         """就地追加一段思考内容（保留完整原文，展开时在有界视口内滚动阅读）。"""
         if not text:
             return
