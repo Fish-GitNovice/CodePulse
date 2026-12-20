@@ -47,11 +47,31 @@ def qapp():
 
 @pytest.fixture(scope="module")
 def window(qapp, tmp_path_factory):
+    from _pytest.monkeypatch import MonkeyPatch
+    from PySide6.QtCore import QSettings
+
     root = tmp_path_factory.mktemp("hover")
+    state_dir = tmp_path_factory.mktemp("hover-state")
+    ini = state_dir / "desktop.ini"
     providers = [SimpleNamespace(name="local", model="test-model",
                                  protocol="openai", context_window=200_000)]
-    original = desktop_glass.load
-    desktop_glass.load = lambda _path, **_kwargs: SimpleNamespace(providers=providers)
+    mp = MonkeyPatch()
+    mp.setattr(desktop_glass, "load", lambda _path, **_kwargs: SimpleNamespace(providers=providers))
+    mp.setattr(
+        desktop_glass.SilverDesktopApp,
+        "_make_settings",
+        staticmethod(lambda: QSettings(str(ini), QSettings.Format.IniFormat)),
+    )
+    mp.setattr(
+        desktop_glass.SilverDesktopApp,
+        "_general_chat_project",
+        staticmethod(lambda: state_dir / "general-chats"),
+    )
+    mp.setattr(
+        desktop_glass.SilverDesktopApp,
+        "_background_storage_dir",
+        staticmethod(lambda: state_dir / "desktop-backgrounds"),
+    )
     try:
         client = desktop_glass.SilverDesktopApp(root)
         client.show()
@@ -62,7 +82,7 @@ def window(qapp, tmp_path_factory):
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         qapp.processEvents()
     finally:
-        desktop_glass.load = original
+        mp.undo()
 
 
 def enter(widget):

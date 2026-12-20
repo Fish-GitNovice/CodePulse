@@ -1256,7 +1256,21 @@ def test_overview_tracks_static_previews_and_history_bg_and_subagents(window):
         assert content.bg_header.badge.text() == "1"
         assert content.bg_header.chevron.isVisibleTo(content)
 
-        assert board.cancel(preview_tasks[0].terminal_id) == "cancelled"
+        # 界面上的取消只发请求：停止预览服务要等 HTTP 服务器收尾，放在工作线程里做，
+        # 结果经 ``cancel_settled`` 回到界面线程。
+        settled: list[tuple[str, str]] = []
+
+        def record_settled(terminal_id: str, outcome: str) -> None:
+            settled.append((terminal_id, outcome))
+
+        board.cancel_settled.connect(record_settled)
+        assert board.cancel(preview_tasks[0].terminal_id) == "cancelling"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not settled:
+            time.sleep(0.02)
+            QApplication.processEvents()
+        board.cancel_settled.disconnect(record_settled)
+        assert settled == [(preview_tasks[0].terminal_id, "cancelled")]
         store.refresh(force=True)
         stopped = [t for t in store.snapshot.background_tasks if t.terminal_id == preview_tasks[0].terminal_id]
         assert len(stopped) == 1 and not stopped[0].running

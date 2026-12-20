@@ -12,7 +12,13 @@ from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.desktop.theme.desktop_popup import HoverCard
+from codepulse.desktop.theme.desktop_popup import (
+    CARD_GAP,
+    CARD_GUTTER_GAP,
+    CARD_MIN_GUTTER_SURFACE,
+    POPUP_MARGIN,
+    HoverCard,
+)
 from codepulse.desktop.shell.desktop_project_menu import ProjectActions
 from codepulse.desktop.chat.desktop_session_cache import session_key
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPIN_PERIOD, paint_spinner
@@ -621,21 +627,48 @@ class SidebarNavigation:
                 listing.setCurrentItem(item)
         bar.setValue(position)
 
+    def _gutter_card_max_width(self, anchor: QRect) -> int | None:
+        """Keep the session hover card inside the left reading gutter when room permits."""
+        w = self.w
+        main_stack = getattr(w, "main_stack", None)
+        chat_panel = getattr(w, "chat_panel", None)
+        if (main_stack is not None and chat_panel is not None
+                and main_stack.currentWidget() is not chat_panel):
+            return None
+        conv_left = None
+        transcript = getattr(w, "transcript", None)
+        if getattr(w, "showing_chat", False) and transcript is not None and transcript.isVisible():
+            viewport = transcript.viewport()
+            if viewport is not None and viewport.width() > 0:
+                conv_left = viewport.mapTo(w, QPoint(0, 0)).x()
+        if conv_left is None:
+            composer = getattr(w, "compose_group", None)
+            if composer is not None and composer.isVisible() and composer.width() > 0:
+                conv_left = composer.mapTo(w, QPoint(0, 0)).x()
+        if conv_left is None:
+            return None
+        card_visual_left = anchor.right() + 1 + CARD_GAP
+        avail_surface = conv_left - card_visual_left - CARD_GUTTER_GAP
+        if avail_surface < CARD_MIN_GUTTER_SURFACE:
+            return None
+        return avail_surface + 2 * POPUP_MARGIN
+
     def _show_session_card(self, item, row_rect) -> None:
         payload = item.data(TIP_ROLE)
         if not payload:
             return
         title, updated_at, project = payload[:3]
         preview = payload[3] if len(payload) > 3 else ""
-        key = (item.data(Qt.ItemDataRole.UserRole), row_rect)
+        max_width = self._gutter_card_max_width(row_rect)
+        key = (item.data(Qt.ItemDataRole.UserRole), row_rect, max_width)
         if key == self._hover_key and self.hover_card.isVisible():
-            return  # 鼠标在同一行里挪：锚点和内容都没变，不必每帧重排一次卡片
+            return  # 鼠标在同一行里挪：锚点、可用宽度和内容都没变，不必每帧重排一次卡片
         self._hover_key = key
         self._hover_target = (item.data(PROJECT_ROLE), item.data(Qt.ItemDataRole.UserRole),
                               title)
         self._hover_hide_timer.stop()
         self.hover_card.show_for(title, time_ago(updated_at) if updated_at else "",
-                                 project, row_rect, preview)
+                                 project, row_rect, preview, max_width=max_width)
 
     def _request_hide_session_card(self, *_ignored) -> None:
         """Keep the card alive while the pointer crosses the row-to-card gap."""

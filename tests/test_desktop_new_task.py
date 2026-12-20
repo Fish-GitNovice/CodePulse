@@ -239,7 +239,8 @@ def test_new_task_pill_matches_recent_session_pill_size_and_alignment(window):
         window.recent_box.viewport().mapTo(sidebar, QPoint(0, 0)))
     assert button_area.left() == window.left_rail.width() + 8
     assert button_area.left() == session_area.left()
-    assert window.sidebar_navigation.settings_destination.mapTo(sidebar, QPoint(0, 0)).x() == 8
+    settings_btn = window.sidebar_navigation.settings_destination
+    assert settings_btn.mapTo(sidebar, QPoint(0, 0)).x() + settings_btn.width() == sidebar.width() - 8
     assert button_area.right() == session_area.right()
     assert button_area.width() == session_area.width()
     assert button_area.height() == session_area.height()

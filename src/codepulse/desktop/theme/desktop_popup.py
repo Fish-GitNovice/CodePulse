@@ -896,11 +896,13 @@ def style_combo_popup(combo):
 # * 卡片本身可点击：悬停先看摘要，点一下直接打开对应会话并跟到最新消息。列表和
 #   工作区按钮（包括「默认工作区」）共用这一张卡，鼠标沿项目移过时只切换内容和位置。
 
-CARD_MAX_TITLE_W = 256
+CARD_MAX_TITLE_W = 232
 CARD_PAD_X = 14
 CARD_PAD_Y = 11
 CARD_ROW_GAP = 6
 CARD_TITLE_MIN_W = 136
+CARD_GUTTER_GAP = 14
+CARD_MIN_GUTTER_SURFACE = 140
 CARD_RADIUS = 12
 # 卡片与锚点（会话行）之间的缝。跟原生提示的 `TIP_GAP` 同源：两处都是"贴着锚点
 # 留一口气"，数值一致才不会看起来是两套东西。
@@ -985,7 +987,7 @@ class HoverCard(QWidget):
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def show_for(self, title: str, meta: str, project: str, anchor: QRect,
-                 preview: str = "") -> None:
+                 preview: str = "", *, max_width: int | None = None) -> None:
         """填内容、按锚点摆好再显示。`anchor` 是锚点在**父控件坐标**里的矩形。"""
         del preview
         clean_title = " ".join(title.split())
@@ -1000,7 +1002,7 @@ class HoverCard(QWidget):
         # Polish fonts before measuring: stylesheet/inherited fonts can otherwise
         # reserve several lines that disappear after the card is shown.
         refresh_popup_fonts(self)
-        self._fit(clean_title, clean_project, clean_time)
+        self._fit(clean_title, clean_project, clean_time, max_width=max_width)
         self._place(anchor)
         self.raise_()
         self.show()
@@ -1030,9 +1032,9 @@ class HoverCard(QWidget):
             return
         super().mouseReleaseEvent(event)
 
-    def _fit(self, title: str, project: str = "", time_text: str = "") -> None:
-        """Bound the card width and measure just the visible lines, without stretch."""
-        title_metrics = QFontMetrics(self.title.font())
+    def _fit(self, title: str, project: str = "", time_text: str = "",
+             *, max_width: int | None = None) -> None:
+        """Keep a fixed card width (clamped to the reading gutter when provided) and fit visible lines."""
         proj_metrics = QFontMetrics(self.project.font())
         time_metrics = QFontMetrics(self.time.font())
         sep_metrics = QFontMetrics(self.separator.font())
@@ -1047,11 +1049,11 @@ class HoverCard(QWidget):
 
         sep_w = sep_metrics.horizontalAdvance("·") + 10 if (has_project and has_time) else 0
         time_w = time_metrics.horizontalAdvance(time_text) if has_time else 0
-        proj_natural = proj_metrics.horizontalAdvance(project) if has_project else 0
-        meta_natural = proj_natural + sep_w + time_w
 
-        natural = max(title_metrics.horizontalAdvance(title), meta_natural)
-        content_width = max(ui_px(CARD_TITLE_MIN_W), min(natural, ui_px(CARD_MAX_TITLE_W)))
+        content_width = ui_px(CARD_MAX_TITLE_W)
+        if max_width is not None:
+            max_content = max(1, int(max_width) - POPUP_MARGIN * 2 - CARD_PAD_X * 2)
+            content_width = min(content_width, max_content)
         title_height = self._fit_text(self.title, title, content_width)
 
         if has_project:

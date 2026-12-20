@@ -96,14 +96,14 @@ def test_project_row_discloses_history_and_only_session_selection_switches_direc
 
 
 def test_navigation_keyboard_shortcut_keeps_current_chat(window):
-    initial = window.navigation_sidebar.isVisible()
+    initial = window.navigation_sidebar.is_collapsed()
     draft = "keep this draft"
     window.input.setPlainText(draft)
     window.activateWindow()
     window.input.setFocus()
     QTest.keyClick(window.input, Qt.Key.Key_Backslash, Qt.KeyboardModifier.ControlModifier)
     settle(window)
-    assert window.navigation_sidebar.isVisible() is not initial
+    assert window.navigation_sidebar.is_collapsed() is not initial
     assert window.input.toPlainText() == draft
 
 

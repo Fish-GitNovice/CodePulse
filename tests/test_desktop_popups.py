@@ -391,27 +391,38 @@ def test_hover_card_previews_the_reply_and_activates_on_click(qapp, popup_owner)
 
 
 def test_hover_card_wraps_a_long_project_path_instead_of_stretching(qapp, popup_owner):
-    """用户原话"不要这么长"：长标题折行，宽度封顶，而不是把卡片拉长。"""
+    """短标题与长标题共用同一固定宽度：长标题折行封顶，短标题也不再缩成一小块。"""
     popup_owner.resize(1200, 600)
     card = HoverCard(popup_owner)
     row = QRect(30, 60, 180, 28)
-    card.show_for("你好", "刚刚", "CodePulse", row)
+    card.show_for("你知道一人之下吗？", "25 天前", "默认工作区", row)
     qapp.processEvents()
-    narrow_width, narrow_height = card.width(), card.height()
+    fixed_width, short_height = card.width(), card.height()
+    ceiling = POPUP_MARGIN * 2 + CARD_PAD_X * 2 + CARD_MAX_TITLE_W
+    assert fixed_width == ceiling
 
     card.show_for("C:" + "\\very-long-folder-name" * 6, "刚刚", "CodePulse", row)
     qapp.processEvents()
-    ceiling = POPUP_MARGIN * 2 + CARD_PAD_X * 2 + CARD_MAX_TITLE_W
     assert card.width() == ceiling            # 标题被截到上限，宽度不再跟着内容涨
     # 时间和工作区共用底行，不再横向撑宽（卡面宽 = 内容上限，窗口只多两圈投影环）。
-    assert card.width() - 2 * POPUP_MARGIN <= CARD_MAX_TITLE_W + 2 * CARD_PAD_X
-    assert card.height() > narrow_height      # 多出来的字换行，而不是撑宽
+    assert card.width() - 2 * POPUP_MARGIN == CARD_MAX_TITLE_W + 2 * CARD_PAD_X
+    assert card.height() > short_height       # 多出来的字换行，而不是撑宽
     assert card.title.height() <= card.title.fontMetrics().lineSpacing() * 2 + 2
     assert card.title.text().endswith("…")
-    assert card.width() > narrow_width
-    card.show_for("你好", "刚刚", "CodePulse", row)
+    assert card.width() == fixed_width
+    card.show_for("你知道一人之下吗？", "25 天前", "默认工作区", row)
     qapp.processEvents()
-    assert (card.width(), card.height()) == (narrow_width, narrow_height)
+    assert (card.width(), card.height()) == (fixed_width, short_height)
+
+    # 指定 max_width 时短标题和长标题统一收在相同宽度上限内。
+    capped = POPUP_MARGIN * 2 + 190
+    card.show_for("你好", "刚刚", "CodePulse", row, max_width=capped)
+    qapp.processEvents()
+    assert card.width() == capped
+    card.show_for("你是一位资深 HTML5 游戏开发工程师与视觉设计师。请帮我制作一款高完成度游戏",
+                  "17 小时前", "飞机大战", row, max_width=capped)
+    qapp.processEvents()
+    assert card.width() == capped
 
     win_path = r"C:\Users\admin\.codepulse\users\0db0f91525639196\chats\roadster-c-ramp\index.html"
     card.show_for(win_path, "刚刚", "CodePulse", row)

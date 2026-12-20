@@ -290,3 +290,33 @@ def test_large_restored_edit_keeps_counts_before_expanding(qapp):
         assert record.details.isHidden() and record._deferred_content is not None
     finally:
         record.close()
+
+
+@pytest.mark.parametrize('mode', ['dark', 'light'])
+def test_activity_row_pill_is_solid_with_visible_ring(qapp, mode):
+    """悬停底框不能再用 alpha 压暗的 hover：在页底上要实色面 + 1px 描边都看得出。"""
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from codepulse.desktop.chat.desktop_activity_items import paint_activity_row_pill
+
+    original = theme.current()
+    theme.set_theme(mode)
+    try:
+        image = QImage(200, 40, QImage.Format.Format_RGB32)
+        image.fill(QColor(theme.token('page')))
+        painter = QPainter(image)
+        paint_activity_row_pill(painter, QRectF(4, 4, 160, 30))
+        painter.end()
+        assert QColor(image.pixel(60, 20)) == QColor(theme.token('composer_hover'))
+        assert QColor(image.pixel(60, 4)) == QColor(theme.token('border_strong'))
+        assert QColor(image.pixel(60, 1)) == QColor(theme.token('page'))
+        # 深色档旧版（hover 叠 alpha 140）在 #08090c 上只到 RGB(19,20,26)，与页底差 11；
+        # 实色面 + 描边必须拉开距离，否则「底框几乎看不见」会回归。
+        fill = QColor(image.pixel(60, 20))
+        ring = QColor(image.pixel(60, 4))
+        page = QColor(theme.token('page'))
+        if mode == 'dark':
+            assert abs(fill.red() - page.red()) >= 18
+            assert abs(ring.red() - page.red()) >= 35
+    finally:
+        theme.set_theme(original)

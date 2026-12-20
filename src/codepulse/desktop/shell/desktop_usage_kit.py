@@ -6,9 +6,10 @@ from PySide6.QtGui import QColor, QFontMetricsF, QLinearGradient, QPainter, QPai
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolTip, QVBoxLayout, QWidget
 
 from codepulse.desktop.shell.desktop_usage import (
-    _PillSegmentButton as PillSegmentButton,
-    _RefreshIconButton as RefreshIconButton,
-    _SegmentedTrack as SegmentedTrack,
+    # 这三个类在这里只做「私有名 → 公开名」的再导出，供其它页面从本模块转进口。
+    _PillSegmentButton as PillSegmentButton,  # noqa: F401
+    _RefreshIconButton as RefreshIconButton,  # noqa: F401
+    _SegmentedTrack as SegmentedTrack,  # noqa: F401
     _blue_accent as blue_accent,
     _green_accent as green_accent,
     _paint_card as paint_card,

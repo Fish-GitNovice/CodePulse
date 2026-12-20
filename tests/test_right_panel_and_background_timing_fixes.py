@@ -281,7 +281,8 @@ def test_configure_windows_webengine_gpu_workaround_respects_overrides(monkeypat
 
     monkeypatch.setattr(desktop_launch, "_ACTIVE_WEBENGINE_GPU_TIER", None)
     state_path = tmp_path / "webengine_gpu_state.json"
-    ver = "PySide6==6.12.0;PySide6-WebEngine==6.12.0.140;GPU==32.0.21030.1005"
+    ver = "PySide6==6.13.0;PySide6-WebEngine==6.13.0.142;GPU==32.0.21030.1005"
+    ver_c140 = "PySide6==6.12.0;PySide6-WebEngine==6.12.0.140;GPU==32.0.21030.1005"
     no_crash = lambda **_kw: None
     gpu_crash = lambda **_kw: {"module": "Qt6WebEngineCore.dll", "exception": "c0000005", "offset": "0xd23c83", "time": ""}
 
@@ -290,7 +291,32 @@ def test_configure_windows_webengine_gpu_workaround_respects_overrides(monkeypat
     assert "PySide6==none" not in real_ver
     assert "GPU==" in real_ver and "GPU==unknown" not in real_ver
 
-    # Tier 0 default: native D3D11 with zero no-op flags, still tracks active tier == 0.
+    # Known Chromium 140 builds default auto mode directly to Tier 1 (--use-angle=d3d11on12)
+    # to avoid native D3D11 driver crashes while keeping 60fps GPU 2D Canvas and WebGL;
+    # Tier 1 also disables GPU rasterization so rounded-corner clips stay intact.
+    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
+    assert desktop_launch.configure_windows_webengine_gpu_workaround(
+        state_path=state_path, version=ver_c140, crash_checker=no_crash,
+    ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
+    assert desktop_launch.active_webengine_gpu_tier() == 1
+
+    # Existing unpinned Tier 0 state files on Chromium 140 auto-promote straight to Tier 1
+    # on next launch (both with and without a recorded crash).
+    state_path.write_text(
+        json.dumps({"version": ver_c140, "tier": 0, "unclean_exits": 0, "in_progress": True, "pid": 37724}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
+    assert desktop_launch.configure_windows_webengine_gpu_workaround(
+        state_path=state_path, version=ver_c140, crash_checker=gpu_crash,
+    ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
+    assert desktop_launch.active_webengine_gpu_tier() == 1
+    promoted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert promoted["tier"] == 1 and promoted["last_crash"]["offset"] == "0xd23c83"
+    assert desktop_launch.reset_webengine_gpu_state(state_path=state_path, version=ver_c140)["tier"] == 1
+    state_path.unlink()
+
+    # Tier 0 default on newer milestones: native D3D11 with zero no-op flags, still tracks active tier == 0.
     monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
     added = desktop_launch.configure_windows_webengine_gpu_workaround(
         state_path=state_path, version=ver, crash_checker=no_crash,
@@ -308,25 +334,20 @@ def test_configure_windows_webengine_gpu_workaround_respects_overrides(monkeypat
         ) == ()
         assert desktop_launch.active_webengine_gpu_tier() == 0
 
-    # Clean exit clears in_progress, unclean_exits, and stale renderer_crashes.
+    # Clean exit clears in_progress and stale renderer_crashes without wiping prior unclean_exits.
     desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=0)
     desktop_launch.record_webengine_renderer_crash(-1073741819, state_path=state_path)
     desktop_launch.record_webengine_clean_exit(state_path=state_path)
     cleaned = json.loads(state_path.read_text(encoding="utf-8"))
-    assert cleaned["in_progress"] is False and cleaned["unclean_exits"] == 0 and cleaned["renderer_crashes"] == 0
+    assert cleaned["in_progress"] is False and cleaned["renderer_crashes"] == 0
 
-    # Two confirmed WebEngine/GPU crashes on Tier 0 escalate to Tier 1 (ANGLE D3D11on12).
-    desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=0)
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=gpu_crash,
-    ) == ()  # 1st crash stays on Tier 0
+    # First confirmed WebEngine/GPU crash on Tier 0 escalates immediately to Tier 1 (ANGLE D3D11on12).
     desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=0)
     monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
     tier1 = desktop_launch.configure_windows_webengine_gpu_workaround(
         state_path=state_path, version=ver, crash_checker=gpu_crash,
     )
-    assert tier1 == ("--use-angle=d3d11on12",)
+    assert tier1 == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
     assert desktop_launch.active_webengine_gpu_tier() == 1
 
     # Preserves non-GPU flags such as --no-sandbox when applying Tier 1.
@@ -334,29 +355,18 @@ def test_configure_windows_webengine_gpu_workaround_respects_overrides(monkeypat
     desktop_launch.configure_windows_webengine_gpu_workaround(
         state_path=state_path, version=ver, crash_checker=no_crash,
     )
-    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--no-sandbox --use-angle=d3d11on12"
+    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--no-sandbox --use-angle=d3d11on12 --disable-gpu-rasterization"
 
-    # Confirmed renderer crashes via renderProcessTerminated escalate Tier 1 -> Tier 2.
-    desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=1)
-    desktop_launch.record_webengine_renderer_crash(-1073741819, state_path=state_path)
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=no_crash,
-    ) == tier1  # 1st confirmed renderer crash stays on Tier 1
+    # Confirmed renderer crash via renderProcessTerminated escalates Tier 1 -> Tier 2 immediately.
     desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=1)
     desktop_launch.record_webengine_renderer_crash(-1073741819, state_path=state_path)
     monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
     tier2 = desktop_launch.configure_windows_webengine_gpu_workaround(
         state_path=state_path, version=ver, crash_checker=no_crash,
     )
-    assert tier2 == ("--disable-accelerated-2d-canvas", "--disable-gpu-compositing")
+    assert tier2 == ("--disable-accelerated-2d-canvas",)
 
-    # Two confirmed crashes on Tier 2 escalate to Tier 3 (--disable-gpu safe mode).
-    desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=2)
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=gpu_crash,
-    )
+    # Confirmed crash on Tier 2 escalates immediately to Tier 3 (--disable-gpu safe mode).
     desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=2)
     monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
     assert desktop_launch.configure_windows_webengine_gpu_workaround(
@@ -364,22 +374,22 @@ def test_configure_windows_webengine_gpu_workaround_respects_overrides(monkeypat
     ) == ("--disable-gpu",)
     assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--disable-gpu"
 
-    # Manual pin via set_webengine_gpu_mode overrides auto-fallback and survives crashes & driver changes.
+    # Manual pin via set_webengine_gpu_mode overrides auto-fallback (even on Chromium 140) and survives crashes.
     pinned = desktop_launch.set_webengine_gpu_mode("1", state_path=state_path, version=ver)
     assert pinned["mode"] == "1" and pinned["tier"] == 1 and pinned["needsRestart"] is True
-    for _ in range(3):
+    for _ in range(2):
         desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=1)
         monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
         assert desktop_launch.configure_windows_webengine_gpu_workaround(
             state_path=state_path, version=ver, crash_checker=gpu_crash,
-        ) == ("--use-angle=d3d11on12",)
-    new_driver_ver = "PySide6==6.12.0;PySide6-WebEngine==6.12.0.140;GPU==32.0.22000.1000"
+        ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
+    new_driver_ver = "PySide6==6.13.0;PySide6-WebEngine==6.13.0.142;GPU==32.0.22000.1000"
     monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
     assert desktop_launch.configure_windows_webengine_gpu_workaround(
         state_path=state_path, version=new_driver_ver, crash_checker=no_crash,
-    ) == ("--use-angle=d3d11on12",)
+    ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
 
-    # Switching back to auto resets to Tier 0; updating GPU driver alone also resets auto-downgraded state.
+    # Switching back to auto resets to Tier 0 on non-140 milestones; updating GPU driver also resets auto state.
     after_reset = desktop_launch.reset_webengine_gpu_state(state_path=state_path, version=ver)
     assert after_reset["mode"] == "auto" and after_reset["tier"] == 0 and after_reset["safeMode"] is False
     state_path.write_text(json.dumps({"version": ver, "tier": 2, "unclean_exits": 0}), encoding="utf-8")

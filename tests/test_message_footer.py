@@ -328,7 +328,7 @@ def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending
 def test_long_completed_process_opens_at_header_without_bottom_jump(qapp):
     view = ChatTranscript()
     view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
-    view.resize(640, 420)
+    view.resize(640, 320)
     message = view.start_message('assistant')
     activity = message.add_activity(time.monotonic())
     activity.add_reasoning('逐项检查入口、依赖和测试结果。\n\n' * 50)

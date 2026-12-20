@@ -445,7 +445,7 @@ def test_window_frame_token_is_the_subtlest_that_still_shows():
 
 @pytest.mark.parametrize("mode,bg,fill,ring", [
     ("light", "#fafafa", "#ffffff", "#ececef"),
-    ("dark", "#1b1b1c", "#212124", "#2f2f34"),
+    ("dark", "#111216", "#15171e", "#2f2f34"),
 ])
 def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mode, bg, fill, ring):
     """「新建任务」在 150% 缩放且纵坐标落在半物理像素时，四边仍是一格纯色 1px 细线。"""

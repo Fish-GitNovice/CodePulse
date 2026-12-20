@@ -361,19 +361,36 @@ def configure_windows_webengine_sandbox() -> str | None:
 
 _WINDOWS_WEBENGINE_GPU_TIERS = (
     (),
-    ("--use-angle=d3d11on12",),
-    ("--disable-accelerated-2d-canvas", "--disable-gpu-compositing"),
+    # D3D11on12 的 GPU 光栅化会把带圆角的裁剪蒙版（overflow:hidden / border-radius）
+    # 左下角弧段退化成一条 45° 斜切弦（头像圆、胶囊徽标被「挡了一角」），
+    # 关掉 GPU 光栅化改走 Skia 软件光栅即可消除，同时保留 GPU 合成与加速 2D Canvas。
+    ("--use-angle=d3d11on12", "--disable-gpu-rasterization"),
+    ("--disable-accelerated-2d-canvas",),
     ("--disable-gpu",),
 )
 _WINDOWS_WEBENGINE_GPU_TIER_LABELS = (
     "Tier 0 · 硬件加速 (D3D11)",
     "Tier 1 · 硬件加速 (D3D11on12)",
-    "Tier 2 · 兼容模式 (软 2D / 合成)",
+    "Tier 2 · 兼容模式 (软 2D Canvas)",
     "Tier 3 · 安全模式 (纯软件)",
 )
 _WINDOWS_WEBENGINE_GPU_WORKAROUND_FLAGS = _WINDOWS_WEBENGINE_GPU_TIERS[2]
 _WINDOWS_WEBENGINE_SAFE_MODE_FLAGS = _WINDOWS_WEBENGINE_GPU_TIERS[3]
-_WEBENGINE_SAFE_MODE_CRASH_THRESHOLD = 2
+# Every counted crash is already strictly verified (EventID=1000 matching our
+# PID + WebEngine/GPU DLL, or abnormal renderProcessTerminated), so step down
+# on the first confirmed crash instead of forcing repeated host crashes.
+_WEBENGINE_SAFE_MODE_CRASH_THRESHOLD = 1
+# PySide6-WebEngine 6.12.x bundles Chromium 140 whose native Windows D3D11
+# ANGLE path (rx::StateManager11 in Qt6WebEngineCore.dll) triggers 0xc0000005
+# host-process crashes on AMD RDNA3/780M drivers, whereas disabling accelerated
+# 2D Canvas drops shadowBlur-heavy games to ~25fps on CPU. Starting auto mode
+# at Tier 1 (--use-angle=d3d11on12) routes ANGLE through D3D11on12 on D3D12,
+# keeping full 60fps GPU-accelerated 2D Canvas and WebGL with automatic
+# single-crash fallback to Tier 2 / Tier 3 if needed. D3D11on12 GPU
+# rasterization itself mis-rasterizes rounded-corner clips on the same drivers
+# (bottom-left arc collapses into a 45° chord), so Tier 1 also disables GPU
+# rasterization and lets Skia raster tiles on CPU.
+_CHROMIUM_140_STATE_MANAGER11_MILESTONES = frozenset({"140"})
 _WEBENGINE_GPU_CLASS_REG_PATH = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 _WEBENGINE_GPU_CRASH_MODULE_PREFIXES = (
     "qt6webenginecore",
@@ -415,7 +432,9 @@ def webengine_gpu_tier_for_flags(flags: tuple[str, ...]) -> int | None:
 
 def webengine_gpu_state_path() -> Path:
     """Machine-scoped crash sentinel for Windows QtWebEngine GPU auto-fallback."""
-    return Path.home() / ".codepulse" / "run" / "webengine_gpu_state.json"
+    from codepulse import userdirs
+
+    return userdirs.path("run") / "webengine_gpu_state.json"
 
 
 def active_webengine_gpu_tier() -> int | None:
@@ -559,6 +578,8 @@ def _check_windows_webengine_crash_event(*, pid: int | None, started_at_utc: str
             time_filter = f" and TimeCreated[@SystemTime>='{start_iso}']"
         except ValueError:
             time_filter = ""
+    from codepulse.child_env import runtime_environment
+
     query = f"*[System[(EventID=1000){time_filter}]]"
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
@@ -570,6 +591,7 @@ def _check_windows_webengine_crash_event(*, pid: int | None, started_at_utc: str
             errors="replace",
             timeout=2.0,
             creationflags=creationflags,
+            env=runtime_environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -578,13 +600,31 @@ def _check_windows_webengine_crash_event(*, pid: int | None, started_at_utc: str
     return _parse_wevtutil_gpu_crash(proc.stdout, target_pid=int(pid))
 
 
-def _state_tier(state: dict, max_tier: int) -> int:
+def _default_webengine_gpu_tier(current_ver: str) -> int:
+    """Return the safe baseline GPU tier for ``auto`` mode on *current_ver*.
+
+    Known Chromium 140 builds (``PySide6-WebEngine==*.140``) default to Tier 1
+    (``--use-angle=d3d11on12``) to avoid native D3D11 driver crashes while
+    preserving full 60fps GPU-accelerated 2D Canvas and WebGL. Newer QtWebEngine
+    milestones automatically return to Tier 0.
+    """
+    for part in str(current_ver or "").split(";"):
+        if part.startswith("PySide6-WebEngine=="):
+            we_ver = part.split("==", 1)[1].strip()
+            segments = [seg for seg in we_ver.split(".") if seg]
+            if len(segments) >= 4 and segments[3] in _CHROMIUM_140_STATE_MANAGER11_MILESTONES:
+                return 1
+            break
+    return 0
+
+
+def _state_tier(state: dict, max_tier: int, *, base_tier: int = 0) -> int:
     if "tier" in state:
-        return max(0, min(max_tier, int(state.get("tier") or 0)))
+        return max(base_tier, min(max_tier, int(state.get("tier") or 0)))
     unclean = max(0, int(state.get("unclean_exits") or 0))
     if bool(state.get("safe_mode")) or unclean >= _WEBENGINE_SAFE_MODE_CRASH_THRESHOLD:
         return max_tier
-    return 0
+    return base_tier
 
 
 def _pinned_tier_from_state(state: dict, max_tier: int) -> int | None:
@@ -608,11 +648,12 @@ def _reconcile_previous_webengine_exit(
     Returns ``(updated_state, changed)``.
     """
     max_tier = len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1
+    base_tier = _default_webengine_gpu_tier(current_ver)
     pinned = _pinned_tier_from_state(state, max_tier)
     if state.get("version") != current_ver:
-        # Upgrading PySide6, QtWebEngine, or GPU drivers resets auto-fallback back to Tier 0,
-        # while preserving an explicit user-pinned tier.
-        effective = pinned if pinned is not None else 0
+        # Upgrading PySide6, QtWebEngine, or GPU drivers resets auto-fallback back to
+        # the version's baseline tier, while preserving an explicit user-pinned tier.
+        effective = pinned if pinned is not None else base_tier
         reset_state = {
             "version": current_ver,
             "tier": effective,
@@ -626,9 +667,15 @@ def _reconcile_previous_webengine_exit(
             reset_state["pinned_tier"] = pinned
         return reset_state, True
     if not state.get("in_progress"):
+        if pinned is None and "tier" in state and int(state.get("tier") or 0) < base_tier:
+            upgraded = dict(state)
+            upgraded["tier"] = base_tier
+            upgraded["safe_mode"] = base_tier >= max_tier
+            upgraded["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            return upgraded, True
         return state, False
 
-    tier = pinned if pinned is not None else _state_tier(state, max_tier)
+    tier = pinned if pinned is not None else _state_tier(state, max_tier, base_tier=base_tier)
     unclean = max(0, int(state.get("unclean_exits") or 0))
     renderer_crashes = max(0, int(state.get("renderer_crashes") or 0))
     prev_pid = _parse_event_pid(str(state.get("pid") or ""))
@@ -665,31 +712,39 @@ def _reconcile_previous_webengine_exit(
         updated["safe_mode"] = pinned >= max_tier
         return updated, True
 
-    unclean += 1
-    if unclean >= _WEBENGINE_SAFE_MODE_CRASH_THRESHOLD and tier < max_tier:
-        updated["tier"] = tier + 1
+    prev_recorded_tier = max(0, min(max_tier, int(state.get("tier") or 0))) if "tier" in state else 0
+    if prev_recorded_tier < base_tier:
+        # Previous run crashed on a tier now known to be unsafe for this build:
+        # promote straight to the baseline safe tier without burning an extra crash.
+        updated["tier"] = base_tier
         updated["unclean_exits"] = 0
     else:
-        updated["tier"] = tier
-        updated["unclean_exits"] = unclean
+        unclean += 1
+        if unclean >= _WEBENGINE_SAFE_MODE_CRASH_THRESHOLD and tier < max_tier:
+            updated["tier"] = tier + 1
+            updated["unclean_exits"] = 0
+        else:
+            updated["tier"] = tier
+            updated["unclean_exits"] = unclean
     updated["safe_mode"] = updated["tier"] >= max_tier
     return updated, True
 
 
 def _resolve_webengine_gpu_tier(state: dict, current_ver: str) -> int:
     max_tier = len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1
+    base_tier = _default_webengine_gpu_tier(current_ver)
     pinned = _pinned_tier_from_state(state, max_tier)
     if pinned is not None:
         return pinned
     if state.get("version") != current_ver:
-        return 0
+        return base_tier
     unclean = max(0, int(state.get("unclean_exits") or 0))
     if "tier" not in state:
         # Backward compatibility with older state files that only tracked safe_mode.
         if bool(state.get("safe_mode")) or unclean >= _WEBENGINE_SAFE_MODE_CRASH_THRESHOLD:
             return max_tier
-        return 0
-    tier = max(0, min(max_tier, int(state.get("tier") or 0)))
+        return base_tier
+    tier = max(base_tier, min(max_tier, int(state.get("tier") or 0)))
     if unclean >= _WEBENGINE_SAFE_MODE_CRASH_THRESHOLD:
         tier = min(tier + 1, max_tier)
     return tier
@@ -709,9 +764,10 @@ def configure_windows_webengine_gpu_workaround(
     unrelated exits:
 
     * Tier 0 (default): ``()`` — native hardware-accelerated D3D11 (Ganesh).
-    * Tier 1: ``--use-angle=d3d11on12`` — hardware-accelerated D3D11on12 backend.
-    * Tier 2: ``--disable-accelerated-2d-canvas --disable-gpu-compositing`` —
-      software 2D Canvas and compositing while WebGL stays hardware-accelerated.
+    * Tier 1: ``--use-angle=d3d11on12 --disable-gpu-rasterization`` — hardware-accelerated
+      D3D11on12 backend with CPU tile rasterization (avoids rounded-clip artifacts).
+    * Tier 2: ``--disable-accelerated-2d-canvas`` — software 2D Canvas while
+      keeping GPU compositing (60fps) and WebGL hardware-accelerated.
     * Tier 3: ``--disable-gpu`` — full software safe mode.
 
     Upgrading PySide6, PySide6-WebEngine, or the GPU driver automatically resets
@@ -765,15 +821,16 @@ def record_webengine_launch_start(
     max_tier = len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1
     path = state_path if state_path is not None else webengine_gpu_state_path()
     current_ver = version if version is not None else _current_webengine_version()
+    base_tier = _default_webengine_gpu_tier(current_ver)
     state = _read_webengine_gpu_state(path)
     pinned = _pinned_tier_from_state(state, max_tier)
     if state.get("version") != current_ver:
         prev_unclean = 0
-        prev_tier = pinned if pinned is not None else 0
+        prev_tier = pinned if pinned is not None else base_tier
         last_crash = None
     else:
         prev_unclean = max(0, int(state.get("unclean_exits") or 0))
-        prev_tier = pinned if pinned is not None else _state_tier(state, max_tier)
+        prev_tier = pinned if pinned is not None else _state_tier(state, max_tier, base_tier=base_tier)
         last_crash = state.get("last_crash")
     if tier is None:
         effective_tier = max_tier if safe_mode_active else prev_tier
@@ -819,14 +876,17 @@ def record_webengine_renderer_crash(exit_code: int | None = None, *, state_path:
 
 
 def record_webengine_clean_exit(*, state_path: Path | None = None) -> None:
-    """Clear the in-progress sentinel and transient renderer crash counter on clean shutdown."""
+    """Clear the in-progress sentinel and transient renderer crash counter on clean shutdown.
+
+    Preserves ``unclean_exits`` across clean sessions that did not exercise heavy
+    WebEngine pages so intermittent GPU crashes are never erased before escalation.
+    """
     path = state_path if state_path is not None else webengine_gpu_state_path()
     state = _read_webengine_gpu_state(path)
     if not state:
         return
     state["in_progress"] = False
     state["renderer_crashes"] = 0
-    state["unclean_exits"] = 0
     state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     _write_webengine_gpu_state(path, state)
 
@@ -836,10 +896,11 @@ def describe_webengine_gpu_state(*, state_path: Path | None = None, version: str
     max_tier = len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1
     path = state_path if state_path is not None else webengine_gpu_state_path()
     current_ver = version if version is not None else _current_webengine_version()
+    base_tier = _default_webengine_gpu_tier(current_ver)
     state = _read_webengine_gpu_state(path)
     pinned = _pinned_tier_from_state(state, max_tier)
     mode = str(pinned) if pinned is not None else "auto"
-    tier = _resolve_webengine_gpu_tier(state, current_ver) if state else 0
+    tier = _resolve_webengine_gpu_tier(state, current_ver) if state else base_tier
     tier = max(0, min(max_tier, tier))
     active = _ACTIVE_WEBENGINE_GPU_TIER if _ACTIVE_WEBENGINE_GPU_TIER is not None else tier
     last_crash = state.get("last_crash") if isinstance(state.get("last_crash"), dict) else None
@@ -866,17 +927,17 @@ def set_webengine_gpu_mode(
 ) -> dict:
     """Set GPU mode to ``'auto'`` or a pinned tier ``'0'..'3'`` for the next launch."""
     max_tier = len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1
+    path = state_path if state_path is not None else webengine_gpu_state_path()
+    current_ver = version if version is not None else _current_webengine_version()
     raw = str(mode or "auto").strip().lower()
     if raw == "auto":
         pinned: int | None = None
-        tier = 0
+        tier = _default_webengine_gpu_tier(current_ver)
     elif raw.isdigit() and 0 <= int(raw) <= max_tier:
         pinned = int(raw)
         tier = pinned
     else:
         raise ValueError(f"Unsupported WebEngine GPU mode: {mode!r}")
-    path = state_path if state_path is not None else webengine_gpu_state_path()
-    current_ver = version if version is not None else _current_webengine_version()
     next_state = {
         "version": current_ver,
         "tier": tier,
@@ -963,8 +1024,6 @@ def main() -> None:
     from codepulse.desktop.shell.desktop_process_job import bind_process_job
 
     bind_process_job()
-    webengine_sandbox_fallback = configure_windows_webengine_sandbox()
-    webengine_gpu_flags = configure_windows_webengine_gpu_workaround()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")
@@ -995,13 +1054,6 @@ def main() -> None:
     # 后台任务先于单实例锁释放：锁本身在最外层 try/finally（app.exec() 与
     # aboutToQuit 全部跑完之后）才释放，避免旧进程尚未收尾就允许新实例启动。
     app.aboutToQuit.connect(_release_background_tasks)
-    active_gpu_tier = active_webengine_gpu_tier()
-    if active_gpu_tier is not None:
-        record_webengine_launch_start(
-            tier=active_gpu_tier,
-            safe_mode_active=(active_gpu_tier >= len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1),
-        )
-        app.aboutToQuit.connect(record_webengine_clean_exit)
 
     # 启动卡决定「双击之后有没有反应」，所以它上屏之前只做两件事：单实例守卫、
     # 主题定档。日志配置、界面层导入（≈2 s）、主窗口构造（≈5~10 s）
@@ -1085,6 +1137,18 @@ def main() -> None:
     # 仍留在本 job 里），自动化后台服务因此可能随窗口关闭而停止——定时任务在
     # 应用关着的时候不会跑。这条 warning 让降级可见，而不是悄悄发生。
     _report_job_status()
+    # WebEngine 沙箱 ACL 与 GPU 崩溃对账（含最长 2 秒的 wevtutil 查询）放在启动卡
+    # 上屏之后、首次导入 QtWebEngine（desktop_main）之前执行：既保证 Chromium 读到
+    # 最终的环境变量，又绝不阻塞双击后启动卡的亮起。
+    webengine_sandbox_fallback = configure_windows_webengine_sandbox()
+    webengine_gpu_flags = configure_windows_webengine_gpu_workaround()
+    active_gpu_tier = active_webengine_gpu_tier()
+    if active_gpu_tier is not None:
+        record_webengine_launch_start(
+            tier=active_gpu_tier,
+            safe_mode_active=(active_gpu_tier >= len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1),
+        )
+        app.aboutToQuit.connect(record_webengine_clean_exit)
     if webengine_sandbox_fallback is not None:
         logging.getLogger(__name__).warning(
             "PySide6 二进制缺少 Users/ALL APPLICATION PACKAGES 读取执行权限（%s），"
@@ -1093,6 +1157,7 @@ def main() -> None:
         )
     if active_gpu_tier is not None:
         flags_text = " ".join(webengine_gpu_flags) if webengine_gpu_flags else "<默认>"
+        base_gpu_tier = _default_webengine_gpu_tier(_current_webengine_version())
         if active_gpu_tier >= len(_WINDOWS_WEBENGINE_GPU_TIERS) - 1:
             logging.getLogger(__name__).warning(
                 "当前运行于 WebEngine 安全模式 Tier %d（QTWEBENGINE_CHROMIUM_FLAGS=%s）。"
@@ -1105,6 +1170,13 @@ def main() -> None:
             logging.getLogger(__name__).info(
                 "已启用 WebEngine 硬件加速档位 Tier %d（QTWEBENGINE_CHROMIUM_FLAGS=%s）；"
                 "仅在确认 WebEngine/GPU 崩溃时才会自动降级（可在「设置 → 通用 → 运行环境」切换）。",
+                active_gpu_tier,
+                flags_text,
+            )
+        elif active_gpu_tier == base_gpu_tier:
+            logging.getLogger(__name__).info(
+                "已启用 WebEngine 兼容模式 Tier %d（QTWEBENGINE_CHROMIUM_FLAGS=%s），"
+                "规避 Chromium 140 ANGLE D3D11 StateManager11 崩溃并保持 WebGL 硬件加速。",
                 active_gpu_tier,
                 flags_text,
             )

@@ -59,6 +59,143 @@ def _isolate_application_typography(request):
         app.setFont(font_before)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_session_home(tmp_path_factory):
+    """Session-wide floor so module/class-scoped fixtures can never touch real ``~/.codepulse``.
+
+    Function-scoped ``_isolate_codepulse_home`` still gives each test its own
+    clean tree, but pytest runs module-scoped fixtures (such as a module-scoped
+    ``window``) *before* function-scoped autouse fixtures.  Pre-creating a
+    minimal ``desktop.ini`` also stops ``open_desktop_settings`` from migrating
+    keys out of the developer's Windows Registry.
+    """
+    from _pytest.monkeypatch import MonkeyPatch
+
+    root = tmp_path_factory.mktemp("codepulse-session-home")
+    (root / "desktop.ini").write_text("[storage]\nversion=1\n", encoding="utf-8")
+    cache_root = tmp_path_factory.mktemp("codepulse-session-cache")
+    mp = MonkeyPatch()
+    mp.setenv("CODEPULSE_HOME", str(root))
+    mp.setenv("CODEPULSE_AUTOMATION_HOME", str(root / "automation"))
+    mp.setenv("CODEPULSE_CACHE_DIR", str(cache_root))
+    mp.setenv("CODEPULSE_RENDER_CACHE", str(cache_root / "document-layout"))
+    try:
+        yield root
+    finally:
+        mp.undo()
+
+
+def _shutdown_automation_home(home: Path) -> None:
+    """Politely shut down any automation daemon rooted at *home*, then force-kill if stuck."""
+    import json
+    import subprocess
+    import time
+
+    endpoint_file = home / "endpoint.json"
+    pid: int | None = None
+    if endpoint_file.is_file():
+        try:
+            data = json.loads(endpoint_file.read_text(encoding="utf-8"))
+            raw_pid = data.get("pid")
+            if isinstance(raw_pid, int) and raw_pid > 0:
+                pid = raw_pid
+        except (OSError, ValueError, TypeError):
+            pass
+        client_mod = sys.modules.get("codepulse.automation.client")
+        if client_mod is not None:
+            try:
+                client_mod.request("shutdown", home, home=home, timeout=1.5)
+            except Exception:
+                pass
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and endpoint_file.is_file():
+                try:
+                    client_mod.request("health", home, home=home, timeout=0.2)
+                    time.sleep(0.05)
+                except Exception:
+                    break
+    if pid is not None and pid != os.getpid():
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                os.kill(pid, 9)
+        except Exception:
+            pass
+
+
+def _reap_spawned_automation_daemons(before_ids: set[int]) -> None:
+    """Terminate any detached automation daemon launched during a test."""
+    import subprocess
+
+    spawn_mod = sys.modules.get("codepulse.automation.spawn")
+    homes: list[Path] = []
+    auto_env = os.environ.get("CODEPULSE_AUTOMATION_HOME", "").strip()
+    if auto_env:
+        homes.append(Path(auto_env))
+
+    procs = []
+    if spawn_mod is not None:
+        recent = list(getattr(spawn_mod, "_RECENT", ()))
+        for proc in recent:
+            if id(proc) in before_ids:
+                continue
+            args = list(getattr(proc, "args", ()) or ())
+            if any("codepulse.automation" in str(a) for a in args) and "serve" in [str(a) for a in args]:
+                procs.append(proc)
+                if "--home" in args:
+                    idx = args.index("--home")
+                    if idx + 1 < len(args):
+                        homes.append(Path(str(args[idx + 1])))
+
+    seen_homes: set[str] = set()
+    for home in homes:
+        key = str(home)
+        if key in seen_homes:
+            continue
+        seen_homes.add(key)
+        if (home / "endpoint.json").is_file():
+            _shutdown_automation_home(home)
+
+    for proc in procs:
+        if proc.poll() is not None:
+            continue
+        try:
+            proc.wait(timeout=1.0)
+            continue
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_test_automation_daemons():
+    """Never leave detached automation daemons running after a test finishes."""
+    spawn_mod = sys.modules.get("codepulse.automation.spawn")
+    before_ids = {id(p) for p in getattr(spawn_mod, "_RECENT", ())} if spawn_mod is not None else set()
+    yield
+    _reap_spawned_automation_daemons(before_ids)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_codepulse_home(monkeypatch, tmp_path_factory):
     """Keep every user-level state file out of the real ``~/.codepulse``.

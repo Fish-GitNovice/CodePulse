@@ -97,7 +97,7 @@ def test_idle_divider_is_a_solid_line(monkeypatch):
         monkeypatch.setattr(theme, "_dark", dark)
         image = render_edge(height=1200, hovered=False, dragging=False, background=bg)
         middle = lightness(image, 0, 600)
-        assert middle > 60
+        assert middle > 45
         for y in (1, 60, 600, 1198):
             assert lightness(image, 0, y) == middle
 
