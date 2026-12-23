@@ -562,7 +562,8 @@ async function sendPrompt() {
 
   appendUserMsg(text || "[图片附件]");
   setRunning(true);
-  state.abortCtrl = new AbortController();
+  const ctrl = new AbortController();
+  state.abortCtrl = ctrl;
   let assistantEl = null;
   let assistantText = "";
   let thinkingEl = null;
@@ -571,7 +572,7 @@ async function sendPrompt() {
   try {
     const resp = await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/messages`, {
       method: "POST",
-      signal: state.abortCtrl.signal,
+      signal: ctrl.signal,
       body: JSON.stringify({
         project: state.activeProject,
         prompt: text,
@@ -630,8 +631,10 @@ async function sendPrompt() {
       createAssistantMsg().innerHTML = `<p style="color:var(--danger)">连接中断：${escapeHtml(err.message)}</p>`;
     }
   } finally {
-    setRunning(false);
-    state.abortCtrl = null;
+    if (state.abortCtrl === ctrl) {
+      setRunning(false);
+      state.abortCtrl = null;
+    }
     await Promise.all([loadSessions(), loadDirectory(state.currentDirRel)]);
   }
 }
